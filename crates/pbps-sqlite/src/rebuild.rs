@@ -295,6 +295,13 @@ fn layout_in(
     Ok(Some((name.clone(), layout)))
 }
 
+/// The position of the rebuild the change at `position` is a part of, if it is
+/// one: a change the rebuild performs, which writes no statement of its own.
+#[must_use]
+pub fn head_of(changes: &[pbps_model::PlannedChange], position: usize) -> Option<usize> {
+    crate::emit::table_rebuild::head_of(changes, position)
+}
+
 /// Whether `sqlite_stat1` holds rows under exactly `name`. `DROP TABLE` removes
 /// those and no others, so rows under another spelling are not lost with the
 /// table. No such table is no statistics; one that cannot be read is an error.
@@ -341,6 +348,145 @@ fn moved(planned: &StoredLayout, held: &StoredLayout) -> Option<String> {
         "its {what}, in the order the database holds them, are ({now}) and the plan was made for \
          ({then}); plan again"
     ))
+}
+
+/// Why a table with a foreign key to or from it is not rebuilt yet, from the
+/// two schemas alone: `from` in `base` is `to` in `declared`.
+///
+/// What a key in or out brings (the order of two keys to one parent, the key
+/// that moves with a parent's, a child's checks: DEC-2950.27, DEC-3291.3) is the
+/// next part of item 8 of #2950. Until then the plan refuses by name, and a
+/// table with no key either way is rebuilt.
+pub fn foreign_key_refusal(
+    base: &pbps_model::Schema,
+    from: &pbps_model::TableName,
+    declared: &pbps_model::Schema,
+    to: &pbps_model::TableName,
+) -> Option<String> {
+    let names = |a: &pbps_model::TableName, b: &pbps_model::TableName| {
+        ident::same(&a.schema, &b.schema) && ident::same(&a.name, &b.name)
+    };
+    let sides = [(base, from), (declared, to)];
+    for (schema, table) in sides {
+        if let Some((name, key)) = schema
+            .tables
+            .get(table)
+            .and_then(|held| held.foreign_keys.iter().next())
+        {
+            return Some(format!(
+                "the table has the foreign key `{}` to `{}`, and a rebuild of a table with a \
+                 foreign key is not built yet",
+                name.shown(),
+                key.references_table.shown()
+            ));
+        }
+        for (child, held) in &schema.tables {
+            if let Some((name, _)) = held
+                .foreign_keys
+                .iter()
+                .find(|(_, key)| names(&key.references_table, table))
+            {
+                return Some(format!(
+                    "the table `{}` has the foreign key `{}` to it, and a rebuild of a table a \
+                     foreign key names is not built yet",
+                    child.shown(),
+                    name.shown()
+                ));
+            }
+        }
+    }
+    None
+}
+
+/// Why the rebuild cannot write back what the table's own text holds, or `None`
+/// where it holds nothing of the kind.
+fn lost_in_text(lost: &[Unrestatable]) -> Option<String> {
+    if lost.is_empty() {
+        return None;
+    }
+    let lost: Vec<String> = lost.iter().map(described).collect();
+    Some(format!(
+        "the rebuild cannot write back what the table's own text holds: {}",
+        lost.join("; ")
+    ))
+}
+
+/// The first index of `table` the declarations do not hold, which `DROP TABLE`
+/// would take and the rebuild would not write again.
+fn undeclared_index(
+    c: &Connection,
+    table: &str,
+    layout: &StoredLayout,
+) -> Result<Option<String>, DbError> {
+    for index in pragma::indexes(c, table)? {
+        let name = index.text(index_list::NAME)?;
+        if index.text(index_list::ORIGIN)? == "c"
+            && !layout
+                .indexes
+                .iter()
+                .any(|known| ident::same(known.raw(), name))
+        {
+            return Ok(Some(format!(
+                "the index `{}` is not one the declarations hold, and would be gone",
+                Escaped(name)
+            )));
+        }
+    }
+    Ok(None)
+}
+
+/// Every trigger of `main`: its name, then its table.
+fn triggers(c: &Connection) -> Result<Vec<pbps_db::sqlite::Record>, DbError> {
+    c.query(
+        "SELECT name, tbl_name FROM main.sqlite_schema WHERE type = 'trigger'",
+        &[],
+    )
+}
+
+/// The first of `triggers` that is on `table`, which `DROP TABLE` would take.
+fn trigger_on(
+    triggers: &[pbps_db::sqlite::Record],
+    table: &str,
+) -> Result<Option<String>, DbError> {
+    for trigger in triggers {
+        if ident::same(trigger.text(1)?, table) {
+            return Ok(Some(format!(
+                "the table has the trigger `{}`, which a rebuild does not restore yet",
+                Escaped(trigger.text(0)?)
+            )));
+        }
+    }
+    Ok(None)
+}
+
+/// What stops a table being rebuilt, asked when the plan is made with the facts
+/// it is made from (`layout`, from [`baselines`]) and again where it runs, by
+/// the same functions [`precheck`] asks: a table the database does not hold or
+/// holds in a way no rebuild writes back, an index no declaration holds, a
+/// trigger, and more rows than `max_rows`. A plan is then not made that the run
+/// would refuse for one of these.
+///
+/// The words are the precheck's, without its prefix.
+pub fn refusal_to_plan(
+    c: &Connection,
+    table: &pbps_model::TableName,
+    layout: &StoredLayout,
+    max_rows: u64,
+) -> Result<Option<String>, DbError> {
+    let name = &table.name;
+    let Some(lost) = unrestatable(c, name)? else {
+        return Ok(Some("the database has no such table".to_owned()));
+    };
+    if let Some(why) = lost_in_text(&lost) {
+        return Ok(Some(why));
+    }
+    if let Some(why) = undeclared_index(c, name, layout)? {
+        return Ok(Some(why));
+    }
+    if let Some(why) = trigger_on(&triggers(c)?, name)? {
+        return Ok(Some(why));
+    }
+    over_row_cap(c, table, max_rows)
 }
 
 /// What a rebuild is refused for a table that holds more rows than its cap, or
@@ -412,12 +558,8 @@ pub fn precheck(c: &Connection, check: &RebuildCheck) -> Result<(), DbError> {
     let Some(lost) = unrestatable(c, table)? else {
         return refuse("the database has no such table".to_owned());
     };
-    if !lost.is_empty() {
-        let lost: Vec<String> = lost.iter().map(described).collect();
-        return refuse(format!(
-            "the rebuild cannot write back what the table's own text holds: {}",
-            lost.join("; ")
-        ));
+    if let Some(why) = lost_in_text(&lost) {
+        return refuse(why);
     }
 
     let columns = pragma::sorted(pragma::columns(c, table)?, |column| {
@@ -437,32 +579,12 @@ pub fn precheck(c: &Connection, check: &RebuildCheck) -> Result<(), DbError> {
     }
 
     // `DROP TABLE` takes the indexes and triggers with it.
-    for index in pragma::indexes(c, table)? {
-        let name = index.text(index_list::NAME)?;
-        if index.text(index_list::ORIGIN)? == "c"
-            && !check
-                .layout
-                .indexes
-                .iter()
-                .any(|known| ident::same(known.raw(), name))
-        {
-            return refuse(format!(
-                "the index `{}` is not one the declarations hold, and would be gone",
-                Escaped(name)
-            ));
-        }
+    if let Some(why) = undeclared_index(c, table, &check.layout)? {
+        return refuse(why);
     }
-    let triggers = c.query(
-        "SELECT name, tbl_name FROM main.sqlite_schema WHERE type = 'trigger'",
-        &[],
-    )?;
-    for trigger in &triggers {
-        if ident::same(trigger.text(1)?, table) {
-            return refuse(format!(
-                "the table has the trigger `{}`, which a rebuild does not restore yet",
-                Escaped(trigger.text(0)?)
-            ));
-        }
+    let triggers = triggers(c)?;
+    if let Some(why) = trigger_on(&triggers, table)? {
+        return refuse(why);
     }
 
     // A key that names no column of its parent binds to whatever the primary

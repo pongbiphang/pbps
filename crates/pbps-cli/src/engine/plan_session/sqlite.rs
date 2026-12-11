@@ -1042,6 +1042,40 @@ mod tests {
         assert!(hints.rebuilds.is_empty());
     }
 
+    /// What the run would refuse a rebuild for stops the plan, by the same words:
+    /// here a trigger on the table. Negative: a trigger on another table is not
+    /// its, and the table is read once it has none.
+    #[test]
+    fn a_table_to_rebuild_that_the_run_would_refuse_is_refused_when_planning() {
+        let retyped = |base: &Schema| {
+            let mut declared = base.clone();
+            declared
+                .tables
+                .get_mut(&TableName::new("main", "a"))
+                .expect("a")
+                .columns
+                .get_mut("x")
+                .expect("x")
+                .ty = "text".parse().expect("type");
+            declared
+        };
+        let (_tmp, mut conn, base, ids) = three_tables();
+        now(conn.execute("CREATE TRIGGER on_b AFTER INSERT ON b BEGIN SELECT 1; END"))
+            .expect("trigger");
+        let declared = retyped(&base);
+        read_hints(&mut conn, &base, &declared, &ids).expect("another table's trigger is not a's");
+        now(conn.execute("CREATE TRIGGER on_a AFTER INSERT ON a BEGIN SELECT 1; END"))
+            .expect("trigger");
+        let error = read_hints(&mut conn, &base, &declared, &ids).expect_err("a trigger on a");
+        let said = error.to_string();
+        assert!(
+            said.contains("the rebuild of `main.a`") && said.contains("the trigger `on_a`"),
+            "{said}"
+        );
+        now(conn.execute("DROP TRIGGER on_a")).expect("drop");
+        read_hints(&mut conn, &base, &declared, &ids).expect("read once it has none");
+    }
+
     /// A table the plan would rebuild that the database does not hold is a refusal
     /// by name, never a rebuild of nothing.
     #[test]

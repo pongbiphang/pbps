@@ -1410,11 +1410,10 @@ pub enum TableChange {
     },
 }
 
-/// The rows a table rebuild may copy when nothing says otherwise.
-///
-/// Measured on the bundled library, one million narrow rows copy in well under
-/// a second and a table a hundred times that holds the writers off for minutes;
-/// the cap is where a person should decide to wait, not where SQLite fails.
+/// The rows a table rebuild may copy when nothing says otherwise: the
+/// maintainer's number (#2950, DEC-2950.30), applied to every plan that is made
+/// against a database. It is a bound on what a person is asked to wait for, not
+/// a limit of SQLite's.
 pub const DEFAULT_REBUILD_MAX_ROWS: u64 = 1_000_000;
 
 /// What a [`GrantChange::PublicExecution`] settles.

@@ -3347,3 +3347,66 @@ Nothing plans a rebuild yet. The differ that does must:
 - not rely on a name the reader made for an unnamed constraint across a rename:
   it is a digest of column and parent names, so the same constraint has another
   one afterwards.
+
+<a id="dec-2950-29"></a>
+
+**DEC-2950.29. Which changes need the table rebuilt is one function, and what a rebuild performs is another (#2950).**
+`emit::need::reason` answers, for one change, whether SQLite has no statement for
+it and gives the words of the refusal. The emitter, the drop-blocker check and
+`Dialect::needs_table_rebuild`, which the differ asks, all go through it, so a
+form the engine gains or refuses is decided in one place. `table_rebuild::performed`
+stays the list of what a rebuild may do, which is larger: a nullability change is
+in it and has a statement of its own. A test pins that every change `reason` names
+is one a rebuild performs, and that no change with a statement is named.
+
+Named, each measured on the bundled library: a column's type and default (no
+`ALTER COLUMN`); `ADD COLUMN` with a name SQLite keeps for the rowid, a default
+that is not a constant, or `NOT NULL` with no non-NULL default, which SQLite
+takes only on an empty table and a plan cannot know (the maintainer's answer: the
+plan is a rebuild, and its copy refuses a table that has rows); a primary key, a
+unique constraint, and a foreign key on a table the plan does not create; and the
+drop of a constraint by a name the reader made. A foreign key on a table the same
+plan creates is written inside its `CREATE`: a caller that sees the whole plan
+leaves it out.
+
+Not named, and still their own refusals: a rename to or from a rowid name (no
+rebuild does it either), and a form the project's version floor lacks.
+
+Texts moved with it: the `NOT NULL` refusal now carries the rebuild's prefix, the
+drop-blocker refusal is `SQLite has no statement for this ...` with the same
+words after it, and the predicate is asked before a column's own validation, which
+the declaration check has already run.
+
+<a id="dec-2950-30"></a>
+
+**DEC-2950.30. A rebuild carries the most rows it may copy, and the plan and the run ask one function (#2950).**
+`RebuildTable::max_rows` has no serde default, as its layout and statistics have
+none, so the cap is under the plan's checksum and no saved-plan field is added.
+The default is 1,000,000 (`DEFAULT_REBUILD_MAX_ROWS`), applied to every plan made
+against a database; nothing in this change lets a project change it.
+
+`rebuild::over_row_cap` decides by reading at most `max_rows + 1` rows, so a table
+far over the cap costs no more to refuse than one just over it, and reads the
+exact count only to say it. The precheck asks it where the plan runs, and
+planning asks it when the plan is made, through `rebuild::refusal_to_plan`; a
+table at the cap passes. A cap SQLite cannot count to cannot be exceeded.
+
+<a id="dec-2950-31"></a>
+
+**DEC-2950.31. What a plan reads of the tables it rebuilds, and what it refuses before it is made (#2950).**
+`Hints::rebuilds` holds, per table identity, the order the database holds the
+table's parts in, whether it has statistics under the name the rebuild runs as,
+and the table's age: its place among the tables of `sqlite_schema`, which
+DEC-3291.5 orders rebuilds by. A table with no entry was not read. The SQLite plan
+session reads them, from one reading of the catalog (`rebuild::baselines`), for
+the tables a change of the plan names to the one predicate, and for no other, so
+a table the reader cannot read stops only a plan that rebuilds it. The changes
+come from a comparison made without the facts, which the part of the differ that
+plans a rebuild replaces by the list it has before it folds.
+
+Planning also refuses, by the precheck's words, what the run would: a table that
+is not there, what the table's own text holds that no rebuild writes back, an
+index no declaration holds, a trigger on the table, and more rows than the cap.
+A table with a foreign key to or from it is refused by name for now
+(`Dialect::table_rebuild_refusal`), because the order of keys across tables is
+the next part of the same item.

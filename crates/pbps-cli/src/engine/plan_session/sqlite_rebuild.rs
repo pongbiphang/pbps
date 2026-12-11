@@ -81,6 +81,15 @@ pub(super) fn read_facts(
                 pbps_model::escape::Escaped(&names.stored)
             );
         };
+        let table = pbps_model::TableName::new("main", &names.stored);
+        if let Some(why) = pbps_sqlite::rebuild::refusal_to_plan(
+            c,
+            &table,
+            &baseline.layout,
+            pbps_model::DEFAULT_REBUILD_MAX_ROWS,
+        )? {
+            anyhow::bail!("the rebuild of `{}`: {why}", table.shown());
+        }
         hints.rebuilds.insert(
             uid.clone(),
             RebuildFacts {

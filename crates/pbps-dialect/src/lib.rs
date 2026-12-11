@@ -3764,6 +3764,20 @@ pub trait Dialect {
         false
     }
 
+    /// Why a table that needs a rebuild cannot have one yet, judged from the two
+    /// schemas alone: `from` in `base` is `to` in `declared`. `None`, the
+    /// default, where nothing stops it. The differ refuses the plan with the
+    /// answer instead of planning what the engine could not carry out.
+    fn table_rebuild_refusal(
+        &self,
+        _base: &pbps_model::Schema,
+        _from: &TableName,
+        _declared: &pbps_model::Schema,
+        _to: &TableName,
+    ) -> Option<String> {
+        None
+    }
+
     /// Whether this engine has installable extension packages that a
     /// declaration can name (`extensions:` in the files).
     ///

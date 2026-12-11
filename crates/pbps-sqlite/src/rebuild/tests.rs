@@ -7,7 +7,8 @@ use pbps_model::{
 };
 
 use super::{
-    Object, Reason, Unrestatable, baseline, baselines, over_row_cap, precheck, unrestatable,
+    Object, Reason, Unrestatable, baseline, baselines, foreign_key_refusal, over_row_cap, precheck,
+    refusal_to_plan, unrestatable,
 };
 use crate::catalog::text::qualifies;
 use crate::tests::{Fresh, refusal};
@@ -1339,7 +1340,8 @@ fn planning_and_the_precheck_refuse_a_table_over_the_cap_in_the_same_words() {
 fn several_tables_are_read_alike_and_aged_by_when_they_were_made() {
     let mut db = database(
         "CREATE TABLE old(a integer); CREATE TABLE mid(a integer, b text); \
-         CREATE INDEX mid_b ON mid(b); CREATE TABLE new(a integer); ANALYZE",
+         CREATE INDEX mid_b ON mid(b); CREATE TABLE new(a integer); \
+         INSERT INTO mid VALUES (1, 'x'); ANALYZE",
     );
     let c = db.connection();
     let all = baselines(
@@ -1373,4 +1375,121 @@ fn one_table_that_is_not_read_refuses_the_whole_reading() {
     );
     let error = baselines(db.connection(), &[("ok", "ok"), ("bad", "bad")]).expect_err("unread");
     assert!(error.to_string().contains("cannot be read"), "{error}");
+}
+
+fn schema_of(sql: &str) -> pbps_model::Schema {
+    let mut db = database(sql);
+    crate::catalog::introspect(db.connection())
+        .expect("reads")
+        .schema
+}
+
+fn name(table: &str) -> TableName {
+    TableName::new("main", table)
+}
+
+/// A key out, a key in, a key to itself and a table renamed between the two
+/// are each refused by name; a table no key touches is not, and neither is one
+/// whose neighbours' keys name other tables.
+#[test]
+fn a_table_with_a_foreign_key_in_or_out_is_refused_and_one_without_is_not() {
+    let keyed = schema_of(
+        "CREATE TABLE p(id integer PRIMARY KEY); \
+         CREATE TABLE c(id integer, p integer CONSTRAINT to_p REFERENCES p(id)); \
+         CREATE TABLE s(id integer PRIMARY KEY, up integer REFERENCES s(id)); \
+         CREATE TABLE loose(a integer)",
+    );
+    let refusal =
+        |from: &str, to: &str| foreign_key_refusal(&keyed, &name(from), &keyed, &name(to));
+    let out = refusal("c", "c").expect("a key out");
+    assert!(out.contains("`to_p`") && out.contains("`main.p`"), "{out}");
+    let into = refusal("p", "p").expect("a key in");
+    assert!(
+        into.contains("`main.c`") && into.contains("to it"),
+        "{into}"
+    );
+    assert!(refusal("s", "s").is_some(), "a key to itself");
+    assert_eq!(refusal("loose", "loose"), None);
+    // The base side is read under the base's name, the declared under its own.
+    let renamed =
+        schema_of("CREATE TABLE q(id integer PRIMARY KEY); CREATE TABLE loose(a integer)");
+    assert!(foreign_key_refusal(&keyed, &name("p"), &renamed, &name("q")).is_some());
+    assert_eq!(
+        foreign_key_refusal(&renamed, &name("q"), &renamed, &name("q")),
+        None
+    );
+    // Case is not a difference to SQLite: a key to `p` names the table `P`.
+    assert!(
+        foreign_key_refusal(&keyed, &name("loose"), &keyed, &name("P")).is_some(),
+        "a key names its table whatever the case"
+    );
+}
+
+/// Planning refuses for what the precheck refuses for, in its words; a table
+/// with none of it is let through.
+#[test]
+fn planning_refuses_what_the_precheck_refuses_in_the_same_words() {
+    let plain = "CREATE TABLE t(a integer, b text)";
+    for (sql, words) in [
+        (
+            &[
+                "CREATE TABLE t(a integer, b text); CREATE TRIGGER x AFTER INSERT ON t BEGIN SELECT 1; END",
+            ][0],
+            "the trigger `x`",
+        ),
+        (
+            &["CREATE TABLE t(a integer, b text); CREATE INDEX i ON t(a)"][0],
+            "the index `i`",
+        ),
+        (
+            &["CREATE TABLE t(a integer, b text COLLATE NOCASE UNIQUE)"][0],
+            "cannot write back",
+        ),
+    ] {
+        let mut db = database(&["PRAGMA foreign_keys = OFF; ", sql].concat());
+        let table = name("t");
+        let why = refusal_to_plan(db.connection(), &table, &StoredLayout::default(), 10)
+            .expect("reads")
+            .unwrap_or_else(|| panic!("{sql}: let through"));
+        assert!(why.contains(words), "{sql}: {why}");
+        let run = precheck(
+            db.connection(),
+            &RebuildCheck {
+                layout: StoredLayout::default(),
+                ..mark()
+            },
+        )
+        .expect_err("refused")
+        .to_string();
+        assert!(run.contains(&why), "{sql}: {run}");
+    }
+    // Negative: a table with an index the layout holds, and rows under the cap.
+    let mut db = database(
+        &[
+            "PRAGMA foreign_keys = OFF; ",
+            plain,
+            "; CREATE INDEX i ON t(a)",
+        ]
+        .concat(),
+    );
+    let layout = baseline(db.connection(), "t", "t")
+        .expect("reads")
+        .expect("there")
+        .layout;
+    assert_eq!(
+        refusal_to_plan(db.connection(), &name("t"), &layout, 10).expect("reads"),
+        None
+    );
+    // The cap and the table that is not there are planning's too.
+    let over = refusal_to_plan(db.connection(), &name("t"), &layout, 0).expect("reads");
+    assert_eq!(over, None, "an empty table is under any cap");
+    let mut db = database(&["PRAGMA foreign_keys = OFF; ", &filled(3)].concat());
+    let over = refusal_to_plan(db.connection(), &name("t"), &StoredLayout::default(), 2)
+        .expect("reads")
+        .expect("over");
+    assert!(over.contains("holds 3 rows"), "{over}");
+    let ghost = refusal_to_plan(db.connection(), &name("ghost"), &StoredLayout::default(), 2)
+        .expect("reads")
+        .expect("absent");
+    assert!(ghost.contains("no such table"), "{ghost}");
 }

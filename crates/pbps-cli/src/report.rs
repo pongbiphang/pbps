@@ -1466,7 +1466,12 @@ pub fn required_rows(guard: &pbps_model::DropGuard) -> Vec<String> {
 fn changes_with_remedy(cs: &ChangeSet, remedy: Option<&str>) -> String {
     let mut out = String::new();
     let mut current = None;
-    for p in &cs.changes {
+    // Only a plan that rebuilds a table has parts to find.
+    let rebuilds = cs
+        .changes
+        .iter()
+        .any(|p| matches!(p.change, Change::Table(TableChange::RebuildTable { .. })));
+    for (at, p) in cs.changes.iter().enumerate() {
         let table = p.change.subject();
         if current.as_deref() != Some(table.as_str()) {
             out.push_str(&format!("\n  {}\n", Escaped(&table)));
@@ -1490,7 +1495,18 @@ fn changes_with_remedy(cs: &ChangeSet, remedy: Option<&str>) -> String {
         // Why the loose rule drops an own index, on its step's line
         // (DEC-1671.3).
         let loose: String = p.remarks.iter().filter_map(loose_clause).collect();
-        out.push_str(&format!("    {}{loose}{}\n", describe_planned(p), risks));
+        // A change a table rebuild performs writes nothing of its own, which a
+        // reader of the list could not tell from a statement.
+        let part = if rebuilds && pbps_sqlite::rebuild::head_of(&cs.changes, at).is_some() {
+            "  (done by the rebuild above)"
+        } else {
+            ""
+        };
+        out.push_str(&format!(
+            "    {}{part}{loose}{}\n",
+            describe_planned(p),
+            risks
+        ));
         for line in p
             .remarks
             .iter()
@@ -2285,9 +2301,12 @@ fn describe_step(c: &Change, revalidate: pbps_model::Revalidate) -> String {
             to = to.shown()
         ),
         Change::Table(TableChange::RebuildTable {
-            name, statistics, ..
+            name,
+            statistics,
+            max_rows,
+            ..
         }) => format!(
-            "~ rebuild table {name} (every row is copied{again})",
+            "~ rebuild table {name} (every row is copied, at most {max_rows} rows are allowed{again})",
             name = name.shown(),
             again = if *statistics {
                 ", and ANALYZE reads the table again for its statistics"
@@ -2886,6 +2905,68 @@ fn sequence_options(options: &pbps_model::SequenceOptions) -> String {
 
 #[cfg(test)]
 mod tests {
+    /// A table rebuild is listed with its cap, and what it performs is said to be
+    /// its own, so that a reader does not take those lines for statements.
+    /// Negative: a change of the same table that does not follow it, and the head
+    /// itself, carry no such note.
+    #[test]
+    fn a_rebuild_says_its_cap_and_marks_the_parts_it_performs() {
+        use pbps_model::{Change, ColumnChange, PlannedChange, StoredLayout, TableChange};
+        let table = TableName::new("main", "t");
+        let retype = |uid: &str| {
+            PlannedChange::new(Change::Column(ColumnChange::AlterColumnType {
+                uid: uid.parse().unwrap(),
+                column: table.column("a"),
+                from: "integer".parse().unwrap(),
+                to: "text".parse().unwrap(),
+                from_nullable: true,
+                to_nullable: true,
+                from_collation: None,
+                to_collation: None,
+                through_external_partitions: false,
+                using: None,
+            }))
+        };
+        let head = PlannedChange::new(Change::Table(TableChange::RebuildTable {
+            uid: "t_aaaaaa".parse().unwrap(),
+            name: table.clone(),
+            before: Box::default(),
+            after: Box::default(),
+            layout: Box::new(StoredLayout::default()),
+            statistics: false,
+            max_rows: 250_000,
+        }));
+        let other = PlannedChange::new(Change::Column(ColumnChange::DropColumn {
+            uid: "c_bbbbbb".parse().unwrap(),
+            column: TableName::new("main", "u").column("z"),
+        }));
+        let text = super::changes_with_remedy(
+            &ChangeSet {
+                changes: vec![head.clone(), retype("c_cccccc"), other],
+            },
+            None,
+        );
+        let lines: Vec<&str> = text.lines().filter(|l| l.contains("    ")).collect();
+        assert!(
+            lines[0].contains("at most 250000 rows are allowed"),
+            "{text}"
+        );
+        assert!(!lines[0].contains("done by the rebuild"), "{text}");
+        assert!(lines[1].contains("(done by the rebuild above)"), "{text}");
+        assert!(
+            lines[2].contains("drop column z") && !lines[2].contains("done by"),
+            "{text}"
+        );
+        // Alone, the same change is an ordinary line.
+        let alone = super::changes_with_remedy(
+            &ChangeSet {
+                changes: vec![retype("c_cccccc"), head],
+            },
+            None,
+        );
+        assert!(!alone.contains("done by the rebuild"), "{alone}");
+    }
+
     /// The put-back line says what the step does, from its strategy, and
     /// offers the skip only on routines still without it (#3383 review).
     #[test]
