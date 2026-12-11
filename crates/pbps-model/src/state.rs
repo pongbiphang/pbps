@@ -728,10 +728,11 @@ mod tests {
                 e,
                 format!(
                     "this is a version {older} state and this build of pbps reads version \
-                     {CURRENT_VERSION}. It was recorded by an older pbps. Only the pbps that \
-                     recorded it reads it. `pbps baseline --reason ...` records the database as \
-                     it stands, so that work goes on from a state this build reads; it does not \
-                     make this one readable, and a state file is taken again from the database."
+                     {CURRENT_VERSION}. It was recorded by an older pbps. Reading it takes a pbps \
+                     of the format it was recorded in. `pbps baseline --reason ...` records the \
+                     database as it stands, so that work goes on from a state this build reads; \
+                     it does not make this one readable, and a state file is taken again from \
+                     the database."
                 )
             );
         }

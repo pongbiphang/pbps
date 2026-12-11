@@ -128,9 +128,11 @@ impl ForeignBuild {
 ///
 /// One sentence for both, and it separates two things a shorter "re-record it"
 /// ran together: a new baseline is how the work goes on, and it reads nothing.
+/// What reads it is named by its format, not as the build that wrote it: any
+/// build of that format does, and saying otherwise rules a usable one out.
 /// `state show` of that entry, or `plan --base` of that file, is refused after
 /// it exactly as before.
-pub(crate) const RECORD_AGAIN: &str = "Only the pbps that recorded it reads it. `pbps baseline --reason ...` records the database \
+pub(crate) const RECORD_AGAIN: &str = "Reading it takes a pbps of the format it was recorded in. `pbps baseline --reason ...` records the database \
      as it stands, so that work goes on from a state this build reads; it does not make this one \
      readable, and a state file is taken again from the database.";
 
