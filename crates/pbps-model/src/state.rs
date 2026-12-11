@@ -451,9 +451,19 @@ impl StateSnapshot {
     ///
     /// The number is asked here as well as on reading (DEC-3406.1). Every later
     /// command refuses a row at another number, so a recorder that accepted one
-    /// would leave a newest entry that nothing reads.
+    /// would leave a newest entry that nothing reads. The fingerprint is asked
+    /// for the same reason: at this number `read_json` refuses a row that holds
+    /// another build's, or none. [`stamp`](Self::stamp) writes both, so only a
+    /// snapshot altered after it is refused here.
     pub fn check_recordable(&self) -> Result<(), String> {
         self.check_version()?;
+        // No reader's remedy: nothing was recorded, so there is nothing to
+        // record again.
+        crate::format::STATE
+            .check(self.version, self.format_fingerprint.as_deref())
+            .map_err(|e| {
+                format!("this state {e}. A row is recorded only as this build stamps it.")
+            })?;
         self.validate_data_work().map_err(|e| e.to_string())
     }
 
@@ -776,6 +786,41 @@ mod tests {
                     "{kind:?}: {why}"
                 );
             }
+        }
+    }
+
+    /// The fingerprint is the other half of what a reader asks at this number.
+    #[test]
+    fn a_snapshot_without_this_builds_fingerprint_is_not_recordable() {
+        let stamped = StateSnapshot::new(
+            StateKind::Apply,
+            "postgres",
+            Schema::default(),
+            IdsFile::default(),
+            "leon",
+        );
+        // Negative: as `new` stamped it, it is recordable and reads back.
+        assert_eq!(stamped.check_recordable(), Ok(()));
+        let row = serde_json::to_string(&stamped).unwrap();
+        assert!(StateSnapshot::read_json(&row).is_ok());
+
+        for (fingerprint, said) in [
+            (None, "no fingerprint recorded"),
+            (Some("ab".repeat(32)), "fingerprint abababababab"),
+        ] {
+            let mut altered = stamped.clone();
+            altered.format_fingerprint = fingerprint;
+            let why = altered.check_recordable().expect_err("not this build's");
+            assert!(
+                why.starts_with("this state was written by a different development build")
+                    && why.contains(said)
+                    && why.ends_with("A row is recorded only as this build stamps it.")
+                    && !why.contains("pbps baseline"),
+                "{why}"
+            );
+            // What the check spares: the same bytes are refused on reading.
+            let row = serde_json::to_string(&altered).unwrap();
+            assert!(StateSnapshot::read_json(&row).is_err());
         }
     }
 

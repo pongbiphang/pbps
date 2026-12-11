@@ -16616,9 +16616,31 @@ async fn a_row_from_another_development_build_is_refused_by_latest_and_still_lis
         .expect("record this build's row");
     let mut foreign = snapshot(pbps_model::StateKind::Apply, &schema, &ids);
     foreign.format_fingerprint = Some("ab".repeat(32));
-    pbps_mssql::state::record(&mut db.conn, &foreign)
+    // The recorder refuses the fingerprint and writes nothing (DEC-3406.1).
+    let refused = pbps_mssql::state::record(&mut db.conn, &foreign)
         .await
-        .expect("writing never checks the fingerprint");
+        .expect_err("another build's row is not recorded");
+    assert!(
+        matches!(refused, pbps_db::LedgerError::BadEntry { id: 0, .. }),
+        "{refused:?}"
+    );
+    let before = pbps_mssql::state::timeline(&mut db.conn, 10)
+        .await
+        .expect("timeline");
+    assert_eq!(before.len(), 1, "the refused row was not written");
+    // So the other build's row is made by hand: a row this build recorded,
+    // then given the other fingerprint. The projected number does not change.
+    let id = pbps_mssql::state::record(&mut db.conn, &ok)
+        .await
+        .expect("record the row to rewrite");
+    let foreign_json = serde_json::to_string(&foreign).expect("serialize");
+    db.conn
+        .execute_with(
+            "UPDATE dbo.__pbps_state SET state_json = @P1 WHERE id = @P2",
+            &[foreign_json.as_str().into(), id.into()],
+        )
+        .await
+        .expect("rewrite the row as another build would have written it");
 
     match pbps_mssql::state::latest(&mut db.conn).await {
         Err(pbps_db::LedgerError::BadEntry { message, .. }) => {
