@@ -231,7 +231,7 @@ fn type_files_differing_only_in_case_refuse_pull_before_any_project_write() {
             let message = stderr(&out);
             assert!(
                 message.contains("declaration file name(s) differ only in case")
-                    && message.contains("filesystem that ignores case would keep one of each")
+                    && message.contains("filesystem that ignores either would keep one of each")
                     && message.contains("app.mood.type.yml")
                     && message.contains("app.Mood.type.yml"),
                 "{message}"

@@ -1852,6 +1852,88 @@ What was **not** measured, and so is not claimed:
 - identity conflicts are not gone, only confined to where the YAML conflicts,
   and the same-name hole in 5.3 remains for `validate` to catch.
 
+### 5.6 Limits of the identity tree
+
+An identity file is named after its declaration's path (5.1), so the tree meets
+every file system the checkout lives on. A file-system case the writer does not
+handle is answered here, either by a refusal before any write or by a stated
+limit; it is not answered by a new rule in the writer (DEC-3448.1).
+
+Two paths are one name to pbps when their **portable key** is equal: the path
+in NFD, lower-cased, then in NFD again (canonical caseless matching, with
+lowercase in place of full case folding). Two paths with one key cannot both be
+kept by a file system that ignores case, one that normalises Unicode, or one
+that does both.
+
+**Refused before any write.** Each entry says which commands refuse it.
+`validate` reports those with a code, at the identity file or declaration it
+names; the codes are stable (DEC-2600.6).
+
+- `ids.name-too-long`: a declaration whose identity file name would pass 255
+  (bytes; UTF-16 code units on Windows). `<stem>.yml` mirrors to `<stem>.json`,
+  one unit longer. `plan` and every command that places an identity file stop
+  with the same words before writing anything (DEC-2817.2).
+- `ids.path-collision`: two declarations on one identity path (`a.yml` and
+  `a.yaml`), or an identity path that would also have to be the directory of
+  another. `plan` refuses both before writing anything.
+- `ids.case-collision`: two identity paths, declared or on disk, whose
+  spellings are equal under lowercase. `validate` reports it on every platform.
+  `plan` refuses it before writing anything only where the disk folds case (the
+  probe of DEC-2600.10); where case is significant it writes both files, and
+  `validate` goes on reporting the pair.
+- `ids.normalization-collision`: two identity paths with one portable key that
+  are not equal under lowercase, so they differ in Unicode normalisation (`é`
+  precomposed and `e` with a combining accent). It behaves exactly like
+  `ids.case-collision`: `validate` reports it everywhere, and `plan` on a disk
+  that keeps both spellings writes both files. A disk that would join them
+  cannot hold the two declarations either, so the pair is made on one that
+  keeps both. The message quotes each spelling with its combining marks
+  escaped, since the two print alike.
+- Declarations whose generated file names are one portable key: `pull`, `init`
+  from a database, and every other command that generates declarations refuse
+  them before writing the first one, naming each object and file. They have
+  no code: they are not findings of `validate`. Generated names percent-encode
+  every non-ASCII byte, so in practice only case reaches this.
+- A symbolic link inside the project on the way to the identity tree: `init`,
+  every command that plans a tree write, and `ids fmt` and `ids resolve` refuse
+  it, naming the link, before their first change on disk (DEC-2804.1). It has no
+  code; `validate` does not report it.
+
+**Stated limits.** Nothing refuses these; each says what the user sees.
+
+- **A file system whose name limit is below 255** (eCryptfs: 143 bytes). The
+  declarations already fit, since the checkout holds them, so only a name pbps
+  makes can pass that limit: a `.yml` declaration's identity file (one byte
+  longer), a dropped object's aside name (up to 240 bytes), and the names
+  `pull` generates (budget 240). pbps does not probe for the limit and does not
+  lower its budget for it. The command stops with the operating system's "File
+  name too long", naming the path. Of the identity write: a failure at the
+  first file it places leaves the tree as it was; one at a later file leaves
+  the files placed before it, and nothing it was to remove is removed, as after
+  a crash (below). The next `plan` finishes the write once the name is short
+  enough.
+- **A link placed between the check and the write.** Not caught: the write
+  follows it.
+- **Two pbps commands writing the tree of one checkout at once.** Each file is
+  whole and no command installs another's bytes (DEC-2820.1), but the later
+  rename wins and the tree may mix both writes. The next `validate` or `plan`
+  names what disagrees. The case probe's name carries the process id only; two
+  processes with one id in different pid namespaces can disturb each other's
+  probe, and the command then stops with an I/O error before writing anything.
+- **Folding is the portable key.** It is not NTFS's up-case table, APFS's own
+  rules, or full Unicode case folding (`ß` and `ss` are two names to pbps). A
+  pair that a file system joins and the key does not reaches the writer: where
+  the disk folds case the writer's own key is lowercase, and `same_file` asks
+  the file system before a removal, so a file just placed is never removed as
+  an old copy. Such a pair cannot be checked out side by side on that disk.
+  Compatibility forms (`ﬁ` and `fi`) are two names; no file system joins them.
+- **macOS is not run by CI.** Its behaviour (APFS ignores case and normalises
+  by default) is reasoned from the code and the Linux and Windows runs, not
+  tested.
+- **A crash between placing a moved file and removing the old one** leaves
+  both copies, never neither (5.1). The next read names the duplicate uid
+  (`ids.duplicate-uid`); the remedy is to delete the old file.
+
 ---
 
 ## 6. Expressing intent

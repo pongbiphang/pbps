@@ -1590,6 +1590,8 @@ maintainer chose the respelling.
 Not covered: two names that differ only in Unicode normalisation, which the key
 does not model, and macOS, which CI does not run.
 
+Amended by DEC-3448.1 (#3448): two names that differ only in Unicode normalisation are refused as `ids.normalization-collision`, and macOS is a limit stated in SPEC §5.6.
+
 <a id="dec-2817-1"></a>
 
 **DEC-2817.1. Names the identity write makes for itself are a fixed stem, a counter and a digest of the entry's name, a long dropped object's aside is hashed, only "not found" means absent, and a write that fails before its first placed file undoes everything.**
@@ -1681,6 +1683,8 @@ Pinned by the 251, 250 and `.yaml` cases in `pbps-model`, the unit-counting test
 under each platform, and the CLI test that plans a 250-byte stem and refuses a
 251-byte one.
 
+Amended by DEC-3448.1 (#3448): a file system with a lower name limit is a limit stated in SPEC §5.6; the budget is not lowered for it.
+
 <a id="dec-2804-1"></a>
 
 **DEC-2804.1. The identity tree is not written through a symbolic link that lies in the project; `init`, the plan of every tree write and `ids migrate`, `ids fmt` and `ids resolve` refuse it, and a link outside the project is followed.**
@@ -1748,6 +1752,8 @@ empty directory outside it).
   look at a verbatim prefix alone (`\\?\C:`), and `canonicalize` spells every
   path with one. The Windows job runs `init` and `pull` through this.
 
+Amended by DEC-3448.1 (#3448): a link placed between the check and the write is a limit stated in SPEC §5.6.
+
 <a id="dec-2820-1"></a>
 
 **DEC-2820.1. A transient name carries a random token, and a temp file is created exclusively, so two writers of one file never share a name.**
@@ -1791,6 +1797,8 @@ One rule, from #2820. It adds to DEC-2817.1; nothing there is withdrawn.
 - **Test seam.** Under `cfg(test)` the token is `0000000000000000` unless a test
   sets another, and a hook runs inside `unused_sibling` after a name is judged
   free and before the caller claims it. Production builds carry neither.
+
+Amended by DEC-3448.1 (#3448): two whole syncs at once and the case probe's name are limits stated in SPEC §5.6.
 
 <a id="dec-1818-1"></a>
 
@@ -2161,3 +2169,53 @@ intent claims no name. Columns and moves stay apart: they are scoped by a table
 and read the table renames just made. A new kind of object that carries an
 identity across a rename implements the trait; it does not get a fifth copy of
 the pass.
+
+<a id="dec-3448-1"></a>
+
+**DEC-3448.1. A file-system case the identity writer does not handle is answered by a refusal with a stable `ids.*` code or by a limit stated in SPEC §5.6, never by a new rule in the writer; two paths are one name under the portable key (#3448).**
+Identity files stay named after their declarations' paths: a uid-named file
+would make a pull request harder to read (`t_a9k2mq.json` for
+`sales/orders.json`) and would still have to be matched to its declaration, by
+the name inside it. In the week after the tree landed (#2724), seven issues
+each added one more rule to the writer (DEC-2600.10, DEC-2817.1, DEC-2817.2,
+DEC-2804.1, DEC-2820.1), and each still listed cases it did not cover. The
+class grows with every platform and every kind that gets a file.
+
+- **The rule.** A new case becomes one of two things. A refusal before any
+  write, under a stable `ids.*` code that `validate` reports, where the case
+  can be judged from the declarations and the tree alone. Otherwise a limit in
+  SPEC §5.6 that says what the user sees. `PathKey` and `plan_keyed` are not
+  extended for it.
+- **The portable key.** `ids_check::portable_key` is NFD, then lowercase, then
+  NFD: canonical caseless matching with lowercase in place of full case
+  folding. Two paths with one key cannot both exist on some file system pbps
+  supports. `ids_check`'s collision check groups by it, and so does
+  `declaration_file::refuse_folded_paths`, so a name pbps generates is never one
+  `validate` then refuses.
+- **`ids.normalization-collision`.** Two case classes (spellings equal under
+  lowercase) with one portable key. `ids.case-collision` is decided exactly as
+  before, over the classes; the new code only joins them, so a pair is never
+  told as both, and three spellings can give one of each. It behaves exactly
+  like `ids.case-collision`: `validate` reports it on every platform, and `plan` does not judge it, so on a disk that
+  keeps both spellings it writes both files. The message quotes each spelling
+  with `Debug`, which escapes a combining mark, because the two print alike.
+- **Why lowercase and not full case folding.** Lowercase is what the writer's
+  key and the earlier check already use, so `ids.case-collision` keeps its
+  exact meaning and no project that `validate` accepts today is refused for
+  case. A pair only full folding joins (`ß`, `ss`) is a stated limit.
+- **Why canonical and not compatibility equivalence.** No file system treats
+  `ﬁ` as `fi`; refusing it would refuse a project every file system holds.
+- **Why no probe.** A probe answers for the disk it runs on, while the tree is
+  committed and checked out elsewhere; the key answers for every checkout. A
+  probe for the name limit or for normalisation would also be another writer
+  rule of the kind this entry stops (DEC-2817.2 already declined the first).
+- **Stated, not refused.** A name limit below 255 (eCryptfs), a link placed
+  between the check and the write, two whole syncs at once and the case
+  probe's name, folding tables other than the key, and macOS, which CI does not
+  run. `pull`'s name budget is not lowered for eCryptfs.
+
+Pinned by the `ids_check` tests (an NFC/NFD pair and one that also differs in
+case give the new code; `é`/`e` and `ﬁ`/`fi` give nothing; a case-only pair
+gives only `ids.case-collision`), the `portable_key` unit test, the
+`refuse_folded_paths` test, and the CLI test that `validate` refuses the pair
+and, on Linux, `plan` writes both files.

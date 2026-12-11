@@ -1274,3 +1274,43 @@ fn a_link_outside_the_project_on_the_way_to_a_relative_ids_dir_is_followed() {
     );
     assert_eq!(std::fs::read_dir(&outside).unwrap().count(), 0);
 }
+
+// ------------------------------------------ spellings one file system joins ---
+
+/// `dbo/é.yml` precomposed (NFC) and decomposed (NFD): two files on Linux, one
+/// on a file system that normalises names. `validate` refuses the pair as it
+/// refuses a case pair; `plan` on a disk that keeps both writes both, exactly
+/// as it does for a case pair where case is significant (SPEC 5.6).
+#[test]
+fn validate_refuses_two_declarations_that_differ_only_in_unicode_normalisation() {
+    let p = Project::new();
+    p.write("pbps.yml", "dialect: postgres\n");
+    let table = |name: &str| format!("table: dbo.{name}\ncolumns:\n  id: {{type: int}}\n");
+    p.write("schema/dbo/\u{e9}.yml", &table("a"));
+    p.write("schema/dbo/e\u{301}.yml", &table("b"));
+    let json = p.pbps(&["validate", "--format", "json"]);
+    assert_refused(&json, "ids.normalization-collision");
+    assert!(
+        !text(&json).contains("ids.case-collision"),
+        "{}",
+        text(&json)
+    );
+    assert_refused(&p.pbps(&["validate"]), "differ in Unicode normalisation");
+    #[cfg(target_os = "linux")]
+    {
+        assert_ok(&p.pbps(&["plan", "--no-dev"]));
+        assert!(p.has(".pbps/ids/dbo/\u{e9}.json") && p.has(".pbps/ids/dbo/e\u{301}.json"));
+        assert_refused(
+            &p.pbps(&["validate", "--format", "json"]),
+            "ids.normalization-collision",
+        );
+    }
+
+    // Negative: a different letter is a different file everywhere.
+    let p = Project::new();
+    p.write("pbps.yml", "dialect: postgres\n");
+    p.write("schema/dbo/\u{e9}.yml", &table("a"));
+    p.write("schema/dbo/e.yml", &table("b"));
+    let out = p.pbps(&["validate", "--format", "json"]);
+    assert!(!text(&out).contains("collision"), "{}", text(&out));
+}

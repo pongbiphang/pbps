@@ -394,8 +394,8 @@ pub fn paths_of(
     Ok(out)
 }
 
-/// Refuses two declarations whose files differ only in case, before either
-/// is written.
+/// Refuses two declarations whose files differ only in case or Unicode
+/// normalisation, before either is written.
 ///
 /// A case-sensitive database holds `Reader` beside `reader`, and their
 /// encoded filenames differ only in case; on a case-insensitive filesystem
@@ -404,13 +404,15 @@ pub fn paths_of(
 /// encoding cannot fix this by itself: a declaration is written into git and
 /// has to resolve to the same file on every platform that checks the
 /// repository out, so the refusal is unconditional rather than a property of
-/// the filesystem underneath (DECISIONS 135).
+/// the filesystem underneath (DECISIONS 135). The key is the identity tree's
+/// own ([`pbps_model::ids_check::portable_key`]), so a name that `pull` writes is
+/// never one `validate` then refuses (DEC-3448.1).
 pub fn refuse_folded_paths(paths: &[(String, PathBuf)]) -> anyhow::Result<()> {
     let mut by_folded: std::collections::BTreeMap<String, Vec<(&str, &Path)>> =
         std::collections::BTreeMap::new();
     for (label, path) in paths {
         by_folded
-            .entry(path.to_string_lossy().to_lowercase())
+            .entry(pbps_model::ids_check::portable_key(&path.to_string_lossy()))
             .or_default()
             .push((label, path));
     }
@@ -428,8 +430,8 @@ pub fn refuse_folded_paths(paths: &[(String, PathBuf)]) -> anyhow::Result<()> {
         .collect();
     if !clashing.is_empty() {
         bail!(
-            "{} declaration file name(s) differ only in case, and a filesystem that \
-             ignores case would keep one of each:\n  {}\n\
+            "{} declaration file name(s) differ only in case or Unicode normalisation, \
+             and a filesystem that ignores either would keep one of each:\n  {}\n\
              Rename one side in the database, or declare only one of them.",
             clashing.len(),
             clashing.join("\n  ")
@@ -508,6 +510,31 @@ mod tests {
             .roles
             .insert("reader".to_owned().into(), pbps_model::Role::default());
         refuse_folded_paths(&paths_of(dir, &plain).unwrap()).expect("no collision");
+    }
+
+    /// The key is the identity tree's, so two files that only a normalising
+    /// filesystem joins are refused like a case pair. `pull` percent-encodes
+    /// every non-ASCII byte of a name, so its own names never meet this; the
+    /// directory they sit in is the user's, and the function is given paths.
+    #[test]
+    fn two_files_differing_only_in_unicode_normalisation_are_refused() {
+        let pair = |a: &str, b: &str| {
+            [a, b].map(|stem| {
+                (
+                    stem.to_owned(),
+                    Path::new("schema").join(format!("{stem}.yml")),
+                )
+            })
+        };
+        let err = refuse_folded_paths(&pair("\u{e9}", "e\u{301}"))
+            .unwrap_err()
+            .to_string();
+        assert!(
+            err.contains("1 declaration file name(s) differ only in case or Unicode normalisation"),
+            "{err}"
+        );
+        // A different letter is a different file everywhere.
+        refuse_folded_paths(&pair("\u{e9}", "e")).expect("no collision");
     }
 
     /// `app_reader.role` is a legal table name whose file used to be the

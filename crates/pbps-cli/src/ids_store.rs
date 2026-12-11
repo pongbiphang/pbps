@@ -176,9 +176,9 @@ fn refused(detail: String) -> anyhow::Error {
 /// are one file, and a comparison that calls them two loses one of them.
 /// Where case is significant the key is the path itself.
 ///
-/// Folding is lower-casing, which is not every filesystem's table (NTFS has its
-/// own up-case table, APFS also normalises Unicode); `same_file` at removal time
-/// still asks the filesystem about aliases this key does not model.
+/// Folding is lower-casing. What this key does not model is not answered here:
+/// it is refused before any write or stated as a limit in SPEC 5.6 (DEC-3448.1);
+/// `same_file` at removal time still asks the filesystem about aliases.
 #[derive(Clone, Copy, Debug, Default, PartialEq, Eq)]
 pub(crate) struct PathKey {
     fold: bool,
