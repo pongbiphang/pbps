@@ -950,7 +950,18 @@ mod module_edit_tests {
             ["plan.module-dependents-unread"]
         );
         assert!(skipped[0].to_string().contains("changed in place"));
-        // Negative: a plan that changes no module has nothing unread.
+        // Negatives: a plan that changes no module, or only a procedure no
+        // DEFAULT or CHECK can call, has nothing unread (ready review 9).
         assert!(offline(Vec::new()).is_empty());
+        let procedure = pbps_model::PlannedChange::new(Change::Module(ModuleChange::AlterModule {
+            id: "app.p".parse().unwrap(),
+            module: Box::new(Module {
+                kind: ModuleKind::Procedure,
+                definition: "AS SELECT 1".into(),
+                description: None,
+                options: Default::default(),
+            }),
+        }));
+        assert!(offline(vec![procedure]).is_empty());
     }
 }

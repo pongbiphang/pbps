@@ -602,11 +602,17 @@ fn scheduled<S: crate::order::RouteState<D>, D: Dialect + ?Sized>(
                 .settle(cs.clone())
                 .map_err(|why| Refusal(why.describe(&cs)))?
                 .changes;
-        } else if !dropped_modules(&cs).is_empty() {
-            // Offline, the holders of a module this plan drops or changes in
-            // place are unread, and a connected plan may take some off and
+        } else if dropped_modules(&cs)
+            .iter()
+            .any(|(_, kind)| *kind == pbps_model::ModuleKind::Function)
+        {
+            // Offline, the holders of a function this plan drops or changes
+            // in place are unread, and a connected plan may take some off and
             // put them back: say so, as the rebuild branch does (#3410
-            // review). Unread is not "none".
+            // review). Unread is not "none". Only a function can be held
+            // here (a DEFAULT or CHECK calls it), and only functions are
+            // what the connected read asks about, so a procedure, view or
+            // trigger edit has nothing unread.
             skipped.push(Skipped::Weave);
         }
     }
