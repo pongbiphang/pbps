@@ -228,6 +228,10 @@ impl Engine for PostgresEngine {
         Some(crate::emit::demands::demands(change))
     }
 
+    fn spell_demand(&self, demand: &pbps_db::doctor::Demand) -> Option<(String, String)> {
+        Some(crate::doctor::spell_demand(demand))
+    }
+
     fn plan_rights<'a>(
         &'a self,
         conn: &'a mut Conn,

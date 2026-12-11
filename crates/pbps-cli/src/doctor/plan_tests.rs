@@ -337,3 +337,33 @@ fn a_statement_is_named_by_its_own_line_not_its_session_settings() {
     assert_eq!(head("\n  SET lock_timeout = 0;\n"), "SET lock_timeout = 0;");
     assert_eq!(head(""), "");
 }
+
+/// The note for a right an earlier creation meets reads like every other
+/// finding, in the engine's spelling, and never as the Rust value.
+#[test]
+fn a_right_held_by_creation_is_named_in_the_engines_spelling() {
+    let walk = walked(&[create("app.t"), set_default("app.t")]);
+    let heads = vec!["CREATE TABLE".into(), "ALTER TABLE".into()];
+    let plan = Plan { heads, walk };
+    let postgres = crate::engine::of(pbps_db::Driver::Postgres);
+    let notes = held_by_creation(&plan, postgres, "dev");
+    let ownership = notes.iter().find(|n| {
+        n.message
+            .contains("OWNERSHIP on TABLE \"app\".\"t\" is held")
+    });
+    let ownership = ownership.unwrap_or_else(|| panic!("{notes:?}"));
+    assert!(ownership.message.contains("statement 2 of 2: ALTER TABLE"));
+    // Negative: no note carries a Rust type name or a `Debug` shape.
+    for note in &notes {
+        assert_eq!(note.id, "permission.held-by-creation");
+        for debug in ["Relation(", "ObjectName", "Ownership", "{ schema"] {
+            assert!(!note.message.contains(debug), "{}", note.message);
+        }
+    }
+    // Negative: an engine that states no demands names no right at all.
+    let sqlite = crate::engine::of(pbps_db::Driver::Sqlite);
+    for note in held_by_creation(&plan, sqlite, "dev") {
+        assert!(!note.message.contains("Relation("), "{}", note.message);
+        assert!(note.message.contains("a right is held"), "{}", note.message);
+    }
+}

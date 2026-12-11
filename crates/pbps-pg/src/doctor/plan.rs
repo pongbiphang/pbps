@@ -84,6 +84,38 @@ async fn ledger_gaps(conn: &mut Conn) -> Result<Vec<pbps_db::doctor::PermissionG
     Ok(gaps.collect())
 }
 
+/// A demand as the answers spell it, for one never asked: a right an
+/// earlier creation in the plan meets (`permission.held-by-creation`).
+pub fn spell_demand(demand: &pbps_db::doctor::Demand) -> (String, String) {
+    (reported(&demand.right), spell(&demand.on))
+}
+
+/// A right as the findings name it. Ownership is no privilege, and no
+/// `GRANT` gives it; an install's right depends on trust, which only an
+/// asked install learns.
+fn reported(right: &Right) -> String {
+    match right {
+        Right::Privilege(word) => (*word).to_owned(),
+        Right::Ownership => OWNERSHIP.to_owned(),
+        Right::Drop => format!("{OWNERSHIP} (of it or of its schema)"),
+        Right::GrantOption(p) => format!("{} WITH GRANT OPTION", grant_word(*p)),
+        Right::Revoke(role, p) => {
+            let (word, role) = (grant_word(*p), spelled(role.raw()));
+            format!("the authority to revoke {word} from {role}")
+        }
+        Right::Install(_) => "CREATE on the database, or SUPERUSER".to_owned(),
+    }
+}
+
+/// The word a `GRANT` of `p` spends: the sequences of `serial-sequences`
+/// are granted `USAGE`.
+fn grant_word(p: Permission) -> &'static str {
+    if p == Permission::SerialSequences {
+        return "USAGE";
+    }
+    crate::emit::permission_sql(p).unwrap_or(p.as_str())
+}
+
 /// The securable as this engine's `GRANT` names it.
 fn spell(on: &On) -> String {
     let two = |o: &ObjectName| format!("{}.{}", spelled(&o.schema), spelled(&o.name));
@@ -116,13 +148,12 @@ async fn catalog_answers(
     }
     let (mut cells, mut shown) = (Vec::new(), Vec::new());
     for (i, demand) in asked {
-        // The word the question asks by, and the one the answer reports:
-        // ownership is no privilege, and no `GRANT` gives it.
-        let (word, reported) = match &demand.right {
-            Right::Privilege(word) => (*word, (*word).to_owned()),
-            Right::Ownership => ("OWNERSHIP", OWNERSHIP.to_owned()),
-            Right::Drop => ("DROP", format!("{OWNERSHIP} (of it or of its schema)")),
-            Right::Install(_) => ("INSTALL", String::new()),
+        // The word the question asks by; the answer reports `reported`.
+        let word = match &demand.right {
+            Right::Privilege(word) => *word,
+            Right::Ownership => "OWNERSHIP",
+            Right::Drop => "DROP",
+            Right::Install(_) => "INSTALL",
             Right::GrantOption(_) | Right::Revoke(..) => {
                 let bug = "a grant demand reached the catalog question";
                 return Err(DbError::BadRow(bug.into()));
@@ -137,7 +168,7 @@ async fn catalog_answers(
         cells.push(i.to_string());
         cells.extend([kind.to_owned(), schema, name, detail]);
         cells.push(word.to_owned());
-        shown.push(reported);
+        shown.push(reported(&demand.right));
     }
     let params: Vec<Param<'_>> = cells.iter().map(|c| Param::Str(c)).collect();
     let question = catalog_question(asked.len());

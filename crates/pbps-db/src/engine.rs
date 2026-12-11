@@ -345,6 +345,13 @@ pub trait Engine: Send + Sync {
         None
     }
 
+    /// A demand spelled `(right, securable)` as this engine's answers spell
+    /// them, for one never asked: a right an earlier creation in the plan
+    /// meets. Default: `None`, for an engine that states no demands.
+    fn spell_demand(&self, _demand: &crate::doctor::Demand) -> Option<(String, String)> {
+        None
+    }
+
     /// Whether the connected account holds each asked demand, and what every
     /// apply needs besides (DEC-3443.1). Required knowledge; default: not
     /// answered.

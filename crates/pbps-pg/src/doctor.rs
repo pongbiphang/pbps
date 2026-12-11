@@ -62,7 +62,7 @@ mod referenced;
 
 pub use partitions::partition_runway;
 pub use pbps_db::doctor::Ask;
-pub use plan::plan_rights;
+pub use plan::{plan_rights, spell_demand};
 
 /// Where a permission has to be held for a deployment to succeed.
 ///

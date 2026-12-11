@@ -225,6 +225,7 @@ pub fn cmd_doctor_plan(
         })
         .collect();
     findings.extend(findings_of(&plan, &rights.answers, &label, subject));
+    findings.extend(held_by_creation(&plan, engine, &label));
     let report = output::Report::<()>::plain(COMMAND, findings);
     if json {
         return report.emit_json();
@@ -283,14 +284,29 @@ fn findings_of(
             ),
         });
     }
-    for (demand, at) in &plan.walk.by_creation {
-        let (right, on, why) = (&demand.right, &demand.on, spender(plan, Some(*at), 0));
-        let message = format!(
-            "{label}: {right:?} on {on:?} is held because an earlier statement creates it — {why}"
-        );
-        out.push(Finding::note("permission.held-by-creation", message));
-    }
     out
+}
+
+/// One note per right an earlier creation in the plan meets, spelled as the
+/// engine spells its answers, never as the Rust value.
+fn held_by_creation(
+    plan: &Plan,
+    engine: &dyn pbps_db::engine::Engine,
+    label: &str,
+) -> Vec<Finding> {
+    let note = |(demand, at): &(Demand, usize)| {
+        let why = spender(plan, Some(*at), 0);
+        let message = match engine.spell_demand(demand) {
+            Some((right, on)) => format!(
+                "{label}: {right} on {on} is held because an earlier statement creates it — {why}"
+            ),
+            None => format!(
+                "{label}: a right is held because an earlier statement creates its securable — {why}"
+            ),
+        };
+        Finding::note("permission.held-by-creation", message)
+    };
+    plan.walk.by_creation.iter().map(note).collect()
 }
 
 fn spender(plan: &Plan, first: Spender, more: usize) -> String {
