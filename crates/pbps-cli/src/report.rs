@@ -2961,9 +2961,16 @@ mod tests {
             column: TableName::new("main", "u").column("z"),
         }));
         // The engine's answer is `Dialect::rebuild_head_of`, tested where the
-        // engine is; here the list says what it is told: the second change is
-        // a part of the first.
-        let marked = |cs: &ChangeSet| super::changes_with_remedy(cs, None, &|at| at == 1);
+        // engine is; here the list says what it is told: a column change after
+        // a table change is its part.
+        let marked = |cs: &ChangeSet| {
+            super::changes_with_remedy(cs, None, &|at| {
+                at > 0
+                    && matches!(cs.changes[0].change, Change::Table(_))
+                    && matches!(cs.changes[at].change, Change::Column(_))
+                    && cs.changes[at].change.table() == cs.changes[0].change.table()
+            })
+        };
         let text = marked(&ChangeSet {
             changes: vec![head.clone(), retype("c_cccccc"), other],
         });
