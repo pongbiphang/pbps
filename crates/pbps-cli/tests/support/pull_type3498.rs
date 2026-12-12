@@ -483,16 +483,18 @@ fn a_recorded_table_left_out_for_an_unmanaged_extension_is_restored_by_managing_
     assert_eq!(code(&out), 0, "{}", said(&out));
 }
 
-/// A table an adoption pass leaves out takes the foreign keys that point at it (#3498
-/// round 6): the child is written without the key and the omission is named in the words the
-/// reader uses for its own; the project that was written loads and passes `validate` (the key
-/// would name a table the declarations do not hold, which an empty database cannot be built
-/// from); pulled again it is the same project, and adopted it plans nothing. The same for a
-/// table left out for an unmanaged extension's type. **Negative**: a key to a table that stays
-/// is kept, and nothing is said of it.
+/// A table an adoption pass leaves out leaves the foreign keys that point at it where the
+/// database holds them (#3498 rounds 6 and 7, DEC-3498.3): the pull is an adoption decision
+/// of its own, and `baseline` and `plan` read the catalog again, so a key taken out of the
+/// child here would be recorded by the baseline and dropped by the next plan. So the child is
+/// written WITH the key, and the pull names it (one warning, the key and the left-out table,
+/// no recreation text); the project loads and passes `validate`, adopted it plans NOTHING (no
+/// drop and no add of the key), and pulled again it is the same project, no identity minted.
+/// For a refused domain and for an unmanaged extension's type. **Negative**: a key to a table
+/// that stays is not mentioned.
 #[test]
 #[ignore = "needs a live PostgreSQL; set PBPS_TEST_PG_DB (see scripts/live-tests-pg.sh)"]
-fn a_foreign_key_to_a_table_that_is_left_out_goes_with_it_and_is_named() {
+fn a_foreign_key_to_a_table_that_is_left_out_is_kept_and_named() {
     let server = server();
     for (label, parent_column, setup) in [
         (
@@ -526,25 +528,51 @@ fn a_foreign_key_to_a_table_that_is_left_out_goes_with_it_and_is_named() {
             text.contains("table `app.p` was left out")
                 && text.contains(
                     "foreign key `c_pid_fkey` on `app.c` references the table `app.p`, which \
-                     this pull left out, so it is left out too"
+                     this pull left out. The key is kept as the database holds it"
                 )
-                && text.contains("`FOREIGN KEY (pid) REFERENCES app.p(id)`"),
+                && !text.contains("The key was"),
             "{label}: {text}"
         );
         assert!(!text.contains("c_keep_kid_fkey"), "{label}: {text}");
-        let child = std::fs::read_to_string(d.dir.join("schema").join("app.c.yml")).unwrap();
-        assert!(!child.contains("foreign_keys"), "{label}: {child}");
-        let kept = std::fs::read_to_string(d.dir.join("schema").join("app.c_keep.yml")).unwrap();
+        let schema = d.dir.join("schema");
+        let child = std::fs::read_to_string(schema.join("app.c.yml")).unwrap();
+        assert!(child.contains("references: app.p(id)"), "{label}: {child}");
+        let kept = std::fs::read_to_string(schema.join("app.c_keep.yml")).unwrap();
         assert!(kept.contains("references: app.keep(id)"), "{label}: {kept}");
         let valid = d.run(&["validate"]);
         assert_eq!(code(&valid), 0, "{label}: {}", said(&valid));
-        // Pulled again, the same project.
+        // Adopted, it plans nothing: the key is neither dropped nor added.
         d.commit();
+        succeeds(d.run(&["baseline", "--db", connection, "--reason", "adopt"]));
+        let plan = d.run(&["plan", "--db", connection]);
+        assert_eq!(code(&plan), 0, "{label}: {}", said(&plan));
+        assert!(
+            stdout(&plan).contains("No changes"),
+            "{label}: {}",
+            said(&plan)
+        );
+        assert!(
+            !said(&plan).contains("foreign key"),
+            "{label}: {}",
+            said(&plan)
+        );
+        // Pulled again, the same project.
         let again = succeeds(d.run(&["pull", "--force", "--db", connection]));
         assert!(
             said(&again).contains("minted 0 new identities"),
             "{label}: {}",
             said(&again)
+        );
+        let status = std::process::Command::new("git")
+            .arg("-C")
+            .arg(&d.dir)
+            .args(["status", "--porcelain"])
+            .output()
+            .unwrap();
+        assert!(
+            status.stdout.is_empty(),
+            "{label}: {}",
+            String::from_utf8_lossy(&status.stdout)
         );
     }
 }
