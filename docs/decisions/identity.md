@@ -2339,15 +2339,30 @@ that cannot be planned (two declarations that map to one identity path) is a ref
 with its own text, then the commands of 6.4, not an error that leaves `plan`: nothing
 is written at that point.
 
-A table's new name is also asked of every relation that shares the tables' namespace,
-not only of views and routines: `pbps_dialect::relation_holding_name` answers it from
-the claims `validate` itself builds (`check_module_names`, `check_index_names`), so the
-rename refuses what `validate` would then refuse, and names what holds the name (its
-kind and where it is declared). A trigger SQL Server keeps beside tables, an index or
-key on PostgreSQL and SQLite, and a standalone PostgreSQL sequence are in it; SQL
-Server's indexes (their own namespace) are not, and its sequences are refused
-altogether. A PostgreSQL enum or domain that takes a table's name is not asked here,
-because `validate` itself does not know that collision.
+A table's new name is asked of every refusal `validate` makes about two things holding
+one name where tables keep theirs, not of a list the rename keeps itself. Three rounds of
+review each found one more kind the rename did not ask (a SQL Server trigger, an index or a
+standalone sequence, a serial column's named sequence), so the class is closed rather
+than the arm added: `pbps_dialect::name_collisions` is the one list of those passes
+(module names, history names, index and relation names with the names the engine
+generates, constraint names), `validate` calls it, and `collision_a_table_rename_makes`
+runs it on the schema as it will stand and refuses a collision the project did not
+already have (its text compared with the old name read as the new one, so a collision
+the rename did not make is not charged to it). It sees both directions: what holds the
+name the table takes, and what the table's own derived names (the index behind an
+unnamed key, a serial's sequence) would then meet. The refusal is `validate`'s own
+sentence, so it names both holders. A new pass is added to that one list or it is in
+neither place. Not in it, and so not refused by the rename: a name `validate` refuses
+for what it is rather than for what holds it (a SQLite ledger name, a reserved prefix), a
+partition series that would name a partition so (PostgreSQL), and a PostgreSQL enum or
+domain named like the table, which `validate` itself does not know; the rename writes and
+lists those as DEC-3325.4 decides.
+
+Under `--format json` the plan that carried an answered rename prints nothing and
+restarts. What the carry left for the user to edit (a consumer contract that still names
+the old column, an expression left alone) is passed to the restarted plan as a parameter
+of the restart and put first in its report, so the consumer sees it where the human sees
+it printed; a rename that leaves nothing adds nothing.
 
 <a id="dec-3325-8"></a>
 

@@ -131,6 +131,11 @@ pub(crate) struct Report {
 }
 
 impl Report {
+    /// What the walk left for the user to edit, for a caller that cannot print it.
+    pub(crate) fn into_left(self) -> Vec<output::Finding> {
+        self.left
+    }
+
     pub(crate) fn print_changes(&self) {
         for line in &self.changes {
             println!("{line}");

@@ -538,7 +538,7 @@ fn a_name_taken_by_a_view_is_refused_as_existing() {
         refused(
             &p,
             &["rename-table", &format!("{s}.parent"), &format!("{s}.v")],
-            &format!("`{s}.v` is already the name of the view `{s}.v`"),
+            &format!("`{s}.v` is declared both as a table and as a view"),
         );
     }
 }
@@ -2662,7 +2662,7 @@ fn a_name_a_trigger_holds_is_refused_only_where_the_engine_keeps_it_beside_table
             refused(
                 &with_trigger(),
                 &args,
-                &format!("`{s}.audit` is already the name of the trigger `{s}.child.audit`"),
+                &format!("`{s}.audit` is declared both as a table and as a trigger"),
             );
         } else {
             let said = with_trigger().ok(&args);
@@ -2737,7 +2737,7 @@ fn a_name_an_index_holds_is_refused_only_where_the_engine_keeps_it_beside_tables
             refused(
                 &p,
                 &args,
-                &format!("`{s}.x` is already the name of the index `{s}.child.x`"),
+                &format!("index `{s}.child.x` are both named `{s}.x`"),
             );
         }
     }
@@ -2755,9 +2755,135 @@ fn a_name_a_sequence_holds_is_refused_on_postgresql() {
         refused(
             &p,
             &["rename-table", &format!("{s}.parent"), &format!("{s}.x")],
-            &format!("`{s}.x` is already the name of the sequence `{s}.x`"),
+            &format!("sequence `{s}.x` are both named `{s}.x`"),
         );
         // Negative: a name nothing holds is renamed.
         p.ok(&["rename-table", &format!("{s}.parent"), &format!("{s}.free")]);
     }
+}
+
+/// A serial column's named sequence is a relation of its schema (PostgreSQL), checked by
+/// `validate` in a pass of its own; the rename asks every pass `validate` runs, so a table
+/// cannot be renamed onto it.
+#[test]
+fn a_name_a_serial_columns_named_sequence_holds_is_refused() {
+    let engine = POSTGRES;
+    let s = engine.schema;
+    let p = Project::standard(engine);
+    p.write(
+        "t.yml",
+        &format!(
+            "table: {s}.t\ncolumns:\n  id: {{type: serial, nullable: false, sequence: \
+             {{name: reserved_seq}}}}\nprimary_key: [id]\n"
+        ),
+    );
+    p.ok(&["fmt"]);
+    refused(
+        &p,
+        &[
+            "rename-table",
+            &format!("{s}.parent"),
+            &format!("{s}.reserved_seq"),
+        ],
+        "the sequence of `serial` column `app.t.id` are both named `app.reserved_seq`",
+    );
+    // Negative: an unnamed serial's default sequence name is not a claim `validate` makes.
+    p.ok(&[
+        "rename-table",
+        &format!("{s}.parent"),
+        &format!("{s}.t_id_seq"),
+    ]);
+}
+
+/// A name `validate` refuses because of what the engine itself makes for a table: the
+/// index behind an unnamed key. Asked of the table renamed (its new derived names meet
+/// a table that exists) and of the name it takes (it meets another table's).
+#[test]
+fn a_rename_onto_or_into_a_name_an_unnamed_keys_index_makes_is_refused() {
+    let engine = POSTGRES;
+    let s = engine.schema;
+    let p = Project::standard(engine);
+    refused(
+        &p,
+        &[
+            "rename-table",
+            &format!("{s}.parent"),
+            &format!("{s}.child_pkey"),
+        ],
+        "are both named `app.child_pkey`",
+    );
+    // The reverse: `u`'s own unnamed key would make `u_pkey`, which a table holds.
+    p.write(
+        "w.yml",
+        &format!("table: {s}.u_pkey\ncolumns:\n  id: {{type: integer, nullable: false}}\nprimary_key: [id]\n"),
+    );
+    p.ok(&["fmt"]);
+    refused(
+        &p,
+        &["rename-table", &format!("{s}.parent"), &format!("{s}.u")],
+        "are both named `app.u_pkey`",
+    );
+    // Negative: a name nothing derived holds is renamed.
+    p.ok(&["rename-table", &format!("{s}.parent"), &format!("{s}.free")]);
+}
+
+/// SQL Server keeps every constraint in the namespace tables are in; PostgreSQL and SQLite
+/// keep a foreign key's name to its table, so the same name is allowed there.
+#[test]
+fn a_name_a_constraint_holds_is_refused_only_where_constraints_share_the_tables_namespace() {
+    for engine in ENGINES {
+        let s = engine.schema;
+        for name in ["fk_child", "uq_parent"] {
+            let p = Project::standard(engine);
+            let args = [
+                "rename-table",
+                &format!("{s}.parent"),
+                &format!("{s}.{name}"),
+            ];
+            // A unique constraint's index is a relation on PostgreSQL too.
+            let refuses =
+                engine.dialect == "mssql" || (engine.dialect == "postgres" && name == "uq_parent");
+            if refuses {
+                refused(&p, &args, &format!("are both named `{s}.{name}`"));
+            } else {
+                p.ok(&args);
+            }
+        }
+    }
+}
+
+/// A collision the project already had is not charged to the rename: an index of the
+/// table that shares a view's name is `validate`'s to report, before and after, and a
+/// rename that does not change it goes through. (The text of that collision names the
+/// table, and the table has a new name after the rename.)
+#[test]
+fn a_collision_the_project_already_had_does_not_refuse_a_rename_that_did_not_make_it() {
+    let engine = POSTGRES;
+    let s = engine.schema;
+    let p = Project::standard(engine);
+    p.edit(
+        "parent.yml",
+        "indexes:\n  ix_parent:",
+        "indexes:\n  v:\n    columns: [code]\n  ix_parent:",
+    );
+    p.ok(&["fmt"]);
+    let said = p.ok(&["rename-table", &format!("{s}.parent"), &format!("{s}.free")]);
+    assert!(said.contains("`validate` still reports"), "{said}");
+    // Negative: the same project, renamed onto a name that adds one, is refused.
+    let q = Project::standard(engine);
+    q.edit(
+        "parent.yml",
+        "indexes:\n  ix_parent:",
+        "indexes:\n  v:\n    columns: [code]\n  ix_parent:",
+    );
+    q.ok(&["fmt"]);
+    refused(
+        &q,
+        &[
+            "rename-table",
+            &format!("{s}.parent"),
+            &format!("{s}.child_pkey"),
+        ],
+        "are both named `app.child_pkey`",
+    );
 }

@@ -4412,6 +4412,64 @@ pub trait Dialect {
     }
 }
 
+/// The name a module holds in the namespace its schema's tables are in, where the
+/// engine keeps the two together (`Dialect::shares_namespace_with_tables`), and
+/// `None` where it does not. The one place that says so, for the check below and for
+/// a command that must not hand a table a name such a module holds (`rename-table`).
+pub fn name_shared_with_tables(
+    dialect: &(impl Dialect + ?Sized),
+    id: &ModuleId,
+    module: &Module,
+) -> Option<ObjectName> {
+    dialect
+        .shares_namespace_with_tables(module.kind)
+        .then(|| id.object_name())
+}
+
+/// Every refusal `validate` makes because two things hold one name in the namespace
+/// tables share with other relations: a module and a table, a history table and what
+/// holds its name, an index, a key, a sequence (declared or a serial column's own) or an
+/// engine-generated name and a table, and a constraint and a table where the engine
+/// keeps them together. The one place that lists these passes, so `validate` and a
+/// command that must not hand a table a name `validate` would refuse (`rename-table`)
+/// ask the same questions, and a new pass is added here or is in neither.
+pub fn name_collisions(
+    schema: &Schema,
+    dialect: &(impl Dialect + ?Sized),
+    conflicts: &pbps_model::diagnostic::SourceConflicts,
+) -> Vec<String> {
+    let mut problems = check_module_names(schema, dialect);
+    problems.extend(check_history_names(schema, dialect));
+    problems.extend(check_index_names_with_sources(schema, dialect, conflicts));
+    problems.extend(check_constraint_names(schema, dialect));
+    problems
+}
+
+/// The refusal [`name_collisions`] would make of `schema` once the table `from` is
+/// named `to`, and made of nothing that was already refused: a collision the project
+/// had before is compared by its text with `from` read as `to`, so one the rename did
+/// not make is not charged to it. It sees the names the renamed table itself implies
+/// (the index behind its unnamed key, a serial's sequence) as well as the name it takes.
+pub fn collision_a_table_rename_makes(
+    schema: &Schema,
+    dialect: &(impl Dialect + ?Sized),
+    from: &TableName,
+    to: &TableName,
+) -> Option<String> {
+    let table = schema.tables.get(from)?;
+    let (old, new) = (from.shown().to_string(), to.shown().to_string());
+    let had: BTreeSet<String> = name_collisions(schema, dialect, &Default::default())
+        .into_iter()
+        .map(|problem| problem.replace(&old, &new))
+        .collect();
+    let mut renamed = schema.clone();
+    renamed.tables.remove(from);
+    renamed.tables.insert(to.clone(), table.clone());
+    name_collisions(&renamed, dialect, &Default::default())
+        .into_iter()
+        .find(|problem| !had.contains(problem))
+}
+
 /// Renders emitted statements as one script, honouring [`Statement::own_batch`].
 ///
 /// This lives here rather than in the CLI because "what a runnable script looks
@@ -4440,50 +4498,6 @@ pub trait Dialect {
 /// signature — and on an engine that keeps them in one namespace per schema
 /// that is a pair of objects it cannot have. Removing the reason for a
 /// guarantee is not the same as replacing it.
-/// The name a module holds in the namespace its schema's tables are in, where the
-/// engine keeps the two together (`Dialect::shares_namespace_with_tables`), and
-/// `None` where it does not. The one place that says so, for the check below and for
-/// a command that must not hand a table a name such a module holds (`rename-table`).
-pub fn name_shared_with_tables(
-    dialect: &(impl Dialect + ?Sized),
-    id: &ModuleId,
-    module: &Module,
-) -> Option<ObjectName> {
-    dialect
-        .shares_namespace_with_tables(module.kind)
-        .then(|| id.object_name())
-}
-
-/// What already holds `name` among the relations of its schema, other than a table
-/// (a table is a question of its own): a view, a routine or a trigger the engine
-/// keeps beside tables, and where it does, an index, a key's index, an exclusion
-/// or a standalone sequence. The text names its kind and where it is declared.
-///
-/// It reads the same claims `check_module_names` and `check_index_names` build, so
-/// a command that must not hand a table a name asks what `validate` would then
-/// refuse, from the same code, and the dialect predicates decide the engines.
-pub fn relation_holding_name(
-    schema: &Schema,
-    dialect: &(impl Dialect + ?Sized),
-    name: &ObjectName,
-) -> Option<String> {
-    if schema.tables.contains_key(name) {
-        return None;
-    }
-    if let Some((id, module)) = schema
-        .modules
-        .iter()
-        .find(|(id, module)| name_shared_with_tables(dialect, id, module).as_ref() == Some(name))
-    {
-        return Some(format!("{} `{}`", module.kind, id.shown()));
-    }
-    if !dialect.indexes_share_namespace_with_tables() {
-        return None;
-    }
-    let (mut claims, _) = declared_relation_claims(schema, dialect);
-    claims.remove(name).map(|claim| claim.descriptor)
-}
-
 pub fn check_module_names(schema: &Schema, dialect: &(impl Dialect + ?Sized)) -> Vec<String> {
     let mut problems = Vec::new();
     if dialect.trigger_names_are_database_wide() {

@@ -7928,6 +7928,45 @@ fn a_terminal_asks_for_the_conversion_and_the_typed_expression_is_recorded() {
     );
 }
 
+/// What an answered rename leaves for the user to edit (a consumer contract that still
+/// names the old column) is printed by the plan that carried it. Under `--format json`
+/// that plan prints nothing and restarts, and the restarted plan no longer has the old
+/// name to find it again, so the report of the restarted plan must carry it. A rename
+/// that leaves nothing adds nothing.
+#[cfg(target_os = "linux")]
+#[test]
+fn an_answered_rename_under_json_keeps_what_it_left_to_edit_and_a_clean_one_adds_nothing() {
+    let run = |label: &str, config: &str, flags: &str| {
+        let d = Demo::new(label);
+        std::fs::write(d.dir.join("pbps.yml"), config).unwrap();
+        d.table("table: dbo.t\ncolumns:\n  customer_name: {type: text}\n");
+        assert_eq!(code(&d.run(&["plan"])), 0);
+        d.commit();
+        d.table("table: dbo.t\ncolumns:\n  full_name: {type: text}\n");
+        let out = pty::run(
+            &format!("{BIN} --project {} plan{flags}", d.dir.display()),
+            b"1\n",
+        );
+        let text = stdout(&out);
+        assert!(crate::idtree::text(&d.dir).contains("full_name"), "{text}");
+        text
+    };
+    let contract = "dialect: postgres\nconsumers:\n  report:\n    uses: [dbo.t.customer_name]\n";
+    let json = run("left-json", contract, " --format json");
+    assert!(json.contains("\"rename.contract\""), "{json}");
+    assert!(json.contains("still names `dbo.t.customer_name`"), "{json}");
+    // The human path says it once, as before.
+    let human = run("left-human", contract, "");
+    assert_eq!(
+        human.matches("still names `dbo.t.customer_name`").count(),
+        1,
+        "{human}"
+    );
+    // Negative: nothing left, nothing added.
+    let clean = run("left-none", "dialect: postgres\n", " --format json");
+    assert!(!clean.contains("rename.contract"), "{clean}");
+}
+
 /// The example is never what a blank answer means: stopping records nothing,
 /// and the person is given the command for the same question without a terminal.
 #[cfg(target_os = "linux")]

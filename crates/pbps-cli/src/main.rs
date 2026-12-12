@@ -1594,6 +1594,7 @@ fn run() -> anyhow::Result<()> {
                     // read-only.
                     may_prompt: !cli.no_input && !check,
                     format,
+                    carried: Vec::new(),
                 },
             )
         }
@@ -4009,16 +4010,12 @@ fn declaration_problems_with_sources(
     for problem in pbps_model::module::check_names(schema) {
         out.push(("schema.name-collision", problem));
     }
-    // And the two the model cannot answer: whether a module competes with a
-    // table for its name, and whether a declared signature names an object
-    // this engine can have (ADR-0009 §1). Both are the dialect's, and both
-    // would otherwise surface as an engine error mid-apply.
-    for problem in pbps_dialect::check_module_names(schema, dialect) {
-        out.push(("schema.name-collision", problem));
-    }
-    // And a history table, which no declaration lists as a table but which
-    // takes a name in the same namespace (#1176).
-    for problem in pbps_dialect::check_history_names(schema, dialect) {
+    // And every refusal of two things holding one name where tables keep theirs,
+    // which only the dialect can answer (ADR-0009 §1): a module and a table, a
+    // history table (#1176), an index, a key, a sequence or a generated name
+    // (issue #176), and on SQL Server a constraint (issue #496). One list, so a
+    // command that must not hand a table such a name asks exactly this.
+    for problem in pbps_dialect::name_collisions(schema, dialect, conflicts) {
         out.push(("schema.name-collision", problem));
     }
     // And a foreign key to a history, which has no key to reference (#1513).
@@ -4036,19 +4033,6 @@ fn declaration_problems_with_sources(
     // And a partition's own trigger, check or foreign key named as a
     // trigger its parent clones onto it (#1632).
     for problem in pbps_dialect::check_partition_triggers(schema, dialect) {
-        out.push(("schema.name-collision", problem));
-    }
-    // And a third whole-schema question, on the same engines-differ shape: an
-    // index (or the index behind a named primary key or unique constraint)
-    // shares a schema's relation namespace with tables and views on
-    // PostgreSQL, but only a table's own namespace on SQL Server (issue #176).
-    for problem in pbps_dialect::check_index_names_with_sources(schema, dialect, conflicts) {
-        out.push(("schema.name-collision", problem));
-    }
-    // And a fourth: on SQL Server every constraint is a schema object beside
-    // tables and routines, so two tables' constraints of one name collide, where
-    // PostgreSQL keeps them per table (issue #496).
-    for problem in pbps_dialect::check_constraint_names(schema, dialect) {
         out.push(("schema.name-collision", problem));
     }
     // And a fifth: a foreign key between two columns of different collations,
@@ -5461,17 +5445,21 @@ fn resolve_with_intent(
                     )? {
                         rename_files::Carry::Stale => {
                             say_answers_are_stale(quiet);
-                            return Ok(Resolved::Reload);
+                            return Ok(Resolved::Reload(Vec::new()));
                         }
                         rename_files::Carry::Refused => break,
                         rename_files::Carry::Recorded(report) => {
-                            if !quiet {
-                                report.print_changes();
-                                println!("updated {}", project.ids_dir().display());
-                                report.print_remainder(project)?;
+                            if quiet {
+                                // Nothing is printed under `--format json`, so what
+                                // is left to edit rides into the restarted plan's
+                                // report instead of being lost with this one.
+                                return Ok(Resolved::Reload(report.into_left()));
                             }
+                            report.print_changes();
+                            println!("updated {}", project.ids_dir().display());
+                            report.print_remainder(project)?;
                             // The plan is made from the files as they now are.
-                            return Ok(Resolved::Reload);
+                            return Ok(Resolved::Reload(Vec::new()));
                         }
                         rename_files::Carry::Nothing => {}
                     }
@@ -5494,7 +5482,7 @@ fn resolve_with_intent(
                     // answer that carries nothing (a drop, a type).
                     if !rename_files::record_uncarried(project, &asked, &r.ids, quiet)? {
                         say_answers_are_stale(quiet);
-                        return Ok(Resolved::Reload);
+                        return Ok(Resolved::Reload(Vec::new()));
                     }
                     return Ok(Resolved::Done(Box::new(r)));
                 }
@@ -5538,8 +5526,9 @@ fn say_answers_are_stale(quiet: bool) {
 enum Resolved {
     Done(Box<pbps_diff::Resolution>),
     Blocked(Vec<pbps_diff::Blocker>),
-    /// An answer rewrote declarations: the plan starts again from the files.
-    Reload,
+    /// An answer rewrote declarations: the plan starts again from the files, with
+    /// what the rewrite left for the user to edit.
+    Reload(Vec<output::Finding>),
 }
 
 /// What `plan` produced, for `--format json`.
@@ -5611,6 +5600,11 @@ struct PlanOptions<'a> {
     /// question, or a pipeline hangs on one nobody can see.
     may_prompt: bool,
     format: OutputFormat,
+    /// What an answered rename left for the user to edit, when this plan restarts
+    /// the one that asked: the old plan printed it, but under `--format json` it
+    /// prints nothing, and the restarted plan no longer has the old name to find it
+    /// again. It goes into this plan's report.
+    carried: Vec<output::Finding>,
 }
 
 /// Guard both planning paths in dispatch so refusals precede identity writes
@@ -5715,6 +5709,7 @@ fn cmd_plan(
         no_dev,
         may_prompt,
         format,
+        carried,
     } = opts;
     // Decided first. Everything below can fail, and a failure that escaped
     // before this was decided printed prose to stderr and nothing to stdout —
@@ -5811,7 +5806,7 @@ fn cmd_plan(
             bail!("the declarations have {} problem(s)", collisions.len());
         }
 
-        let mut findings: Vec<output::Finding> = Vec::new();
+        let mut findings: Vec<output::Finding> = carried;
         for notice in crate::row_security::binding_notices(&loaded.schema) {
             if !json {
                 eprintln!("warning: {notice}");
@@ -5854,7 +5849,7 @@ fn cmd_plan(
             json,
         )? {
             Resolved::Done(r) => *r,
-            Resolved::Reload => {
+            Resolved::Reload(carried) => {
                 return cmd_plan(
                     project,
                     source,
@@ -5866,6 +5861,7 @@ fn cmd_plan(
                         no_dev,
                         may_prompt,
                         format,
+                        carried,
                     },
                 );
             }
@@ -6099,6 +6095,7 @@ fn cmd_plan(
                             no_dev,
                             may_prompt,
                             format,
+                            carried: Vec::new(),
                         },
                     );
                 }

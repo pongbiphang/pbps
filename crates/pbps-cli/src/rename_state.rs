@@ -127,8 +127,8 @@ struct Subject<'a> {
     other_file: Option<String>,
     /// The old name is a computed column, which has no identity.
     computed: bool,
-    /// What holds a table's new name, when it is not a table.
-    held_by: Option<String>,
+    /// The collision `validate` would refuse after a table is renamed.
+    collision: Option<String>,
 }
 
 fn finding(why: Why, s: &Subject<'_>) -> output::Finding {
@@ -160,9 +160,12 @@ fn finding(why: Why, s: &Subject<'_>) -> output::Finding {
                  rename could not be planned."
             ),
         },
-        Why::NewExists if s.held_by.is_some() => format!(
-            "`{new}` is already the name of the {}, and a table cannot share it.",
-            s.held_by.as_deref().unwrap_or_default()
+        Why::NewExists if s.collision.is_some() => format!(
+            "`{new}` cannot be this table's name, and `validate` would refuse it: {}.",
+            s.collision
+                .as_deref()
+                .unwrap_or_default()
+                .trim_end_matches('.')
         ),
         Why::NewExists => match scope {
             Some(scope) => format!("`{scope}` already has a column `{new}`."),
@@ -433,18 +436,18 @@ impl<'a> Held<'a> {
     }
 }
 
-/// What holds a table's new name among the relations of its schema, if anything: a
-/// name in a view's, routine's, index's or sequence's namespace is as taken as a
-/// table's. The question `validate` asks of the same names, from the same code.
-fn held_by_other_relation(
+/// What `validate` would refuse once a table is given its new name, if anything:
+/// whatever holds the name, or one the table's own derived names would then meet. The
+/// question `validate` asks of the same names, from the same code.
+fn collision_after(
     change: &Change,
     schema: &pbps_model::Schema,
     dialect: &dyn Dialect,
 ) -> Option<String> {
-    let Change::Table { to, .. } = change else {
+    let Change::Table { from, to } = change else {
         return None;
     };
-    pbps_dialect::relation_holding_name(schema, dialect, to)
+    pbps_dialect::collision_a_table_rename_makes(schema, dialect, from, to)
 }
 
 /// Decides every rename of a column, table or role, from the files as read,
@@ -479,12 +482,12 @@ pub(crate) fn decide_all(
                 .map(|index| shown(&staged[index].path)),
             path,
             computed: looked.computed,
-            held_by: None,
+            collision: None,
         };
         match decide(looked.facts) {
             Ok(Form::Command) => {
-                if let Some(holder) = held_by_other_relation(&looked.change, schema, dialect) {
-                    subject.held_by = Some(holder);
+                if let Some(problem) = collision_after(&looked.change, schema, dialect) {
+                    subject.collision = Some(problem);
                     out.refused.push(finding(Why::NewExists, &subject));
                     continue;
                 }
@@ -679,7 +682,7 @@ mod tests {
                 file: None,
                 other_file: None,
                 computed: false,
-                held_by: None,
+                collision: None,
             };
             finding(Why::Partition, &subject).message
         };
