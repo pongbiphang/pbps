@@ -158,11 +158,21 @@ fn finding(why: Why, s: &Subject<'_>) -> output::Finding {
     let file = s.file.as_deref().unwrap_or("its declaration");
     let text = match why {
         Why::SameName => "the old and new names are the same.".to_owned(),
-        Why::NewName if scope.is_some() => format!(
-            "give the new column name alone, not blank and without a dot: \
-             `pbps rename {} label`",
-            full(old)
-        ),
+        Why::NewName if scope.is_some() => {
+            // A command to paste: the raw name as one shell argument, never the display
+            // spelling, which a space or a quote in a name would split or change.
+            let argument = match &r.change {
+                Change::Column { table, from, .. } => {
+                    crate::report::shell_arg(&format!("{}.{}", table.raw(), from.raw()))
+                }
+                Change::Table { .. } | Change::Role { .. } => None,
+            }
+            .unwrap_or_else(|| crate::report::placeholder("table.column"));
+            format!(
+                "give the new column name alone, not blank and without a dot: \
+                 `pbps rename {argument} label`"
+            )
+        }
         Why::NewName => format!("give a {kind} name that is not blank."),
         // The table is the partition, even when the rename is of one of its columns.
         Why::Partition => match scope {
@@ -299,6 +309,10 @@ struct Held<'a> {
     /// names the new table, while the identity files still hold the old one, and
     /// the files hold it too when the command makes the rename.
     table_was: BTreeMap<&'a TableName, &'a TableName>,
+    /// The tables an approved rebuild replaces its source with (`pbps rebuild-table`), by
+    /// identity. Such a partition is created anew by the rebuild, so a rename of it is one
+    /// that can be planned, unlike any other partition's (DEC-2298.12).
+    rebuilt: BTreeSet<&'a pbps_model::Uid>,
 }
 
 /// Where a table is declared.
@@ -334,6 +348,11 @@ impl<'a> Held<'a> {
             tables: BTreeMap::new(),
             roles: BTreeMap::new(),
             table_was: BTreeMap::new(),
+            rebuilt: ids
+                .rebuilds
+                .values()
+                .flat_map(|rebuild| rebuild.replacement.tables.keys())
+                .collect(),
         };
         for (index, input) in staged.iter().enumerate() {
             match &input.loaded {
@@ -400,7 +419,11 @@ impl<'a> Held<'a> {
                         new_name_ok: !pbps_model::name::is_blank(&to.name),
                         is_partition: old
                             .or(self.tables.get(to).copied())
-                            .is_some_and(|held| held.partition),
+                            .is_some_and(|held| held.partition)
+                            && !self
+                                .ids
+                                .table_uid(from)
+                                .is_some_and(|uid| self.rebuilt.contains(uid)),
                     },
                     file: old.or(self.tables.get(to).copied()).map(|held| held.file),
                     new_file: self.tables.get(to).map(|held| held.file),

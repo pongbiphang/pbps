@@ -383,9 +383,12 @@ pub(crate) fn plan_rewrite(
     // is true whichever the case. Not asked while another refusal is pending, whose
     // files were not read back.
     if refused.is_empty() {
+        // In the order found, each sentence once: membership by a set, so that a schema with
+        // many collisions is not compared sentence by sentence against all before it.
+        let mut seen = std::collections::BTreeSet::new();
         let mut said: Vec<String> = Vec::new();
         for problem in pbps_dialect::name_collisions(&after.schema, dialect, &Default::default()) {
-            if !said.contains(&problem) {
+            if seen.insert(problem.clone()) {
                 said.push(problem);
             }
         }
