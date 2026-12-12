@@ -537,8 +537,39 @@ fn has_statistics(c: &Connection, name: &str) -> Result<bool, DbError> {
     Ok(!rows.is_empty())
 }
 
+/// `layout` with each unnamed constraint under one name, so that only its place
+/// tells it from another.
+fn by_place(layout: &StoredLayout) -> StoredLayout {
+    let any = |name: &ObjectLocalName| {
+        if names::is_synthetic(name.raw()) {
+            ObjectLocalName::new(names::UNNAMED_PREFIX)
+        } else {
+            name.clone()
+        }
+    };
+    StoredLayout {
+        keys: layout
+            .keys
+            .iter()
+            .map(|key| match key.unique() {
+                None => StoredKey::Primary,
+                Some(name) => StoredKey::Unique(any(name)),
+            })
+            .collect(),
+        checks: layout.checks.iter().map(any).collect(),
+        foreign_keys: layout.foreign_keys.iter().map(any).collect(),
+        indexes: layout.indexes.clone(),
+    }
+}
+
 /// Why the order the database holds the table's parts in is not the plan's.
-fn moved(planned: &StoredLayout, held: &StoredLayout) -> Option<String> {
+/// `renamed` is [`RebuildCheck::renamed`].
+fn moved(planned: &StoredLayout, held: &StoredLayout, renamed: bool) -> Option<String> {
+    let (planned, held) = if renamed {
+        (&by_place(planned), &by_place(held))
+    } else {
+        (planned, held)
+    };
     let keys = |keys: &[StoredKey]| {
         let shown: Vec<String> = keys
             .iter()
@@ -829,7 +860,7 @@ pub fn precheck(c: &Connection, check: &RebuildCheck) -> Result<(), DbError> {
     let Some((name, held)) = stored_layout(c, table)? else {
         return refuse("the database has no such table".to_owned());
     };
-    if let Some(why) = moved(&check.layout, &held) {
+    if let Some(why) = moved(&check.layout, &held, check.renamed) {
         return refuse(why);
     }
     // Both ways: statistics gained would be lost in silence, and gathering them

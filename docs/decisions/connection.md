@@ -3538,5 +3538,27 @@ does, gives each row the column's value as its rowid; a NULL there would be
 numbered, which the precheck refuses, and a value that is no integer fails the
 copy. That is `Narrowing` on the rebuild. A column that stops being the rowid
 keeps its values, and the rows their rowids; only a later insert is no longer
-numbered, which is said and not gated. `change.narrowing-on-data` notes the
-column once: on its retype where that is itself narrowing, else on the rebuild.
+numbered, which is said and not gated. `change.narrowing-on-data` notes a taken
+column once, on the rebuild, and never on its retype as well: the retype's words
+say the conversion is unchecked, which is false here. SQLite takes `'007'` and
+`'7.0'` as 7 and `'1e2'` as 100, and refuses `'7.5'` or a word.
+
+
+<a id="dec-2950-36"></a>
+
+**DEC-2950.36. Under a column rename, an unnamed constraint is compared by its place (#2950).**
+The reader names an unnamed `UNIQUE`, `CHECK` or foreign key after a digest of
+its text (`catalog::assemble`). `RENAME COLUMN` rewrites that text before the
+rebuild runs, so the precheck found a name the plan had never seen and refused
+a sound plan, at every planning. A declaration cannot name such a constraint,
+so a rebuild always drops it and only its place matters. Where the plan renames
+a column of the table (`RebuildCheck::renamed`), the precheck compares unnamed
+constraints by place; named ones, and every plan without such a rename, are
+compared by name as before. A table rename changes no digest: none holds the
+table's own name, and a check that names its own table is not rebuilt.
+
+Given up: between planning and applying, two unnamed constraints of one kind
+swapped in the file, in a plan that also renames a column, would not be seen.
+
+Computing the names SQLite will give was rejected: only SQLite knows how it
+rewrites an expression.

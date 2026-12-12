@@ -1649,6 +1649,13 @@ fn the_narrowing_rule_stops_every_way_a_column_becomes_the_rowid() {
             true,
         ),
         (
+            "from-text",
+            ("text", "k"),
+            ("integer", "k"),
+            vec![takes("k")],
+            true,
+        ),
+        (
             "spelling",
             ("integer(5)", "k"),
             ("integer", "k"),
@@ -1714,6 +1721,65 @@ fn the_narrowing_rule_stops_every_way_a_column_becomes_the_rowid() {
         let said = format!("{}\n{}", stdout(&out), stderr(&out));
         assert_eq!(code(&out) != 0, stopped, "{tag}: {said}");
         assert_eq!(!file.exists(), stopped, "{tag}: {said}");
+        assert_eq!(
+            said.contains("k: becomes the rowid of its table"),
+            stopped && tag != "moved",
+            "{tag}: {said}"
+        );
+        assert!(!said.contains("nothing checks the result"), "{tag}: {said}");
+    }
+}
+
+/// An unnamed constraint's name is derived from its text, which a rename of its
+/// column rewrites before the rebuild runs: the rebuild goes by its place, and
+/// the plan applies. Both kinds the plan can drop, with the table renamed too.
+#[test]
+fn an_unnamed_constraint_over_a_renamed_column_is_dropped_by_the_rebuild() {
+    let declared = |table: &str, column: &str| {
+        format!(
+            "table: main.{table}\ncolumns:\n  id: {{type: integer, nullable: false}}\n  \
+             {column}: {{type: text}}\nprimary_key: [id]\n"
+        )
+    };
+    for (tag, table) in [("column", "t"), ("table-too", "u")] {
+        let p = SqliteProject::new(&format!("unnamed-{tag}"));
+        std::fs::File::create(&p.db).unwrap();
+        exec_sqlite(
+            &p.db,
+            "CREATE TABLE t(id integer NOT NULL, a text, PRIMARY KEY (id), \
+             UNIQUE (a), CHECK (a <> 'q'))",
+        );
+        exec_sqlite(&p.db, "INSERT INTO t VALUES (1, 'x'), (2, 'y')");
+        p.write_schema("main.t.yml", &declared("t", "a"));
+        assert_eq!(code(&p.pbps(&["plan"])), 0);
+        let adopted = p.pbps(&["baseline", "--db", p.db_str(), "--reason", "adopt"]);
+        assert_eq!(code(&adopted), 0, "{}", stderr(&adopted));
+
+        p.write_schema("main.t.yml", &declared(table, "z"));
+        let column = format!("main.{table}.a");
+        // Both renames are one decision: neither is recorded alone.
+        let out = if table == "t" {
+            p.pbps(&["rename", &column, "z"])
+        } else {
+            p.pbps(&[
+                "intent",
+                "--rename-table",
+                "main.t",
+                "main.u",
+                "--rename",
+                &column,
+                "z",
+            ])
+        };
+        assert_eq!(code(&out), 0, "{}", stderr(&out));
+        assert_eq!(code(&p.pbps(&["plan"])), 0);
+        let (plan, said) = planned(&p, "unnamed.plan.json", &[]);
+        assert!(said.contains("rebuild table"), "{tag}: {said}");
+        applies_and_settles(&p, &plan, "table-rebuild,destructive,rename,constraint");
+        assert_eq!(
+            names(&p.db, &format!("SELECT z FROM {table} ORDER BY id")),
+            ["x", "y"]
+        );
     }
 }
 

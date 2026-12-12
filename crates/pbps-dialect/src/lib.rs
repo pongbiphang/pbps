@@ -484,6 +484,11 @@ pub struct RebuildCheck {
     /// order has moved would be written in another. Its index names are also
     /// the indexes the plan knows: any other is gone with the table.
     pub layout: pbps_model::StoredLayout,
+    /// The plan renames a column of the table ahead of this, so SQLite's text
+    /// of an unnamed constraint over it no longer says what it did when
+    /// `layout` was read, and nor does the name derived from that text. Each
+    /// unnamed constraint is then compared by its place alone.
+    pub renamed: bool,
     /// The database holds statistics for the table, which the statements then
     /// gather again.
     pub statistics: bool,

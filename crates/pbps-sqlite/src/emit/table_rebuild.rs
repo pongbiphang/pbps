@@ -419,6 +419,10 @@ pub(crate) fn emit(changes: &[PlannedChange], head: usize) -> Sql {
         table: name.clone(),
         columns: before.columns.keys().cloned().collect(),
         layout: (**stored).clone(),
+        renamed: changes[..head].iter().any(|planned| {
+            matches!(&planned.change, Change::Column(ColumnChange::RenameColumn { table, .. })
+                if is_of(Some(table), name))
+        }),
         statistics: *statistics,
         max_rows: *max_rows,
         key_changes: key_columns(before) != key_columns(after),

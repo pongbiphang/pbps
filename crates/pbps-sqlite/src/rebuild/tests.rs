@@ -404,6 +404,7 @@ fn mark() -> RebuildCheck {
         table: TableName::new("main", "t"),
         columns: vec!["a".into(), "b".into()],
         layout: StoredLayout::default(),
+        renamed: false,
         statistics: false,
         max_rows: pbps_model::DEFAULT_REBUILD_MAX_ROWS,
         key_changes: false,
@@ -446,6 +447,38 @@ const PLAIN: &str = "CREATE TABLE t(a integer, b text)";
 #[test]
 fn a_table_that_holds_nothing_a_rebuild_would_lose_passes() {
     assert_eq!(checked(PLAIN, &mark()), Ok(()));
+}
+
+/// Under a rename of one of its columns an unnamed constraint is known by its
+/// place, since the name derived from its text no longer matches. Negative:
+/// without a rename it is compared by name, and under one a named constraint
+/// that moved, or a count that did, is still refused.
+#[test]
+fn a_rename_leaves_unnamed_constraints_compared_by_their_place() {
+    let check = RebuildCheck {
+        columns: vec!["z".into(), "b".into()],
+        ..planned(
+            "CREATE TABLE t(a integer, b text, UNIQUE (a), CONSTRAINT u UNIQUE (b), CHECK (a > 0))",
+        )
+    };
+    let now =
+        "CREATE TABLE t(z integer, b text, UNIQUE (z), CONSTRAINT u UNIQUE (b), CHECK (z > 0))";
+    lost(now, &check, "its keys, in the order");
+    let renamed = RebuildCheck {
+        renamed: true,
+        ..check
+    };
+    assert_eq!(checked(now, &renamed), Ok(()));
+    lost(
+        "CREATE TABLE t(z integer, b text, CONSTRAINT u UNIQUE (b), UNIQUE (z), CHECK (z > 0))",
+        &renamed,
+        "its keys, in the order",
+    );
+    lost(
+        "CREATE TABLE t(z integer, b text, UNIQUE (z), CONSTRAINT u UNIQUE (b))",
+        &renamed,
+        "its checks, in the order",
+    );
 }
 
 /// With enforcement on, dropping the table deletes the rows that cascade.

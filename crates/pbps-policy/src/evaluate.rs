@@ -428,15 +428,20 @@ pub fn plan(cs: &ChangeSet, policies: &Policies, ctx: &Context) -> Vec<(usize, F
     }
 
     if let Some(live) = Live::of(policies, rules::CHANGE_NARROWING_ON_DATA, ctx) {
-        // The columns whose own retype is noted: their rebuild is not noted
-        // for them again.
-        let retyped: BTreeSet<(&TableName, &ColumnName)> = cs
+        // A column that becomes the rowid is noted once, on its rebuild: what a
+        // retype's finding says of the conversion would not be true of it.
+        let taken: BTreeSet<(&TableName, &ColumnName)> = cs
             .changes
             .iter()
-            .filter(|p| p.risks.contains(&RiskClass::Narrowing))
             .filter_map(|p| {
-                if let Change::Column(ColumnChange::AlterColumnType { column, .. }) = &p.change {
-                    Some((&column.table, &column.name))
+                if let Change::Table(TableChange::RebuildTable {
+                    name,
+                    before,
+                    rowid,
+                    ..
+                }) = &p.change
+                {
+                    rowid.taken(before).map(|column| (name, column))
                 } else {
                     None
                 }
@@ -450,12 +455,12 @@ pub fn plan(cs: &ChangeSet, policies: &Policies, ctx: &Context) -> Vec<(usize, F
                 ..
             }) = &p.change
                 && let Some(column) = rowid.taken(before)
-                && !retyped.contains(&(name, column))
             {
                 let message = format!(
                     "{name}.{column}: becomes the rowid of its table, which depends on what is \
-                     already stored: the table rebuild replaces each row's rowid with the \
-                     column's value, and refuses a NULL or a value that is no integer",
+                     already stored: the table rebuild converts the column's value to an integer \
+                     and replaces each row's rowid with it, and refuses a NULL or a value that \
+                     is no integer",
                     name = name.shown(),
                     column = column.shown(),
                 );
@@ -470,6 +475,7 @@ pub fn plan(cs: &ChangeSet, policies: &Policies, ctx: &Context) -> Vec<(usize, F
                 ..
             }) = &p.change
                 && p.risks.contains(&RiskClass::Narrowing)
+                && !taken.contains(&(&column.table, &column.name))
             {
                 let subject = column.table.raw().to_string();
                 // A recorded conversion (#2331) is read over every row by the
@@ -1331,8 +1337,8 @@ mod tests {
     }
 
     /// A column that becomes the rowid narrows its table with no retype to say
-    /// so, and both rules read it from the rebuild; where the column's own
-    /// retype is noted the rebuild adds nothing. Negative: a key that stays.
+    /// so, and both rules read it from the rebuild; a retype of that column is
+    /// not noted beside it. Negative: a key that stays.
     #[test]
     fn a_column_a_rebuild_takes_as_the_rowid_is_narrowed_once() {
         let column = table().column("n");
@@ -1379,9 +1385,24 @@ mod tests {
             using: None,
         }));
         retype.risks.insert(RiskClass::Narrowing);
-        let both = found(vec![taken.clone(), retype], "change.narrowing-on-data");
+        let both = found(
+            vec![taken.clone(), retype.clone()],
+            "change.narrowing-on-data",
+        );
         assert_eq!(both.len(), 1, "{both:?}");
-        assert_eq!(both[0].0, 1, "on the retype: {both:?}");
+        assert_eq!(both[0].0, 0, "on the rebuild: {both:?}");
+        assert!(both[0].1.contains("becomes the rowid"), "{both:?}");
+        assert!(!both[0].1.contains("nothing checks"), "{both:?}");
+        // Negative: where the column does not become the rowid, its retype says
+        // what it always did.
+        let kept_key = head(Some(&column.name), Some(&column.name));
+        let plain = found(vec![kept_key, retype], "change.narrowing-on-data");
+        assert_eq!(plain.len(), 1, "{plain:?}");
+        assert!(plain[0].1.contains("type affinity"), "{plain:?}");
+        assert!(
+            plain[0].1.contains("nothing checks the result"),
+            "{plain:?}"
+        );
 
         let added = PlannedChange::new(Change::Column(ColumnChange::AddColumn {
             uid: "c_bbbbbb".parse().unwrap(),
