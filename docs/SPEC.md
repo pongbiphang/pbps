@@ -4676,17 +4676,20 @@ modules, and those a declared role grant names.
 **The deployment account.** What to give the account `apply` runs as. The
 simplest one owns what pbps manages:
 
-- On PostgreSQL, the owner of the managed schemas and of the objects in them, or
-  a member of the owning role.
+- On PostgreSQL, the owner of the managed schemas and of the objects in them,
+  or a role that inherits the owner's privileges. Membership granted
+  `WITH INHERIT FALSE` is not enough: the session does not act as the owner.
 - On SQL Server, the owner of the managed schemas, which controls everything in
   them, with `CREATE TABLE`, `CREATE VIEW`, `CREATE PROCEDURE`,
   `CREATE FUNCTION` and `VIEW DEFINITION` on the database. pbps's own reads
   need the last: without it the catalog read meets definitions it may not see,
   and a delete of declared rows cannot check row-level security.
 
-Ownership carries the data rights declared rows use: `INSERT` and `UPDATE`
-under `ensure`, and `DELETE` too under `exact` (ADR-0004). Beyond what it owns,
-the account needs:
+An owner holds by default the data rights declared rows use: `INSERT` and
+`UPDATE` under `ensure`, and `DELETE` too under `exact` (ADR-0004). On
+PostgreSQL an owner can revoke these, and `SELECT`, from itself and stay the
+owner; a revoked one must be granted back before a plan that uses it. Beyond
+what it owns, the account needs:
 
 - for a foreign-key target in another schema, `REFERENCES` and `SELECT` on it;
 - for a function in another schema, `EXECUTE`, and on SQL Server `REFERENCES`;
