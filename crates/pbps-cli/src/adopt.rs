@@ -19,9 +19,9 @@ use std::path::{Path, PathBuf};
 use std::sync::atomic::{AtomicU64, Ordering};
 
 use anyhow::Context as _;
-use pbps_db::catalog::{LimitationTarget, Pulled, Unexpressible, UnmanagedModule};
+use pbps_db::catalog::{Limitation, LimitationTarget, Pulled, Unexpressible, UnmanagedModule};
 use pbps_dialect::Dialect;
-use pbps_model::{ModuleId, ModuleKind, Role, Schema};
+use pbps_model::{ModuleId, ModuleKind, Role, Schema, TableName};
 
 use crate::declaration_file;
 
@@ -146,6 +146,13 @@ pub(crate) fn leave_out_unmanaged_providers(
     leave_out_unmanaged_classes(pulled, managed);
     for (name, column, ty, extension) in left {
         pulled.schema.tables.remove(&name);
+        note_left_out_table(
+            &mut pulled.limitations,
+            &name,
+            &format!(
+                "column `{column}` is of the type `{ty}`, which an unmanaged extension provides"
+            ),
+        );
         let argument = crate::report::shell_arg(&extension)
             .unwrap_or_else(|| crate::report::placeholder("extension name"));
         pulled.warnings.push(format!(
@@ -305,6 +312,11 @@ pub(crate) async fn hand_over_external_partitions(
         if let Some(template) = &m.template
             && pulled.schema.tables.remove(template).is_some()
         {
+            note_left_out_table(
+                &mut pulled.limitations,
+                template,
+                "it is pg_partman's template table",
+            );
             pulled.onboarding_notices.push(format!(
                 "table `{template}` was left out: it is pg_partman's template for `{}`",
                 m.parent.shown(),
@@ -386,6 +398,16 @@ pub(crate) async fn hand_over_external_partitions(
     Ok(())
 }
 
+/// Records why a table is no longer in `pulled.schema`, where a recorded identity of it is
+/// read: `pull` refuses to publish the absence of a table that exists and was left out, as
+/// it would a dropped one (DEC-3498.2). Warnings and notices stay each pass's own.
+fn note_left_out_table(limitations: &mut Vec<Limitation>, name: &TableName, why: &str) {
+    limitations.push(Limitation {
+        target: LimitationTarget::Relation(name.clone()),
+        detail: why.to_owned(),
+    });
+}
+
 /// Leaves out a type the dialect refuses, and what cannot stand without it: a domain
 /// over it, a table with a column of it, and what those carry in turn (#3498). Named
 /// with the type each one needed (DEC-3498.1).
@@ -396,65 +418,90 @@ pub(crate) async fn hand_over_external_partitions(
 /// staged check, and so would the whole pull.
 fn leave_out_refused_types(pulled: &mut Pulled, dialect: &dyn Dialect) {
     let schema = &mut pulled.schema;
-    let mut gone = BTreeSet::new();
-    let mut left = BTreeSet::new();
-    let mut said = Vec::new();
+    // Each type left out, with what made it so.
+    let mut gone = BTreeMap::new();
     for (name, definition) in &schema.types {
         let why = rendered(dialect.validate_type(name, definition));
         if !why.is_empty() {
-            gone.insert(name.clone());
-            said.push(format!(
-                "type `{}` was left out: `pbps validate` refuses its declaration — {}",
-                name.shown(),
-                why.join("; ")
-            ));
+            gone.insert(
+                name.clone(),
+                format!(
+                    "`pbps validate` refuses its declaration — {}",
+                    why.join("; ")
+                ),
+            );
         }
     }
-    // Until nothing more depends on what is gone: a domain over a domain, and a
-    // table of that domain, are as dependent as the first.
-    while !gone.is_empty() {
-        let before = (gone.len(), left.len());
-        for (name, definition) in &schema.types {
-            if let pbps_model::ManagedType::Domain { base, .. } = definition
-                && let Some(needed) = base.type_ref().filter(|needed| gone.contains(*needed))
-                && !gone.contains(name)
-            {
-                said.push(format!(
-                    "type `{}` was left out: it is a domain over the type `{}`, which was left out",
-                    name.shown(),
-                    needed.shown()
-                ));
-                gone.insert(name.clone());
-            }
-        }
-        for (name, table) in &schema.tables {
-            if let Some((column, needed)) = table.columns.iter().find_map(|(column, spec)| {
-                Some((
-                    column,
-                    spec.ty.type_ref().filter(|needed| gone.contains(*needed))?,
-                ))
-            }) && left.insert(name.clone())
-            {
-                said.push(format!(
-                    "table `{}` was left out: column `{}` is of the type `{}`, which was left out",
-                    name.shown(),
-                    column.shown(),
-                    needed.shown()
-                ));
-            }
-        }
-        if before == (gone.len(), left.len()) {
+    // The domains first, to the point where nothing more depends on what is gone (a
+    // domain over a domain is as dependent as the first), so the tables are scanned
+    // once however long the chain is and whichever order its names sort in.
+    loop {
+        let more: Vec<_> = schema
+            .types
+            .iter()
+            .filter_map(|(name, definition)| {
+                let pbps_model::ManagedType::Domain { base, .. } = definition else {
+                    return None;
+                };
+                let needed = base
+                    .type_ref()
+                    .filter(|needed| gone.contains_key(*needed))?;
+                (!gone.contains_key(name)).then(|| {
+                    (
+                        name.clone(),
+                        format!(
+                            "it is a domain over the type `{}`, which was left out",
+                            needed.shown()
+                        ),
+                    )
+                })
+            })
+            .collect();
+        if more.is_empty() {
             break;
         }
+        gone.extend(more);
     }
-    for name in &gone {
-        schema.types.remove(name);
-        schema.type_descriptions.remove(name);
+    let left: Vec<_> = schema
+        .tables
+        .iter()
+        .filter_map(|(name, table)| {
+            table.columns.iter().find_map(|(column, spec)| {
+                let needed = spec
+                    .ty
+                    .type_ref()
+                    .filter(|needed| gone.contains_key(*needed))?;
+                Some((
+                    name.clone(),
+                    format!(
+                        "column `{}` is of the type `{}`, which was left out",
+                        column.shown(),
+                        needed.shown()
+                    ),
+                ))
+            })
+        })
+        .collect();
+    for (name, why) in gone {
+        schema.types.remove(&name);
+        schema.type_descriptions.remove(&name);
+        pulled
+            .warnings
+            .push(format!("type `{}` was left out: {why}", name.shown()));
+        // Where a type the catalog could not read is recorded, so a recorded identity of
+        // it is refused with this reason and not read as an absence (DEC-3498.1).
+        pulled.limitations.push(Limitation {
+            target: LimitationTarget::Type(TableName::new(name.schema(), name.name())),
+            detail: why,
+        });
     }
-    for name in &left {
-        schema.tables.remove(name);
+    for (name, why) in left {
+        schema.tables.remove(&name);
+        note_left_out_table(&mut pulled.limitations, &name, &why);
+        pulled
+            .warnings
+            .push(format!("table `{}` was left out: {why}", name.shown()));
     }
-    pulled.warnings.extend(said);
 }
 
 /// Takes out of `pulled.schema` every object the dialect's validation
@@ -502,6 +549,14 @@ pub(crate) fn leave_out_what_validate_refuses(pulled: &mut Pulled, dialect: &dyn
         .collect();
     for (name, why) in refused {
         schema.tables.remove(&name);
+        note_left_out_table(
+            &mut pulled.limitations,
+            &name,
+            &format!(
+                "`pbps validate` refuses its declaration — {}",
+                why.join("; ")
+            ),
+        );
         pulled.warnings.push(format!(
             "table `{name}` was left out: `pbps validate` refuses its declaration — {}",
             why.join("; "),
@@ -543,6 +598,11 @@ pub(crate) fn leave_out_what_validate_refuses(pulled: &mut Pulled, dialect: &dyn
         .collect();
     for (name, parent, why) in refused_partitions {
         if schema.tables.remove(&parent).is_some() {
+            note_left_out_table(
+                &mut pulled.limitations,
+                &parent,
+                &format!("`pbps validate` refuses its partition `{}`", name.shown()),
+            );
             pulled.warnings.push(format!(
                 "table `{parent}` was left out with its partitions: `pbps validate` refuses its \
                  partition `{name}` — {}",
@@ -572,6 +632,14 @@ pub(crate) fn leave_out_what_validate_refuses(pulled: &mut Pulled, dialect: &dyn
         .collect();
     for (name, parent) in orphans {
         schema.tables.remove(&name);
+        note_left_out_table(
+            &mut pulled.limitations,
+            &name,
+            &format!(
+                "it is a partition of `{}`, which was left out",
+                parent.shown()
+            ),
+        );
         pulled.warnings.push(format!(
             "table `{name}` was left out: it is a partition of `{parent}`, which was left out",
             name = name.shown(),
@@ -1789,6 +1857,10 @@ mod tests {
                     .insert("app.d_bit".parse().unwrap(), domain("bit(3)"));
                 s.types
                     .insert("app.d_chain".parse().unwrap(), domain("app.d_bit"));
+                // Sorted before the type it needs: the chain is followed to its end
+                // whichever order the names sort in.
+                s.types
+                    .insert("app.a_top".parse().unwrap(), domain("app.d_chain"));
                 s.type_descriptions
                     .insert("app.d_bit".parse().unwrap(), Default::default());
             }
@@ -1825,13 +1897,44 @@ mod tests {
                 pulled.warnings
             );
         }
-        assert_eq!(pulled.warnings.len(), 4, "{:?}", pulled.warnings);
+        assert!(
+            pulled.warnings.iter().any(|w| w.contains(
+                "type `app.a_top` was left out: it is a domain over the type `app.d_chain`"
+            )),
+            "{:?}",
+            pulled.warnings
+        );
+        assert_eq!(pulled.warnings.len(), 5, "{:?}", pulled.warnings);
+        // What was left out is a limitation on it with its reason, which is what a recorded
+        // identity of it is refused with instead of being read as an absence.
+        let on = |wanted: fn(&LimitationTarget) -> Option<String>| -> Vec<String> {
+            pulled
+                .limitations
+                .iter()
+                .filter_map(|l| wanted(&l.target))
+                .collect()
+        };
+        let types = on(|t| {
+            let LimitationTarget::Type(n) = t else {
+                return None;
+            };
+            Some(n.shown().to_string())
+        });
+        assert_eq!(types, ["app.a_top", "app.d_bit", "app.d_chain"]);
+        let tables = on(|t| {
+            let LimitationTarget::Relation(n) = t else {
+                return None;
+            };
+            Some(n.shown().to_string())
+        });
+        assert_eq!(tables, ["app.arr", "app.chain"]);
         // Negative: where every type is fine nothing is left out or said.
         let mut clean = build(false);
         let before = clean.schema.clone();
         leave_out_what_validate_refuses(&mut clean, pg().as_ref());
         assert_eq!(clean.schema, before);
         assert!(clean.warnings.is_empty(), "{:?}", clean.warnings);
+        assert!(clean.limitations.is_empty());
     }
 
     /// A partition goes with a parent validation refuses, named, rather than

@@ -558,7 +558,7 @@ How each kind is handled today:
 
 - **Named.** Pull warns by name and leaves the object out. `plan --db` refuses it on a managed table. The loader rejects a declaration of it.
 - **Silent.** Pull and plan say nothing. These are bugs, tracked by the issue shown.
-- **Named with what needs it.** A managed type `validate` refuses (a domain over `bit(3)`, say) is left out of the pull and named, and so is every table with a column of it and every domain over it, each with the type it needed (DEC-3498.1). The written project passes `validate`.
+- **Named with what needs it.** A managed type `validate` refuses (a domain over `bit(3)`, say) is left out of the pull and named, and so is every table with a column of it and every domain over it, each with the type it needed (DEC-3498.1). The written project passes `validate`. A table or type left out that has a recorded identity refuses `pull` before anything is published, saying it exists and why it was left out, never as a drop (DEC-3498.2).
 
 ### Support planned, in order of how often users meet them
 

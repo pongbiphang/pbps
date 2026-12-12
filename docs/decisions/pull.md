@@ -2247,8 +2247,9 @@ taking it).
   `app.direct` was left out: column `b` is of the type `app.d_bit`, which was left
   out". No rule of dependents is shared with the other kinds: each kind of
   leave-out has its own loop (a trigger goes with its table, a partition with its
-  parent), and this is one more beside them, about 75 lines, not a general
-  mechanism.
+  parent), and this is one more beside them, not a general mechanism. The domains
+  are followed to their fixed point first and the tables are scanned once after,
+  so the cost does not grow with the length of a chain.
 - **What is not followed.** A view or routine that merely mentions a left-out type
   in its text or arguments is written, as one that mentions a left-out table is:
   the reader does not parse SQL, and `validate` does not refuse it. Before this the
@@ -2263,3 +2264,42 @@ taking it).
   the project written passes `validate`, and pulling it again mints no identity and
   plans empty after a baseline.
 
+<a id="dec-3498-2"></a>
+
+**DEC-3498.2. A left-out object that has a recorded identity refuses the pull; it is
+never read as absent (#3498, review of #3511).** A table or type the pull leaves out
+exists in the database: hidden, not absent. Before this, a managed table left out
+(a column of a type the dialect cannot spell, a declaration `validate` refuses, a
+parent whose partition is refused, or a column of a type left out by DEC-3498.1) was
+removed from the pulled schema, `pull --force` deleted its declaration file, and only
+then asked for `drop-table`, because `DropTableNeedsReason` permits publication.
+Measured on PostgreSQL 18 on master for the kinds that already existed, so the hole
+was not this PR's alone.
+
+- **One path.** Every place that leaves a table out records why as a
+  `LimitationTarget::Relation` limitation (`adopt::note_left_out_table`), and a type
+  left out as a `LimitationTarget::Type` one, with each transitively omitted domain.
+  `main.rs` collects the ones whose name has a recorded identity into
+  `pbps_diff::LeftOut`, and `resolve_pulled` returns `MissingType` or `MissingTable`
+  for a recorded name that is absent from the pulled schema and has a reason, before
+  anything is published (the same bail as an unrepresentable type, DEC-1635.2). A
+  table with no reason is gone and goes the `DropTableNeedsReason` way, unchanged; a
+  fresh adoption has no identity to retire and still skips and names the object.
+- **The words.** The blocker says the object exists in the database and was left out
+  because of the reason, that its identity remains recorded so pull will not publish
+  its absence, and that the user can declare it in a form pbps takes or change the
+  database. It speaks of no drop and offers no drop command.
+- **What hangs off it.** The pull refuses whole, so a trigger, partition or grant of a
+  left-out managed table is not published as a deletion either; the live test has a
+  trigger on the table.
+- **The other kinds.** Sequences and modules have no recorded identity, so there is
+  nothing for `resolve_pulled` to retire; a refused module is already named in
+  `unmanaged_modules` and left untouched. A role `validate` refuses is a reserved
+  name (`PUBLIC`, `pg_`) that cannot hold a recorded identity.
+- **Pinned by** the unit `a_recorded_table_left_out_is_hidden_and_one_that_is_gone_is_dropped`,
+  `a_left_out_table_is_said_to_exist_and_is_not_offered_a_drop` and, for the chain
+  ordered child-before-parent and the limitations,
+  `a_refused_type_is_left_out_with_what_needs_it_and_the_rest_stays`; and the live
+  `a_recorded_table_or_type_that_is_left_out_is_refused_whole_and_not_read_as_absent`
+  (the three causes, declarations and identity files byte-equal, the fresh adoption
+  that skips, the table that really disappeared).

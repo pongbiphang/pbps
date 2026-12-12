@@ -2244,29 +2244,40 @@ fn cmd_pull(
     }
 
     let ids = existing_ids.clone().unwrap_or_default();
-    let type_limitations = ids
-        .types
-        .values()
-        .filter_map(|name| {
-            let details: Vec<_> = pulled
-                .limitations
-                .iter()
-                .filter(|limitation| {
-                    matches!(&limitation.target,
-                        pbps_db::catalog::LimitationTarget::Type(target)
-                            if target.schema == name.schema() && target.name == name.name())
-                })
-                .map(|limitation| limitation.detail.as_str())
-                .collect();
-            (!details.is_empty()).then(|| (name.clone(), details.join("; ")))
-        })
-        .collect();
-    let resolution = pbps_diff::resolve_pulled(
-        &pulled.schema,
-        &ids,
-        &type_limitations,
-        &context(project.root())?,
-    );
+    // What the pull left out of a recorded name, with its reason: hidden, not absent.
+    let mut left_out = pbps_diff::LeftOut::default();
+    for limitation in &pulled.limitations {
+        use pbps_db::catalog::LimitationTarget as Target;
+        match &limitation.target {
+            Target::Type(target) => {
+                if let Some(name) = ids
+                    .types
+                    .values()
+                    .find(|name| target.schema == name.schema() && target.name == name.name())
+                {
+                    let why = left_out.types.entry(name.clone()).or_default();
+                    if !why.is_empty() {
+                        why.push_str("; ");
+                    }
+                    why.push_str(&limitation.detail);
+                }
+            }
+            Target::Relation(table) if ids.tables.values().any(|name| name == table) => {
+                let why = left_out.tables.entry(table.clone()).or_default();
+                if !why.is_empty() {
+                    why.push_str("; ");
+                }
+                why.push_str(&limitation.detail);
+            }
+            Target::Relation(_)
+            | Target::Search(_)
+            | Target::SharedModule(_)
+            | Target::Module(_)
+            | Target::UnnameableModule(_) => {}
+        }
+    }
+    let resolution =
+        pbps_diff::resolve_pulled(&pulled.schema, &ids, &left_out, &context(project.root())?);
     if let Err(blockers) = &resolution {
         // Only missing human intent permits publishing declarations. An
         // unrepresentable name must still fail before writing anything (#108).

@@ -167,3 +167,119 @@ fn what_needs_a_left_out_type_is_left_out_with_it_and_a_table_that_does_not_is_w
     let valid = d.run(&["validate"]);
     assert_eq!(code(&valid), 0, "{}", said(&valid));
 }
+
+/// Every file of the project but git's, to compare a refused pull with what it started from.
+fn snapshot(d: &Demo) -> std::collections::BTreeMap<std::path::PathBuf, Vec<u8>> {
+    fn walk(
+        dir: &std::path::Path,
+        out: &mut std::collections::BTreeMap<std::path::PathBuf, Vec<u8>>,
+    ) {
+        for entry in std::fs::read_dir(dir).unwrap() {
+            let path = entry.unwrap().path();
+            if path.file_name().is_some_and(|n| n == ".git") {
+                continue;
+            }
+            if path.is_dir() {
+                walk(&path, out);
+            } else {
+                let bytes = std::fs::read(&path).unwrap();
+                out.insert(path, bytes);
+            }
+        }
+    }
+    let mut out = Default::default();
+    walk(&d.dir, &mut out);
+    out
+}
+
+/// A managed project: pulled, recorded and committed.
+fn managed(label: &str, connection: &str) -> Demo {
+    let d = Demo::new(label);
+    succeeds(d.run(&["pull", "--db", connection]));
+    d.commit();
+    succeeds(d.run(&["baseline", "--db", connection, "--reason", "adopt"]));
+    d
+}
+
+/// A table or type that has a recorded identity and is now left out of the pull EXISTS in the
+/// database: hidden, not absent. `pull --force` refuses whole before it publishes anything
+/// (declarations and identity files byte-equal), says the object exists and why it was left out,
+/// and does not speak of a drop; and a fresh adoption of the same database still skips and
+/// names it (DEC-3498.2). Three causes: a column of a type the dialect cannot spell (the kind
+/// that already existed), a column of a domain this pass leaves out, and a recorded type that
+/// becomes refused. A trigger hangs off the managed table: it goes unpublished with the rest.
+/// **Negative**: a table that really disappeared is still a drop to be decided.
+#[test]
+#[ignore = "needs a live PostgreSQL; set PBPS_TEST_PG_DB (see scripts/live-tests-pg.sh)"]
+fn a_recorded_table_or_type_that_is_left_out_is_refused_whole_and_not_read_as_absent() {
+    let server = server();
+    let table = "CREATE SCHEMA app; \
+        CREATE TABLE app.t (id integer PRIMARY KEY, n integer); \
+        CREATE FUNCTION app.noop() RETURNS trigger LANGUAGE plpgsql AS $$ BEGIN RETURN NEW; END $$; \
+        CREATE TRIGGER trg BEFORE INSERT ON app.t FOR EACH ROW EXECUTE FUNCTION app.noop()";
+    let refused = |label: &str, setup: &str, change: &str, says: &[&str]| {
+        let own = OwnDatabase::new(&server, label);
+        let connection = own.connection();
+        on_server(connection, setup);
+        let d = managed(label, connection);
+        on_server(connection, change);
+        let before = snapshot(&d);
+        let out = d.run(&["pull", "--force", "--db", connection]);
+        let text = said(&out);
+        assert_eq!(code(&out), 1, "{text}");
+        for line in says {
+            assert!(text.contains(line), "{line}\n{text}");
+        }
+        assert!(
+            !text.contains("drop-table") && !text.contains("disappeared"),
+            "{text}"
+        );
+        assert!(!text.contains("is absent"), "{text}");
+        assert_eq!(snapshot(&d), before, "nothing is published: {text}");
+        (own, d)
+    };
+    refused(
+        "pull-type3498-hidden-a",
+        table,
+        "ALTER TABLE app.t ADD COLUMN b bit(3)",
+        &["table `app.t` exists in the database and was left out of the pull"],
+    );
+    let (own, _) = refused(
+        "pull-type3498-hidden-b",
+        table,
+        "CREATE DOMAIN app.d_bit AS bit(3); ALTER TABLE app.t ADD COLUMN b app.d_bit",
+        &[
+            "table `app.t` exists in the database and was left out of the pull: column `b` is of the type `app.d_bit`",
+        ],
+    );
+    // A fresh adoption of that database still skips the table and names it.
+    let fresh = Demo::new("pull-type3498-hidden-fresh");
+    let out = fresh.run(&["pull", "--db", own.connection()]);
+    assert_eq!(code(&out), 0, "{}", said(&out));
+    assert!(
+        said(&out).contains("table `app.t` was left out"),
+        "{}",
+        said(&out)
+    );
+    refused(
+        "pull-type3498-hidden-c",
+        "CREATE SCHEMA app; CREATE DOMAIN app.d_x AS text; CREATE TABLE app.t (id integer PRIMARY KEY)",
+        "DROP DOMAIN app.d_x; CREATE DOMAIN app.d_x AS bit(3)",
+        &[
+            "type `app.d_x` exists in the database and was left out of the pull: `pbps validate` refuses its declaration",
+        ],
+    );
+    // Negative: a table that is gone is a drop to be decided, as before.
+    let own = OwnDatabase::new(&server, "pull-type3498-hidden-gone");
+    on_server(own.connection(), table);
+    let d = managed("pull-type3498-hidden-gone", own.connection());
+    on_server(own.connection(), "DROP TABLE app.t");
+    let out = d.run(&["pull", "--force", "--db", own.connection()]);
+    assert_eq!(code(&out), 2, "{}", said(&out));
+    assert!(said(&out).contains("disappeared"), "{}", said(&out));
+    assert!(
+        !said(&out).contains("exists in the database"),
+        "{}",
+        said(&out)
+    );
+}
