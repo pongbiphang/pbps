@@ -1511,3 +1511,90 @@ fn a_rewrite_is_the_same_whatever_files_it_changes() {
     }
     p.ok(&["validate"]);
 }
+
+/// `chmod` on the identity directory and what is under it, so that no file can
+/// be created or replaced there. Gives false where the user can write anyway
+/// (a superuser), and then there is no failure to test.
+#[cfg(unix)]
+fn close_ids(p: &Project, closed: bool) -> bool {
+    use std::os::unix::fs::PermissionsExt as _;
+    fn walk(dir: &Path, out: &mut Vec<PathBuf>) {
+        out.push(dir.to_path_buf());
+        for entry in std::fs::read_dir(dir).unwrap() {
+            let path = entry.unwrap().path();
+            if path.is_dir() {
+                walk(&path, out);
+            }
+        }
+    }
+    let mut dirs = Vec::new();
+    walk(&p.dir.join(".pbps/ids"), &mut dirs);
+    // Children before parents, so a closed parent never hides a child.
+    for dir in dirs.iter().rev() {
+        let bits = if closed { 0o555 } else { 0o755 };
+        std::fs::set_permissions(dir, std::fs::Permissions::from_mode(bits)).unwrap();
+    }
+    let probe = p.dir.join(".pbps/ids/.probe");
+    let writable = std::fs::write(&probe, "").is_ok();
+    let _ = std::fs::remove_file(&probe);
+    !(closed && writable)
+}
+
+/// #3398 item 4: the declarations are written before the identity files, so an
+/// identity write that fails leaves the rename half done. The output says which
+/// files were written and that the same command finishes it, as a failure inside
+/// the declarations does.
+#[cfg(unix)]
+#[test]
+fn a_failed_identity_write_lists_the_declarations_already_written() {
+    for engine in ENGINES {
+        let p = Project::standard(engine);
+        let s = engine.schema;
+        p.edit("parent.yml", "\n  code:\n", "\n  label:\n");
+        if !close_ids(&p, true) {
+            close_ids(&p, false);
+            return;
+        }
+        let o = p.run(&["rename", &format!("{s}.parent.code"), "label"]);
+        let said = text(&o);
+        close_ids(&p, false);
+        assert_eq!(code(&o), 1, "{said}");
+        assert!(
+            said.contains("already written: ")
+                && said.contains(&native("schema/child.yml"))
+                && said.contains("the rename is not recorded, so run the same command again"),
+            "{said}"
+        );
+        // The declarations are carried; the rerun records the rename.
+        assert!(p.read("child.yml").contains("parent(label)"));
+        p.ok(&["rename", &format!("{s}.parent.code"), "label"]);
+        p.ok(&["validate"]);
+        p.ok(&["plan", "--check"]);
+    }
+}
+
+/// Item 4's negative: where no declaration was rewritten, the error is the bare
+/// one it always was.
+#[cfg(unix)]
+#[test]
+fn a_failed_identity_write_with_nothing_rewritten_prints_the_bare_error() {
+    let p = Project::standard(POSTGRES);
+    // The column is renamed in its own table only: nothing else names it.
+    p.edit("child.yml", "\n  parent_code:", "\n  owner_code:");
+    p.edit(
+        "child.yml",
+        "columns: [parent_code]",
+        "columns: [owner_code]",
+    );
+    if !close_ids(&p, true) {
+        close_ids(&p, false);
+        return;
+    }
+    let o = p.run(&["rename", "app.child.parent_code", "owner_code"]);
+    let said = text(&o);
+    close_ids(&p, false);
+    assert_eq!(code(&o), 1, "{said}");
+    assert!(!said.contains("already written"), "{said}");
+    assert!(!said.contains("the rename is not recorded"), "{said}");
+    assert!(!said.contains("no declaration was written"), "{said}");
+}

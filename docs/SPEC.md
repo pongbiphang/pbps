@@ -2048,7 +2048,9 @@ same command alone does not finish it: write the entry in the `object::` form, t
 run the command again (DEC-3325.3). One cut short inside a
 file's write leaves that file as it was cut, which may still parse as a smaller
 declaration: compare it with git and restore it, with your edit of the key, before
-running again (DEC-3325.3). A batch `intent` that stopped after recording some of its renames is finished by repeating it with only
+running again (DEC-3325.3). When the identity files cannot be written after the declarations were, the
+error names the declarations already written and says the rename is not recorded and the same command
+finishes it. A batch `intent` that stopped after recording some of its renames is finished by repeating it with only
 the renames not yet recorded: the recorded ones are refused as matching nothing.
 A file the walk leaves alone is never rewritten: when the renamed names would make
 one of its `depends_on` entries ambiguous, the command stops before writing

@@ -70,6 +70,9 @@ pub(crate) struct Report {
     left: Vec<output::Finding>,
     /// The old names, for the sentence about SQL text.
     old_names: BTreeSet<String>,
+    /// The declarations written, set by [`apply_rewrite`]: what the user is told
+    /// of when the identity files cannot be written after them.
+    written: Vec<PathBuf>,
 }
 
 impl Report {
@@ -266,6 +269,7 @@ pub(crate) fn plan_rewrite(
                 changes,
                 left,
                 old_names,
+                written: Vec::new(),
             },
         },
     ))
@@ -281,7 +285,10 @@ pub(crate) fn apply_rewrite(rewrite: Rewrite) -> anyhow::Result<Report> {
     }
     let mut written = Vec::new();
     match replace(&rewrite.files, &rewrite.inputs, &mut written) {
-        Ok(()) => Ok(rewrite.report),
+        Ok(()) => Ok(Report {
+            written,
+            ..rewrite.report
+        }),
         Err((path, error)) => {
             let before = if written.is_empty() {
                 "no declaration was written".to_owned()
@@ -303,6 +310,30 @@ pub(crate) fn apply_rewrite(rewrite: Rewrite) -> anyhow::Result<Report> {
             anyhow::bail!("a declaration could not be written")
         }
     }
+}
+
+/// What the identity files' failing to be written means after the declarations
+/// were: the rename is carried in them and not recorded, and the same command
+/// finishes it, as it does when a declaration cannot be written (DEC-3325.3).
+/// With no declaration written there is nothing to add, and the error is the
+/// bare one it has always been.
+pub(crate) fn identity_failed(report: Option<&Report>, error: anyhow::Error) -> anyhow::Error {
+    let Some(report) = report.filter(|report| !report.written.is_empty()) else {
+        return error;
+    };
+    let list: Vec<String> = report.written.iter().map(|p| shown(p)).collect();
+    eprint!(
+        "{}",
+        output::human(&[output::Finding::error(
+            "rename.identity-write-failed",
+            format!(
+                "{error:#}; already written: {}; the rename is not recorded, so run the same \
+                 command again",
+                list.join(", ")
+            ),
+        )])
+    );
+    anyhow::anyhow!("the identity files could not be written")
 }
 
 fn replace(
@@ -776,6 +807,7 @@ mod tests {
             changes: Vec::new(),
             left: Vec::new(),
             old_names: BTreeSet::new(),
+            written: Vec::new(),
         };
         let refused = Vec::new();
         (
