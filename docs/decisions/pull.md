@@ -2257,7 +2257,44 @@ taking it).
   whole pull failed, so it is no regression.
 - **The count.** `adopt::pulled_line` counts after the leaving out, so a left-out
   type is not in "Pulled ... type(s)".
-- **Pinned by** the unit
+- **What hangs off a left-out table is settled once (round 6 of #3511).** A table any
+  adoption pass leaves out was READ, so a foreign key to it was assembled and written, and
+  `validate` accepts an undeclared target: the pull succeeded with a project an empty
+  database cannot be built from (P1, found by review). The readers drop a key to a table
+  THEY did not read, in their own words; `leave_out_keys_to_absent_tables` does the same for
+  the tables the passes leave out, in one place, after the last pass that takes a table out
+  (inside `leave_out_what_validate_refuses`, beside the triggers and grants of the same
+  kind), so a new pass that leaves a table out is covered without a call of its own. The
+  key is removed from its owner, named in the reader's words with its definition, and the
+  limitation is recorded on the owner (as the reader does), so a recorded key of it is not
+  read as dropped. The pass answers only for the tables the passes took out, recorded where
+  a table is taken out (`Remedies::gone`, filled by `note_left_out_table`, which every pass
+  must call to refuse a recorded identity, and by the one loop that hands partitions over by
+  request); a snapshot of the names on entry would miss the passes that run before the
+  function that holds the call. A key the reader kept to a table it never handed over is
+  left as the reader gave it. Measured: the readers keep none (PostgreSQL reads every
+  non-system schema, so a table of another schema is pulled and its key kept, and drops a
+  key to an extension's table in its own words; SQL Server, by reading `pbps-mssql`'s
+  introspection, drops a key to a table outside the declarations in its own words, and its
+  containers were not started). Measured on PostgreSQL 18, a fresh pull, before and now:
+
+  | what hangs off the left-out table | before | now |
+  |---|---|---|
+  | the reader's own omission (name that cannot be written back) | key dropped and named by the reader | unchanged |
+  | an incoming foreign key, left out by a provider, a refused type, a declaration `validate` refuses, a partition tree | KEPT: dangling, pull exit 0, `validate` passes | removed and named, limitation on the owner |
+  | a key to a table of another schema | the table is pulled (every non-system schema is read), key kept | unchanged |
+  | a key to an extension's table | dropped by the reader in its own words | unchanged |
+  | a partition | goes with its parent (existing orphan pass) | unchanged |
+  | a trigger on it | left out, listed as unmanaged (existing) | unchanged |
+  | a role's grant on it | left out as unexpressible (existing) | unchanged |
+  | a view or function that reads it | written as it is: pull never writes `depends_on` for a table, the model holds no edge, SQL text is not parsed; the same as for a table a reader omits | unchanged, cannot dangle in the declared graph |
+  | an index, a check, a column's sequence | nested in the table, goes with it | unchanged |
+  | a recorded identity of it | the pull refuses whole (DEC-3498.2) | unchanged: nothing is published, so nothing dangles |
+
+- **Pinned by** the unit `a_foreign_key_to_a_table_an_adoption_pass_leaves_out_is_left_out_with_it`
+  (each way a table is taken out, and the key to a table that stays), the live
+  `a_foreign_key_to_a_table_that_is_left_out_goes_with_it_and_is_named` (a refused domain and
+  an unmanaged extension's type), the unit
   `a_refused_type_is_left_out_with_what_needs_it_and_the_rest_stays` and the live
   (`flow_pg`, PostgreSQL 18)
   `a_type_validate_refuses_is_left_out_and_named_and_the_other_ten_are_pulled` and
@@ -2343,7 +2380,8 @@ was not this PR's alone.
   one type pass is `validate`'s). The blocker speaks of no drop and offers no drop command.
 - **What hangs off it.** The pull refuses whole, so a trigger, partition or grant of a
   left-out managed table is not published as a deletion either; the live test has a
-  trigger on the table.
+  trigger on the table. For the same reason no foreign key dangles here: nothing is
+  published (DEC-3498.1 settles the keys of a table that has no recorded identity).
 - **The other kinds.** Sequences and modules have no recorded identity, so there is
   nothing for `resolve_pulled` to retire; a refused module is already named in
   `unmanaged_modules` and left untouched. A role `validate` refuses is a reserved

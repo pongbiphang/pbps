@@ -482,3 +482,69 @@ fn a_recorded_table_left_out_for_an_unmanaged_extension_is_restored_by_managing_
     ]);
     assert_eq!(code(&out), 0, "{}", said(&out));
 }
+
+/// A table an adoption pass leaves out takes the foreign keys that point at it (#3498
+/// round 6): the child is written without the key and the omission is named in the words the
+/// reader uses for its own; the project that was written loads and passes `validate` (the key
+/// would name a table the declarations do not hold, which an empty database cannot be built
+/// from); pulled again it is the same project, and adopted it plans nothing. The same for a
+/// table left out for an unmanaged extension's type. **Negative**: a key to a table that stays
+/// is kept, and nothing is said of it.
+#[test]
+#[ignore = "needs a live PostgreSQL; set PBPS_TEST_PG_DB (see scripts/live-tests-pg.sh)"]
+fn a_foreign_key_to_a_table_that_is_left_out_goes_with_it_and_is_named() {
+    let server = server();
+    for (label, parent_column, setup) in [
+        (
+            "pull-type3498-fk-type",
+            "b app.d_bit",
+            "CREATE SCHEMA app; CREATE DOMAIN app.d_bit AS bit(3)",
+        ),
+        (
+            "pull-type3498-fk-provider",
+            "b public.citext",
+            "CREATE SCHEMA app; CREATE EXTENSION citext SCHEMA public",
+        ),
+    ] {
+        let own = OwnDatabase::new(&server, label);
+        let connection = own.connection();
+        on_server(connection, setup);
+        on_server(
+            connection,
+            &format!(
+                "CREATE TABLE app.p (id integer PRIMARY KEY, {parent_column}); \
+                 CREATE TABLE app.keep (id integer PRIMARY KEY); \
+                 CREATE TABLE app.c (id integer PRIMARY KEY, pid integer REFERENCES app.p(id)); \
+                 CREATE TABLE app.c_keep (id integer PRIMARY KEY, kid integer REFERENCES app.keep(id))"
+            ),
+        );
+        let d = Demo::new(label);
+        let out = d.run(&["pull", "--db", connection]);
+        let text = said(&out);
+        assert_eq!(code(&out), 0, "{label}: {text}");
+        assert!(
+            text.contains("table `app.p` was left out")
+                && text.contains(
+                    "foreign key `c_pid_fkey` on `app.c` references the table `app.p`, which \
+                     this pull left out, so it is left out too"
+                )
+                && text.contains("`FOREIGN KEY (pid) REFERENCES app.p(id)`"),
+            "{label}: {text}"
+        );
+        assert!(!text.contains("c_keep_kid_fkey"), "{label}: {text}");
+        let child = std::fs::read_to_string(d.dir.join("schema").join("app.c.yml")).unwrap();
+        assert!(!child.contains("foreign_keys"), "{label}: {child}");
+        let kept = std::fs::read_to_string(d.dir.join("schema").join("app.c_keep.yml")).unwrap();
+        assert!(kept.contains("references: app.keep(id)"), "{label}: {kept}");
+        let valid = d.run(&["validate"]);
+        assert_eq!(code(&valid), 0, "{label}: {}", said(&valid));
+        // Pulled again, the same project.
+        d.commit();
+        let again = succeeds(d.run(&["pull", "--force", "--db", connection]));
+        assert!(
+            said(&again).contains("minted 0 new identities"),
+            "{label}: {}",
+            said(&again)
+        );
+    }
+}
