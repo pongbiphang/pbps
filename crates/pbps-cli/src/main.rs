@@ -45,6 +45,7 @@ mod publication;
 mod reason_input;
 mod rehearsal;
 mod rename_files;
+mod rename_state;
 mod report;
 mod resolution;
 mod retirements;
@@ -3540,6 +3541,42 @@ pub(crate) fn load_quiet(
     Ok(loaded)
 }
 
+/// The exact text of every declaration file, in the order the loader lists them: what a
+/// question asked of a person is asked from, so that an answer is valid for these bytes
+/// and no others (DEC-3325.7).
+pub(crate) type DeclarationTexts = Vec<(PathBuf, String)>;
+
+pub(crate) fn declaration_texts(
+    project: &Project,
+) -> Result<DeclarationTexts, Vec<pbps_load::LoadError>> {
+    let dir = declarations_dir(project)?;
+    let io = |path: PathBuf| move |source| vec![pbps_load::LoadError::Io { path, source }];
+    pbps_load::schema_files(&dir)
+        .map_err(io(dir))?
+        .into_iter()
+        .map(|path| match std::fs::read_to_string(&path) {
+            Ok(text) => Ok((path, text)),
+            Err(source) => Err(io(path)(source)),
+        })
+        .collect()
+}
+
+/// [`load_quiet`], and with `keep` the very texts it was made from: read once, and the
+/// project built from them, so that the question asked of a person has no second look
+/// with a window of its own. Only an interactive plan keeps them; the rest reads as before.
+fn load_quiet_from(
+    project: &Project,
+    keep: bool,
+) -> Result<(pbps_load::Loaded, Option<DeclarationTexts>), Vec<pbps_load::LoadError>> {
+    if !keep {
+        return load_quiet(project).map(|loaded| (loaded, None));
+    }
+    let texts = declaration_texts(project)?;
+    let mut loaded = pbps_load::load_schema_files(&texts)?;
+    dialect_for(project.config.dialect).implied_grants(&mut loaded.schema);
+    Ok((loaded, Some(texts)))
+}
+
 fn policy_module_id(id: &pbps_model::ModuleId, dialect: &dyn Dialect) -> pbps_model::ModuleId {
     match id {
         pbps_model::ModuleId::Routine(r) => {
@@ -3698,11 +3735,13 @@ fn load(project: &Project, dialect: &dyn Dialect) -> anyhow::Result<pbps_load::L
 }
 
 fn load_failed(errs: Vec<pbps_load::LoadError>) -> anyhow::Error {
-    let count = errs.len();
+    let findings = errs.iter().map(load_finding).collect();
     for e in errs {
         print_load_error(e);
     }
-    anyhow::anyhow!("the declarations have {count} problem(s)")
+    // The typed findings ride on the error, so a JSON report of it names each file and
+    // reason as `plan`'s own load does (`output::failure_findings`).
+    anyhow::Error::new(output::LoadProblems(findings))
 }
 
 /// [`load`] over declarations the caller has parsed, which may not be on disk yet.
@@ -4008,16 +4047,13 @@ fn declaration_problems_with_sources(
     for problem in pbps_model::module::check_names(schema) {
         out.push(("schema.name-collision", problem));
     }
-    // And the two the model cannot answer: whether a module competes with a
-    // table for its name, and whether a declared signature names an object
-    // this engine can have (ADR-0009 §1). Both are the dialect's, and both
-    // would otherwise surface as an engine error mid-apply.
-    for problem in pbps_dialect::check_module_names(schema, dialect) {
-        out.push(("schema.name-collision", problem));
-    }
-    // And a history table, which no declaration lists as a table but which
-    // takes a name in the same namespace (#1176).
-    for problem in pbps_dialect::check_history_names(schema, dialect) {
+    // And every refusal of two things holding one name where tables keep theirs,
+    // which only the dialect can answer (ADR-0009 §1): a module and a table, a
+    // history table (#1176), an index, a key, a sequence or a generated name
+    // (issue #176), and on SQL Server a constraint (issue #496). One list, so a
+    // command that must not hand a table such a name asks exactly this.
+    let (collisions, shapes) = pbps_dialect::name_problems(schema, dialect, conflicts);
+    for problem in collisions.into_iter().chain(shapes) {
         out.push(("schema.name-collision", problem));
     }
     // And a foreign key to a history, which has no key to reference (#1513).
@@ -4035,19 +4071,6 @@ fn declaration_problems_with_sources(
     // And a partition's own trigger, check or foreign key named as a
     // trigger its parent clones onto it (#1632).
     for problem in pbps_dialect::check_partition_triggers(schema, dialect) {
-        out.push(("schema.name-collision", problem));
-    }
-    // And a third whole-schema question, on the same engines-differ shape: an
-    // index (or the index behind a named primary key or unique constraint)
-    // shares a schema's relation namespace with tables and views on
-    // PostgreSQL, but only a table's own namespace on SQL Server (issue #176).
-    for problem in pbps_dialect::check_index_names_with_sources(schema, dialect, conflicts) {
-        out.push(("schema.name-collision", problem));
-    }
-    // And a fourth: on SQL Server every constraint is a schema object beside
-    // tables and routines, so two tables' constraints of one name collide, where
-    // PostgreSQL keeps them per table (issue #496).
-    for problem in pbps_dialect::check_constraint_names(schema, dialect) {
         out.push(("schema.name-collision", problem));
     }
     // And a fifth: a foreign key between two columns of different collations,
@@ -5311,7 +5334,11 @@ fn cmd_intent_with(
     // A rename the walk can carry reads and rewrites the declarations; every
     // other intent only reads them, as before.
     let (mut loaded, rewrite) = if rename_files::carries(&supplied) {
-        let (loaded, rewrite) = rename_files::plan_rewrite(project, &ids, &supplied)?;
+        let (loaded, rewrite) = rename_files::plan_rewrite(project, &ids, &supplied, None)?;
+        if rewrite.is_stopped() {
+            rewrite.show_refused();
+            return Err(Found::reported().into());
+        }
         (loaded, Some(rewrite))
     } else {
         (load(project, dialect(project)?.as_ref())?, None)
@@ -5396,7 +5423,8 @@ fn resolve_with_intent(
     baseline: pbps_diff::Side<'_>,
     may_prompt: bool,
     quiet: bool,
-) -> anyhow::Result<Result<pbps_diff::Resolution, Vec<pbps_diff::Blocker>>> {
+    asked: Option<&[(PathBuf, String)]>,
+) -> anyhow::Result<Resolved> {
     let mut intents = loaded.intents.clone();
     let annotation_count = loaded.intents.len();
     let original = match pbps_diff::identity::resolve_with_baseline(
@@ -5407,12 +5435,18 @@ fn resolve_with_intent(
         baseline,
         &context(project.root())?,
     ) {
-        Ok(r) => return Ok(Ok(r)),
+        Ok(r) => return Ok(Resolved::Done(Box::new(r))),
         Err(b) => b,
     };
     let mut blockers = original.clone();
 
     if may_prompt && prompt::interactive() {
+        // What the questions are asked from: the texts `plan` read them from, which every
+        // answer is compared with, byte for byte, before it is written.
+        let asked = asked.unwrap_or_default();
+        if prompt::offers_carrying_rename(&blockers) {
+            eprintln!("{}", prompt::CARRY_NOTICE);
+        }
         // The copy-pastable commands are *not* printed above the prompt. They
         // are the no-TTY answer (§6.4), and offering to do the thing while
         // telling the user to go and type it is one instruction too many.
@@ -5438,6 +5472,34 @@ fn resolve_with_intent(
                 &context(project.root())?,
             ) {
                 Ok(r) => {
+                    // A rename answered here carries its names, as the command does:
+                    // declarations first, identity last, and a refusal of the carry
+                    // (a file that is not canonical) leaves nothing recorded, so the
+                    // user is back where they started with the reason named.
+                    let answered = &intents[annotation_count..];
+                    match rename_files::carry_answers(project, ids, asked, answered, &r.ids, quiet)?
+                    {
+                        rename_files::Carry::Stale => {
+                            say_answers_are_stale(quiet);
+                            return Ok(Resolved::Reload);
+                        }
+                        rename_files::Carry::Refused => break,
+                        rename_files::Carry::Recorded(report) => {
+                            if quiet {
+                                // Nothing is printed under `--format json`, so what
+                                // is left to edit rides into the restarted plan's
+                                // report instead of being lost with this one.
+                                output::carry(report.into_left());
+                                return Ok(Resolved::Reload);
+                            }
+                            report.print_changes();
+                            println!("updated {}", project.ids_dir().display());
+                            report.print_remainder(project)?;
+                            // The plan is made from the files as they now are.
+                            return Ok(Resolved::Reload);
+                        }
+                        rename_files::Carry::Nothing => {}
+                    }
                     // Written now, so the answers survive whatever the rest of
                     // this plan does. They are the user's decisions, and losing
                     // them to a later failure would mean asking again.
@@ -5451,13 +5513,15 @@ fn resolve_with_intent(
                     // left this one escaping. `quiet` is the JSON flag under
                     // another name — the caller passes it so nothing prints
                     // above a prompt.
-                    output::or_unanswerable(
-                        "plan",
-                        quiet,
-                        "identity.unwritable",
-                        write_ids(project, &r.ids),
-                    )?;
-                    return Ok(Ok(r));
+                    //
+                    // Only for the declarations the question was asked from: the
+                    // carry above compared them, and `record_uncarried` does for an
+                    // answer that carries nothing (a drop, a type).
+                    if !rename_files::record_uncarried(project, asked, &r.ids, quiet)? {
+                        say_answers_are_stale(quiet);
+                        return Ok(Resolved::Reload);
+                    }
+                    return Ok(Resolved::Done(Box::new(r)));
                 }
                 Err(again) => blockers = again,
             }
@@ -5480,7 +5544,28 @@ fn resolve_with_intent(
     if !quiet {
         eprintln!("{}", report::blockers(&blockers));
     }
-    Ok(Err(blockers))
+    Ok(Resolved::Blocked(blockers))
+}
+
+/// An answer is valid for the bytes that produced the question: when the
+/// declarations differ at the moment it would be recorded, nothing is, and the plan
+/// asks again from the files as they are (DEC-3325.7).
+fn say_answers_are_stale(quiet: bool) {
+    if !quiet {
+        eprintln!(
+            "The declarations changed while you were answering, so nothing was recorded. \
+             Asking again from the files as they are now."
+        );
+    }
+}
+
+/// What came of resolving identity for a plan.
+enum Resolved {
+    Done(Box<pbps_diff::Resolution>),
+    Blocked(Vec<pbps_diff::Blocker>),
+    /// An answer rewrote declarations: the plan starts again from the files, with
+    /// what the rewrite left for the user to edit.
+    Reload,
 }
 
 /// What `plan` produced, for `--format json`.
@@ -5663,7 +5748,7 @@ fn cmd_plan(
     // typed `load.*` findings it was owed.
     let json = format == OutputFormat::Json;
 
-    let mut loaded = match load_quiet(project) {
+    let (mut loaded, asked) = match load_quiet_from(project, may_prompt && prompt::interactive()) {
         Ok(l) => l,
         Err(errs) => {
             let count = errs.len();
@@ -5795,9 +5880,25 @@ fn cmd_plan(
             },
             may_prompt,
             json,
+            asked.as_deref(),
         )? {
-            Ok(r) => r,
-            Err(blockers) => {
+            Resolved::Done(r) => *r,
+            Resolved::Reload => {
+                return cmd_plan(
+                    project,
+                    source,
+                    PlanOptions {
+                        check,
+                        out,
+                        sql,
+                        dev,
+                        no_dev,
+                        may_prompt,
+                        format,
+                    },
+                );
+            }
+            Resolved::Blocked(blockers) => {
                 // A finding, not a tool failure: pbps did its job and is asking a
                 // question only a human can answer (SPEC §6.1). CI must be able to
                 // tell that apart from "the tool broke".

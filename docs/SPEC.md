@@ -2024,10 +2024,15 @@ An invalid, conflicting, or incomplete batch writes nothing; no partial answers
 are saved. The existing single-intent commands use the same path with one
 decision (DEC-1791.1). Compose's existing single-intent input is unchanged.
 
-**A rename carries the declared names.** The user changes the declaration's own
-key (the key under `columns:`, the `table:` or `role:` line) and runs the
-command. Every other place in the declarations that uses the old name as a name
-is rewritten before the identity files record the rename (DEC-3325.1):
+**A rename carries the declared names.** The command does the whole rename. With
+the declarations untouched, where the old name is declared and recorded and the new
+one is neither, it changes the declaration's own key itself (the key under
+`columns:`, which keeps its place; the `table:` line; the `role:` line), and a
+pending `renamed_from:` of the table's columns goes with the table (DEC-3325.6).
+The user may change that key first and run the command: the files come out the
+same, byte for byte. Either way, every other place in the declarations that uses
+the old name as a name is rewritten before the identity files record the rename
+(DEC-3325.1):
 
 - key, unique and foreign key column lists, a foreign key's `references:`,
   index keys and `include`, exclusion keys, `partition_by` and a partition's
@@ -2061,7 +2066,7 @@ declaration: compare it with git and restore it, with your edit of the key, befo
 running again (DEC-3325.3). When the identity files cannot be written after the declarations were, the
 error names the declarations already written and says the rename is not recorded and the same command
 finishes it. A batch `intent` that stopped after recording some of its renames is finished by repeating it with only
-the renames not yet recorded: the recorded ones are refused as matching nothing.
+the renames not yet recorded: the recorded ones are refused as already recorded.
 A file the walk leaves alone is never rewritten: when the renamed names would make
 one of its `depends_on` entries ambiguous, the command stops before writing
 anything with the load error of the project it would leave, which names the file
@@ -2069,6 +2074,29 @@ and the entry. Write the entry in the `object::` form (for a column `app.new.c`:
 `object::{"root":{"column":"app.new.c"},"part":"whole"}`, see 4.2) and run the
 command again, with no `pbps fmt` between: `fmt` writes the short spelling back
 (DEC-3325.3).
+
+A rename the command cannot take as it stands is refused before anything is
+written, with the identity files, the intent files and every declaration as they
+were, exit 2, and one id and wording for each state (DEC-3325.6). The state is
+decided from whether the old and the new name are declared and whether they are
+recorded: `rename.new-exists` (the new name is taken, by a column, a table or role,
+or, for any rename, a name `validate` refuses in the declarations as the whole batch
+leaves them, read back as the files would be written: the refusal prints `validate`'s own sentences and holds for a project that
+already had such a collision, which no plan can be made of),
+`rename.both-declared` (the files declare both), `rename.neither-declared`,
+`rename.not-recorded` (the old name was never recorded, or is a computed column,
+which has no identity: change its key, no command is needed),
+`rename.already-recorded` (the rename was recorded before: nothing is written, and
+the names of a recorded rename are not carried), `rename.unknown` (the one that
+calls the name a probable typo), `rename.same-name`, `rename.new-name` (a blank
+name, or a column name with a dot), `rename.partition` (a partition cannot be
+changed yet, so the rename could not be planned) and `rename.meets` (two renames of
+one batch move different keys to one new name, which each alone finds unused: the
+batch is decided as a whole, DEC-3325.9; the same rename given twice is one rename). A name the identity resolver
+alone can judge keeps its wording. A rename of a type or a text search object is
+not carried and behaves as before. `rename-table` leaves the YAML file where it is,
+and where its name still holds the old table it says so once, so the file can be
+moved when the user likes and `plan` moves the identity file after it.
 
 What the walk leaves as written is listed under its file and the rest is carried
 and recorded, with exit 0: a name the declarations hold again, an entry that
@@ -2122,6 +2150,12 @@ the annotation line is `pbps fmt`'s job — a `renamed_from` whose fact is alrea
 in the identity files is redundant, and canonicalization strips it. An
 annotation left in place is harmless: one that agrees with the identity files is
 a no-op, not an error (intent is idempotent).
+
+One exception to "never rewrites the user's YAML": a rename of a column, table or
+role that the user answers at the prompt (6.3) carries its names into the declarations
+like the command does. Never `plan --check`, `--no-input` or a run without a
+terminal, which write no declaration; and `renamed_from:` carries nothing
+(DEC-3325.7).
 
 What `plan` writes is the whole tree, brought in line with the declarations
 (DEC-2600.9). It decides every file it will write, move, send aside or remove,
@@ -2178,7 +2212,18 @@ $ pbps plan
 
 The answers are ordinary intents and go through the same `resolve` call the
 commands do, so this channel produces no artifact of its own: one entry in the
-identity file, in git, reviewed in the merge request.
+identity file, in git, reviewed in the merge request. Where an answer renames a
+column, table or role, it also carries the names into the declarations, as the
+command of 6.1 does, and the prompt says so before its first question: "A rename
+answer also updates the other places in your declarations that use the old name."
+Everything that can refuse does so before anything is written: a file that has to
+change and is not in canonical form (`pbps fmt` is printed), or an identity tree
+that cannot be planned, records nothing, and the commands of 6.4 follow. Then the
+declarations are written, then the identity files, and the plan is made from the
+files as they now are (DEC-3325.7). An answer is valid for the bytes that produced
+the question: if the declarations differ when it is carried (an editor, a pull, a
+collaborator, while the person thought), nothing is written or recorded, one line
+says so, and the plan asks again from the files as they are.
 
 Four properties hold it to that:
 
@@ -3200,7 +3245,7 @@ recorded structure and declared reference data, not lost business rows (14.3).
 | `pbps plan --check` | CI mode: fail only when intent is missing or the identity files are not what `plan` would write (6.2), never prompt, and never connect |
 | `pbps fmt [<path>...]` / `fmt --check [<path>...]` | Canonicalize the declaration format. With paths, write or judge only those declaration files; the whole project is still read (9.8). With none, every declaration file |
 | `pbps partitions extend <table> --every <step> --until <end> [--from <start>]` | Declare a PostgreSQL RANGE-partitioned table's next partitions in its file, from the last declared range to an end the user states; reads no clock and no database, writes no identity (see 4.3) |
-| `pbps rename` / `rename-table` / `rename-role` / `drop` / `drop-table` / `drop-role` / `drop-exclusion` / `move-rows` / `convert` | Record intent into the identity files; the renames also carry the declared names (6.1) |
+| `pbps rename` / `rename-table` / `rename-role` / `drop` / `drop-table` / `drop-role` / `drop-exclusion` / `move-rows` / `convert` | Record intent into the identity files; the renames also change an untouched declaration's key and carry the declared names (6.1) |
 | `pbps ids fmt` / `ids fmt --check` | Rewrite every identity file to its canonical bytes without changing its meaning; if any file cannot be read, none is rewritten. `--check` lists the files that differ and exits non-zero without writing |
 | `pbps ids resolve` | After the YAML conflicts are resolved, merge the identity files git left unmerged, by uid, and write canonical bytes. It never picks a side, refuses what the resolved YAML cannot decide, and stages nothing (5.3) |
 | `pbps validate` | Static checks: type validity, FK targets exist, identity consistency (one name may not map to more than one uid, see 5.3), module shape and namespace collisions (4.5), grant targets (4.7), and the declaration rules of the `policies:` block ([ADR-0008](ADR-0008-policies.md)); `--since <rev>` evaluates the rules only for objects whose identity changed since that revision |

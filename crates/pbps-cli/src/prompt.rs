@@ -36,6 +36,55 @@ pub fn interactive() -> bool {
     std::io::stdin().is_terminal() && std::io::stderr().is_terminal()
 }
 
+/// What the prompt says before its first question when a choice can be a rename
+/// that carries its names (SPEC 6.3). Said once, because the answer changes files
+/// and a prompt that did that without saying so would be a surprise.
+pub const CARRY_NOTICE: &str =
+    "A rename answer also updates the other places in your declarations that use the old name.";
+
+/// Whether any choice of these blockers is a rename of a column, table or role.
+///
+/// Answered from the blockers, not from [`choices`]: that builds, sorts and labels
+/// every pair of a disappeared and an appeared name, which `ask` then does again to
+/// show them, and neither the labels nor the order tell whether a rename is offered.
+/// A rename is offered where a name disappeared and another appeared, of a kind
+/// whose rename carries its names ([`crate::rename_files::carries`] says which;
+/// `a_rename_is_offered_exactly_where_a_choice_is_one` holds the two together).
+pub fn offers_carrying_rename(blockers: &[Blocker]) -> bool {
+    blockers.iter().any(|blocker| match blocker {
+        Blocker::AmbiguousColumns {
+            disappeared,
+            appeared,
+            ..
+        } => !disappeared.is_empty() && !appeared.is_empty(),
+        Blocker::AmbiguousTables {
+            disappeared,
+            appeared,
+        } => !disappeared.is_empty() && !appeared.is_empty(),
+        Blocker::AmbiguousRoles {
+            disappeared,
+            appeared,
+        } => !disappeared.is_empty() && !appeared.is_empty(),
+        // A type is renamed without carrying; the rest offer a drop or nothing.
+        Blocker::AmbiguousTypes { .. }
+        | Blocker::DropTypeNeedsReason { .. }
+        | Blocker::ProvisionalTableIdentity { .. }
+        | Blocker::DropColumnNeedsReason { .. }
+        | Blocker::DropTableNeedsReason { .. }
+        | Blocker::DropRoleNeedsReason { .. }
+        | Blocker::DropExtensionNeedsReason { .. }
+        | Blocker::DropSearchNeedsReason { .. }
+        | Blocker::DropExclusionNeedsReason { .. }
+        | Blocker::UnusedIntent { .. }
+        | Blocker::ConflictingRenameIntents { .. }
+        | Blocker::RenameTargetExists { .. }
+        | Blocker::IdentityReplaced { .. }
+        | Blocker::UnrepresentableName { .. }
+        | Blocker::MissingType { .. }
+        | Blocker::MoveNotBesideDefault { .. } => false,
+    })
+}
+
 /// One answer the user can pick.
 #[derive(Debug, Clone, PartialEq)]
 pub struct Choice {
@@ -60,11 +109,20 @@ pub enum ChoiceKind {
     DropType(pbps_model::TypeRef),
 }
 
+#[cfg(test)]
+thread_local! {
+    /// How many times [`choices`] ran on this thread, so a test can say a question
+    /// is answered without building them.
+    static CHOICES_BUILT: std::cell::Cell<usize> = const { std::cell::Cell::new(0) };
+}
+
 /// The candidates for one blocker, best first.
 ///
 /// Pure, so the ordering can be tested without a terminal — which is the half of
 /// this module that can be got wrong quietly.
 pub fn choices(b: &Blocker) -> Vec<Choice> {
+    #[cfg(test)]
+    CHOICES_BUILT.with(|n| n.set(n.get() + 1));
     let mut out = Vec::new();
     match b {
         Blocker::AmbiguousTypes {
@@ -1135,5 +1193,96 @@ mod tests {
             },
         ];
         assert!(ask_from(&blockers, answers("1\n\n")).is_none());
+    }
+
+    /// The yes/no the notice is printed on agrees with the choices themselves, for
+    /// every kind of blocker, and takes none of them to say it.
+    #[test]
+    fn a_rename_is_offered_exactly_where_a_choice_is_one() {
+        let names = |n: usize| (0..n).map(|i| format!("c{i}")).collect::<Vec<String>>();
+        let columns = |d: usize, a: usize| Blocker::AmbiguousColumns {
+            table: table(),
+            disappeared: names(d).into_iter().map(Into::into).collect(),
+            appeared: names(a)
+                .into_iter()
+                .map(|n| format!("n{n}").into())
+                .collect(),
+        };
+        let tables = |d: usize, a: usize| Blocker::AmbiguousTables {
+            disappeared: (0..d)
+                .map(|i| TableName::new("app", format!("a{i}")))
+                .collect(),
+            appeared: (0..a)
+                .map(|i| TableName::new("app", format!("b{i}")))
+                .collect(),
+        };
+        let roles = |d: usize, a: usize| Blocker::AmbiguousRoles {
+            disappeared: (0..d)
+                .map(|i| pbps_model::RoleName::new(format!("a{i}")))
+                .collect(),
+            appeared: (0..a)
+                .map(|i| pbps_model::RoleName::new(format!("b{i}")))
+                .collect(),
+        };
+        let cases = [
+            (columns(2, 3), true),
+            (tables(1, 1), true),
+            (roles(2, 1), true),
+            // Negative: a name vanished and none appeared, or the reverse.
+            (columns(2, 0), false),
+            (columns(0, 2), false),
+            (tables(0, 1), false),
+            (roles(1, 0), false),
+            // A type is renamed without carrying; a drop is no rename.
+            (
+                Blocker::AmbiguousTypes {
+                    disappeared: vec!["app.a".parse().unwrap()],
+                    appeared: vec!["app.b".parse().unwrap()],
+                },
+                false,
+            ),
+            (
+                Blocker::DropColumnNeedsReason {
+                    column: "dbo.customer.pii".parse().unwrap(),
+                },
+                false,
+            ),
+        ];
+        for (blocker, offered) in &cases {
+            let by_choices = choices(blocker).iter().any(|choice| {
+                matches!(&choice.kind, ChoiceKind::Rename(intent)
+                    if crate::rename_files::carries(std::slice::from_ref(intent)))
+            });
+            assert_eq!(by_choices, *offered, "{blocker:?}");
+            assert_eq!(
+                offers_carrying_rename(std::slice::from_ref(blocker)),
+                *offered,
+                "{blocker:?}"
+            );
+        }
+        // One offering blocker among others is enough; none of them, none.
+        let all: Vec<Blocker> = cases.iter().map(|(b, _)| b.clone()).collect();
+        assert!(offers_carrying_rename(&all));
+        assert!(!offers_carrying_rename(&all[3..]));
+        assert!(!offers_carrying_rename(&[]));
+    }
+
+    /// The pairs are built once, by the question, and not once more to ask whether
+    /// to say what the answer does: 300 names that went and 300 that came are
+    /// 90,000 pairs, each sorted by similarity and labelled.
+    #[test]
+    fn the_notice_is_decided_without_building_the_choices() {
+        let blocker = Blocker::AmbiguousColumns {
+            table: table(),
+            disappeared: (0..300).map(|i| format!("old{i}").into()).collect(),
+            appeared: (0..300).map(|i| format!("new{i}").into()).collect(),
+        };
+        let built = || CHOICES_BUILT.with(std::cell::Cell::get);
+        let before = built();
+        assert!(offers_carrying_rename(std::slice::from_ref(&blocker)));
+        assert_eq!(built(), before, "the notice built the choices");
+        // Positive: asking does build them, once.
+        let _ = ask_from(std::slice::from_ref(&blocker), answers("\n"));
+        assert_eq!(built(), before + 1);
     }
 }

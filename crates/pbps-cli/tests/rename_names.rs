@@ -380,14 +380,505 @@ fn a_table_rename_carries_foreign_keys_grants_and_depends_on() {
     }
 }
 
+/// The command does the whole rename (#3325 a1b): the declaration is untouched, and
+/// the old name was recorded. It reverts to "matches nothing" without the key step.
 #[test]
-fn an_untouched_declaration_is_still_refused_and_nothing_is_written() {
-    let p = Project::standard(POSTGRES);
+fn an_untouched_declaration_is_renamed_by_the_command() {
+    for engine in ENGINES {
+        let s = engine.schema;
+        let p = Project::standard(engine);
+        let said = p.ok(&["rename", &format!("{s}.parent.code"), "label"]);
+        // Nothing says the name was already in its file: the command put it there.
+        assert!(
+            said.contains(&format!("{s}.parent.code -> label\n")),
+            "{said}"
+        );
+        let parent = p.read("parent.yml");
+        assert!(
+            parent.contains("label") && !parent.contains("code"),
+            "{parent}"
+        );
+        assert!(p.read("child.yml").contains("parent(label)"));
+        p.ok(&["validate"]);
+        p.ok(&["fmt", "--check"]);
+        // Recorded as a rename: the plan has nothing left to say.
+        let planned = p.ok(&["plan", "--check"]);
+        assert!(planned.contains("rename column code -> label"), "{planned}");
+
+        let p = Project::standard(engine);
+        let said = p.ok(&[
+            "rename-table",
+            &format!("{s}.parent"),
+            &format!("{s}.master"),
+        ]);
+        assert!(
+            said.contains(&format!("{s}.parent -> {s}.master\n")),
+            "{said}"
+        );
+        assert!(p.read("parent.yml").contains(&format!("table: {s}.master")));
+        assert!(p.read("child.yml").contains(&format!("{s}.master(code)")));
+        p.ok(&["validate"]);
+        p.ok(&["fmt", "--check"]);
+
+        if engine.roles {
+            let p = Project::standard(engine);
+            p.ok(&["rename-role", "reader", "auditor"]);
+            assert!(p.read("reader.yml").contains("role: auditor"));
+            p.ok(&["validate"]);
+        }
+    }
+}
+
+#[test]
+fn the_renamed_column_keeps_its_position() {
+    for engine in ENGINES {
+        let p = Project::standard(engine);
+        p.ok(&["rename", &format!("{}.parent.id", engine.schema), "ident"]);
+        let parent = p.read("parent.yml");
+        let (ident, code) = (
+            parent.find("  ident:").unwrap(),
+            parent.find("  code:").unwrap(),
+        );
+        assert!(ident < code, "{parent}");
+        // Negative: the other column stayed where it was too.
+        assert!(parent.find("columns:").unwrap() < ident, "{parent}");
+    }
+}
+
+/// The two forms differ in who changed the key, and in nothing the files say.
+#[test]
+fn the_command_and_the_edited_first_form_write_the_same_bytes() {
+    let declarations = |p: &Project| -> Vec<String> {
+        ["parent.yml", "child.yml", "v.yml", "reader.yml"]
+            .iter()
+            .filter(|name| p.path(name).exists())
+            .map(|name| p.read(name))
+            .collect()
+    };
+    for engine in ENGINES {
+        let s = engine.schema;
+        let by_command = Project::standard(engine);
+        by_command.ok(&["rename", &format!("{s}.parent.code"), "label"]);
+        let edited = Project::standard(engine);
+        edited.edit("parent.yml", "\n  code:\n", "\n  label:\n");
+        edited.ok(&["rename", &format!("{s}.parent.code"), "label"]);
+        assert_eq!(declarations(&by_command), declarations(&edited));
+
+        let by_command = Project::standard(engine);
+        by_command.ok(&[
+            "rename-table",
+            &format!("{s}.parent"),
+            &format!("{s}.master"),
+        ]);
+        let edited = Project::standard(engine);
+        edited.edit(
+            "parent.yml",
+            &format!("table: {s}.parent"),
+            &format!("table: {s}.master"),
+        );
+        edited.ok(&[
+            "rename-table",
+            &format!("{s}.parent"),
+            &format!("{s}.master"),
+        ]);
+        assert_eq!(declarations(&by_command), declarations(&edited));
+    }
+}
+
+/// Every refusal of a rename is made before anything is changed: declarations,
+/// identity files and intent files are as they were, byte for byte.
+fn refused(p: &Project, args: &[&str], says: &str) {
     let before = p.snapshot();
-    let o = p.run(&["rename", "app.parent.code", "label"]);
+    let o = p.run(args);
+    assert_eq!(code(&o), 2, "{args:?}: {}", text(&o));
+    assert!(text(&o).contains(says), "{args:?}: {}", text(&o));
+    assert!(!text(&o).contains("updated "), "{}", text(&o));
+    assert_eq!(p.snapshot(), before, "{args:?}");
+}
+
+#[test]
+fn a_new_name_that_is_already_a_recorded_column_is_refused_as_existing() {
+    for engine in ENGINES {
+        let p = Project::standard(engine);
+        let s = engine.schema;
+        refused(
+            &p,
+            &["rename", &format!("{s}.parent.code"), "id"],
+            &format!("`{s}.parent` already has a column `id`."),
+        );
+        refused(
+            &p,
+            &[
+                "rename-table",
+                &format!("{s}.parent"),
+                &format!("{s}.child"),
+            ],
+            &format!("a table `{s}.child` already exists."),
+        );
+        if engine.roles {
+            let p = Project::standard(engine);
+            p.write("other.yml", "role: other\n");
+            p.record();
+            refused(
+                &p,
+                &["rename-role", "reader", "other"],
+                "a role `other` already exists.",
+            );
+        }
+        // Negative: a free name is renamed.
+        p.ok(&["rename", &format!("{s}.parent.code"), "free"]);
+    }
+}
+
+#[test]
+fn a_name_taken_by_a_view_is_refused_as_existing() {
+    for engine in ENGINES {
+        let p = Project::standard(engine);
+        let s = engine.schema;
+        refused(
+            &p,
+            &["rename-table", &format!("{s}.parent"), &format!("{s}.v")],
+            &format!("`{s}.v` is declared both as a table and as a view"),
+        );
+    }
+}
+
+#[test]
+fn a_column_declared_beside_its_old_name_is_refused_as_both_declared() {
+    for engine in ENGINES {
+        let p = Project::standard(engine);
+        let s = engine.schema;
+        p.edit(
+            "parent.yml",
+            "\n  code:\n",
+            &format!("\n  label:\n    type: {}\n  code:\n", engine.text),
+        );
+        let said = format!(
+            "{} declares both `code` and `label`.",
+            native("schema/parent.yml")
+        );
+        refused(&p, &["rename", &format!("{s}.parent.code"), "label"], &said);
+    }
+}
+
+#[test]
+fn a_key_edited_to_a_third_name_is_refused_as_neither_declared() {
+    for engine in ENGINES {
+        let p = Project::standard(engine);
+        let s = engine.schema;
+        p.edit("parent.yml", "\n  code:\n", "\n  other:\n");
+        refused(
+            &p,
+            &["rename", &format!("{s}.parent.code"), "label"],
+            &format!("`{s}.parent` declares neither `code` nor `label`."),
+        );
+    }
+}
+
+#[test]
+fn a_declared_name_that_was_never_recorded_is_refused_as_not_recorded() {
+    for engine in ENGINES {
+        let p = Project::standard(engine);
+        let s = engine.schema;
+        p.edit(
+            "parent.yml",
+            "\n  code:\n",
+            &format!("\n  extra:\n    type: {}\n  code:\n", engine.text),
+        );
+        refused(
+            &p,
+            &["rename", &format!("{s}.parent.extra"), "x"],
+            &format!("`{s}.parent.extra` is not recorded yet, so there is nothing to rename."),
+        );
+    }
+}
+
+#[test]
+fn a_recorded_rename_run_again_says_so_and_writes_nothing() {
+    for engine in ENGINES {
+        let p = Project::standard(engine);
+        let s = engine.schema;
+        p.ok(&["rename", &format!("{s}.parent.code"), "label"]);
+        let after = p.snapshot();
+        let o = p.run(&["rename", &format!("{s}.parent.code"), "label"]);
+        let said = text(&o);
+        assert_eq!(code(&o), 2, "{said}");
+        assert!(
+            said.contains("`label` is already recorded and nothing is called `code`"),
+            "{said}"
+        );
+        assert!(!said.contains("typo"), "{said}");
+        assert_eq!(p.snapshot(), after);
+    }
+}
+
+/// Only the state that is a mistyped name says so.
+#[test]
+fn only_an_unknown_name_is_called_a_typo() {
+    for engine in ENGINES {
+        let p = Project::standard(engine);
+        let s = engine.schema;
+        refused(
+            &p,
+            &["rename", &format!("{s}.parent.nothing"), "x"],
+            &format!("there is no column `{s}.parent.nothing`: this intent matches nothing"),
+        );
+        refused(
+            &p,
+            &["rename-table", &format!("{s}.nothing"), &format!("{s}.x")],
+            "there is no table",
+        );
+        // Negative: a state with a wording of its own does not call itself a typo.
+        let o = p.run(&["rename", &format!("{s}.parent.code"), "id"]);
+        assert!(!text(&o).contains("likely a typo"), "{}", text(&o));
+    }
+}
+
+#[test]
+fn the_same_name_is_refused_for_every_kind() {
+    for engine in ENGINES {
+        let p = Project::standard(engine);
+        let s = engine.schema;
+        let same = "the old and new names are the same.";
+        refused(&p, &["rename", &format!("{s}.parent.code"), "code"], same);
+        refused(
+            &p,
+            &[
+                "rename-table",
+                &format!("{s}.parent"),
+                &format!("{s}.parent"),
+            ],
+            same,
+        );
+        if engine.roles {
+            refused(&p, &["rename-role", "reader", "reader"], same);
+        }
+    }
+}
+
+#[test]
+fn a_qualified_or_blank_new_name_is_refused() {
+    for engine in ENGINES {
+        let p = Project::standard(engine);
+        let s = engine.schema;
+        let says = "give the new column name alone";
+        refused(
+            &p,
+            &[
+                "rename",
+                &format!("{s}.parent.code"),
+                &format!("{s}.parent.label"),
+            ],
+            says,
+        );
+        refused(&p, &["rename", &format!("{s}.parent.code"), ""], says);
+        if engine.roles {
+            refused(
+                &p,
+                &["rename-role", "reader", ""],
+                "give a role name that is not blank",
+            );
+        }
+        // Negative: a plain name is taken.
+        p.ok(&["rename", &format!("{s}.parent.code"), "label"]);
+    }
+}
+
+#[test]
+fn a_partition_rename_is_refused_before_any_file_changes() {
+    let p = Project::new(POSTGRES);
+    p.write(
+        "app.ev.yml",
+        "table: app.ev\ncolumns:\n  id: {type: integer, nullable: false}\n  ts: {type: date, \
+         nullable: false}\nprimary_key: [id, ts]\npartition_by: [ts]\npartitions:\n  \
+         ev_2026_11: {from: ['2026-11-01'], to: ['2026-12-01']}\n  ev_rest: default\n",
+    );
+    p.record();
+    refused(
+        &p,
+        &["rename-table", "app.ev_2026_11", "app.ev_2026_p"],
+        "`app.ev_2026_11` is a partition. pbps can create one but not change it yet",
+    );
+    // Negative: the partitioned parent is renamed, and its partitions stay in their schema
+    // while the parent moves to another.
+    p.ok(&["rename-table", "app.ev", "other.ev"]);
+    let ev = p.read("app.ev.yml");
+    assert!(
+        ev.contains("table: other.ev") && ev.contains("app.ev_2026_11:"),
+        "{ev}"
+    );
+    p.ok(&["validate"]);
+}
+
+/// The partition fact is asked of the name the files declare: the user who changed the
+/// partition's key in the parent's `partitions:` map first and then ran the command is
+/// refused as the one who did not, with every file as it was (round 6).
+#[test]
+fn a_partition_whose_key_was_edited_first_is_refused_like_one_that_was_not() {
+    let p = Project::new(POSTGRES);
+    p.write(
+        "app.ev.yml",
+        "table: app.ev\ncolumns:\n  id: {type: integer, nullable: false}\n  ts: {type: date, \
+         nullable: false}\nprimary_key: [id, ts]\npartition_by: [ts]\npartitions:\n  \
+         ev_2026_11: {from: ['2026-11-01'], to: ['2026-12-01']}\n  ev_rest: default\n",
+    );
+    p.record();
+    p.edit("app.ev.yml", "  ev_2026_11:", "  ev_2026_p:");
+    refused(
+        &p,
+        &["rename-table", "app.ev_2026_11", "app.ev_2026_p"],
+        "`app.ev_2026_11` is a partition. pbps can create one but not change it yet",
+    );
+}
+
+/// The other shape fact of a rename, a computed column (which has no identity), is asked in
+/// both forms: refused by the command, and refused when the key was edited first.
+#[test]
+fn a_computed_column_is_refused_whether_or_not_its_key_was_edited_first() {
+    let p = Project::new(MSSQL);
+    p.write(
+        "t.yml",
+        "table: dbo.t\ncolumns:\n  id: {type: int, nullable: false}\ncomputed:\n  c: {expression: 'id + 1'}\n\nprimary_key: [id]\n",
+    );
+    p.record();
+    let args = ["rename", "dbo.t.c", "d"];
+    let before = p.snapshot();
+    let o = p.run(&args);
     assert_eq!(code(&o), 2, "{}", text(&o));
-    assert!(text(&o).contains("matches nothing"), "{}", text(&o));
     assert_eq!(p.snapshot(), before);
+    p.edit("t.yml", "  c: {expression", "  d: {expression");
+    let before = p.snapshot();
+    let o = p.run(&args);
+    assert_eq!(code(&o), 2, "{}", text(&o));
+    assert!(!text(&o).contains("updated "), "{}", text(&o));
+    assert_eq!(p.snapshot(), before);
+}
+
+#[test]
+fn a_table_rename_keeps_the_file_and_its_identity_path_and_says_so() {
+    for engine in ENGINES {
+        let s = engine.schema;
+        let p = Project::standard(engine);
+        std::fs::rename(p.path("parent.yml"), p.path(&format!("{s}.parent.yml"))).unwrap();
+        p.record();
+        let files = || -> Vec<String> {
+            let mut names: Vec<String> = std::fs::read_dir(p.dir.join("schema"))
+                .unwrap()
+                .chain(std::fs::read_dir(p.dir.join(".pbps/ids")).unwrap())
+                .map(|e| e.unwrap().file_name().to_string_lossy().into_owned())
+                .collect();
+            names.sort();
+            names
+        };
+        let before = files();
+        let said = p.ok(&[
+            "rename-table",
+            &format!("{s}.parent"),
+            &format!("{s}.master"),
+        ]);
+        assert!(
+            said.contains(&format!(
+                "the file is still `{s}.parent.yml`; rename it if you like, then run `pbps plan`"
+            )),
+            "{said}"
+        );
+        assert_eq!(files(), before);
+        p.ok(&["plan", "--check"]);
+        // Negative: a file whose name never held the table says nothing.
+        let q = Project::standard(engine);
+        let said = q.ok(&["rename-table", &format!("{s}.child"), &format!("{s}.kid")]);
+        assert!(said.contains("the file is still `child.yml`"), "{said}");
+        let q = Project::standard(engine);
+        q.write("t.yml", &format!("table: {s}.zzz\ncolumns:\n  id: {{type: {}, nullable: false}}\nprimary_key: [id]\n", engine.int));
+        q.record();
+        let said = q.ok(&["rename-table", &format!("{s}.zzz"), &format!("{s}.yyy")]);
+        assert!(!said.contains("the file is still"), "{said}");
+    }
+}
+
+#[test]
+fn a_pending_renamed_from_survives_a_table_rename() {
+    for engine in ENGINES {
+        let s = engine.schema;
+        let p = Project::standard(engine);
+        p.edit("parent.yml", "  id:\n", "  idx:\n");
+        p.edit("parent.yml", "primary_key: [id]", "primary_key: [idx]");
+        p.edit("parent.yml", "columns: [code, id]", "columns: [code, idx]");
+        p.edit(
+            "parent.yml",
+            "    nullable: false\n  code:",
+            "    nullable: false\n    renamed_from: id\n  code:",
+        );
+        p.ok(&[
+            "rename-table",
+            &format!("{s}.parent"),
+            &format!("{s}.master"),
+        ]);
+        // The pending rename is still pending, and the plan records it with the table's.
+        assert!(p.read("parent.yml").contains("renamed_from: id"));
+        let planned = p.ok(&["plan", "--no-input"]);
+        assert!(planned.contains("rename column id -> idx"), "{planned}");
+    }
+}
+
+#[test]
+fn a_batch_with_a_table_and_a_column_composes_and_one_refused_intent_writes_nothing() {
+    for engine in ENGINES {
+        let s = engine.schema;
+        let p = Project::standard(engine);
+        let said = p.ok(&[
+            "intent",
+            "--rename-table",
+            &format!("{s}.parent"),
+            &format!("{s}.master"),
+            "--rename",
+            &format!("{s}.master.code"),
+            "label",
+        ]);
+        assert!(
+            said.contains(&format!("{s}.master.code -> label")),
+            "{said}"
+        );
+        let child = p.read("child.yml");
+        assert!(child.contains(&format!("{s}.master(label)")), "{child}");
+        p.ok(&["validate"]);
+
+        let p = Project::standard(engine);
+        refused(
+            &p,
+            &[
+                "intent",
+                "--rename",
+                &format!("{s}.parent.code"),
+                "label",
+                "--rename",
+                &format!("{s}.parent.nothing"),
+                "x",
+            ],
+            "there is no column",
+        );
+    }
+}
+
+/// A run that stopped after some of its files is finished by the same command,
+/// from each state the stop can leave: the key's file written first, or last.
+#[test]
+fn a_run_that_stopped_halfway_is_finished_by_the_same_command() {
+    for engine in ENGINES {
+        let s = engine.schema;
+        let args = ["rename", &format!("{s}.parent.code"), "label"];
+        let p = Project::standard(engine);
+        p.ok(&args);
+        let whole = p.snapshot();
+        // The key's file is written and nothing else: identity not recorded.
+        p.git(&["checkout", "-q", "--", ".pbps", "schema/child.yml"]);
+        p.ok(&args);
+        assert_eq!(p.snapshot(), whole);
+        // Everything but the key's file: it still holds the old name.
+        p.git(&["checkout", "-q", "--", ".pbps", "schema/parent.yml"]);
+        p.ok(&args);
+        assert_eq!(p.snapshot(), whole);
+    }
 }
 
 #[test]
@@ -1244,8 +1735,12 @@ fn renames_identity_cannot_read_write_nothing() {
     }
 }
 
+/// Two triggers of one name on two tables meet once the rename is done: SQL Server keeps
+/// them in one namespace, so `validate` refuses the result and the rename is refused
+/// whole, with every file and identity as it was. (They used to be left as written and
+/// listed; a name collision is no longer written, DEC-3325.7.)
 #[test]
-fn two_triggers_in_two_files_that_would_meet_are_both_left() {
+fn two_triggers_of_one_name_that_would_meet_refuse_the_rename_whole() {
     let p = Project::new(MSSQL);
     let trigger = |on: &str, n: u8| {
         format!("trigger: dbo.audit\non: dbo.{on}\ndefinition: |-\n  AFTER INSERT AS SELECT {n}\n")
@@ -1263,20 +1758,59 @@ fn two_triggers_in_two_files_that_would_meet_are_both_left() {
     p.edit("p.yml", "table: dbo.old\n", "table: dbo.new\n");
     p.write("b.yml", &trigger("new", 2));
     p.ok(&["fmt"]);
-    let before = (p.read("a.yml"), p.read("b.yml"), p.read("v.yml"));
-    let said = p.ok(&["rename-table", "dbo.old", "dbo.new"]);
-    assert_eq!((p.read("a.yml"), p.read("b.yml"), p.read("v.yml")), before);
-    assert!(
-        said.contains("`dbo.old` in `on` is left as written"),
-        "{said}"
+    refused(
+        &p,
+        &["rename-table", "dbo.old", "dbo.new"],
+        "`dbo.new.audit` and `dbo.old.audit` are both declared as `dbo.audit`",
     );
-    assert!(
-        said.contains("`depends_on` names trigger `dbo.old.audit`"),
-        "{said}"
+}
+
+/// What the walk carries is what is checked: a table's key the user edited first to
+/// `dbo.new`, and another table's `history:` still naming `dbo.old`. The rename carries
+/// the history slot to `dbo.new`, which a declared table holds; asked of the keys alone
+/// the project looked clean (round 5). Refused before anything is written.
+#[test]
+fn a_reference_the_rename_carries_into_a_taken_name_is_refused() {
+    let p = Project::new(MSSQL);
+    let versioned = |history: &str| {
+        format!(
+            "table: dbo.t\ncolumns:\n  id: {{type: int, nullable: false}}\n  vf: {{type: datetime2(7), nullable: false}}\n  vt: {{type: datetime2(7), nullable: false}}\n\nprimary_key: [id]\n\nsystem_time:\n  period: [vf, vt]\n  versioning:\n    history: {history}\n"
+        )
+    };
+    p.write(
+        "p.yml",
+        "table: dbo.old\ncolumns:\n  id: {type: int, nullable: false}\n",
     );
-    // Its text names no table here, so that advice would be wrong.
-    assert!(!said.contains("`ON` clause"), "{said}");
-    assert!(said.contains("`validate` still reports:"), "{said}");
+    p.write("t.yml", &versioned("dbo.t_history"));
+    p.record();
+    p.edit("p.yml", "table: dbo.old\n", "table: dbo.new\n");
+    p.write("t.yml", &versioned("dbo.old"));
+    p.ok(&["fmt"]);
+    refused(
+        &p,
+        &["rename-table", "dbo.old", "dbo.new"],
+        "as its history table",
+    );
+    // Positive: with the history on a name nothing holds, the same rename goes through.
+    p.write("t.yml", &versioned("dbo.t_history"));
+    p.ok(&["fmt"]);
+    p.ok(&["rename-table", "dbo.old", "dbo.new"]);
+}
+
+/// A routine declared without the argument list PostgreSQL needs is a problem of its
+/// own, not a name two things hold: an unrelated rename carries and lists it
+/// (DEC-3325.4) instead of refusing as `rename.new-exists`.
+#[test]
+fn a_routine_shape_problem_does_not_refuse_an_unrelated_rename() {
+    let p = Project::standard(POSTGRES);
+    p.write(
+        "g.yml",
+        "function: app.g\ndefinition: |-\n  RETURNS int LANGUAGE sql AS $$ SELECT 1 $$\n",
+    );
+    let said = p.ok(&["rename", "app.parent.code", "label"]);
+    assert!(said.contains("updated "), "{said}");
+    assert!(!said.contains("rename.new-exists"), "{said}");
+    assert!(said.contains("without an argument list"), "{said}");
 }
 
 /// A type rename carries nothing, so it neither walks nor asks `validate`.
@@ -1905,4 +2439,855 @@ fn a_missing_or_regular_file_declarations_directory_is_still_no_declarations_dir
             );
         }
     }
+}
+
+#[test]
+fn a_table_whose_name_is_part_of_a_file_name_gets_no_note_and_a_file_named_for_it_does() {
+    for engine in ENGINES {
+        let s = engine.schema;
+        let table = |name: &str| {
+            format!(
+                "table: {s}.{name}\ncolumns:\n  id: {{type: {}, nullable: false}}\nprimary_key: \
+                 [id]\n",
+                engine.int
+            )
+        };
+        // `par` is part of `partner.yml` and of the standard `parent.yml`, and is neither.
+        let p = Project::standard(engine);
+        p.write("partner.yml", &table("par"));
+        p.record();
+        let said = p.ok(&["rename-table", &format!("{s}.par"), &format!("{s}.pax")]);
+        assert!(!said.contains("the file is still"), "{said}");
+        // Positive: the file named for the table part, and for the whole name.
+        for file in ["par.yml".to_owned(), format!("{s}.par.yml")] {
+            let p = Project::standard(engine);
+            p.write(&file, &table("par"));
+            p.record();
+            let said = p.ok(&["rename-table", &format!("{s}.par"), &format!("{s}.pax")]);
+            assert!(
+                said.contains(&format!("the file is still `{file}`")),
+                "{said}"
+            );
+        }
+    }
+}
+
+/// The new name is recorded and its declaration was deleted by hand, with no
+/// `drop`. The key step would make the rename look possible; the resolver
+/// refuses, and it does so before any byte is written.
+#[test]
+fn a_new_name_recorded_for_a_deleted_declaration_is_refused_before_any_write() {
+    for engine in ENGINES {
+        let s = engine.schema;
+        let p = Project::new(engine);
+        let (int, txt) = (engine.int, engine.text);
+        p.write(
+            "parent.yml",
+            &format!(
+                "table: {s}.parent\ncolumns:\n  id: {{type: {int}, nullable: false}}\n  \
+                 code: {{type: {txt}}}\n  label: {{type: {txt}}}\nprimary_key: [id]\n"
+            ),
+        );
+        p.record();
+        p.write(
+            "parent.yml",
+            &format!(
+                "table: {s}.parent\ncolumns:\n  id: {{type: {int}, nullable: false}}\n  \
+                 code: {{type: {txt}}}\nprimary_key: [id]\n"
+            ),
+        );
+        p.ok(&["fmt"]);
+        p.git(&["add", "-A"]);
+        p.git(&["commit", "-qm", "label deleted by hand"]);
+        let before = p.snapshot();
+        let o = p.run(&["rename", &format!("{s}.parent.code"), "label"]);
+        let said = text(&o);
+        assert_eq!(code(&o), 2, "{said}");
+        assert!(
+            said.contains("already exists in the declarations"),
+            "{said}"
+        );
+        assert!(!said.contains("updated "), "{said}");
+        assert_eq!(p.snapshot(), before, "{said}");
+    }
+}
+
+impl Project {
+    /// `pbps` as a person types it: no `--no-input`, and a standard input that is
+    /// not a terminal, so what keeps it from asking is that nobody is there.
+    fn run_plain(&self, args: &[&str], input: &str) -> Output {
+        use std::io::Write as _;
+        let mut child = Command::new(BIN)
+            .arg("--project")
+            .arg(&self.dir)
+            .args(args)
+            .stdin(std::process::Stdio::piped())
+            .stdout(std::process::Stdio::piped())
+            .stderr(std::process::Stdio::piped())
+            .spawn()
+            .unwrap();
+        child
+            .stdin
+            .take()
+            .unwrap()
+            .write_all(input.as_bytes())
+            .unwrap();
+        child.wait_with_output().unwrap()
+    }
+}
+
+/// `plan` never rewrites the user's YAML except after an explicit answer at the
+/// prompt (SPEC 6.2), so a plan that cannot ask asks nothing and writes nothing.
+fn pending_rename(engine: Engine) -> Project {
+    let p = Project::standard(engine);
+    p.edit("parent.yml", "\n  code:\n", "\n  label:\n");
+    p
+}
+
+fn assert_asks_nothing_and_writes_nothing(p: &Project, o: &Output, engine: Engine) {
+    let said = text(o);
+    assert_eq!(code(o), 2, "{said}");
+    assert!(
+        said.contains("could not be decided automatically"),
+        "{said}"
+    );
+    assert!(
+        said.contains(&format!("pbps rename {}.parent.code label", engine.schema)),
+        "{said}"
+    );
+    assert!(!said.contains("Which is it?"), "{said}");
+    assert!(!said.contains("A rename answer also updates"), "{said}");
+    let _ = p;
+}
+
+#[test]
+fn plan_check_writes_no_declaration() {
+    for engine in ENGINES {
+        let p = pending_rename(engine);
+        let before = p.snapshot();
+        // An answer waiting on standard input is not read either.
+        let o = p.run_plain(&["plan", "--check"], "1\n");
+        assert_asks_nothing_and_writes_nothing(&p, &o, engine);
+        assert_eq!(p.snapshot(), before);
+        // Positive: the command the output names does carry the names.
+        p.ok(&["rename", &format!("{}.parent.code", engine.schema), "label"]);
+        assert!(p.read("child.yml").contains("parent(label)"));
+    }
+}
+
+#[test]
+fn no_input_writes_no_declaration() {
+    for engine in ENGINES {
+        let p = pending_rename(engine);
+        let before = p.snapshot();
+        let o = p.run(&["plan"]);
+        assert_asks_nothing_and_writes_nothing(&p, &o, engine);
+        assert_eq!(p.snapshot(), before);
+        // Without `--no-input` and with no terminal it is the same.
+        let o = p.run_plain(&["plan"], "1\n");
+        assert_asks_nothing_and_writes_nothing(&p, &o, engine);
+        assert_eq!(p.snapshot(), before);
+    }
+}
+
+/// A table whose declaration says `renamed_from:` is still recorded under the old
+/// name, and so are its columns: the recorded owner of a column is found through the
+/// declarations' pending table renames as through the batch's.
+#[test]
+fn a_column_under_a_table_with_a_pending_rename_is_found_where_it_is_recorded() {
+    for engine in ENGINES {
+        let s = engine.schema;
+        let annotated = || {
+            let p = Project::new(engine);
+            p.write(
+                "parent.yml",
+                &format!(
+                    "table: {s}.parent\ncolumns:\n  id: {{type: {}, nullable: false}}\n  code: \
+                     {{type: {}}}\nprimary_key: [id]\n",
+                    engine.int, engine.text
+                ),
+            );
+            p.record();
+            p.edit(
+                "parent.yml",
+                &format!("table: {s}.parent"),
+                &format!("table: {s}.master\nrenamed_from: {s}.parent"),
+            );
+            p
+        };
+        let p = annotated();
+        let said = p.ok(&["rename", &format!("{s}.master.code"), "label"]);
+        assert!(
+            said.contains(&format!("{s}.master.code -> label")),
+            "{said}"
+        );
+        let file = p.read("parent.yml");
+        // The column's key changed, and the table's own annotation is still pending.
+        assert!(file.contains("label:") && !file.contains("code:"), "{file}");
+        assert!(
+            file.contains(&format!("renamed_from: {s}.parent")),
+            "{file}"
+        );
+        let planned = p.ok(&["plan", "--no-input"]);
+        assert!(planned.contains("rename column code -> label"), "{planned}");
+        // Negative: a column held under neither name is still a typo, and nothing is written.
+        let p = annotated();
+        refused(
+            &p,
+            &["rename", &format!("{s}.master.nope"), "label"],
+            "likely a typo",
+        );
+    }
+}
+
+#[test]
+fn a_blank_new_name_is_refused_as_blank_for_every_kind() {
+    for engine in ENGINES {
+        let p = Project::standard(engine);
+        let s = engine.schema;
+        for blank in ["   ", "\t"] {
+            refused(
+                &p,
+                &["rename", &format!("{s}.parent.code"), blank],
+                "give the new column name alone",
+            );
+            refused(
+                &p,
+                &[
+                    "rename-table",
+                    &format!("{s}.parent"),
+                    &format!("{s}.{blank}"),
+                ],
+                "give a table name that is not blank",
+            );
+            if engine.roles {
+                refused(
+                    &p,
+                    &["rename-role", "reader", blank],
+                    "give a role name that is not blank",
+                );
+            }
+        }
+        // Negative: a role name with padding is not blank and keeps its bytes.
+        if engine.roles {
+            p.ok(&["rename-role", "reader", " rd "]);
+            assert!(
+                p.read("reader.yml").contains(" rd "),
+                "{}",
+                p.read("reader.yml")
+            );
+        }
+    }
+}
+
+/// A partitioned parent and a column of it are renamed together; a consumer that
+/// names the column through a partition is told, as one naming it through the parent.
+#[test]
+fn a_consumer_naming_a_partitions_column_is_listed_when_the_parent_is_renamed_too() {
+    let p = Project::new(POSTGRES);
+    p.write(
+        "app.ev.yml",
+        "table: app.ev\ncolumns:\n  id: {type: integer, nullable: false}\n  ts: {type: date, \
+         nullable: false}\nprimary_key: [id, ts]\npartition_by: [ts]\npartitions:\n  \
+         ev_2026_11: {from: ['2026-11-01'], to: ['2026-12-01']}\n  ev_rest: default\n",
+    );
+    p.record();
+    std::fs::write(
+        p.dir.join("pbps.yml"),
+        "dialect: postgres\nconsumers:\n  c:\n    uses: [app.ev_rest.ts, app.ev.ts, other.t.ts]\n",
+    )
+    .unwrap();
+    let said = p.ok(&[
+        "intent",
+        "--rename-table",
+        "app.ev",
+        "app.events",
+        "--rename",
+        "app.events.ts",
+        "at",
+    ]);
+    // One line per entry per rename, each as written in `pbps.yml` and naming its rename.
+    for line in [
+        "`consumers.c.uses` still names `app.ev_rest.ts` (column `app.events.ts` is now `at`)",
+        "`consumers.c.uses` still names `app.ev.ts` (column `app.events.ts` is now `at`)",
+        "`consumers.c.uses` still names `app.ev.ts` (table `app.ev` is now `app.events`)",
+    ] {
+        assert!(said.contains(line), "{line}\n{said}");
+    }
+    // Negative: an entry of an unrelated table is not listed, for either rename.
+    assert!(!said.contains("still names `other.t.ts`"), "{said}");
+}
+
+/// A trigger's name is a table's name where the engine keeps them in one namespace
+/// per schema (SQL Server): the rename is refused before anything is written, as it is
+/// for a view. Where the trigger's name is its own (PostgreSQL, SQLite) it is allowed.
+#[test]
+fn a_name_a_trigger_holds_is_refused_only_where_the_engine_keeps_it_beside_tables() {
+    for engine in ENGINES {
+        let s = engine.schema;
+        let definition = match engine.dialect {
+            "mssql" => "AFTER INSERT AS SELECT 1".to_owned(),
+            "postgres" => {
+                format!("BEFORE INSERT ON {s}.child FOR EACH ROW EXECUTE FUNCTION {s}.noop()")
+            }
+            _ => format!("AFTER INSERT ON {s}.child BEGIN SELECT 1; END"),
+        };
+        let with_trigger = || {
+            let p = Project::standard(engine);
+            p.write(
+                "trg.yml",
+                &format!("trigger: {s}.audit\non: {s}.child\ndefinition: {definition}\n"),
+            );
+            p
+        };
+        let args = [
+            "rename-table",
+            &format!("{s}.parent"),
+            &format!("{s}.audit"),
+        ];
+        if engine.dialect == "mssql" {
+            refused(
+                &with_trigger(),
+                &args,
+                &format!("`{s}.audit` is declared both as a table and as a trigger"),
+            );
+        } else {
+            let said = with_trigger().ok(&args);
+            assert!(!said.contains("declared both as a table"), "{said}");
+        }
+    }
+}
+
+/// A table or a role can be declared under both names in two files: the refusal names
+/// both files, each with what it declares. A column's two names are in one file, and the
+/// wording for one file stays for it.
+#[test]
+fn both_declared_names_both_files_when_they_are_two() {
+    for engine in ENGINES {
+        let s = engine.schema;
+        let p = Project::standard(engine);
+        p.write(
+            "other.yml",
+            &format!(
+                "table: {s}.master\ncolumns:\n  id: {{type: {}, nullable: false}}\nprimary_key: [id]\n",
+                engine.int
+            ),
+        );
+        let said = format!(
+            "{} declares `{s}.parent` and {} declares `{s}.master`.",
+            native("schema/parent.yml"),
+            native("schema/other.yml")
+        );
+        refused(
+            &p,
+            &[
+                "rename-table",
+                &format!("{s}.parent"),
+                &format!("{s}.master"),
+            ],
+            &said,
+        );
+        if engine.roles {
+            let p = Project::standard(engine);
+            p.write(
+                "other_role.yml",
+                &format!("role: reader2\ngrants:\n  {s}.parent: [select]\n"),
+            );
+            let said = format!(
+                "{} declares `reader` and {} declares `reader2`.",
+                native("schema/reader.yml"),
+                native("schema/other_role.yml")
+            );
+            refused(&p, &["rename-role", "reader", "reader2"], &said);
+        }
+    }
+}
+
+/// An index's name is a table's name where the engine keeps them in one namespace per
+/// schema (PostgreSQL, SQLite); SQL Server gives an index its table's namespace, so the
+/// same name there is allowed. The refusal names the index and its table.
+#[test]
+fn a_name_an_index_holds_is_refused_only_where_the_engine_keeps_it_beside_tables() {
+    for engine in ENGINES {
+        let s = engine.schema;
+        let p = Project::standard(engine);
+        p.edit(
+            "child.yml",
+            "primary_key: [id]",
+            "primary_key: [id]\nindexes:\n  x:\n    columns: [parent_code]",
+        );
+        p.ok(&["fmt"]);
+        let args = ["rename-table", &format!("{s}.parent"), &format!("{s}.x")];
+        if engine.dialect == "mssql" {
+            p.ok(&args);
+        } else {
+            refused(
+                &p,
+                &args,
+                &format!("index `{s}.child.x` are both named `{s}.x`"),
+            );
+        }
+    }
+}
+
+/// A standalone sequence is a relation of its schema on PostgreSQL, so its name is a
+/// table's name there. The other engines declare none (SQLite has no sequences; SQL
+/// Server's are refused altogether), so there is nothing to ask of them.
+#[test]
+fn a_name_a_sequence_holds_is_refused_on_postgresql() {
+    for engine in ENGINES.into_iter().filter(|e| e.dialect == "postgres") {
+        let s = engine.schema;
+        let p = Project::standard(engine);
+        p.write("q.sequence.yml", &format!("sequence: {s}.x\n"));
+        refused(
+            &p,
+            &["rename-table", &format!("{s}.parent"), &format!("{s}.x")],
+            &format!("sequence `{s}.x` are both named `{s}.x`"),
+        );
+        // Negative: a name nothing holds is renamed.
+        p.ok(&["rename-table", &format!("{s}.parent"), &format!("{s}.free")]);
+    }
+}
+
+/// A serial column's named sequence is a relation of its schema (PostgreSQL), checked by
+/// `validate` in a pass of its own; the rename asks every pass `validate` runs, so a table
+/// cannot be renamed onto it.
+#[test]
+fn a_name_a_serial_columns_named_sequence_holds_is_refused() {
+    let engine = POSTGRES;
+    let s = engine.schema;
+    let p = Project::standard(engine);
+    p.write(
+        "t.yml",
+        &format!(
+            "table: {s}.t\ncolumns:\n  id: {{type: serial, nullable: false, sequence: \
+             {{name: reserved_seq}}}}\nprimary_key: [id]\n"
+        ),
+    );
+    p.ok(&["fmt"]);
+    refused(
+        &p,
+        &[
+            "rename-table",
+            &format!("{s}.parent"),
+            &format!("{s}.reserved_seq"),
+        ],
+        "the sequence of `serial` column `app.t.id` are both named `app.reserved_seq`",
+    );
+    // Negative: an unnamed serial's default sequence name is not a claim `validate` makes.
+    p.ok(&[
+        "rename-table",
+        &format!("{s}.parent"),
+        &format!("{s}.t_id_seq"),
+    ]);
+}
+
+/// A name `validate` refuses because of what the engine itself makes for a table: the
+/// index behind an unnamed key. Asked of the table renamed (its new derived names meet
+/// a table that exists) and of the name it takes (it meets another table's).
+#[test]
+fn a_rename_onto_or_into_a_name_an_unnamed_keys_index_makes_is_refused() {
+    let engine = POSTGRES;
+    let s = engine.schema;
+    let p = Project::standard(engine);
+    refused(
+        &p,
+        &[
+            "rename-table",
+            &format!("{s}.parent"),
+            &format!("{s}.child_pkey"),
+        ],
+        "are both named `app.child_pkey`",
+    );
+    // The reverse: `u`'s own unnamed key would make `u_pkey`, which a table holds.
+    p.write(
+        "w.yml",
+        &format!("table: {s}.u_pkey\ncolumns:\n  id: {{type: integer, nullable: false}}\nprimary_key: [id]\n"),
+    );
+    p.ok(&["fmt"]);
+    refused(
+        &p,
+        &["rename-table", &format!("{s}.parent"), &format!("{s}.u")],
+        "are both named `app.u_pkey`",
+    );
+    // Negative: a name nothing derived holds is renamed.
+    p.ok(&["rename-table", &format!("{s}.parent"), &format!("{s}.free")]);
+}
+
+/// SQL Server keeps every constraint in the namespace tables are in; PostgreSQL and SQLite
+/// keep a foreign key's name to its table, so the same name is allowed there.
+#[test]
+fn a_name_a_constraint_holds_is_refused_only_where_constraints_share_the_tables_namespace() {
+    for engine in ENGINES {
+        let s = engine.schema;
+        for name in ["fk_child", "uq_parent"] {
+            let p = Project::standard(engine);
+            let args = [
+                "rename-table",
+                &format!("{s}.parent"),
+                &format!("{s}.{name}"),
+            ];
+            // A unique constraint's index is a relation on PostgreSQL too.
+            let refuses =
+                engine.dialect == "mssql" || (engine.dialect == "postgres" && name == "uq_parent");
+            if refuses {
+                refused(&p, &args, &format!("are both named `{s}.{name}`"));
+            } else {
+                p.ok(&args);
+            }
+        }
+    }
+}
+
+/// The rename is judged by the declarations as the whole batch leaves them: any name
+/// `validate` refuses there refuses the rename, with nothing written. A project that
+/// already holds such a collision is refused too (no plan can be made of it), and the
+/// same rename goes through once the collision is removed.
+#[test]
+fn a_project_that_already_holds_a_collision_is_refused_and_the_rename_goes_through_once_it_is_gone()
+{
+    let engine = POSTGRES;
+    let s = engine.schema;
+    let p = Project::standard(engine);
+    let with = "indexes:\n  v:\n    columns: [code]\n  ix_parent:";
+    p.edit("parent.yml", "indexes:\n  ix_parent:", with);
+    p.ok(&["fmt"]);
+    let args = ["rename-table", &format!("{s}.parent"), &format!("{s}.free")];
+    refused(
+        &p,
+        &args,
+        "With this rename the declarations hold a name `validate` refuses:",
+    );
+    // Removed, the same rename goes through.
+    p.edit("parent.yml", "  v:\n    columns: [code]\n", "");
+    p.ok(&args);
+}
+
+/// A table and a view of one name, and another view: renaming the table onto the other
+/// view is refused, though the project's old diagnostic and the new one read alike.
+#[test]
+fn a_table_beside_a_view_of_its_name_cannot_be_renamed_onto_another_view() {
+    let engine = POSTGRES;
+    let s = engine.schema;
+    let p = Project::standard(engine);
+    p.write(
+        "va.yml",
+        &format!("view: {s}.parent\ndefinition: |-\n  SELECT 1 AS one\n"),
+    );
+    p.ok(&["fmt"]);
+    refused(
+        &p,
+        &["rename-table", &format!("{s}.parent"), &format!("{s}.v")],
+        &format!("`{s}.v` is declared both as a table and as a view"),
+    );
+}
+
+/// Each rename of a batch is judged against the batch's result, not one by one: `a` onto
+/// `orders` and `b` onto the name `orders`' own unnamed key would make are each fine
+/// alone and collide together. Nothing is written; a clean batch of two renames goes
+/// through.
+#[test]
+fn a_batch_whose_renames_meet_each_other_is_refused_whole_and_a_clean_one_goes_through() {
+    let engine = POSTGRES;
+    let s = engine.schema;
+    let batch = |first: &str, second: &str| {
+        let (first, second) = (format!("{s}.{first}"), format!("{s}.{second}"));
+        vec![
+            "intent".to_owned(),
+            "--rename-table".to_owned(),
+            format!("{s}.parent"),
+            first,
+            "--rename-table".to_owned(),
+            format!("{s}.child"),
+            second,
+        ]
+    };
+    let (first, second) = ("orders", "orders_pkey");
+    // Each alone is allowed.
+    Project::standard(engine).ok(&[
+        "rename-table",
+        &format!("{s}.parent"),
+        &format!("{s}.{first}"),
+    ]);
+    Project::standard(engine).ok(&[
+        "rename-table",
+        &format!("{s}.child"),
+        &format!("{s}.{second}"),
+    ]);
+    let p = Project::standard(engine);
+    let args = batch(first, second);
+    let args: Vec<&str> = args.iter().map(String::as_str).collect();
+    refused(&p, &args, "are both named `app.orders_pkey`");
+    let p = Project::standard(engine);
+    let args = batch("orders", "line_items");
+    p.ok(&args.iter().map(String::as_str).collect::<Vec<_>>());
+}
+
+/// The batch is decided as a whole (DEC-3325.9). Two renames to one new name each find it
+/// unused in the files, so only the batch can see them meet: refused as an intent (exit 2,
+/// every file byte-equal), naming both, for each kind of name. Before, two tables or two roles
+/// were rekeyed to one key and the loader reported a duplicate declaration (exit 1), though
+/// the files on disk were valid.
+#[test]
+fn two_renames_to_one_new_name_are_refused_by_name_before_any_file_changes() {
+    for engine in ENGINES {
+        let s = engine.schema;
+        let p = Project::standard(engine);
+        refused(
+            &p,
+            &[
+                "intent",
+                "--rename-table",
+                &format!("{s}.parent"),
+                &format!("{s}.n"),
+                "--rename-table",
+                &format!("{s}.child"),
+                &format!("{s}.n"),
+            ],
+            &format!(
+                "this batch renames both `{s}.parent` and `{s}.child` to `{s}.n`, and one name \
+                 holds one table"
+            ),
+        );
+        refused(
+            &p,
+            &[
+                "intent",
+                "--rename",
+                &format!("{s}.parent.code"),
+                "label",
+                "--rename",
+                &format!("{s}.parent.id"),
+                "label",
+            ],
+            &format!(
+                "this batch renames both `{s}.parent.code` and `{s}.parent.id` to \
+                 `{s}.parent.label`, and one name holds one column"
+            ),
+        );
+        // One table under two spellings: the batch renames the table, names one of its
+        // columns under the old name and another under the new one. Both are columns of one
+        // file, so they meet, and the batch says so before a file is rekeyed.
+        refused(
+            &p,
+            &[
+                "intent",
+                "--rename-table",
+                &format!("{s}.parent"),
+                &format!("{s}.u"),
+                "--rename",
+                &format!("{s}.parent.code"),
+                "label",
+                "--rename",
+                &format!("{s}.u.id"),
+                "label",
+            ],
+            "and one name holds one column",
+        );
+        // The same new name in two tables is two columns, not one: nothing meets.
+        p.ok(&[
+            "intent",
+            "--rename",
+            &format!("{s}.parent.code"),
+            "label",
+            "--rename",
+            &format!("{s}.child.parent_code"),
+            "label",
+        ]);
+        if engine.roles {
+            let p = Project::standard(engine);
+            p.write("other.yml", "role: other\n");
+            p.record();
+            refused(
+                &p,
+                &[
+                    "intent",
+                    "--rename-role",
+                    "reader",
+                    "q",
+                    "--rename-role",
+                    "other",
+                    "q",
+                ],
+                "this batch renames both `reader` and `other` to `q`, and one name holds one role",
+            );
+        }
+    }
+}
+
+/// What the files already say decides a chain, a swap and a rename onto a name another
+/// rename of the batch vacates: the new name is declared now, so each is refused as existing,
+/// which is true. They are pinned, not widened: a batch is not allowed to rely on the order
+/// of its own renames.
+#[test]
+fn a_chain_a_swap_and_a_rename_onto_a_vacated_name_stay_refused_as_existing() {
+    for engine in ENGINES {
+        let s = engine.schema;
+        let p = Project::standard(engine);
+        let table = |from: &str, to: &str| {
+            vec![
+                "--rename-table".to_owned(),
+                format!("{s}.{from}"),
+                format!("{s}.{to}"),
+            ]
+        };
+        let batch = |parts: Vec<Vec<String>>| {
+            let mut args = vec!["intent".to_owned()];
+            args.extend(parts.into_iter().flatten());
+            args
+        };
+        for (args, says) in [
+            // A chain, in either order, and a rename onto a name another vacates.
+            (
+                batch(vec![table("parent", "child"), table("child", "n")]),
+                format!("a table `{s}.child` already exists."),
+            ),
+            (
+                batch(vec![table("child", "n"), table("parent", "child")]),
+                format!("a table `{s}.child` already exists."),
+            ),
+            // A swap.
+            (
+                batch(vec![table("parent", "child"), table("child", "parent")]),
+                format!("a table `{s}.child` already exists."),
+            ),
+            // Columns of one table: a swap.
+            (
+                batch(vec![])
+                    .into_iter()
+                    .chain([
+                        "--rename".to_owned(),
+                        format!("{s}.parent.id"),
+                        "code".to_owned(),
+                        "--rename".to_owned(),
+                        format!("{s}.parent.code"),
+                        "id".to_owned(),
+                    ])
+                    .collect(),
+                format!("`{s}.parent` already has a column `code`."),
+            ),
+        ] {
+            let args: Vec<&str> = args.iter().map(String::as_str).collect();
+            refused(&p, &args, &says);
+        }
+        if engine.roles {
+            let p = Project::standard(engine);
+            p.write("other.yml", "role: other\n");
+            p.record();
+            refused(
+                &p,
+                &[
+                    "intent",
+                    "--rename-role",
+                    "reader",
+                    "other",
+                    "--rename-role",
+                    "other",
+                    "reader",
+                ],
+                "a role `other` already exists.",
+            );
+        }
+    }
+}
+
+/// A rename given twice is one rename: the declarations are the ones the single rename
+/// gives. One key to two new names is not a rename of the batch's own: nothing is written
+/// (the identity resolver, as before).
+#[test]
+fn the_same_rename_given_twice_is_one_rename_and_one_key_to_two_names_is_refused() {
+    for engine in ENGINES {
+        let s = engine.schema;
+        let declarations = |p: &Project| -> Vec<String> {
+            ["parent.yml", "child.yml", "v.yml"]
+                .iter()
+                .map(|name| p.read(name))
+                .collect()
+        };
+        let once = Project::standard(engine);
+        once.ok(&[
+            "intent",
+            "--rename-table",
+            &format!("{s}.parent"),
+            &format!("{s}.master"),
+            "--rename",
+            &format!("{s}.master.code"),
+            "label",
+        ]);
+        let twice = Project::standard(engine);
+        twice.ok(&[
+            "intent",
+            "--rename-table",
+            &format!("{s}.parent"),
+            &format!("{s}.master"),
+            "--rename-table",
+            &format!("{s}.parent"),
+            &format!("{s}.master"),
+            "--rename",
+            &format!("{s}.master.code"),
+            "label",
+            "--rename",
+            &format!("{s}.master.code"),
+            "label",
+        ]);
+        assert_eq!(declarations(&once), declarations(&twice));
+        twice.ok(&["validate"]);
+
+        let p = Project::standard(engine);
+        refused(
+            &p,
+            &[
+                "intent",
+                "--rename",
+                &format!("{s}.parent.code"),
+                "a",
+                "--rename",
+                &format!("{s}.parent.code"),
+                "b",
+            ],
+            "matches nothing",
+        );
+    }
+}
+
+/// Many columns of one table, and a column in each of many tables, in one batch: each key
+/// goes to its own place, the columns of a table are rekeyed in one pass and keep their
+/// positions, and the project validates. (The cost is pinned by the structure: a change
+/// carries its file, so applying searches no file; this pins that the grouping is right.)
+#[test]
+fn a_wide_batch_renames_each_key_in_its_own_file_and_keeps_the_columns_in_place() {
+    let engine = POSTGRES;
+    let s = engine.schema;
+    let p = Project::named(engine, "-wide");
+    for n in 0..12 {
+        p.write(
+            &format!("t{n}.yml"),
+            &format!(
+                "table: {s}.t{n}\ncolumns:\n  id: {{type: integer, nullable: false}}\n  \
+                 a: {{type: text}}\n  b: {{type: text}}\n  c: {{type: text}}\nprimary_key: [id]\n"
+            ),
+        );
+    }
+    p.record();
+    let mut args = vec!["intent".to_owned()];
+    for n in 0..12 {
+        for (from, to) in [("a", "pa"), ("c", "pc"), ("b", "pb")] {
+            args.extend([
+                "--rename".to_owned(),
+                format!("{s}.t{n}.{from}"),
+                to.to_owned(),
+            ]);
+        }
+    }
+    p.ok(&args.iter().map(String::as_str).collect::<Vec<_>>());
+    for n in 0..12 {
+        let file = p.read(&format!("t{n}.yml"));
+        let at = |name: &str| file.find(&format!("\n  {name}:")).unwrap_or(usize::MAX);
+        assert!(
+            at("id") < at("pa") && at("pa") < at("pb") && at("pb") < at("pc"),
+            "{file}"
+        );
+        assert!(at("a") == usize::MAX && at("b") == usize::MAX && at("c") == usize::MAX);
+    }
+    p.ok(&["validate"]);
 }

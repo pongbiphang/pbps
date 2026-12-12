@@ -452,18 +452,20 @@ fn a_command_typo_reports_the_rename_without_inventing_an_annotation() {
     assert_eq!(code(&d.run(&["plan"])), 0);
     d.commit();
     let before = crate::idtree::snapshot(&d.dir);
+    // The command refuses a name nothing holds before anything is written, as the typed
+    // `rename.unknown` (DEC-3325.6): it names what is missing and calls it a probable typo.
     for (args, expected) in [
         (
             vec!["rename", "dbo.t.nosuch", "zzz"],
-            "rename column dbo.t.nosuch -> dbo.t.zzz",
+            "there is no column `dbo.t.nosuch`",
         ),
         (
             vec!["rename-table", "dbo.nosuch", "dbo.zzz"],
-            "rename table dbo.nosuch -> dbo.zzz",
+            "there is no table `dbo.nosuch`",
         ),
         (
             vec!["rename-role", "nosuch", "zzz"],
-            "rename role nosuch -> zzz",
+            "there is no role `nosuch`",
         ),
     ] {
         let o = d.run(&args);
@@ -471,7 +473,7 @@ fn a_command_typo_reports_the_rename_without_inventing_an_annotation() {
         let text = stderr(&o);
         assert!(text.contains(expected), "{text}");
         assert!(!text.contains("renamed_from"), "{text}");
-        assert!(text.contains("command") && text.contains("retry"), "{text}");
+        assert!(text.contains("likely a typo"), "{text}");
         assert_eq!(crate::idtree::snapshot(&d.dir), before);
     }
 }

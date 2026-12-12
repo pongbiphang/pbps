@@ -7961,6 +7961,172 @@ fn a_terminal_asks_for_the_conversion_and_the_typed_expression_is_recorded() {
     );
 }
 
+/// What an answered rename leaves for the user to edit (a consumer contract that still
+/// names the old column) is printed by the plan that carried it. Under `--format json`
+/// that plan prints nothing and restarts, and the restarted plan no longer has the old
+/// name to find it again, so the report of the restarted plan must carry it. A rename
+/// that leaves nothing adds nothing.
+#[cfg(target_os = "linux")]
+#[test]
+fn an_answered_rename_under_json_keeps_what_it_left_to_edit_and_a_clean_one_adds_nothing() {
+    let run = |label: &str, config: &str, flags: &str| {
+        let d = Demo::new(label);
+        std::fs::write(d.dir.join("pbps.yml"), config).unwrap();
+        d.table("table: dbo.t\ncolumns:\n  customer_name: {type: text}\n");
+        assert_eq!(code(&d.run(&["plan"])), 0);
+        d.commit();
+        d.table("table: dbo.t\ncolumns:\n  full_name: {type: text}\n");
+        let out = pty::run(
+            &format!("{BIN} --project {} plan{flags}", d.dir.display()),
+            b"1\n",
+        );
+        let text = stdout(&out);
+        assert!(crate::idtree::text(&d.dir).contains("full_name"), "{text}");
+        text
+    };
+    let contract = "dialect: postgres\nconsumers:\n  report:\n    uses: [dbo.t.customer_name]\n";
+    let json = run("left-json", contract, " --format json");
+    assert!(json.contains("\"rename.contract\""), "{json}");
+    assert!(json.contains("still names `dbo.t.customer_name`"), "{json}");
+    // The human path says it once, as before.
+    let human = run("left-human", contract, "");
+    assert_eq!(
+        human.matches("still names `dbo.t.customer_name`").count(),
+        1,
+        "{human}"
+    );
+    // Negative: nothing left, nothing added.
+    let clean = run("left-none", "dialect: postgres\n", " --format json");
+    assert!(!clean.contains("rename.contract"), "{clean}");
+}
+
+/// A rename answered at the prompt and then a conversion asked of the restarted plan:
+/// whether the conversion is accepted (the plan restarts again) or declined (the plan
+/// reports `plan.conversion-required`), the JSON report still holds what the rename
+/// left to edit, because every plan report starts from it (round 5).
+#[cfg(target_os = "linux")]
+#[test]
+fn what_a_rename_left_to_edit_survives_the_conversion_that_follows_it() {
+    let run = |label: &str, input: &[u8]| {
+        let d = Demo::new(label);
+        std::fs::write(
+            d.dir.join("pbps.yml"),
+            "dialect: postgres\nconsumers:\n  report:\n    uses: [dbo.t.customer_name]\n",
+        )
+        .unwrap();
+        d.table("table: dbo.t\ncolumns:\n  customer_name: {type: text}\n  amount: {type: text}\n");
+        assert_eq!(code(&d.run(&["plan"])), 0);
+        d.commit();
+        d.table("table: dbo.t\ncolumns:\n  full_name: {type: text}\n  amount: {type: integer}\n");
+        let out = pty::run(
+            &format!("{BIN} --project {} plan --format json", d.dir.display()),
+            input,
+        );
+        stdout(&out)
+    };
+    let accepted = run("left-convert-yes", b"1\nnullif(amount, '')::integer\n");
+    assert!(accepted.contains("\"rename.contract\""), "{accepted}");
+    let declined = run("left-convert-no", b"1\n\n");
+    assert!(declined.contains("plan.conversion-required"), "{declined}");
+    assert!(declined.contains("\"rename.contract\""), "{declined}");
+}
+
+/// A table renamed at the prompt onto `column::app.new`, which makes a view's short
+/// `depends_on` item `column::app.new.c` ambiguous: the answer cannot be staged, so
+/// nothing is recorded, and under `--format json` that is a structured failure naming
+/// the file and the reason, not prose on stderr beside an empty stdout (round 5).
+#[cfg(target_os = "linux")]
+#[test]
+fn a_prompt_answer_that_cannot_be_staged_is_reported_under_json_and_records_nothing() {
+    let d = Demo::new("stage-fails-json");
+    let w = |name: &str, body: &str| std::fs::write(d.dir.join("schema").join(name), body).unwrap();
+    w(
+        "n.yml",
+        "table: app.new\ncolumns:\n  c: {type: int, nullable: false}\n",
+    );
+    w(
+        "old.yml",
+        "table: dbo.old\ncolumns:\n  id: {type: int, nullable: false}\n",
+    );
+    w(
+        "trg.yml",
+        "trigger: dbo.c\non: dbo.old\ndefinition: |-\n  AFTER INSERT AS SELECT 1\n",
+    );
+    w(
+        "w.yml",
+        "view: dbo.w\ndepends_on: ['column::app.new.c']\ndefinition: |-\n  SELECT 1 AS one\n",
+    );
+    assert_eq!(code(&d.run(&["fmt"])), 0);
+    assert_eq!(code(&d.run(&["plan"])), 0);
+    d.commit();
+    let ids = crate::idtree::text(&d.dir);
+    w(
+        "old.yml",
+        "table: column::app.new\ncolumns:\n  id: {type: int, nullable: false}\n",
+    );
+    let run = |flags: &str| {
+        pty::run(
+            &format!("{BIN} --project {} plan{flags}", d.dir.display()),
+            b"1\n",
+        )
+    };
+    let out = run(" --format json");
+    let text = stdout(&out);
+    let start = text.find('{').unwrap_or_else(|| panic!("no JSON: {text}"));
+    // The terminal also carries stderr, so read the one document and ignore what follows.
+    let v: serde_json::Value = serde_json::Deserializer::from_str(&text[start..])
+        .into_iter()
+        .next()
+        .unwrap()
+        .expect(&text);
+    assert_eq!(v["result"], "unanswerable", "{text}");
+    let findings = v["findings"].to_string();
+    assert!(findings.contains("ambiguous"), "{text}");
+    assert!(findings.contains("w.yml"), "{text}");
+    assert_eq!(crate::idtree::text(&d.dir), ids, "nothing is recorded");
+}
+
+/// A prompt answer that cannot be carried (a declaration the rewrite would change is not in
+/// canonical form) is shown on stderr for a person; under `--format json` the same findings
+/// are in the report beside the blocker, with `pbps fmt` as the remedy, because the
+/// consumer reads no stderr. Nothing is recorded either way (round 6).
+#[cfg(target_os = "linux")]
+#[test]
+fn a_refused_carry_is_in_the_json_report_beside_the_blockers() {
+    let d = Demo::new("refused-carry-json");
+    std::fs::write(d.dir.join("pbps.yml"), "dialect: postgres\n").unwrap();
+    d.table(
+        "table: dbo.t\ncolumns:\n  customer_name: {type: text}\nunique:\n  uq: [customer_name]\n",
+    );
+    assert_eq!(code(&d.run(&["plan"])), 0);
+    d.commit();
+    // Not canonical (a comment `fmt` would keep, but the rewrite may not render), and still
+    // naming the old column.
+    d.table("# mine\ntable: dbo.t\ncolumns:\n  full_name: {type: text}\nunique:\n  uq: [customer_name]\n");
+    let ids = crate::idtree::text(&d.dir);
+    let out = pty::run(
+        &format!("{BIN} --project {} plan --format json", d.dir.display()),
+        b"1\n",
+    );
+    let text = stdout(&out);
+    let start = text.find('{').unwrap_or_else(|| panic!("no JSON: {text}"));
+    let v: serde_json::Value = serde_json::Deserializer::from_str(&text[start..])
+        .into_iter()
+        .next()
+        .unwrap()
+        .expect(&text);
+    let ids_found: Vec<&str> = v["findings"]
+        .as_array()
+        .unwrap()
+        .iter()
+        .filter_map(|f| f["id"].as_str())
+        .collect();
+    assert!(ids_found.contains(&"rename.not-canonical"), "{text}");
+    assert!(ids_found.contains(&"identity.ambiguous-columns"), "{text}");
+    assert!(v.to_string().contains(" fmt "), "{text}");
+    assert_eq!(crate::idtree::text(&d.dir), ids, "nothing is recorded");
+}
+
 /// The example is never what a blank answer means: stopping records nothing,
 /// and the person is given the command for the same question without a terminal.
 #[cfg(target_os = "linux")]

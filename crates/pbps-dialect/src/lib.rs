@@ -4474,6 +4474,50 @@ pub trait Dialect {
     }
 }
 
+/// The name a module holds in the namespace its schema's tables are in, where the
+/// engine keeps the two together (`Dialect::shares_namespace_with_tables`), and
+/// `None` where it does not. The one place that says so, for the check below and for
+/// a command that must not hand a table a name such a module holds (`rename-table`).
+pub fn name_shared_with_tables(
+    dialect: &(impl Dialect + ?Sized),
+    id: &ModuleId,
+    module: &Module,
+) -> Option<ObjectName> {
+    dialect
+        .shares_namespace_with_tables(module.kind)
+        .then(|| id.object_name())
+}
+
+/// Every refusal `validate` makes because two things hold one name in the namespace
+/// tables share with other relations: a module and a table, a history table and what
+/// holds its name, an index, a key, a sequence (declared or a serial column's own) or an
+/// engine-generated name and a table, and a constraint and a table where the engine
+/// keeps them together. The one place that lists these passes, so `validate` and a
+/// command that must not hand a table a name `validate` would refuse (`rename-table`)
+/// ask the same questions, and a new pass is added here or is in neither.
+pub fn name_collisions(
+    schema: &Schema,
+    dialect: &(impl Dialect + ?Sized),
+    conflicts: &pbps_model::diagnostic::SourceConflicts,
+) -> Vec<String> {
+    name_problems(schema, dialect, conflicts).0
+}
+
+/// [`name_collisions`] and, beside it, the routine shapes the same module pass found
+/// (a routine declared with or without the argument list its engine does not take),
+/// which need no second holder: what `validate` asks, from one pass over the modules.
+pub fn name_problems(
+    schema: &Schema,
+    dialect: &(impl Dialect + ?Sized),
+    conflicts: &pbps_model::diagnostic::SourceConflicts,
+) -> (Vec<String>, Vec<String>) {
+    let (mut problems, shapes) = module_name_problems(schema, dialect);
+    problems.extend(check_history_names(schema, dialect));
+    problems.extend(check_index_names_with_sources(schema, dialect, conflicts));
+    problems.extend(check_constraint_names(schema, dialect));
+    (problems, shapes)
+}
+
 /// Renders emitted statements as one script, honouring [`Statement::own_batch`].
 ///
 /// This lives here rather than in the CLI because "what a runnable script looks
@@ -4503,7 +4547,18 @@ pub trait Dialect {
 /// that is a pair of objects it cannot have. Removing the reason for a
 /// guarantee is not the same as replacing it.
 pub fn check_module_names(schema: &Schema, dialect: &(impl Dialect + ?Sized)) -> Vec<String> {
+    let (mut problems, shapes) = module_name_problems(schema, dialect);
+    problems.extend(shapes);
+    problems
+}
+
+/// The collisions, and the routine shapes, of the declared modules.
+fn module_name_problems(
+    schema: &Schema,
+    dialect: &(impl Dialect + ?Sized),
+) -> (Vec<String>, Vec<String>) {
     let mut problems = Vec::new();
+    let mut shapes = Vec::new();
     if dialect.trigger_names_are_database_wide() {
         let mut seen: BTreeMap<Cow<'_, str>, &ModuleId> = BTreeMap::new();
         for id in schema
@@ -4529,8 +4584,7 @@ pub fn check_module_names(schema: &Schema, dialect: &(impl Dialect + ?Sized)) ->
     // of their own, where `ModuleId` is already the whole identity.
     let mut shared: BTreeMap<ObjectName, &ModuleId> = BTreeMap::new();
     for (id, module) in &schema.modules {
-        if dialect.shares_namespace_with_tables(module.kind) {
-            let name = id.object_name();
+        if let Some(name) = name_shared_with_tables(dialect, id, module) {
             if let Some(first) = shared.insert(name.clone(), id)
                 && first != id
             {
@@ -4556,7 +4610,7 @@ pub fn check_module_names(schema: &Schema, dialect: &(impl Dialect + ?Sized)) ->
         }
         match id {
             ModuleId::Routine(_) if !dialect.overloads(module.kind) => {
-                problems.push(format!(
+                shapes.push(format!(
                     "`{id}` is declared with an argument list, but {} does not overload a {}: \
                      name it `{}` instead",
                     dialect.name(),
@@ -4571,7 +4625,7 @@ pub fn check_module_names(schema: &Schema, dialect: &(impl Dialect + ?Sized)) ->
             // under, and connected planning would see the same routine as a
             // drop and a create.
             ModuleId::Named(_) if dialect.overloads(module.kind) => {
-                problems.push(format!(
+                shapes.push(format!(
                     "`{id}` is declared without an argument list, but {} identifies a {} by its \
                      argument types: name it `{id}()` if it takes none, or list the types",
                     dialect.name(),
@@ -4582,7 +4636,7 @@ pub fn check_module_names(schema: &Schema, dialect: &(impl Dialect + ?Sized)) ->
             ModuleId::Routine(_) | ModuleId::Named(_) | ModuleId::Trigger { .. } => {}
         }
     }
-    problems
+    (problems, shapes)
 }
 
 /// The most columns a partition key may have on a standard build.
@@ -7377,6 +7431,35 @@ mod tests {
             "{:?}",
             check_module_names(&routine, &OverloadingDialect)
         );
+    }
+
+    /// A routine declared without the argument list its engine needs is a problem
+    /// that needs no second holder, so a command asking only about collisions
+    /// leaves it out, while `validate`'s list keeps it, in its order and words.
+    #[test]
+    fn a_routine_shape_is_no_collision_and_validate_still_lists_it() {
+        let schema = schema_with(
+            &[
+                ("app.customer", ModuleKind::View),
+                ("app.f", ModuleKind::Function),
+            ],
+            &["app.customer"],
+        );
+        let all = check_module_names(&schema, &OverloadingDialect);
+        assert_eq!(all.len(), 2, "{all:?}");
+        assert!(all.iter().any(|p| p.contains("without an argument list")));
+        let collisions = module_name_problems(&schema, &OverloadingDialect).0;
+        assert_eq!(collisions.len(), 1, "{collisions:?}");
+        assert!(collisions[0].contains("one namespace"), "{collisions:?}");
+        assert!(all.contains(&collisions[0]));
+        // Negative: with no table of that name the one problem left is the shape.
+        let alone = schema_with(&[("app.f", ModuleKind::Function)], &[]);
+        assert!(
+            module_name_problems(&alone, &OverloadingDialect)
+                .0
+                .is_empty()
+        );
+        assert_eq!(check_module_names(&alone, &OverloadingDialect).len(), 1);
     }
 
     /// Two modules can now hold one name — `ModuleId` distinguishes a trigger
