@@ -717,6 +717,85 @@ fn role_problems(
     out
 }
 
+/// How the closing line of a pull counts one kind of object.
+///
+/// Answered once per kind and walked with [`pbps_model::each_kind!`], so a kind added to
+/// `Schema` does not compile until it says whether the line names it: the line once counted
+/// four kinds of seven, and said so of a pull that had written a sequence, a text search
+/// object and a role (#2878, #3498).
+trait Counted: pbps_model::kinds::SchemaKind {
+    /// What the line calls the objects of the kind.
+    const NOUN: &'static str;
+    /// The place of a kind the line has always named, which it names even at none; `None`
+    /// for a kind it names only when the pull wrote one, after those, in the order of the
+    /// kind list.
+    const ALWAYS: Option<u8>;
+}
+
+impl Counted for pbps_model::kinds::Tables {
+    const NOUN: &'static str = "table(s)";
+    const ALWAYS: Option<u8> = Some(0);
+}
+
+impl Counted for pbps_model::kinds::Modules {
+    const NOUN: &'static str = "module(s)";
+    const ALWAYS: Option<u8> = Some(1);
+}
+
+impl Counted for pbps_model::kinds::Types {
+    const NOUN: &'static str = "type(s)";
+    const ALWAYS: Option<u8> = Some(2);
+}
+
+impl Counted for pbps_model::kinds::Extensions {
+    const NOUN: &'static str = "extension(s)";
+    const ALWAYS: Option<u8> = Some(3);
+}
+
+// A kind a pull rarely writes is named only when it wrote one: "0 role(s)" in the line of
+// every pull of tables would be noise beside the four the line has always counted.
+impl Counted for pbps_model::kinds::Search {
+    const NOUN: &'static str = "text search object(s)";
+    const ALWAYS: Option<u8> = None;
+}
+
+impl Counted for pbps_model::kinds::Sequences {
+    const NOUN: &'static str = "sequence(s)";
+    const ALWAYS: Option<u8> = None;
+}
+
+impl Counted for pbps_model::kinds::Roles {
+    const NOUN: &'static str = "role(s)";
+    const ALWAYS: Option<u8> = None;
+}
+
+/// The line `pull` ends its report of what it wrote with: every kind the pull wrote, counted
+/// from the schema that was written. A pull of tables, modules, types and extensions alone
+/// reads as it always did.
+pub(crate) fn pulled_line(schema: &Schema, dir: &Path) -> String {
+    let mut counted: Vec<(u8, String)> = Vec::new();
+    pbps_model::each_kind!(|K| {
+        let objects = <K as pbps_model::kinds::SchemaKind>::of(schema).len();
+        if objects > 0 || <K as Counted>::ALWAYS.is_some() {
+            // The sort is stable: the kinds that are named only when written keep the order of
+            // the kind list, after the four that always are.
+            counted.push((
+                <K as Counted>::ALWAYS.unwrap_or(u8::MAX),
+                format!("{objects} {}", <K as Counted>::NOUN),
+            ));
+        }
+    });
+    counted.sort_by_key(|(place, _)| *place);
+    let mut names: Vec<String> = counted.into_iter().map(|(_, text)| text).collect();
+    // `names` is never empty: four kinds are named at none.
+    let last = names.pop().unwrap_or_default();
+    format!(
+        "Pulled {} and {last} into `{}`.",
+        names.join(", "),
+        dir.display()
+    )
+}
+
 fn rendered(errors: Vec<pbps_dialect::DialectError>) -> Vec<String> {
     errors.iter().map(ToString::to_string).collect()
 }
@@ -2331,5 +2410,100 @@ mod tests {
         drop(stage);
         assert!(!parent.join("leaf").exists());
         assert!(parent.is_dir());
+    }
+
+    fn line_of(schema: &Schema) -> String {
+        pulled_line(schema, Path::new("schema"))
+    }
+
+    fn a_table() -> pbps_model::Table {
+        pbps_model::Table::default()
+    }
+
+    /// A pull of the four kinds the line has always counted reads exactly as it did, at none
+    /// of them too.
+    #[test]
+    fn a_pull_of_tables_modules_types_and_extensions_reads_as_it_always_did() {
+        let mut schema = Schema::default();
+        assert_eq!(
+            line_of(&schema),
+            "Pulled 0 table(s), 0 module(s), 0 type(s) and 0 extension(s) into `schema`."
+        );
+        schema
+            .tables
+            .insert(pbps_model::TableName::new("app", "t"), a_table());
+        schema.extensions.insert(
+            "citext".into(),
+            pbps_model::Extension {
+                schema: "public".into(),
+                version: "1.6".into(),
+            },
+        );
+        assert_eq!(
+            line_of(&schema),
+            "Pulled 1 table(s), 0 module(s), 0 type(s) and 1 extension(s) into `schema`."
+        );
+    }
+
+    /// Every kind the pull wrote is named, the ones the line did not use to count after the
+    /// four it did, and the last of them takes the "and".
+    #[test]
+    fn a_pull_names_each_kind_it_wrote_including_sequences_text_search_and_roles() {
+        let mut schema = Schema::default();
+        schema
+            .tables
+            .insert(pbps_model::TableName::new("app", "t"), a_table());
+        schema.sequences.insert(
+            "app.s".parse().unwrap(),
+            pbps_model::Sequence {
+                ty: pbps_model::ColumnType::simple("bigint"),
+                start: 1,
+                increment: 1,
+                options: Default::default(),
+            },
+        );
+        for (kind, name) in [
+            (pbps_model::SearchKind::Dictionary, "app.d"),
+            (pbps_model::SearchKind::Dictionary, "app.e"),
+        ] {
+            schema.search.insert(
+                pbps_model::SearchRef::new(kind, name.parse().unwrap()),
+                pbps_model::SearchObject::Dictionary {
+                    template: "pg_catalog.simple".parse().unwrap(),
+                    options: Default::default(),
+                },
+            );
+        }
+        schema
+            .roles
+            .insert(pbps_model::RoleName::new("reader"), Role::default());
+        assert_eq!(
+            line_of(&schema),
+            "Pulled 1 table(s), 0 module(s), 0 type(s), 0 extension(s), 2 text search \
+             object(s), 1 sequence(s) and 1 role(s) into `schema`."
+        );
+    }
+
+    /// Negative: a kind the pull wrote none of is not claimed, so a database with one role
+    /// says nothing of sequences or text search, and one with none of the three says nothing
+    /// of them at all.
+    #[test]
+    fn a_kind_the_pull_wrote_none_of_is_not_claimed() {
+        let mut schema = Schema::default();
+        schema
+            .roles
+            .insert(pbps_model::RoleName::new("reader"), Role::default());
+        let line = line_of(&schema);
+        assert_eq!(
+            line,
+            "Pulled 0 table(s), 0 module(s), 0 type(s), 0 extension(s) and 1 role(s) into `schema`."
+        );
+        for unclaimed in ["sequence", "text search"] {
+            assert!(!line.contains(unclaimed), "{line}");
+        }
+        let line = line_of(&Schema::default());
+        for unclaimed in ["sequence", "text search", "role"] {
+            assert!(!line.contains(unclaimed), "{line}");
+        }
     }
 }
