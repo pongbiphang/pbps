@@ -2250,3 +2250,85 @@ keys, while `é`/`e` and, where case is significant, a case pair (`İ` beside
 CLI test that `validate` reports the pair (`ids.path-collision` where the disk
 reads both stems back in one spelling) and `plan` refuses it with nothing
 written.
+
+<a id="dec-3325-6"></a>
+
+**DEC-3325.6. A rename the declarations did not follow is decided once, from four
+facts, and the command renames the declaration's own key itself (#3325 part
+a1b).** A rename of a column, table or role is judged by `rename_state::decide`
+from whether the old and the new name are *declared* in the files as read and
+*recorded* in the identity files, plus the shape of the two names. It returns a
+form or a typed reason, and every message is made from the reason: no state is
+decided where it is printed. An old name declared and recorded with the new one
+neither is the command's form: the key is renamed in memory (a column keeps its
+place; the `table:` line; the `role:` line), a pending `renamed_from:` of the
+table's columns is given the new table name, since the renderer keeps one only
+while its table matches, and then the walk and the writer of DEC-3325.1 to
+DEC-3325.5 run on the result, so that the canonical check, the read-back, the
+in-place write, the list of what is left and exit 0 hold by construction and no
+second path writes anything. The key is changed in the files already parsed and in the
+declared schema the walk asks, by moving what is there; the walk's own copy of the
+files is the one it always made (#3365 is the open design for that copy). An old
+name declared and not the new one recorded, with the new declared, is the edited-first form
+and goes the same way, byte for byte. Every state of the sixteen that is neither,
+and that has no wording of its own, stays the identity resolver's.
+
+The refusals, each exit 2 with nothing written (declarations, identity files and
+intent files compared by byte in the tests): `rename.new-exists` (a column, table
+or role holds the new name, or a view or routine does where the dialect gives them
+one namespace), `rename.both-declared`, `rename.neither-declared`,
+`rename.not-recorded` (also a computed column, which has no identity),
+`rename.already-recorded`, `rename.unknown`, `rename.same-name`, `rename.new-name`
+(a blank name, or a column name holding a dot) and `rename.partition` (a partition
+cannot be changed yet, so no file is edited for a rename that could not be planned).
+Only `rename.unknown` calls the name a likely typo, in the resolver's own words (a test of
+#3465 pins them for a role); the other states have a wording of their own, and a state the
+resolver alone can judge keeps its. A batch is judged intent by intent, a column of a
+table the same batch renames by the table's old name, and one refused intent
+refuses the batch. A chain or swap in one batch is refused as `rename.new-exists`.
+
+`rename-table` leaves the YAML file where it is (file names mean nothing to the
+loader and the identity file follows the YAML file's name, SPEC 5.1), and says once
+that the file is still named for the old table, by the whole old name or by its
+table part when that is what changed, so the user can rename it and run `plan`.
+
+The edited-first states that today's tests pin are unchanged. The one test of the
+old refusal of an untouched declaration, `an_untouched_declaration_is_still_refused_and_nothing_is_written`,
+is replaced by `an_untouched_declaration_is_renamed_by_the_command`.
+
+<a id="dec-3325-7"></a>
+
+**DEC-3325.7. The prompt writes declarations only after an explicit answer, and
+refuses before it records anything (#3325 part a1b).** An answer of the prompt that
+renames a column, table or role carries its names with the same functions as the
+command (`rename_files::carry_answers`); the prompt says so before its first question
+when a choice can be one. Only the renames answered are carried; a type or a text
+search rename chosen there is recorded as before, and `renamed_from:` carries
+nothing. `plan --check`, `--no-input` and a run without a terminal ask nothing and
+write no declaration, byte for byte as before: their output names `pbps rename ...`,
+which now does the whole rename.
+
+The order is the command's: everything that can refuse does so first (a file that
+has to change and is not canonical, which prints the `pbps fmt` line; a result that
+does not read back; an identity tree that cannot be planned), and then nothing is
+recorded and the prompt falls through to the commands of SPEC 6.4. Then the
+declarations are written, then the identity files, so a run that stops between the
+two is finished by asking again (DEC-3325.3). The prompt used to record the identity
+first and let the plan fail on the names it had not carried (`nothing holds ... before
+change N`, measured); the plan is now made again from the files as they stand. The
+refusal of a rename the prompt cannot carry is always the same refusal the command
+makes, because both call `plan_rewrite`.
+
+<a id="dec-3325-8"></a>
+
+**DEC-3325.8. Three points the design left open (#3325 part a1b).** (1) A result of
+the command that `validate` refuses (a SQLite table moved to another schema, a role
+with no `usage` on the new schema) is written and listed, exit 0, as DEC-3325.4
+decides; it is not refused before writing, which supersedes the sentence of the
+design note that said so for SQLite. (2) A type and a text search object are not
+carried and are not given the command's form: their commands behave exactly as
+before. (3) `rename.already-recorded` is a refusal in its own words: the rename was
+recorded before, or a name is mistyped; nothing is written and the names of a
+recorded rename are not carried. A run stopped halfway is finished through the
+edited-first form (the key is then already written and the rename not yet
+recorded), never through this state, which needs the new name recorded.
