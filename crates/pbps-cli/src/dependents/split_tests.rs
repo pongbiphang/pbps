@@ -143,6 +143,7 @@ fn split_parts_are_counted_marked_and_split_only_once_for_32_uid_seeds() {
                                 p.change = Change::Module(ModuleChange::AlterModule {
                                     id: id.clone(),
                                     module: module.clone(),
+                                    edit: pbps_model::ModuleEdit::Rebuild,
                                 });
                             }
                         }

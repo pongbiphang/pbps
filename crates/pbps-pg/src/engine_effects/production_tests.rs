@@ -7,7 +7,7 @@ use pbps_model::ColumnChange;
 use pbps_model::ModuleChange;
 use pbps_model::PartitionChange;
 use pbps_model::TableChange;
-use pbps_model::operation::{ModuleEdits, Operations, PlanOwners, Snapshot};
+use pbps_model::operation::{Operations, PlanOwners, Snapshot};
 use pbps_model::plan_names::PlanNames;
 use pbps_model::{
     BoundDatum, Change, Column, IdsFile, PartitionBound, PartitionBy, PartitionColumn, PartitionOf,
@@ -136,7 +136,7 @@ fn read_input(
     input: Option<&[usize]>,
 ) -> (Vec<usize>, pbps_diff::order::Graph) {
     let steps: Vec<_> = steps.into_iter().map(PlannedChange::new).collect();
-    let ops = Operations::of_plan(&steps, ModuleEdits::Rebuilt);
+    let ops = Operations::of_plan(&steps);
     let ops = match input {
         Some(sequence) => pbps_diff::order::reordered_operations(&ops, sequence),
         None => ops,
@@ -275,7 +275,7 @@ fn scoped_membership_analysis_refuses_an_unreadable_baseline_name() {
         })),
         PlannedChange::new(attach(&s)),
     ];
-    let ops = Operations::of_plan(&planned, ModuleEdits::Rebuilt);
+    let ops = Operations::of_plan(&planned);
     let normal = PlanOwners::new(
         PlanNames::of(&planned, &s.ids).unwrap(),
         &s.base_ids,
@@ -348,6 +348,7 @@ fn a_rebuilt_routines_binding_is_final_on_the_restored_parent_default() {
         PlannedChange::new(Change::Module(ModuleChange::AlterModule {
             id: id.clone(),
             module: Box::new(rebuilt),
+            edit: pbps_model::ModuleEdit::Rebuild,
         })),
         PlannedChange::new(Change::Column(ColumnChange::AlterColumnDefault {
             uid: "c_bbbbbb".parse().unwrap(),
@@ -357,7 +358,7 @@ fn a_rebuilt_routines_binding_is_final_on_the_restored_parent_default() {
         })),
         PlannedChange::new(attach(&s)),
     ];
-    let ops = Operations::of_plan(&steps, ModuleEdits::Rebuilt);
+    let ops = Operations::of_plan(&steps);
     let owners = PlanOwners::new(PlanNames::of(&steps, &s.ids).unwrap(), &s.base_ids, &s.ids);
     let fx = pbps_diff::order::analyse_with_membership(
         &ops,
@@ -443,7 +444,7 @@ fn unrelated_membership_trees_do_not_enter_an_active_familys_facts() {
     .into_iter()
     .map(PlannedChange::new)
     .collect();
-    let ops = Operations::of_plan(&steps, ModuleEdits::Rebuilt);
+    let ops = Operations::of_plan(&steps);
     let owners = PlanOwners::new(PlanNames::of(&steps, &s.ids).unwrap(), &s.base_ids, &s.ids);
     let fx = analyse(
         &ops,
@@ -600,7 +601,7 @@ fn a_partition_restoration_never_invents_a_goal_or_its_bindings() {
     ];
     let inspect = |steps: Vec<Change>| {
         let steps: Vec<_> = steps.into_iter().map(PlannedChange::new).collect();
-        let ops = Operations::of_plan(&steps, ModuleEdits::Rebuilt);
+        let ops = Operations::of_plan(&steps);
         let owners = PlanOwners::new(PlanNames::of(&steps, &s.ids).unwrap(), &s.base_ids, &s.ids);
         analyse(
             &ops,
@@ -666,7 +667,7 @@ fn a_new_parent_keeps_its_existing_birth_and_attachment_contract() {
         attach(&s),
     ];
     let planned: Vec<_> = steps.into_iter().map(PlannedChange::new).collect();
-    let ops = Operations::of_plan(&planned, ModuleEdits::Rebuilt);
+    let ops = Operations::of_plan(&planned);
     let owners = PlanOwners::new(
         PlanNames::of(&planned, &s.ids).unwrap(),
         &s.base_ids,
@@ -781,7 +782,7 @@ fn ordinary_analysis_does_not_invent_membership_catalog_reads() {
         attach(&s),
     ];
     let planned: Vec<_> = steps.into_iter().map(PlannedChange::new).collect();
-    let ops = Operations::of_plan(&planned, ModuleEdits::Rebuilt);
+    let ops = Operations::of_plan(&planned);
     let owners = PlanOwners::new(
         PlanNames::of(&planned, &s.ids).unwrap(),
         &s.base_ids,

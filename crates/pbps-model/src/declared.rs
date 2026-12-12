@@ -832,7 +832,7 @@ impl Declared {
                         .or_default()
                         .insert(name.clone(), policy.into());
                 }
-                Change::Module(ModuleChange::CreateModule { id, module }) | Change::Module(ModuleChange::AlterModule { id, module }) => {
+                Change::Module(ModuleChange::CreateModule { id, module }) | Change::Module(ModuleChange::AlterModule { id, module, .. }) => {
                     self.bindings.modules.remove(id);
                     self.modules.insert(id.clone(), module.definition.clone());
                 }
@@ -1755,6 +1755,7 @@ mod tests {
             Change::Module(ModuleChange::AlterModule {
                 id: "dbo.v".parse().unwrap(),
                 module: Box::new(view("SELECT 2")),
+                edit: crate::ModuleEdit::Replace,
             }),
             Change::Module(ModuleChange::CreateModule {
                 id: "dbo.w".parse().unwrap(),

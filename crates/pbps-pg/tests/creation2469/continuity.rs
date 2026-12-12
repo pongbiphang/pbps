@@ -71,7 +71,7 @@ fn check<E: Dialect>(engine: E) {
     )]);
     let removed = compile(&engine, &f, &base, &desired, &deps, &ObjectDeps::default());
     let edges = removed.annotation_edges().unwrap();
-    if engine.rebuilds_modules() {
+    if engine.module_edit() == pbps_model::ModuleEdit::Rebuild {
         let removal = removed
             .changes()
             .changes

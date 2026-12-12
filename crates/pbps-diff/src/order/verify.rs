@@ -316,7 +316,6 @@ pub fn annotations<S>(plan: &super::PlanningPlan<S>) -> Result<Vec<Violation>, S
                 .iter()
                 .cloned()
                 .zip(plan.changes.iter().cloned()),
-            pbps_model::operation::ModuleEdits::Rebuilt,
         )
     });
     Ok(plan

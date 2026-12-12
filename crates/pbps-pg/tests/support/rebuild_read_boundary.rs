@@ -173,7 +173,6 @@ fn one_split_origin_orders_source_temp_and_backup_reads_through_shared_slots() {
         parts
             .into_iter()
             .map(|c| (Origin::SplitPart(0), PlannedChange::new(c))),
-        ModuleEdits::Rebuilt,
     );
     let fx = ops
         .iter()

@@ -309,9 +309,9 @@ macro_rules! answers_of {
             $crate::Dialect::refuses_dropping_last_column(&$b)
         }
     };
-    (@one $b:expr, rebuilds_modules) => {
-        fn rebuilds_modules(&self) -> bool {
-            $crate::Dialect::rebuilds_modules(&$b)
+    (@one $b:expr, module_edit) => {
+        fn module_edit(&self) -> pbps_model::ModuleEdit {
+            $crate::Dialect::module_edit(&$b)
         }
     };
     (@one $b:expr, alters_modules_in_place) => {
@@ -527,7 +527,7 @@ mod tests {
         manages_roles,
         changes_numbering,
         refuses_dropping_last_column,
-        rebuilds_modules,
+        module_edit,
         alters_modules_in_place,
         rebuilds_tables,
         needs_table_rebuild,

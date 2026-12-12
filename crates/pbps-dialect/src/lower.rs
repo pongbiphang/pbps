@@ -325,7 +325,6 @@ mod tests {
     use pbps_model::ModuleChange;
     use pbps_model::RoleChange;
     use pbps_model::TableChange;
-    use pbps_model::operation::ModuleEdits;
     use pbps_model::{Change, PlannedChange};
 
     /// A dialect whose renames go through a parking name, as both engines'
@@ -369,7 +368,7 @@ mod tests {
             declares_a_constraint, clones_to_partitions, implicit_relation_fallbacks,
             bare_name_rank, rebound_modules, schema_bound_teardown, stale_names,
             ungates_a_restated_trigger, manages_roles, changes_numbering,
-            refuses_dropping_last_column, rebuilds_modules, alters_modules_in_place,
+            refuses_dropping_last_column, module_edit, alters_modules_in_place,
             rebuilds_tables, needs_table_rebuild, rebuild_performs, rebuild_heads, table_rebuild_refusals,
             has_extensions, manages_row_security, puts_checks_back_unvalidated,
             has_cross_database_dependencies, names_relations_in_literals, filter_binds_expression,
@@ -428,10 +427,7 @@ mod tests {
                 defaults: vec![],
             }))
         };
-        let ops = Operations::of_plan(
-            &[rename("app.a", "dst.b"), rename("app.c", "app.d")],
-            ModuleEdits::InPlace,
-        );
+        let ops = Operations::of_plan(&[rename("app.a", "dst.b"), rename("app.c", "app.d")]);
         let lowered = frozen_lower_all(&ops, &Parking).unwrap();
         assert_eq!(lowered[0].intermediate_tables(), [&t("dst.a")]);
         // The renames' endpoints are not intermediate: the source and the
@@ -440,14 +436,12 @@ mod tests {
         // Within one operation only: the second rename's parking name is
         // its own, and its first name is nobody's intermediate.
         assert_eq!(lowered[1].intermediate_tables(), [&t("app.c")]);
-        let role = Operations::of_plan(
-            &[PlannedChange::new(Change::Role(RoleChange::RenameRole {
+        let role =
+            Operations::of_plan(&[PlannedChange::new(Change::Role(RoleChange::RenameRole {
                 uid: "r_aaaaaa".parse().unwrap(),
                 from: "old".into(),
                 to: "new".into(),
-            }))],
-            ModuleEdits::InPlace,
-        );
+            }))]);
         let role = frozen_lower_all(&role, &Parking).unwrap();
         assert_eq!(
             role[0].intermediate_roles(),
@@ -466,22 +460,19 @@ mod tests {
             online: true,
             ..Default::default()
         };
-        let ops = Operations::of_plan(
-            &[
-                PlannedChange::new(Change::Table(TableChange::RenameTable {
-                    uid: "t_aaaaaa".parse().unwrap(),
-                    from: t("app.a"),
-                    to: t("dst.b"),
-                    defaults: vec![],
-                })),
-                PlannedChange::new(Change::Module(ModuleChange::DropModule {
-                    id: id.clone(),
-                    kind: pbps_model::ModuleKind::View,
-                })),
-                online,
-            ],
-            ModuleEdits::InPlace,
-        );
+        let ops = Operations::of_plan(&[
+            PlannedChange::new(Change::Table(TableChange::RenameTable {
+                uid: "t_aaaaaa".parse().unwrap(),
+                from: t("app.a"),
+                to: t("dst.b"),
+                defaults: vec![],
+            })),
+            PlannedChange::new(Change::Module(ModuleChange::DropModule {
+                id: id.clone(),
+                kind: pbps_model::ModuleKind::View,
+            })),
+            online,
+        ]);
         let lowered = frozen_lower_all(&ops, &Parking).unwrap();
         let steps: Vec<(String, Execution)> = lowered
             .iter()

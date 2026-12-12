@@ -6097,6 +6097,7 @@ fn apply_refuses_a_plan_that_relabels_a_rebuilt_routine_as_a_fresh_one() {
                                 .into(),
                             options: Default::default(),
                         }),
+                        edit: pbps_model::ModuleEdit::Rebuild,
                     },
                 )),
                 // `risks: []` is consistent with what this says, which is the

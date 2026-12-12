@@ -111,7 +111,6 @@ impl Prepared {
                     p.change.clone(),
                 )
             }),
-            ModuleEdits::Rebuilt,
         )
     }
     pub fn owners<'a>(&'a self, input: &'a Input<'a>) -> Result<PlanOwners<'a>, String> {

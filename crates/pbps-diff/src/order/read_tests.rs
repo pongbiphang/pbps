@@ -21,7 +21,6 @@ fn operations() -> Operations {
                 }))
             })
             .collect::<Vec<_>>(),
-        ModuleEdits::InPlace,
     )
 }
 fn uid(kind: UidKind) -> Uid {
@@ -49,7 +48,7 @@ fn object_key(kind: UidKind, seed: &str) -> ObjectKey {
             detach_from: None,
         })
     };
-    Operations::of_plan(&[PlannedChange::new(change)], ModuleEdits::InPlace).as_slice()[0]
+    Operations::of_plan(&[PlannedChange::new(change)]).as_slice()[0]
         .key(&owners)
         .unwrap()
 }

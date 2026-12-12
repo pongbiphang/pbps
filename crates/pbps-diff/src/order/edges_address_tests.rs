@@ -2,8 +2,7 @@ use super::*;
 use pbps_model::ConstraintChange;
 use pbps_model::TableChange;
 use pbps_model::operation::{
-    AddressChain, ModuleEdits, Operations, Origin, PlanOwners, Snapshot, Source as LogicalSource,
-    effects,
+    AddressChain, Operations, Origin, PlanOwners, Snapshot, Source as LogicalSource, effects,
 };
 use pbps_model::plan_names::PlanNames;
 use pbps_model::{Change, ChangeSet, IdsFile, PlannedChange, Schema, TableName, Uid};
@@ -55,7 +54,6 @@ fn rename_dependencies_follow_consumed_versions_when_endpoint_names_are_equal() 
                 p.clone(),
             )
         }),
-        ModuleEdits::Rebuilt,
     );
     let names = PlanNames::of(&steps.changes, &ids).unwrap();
     let chain = AddressChain::bind(

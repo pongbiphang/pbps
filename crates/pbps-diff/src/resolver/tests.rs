@@ -89,7 +89,7 @@ fn resolver_schedule_refuses_a_vacant_baseline_name() {
         let refusal = scheduled(
             &ChangeSet::default(),
             &[],
-            &Operations::of_plan(&[], ModuleEdits::InPlace),
+            &Operations::of_plan(&[]),
             owners,
             &[],
             &Default::default(),
@@ -336,7 +336,6 @@ mod unowned_steps {
         let operations = Operations::expanded(
             logical.changes.len(),
             origins.iter().cloned().zip(changes.changes.iter().cloned()),
-            ModuleEdits::Rebuilt,
         );
         let (before, after) = (
             Snapshot {
@@ -2862,7 +2861,6 @@ mod generated_surface_coverage {
                         .collect(),
                 },
                 &observations,
-                false,
                 &before,
                 &after,
             )
@@ -3682,7 +3680,6 @@ mod generated_surface_coverage {
         let operations = Operations::expanded(
             logical.changes.len(),
             origins.iter().cloned().zip(steps.changes.iter().cloned()),
-            pbps_model::operation::ModuleEdits::InPlace,
         );
         let schedule = scheduled(
             &steps,
@@ -5760,8 +5757,8 @@ impl pbps_dialect::Dialect for Candidates {
     fn name(&self) -> &'static str {
         "candidates"
     }
-    fn rebuilds_modules(&self) -> bool {
-        true
+    fn module_edit(&self) -> pbps_model::ModuleEdit {
+        pbps_model::ModuleEdit::Rebuild
     }
     fn rebound_modules(
         &self,

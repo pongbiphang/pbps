@@ -7,8 +7,7 @@ use pbps_model::PartitionChange;
 use pbps_model::RoleChange;
 use pbps_model::TableChange;
 use pbps_model::operation::{
-    BoundInput, ColumnKey, Incarnation, ModuleEdits, ObjectKey, Operations, OwnerError, Owners,
-    Spelling,
+    BoundInput, ColumnKey, Incarnation, ObjectKey, Operations, OwnerError, Owners, Spelling,
 };
 use pbps_model::plan_names::At;
 use pbps_model::{Change, ChangeSet, ModuleDeps, PlannedChange};
@@ -59,7 +58,7 @@ fn recorded(uid: &str) -> Recorded {
         moves_at_most: None,
     });
     let plan = vec![PlannedChange::new(change)];
-    let ops = Operations::of_plan(&plan, ModuleEdits::InPlace);
+    let ops = Operations::of_plan(&plan);
     let ObjectKey::Table(recorded) = ops.as_slice()[0].key(&NoLookup).unwrap() else {
         panic!()
     };
@@ -74,7 +73,7 @@ fn column(uid: &str) -> ColumnKey {
             column: Box::new(pbps_model::Column::new("int".parse().unwrap())),
         },
     ))];
-    let ops = Operations::of_plan(&changes, ModuleEdits::InPlace);
+    let ops = Operations::of_plan(&changes);
     let ObjectKey::Column(key) = ops.as_slice()[0].key(&NoLookup).unwrap() else {
         panic!()
     };
@@ -142,9 +141,7 @@ impl Fixture {
                 }))
             })
             .collect();
-        let ops = Operations::of_plan(&plan, ModuleEdits::InPlace)
-            .as_slice()
-            .to_vec();
+        let ops = Operations::of_plan(&plan).as_slice().to_vec();
         let p = recorded("t_aaaaaa");
         let a = recorded("t_bbbbbb");
         let parent = Property::Column(column("c_aaaaaa"), Attribute::Default);

@@ -44,6 +44,7 @@ async fn binding_release_and_an_independent_computed_rebuild_both_apply() {
             &Change::Module(ModuleChange::AlterModule {
                 id: z.clone(),
                 module: Box::new(after.modules[&z].clone()),
+                edit: pbps_model::ModuleEdit::Replace,
             }),
             Default::default(),
         )

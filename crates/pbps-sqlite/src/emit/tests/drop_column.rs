@@ -852,7 +852,7 @@ fn two_dropped_views_that_spell_each_others_names_wait_for_nothing() {
 #[test]
 fn the_last_columns_drop_requires_its_replacement_to_exist_first() {
     use pbps_diff::order::{Baseline, analyse, reordered_operations, verify};
-    use pbps_model::operation::{ModuleEdits, Operations, PlanOwners, Snapshot};
+    use pbps_model::operation::{Operations, PlanOwners, Snapshot};
     use pbps_model::plan_names::PlanNames;
     use pbps_model::{Change, ColumnChange, PlannedChange};
 
@@ -888,7 +888,7 @@ fn the_last_columns_drop_requires_its_replacement_to_exist_first() {
         .into_iter()
         .map(PlannedChange::new)
         .collect();
-        let ops = Operations::of_plan(&logical, ModuleEdits::InPlace);
+        let ops = Operations::of_plan(&logical);
         let owners = PlanOwners::new(PlanNames::of(&logical, &di).unwrap(), &bi, &di);
         let (before, after) = (
             Snapshot {

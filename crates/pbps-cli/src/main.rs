@@ -7520,6 +7520,7 @@ mod tests {
         pbps_model::Change::Module(pbps_model::ModuleChange::AlterModule {
             id: "app.f(integer)".parse().unwrap(),
             module: routine_module(),
+            edit: pbps_model::ModuleEdit::Rebuild,
         })
     }
 

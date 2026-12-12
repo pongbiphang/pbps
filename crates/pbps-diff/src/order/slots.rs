@@ -852,13 +852,8 @@ pub fn handovers(
     dialect: &(impl Dialect + ?Sized),
     facts: &CatalogFacts,
 ) -> Result<super::Schedule, String> {
-    use pbps_model::operation::{ModuleEdits, Operations, PlanOwners};
-    let modes = if dialect.rebuilds_modules() {
-        ModuleEdits::Rebuilt
-    } else {
-        ModuleEdits::InPlace
-    };
-    let operations = Operations::of_plan(changes, modes);
+    use pbps_model::operation::{Operations, PlanOwners};
+    let operations = Operations::of_plan(changes);
     let names =
         pbps_model::plan_names::PlanNames::of(changes, desired.ids).map_err(|e| e.to_string())?;
     let owners = PlanOwners::new(names, base.ids, desired.ids);

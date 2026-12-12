@@ -86,10 +86,7 @@ impl<D: ?Sized> PlanPayload for AdmittedPlan<D> {
         // Saved bytes omit planning origins (DEC-1958.3). Each reviewed wire
         // step is its own logical input here; never guess a lost source from
         // the optional, unsealed in-memory provenance (DEC-1959.5).
-        pbps_model::operation::Operations::of_plan(
-            &self.wire.changes.changes,
-            pbps_model::operation::ModuleEdits::InPlace,
-        )
+        pbps_model::operation::Operations::of_plan(&self.wire.changes.changes)
     }
     fn changes(&self) -> &ChangeSet {
         &self.wire.changes
@@ -388,8 +385,7 @@ pub fn public_execution_decisions_match_their_modules(
     dialect: &(impl Dialect + ?Sized),
 ) -> Result<(), AdmissionError> {
     use pbps_model::GrantChange;
-    use pbps_model::ModuleChange;
-    use pbps_model::{Change, ModuleId, RoutineOrigin};
+    use pbps_model::{Change, ModuleChange, ModuleEdit, ModuleId, RoutineOrigin};
 
     let routine_of = |change: &Change| -> Option<(u8, pbps_model::RoutineId)> {
         // `if let` rather than a match with a wildcard: these are the three
@@ -397,7 +393,14 @@ pub fn public_execution_decisions_match_their_modules(
         // list of all the rest would need maintaining for nothing.
         let (rank, id) = if let Change::Module(ModuleChange::CreateModule { id, .. }) = change {
             (0u8, id)
-        } else if let Change::Module(ModuleChange::AlterModule { id, .. }) = change {
+        } else if let Change::Module(ModuleChange::AlterModule {
+            id,
+            edit: ModuleEdit::Rebuild,
+            ..
+        }) = change
+        {
+            // A replaced routine neither arrives nor goes, so only a
+            // rebuilding edit is here.
             (1, id)
         } else if let Change::Module(ModuleChange::DropModule { id, .. }) = change {
             (2, id)
@@ -478,12 +481,9 @@ pub fn public_execution_decisions_match_their_modules(
     if !dialect.creates_public_executable_routines() {
         return Ok(());
     }
-    let mut owed: Vec<&pbps_model::RoutineId> = created.iter().collect();
-    if dialect.rebuilds_modules() {
-        owed.extend(altered.iter());
-    }
-    let silent: Vec<String> = owed
-        .into_iter()
+    let silent: Vec<String> = created
+        .iter()
+        .chain(altered.iter())
         .filter(|routine| !decided.contains_key(routine))
         .map(|routine| routine.shown().to_string())
         .collect();

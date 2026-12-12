@@ -1,6 +1,6 @@
 use crate::engine_effects::{facts, symbolic};
 use pbps_model::operation::symbolic::*;
-use pbps_model::operation::{ModuleEdits, Operations, PlanOwners, Snapshot};
+use pbps_model::operation::{Operations, PlanOwners, Snapshot};
 use pbps_model::plan_names::PlanNames;
 use pbps_model::{Change, ValueSource};
 use pbps_model::{Column, IdsFile, PlannedChange, Schema, Table, TableName};
@@ -66,7 +66,7 @@ pub(in crate::engine_effects) fn fixture(
     facts.goal = facts.base.clone();
     edit(&mut facts);
     let owners = PlanOwners::new(PlanNames::of(&[], &ids).unwrap(), &ids, &ids);
-    let ops = Operations::of_plan(&[PlannedChange::new(change.clone())], ModuleEdits::Rebuilt);
+    let ops = Operations::of_plan(&[PlannedChange::new(change.clone())]);
     let mut pg = crate::Postgres::new();
     if let Some(v) = version {
         pg = pg.with_server_version(v);

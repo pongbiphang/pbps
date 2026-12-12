@@ -594,7 +594,8 @@ fn sequence(changes: &[PlannedChange]) -> RebuildSequence {
             found.trigger_drops.push(id.object_name().name);
         }
         if let Change::Module(
-            ModuleChange::CreateModule { id, module } | ModuleChange::AlterModule { id, module },
+            ModuleChange::CreateModule { id, module }
+            | ModuleChange::AlterModule { id, module, .. },
         ) = &planned.change
             && module.kind == ModuleKind::Trigger
             && let Some(on) = id.attached_to()

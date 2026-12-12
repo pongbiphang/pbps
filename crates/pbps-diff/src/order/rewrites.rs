@@ -3,7 +3,7 @@
 use super::{Baseline, Because, Checks, Schedule, graph};
 use pbps_dialect::{Dialect, slots::CatalogFacts};
 use pbps_model::operation::{
-    Incarnation, ModuleEdits, ObjectKey, Operations, PlanOwners, Requirement, Snapshot,
+    Incarnation, ObjectKey, Operations, PlanOwners, Requirement, Snapshot,
 };
 use pbps_model::{Change, ModuleDeps};
 
@@ -65,16 +65,7 @@ fn settle_requirements<S: Clone>(
         .then_some(&changes.identities)
         .and_then(|identities| identities.as_ref())
         .map(|ops| ops.with_steps(&changes.changes))
-        .unwrap_or_else(|| {
-            Operations::of_plan(
-                &changes.changes,
-                if dialect.rebuilds_modules() {
-                    ModuleEdits::Rebuilt
-                } else {
-                    ModuleEdits::InPlace
-                },
-            )
-        });
+        .unwrap_or_else(|| Operations::of_plan(&changes.changes));
     let base = Snapshot {
         schema: before.schema,
         ids: before.ids,

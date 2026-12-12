@@ -2838,8 +2838,8 @@ impl Dialect for Postgres {
     /// reproduce (an ungranted role, `PUBLIC`, `WITH GRANT OPTION`, a column
     /// grant), and this only stops it refusing a grant this plan is about to
     /// restate anyway.
-    fn rebuilds_modules(&self) -> bool {
-        true
+    fn module_edit(&self) -> pbps_model::ModuleEdit {
+        pbps_model::ModuleEdit::Rebuild
     }
 
     /// **Yes.** `pbps rebuild-table` builds the replacement in the one

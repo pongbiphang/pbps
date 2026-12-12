@@ -1349,6 +1349,7 @@ mod tests {
                     definition: "SELECT 1".into(),
                     options: Default::default(),
                 }),
+                edit: pbps_model::ModuleEdit::Replace,
             },
         )]);
         assert!(!pbps_diff::order::deployment::dropped_modules(&rebuilt).is_empty());

@@ -1,6 +1,4 @@
-use pbps_model::operation::{
-    self, ModuleEdits, ObjectKey, Operations, PartKey, PlanOwners, Snapshot,
-};
+use pbps_model::operation::{self, ObjectKey, Operations, PartKey, PlanOwners, Snapshot};
 use pbps_model::plan_names::PlanNames;
 use pbps_model::*;
 
@@ -258,7 +256,7 @@ fn whole_and_individual_operation_slots_claim_and_release_raw_local_names() {
     }
     let empty = IdsFile::default();
     let owners = PlanOwners::new(PlanNames::of(&changes, &ids).unwrap(), &empty, &ids);
-    let operations = Operations::of_plan(&changes, ModuleEdits::InPlace);
+    let operations = Operations::of_plan(&changes);
     let whole = operation::names(
         &operations.as_slice()[0],
         &owners,

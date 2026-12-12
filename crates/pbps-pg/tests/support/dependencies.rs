@@ -507,9 +507,7 @@ fn owned_clone_releases_feed_the_same_slot_edges_and_replay() {
         catalog::{Holds, Part, graph::*},
         slots,
     };
-    use pbps_model::operation::{
-        ModuleEdits, Operations, Origin, PlanOwners, Snapshot, Source as OriginSource,
-    };
+    use pbps_model::operation::{Operations, Origin, PlanOwners, Snapshot, Source as OriginSource};
     use pbps_model::plan_names::PlanNames;
     use pbps_model::*;
     #[path = "../../../pbps-model/tests/support/rebuild.rs"]
@@ -668,7 +666,6 @@ fn owned_clone_releases_feed_the_same_slot_edges_and_replay() {
                     PlannedChange::new(parts[i].clone()),
                 )
             }),
-            ModuleEdits::InPlace,
         );
         let plain = slots::analyse(ops.as_slice(), &owners, before, &dialect);
         let enriched =
@@ -924,7 +921,6 @@ fn owned_clone_releases_feed_the_same_slot_edges_and_replay() {
             ),
         ]
         .map(|(origin, change)| (origin, PlannedChange::new(change))),
-        ModuleEdits::InPlace,
     );
     let returned = slots::with_catalog_parts(
         slots::analyse(returned.as_slice(), &ordinary, before, &dialect),

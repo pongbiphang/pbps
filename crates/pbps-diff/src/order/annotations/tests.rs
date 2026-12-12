@@ -79,20 +79,6 @@ impl Fixture {
         base: &ObjectDeps,
         goal: &ObjectDeps,
     ) -> Result<PlanningPlan, String> {
-        self.plan_with_modules(
-            changes,
-            base,
-            goal,
-            pbps_model::operation::ModuleEdits::Rebuilt,
-        )
-    }
-    fn plan_with_modules(
-        &self,
-        changes: Vec<Change>,
-        base: &ObjectDeps,
-        goal: &ObjectDeps,
-        modules: pbps_model::operation::ModuleEdits,
-    ) -> Result<PlanningPlan, String> {
         propose(ChangeSet {
             changes: changes.into_iter().map(PlannedChange::new).collect(),
         })
@@ -107,7 +93,6 @@ impl Fixture {
             },
             base,
             goal,
-            modules,
         )
     }
 }
@@ -329,10 +314,7 @@ fn legacy_projection_is_hard_and_does_not_filter_equal_leaf_names() {
             }))
         })
         .collect();
-    let ops = pbps_model::operation::Operations::of_plan(
-        &creates,
-        pbps_model::operation::ModuleEdits::Rebuilt,
-    );
+    let ops = pbps_model::operation::Operations::of_plan(&creates);
     let deps = [(
         "left.v".parse().unwrap(),
         ["right.v".parse().unwrap()].into(),

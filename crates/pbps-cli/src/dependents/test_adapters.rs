@@ -108,7 +108,7 @@ pub(super) fn function_creates(cs: &ChangeSet) -> Vec<(String, usize)> {
         .iter()
         .enumerate()
         .filter_map(|(i, p)| match &p.change {
-            Change::Module(ModuleChange::AlterModule { id, module })
+            Change::Module(ModuleChange::AlterModule { id, module, .. })
             | Change::Module(ModuleChange::CreateModule { id, module })
                 if module.kind == ModuleKind::Function =>
             {

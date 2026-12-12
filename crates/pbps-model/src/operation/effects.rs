@@ -63,6 +63,7 @@ use crate::ExtensionChange;
 use crate::GrantChange;
 use crate::IndexChange;
 use crate::ModuleChange;
+use crate::ModuleEdit;
 use crate::PartitionChange;
 use crate::PolicyChange;
 use crate::RoleChange;
@@ -1737,8 +1738,10 @@ impl Cx<'_> {
                 }
             }
             Change::Module(ModuleChange::DropModule { .. }) => {}
-            Change::Module(ModuleChange::AlterModule { id, .. }) => {
-                if matches!(op.modules, super::ModuleEdits::InPlace) {
+            Change::Module(ModuleChange::AlterModule { id, edit, .. }) => {
+                // A rebuilding edit ends one instance and starts another,
+                // which `defines` already states.
+                if matches!(edit, ModuleEdit::Replace) {
                     let key = ObjectKey::Module(id.clone());
                     self.exists(key.clone());
                     self.rewrites(Resource::Object(key, Incarnation::Final));

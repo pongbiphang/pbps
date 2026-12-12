@@ -7,7 +7,7 @@ use pbps_model::ModuleChange;
 use pbps_model::PartitionChange;
 use pbps_model::TableChange;
 use pbps_model::object_ref::{BoundRoot, Problem, Registry};
-use pbps_model::operation::{ColumnKey, ModuleEdits, ObjectKey, Operations, PlanOwners, Spelling};
+use pbps_model::operation::{ColumnKey, ObjectKey, Operations, PlanOwners, Spelling};
 use pbps_model::plan_names::PlanNames;
 use pbps_model::{Change, IdsFile};
 use pbps_pg::Postgres;
@@ -76,7 +76,7 @@ fn a_partition_default_installs_after_its_annotated_module_at_every_depth() {
                 if &table == scene.ids.table_uid(&scene.child).unwrap()
                 && &column == scene.ids.column_uid(&"app.root.x".parse().unwrap()).unwrap())
             );
-            let ops = Operations::of_plan(&plan.changes, ModuleEdits::Rebuilt);
+            let ops = Operations::of_plan(&plan.changes);
             assert!(matches!(ops.as_slice()[default].key(&owners).unwrap(),
                 ObjectKey::Default(ColumnKey::Partition { table, column })
                 if table.uid() == scene.ids.table_uid(&scene.child).unwrap() && column.raw() == "x"));

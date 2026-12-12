@@ -326,7 +326,9 @@ fn discharge_deferred<S>(
         }
         let (id, kind, installed) = match &p.change {
             Change::Module(ModuleChange::CreateModule { id, module })
-            | Change::Module(ModuleChange::AlterModule { id, module }) => (id, module.kind, true),
+            | Change::Module(ModuleChange::AlterModule { id, module, .. }) => {
+                (id, module.kind, true)
+            }
             Change::Module(ModuleChange::DropModule { id, kind }) => (id, *kind, false),
             _ => continue,
         };
@@ -417,21 +419,14 @@ fn scheduled<S: crate::order::RouteState<D>, D: Dialect + ?Sized>(
             ids: declared.sources.after,
         };
         let pending = crate::order::boundaries::meetings(declared.sources.before, after, &cs);
-        cs.pending_boundaries(
-            pending,
-            if dialect.rebuilds_modules() {
-                pbps_model::operation::ModuleEdits::Rebuilt
-            } else {
-                pbps_model::operation::ModuleEdits::InPlace
-            },
-        );
+        cs.pending_boundaries(pending);
     }
     let (mut added, mut split, mut moved) = (0, 0, 0);
     let mut skipped = Vec::new();
     // The route of an engine whose module edit is a drop and a create: the
     // passes below place each rebuilt module among what holds it. An engine
     // that edits a module in place takes the other branch.
-    if dialect.rebuilds_modules() {
+    if dialect.module_edit() == pbps_model::ModuleEdit::Rebuild {
         // Out of the way of the reordering passes, and back beside each
         // routine's final `CREATE` once they are done (#687).
         let decisions = take_public_execution(&mut cs);
@@ -748,14 +743,9 @@ fn refuse_type_slots(
     declared: &Declarations<'_>,
     dialect: &dyn Dialect,
 ) -> Result<(), Refusal> {
-    use pbps_model::operation::{ModuleEdits, Operations, PlanOwners, Snapshot};
+    use pbps_model::operation::{Operations, PlanOwners, Snapshot};
 
-    let mode = if dialect.rebuilds_modules() {
-        ModuleEdits::Rebuilt
-    } else {
-        ModuleEdits::InPlace
-    };
-    let operations = Operations::of_plan(&cs.changes, mode);
+    let operations = Operations::of_plan(&cs.changes);
     let names = pbps_model::plan_names::PlanNames::of(&cs.changes, declared.sources.after)
         .map_err(|error| Refusal(error.to_string()))?;
     let owners = PlanOwners::new(names, declared.sources.before.ids, declared.sources.after);
@@ -804,7 +794,7 @@ fn keep_handover_dependents(
     handovers: &mut crate::order::Schedule,
 ) -> Result<(), Refusal> {
     use crate::order::{Schedule, edges, shadow};
-    use pbps_model::operation::{ModuleEdits, Operations, PlanOwners, Snapshot};
+    use pbps_model::operation::{Operations, PlanOwners, Snapshot};
 
     let mut pending: BTreeSet<_> = handovers
         .constraints()
@@ -818,14 +808,7 @@ fn keep_handover_dependents(
     if pending.is_empty() {
         return Ok(());
     }
-    let operations = Operations::of_plan(
-        &cs.changes,
-        if dialect.rebuilds_modules() {
-            ModuleEdits::Rebuilt
-        } else {
-            ModuleEdits::InPlace
-        },
-    );
+    let operations = Operations::of_plan(&cs.changes);
     let names = pbps_model::plan_names::PlanNames::of(&cs.changes, declared.sources.after)
         .map_err(|error| Refusal(error.to_string()))?;
     let owners = PlanOwners::new(names, declared.sources.before.ids, declared.sources.after);

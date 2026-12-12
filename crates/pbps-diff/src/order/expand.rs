@@ -277,11 +277,6 @@ pub fn expand<E: Expansion>(
                         changes.payload.changes[at].clone(),
                     )
                 }),
-            if input.boundaries.is_empty() {
-                pbps_model::operation::ModuleEdits::InPlace
-            } else {
-                input.boundaries.module_edits()
-            },
         );
         let mut added = added.iter().cloned();
         let operations =

@@ -5,7 +5,7 @@ use pbps_model::GrantChange;
 use pbps_model::ModuleChange;
 use pbps_model::PolicyChange;
 use pbps_model::RowChange;
-use pbps_model::operation::{Effects, ModuleEdits, Operations};
+use pbps_model::operation::{Effects, Operations};
 use pbps_model::*;
 
 fn policy(table: &str, name: &str, origin: RowSecurityOrigin) -> Change {
@@ -69,7 +69,7 @@ fn settles_before(first: Change, second: Change) {
             .collect::<Vec<_>>(),
         expected
     );
-    let operations = Operations::of_plan(&reversed.changes, ModuleEdits::Rebuilt);
+    let operations = Operations::of_plan(&reversed.changes);
     // Phase edges must exist without expression bindings supplied by effects.
     let graph = graph(
         operations.as_slice(),
@@ -141,6 +141,7 @@ fn policy_setup_follows_modules_and_columns_for_both_origins() {
         Change::Module(ModuleChange::AlterModule {
             id: "app.allowed(integer)".parse().unwrap(),
             module,
+            edit: pbps_model::ModuleEdit::Replace,
         }),
         Change::Permission(GrantChange::PublicExecution {
             routine: "app.allowed(integer)".parse().unwrap(),

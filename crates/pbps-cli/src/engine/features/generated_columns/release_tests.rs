@@ -72,8 +72,9 @@ fn order_after_releases(
     }
     let mut after = before.clone();
     for p in &changes.changes {
-        if let pbps_model::Change::Module(pbps_model::ModuleChange::AlterModule { id, module }) =
-            &p.change
+        if let pbps_model::Change::Module(pbps_model::ModuleChange::AlterModule {
+            id, module, ..
+        }) = &p.change
             && module.kind == pbps_model::ModuleKind::Trigger
         {
             // A declared trigger stands at both ends even when the catalog
@@ -236,11 +237,11 @@ fn crossed_inserts_follow_their_actual_default_requirements() {
                 .collect::<Vec<_>>(),
             expected
         );
-        use pbps_model::operation::{ModuleEdits, Operations, PlanOwners, Snapshot};
+        use pbps_model::operation::{Operations, PlanOwners, Snapshot};
         let violations = |changes: &ChangeSet| {
             let names = pbps_model::plan_names::PlanNames::of(&changes.changes, &ids).unwrap();
             let owners = PlanOwners::new(names, &base_ids, &ids);
-            let operations = Operations::of_plan(&changes.changes, ModuleEdits::InPlace);
+            let operations = Operations::of_plan(&changes.changes);
             let base = Snapshot {
                 schema: &before,
                 ids: &base_ids,
@@ -574,6 +575,7 @@ fn a_released_input_is_retyped_or_dropped_after_its_release() {
                 definition: "BEFORE INSERT ON app.t FOR EACH ROW EXECUTE FUNCTION app.f()".into(),
                 options: Default::default(),
             }),
+            edit: pbps_model::ModuleEdit::Rebuild,
         })
     };
     for change in [drop_trigger("app.t"), alter_trigger()] {

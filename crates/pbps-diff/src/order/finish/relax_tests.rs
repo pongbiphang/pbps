@@ -1,7 +1,7 @@
 use pbps_model::operation::{
     Binding, BindingRead, Effects, Facet, ForeignKeyBinding, Grantee, Incarnation, Lifetime,
-    ModuleEdits, ObjectKey, Operations, PlanOwners, Recorded, Requirement, Resource, RowSide,
-    Snapshot, Version, base_table_named,
+    ObjectKey, Operations, PlanOwners, Recorded, Requirement, Resource, RowSide, Snapshot, Version,
+    base_table_named,
     symbolic::{Clause, Fact},
 };
 use pbps_model::plan_names::PlanNames;
@@ -959,7 +959,7 @@ fn the_kept_edge_assertion_sees_a_swapped_value_write() {
     let object = module("app.provider");
     let resource = Resource::Object(object.clone(), Incarnation::Final);
     let value = Resource::Column(object.clone());
-    let operations = Operations::of_plan(&views(&["a", "b"]).changes, ModuleEdits::InPlace);
+    let operations = Operations::of_plan(&views(&["a", "b"]).changes);
     let fixed = Schedule::new(2);
     let (baseline, modules, legs) = (Baseline::default(), ModuleDeps::new(), BTreeSet::new());
     // Both steps make the object; with `values` both also write its value.
@@ -1300,10 +1300,7 @@ fn an_absence_and_a_gap_on_one_object_change_their_remover_together() {
     let input = module("app.input");
     let object = || Resource::Object(input.clone(), Incarnation::Base);
     let made = || Resource::Object(input.clone(), Incarnation::Final);
-    let operations = Operations::of_plan(
-        &views(&["a", "b", "x", "d", "e"]).changes,
-        ModuleEdits::InPlace,
-    );
+    let operations = Operations::of_plan(&views(&["a", "b", "x", "d", "e"]).changes);
     let fixed = Schedule::new(5);
     let (baseline, modules, legs) = (Baseline::default(), ModuleDeps::new(), BTreeSet::new());
     let creator = || Effects {
@@ -1362,7 +1359,7 @@ fn settled_reader_choices(
 ) -> Vec<(Option<usize>, Option<usize>)> {
     let names: Vec<String> = (0..effects.len()).map(|at| format!("s{at}")).collect();
     let names: Vec<&str> = names.iter().map(String::as_str).collect();
-    let operations = Operations::of_plan(&views(&names).changes, ModuleEdits::InPlace);
+    let operations = Operations::of_plan(&views(&names).changes);
     let fixed = Schedule::new(effects.len());
     let (baseline, modules, legs) = (Baseline::default(), ModuleDeps::new(), BTreeSet::new());
     let relaxation = relaxation(
@@ -1671,8 +1668,7 @@ fn the_step_that_opens_a_gap_is_never_offered_as_its_end() {
         ..Default::default()
     };
     let effects = [a, ends(&[&input]), x, d];
-    let operations =
-        Operations::of_plan(&views(&["a", "b", "x", "d"]).changes, ModuleEdits::InPlace);
+    let operations = Operations::of_plan(&views(&["a", "b", "x", "d"]).changes);
     let fixed = Schedule::new(4);
     let (baseline, modules, legs) = (Baseline::default(), ModuleDeps::new(), BTreeSet::new());
     let relaxation = relaxation(

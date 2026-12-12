@@ -29,8 +29,8 @@
 //! and the differ compares it. The other half landed with #248:
 //! `pbps_diff::diff_roles` restates a declared role's full permission set on
 //! a target this dialect is about to rebuild — gated by
-//! `Dialect::rebuilds_modules`, so `pbps_model::ModuleChange::AlterModule` sorts a `Grant` after
-//! itself in the same plan, exactly where a human approving it can see what
+//! the change's `edit`, so a `pbps_model::ModuleChange::AlterModule` that rebuilds sorts a `Grant`
+//! after itself in the same plan, exactly where a human approving it can see what
 //! access is restored. `read_acl` below is the other side of that decision: it
 //! reads the object's ACL the same structured way `pull` does — `aclexplode`,
 //! never text — and stops refusing an entry the plan is about to re-issue.
@@ -1023,9 +1023,9 @@ fn grant_target(id: &ModuleId) -> Option<GrantTarget> {
 
 /// The permissions this plan's own `pbps_model::GrantChange::Grant` entries put on `target` —
 /// the **full** declared set for a target this dialect is rebuilding, not a
-/// delta, because `pbps_diff::diff_roles` treats an `AlterModule` exactly as
-/// it treats a `DropModule` once `Dialect::rebuilds_modules` answers `true`
-/// (#248). A role absent here is a role this plan is not about to grant
+/// delta, because `pbps_diff::diff_roles` treats an `AlterModule` that rebuilds
+/// exactly as it treats a `DropModule` (#248). A role absent here is a role
+/// this plan is not about to grant
 /// anything to on this object, whatever the live ACL currently shows.
 fn declared_grants(
     changes: &ChangeSet,

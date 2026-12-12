@@ -167,6 +167,7 @@ fn a_module_change_lowers_to_a_drop_that_releases_it_and_a_create() {
         Change::Module(ModuleChange::AlterModule {
             id: id.clone(),
             module: Box::new(module.clone()),
+            edit: pbps_model::ModuleEdit::Rebuild,
         }),
         Strategy::default(),
     );
@@ -223,6 +224,7 @@ fn corpus() -> Vec<PlannedChange> {
             Change::Module(ModuleChange::AlterModule {
                 id: id.clone(),
                 module: Box::new(module),
+                edit: pbps_model::ModuleEdit::Rebuild,
             }),
             Strategy::default(),
         ),

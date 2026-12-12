@@ -11,7 +11,7 @@ use pbps_model::ModuleChange;
 use pbps_model::PartitionChange;
 use pbps_model::RowChange;
 use pbps_model::TableChange;
-use pbps_model::operation::{ModuleEdits, Operations, PlanOwners, Snapshot};
+use pbps_model::operation::{Operations, PlanOwners, Snapshot};
 use pbps_model::plan_names::PlanNames;
 use pbps_model::{
     Change, Column, Generated, IdsFile, Module, ModuleKind, Schema, Table, TableName, ValueSource,
@@ -110,7 +110,7 @@ fn generated_creation_parts_provide_columns_before_rows_and_preserve_stored_valu
             )])
             .append_to(cs);
         generated::settle(&mut cs, &schema, &Default::default(), &pg).unwrap();
-        let ops = Operations::of_plan(&cs.changes, ModuleEdits::InPlace);
+        let ops = Operations::of_plan(&cs.changes);
         let owners = PlanOwners::new(PlanNames::of(&cs.changes, &ids).unwrap(), &no_ids, &ids);
         let before = Snapshot {
             schema: &empty,

@@ -980,6 +980,7 @@ impl KeyTriggerClones {
             | Change::Module(ModuleChange::AlterModule {
                 id: ModuleId::Trigger { on, name },
                 module,
+                ..
             }) => {
                 let id = (on.clone(), name.clone());
                 self.triggers.remove(&id);
@@ -1274,7 +1275,7 @@ fn expressions_set(change: &Change) -> Vec<(Step, String, String)> {
             index_text(index),
         )],
         Change::Module(ModuleChange::CreateModule { id, module })
-        | Change::Module(ModuleChange::AlterModule { id, module }) => {
+        | Change::Module(ModuleChange::AlterModule { id, module, .. }) => {
             vec![(format!("{id}", id = id.shown()), module.definition.clone())]
         }
         _ => Vec::new(),
@@ -1788,6 +1789,7 @@ mod tests {
             PlannedChange::new(Change::Module(ModuleChange::AlterModule {
                 id: id("app.f(integer)"),
                 module: Box::new(f.clone()),
+                edit: pbps_model::ModuleEdit::Rebuild,
             })),
         );
         settle_public_execution(&mut cs, decisions);
@@ -1827,6 +1829,7 @@ mod tests {
         Change::Module(ModuleChange::AlterModule {
             id: id(name),
             module: Box::new(s.modules[&id(name)].clone()),
+            edit: pbps_model::ModuleEdit::Rebuild,
         })
     }
 
@@ -2512,6 +2515,7 @@ mod tests {
                 ModuleKind::Trigger,
                 "AFTER INSERT ON app.t FOR EACH ROW EXECUTE FUNCTION app.fire()",
             )),
+            edit: pbps_model::ModuleEdit::Rebuild,
         });
         for function in [false, true] {
             let mut cs = plan(vec![
@@ -2632,6 +2636,7 @@ mod tests {
                     ModuleKind::Trigger,
                     "AFTER INSERT ON app.t FOR EACH ROW EXECUTE FUNCTION app.fire()",
                 )),
+                edit: pbps_model::ModuleEdit::Rebuild,
             }),
         ]);
         let mut order = Schedule::new(cs.changes.len());
@@ -2712,6 +2717,7 @@ mod tests {
                         ModuleKind::Trigger,
                         "AFTER INSERT ON app.t FOR EACH ROW EXECUTE FUNCTION app.f()",
                     )),
+                    edit: pbps_model::ModuleEdit::Rebuild,
                 }),
             ]);
             let original = cs.clone();
@@ -5511,11 +5517,13 @@ mod tests {
                 let mut edits = vec![Change::Module(ModuleChange::AlterModule {
                     id: root.clone(),
                     module: Box::new(schema.modules[&root].clone()),
+                    edit: pbps_model::ModuleEdit::Rebuild,
                 })];
                 if split {
                     edits.push(Change::Module(ModuleChange::AlterModule {
                         id: child.clone(),
                         module: Box::new(schema.modules[&child].clone()),
+                        edit: pbps_model::ModuleEdit::Rebuild,
                     }));
                 }
                 let mut cs = plan(edits);
@@ -7040,7 +7048,8 @@ mod tests {
             arrival(
                 vec![Change::Module(ModuleChange::AlterModule {
                     id: id.clone(),
-                    module: module(false)
+                    module: module(false),
+                    edit: pbps_model::ModuleEdit::Rebuild,
                 })],
                 row,
                 &baseline
@@ -7217,7 +7226,8 @@ mod tests {
                 vec![
                     Change::Module(ModuleChange::AlterModule {
                         id,
-                        module: Box::new(ordinary)
+                        module: Box::new(ordinary),
+                        edit: pbps_model::ModuleEdit::Rebuild,
                     }),
                     attach(&parent)
                 ],

@@ -188,11 +188,6 @@ impl Fixture {
             },
             &ObjectDeps::default(),
             &self.deps,
-            if engine.rebuilds_modules() {
-                pbps_model::operation::ModuleEdits::Rebuilt
-            } else {
-                pbps_model::operation::ModuleEdits::InPlace
-            },
         )
     }
     pub fn compile<E: Dialect>(&self, engine: &E) -> Result<CanonicalPlan<E>, String> {

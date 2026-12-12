@@ -17,7 +17,7 @@ pub(super) fn emit(pg: &Postgres, module: &ModuleChange) -> Sql {
         // the old object goes with it, and carrying that across is the
         // connected plan's obligation, not the emitter's: only a connection can
         // see an ACL, an owner or a `reloptions` (ADR-0009 §3).
-        ModuleChange::AlterModule { id, module } => Ok(vec![
+        ModuleChange::AlterModule { id, module, .. } => Ok(vec![
             drop_module(pg, id, module.kind)?,
             create_module(pg, id, module)?,
         ]),

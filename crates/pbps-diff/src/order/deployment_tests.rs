@@ -886,7 +886,7 @@ impl Dialect for Engine {
         unnamed_primary_key_name, identity_sequence_name, companion_type_names,
         declares_a_constraint, clones_to_partitions, implicit_relation_fallbacks, bare_name_rank,
         rebound_modules, schema_bound_teardown, stale_names, ungates_a_restated_trigger,
-        manages_roles, changes_numbering, refuses_dropping_last_column, rebuilds_modules,
+        manages_roles, changes_numbering, refuses_dropping_last_column, module_edit,
         rebuilds_tables, needs_table_rebuild, rebuild_performs, rebuild_heads, table_rebuild_refusals,
         has_extensions, manages_row_security, has_cross_database_dependencies,
         names_relations_in_literals, filter_binds_expression, compares_names_exactly,
@@ -1003,6 +1003,7 @@ fn an_unmanaged_holder_is_refused_for_how_the_plan_changes_its_module() {
                     description: None,
                     options: Default::default(),
                 }),
+                edit: pbps_model::ModuleEdit::Replace,
             }
         };
         let mut plan = crate::order::propose(ChangeSet {
@@ -1072,6 +1073,7 @@ fn dropped_modules_keep_the_plan_order_and_name_each_module_once() {
                 description: None,
                 options: Default::default(),
             }),
+            edit: pbps_model::ModuleEdit::Replace,
         }))
     };
     let drop = |name: &str| {
@@ -1154,6 +1156,7 @@ fn a_woven_holder_step_states_how_the_plan_changes_its_module() {
                         description: None,
                         options: Default::default(),
                     }),
+                    edit: pbps_model::ModuleEdit::Replace,
                 },
             ))],
         });

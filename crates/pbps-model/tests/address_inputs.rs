@@ -2,8 +2,7 @@
 use pbps_model::ConstraintChange;
 use pbps_model::TableChange;
 use pbps_model::operation::{
-    self, ModuleEdits, ObjectKey, Operations, Origin, OwnerError, Owners, PlanOwners, Snapshot,
-    Source, Spelling,
+    self, ObjectKey, Operations, Origin, OwnerError, Owners, PlanOwners, Snapshot, Source, Spelling,
 };
 use pbps_model::plan_names::PlanNames;
 use pbps_model::{Change, ChangeSet, IdsFile, PlannedChange, Schema, TableName, Uid};
@@ -120,7 +119,6 @@ fn a_reused_payload_name_keeps_the_distinct_baseline_foreign_key_target() {
                 p.clone(),
             )
         }),
-        ModuleEdits::Rebuilt,
     );
     let op = &operations.as_slice()[2];
     for payload in [false, true] {
@@ -290,7 +288,6 @@ fn rename_reader(
                 p.clone(),
             )
         }),
-        ModuleEdits::Rebuilt,
     );
     let chain = operation::AddressChain::bind(
         &PlanNames::of(&steps.changes, &goal).unwrap(),

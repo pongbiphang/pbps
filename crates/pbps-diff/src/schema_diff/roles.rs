@@ -143,22 +143,25 @@ pub(super) fn diff_roles(
     // `Change::drops` answers `None` for `AlterModule` — the object is
     // restated, not removed, and every other reader of it wants exactly that
     // (DECISIONS 158's caller, and the staged-run rewind in
-    // `pbps-cli::deploy`, both ask "is this identity gone for good"). But a
-    // dialect that rebuilds a module on every edit (`rebuilds_modules`,
-    // ADR-0009 §3, #248) takes the object's grants with it too, precisely as
-    // a `DropModule` does — so *this* comparison, and only this one, treats
-    // an `AlterModule` the same way: a grant unchanged by the declarations is
-    // still gone from the rebuilt object and has to be written into the plan
-    // again, or it silently does not come back.
-    if dialect.rebuilds_modules() {
-        dropped.extend(changes.iter().filter_map(|c| {
-            if let Change::Module(ModuleChange::AlterModule { id, .. }) = c {
-                Some(pbps_model::Dropped::Module(id.clone()))
-            } else {
-                None
-            }
-        }));
-    }
+    // `pbps-cli::deploy`, both ask "is this identity gone for good"). But an
+    // edit that rebuilds the module (ADR-0009 §3, #248) takes the object's
+    // grants with it too, precisely as a `DropModule` does — so *this*
+    // comparison, and only this one, treats such an `AlterModule` the same
+    // way: a grant unchanged by the declarations is still gone from the
+    // rebuilt object and has to be written into the plan again, or it
+    // silently does not come back.
+    dropped.extend(changes.iter().filter_map(|c| {
+        if let Change::Module(ModuleChange::AlterModule {
+            id,
+            edit: ModuleEdit::Rebuild,
+            ..
+        }) = c
+        {
+            Some(pbps_model::Dropped::Module(id.clone()))
+        } else {
+            None
+        }
+    }));
     // Base table name -> the name it has after this plan, by uid.
     let renamed: BTreeMap<&TableName, &TableName> = base
         .ids
@@ -451,9 +454,9 @@ pub(super) fn diff_roles(
 /// Because "brings into being" has three spellings and they are produced in
 /// three different places: a routine the declarations have newly added, a
 /// routine whose *kind* changed and which `diff_modules` therefore emits as a
-/// drop plus a create, and — on an engine that rebuilds modules (ADR-0009 §3)
-/// — every `AlterModule`, including the ones `rebound_modules` synthesizes
-/// after the declarations were compared. All three end with a `CREATE`, and a
+/// drop plus a create, and every `AlterModule` that rebuilds (ADR-0009 §3),
+/// including the ones `rebound_modules` synthesizes after the declarations
+/// were compared. All three end with a `CREATE`, and a
 /// `CREATE` is what restores the default. Reading the built change list is
 /// the only place that sees all three; a hook inside the comparison would
 /// have seen the first.
@@ -478,19 +481,22 @@ pub(super) fn revoke_public_execution(
     if !dialect.creates_public_executable_routines() {
         return;
     }
-    // `AlterModule` is only a create on an engine that rebuilds: where the
-    // edit is a `CREATE OR ALTER`, the object keeps the ACL it had and a
-    // revoke here would take away a state this plan was not asked to change.
-    let rebuilds = dialect.rebuilds_modules();
     let mut decided = Vec::new();
     for change in changes.iter() {
         // Written as `if let` rather than a match with a wildcard: every
         // other kind of change ends with no `CREATE`, so there is nothing to
         // enumerate and a list of them would need maintaining for nothing.
-        let id = if let Change::Module(ModuleChange::CreateModule { id, .. }) = change {
-            id
-        } else if let Change::Module(ModuleChange::AlterModule { id, .. }) = change
-            && rebuilds
+        // An `AlterModule` is only a create where it rebuilds: where the object
+        // is replaced, it keeps the ACL it had and a revoke here would take
+        // away a state this plan was not asked to change.
+        let id = if let Change::Module(
+            ModuleChange::CreateModule { id, .. }
+            | ModuleChange::AlterModule {
+                id,
+                edit: ModuleEdit::Rebuild,
+                ..
+            },
+        ) = change
         {
             id
         } else {

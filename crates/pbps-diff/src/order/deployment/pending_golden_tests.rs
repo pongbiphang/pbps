@@ -96,6 +96,7 @@ fn dependent_meetings_keep_the_reference_pending_default_templates() {
                     changes.push(Change::Module(ModuleChange::AlterModule {
                         id: id.clone(),
                         module: Box::new(s.after.modules[&id].clone()),
+                        edit: pbps_model::ModuleEdit::Rebuild,
                     }));
                     let mut plan = crate::order::propose(ChangeSet {
                         changes: changes.into_iter().map(PlannedChange::new).collect(),
@@ -108,10 +109,9 @@ fn dependent_meetings_keep_the_reference_pending_default_templates() {
                         schema: &s.after,
                         ids: &s.ids,
                     };
-                    plan.pending_boundaries(
-                        crate::order::boundaries::meetings(before, after, &plan),
-                        pbps_model::operation::ModuleEdits::Rebuilt,
-                    );
+                    plan.pending_boundaries(crate::order::boundaries::meetings(
+                        before, after, &plan,
+                    ));
                     let label = format!("{kind:?}/{motion:?}/final={cut_final}/PG{version}");
                     weave(
                         &mut plan,

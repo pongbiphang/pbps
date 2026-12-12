@@ -9,8 +9,8 @@ async fn a_renamed_dependent_keeps_its_old_target_between_address_versions() {
     use pbps_model::ConstraintChange;
     use pbps_model::TableChange;
     use pbps_model::operation::{
-        self, AddressChain, ModuleEdits, ObjectKey, Operations, Origin, Owners, PlanOwners,
-        Snapshot, Source, Spelling,
+        self, AddressChain, ObjectKey, Operations, Origin, Owners, PlanOwners, Snapshot, Source,
+        Spelling,
     };
     use pbps_model::plan_names::PlanNames;
     use pbps_model::{Change, ChangeSet, IdsFile, PlannedChange, Schema, TableName, Uid};
@@ -106,7 +106,6 @@ async fn a_renamed_dependent_keeps_its_old_target_between_address_versions() {
                 p.clone(),
             )
         }),
-        ModuleEdits::Rebuilt,
     );
     let names = PlanNames::of(&steps.changes, &goal).unwrap();
     let chain = AddressChain::bind(

@@ -46,7 +46,6 @@ fn inspect(
             (Origin::Whole(0), steps[0].clone()),
             (origin, steps[1].clone()),
         ],
-        ModuleEdits::Rebuilt,
     );
     let owners = PlanOwners::new(PlanNames::of(&steps, &s.ids).unwrap(), &s.base_ids, &s.ids);
     let before = Snapshot {
@@ -113,7 +112,7 @@ fn a_partition_fallback_models_the_emitted_value_and_refuses_the_wrong_goal() {
     .into_iter()
     .map(PlannedChange::new)
     .collect();
-    let ops = Operations::of_plan(&steps, ModuleEdits::Rebuilt);
+    let ops = Operations::of_plan(&steps);
     let owners = PlanOwners::new(PlanNames::of(&steps, &s.ids).unwrap(), &s.base_ids, &s.ids);
     let before = Snapshot {
         schema: &s.before,

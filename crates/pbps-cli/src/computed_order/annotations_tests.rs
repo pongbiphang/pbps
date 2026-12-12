@@ -61,7 +61,6 @@ fn only_checked_current_annotation_order_discharges_the_class_order_guard() {
             },
             &Default::default(),
             &f.deps,
-            pbps_model::operation::ModuleEdits::InPlace,
         )
         .unwrap();
     let mut reverse = pbps_diff::order::Schedule::new(input.changes().changes.len());

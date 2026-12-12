@@ -261,10 +261,10 @@ pub(super) fn analyse_scoped(
                     id, ..
                 }) => Some(pbps_model::operation::ObjectKey::Module(id.clone())),
                 pbps_model::Change::Module(pbps_model::ModuleChange::AlterModule {
-                    id, ..
-                }) if dialect.rebuilds_modules() => {
-                    Some(pbps_model::operation::ObjectKey::Module(id.clone()))
-                }
+                    id,
+                    edit: pbps_model::ModuleEdit::Rebuild,
+                    ..
+                }) => Some(pbps_model::operation::ObjectKey::Module(id.clone())),
                 _ => None,
             })
             .collect();
@@ -459,13 +459,7 @@ pub(crate) fn observe_plan(
     hints: &pbps_model::Hints,
     changes: &pbps_model::ChangeSet,
 ) {
-    use pbps_model::operation::ModuleEdits;
-    let modes = if dialect.rebuilds_modules() {
-        ModuleEdits::Rebuilt
-    } else {
-        ModuleEdits::InPlace
-    };
-    let operations = Operations::of_plan(&changes.changes, modes);
+    let operations = Operations::of_plan(&changes.changes);
     if let Err(error) = observe(
         base,
         desired,
@@ -520,13 +514,7 @@ pub fn observe_scheduled(
     facts: Option<&pbps_dialect::slots::CatalogFacts>,
     captured: &pbps_model::operation::Captured,
 ) -> Result<(), OwnerError> {
-    use pbps_model::operation::ModuleEdits;
-    let modes = if dialect.rebuilds_modules() {
-        ModuleEdits::Rebuilt
-    } else {
-        ModuleEdits::InPlace
-    };
-    let operations = Operations::of_plan(&changes.changes, modes);
+    let operations = Operations::of_plan(&changes.changes);
     observe_captured(
         base,
         desired,

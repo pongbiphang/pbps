@@ -5313,3 +5313,62 @@ fn an_apply_in_a_write_protected_directory_is_named_by_the_step_that_meets_it() 
         assert_eq!(names(&p.db, columns), ["id", "name", "note"], "{tag}");
     }
 }
+
+/// `edit` says how a module reaches the engine, so a plan changed there after
+/// it was approved is not the approved plan, and `apply` refuses it by its
+/// checksum before it runs anything.
+#[test]
+fn apply_refuses_a_plan_whose_module_edit_was_changed_after_approval() {
+    let p = SqliteProject::new("module-edit");
+    p.bootstrap_starter();
+    let plan_and_apply = |file: &Path, checksum: &str| {
+        p.pbps(&[
+            "apply",
+            "--db",
+            p.db_str(),
+            "--plan",
+            file.to_str().unwrap(),
+            "--checksum",
+            checksum,
+        ])
+    };
+    let plan_to = |file: &Path| {
+        assert_eq!(code(&p.pbps(&["plan"])), 0);
+        let planned = p.pbps(&["plan", "--db", p.db_str(), "--out", file.to_str().unwrap()]);
+        assert_eq!(code(&planned), 0, "{}", stderr(&planned));
+    };
+
+    p.write_schema("main.v_items.yml", ITEMS_VIEW);
+    let create = p.dir.join("create.plan.json");
+    plan_to(&create);
+    let created = plan_and_apply(&create, &plan_checksum(&create));
+    assert_eq!(code(&created), 0, "{}", stderr(&created));
+
+    p.write_schema(
+        "main.v_items.yml",
+        "view: main.v_items\ndefinition: |-\n  SELECT id FROM main.items\n",
+    );
+    let edit = p.dir.join("edit.plan.json");
+    plan_to(&edit);
+    let approved = plan_checksum(&edit);
+    let written = std::fs::read_to_string(&edit).unwrap();
+    let mut plan: serde_json::Value = serde_json::from_str(&written).unwrap();
+    let change = &mut plan["changes"]["changes"][0];
+    assert_eq!(change["op"], "alter_module", "{change}");
+    assert_eq!(change["edit"], "replace", "{change}");
+    change["edit"] = "rebuild".into();
+    std::fs::write(&edit, serde_json::to_string_pretty(&plan).unwrap()).unwrap();
+
+    let refused = plan_and_apply(&edit, &approved);
+    assert_ne!(code(&refused), 0, "{}", stdout(&refused));
+    assert!(
+        stderr(&refused).contains("checksum"),
+        "{}",
+        stderr(&refused)
+    );
+
+    // Negative: the bytes that were approved still apply.
+    std::fs::write(&edit, written).unwrap();
+    let applied = plan_and_apply(&edit, &approved);
+    assert_eq!(code(&applied), 0, "{}", stderr(&applied));
+}

@@ -4976,6 +4976,7 @@ fn attach_trigger_probe(
             | Change::Module(ModuleChange::AlterModule {
                 id: pbps_model::ModuleId::Trigger { on, name },
                 module,
+                ..
             }) = &p.change
                 && on == parent
                 && crate::Postgres::new().clones_to_partitions(module)
@@ -6036,7 +6037,11 @@ mod tests {
                 options: Default::default(),
             });
             pbps_model::PlannedChange::new(if alter {
-                Change::Module(ModuleChange::AlterModule { id, module })
+                Change::Module(ModuleChange::AlterModule {
+                    id,
+                    module,
+                    edit: pbps_model::ModuleEdit::Rebuild,
+                })
             } else {
                 Change::Module(ModuleChange::CreateModule { id, module })
             })

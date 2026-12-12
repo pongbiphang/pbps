@@ -719,7 +719,8 @@
       "module": {
         "kind": "view",
         "definition": "SELECT n FROM app.t"
-      }
+      },
+      "edit": "replace"
     }
   },
   {
@@ -1385,7 +1386,8 @@
       "module": {
         "kind": "view",
         "definition": "body"
-      }
+      },
+      "edit": "replace"
     }
   },
   {
@@ -1415,7 +1417,8 @@
       "module": {
         "kind": "function",
         "definition": "body"
-      }
+      },
+      "edit": "replace"
     }
   },
   {
@@ -1445,7 +1448,8 @@
       "module": {
         "kind": "procedure",
         "definition": "body"
-      }
+      },
+      "edit": "replace"
     }
   },
   {
@@ -1475,7 +1479,8 @@
       "module": {
         "kind": "trigger",
         "definition": "body"
-      }
+      },
+      "edit": "replace"
     }
   },
   {

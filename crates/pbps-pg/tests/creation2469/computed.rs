@@ -232,7 +232,6 @@ fn empty_computed_demand_preserves_changes_and_proof_bytes() {
                 },
                 &ObjectDeps::default(),
                 &ObjectDeps::default(),
-                pbps_model::operation::ModuleEdits::InPlace,
             )
             .unwrap();
         pbps_diff::order::generated::expand(&mut a, &f.ids, &Default::default(), &engine).unwrap();

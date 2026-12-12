@@ -96,6 +96,7 @@ fn changes(detach: bool, rebuild_first: bool) -> ChangeSet {
             definition: "(x integer) RETURNS integer LANGUAGE sql AS $$ SELECT x + 1 $$".into(),
             options: Default::default(),
         }),
+        edit: pbps_model::ModuleEdit::Rebuild,
     });
     let changes = if rebuild_first {
         vec![rebuild, transition]
@@ -174,7 +175,7 @@ fn each_default_uses_the_owner_at_its_insertion_boundary_on_both_sides_of_attach
                 if detach { ordinary() } else { partition() },
             );
             let mut cs = changes(detach, rebuild_first);
-            if let Change::Module(ModuleChange::AlterModule { id, module }) =
+            if let Change::Module(ModuleChange::AlterModule { id, module, .. }) =
                 &cs.changes[usize::from(!rebuild_first)].change
             {
                 after.modules.insert(id.clone(), module.as_ref().clone());
@@ -243,7 +244,7 @@ fn connected_weaving_executes_defaults_around_both_sides_of_each_ownership_trans
                         uid: uid("c_bbbbbb"), table: table("parent"), from: "n".into(), to: "n2".into(), table_was: None,
                     }));
                 }
-                if let Change::Module(ModuleChange::AlterModule { id, module }) = &cs.changes[usize::from(!rebuild_first)].change {
+                if let Change::Module(ModuleChange::AlterModule { id, module, .. }) = &cs.changes[usize::from(!rebuild_first)].change {
                     after.modules.insert(id.clone(), module.as_ref().clone());
                 }
                 let before_ids = ids(detach); let mut after_ids = ids(!detach);
@@ -477,6 +478,7 @@ async fn inherited_scope_case(rebuild_first: bool, conflicting_function: bool) {
     let rebuild = Change::Module(ModuleChange::AlterModule {
         id: root,
         module: Box::new(module),
+        edit: pbps_model::ModuleEdit::Rebuild,
     });
     let attach = Change::Partition(PartitionChange::AttachPartition {
         uid: uid("t_bbbbbb"),

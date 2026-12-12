@@ -1748,6 +1748,49 @@ mod tests {
     /// The mode is part of the pinned artifact: a plan approved as staged must
     /// not be applyable as a transactional one, and the checksum is what makes
     /// "approved" mean anything.
+    /// How a module edit reaches the engine is part of what the approver read:
+    /// it is written in the plan, covered by its checksum, and never
+    /// defaulted (SPEC §7.3).
+    #[test]
+    fn how_a_module_is_edited_is_part_of_the_approved_checksum() {
+        let altering = |edit| {
+            plan_over(ChangeSet {
+                changes: vec![PlannedChange::new(Change::Module(
+                    ModuleChange::AlterModule {
+                        id: "dbo.v".parse().unwrap(),
+                        module: Box::new(Module {
+                            kind: ModuleKind::View,
+                            description: None,
+                            definition: "SELECT 1".into(),
+                            options: Default::default(),
+                        }),
+                        edit,
+                    },
+                ))],
+            })
+        };
+        let approved = altering(crate::change::ModuleEdit::Replace);
+        assert_ne!(
+            approved.wire_fingerprint(),
+            altering(crate::change::ModuleEdit::Rebuild).wire_fingerprint()
+        );
+        let text = serde_json::to_string(&approved).unwrap();
+        assert!(text.contains(r#","edit":"replace""#), "{text}");
+        // A hand edit still reads, and is no longer the approved artifact.
+        let flipped: SavedPlan =
+            serde_json::from_str(&text.replace(r#""edit":"replace""#, r#""edit":"rebuild""#))
+                .unwrap();
+        assert_ne!(flipped.wire_fingerprint(), approved.wire_fingerprint());
+        // Negative: absent and unknown are refused, never read as either.
+        for bad in [
+            text.replace(r#","edit":"replace""#, ""),
+            text.replace(r#""edit":"replace""#, r#""edit":"in_place""#),
+        ] {
+            assert_ne!(bad, text);
+            assert!(serde_json::from_str::<SavedPlan>(&bad).is_err(), "{bad}");
+        }
+    }
+
     #[test]
     fn the_execution_mode_is_pinned_by_the_checksum() {
         let plain = plan_over(ChangeSet::default());

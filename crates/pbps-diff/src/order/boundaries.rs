@@ -5,7 +5,7 @@ use pbps_model::ColumnChange;
 use pbps_model::PartitionChange;
 use pbps_model::TableChange;
 use pbps_model::operation::{
-    Effects, End, Lineage, ModuleEdits, Operation, Operations, Snapshot, Standing,
+    Effects, End, Lineage, Operation, Operations, Snapshot, Standing,
     symbolic::{Clause, MoveKind, State},
 };
 use pbps_model::{Change, ChangeSet, Uid};
@@ -23,7 +23,6 @@ pub(super) struct Obligations {
     // Bind discharge to the actual immutable payload. Findings and risks do
     // not alter replay, but respelling, rewriting or reordering a Change does.
     checked: Option<Receipt>,
-    modules: Option<ModuleEdits>,
     rebuild: bool,
     logical_names: Option<ChangeSet>,
 }
@@ -48,12 +47,10 @@ impl Obligations {
     pub(super) fn require(
         &mut self,
         pending: impl IntoIterator<Item = Boundary>,
-        modules: ModuleEdits,
         logical: &ChangeSet,
     ) {
         self.pending.extend(pending);
         if !self.pending.is_empty() {
-            self.modules = Some(modules);
             self.logical_names.get_or_insert_with(|| logical.clone());
             self.checked = None;
         }
@@ -65,10 +62,6 @@ impl Obligations {
         if let Some(names) = &mut self.logical_names {
             names.changes.extend_from_slice(parts);
         }
-    }
-    pub(super) fn module_edits(&self) -> ModuleEdits {
-        self.modules
-            .expect("registered boundaries retain their engine's module policy")
     }
     pub(super) fn is_empty(&self) -> bool {
         self.pending.is_empty()
@@ -86,7 +79,6 @@ impl Obligations {
                         .iter()
                         .cloned()
                         .zip(plan.changes.iter().cloned()),
-                    ModuleEdits::InPlace,
                 )
             });
             checked.annotations == annotations
@@ -484,7 +476,6 @@ pub(super) fn replay<S>(
                     .iter()
                     .cloned()
                     .zip(plan.changes.iter().cloned()),
-                plan.boundaries.module_edits(),
             )
         });
     let names = PlanNames::of(&plan.boundaries.names(plan).changes, after.ids)

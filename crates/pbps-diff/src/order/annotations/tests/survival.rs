@@ -1,7 +1,8 @@
 use super::*;
 use pbps_model::ColumnChange;
 use pbps_model::ModuleChange;
-use pbps_model::operation::{ModuleEdits, Operations};
+use pbps_model::ModuleEdit;
+use pbps_model::operation::Operations;
 
 #[test]
 fn provider_availability_uses_the_module_edit_policy_not_two_boundaries() {
@@ -13,34 +14,35 @@ fn provider_availability_uses_the_module_edit_policy_not_two_boundaries() {
     f.base = f.ids.clone();
     f.after.modules.remove(&"app.f".parse().unwrap());
     let base = dependencies(&[("app.f", &["app.provider"])]);
-    let changes = vec![
-        Change::Module(ModuleChange::AlterModule {
-            id: "app.provider".parse().unwrap(),
-            module: Box::new(view()),
-        }),
-        Change::Module(ModuleChange::DropModule {
-            id: "app.f".parse().unwrap(),
-            kind: ModuleKind::View,
-        }),
-    ];
-    for modules in [ModuleEdits::Rebuilt, ModuleEdits::InPlace] {
+    for edit in [ModuleEdit::Rebuild, ModuleEdit::Replace] {
+        let changes = vec![
+            Change::Module(ModuleChange::AlterModule {
+                id: "app.provider".parse().unwrap(),
+                module: Box::new(view()),
+                edit,
+            }),
+            Change::Module(ModuleChange::DropModule {
+                id: "app.f".parse().unwrap(),
+                kind: ModuleKind::View,
+            }),
+        ];
         for tracked in [false, true] {
             let mut plan = f
-                .plan_with_modules(changes.clone(), &base, &ObjectDeps::default(), modules)
+                .plan(changes.clone(), &base, &ObjectDeps::default())
                 .unwrap();
             if tracked {
-                plan.identities = Some(Operations::of_plan(&plan.changes, modules));
+                plan.identities = Some(Operations::of_plan(&plan.changes));
             }
-            let expected = if modules == ModuleEdits::Rebuilt {
+            let expected = if edit == ModuleEdit::Rebuild {
                 vec![(1, 0)]
             } else {
                 Vec::new()
             };
-            assert_eq!(pairs(&plan), expected, "{modules:?}, tracked={tracked}");
+            assert_eq!(pairs(&plan), expected, "{edit:?}, tracked={tracked}");
             let settled = Schedule::new(2).settle(plan).unwrap();
             assert_eq!(
                 settled.sequence,
-                if modules == ModuleEdits::Rebuilt {
+                if edit == ModuleEdit::Rebuild {
                     [1, 0]
                 } else {
                     [0, 1]
@@ -59,22 +61,23 @@ fn in_place_availability_does_not_remove_install_or_consumer_release_edges() {
     f.before = f.after.clone();
     f.base = f.ids.clone();
     let deps = dependencies(&[("app.f", &["app.provider"])]);
-    for modules in [ModuleEdits::InPlace, ModuleEdits::Rebuilt] {
+    for edit in [ModuleEdit::Replace, ModuleEdit::Rebuild] {
         let plan = f
-            .plan_with_modules(
+            .plan(
                 vec![
                     Change::Module(ModuleChange::AlterModule {
                         id: "app.provider".parse().unwrap(),
                         module: Box::new(view()),
+                        edit,
                     }),
                     Change::Module(ModuleChange::AlterModule {
                         id: "app.f".parse().unwrap(),
                         module: Box::new(view()),
+                        edit,
                     }),
                 ],
                 &ObjectDeps::default(),
                 &deps,
-                modules,
             )
             .unwrap();
         assert_eq!(pairs(&plan), [(0, 1)]);
@@ -83,7 +86,7 @@ fn in_place_availability_does_not_remove_install_or_consumer_release_edges() {
     // availability of the provider can suppress the baseline reverse edge.
     f.after.modules.remove(&"app.provider".parse().unwrap());
     let plan = f
-        .plan_with_modules(
+        .plan(
             vec![
                 Change::Module(ModuleChange::DropModule {
                     id: "app.provider".parse().unwrap(),
@@ -92,11 +95,11 @@ fn in_place_availability_does_not_remove_install_or_consumer_release_edges() {
                 Change::Module(ModuleChange::AlterModule {
                     id: "app.f".parse().unwrap(),
                     module: Box::new(view()),
+                    edit: ModuleEdit::Replace,
                 }),
             ],
             &deps,
             &ObjectDeps::default(),
-            ModuleEdits::InPlace,
         )
         .unwrap();
     assert_eq!(pairs(&plan), [(1, 0)]);
@@ -146,7 +149,7 @@ fn replacing_a_facet_does_not_prove_continuous_provider_availability() {
         .columns["x"]
         .value_source = pbps_model::ValueSource::Default("2".into());
     let plan = f
-        .plan_with_modules(
+        .plan(
             vec![
                 Change::Column(ColumnChange::AlterColumnDefault {
                     uid: "c_aaaaaa".parse().unwrap(),
@@ -161,7 +164,6 @@ fn replacing_a_facet_does_not_prove_continuous_provider_availability() {
             ],
             &dependencies(&[("app.f", &["default::app.t.x"])]),
             &ObjectDeps::default(),
-            ModuleEdits::InPlace,
         )
         .unwrap();
     assert_eq!(pairs(&plan), [(1, 0)]);

@@ -111,7 +111,7 @@ fn a_constraint_trigger_releases_its_own_and_its_clones_constraint_slots() {
     use pbps_diff::order::slots::{SlotViolation, analyse, edges, verify};
     use pbps_model::ConstraintChange;
     use pbps_model::ModuleChange;
-    use pbps_model::operation::{ModuleEdits, Operations, PlanOwners, Snapshot};
+    use pbps_model::operation::{Operations, PlanOwners, Snapshot};
     use pbps_model::plan_names::PlanNames;
     use pbps_model::{
         Change, CheckConstraint, IdsFile, Module, PartitionBound, PartitionOf, PlannedChange,
@@ -165,7 +165,7 @@ fn a_constraint_trigger_releases_its_own_and_its_clones_constraint_slots() {
             schema: &schema,
             ids: &ids,
         };
-        let ops = Operations::of_plan(&changes, ModuleEdits::Rebuilt);
+        let ops = Operations::of_plan(&changes);
         let removed = pbps_dialect::slots::names(
             &Postgres::new(),
             &ops.as_slice()[0],
@@ -214,6 +214,7 @@ fn a_constraint_trigger_releases_its_own_and_its_clones_constraint_slots() {
             Change::Module(ModuleChange::AlterModule {
                 id: trigger.clone(),
                 module: Box::new(module(will)),
+                edit: pbps_model::ModuleEdit::Rebuild,
             }),
         ]
         .into_iter()
@@ -225,7 +226,7 @@ fn a_constraint_trigger_releases_its_own_and_its_clones_constraint_slots() {
             schema: &schema,
             ids: &ids,
         };
-        let ops = Operations::of_plan(&changes, ModuleEdits::Rebuilt);
+        let ops = Operations::of_plan(&changes);
         let slots = analyse(ops.as_slice(), &owners, before, &Postgres::new());
         let found = edges(&slots, None, &[]);
         assert_eq!(
@@ -280,7 +281,7 @@ fn an_arriving_partition_claims_a_constraint_clone_only_until_its_parent_release
     use pbps_model::ModuleChange;
     use pbps_model::PartitionChange;
     use pbps_model::TableChange;
-    use pbps_model::operation::{ModuleEdits, Operations, PlanOwners, Snapshot};
+    use pbps_model::operation::{Operations, PlanOwners, Snapshot};
     use pbps_model::plan_names::PlanNames;
     use pbps_model::{
         Change, CheckConstraint, IdsFile, Module, PartitionBound, PartitionOf, PlannedChange,
@@ -357,6 +358,7 @@ fn an_arriving_partition_claims_a_constraint_clone_only_until_its_parent_release
                 Change::Module(ModuleChange::AlterModule {
                     id: id.clone(),
                     module: Box::new(trigger(will)),
+                    edit: pbps_model::ModuleEdit::Rebuild,
                 }),
             ]
             .into_iter()
@@ -368,7 +370,7 @@ fn an_arriving_partition_claims_a_constraint_clone_only_until_its_parent_release
                 schema: &before,
                 ids: &ids,
             };
-            let ops = Operations::of_plan(&changes, ModuleEdits::Rebuilt);
+            let ops = Operations::of_plan(&changes);
             let slots = analyse(ops.as_slice(), &owners, base, &Postgres::new());
             let clones = |fx: &pbps_diff::order::slots::SlotEffects| {
                 fx.claims
@@ -432,7 +434,7 @@ fn an_attach_claims_its_standing_checks_instead_of_its_final_checks() {
     use pbps_model::ConstraintChange;
     use pbps_model::ModuleChange;
     use pbps_model::PartitionChange;
-    use pbps_model::operation::{ModuleEdits, Operations, PlanOwners, Snapshot};
+    use pbps_model::operation::{Operations, PlanOwners, Snapshot};
     use pbps_model::plan_names::PlanNames;
     use pbps_model::{
         Change, CheckConstraint, IdsFile, Module, PartitionBound, PartitionOf, PlannedChange,
@@ -511,11 +513,12 @@ fn an_attach_claims_its_standing_checks_instead_of_its_final_checks() {
         changes.push(Change::Module(ModuleChange::AlterModule {
             id: id.clone(),
             module: Box::new(module(false)),
+            edit: pbps_model::ModuleEdit::Rebuild,
         }));
         let changes: Vec<_> = changes.into_iter().map(PlannedChange::new).collect();
         let names = PlanNames::of(&changes, &ids).unwrap();
         let owners = PlanOwners::new(names, &ids, &ids);
-        let ops = Operations::of_plan(&changes, ModuleEdits::Rebuilt);
+        let ops = Operations::of_plan(&changes);
         let slots = analyse(
             ops.as_slice(),
             &owners,

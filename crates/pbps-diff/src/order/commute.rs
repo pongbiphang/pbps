@@ -13,7 +13,7 @@
 use std::collections::BTreeSet;
 
 use pbps_dialect::Dialect;
-use pbps_model::operation::{ModuleEdits, Operations, PlanOwners, Snapshot};
+use pbps_model::operation::{Operations, PlanOwners, Snapshot};
 use pbps_model::plan_names::PlanNames;
 use pbps_model::{ChangeSet, ModuleDeps};
 
@@ -41,12 +41,7 @@ pub fn read(
     changes: &ChangeSet,
     sequence: Option<&[usize]>,
 ) -> Result<Read, String> {
-    let modes = if dialect.rebuilds_modules() {
-        ModuleEdits::Rebuilt
-    } else {
-        ModuleEdits::InPlace
-    };
-    let logical = Operations::of_plan(&changes.changes, modes);
+    let logical = Operations::of_plan(&changes.changes);
     let operations = match sequence {
         Some(sequence) => crate::order::reordered_operations(&logical, sequence),
         None => logical,

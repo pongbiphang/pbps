@@ -6,7 +6,7 @@
 
 use super::*;
 use crate::change::DeleteCause;
-use crate::operation::{ModuleEdits, Named, Operations, baseline_names};
+use crate::operation::{Named, Operations, baseline_names};
 use crate::{ComputedColumn, Index};
 use crate::{
     ConstraintChange, ForeignKey, GrantChange, IndexColumn, PartitionBound, PartitionOf,
@@ -191,7 +191,7 @@ fn run_over(
     no_ids: &IdsFile,
     after: &Schema,
 ) -> Result<Effects, OwnerError> {
-    let ops = Operations::of_plan(&[PlannedChange::new(change)], ModuleEdits::InPlace);
+    let ops = Operations::of_plan(&[PlannedChange::new(change)]);
     let mut after_ids = IdsFile::default();
     for (name, reply) in &owners.tables {
         if let Reply::Held(uid) | Reply::HeldAtFinalOnly(uid) = reply {
@@ -691,7 +691,7 @@ fn with_cx_for<R>(
     after: (&Schema, &IdsFile),
     ask: impl FnOnce(&mut Cx<'_>) -> R,
 ) -> R {
-    let ops = Operations::of_plan(&[PlannedChange::new(change)], ModuleEdits::InPlace);
+    let ops = Operations::of_plan(&[PlannedChange::new(change)]);
     let op = &ops.as_slice()[0];
     let mut cx = Cx {
         op,
@@ -1212,7 +1212,7 @@ fn create_with_column() -> Change {
 }
 
 fn names_of(change: Change, script: &Script) -> Result<crate::operation::Names, OwnerError> {
-    let ops = Operations::of_plan(&[PlannedChange::new(change)], ModuleEdits::InPlace);
+    let ops = Operations::of_plan(&[PlannedChange::new(change)]);
     let (before, ids) = (Schema::default(), IdsFile::default());
     crate::operation::names(
         &ops.as_slice()[0],
@@ -1302,7 +1302,7 @@ fn the_public_base_table_needs_a_held_name_and_returns_every_other_answer_as_the
         schema: &before,
         ids: &ids,
     };
-    let ops = Operations::of_plan(&[PlannedChange::new(delete_row("t"))], ModuleEdits::InPlace);
+    let ops = Operations::of_plan(&[PlannedChange::new(delete_row("t"))]);
     let op = &ops.as_slice()[0];
     let held = Script::default().held_table("child");
     let found = base_table(op, &held, snapshot, &t("child"))

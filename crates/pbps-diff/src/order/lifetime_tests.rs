@@ -1,6 +1,6 @@
 use pbps_model::operation::{
-    Grantee, ModuleEdits, Operations, OwnerError, PlanOwners, Recorded, Resource, RowSide,
-    Snapshot, Spelling, base_table_named, column_key,
+    Grantee, Operations, OwnerError, PlanOwners, Recorded, Resource, RowSide, Snapshot, Spelling,
+    base_table_named, column_key,
 };
 use pbps_model::plan_names::PlanNames;
 use pbps_model::{
@@ -27,7 +27,7 @@ fn assert_soft(effects: &[Effects], baseline: &Baseline) {
             }))
         })
         .collect();
-    let ops = Operations::of_plan(&changes, ModuleEdits::InPlace);
+    let ops = Operations::of_plan(&changes);
     let graph = graph(
         ops.as_slice(),
         effects,
@@ -90,7 +90,7 @@ fn drops<const N: usize>(names: [&str; N]) -> Operations {
             kind: pbps_model::ModuleKind::View,
         }))
     });
-    Operations::of_plan(&changes, ModuleEdits::InPlace)
+    Operations::of_plan(&changes)
 }
 
 #[test]

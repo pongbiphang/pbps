@@ -9,14 +9,11 @@ use std::collections::{BTreeMap, BTreeSet};
 
 use pbps_db::DbError;
 use pbps_db::sqlite::Connection;
-use pbps_dialect::Dialect as _;
 use pbps_dialect::slots::{CatalogFacts, Namespace, Occupant, SlotKey, TableSpace};
 use pbps_diff::order::catalog::{Dependent, Holds};
 use pbps_diff::order::slots::SlotViolation;
 use pbps_model::escape::Escaped;
-use pbps_model::operation::{
-    ModuleEdits, ObjectKey, Operations, PlanOwners, Snapshot, base_table_named,
-};
+use pbps_model::operation::{ObjectKey, Operations, PlanOwners, Snapshot, base_table_named};
 use pbps_model::physical_sources::PhysicalSources;
 use pbps_model::plan_names::PlanNames;
 use pbps_model::{
@@ -418,12 +415,7 @@ fn analyse_plan<'a>(
 ) -> Result<Analysed<'a>, String> {
     let names = PlanNames::of(&changes.changes, desired.ids).map_err(|e| e.to_string())?;
     let owners = PlanOwners::new(names, base.ids, desired.ids);
-    let modes = if dialect.rebuilds_modules() {
-        ModuleEdits::Rebuilt
-    } else {
-        ModuleEdits::InPlace
-    };
-    let ops = Operations::of_plan(&changes.changes, modes);
+    let ops = Operations::of_plan(&changes.changes);
     let before = Snapshot {
         schema: base.schema,
         ids: base.ids,

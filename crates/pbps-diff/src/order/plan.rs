@@ -160,7 +160,6 @@ pub(super) fn canonical<D: pbps_dialect::Dialect + ?Sized>(
                 .iter()
                 .cloned()
                 .zip(plan.payload.changes.iter().cloned()),
-            pbps_model::operation::ModuleEdits::InPlace,
         ))
     });
     let mut done = PlanningPlan::new(plan.payload, plan.origins, plan.logical, plan.proof);
@@ -221,9 +220,8 @@ impl<S> PlanningPlan<S> {
     pub(crate) fn pending_boundaries(
         &mut self,
         pending: impl IntoIterator<Item = super::boundaries::Boundary>,
-        modules: pbps_model::operation::ModuleEdits,
     ) {
-        self.boundaries.require(pending, modules, &self.payload);
+        self.boundaries.require(pending, &self.payload);
         if !self.boundaries.is_empty() && self.identities.is_none() {
             self.identities = Some(pbps_model::operation::Operations::expanded(
                 self.logical,
@@ -231,14 +229,13 @@ impl<S> PlanningPlan<S> {
                     .iter()
                     .cloned()
                     .zip(self.payload.changes.iter().cloned()),
-                modules,
             ));
             self.allocator.reserve(self.identities.as_ref().unwrap());
         }
     }
     /// Attach checked, transient intent before the existing expansion/settlement
-    /// route. Module edits use the same engine policy as operation definitions;
-    /// boundary shape cannot prove that an edited provider stays available.
+    /// route. Whether an edited provider stays available is its change's own
+    /// `edit`; boundary shape cannot prove it.
     /// It cannot enter the saved wire contract before YAML activation.
     pub fn with_annotations(
         mut self,
@@ -246,10 +243,9 @@ impl<S> PlanningPlan<S> {
         after: pbps_model::operation::Snapshot<'_>,
         base: &pbps_model::object_ref::ObjectDeps,
         goal: &pbps_model::object_ref::ObjectDeps,
-        modules: pbps_model::operation::ModuleEdits,
     ) -> Result<Self, String> {
         self.annotations = Some(std::sync::Arc::new(super::annotations::Contract::of(
-            &self, before, after, base, goal, modules,
+            &self, before, after, base, goal,
         )?));
         Ok(self)
     }
@@ -500,7 +496,6 @@ impl<D: ?Sized> OrderedPlan<D> {
                         .iter()
                         .cloned()
                         .zip(plan.payload.changes.iter().cloned()),
-                    pbps_model::operation::ModuleEdits::InPlace,
                 )
             }),
             changes: plan.payload,

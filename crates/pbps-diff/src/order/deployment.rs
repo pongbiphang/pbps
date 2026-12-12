@@ -142,7 +142,7 @@ pub fn dropped_modules(changes: &ChangeSet) -> Vec<(ModuleId, ModuleKind)> {
     let mut seen: BTreeSet<ModuleId> = BTreeSet::new();
     for p in &changes.changes {
         let found = match &p.change {
-            Change::Module(ModuleChange::AlterModule { id, module }) => {
+            Change::Module(ModuleChange::AlterModule { id, module, .. }) => {
                 Some((id.clone(), module.kind))
             }
             Change::Module(ModuleChange::DropModule { id, kind }) => Some((id.clone(), *kind)),
@@ -541,7 +541,7 @@ fn edits_in_place(parts: &[PartEffect<'_>], holds: &Holds, _: &Partitions) -> bo
 #[allow(clippy::wildcard_enum_match_arm)]
 fn in_place_parts(change: &Change) -> Option<(Change, Change)> {
     Some(match change.clone() {
-        Change::Module(ModuleChange::AlterModule { id, module }) => (
+        Change::Module(ModuleChange::AlterModule { id, module, .. }) => (
             Change::Module(ModuleChange::DropModule {
                 id: id.clone(),
                 kind: module.kind,
@@ -2266,7 +2266,7 @@ fn last_function_create(cs: &ChangeSet) -> Option<usize> {
     // created kind alone stopped moving that check (#1047).
     let rebuilt = dropped_modules(cs).into_iter().any(|(id, dropped)| {
         cs.changes.iter().any(|p| match &p.change {
-            Change::Module(ModuleChange::AlterModule { id: x, module })
+            Change::Module(ModuleChange::AlterModule { id: x, module, .. })
             | Change::Module(ModuleChange::CreateModule { id: x, module }) => {
                 *x == id && (dropped == ModuleKind::Function || module.kind == ModuleKind::Function)
             }
@@ -2293,7 +2293,7 @@ fn function_creates(cs: &ChangeSet) -> Vec<(String, usize)> {
         .iter()
         .enumerate()
         .filter_map(|(i, p)| match &p.change {
-            Change::Module(ModuleChange::AlterModule { id, module })
+            Change::Module(ModuleChange::AlterModule { id, module, .. })
             | Change::Module(ModuleChange::CreateModule { id, module })
                 if module.kind == ModuleKind::Function =>
             {
@@ -3306,10 +3306,7 @@ fn function_edges(
         ));
     }
     let mut schedule = crate::order::Schedule::new(cs.changes.len());
-    let operations = pbps_model::operation::Operations::of_plan(
-        &cs.changes,
-        pbps_model::operation::ModuleEdits::Rebuilt,
-    );
+    let operations = pbps_model::operation::Operations::of_plan(&cs.changes);
     let explicit = crate::order::annotations::legacy(operations.as_slice(), deps);
     let declared: BTreeSet<_> = explicit.iter().map(|e| (e.before, e.after)).collect();
     for edge in explicit {
@@ -3563,7 +3560,7 @@ fn needs(
     match earlier {
         Change::Column(ColumnChange::AddColumn { table, name, .. }) => match later {
             Change::Module(ModuleChange::CreateModule { id, module })
-            | Change::Module(ModuleChange::AlterModule { id, module }) => partitions
+            | Change::Module(ModuleChange::AlterModule { id, module, .. }) => partitions
                 .holding(table)
                 .any(|t| reads_column(id, &module.definition, t, name.raw(), dialect)),
             Change::Module(ModuleChange::DropModule { .. })
@@ -3591,7 +3588,7 @@ fn needs(
         Change::Module(ModuleChange::CreateModule { id: before, .. })
         | Change::Module(ModuleChange::AlterModule { id: before, .. }) => match later {
             Change::Module(ModuleChange::CreateModule { id, module })
-            | Change::Module(ModuleChange::AlterModule { id, module }) => {
+            | Change::Module(ModuleChange::AlterModule { id, module, .. }) => {
                 let named = before
                     .referenced_name()
                     .is_some_and(|n| dialect.generation_may_call(&module.definition, &n.name));
@@ -3619,7 +3616,7 @@ fn needs(
         other => match (later, other.table()) {
             (
                 Change::Module(ModuleChange::CreateModule { id, module })
-                | Change::Module(ModuleChange::AlterModule { id, module }),
+                | Change::Module(ModuleChange::AlterModule { id, module, .. }),
                 Some(t),
             ) => names_table(id, &module.definition, t, dialect),
             (later, Some(t)) => touches(later, t),
@@ -4107,7 +4104,7 @@ fn expressions_set(change: &Change) -> Vec<(Step, String, String)> {
             index_text(index),
         )],
         Change::Module(ModuleChange::CreateModule { id, module })
-        | Change::Module(ModuleChange::AlterModule { id, module }) => {
+        | Change::Module(ModuleChange::AlterModule { id, module, .. }) => {
             vec![(format!("{id}", id = id.shown()), module.definition.clone())]
         }
         _ => Vec::new(),

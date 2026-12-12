@@ -67,7 +67,7 @@ impl Dialect for Probe {
         unnamed_primary_key_name, identity_sequence_name, companion_type_names,
         declares_a_constraint, clones_to_partitions, implicit_relation_fallbacks, bare_name_rank,
         rebound_modules, schema_bound_teardown, stale_names, ungates_a_restated_trigger,
-        manages_roles, changes_numbering, refuses_dropping_last_column, rebuilds_modules,
+        manages_roles, changes_numbering, refuses_dropping_last_column, module_edit,
         alters_modules_in_place, rebuilds_tables, needs_table_rebuild, rebuild_performs, rebuild_heads,
         table_rebuild_refusals, has_extensions, manages_row_security, puts_checks_back_unvalidated,
         has_cross_database_dependencies, names_relations_in_literals, filter_binds_expression,
@@ -264,7 +264,7 @@ fn a_contained_surface_cannot_install_its_own_indivisible_owner_first() {
 
 #[test]
 fn scope_tails_retain_annotations_and_reserved_event_ids() {
-    use pbps_model::operation::{ModuleEdits, Operations, Origin};
+    use pbps_model::operation::{Operations, Origin};
     for (tracked, annotated) in [(false, true), (true, false), (true, true)] {
         let f = Fixture::new();
         let goal = dependencies(&[("app.f", &["table::app.t"])]);
@@ -277,15 +277,14 @@ fn scope_tails_retain_annotations_and_reserved_event_ids() {
         };
         let contract = plan.annotations.clone();
         if tracked {
-            let operations = Operations::of_plan(&plan.changes, ModuleEdits::Rebuilt);
+            let operations = Operations::of_plan(&plan.changes);
             plan.allocator.reserve(&operations);
             plan.identities = Some(operations);
         }
         // A temporarily held companion must stay reserved across an append.
-        let held = plan.allocator.allocate(
-            [(Origin::Whole(0), plan.changes[0].clone())],
-            ModuleEdits::Rebuilt,
-        );
+        let held = plan
+            .allocator
+            .allocate([(Origin::Whole(0), plan.changes[0].clone())]);
         let scope = PlannedChange::new(Change::Row(RowChange::SetDataMode {
             table: "app.t".parse().unwrap(),
             from: None,
@@ -306,10 +305,9 @@ fn scope_tails_retain_annotations_and_reserved_event_ids() {
             usize::from(annotated)
         );
         assert_eq!(appended.identities.is_some(), tracked);
-        let fresh = appended.allocator.allocate(
-            [(Origin::Whole(0), appended.changes[0].clone())],
-            ModuleEdits::Rebuilt,
-        );
+        let fresh = appended
+            .allocator
+            .allocate([(Origin::Whole(0), appended.changes[0].clone())]);
         assert_ne!(fresh.as_slice()[0].id(), held.as_slice()[0].id());
     }
 }
@@ -364,9 +362,7 @@ fn fill_placement_consumes_the_annotation_settled_managed_order() {
 
 #[test]
 fn annotated_teardowns_consume_retained_input_addresses_after_a_rename() {
-    use pbps_model::operation::{
-        AddressChain, ModuleEdits, Operations, Origin, Source as LogicalSource,
-    };
+    use pbps_model::operation::{AddressChain, Operations, Origin, Source as LogicalSource};
     use pbps_model::plan_names::PlanNames;
     for intermediate in [false, true] {
         let address = if intermediate {
@@ -437,7 +433,6 @@ fn annotated_teardowns_consume_retained_input_addresses_after_a_rename() {
                 .iter()
                 .cloned()
                 .zip(plan.changes.iter().cloned()),
-            ModuleEdits::Rebuilt,
         );
         let names = PlanNames::of(&plan.changes, &f.ids).unwrap();
         let chain = AddressChain::bind(
@@ -493,7 +488,7 @@ fn annotated_teardowns_consume_retained_input_addresses_after_a_rename() {
 
 #[test]
 fn tracked_in_place_module_edits_keep_annotation_removal_boundaries() {
-    use pbps_model::operation::{ModuleEdits, Operations};
+    use pbps_model::operation::Operations;
     let mut f = Fixture::new();
     f.after.modules.insert("app.g".parse().unwrap(), view());
     f.before = f.after.clone();
@@ -510,6 +505,7 @@ fn tracked_in_place_module_edits_keep_annotation_removal_boundaries() {
                 Change::Module(ModuleChange::AlterModule {
                     id: "app.f".parse().unwrap(),
                     module: Box::new(f.after.modules[&"app.f".parse().unwrap()].clone()),
+                    edit: pbps_model::ModuleEdit::Replace,
                 }),
                 Change::Module(ModuleChange::DropModule {
                     id: "app.g".parse().unwrap(),
@@ -520,7 +516,7 @@ fn tracked_in_place_module_edits_keep_annotation_removal_boundaries() {
             &ObjectDeps::default(),
         )
         .unwrap();
-    plan.identities = Some(Operations::of_plan(&plan.changes, ModuleEdits::InPlace));
+    plan.identities = Some(Operations::of_plan(&plan.changes));
     assert!(
         plan.annotation_edges()
             .unwrap()

@@ -6,7 +6,7 @@ use pbps_model::ModuleChange;
 use pbps_model::TableChange;
 use pbps_model::TypeChange;
 use pbps_model::TypeValueChange;
-use pbps_model::operation::{ModuleEdits, Operations, PlanOwners, Snapshot};
+use pbps_model::operation::{Operations, PlanOwners, Snapshot};
 use pbps_model::plan_names::PlanNames;
 use pbps_model::{
     Change, IdsFile, ManagedType, PlannedChange, Schema, Table, TableName, Uid, UidKind,
@@ -132,7 +132,7 @@ fn check(
 ) -> Vec<SlotViolation> {
     let changes: Vec<_> = changes.into_iter().map(PlannedChange::new).collect();
     let owners = PlanOwners::new(PlanNames::of(&changes, ids).unwrap(), base_ids, ids);
-    let ops = Operations::of_plan(&changes, ModuleEdits::InPlace);
+    let ops = Operations::of_plan(&changes);
     let before = Snapshot {
         schema: before,
         ids: base_ids,
@@ -270,7 +270,7 @@ fn a_table_to_type_handoff_is_an_existing_slot_edge_and_the_reverse_is_rejected(
         .map(PlannedChange::new)
         .collect();
     let owners = PlanOwners::new(PlanNames::of(&logical, &ids).unwrap(), &base_ids, &ids);
-    let ops = Operations::of_plan(&logical, ModuleEdits::InPlace);
+    let ops = Operations::of_plan(&logical);
     let before = Snapshot {
         schema: &before,
         ids: &base_ids,

@@ -371,7 +371,7 @@ pub fn names(
         }
     }
     if let Change::Module(ModuleChange::CreateModule { id, module })
-    | Change::Module(ModuleChange::AlterModule { id, module }) = op.change()
+    | Change::Module(ModuleChange::AlterModule { id, module, .. }) = op.change()
     {
         out.claims.extend(constraint_names(
             dialect,
@@ -605,7 +605,7 @@ pub fn same(
 mod tests {
     use super::*;
     use crate::{MinimalDialect, TransactionFraming};
-    use pbps_model::operation::{ModuleEdits, Operations, Spelling};
+    use pbps_model::operation::{Operations, Spelling};
     use pbps_model::{
         ColumnRef, IdsFile, PartitionBound, PartitionOf, PlannedChange, RoleName, Schema, Table,
         Uid, UidKind,
@@ -642,7 +642,7 @@ mod tests {
             unnamed_primary_key_name, identity_sequence_name, companion_type_names,
             implicit_relation_fallbacks, bare_name_rank, rebound_modules, schema_bound_teardown,
             stale_names, ungates_a_restated_trigger, manages_roles, changes_numbering,
-            refuses_dropping_last_column, rebuilds_modules, alters_modules_in_place,
+            refuses_dropping_last_column, module_edit, alters_modules_in_place,
             rebuilds_tables, needs_table_rebuild, rebuild_performs, rebuild_heads, table_rebuild_refusals,
             has_extensions, manages_row_security, puts_checks_back_unvalidated,
             has_cross_database_dependencies, names_relations_in_literals, filter_binds_expression,
@@ -710,25 +710,22 @@ mod tests {
             before.modules.insert(id.clone(), module.clone());
             let mut ids = IdsFile::default();
             ids.tables.insert(uid.clone(), parent.clone());
-            let ops = Operations::of_plan(
-                &[PlannedChange::new(Change::Table(
-                    TableChange::CreateTable {
-                        uid: Uid::derived(UidKind::Table, "child", 0),
-                        name: child.clone(),
-                        table: Box::new(Table {
-                            partition_of: Some(PartitionOf {
-                                parent: parent.clone(),
-                                bound: PartitionBound::Default,
-                                columns: Default::default(),
-                            }),
-                            ..Default::default()
+            let ops = Operations::of_plan(&[PlannedChange::new(Change::Table(
+                TableChange::CreateTable {
+                    uid: Uid::derived(UidKind::Table, "child", 0),
+                    name: child.clone(),
+                    table: Box::new(Table {
+                        partition_of: Some(PartitionOf {
+                            parent: parent.clone(),
+                            bound: PartitionBound::Default,
+                            columns: Default::default(),
                         }),
-                        beside_default: None,
-                        moves_at_most: None,
-                    },
-                ))],
-                ModuleEdits::InPlace,
-            );
+                        ..Default::default()
+                    }),
+                    beside_default: None,
+                    moves_at_most: None,
+                },
+            ))]);
             Self {
                 parent,
                 uid,
@@ -836,15 +833,13 @@ mod tests {
     #[test]
     fn trigger_companions_share_one_table_read_and_allow_a_view_at_a_vacant_table_name() {
         let scene = Arrival::new();
-        let ops = Operations::of_plan(
-            &[PlannedChange::new(Change::Module(
-                ModuleChange::AlterModule {
-                    id: scene.id.clone(),
-                    module: Box::new(scene.module.clone()),
-                },
-            ))],
-            ModuleEdits::InPlace,
-        );
+        let ops = Operations::of_plan(&[PlannedChange::new(Change::Module(
+            ModuleChange::AlterModule {
+                id: scene.id.clone(),
+                module: Box::new(scene.module.clone()),
+                edit: pbps_model::ModuleEdit::Replace,
+            },
+        ))]);
         let op = &ops.as_slice()[0];
         for (owners, expected) in scene.references(op.origin().spelling()) {
             let expected = match expected {
@@ -885,10 +880,7 @@ mod tests {
                 2,
             ),
         ] {
-            let ops = Operations::of_plan(
-                &[PlannedChange::new(Change::Module(change))],
-                ModuleEdits::InPlace,
-            );
+            let ops = Operations::of_plan(&[PlannedChange::new(Change::Module(change))]);
             let op = &ops.as_slice()[0];
             let (owners, _) = scene.references(op.origin().spelling()).next().unwrap();
             names(
