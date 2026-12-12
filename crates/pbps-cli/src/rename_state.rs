@@ -654,7 +654,18 @@ pub(crate) fn apply(changes: &[(usize, Change)], files: &mut [LoadedFile], decla
         match change {
             Change::Table { from, to } => {
                 tables.insert(from, to);
-                if let Some(LoadedFile::Table(t)) = files.get_mut(*file) {
+                if let Some(LoadedFile::Table(t)) = files.get_mut(*file)
+                    && t.name != *from
+                {
+                    // A partition is a key of its parent's file (one an approved rebuild
+                    // replaces, the only kind that gets here): its own entry is rekeyed,
+                    // and the file's table, its other partitions and its intents stay.
+                    for (child, _) in &mut t.partitions {
+                        if child == from {
+                            *child = to.clone();
+                        }
+                    }
+                } else if let Some(LoadedFile::Table(t)) = files.get_mut(*file) {
                     t.name = to.clone();
                     // The loader names the file's table as each partition's parent.
                     for (_, partition) in &mut t.partitions {

@@ -1540,4 +1540,49 @@ mod tests {
         std::fs::write(&file, &asked_text).unwrap();
         assert!(record_uncarried(&project, &asked, &resolved, true).unwrap());
     }
+
+    /// The list a rename asks before it writes is the one `validate` asks, and it holds the
+    /// pass for a partition's own trigger named like one its parent clones onto it (#1632):
+    /// declarations with that collision are refused by both, or by neither.
+    #[test]
+    fn the_collisions_a_rename_refuses_include_a_partitions_cloned_trigger_name() {
+        let found = |parent_trigger: &str| {
+            let trigger = |definition: String| pbps_model::Module {
+                kind: pbps_model::ModuleKind::Trigger,
+                description: None,
+                definition,
+                options: Default::default(),
+            };
+            let mut schema = pbps_model::Schema::default();
+            schema
+                .tables
+                .insert("app.p".parse().unwrap(), pbps_model::Table::default());
+            schema.tables.insert(
+                "app.p1".parse().unwrap(),
+                pbps_model::Table {
+                    partition_of: Some(pbps_model::PartitionOf {
+                        parent: "app.p".parse().unwrap(),
+                        bound: pbps_model::PartitionBound::Default,
+                        columns: Default::default(),
+                    }),
+                    ..Default::default()
+                },
+            );
+            schema.modules.insert(
+                "app.p.audit".parse().unwrap(),
+                trigger(format!("{parent_trigger} EXECUTE FUNCTION app.f()")),
+            );
+            schema.modules.insert(
+                "app.p1.audit".parse().unwrap(),
+                trigger("BEFORE UPDATE ON app.p1 FOR EACH ROW EXECUTE FUNCTION app.f()".to_owned()),
+            );
+            pbps_dialect::name_collisions(&schema, &pbps_pg::Postgres::new(), &Default::default())
+        };
+        let got = found("BEFORE INSERT ON app.p FOR EACH ROW");
+        assert_eq!(got.len(), 1, "{got:?}");
+        assert!(got[0].contains("trigger `audit` on `app.p1`"), "{got:?}");
+        // Negative: a statement trigger is not cloned, so its name is free.
+        let none = found("AFTER INSERT ON app.p FOR EACH STATEMENT");
+        assert_eq!(none, Vec::<String>::new());
+    }
 }

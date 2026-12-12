@@ -4068,11 +4068,6 @@ fn declaration_problems_with_sources(
     for problem in pbps_dialect::check_system_time_triggers(schema, dialect) {
         out.push(("dialect.rejected", problem));
     }
-    // And a partition's own trigger, check or foreign key named as a
-    // trigger its parent clones onto it (#1632).
-    for problem in pbps_dialect::check_partition_triggers(schema, dialect) {
-        out.push(("schema.name-collision", problem));
-    }
     // And a fifth: a foreign key between two columns of different collations,
     // which SQL Server refuses (1757) and only the whole schema can see
     // (#1175).

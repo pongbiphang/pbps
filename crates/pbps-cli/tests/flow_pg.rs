@@ -773,6 +773,22 @@ fn identity_intents_after_an_approval_are_ordinary_and_a_withdrawal_restores_the
         renamed.table_uid(&"app.p2".parse().unwrap()),
         Some(&leaf_uid)
     );
+    // The command makes the same rename by itself: the member's own key changes, and the
+    // parent's `table:` line and the rest of the file stay.
+    let file = d.dir.join("schema/app.t.yml");
+    succeeds(d.run(&["fmt"]));
+    let canonical = std::fs::read_to_string(&file).unwrap();
+    succeeds(d.run(&["rename-table", "app.p2", "app.p3"]));
+    let written = std::fs::read_to_string(&file).unwrap();
+    assert!(canonical.contains("p2:"), "{canonical}");
+    assert_eq!(written, canonical.replace("p2:", "p3:"), "{written}");
+    let renamed: pbps_model::IdsFile = crate::idtree::model(&path);
+    renamed.validate().unwrap();
+    assert_eq!(
+        renamed.table_uid(&"app.p3".parse().unwrap()),
+        Some(&leaf_uid)
+    );
+    assert!(renamed.table_uid(&"app.p".parse().unwrap()).is_some());
     // The declarations moved on after the approval: refused by name, with the
     // command that re-approves.
     let stale = d.run(&["plan", "--no-dev", "--since", source.trim()]);

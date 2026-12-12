@@ -4429,8 +4429,8 @@ pub fn name_shared_with_tables(
 /// Every refusal `validate` makes because two things hold one name in the namespace
 /// tables share with other relations: a module and a table, a history table and what
 /// holds its name, an index, a key, a sequence (declared or a serial column's own) or an
-/// engine-generated name and a table, and a constraint and a table where the engine
-/// keeps them together. The one place that lists these passes, so `validate` and a
+/// engine-generated name and a table, a constraint and a table where the engine
+/// keeps them together, and a partition's own trigger and one its parent clones onto it. The one place that lists these passes, so `validate` and a
 /// command that must not hand a table a name `validate` would refuse (`rename-table`)
 /// ask the same questions, and a new pass is added here or is in neither.
 pub fn name_collisions(
@@ -4453,6 +4453,10 @@ pub fn name_problems(
     problems.extend(check_history_names(schema, dialect));
     problems.extend(check_index_names_with_sources(schema, dialect, conflicts));
     problems.extend(check_constraint_names(schema, dialect));
+    // And a partition's own trigger, check or foreign key named as a trigger its parent
+    // clones onto it (#1632): two holders of one name like the rest, so a rename that
+    // would write such declarations is refused with them.
+    problems.extend(check_partition_triggers(schema, dialect));
     (problems, shapes)
 }
 
