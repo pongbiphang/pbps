@@ -1,0 +1,589 @@
+//! Which form a rename is, decided once (#3325 part a1b).
+//!
+//! A rename given by command meets the declarations in one of a few states, and
+//! each state has one answer: carry the names ([`Form::Command`], the command
+//! renames the declaration's own key itself; [`Form::EditedFirst`], the user did),
+//! leave it to the identity resolver ([`Form::Resolver`]), or refuse with a typed
+//! reason ([`Why`]). Deciding it in [`decide`], from four facts about the old and
+//! the new name, is what keeps a tenth state from becoming a tenth `if` somewhere
+//! else: a message is made from the reason and the subject, never decided in place.
+//!
+//! The declarations are only read here. A refusal writes nothing, not even the
+//! intent or identity files, because nothing past this point has run.
+
+use std::collections::BTreeMap;
+use std::path::PathBuf;
+
+use pbps_dialect::Dialect;
+use pbps_load::LoadedFile;
+use pbps_model::{ColumnName, IdsFile, Intent, RoleName, Schema, Table, TableName};
+
+use crate::{FmtInput, output};
+
+/// What a rename given by command turns out to be.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub(crate) enum Form {
+    /// The old name is declared and the new one is not: the command renames the
+    /// declaration's own key, then carries the names the way the edited form does.
+    Command,
+    /// The user changed the key first: only the names that still say the old one
+    /// are carried.
+    EditedFirst,
+    /// Neither form: the identity resolver says what it always said, and a rename
+    /// that is not a column, table or role stays as it was.
+    Resolver,
+}
+
+/// Why a rename is refused. Each has an id and one message, made by [`finding`].
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub(crate) enum Why {
+    SameName,
+    NewName,
+    Partition,
+    NewExists,
+    BothDeclared,
+    NeitherDeclared,
+    NotRecorded,
+    AlreadyRecorded,
+    Unknown,
+}
+
+impl Why {
+    fn id(self) -> &'static str {
+        match self {
+            Self::SameName => "rename.same-name",
+            Self::NewName => "rename.new-name",
+            Self::Partition => "rename.partition",
+            Self::NewExists => "rename.new-exists",
+            Self::BothDeclared => "rename.both-declared",
+            Self::NeitherDeclared => "rename.neither-declared",
+            Self::NotRecorded => "rename.not-recorded",
+            Self::AlreadyRecorded => "rename.already-recorded",
+            Self::Unknown => "rename.unknown",
+        }
+    }
+}
+
+/// What is known about one rename: the old and the new name, each declared in
+/// the files as they stand and recorded in the identity files, and the shape of
+/// the two names.
+#[derive(Debug, Clone, Copy)]
+pub(crate) struct Facts {
+    pub old_declared: bool,
+    pub new_declared: bool,
+    pub old_recorded: bool,
+    pub new_recorded: bool,
+    pub same_name: bool,
+    pub new_name_ok: bool,
+    /// The old name is a partition's, which pbps can create and not change.
+    pub old_is_partition: bool,
+}
+
+/// The one place a state becomes an answer.
+///
+/// Every combination of the four facts that is not named keeps what the identity
+/// resolver says about it: those are states with a wording of their own already,
+/// or none a command can reach.
+pub(crate) fn decide(facts: Facts) -> Result<Form, Why> {
+    if facts.same_name {
+        return Err(Why::SameName);
+    }
+    if !facts.new_name_ok {
+        return Err(Why::NewName);
+    }
+    match (
+        facts.old_declared,
+        facts.new_declared,
+        facts.old_recorded,
+        facts.new_recorded,
+    ) {
+        // A new name recorded for something else too is for the resolver to
+        // refuse once the key is changed: it knows the other owner.
+        (true, false, true, _) if facts.old_is_partition => Err(Why::Partition),
+        (true, false, true, _) => Ok(Form::Command),
+        (false, true, true, false) => Ok(Form::EditedFirst),
+        (true, true, true, true) => Err(Why::NewExists),
+        (true, true, true, false) => Err(Why::BothDeclared),
+        (false, false, true, false) => Err(Why::NeitherDeclared),
+        (true, false, false, false) => Err(Why::NotRecorded),
+        (false, true, false, true) => Err(Why::AlreadyRecorded),
+        (false, _, false, false) => Err(Why::Unknown),
+        _ => Ok(Form::Resolver),
+    }
+}
+
+/// What a refusal names.
+struct Subject {
+    kind: &'static str,
+    /// The table a column is in, as the user spells it.
+    scope: Option<String>,
+    old: String,
+    new: String,
+    /// The declaration file, where one is known.
+    file: Option<String>,
+    path: Option<PathBuf>,
+    /// The old name is a computed column, which has no identity.
+    computed: bool,
+    /// The new name is taken by a view or routine in the tables' namespace.
+    by_module: bool,
+}
+
+fn finding(why: Why, s: &Subject) -> output::Finding {
+    let (kind, old, new) = (s.kind, &s.old, &s.new);
+    let full = |name: &String| match &s.scope {
+        Some(scope) => format!("{scope}.{name}"),
+        None => name.clone(),
+    };
+    let file = s.file.as_deref().unwrap_or("its declaration");
+    let text = match why {
+        Why::SameName => "the old and new names are the same.".to_owned(),
+        Why::NewName if s.scope.is_some() => format!(
+            "give the new column name alone, not blank and without a dot: \
+             `pbps rename {} label`",
+            full(old)
+        ),
+        Why::NewName => format!("give a {kind} name that is not blank."),
+        Why::Partition => format!(
+            "`{old}` is a partition. pbps can create one but not change it yet, so this \
+             rename could not be planned."
+        ),
+        Why::NewExists if s.by_module => format!(
+            "`{new}` is already the name of a view or routine, and a table cannot share it."
+        ),
+        Why::NewExists => match &s.scope {
+            Some(scope) => format!("`{scope}` already has a column `{new}`."),
+            None => format!("a {kind} `{new}` already exists."),
+        },
+        Why::BothDeclared => format!(
+            "{file} declares both `{old}` and `{new}`. Delete `{new}` and run this again to \
+             have pbps rename `{old}`, or delete `{old}` if you renamed it by hand."
+        ),
+        Why::NeitherDeclared => match &s.scope {
+            Some(scope) => format!(
+                "`{scope}` declares neither `{old}` nor `{new}`. Put `{old}` back, or check the \
+                 new name."
+            ),
+            None => format!(
+                "no declaration holds either `{old}` or `{new}`. Put `{old}` back, or check \
+                 the new name."
+            ),
+        },
+        Why::NotRecorded if s.computed => format!(
+            "`{}` is a computed column, and computed columns have no identity. Edit its key in \
+             {file}; no command is needed.",
+            full(old)
+        ),
+        Why::NotRecorded => format!(
+            "`{}` is not recorded yet, so there is nothing to rename. Change its name in \
+             {file}; no command is needed.",
+            full(old)
+        ),
+        Why::AlreadyRecorded => format!(
+            "`{new}` is already recorded and nothing is called `{old}`. Either this rename was \
+             recorded before, or a name is mistyped. Nothing was written, and pbps does not \
+             carry the names of a rename that is already recorded."
+        ),
+        // The one state that is a mistyped name says so, in the words the identity
+        // resolver has always used for an intent that names nothing.
+        Why::Unknown => format!(
+            "there is no {kind} `{}`: this intent matches nothing in either the declarations \
+             or the identity file, likely a typo",
+            full(old)
+        ),
+    };
+    let finding = output::Finding::error(why.id(), text);
+    // A file is named where the message is about what it declares.
+    let about_a_file = matches!(
+        why,
+        Why::NewExists | Why::BothDeclared | Why::NeitherDeclared | Why::NotRecorded
+    );
+    match &s.path {
+        Some(path) if about_a_file => finding.at(path, None),
+        _ => finding,
+    }
+}
+
+/// One change to a declaration's own name, made in memory before the walk runs.
+pub(crate) enum Change {
+    Table {
+        from: TableName,
+        to: TableName,
+    },
+    Role {
+        from: RoleName,
+        to: RoleName,
+    },
+    Column {
+        table: TableName,
+        from: ColumnName,
+        to: ColumnName,
+    },
+}
+
+/// What was decided for a batch of intents.
+pub(crate) struct Decided {
+    /// For each intent, in the order given.
+    pub forms: Vec<Form>,
+    /// The keys to change: [`Form::Command`] renames, tables and roles before
+    /// columns, so that a column of a table renamed in the same batch is found.
+    pub changes: Vec<(usize, Change)>,
+    /// Every refusal, so that the user learns of all of them in one run.
+    pub refused: Vec<output::Finding>,
+}
+
+fn table_in<'a>(file: &'a LoadedFile, name: &TableName) -> Option<&'a Table> {
+    let LoadedFile::Table(t) = file else {
+        return None;
+    };
+    if t.name == *name {
+        return Some(&t.table);
+    }
+    t.partitions
+        .iter()
+        .find(|(child, _)| child == name)
+        .map(|(_, table)| table)
+}
+
+/// Decides every intent that renames a column, table or role, from the files as
+/// read. Reads only; nothing is cloned.
+pub(crate) fn decide_all(
+    staged: &[FmtInput],
+    ids: &IdsFile,
+    intents: &[Intent],
+    dialect: &dyn Dialect,
+    shown: impl Fn(&std::path::Path) -> String,
+) -> Decided {
+    let mut tables: BTreeMap<&TableName, (usize, bool)> = BTreeMap::new();
+    let mut roles: BTreeMap<&RoleName, usize> = BTreeMap::new();
+    for (index, input) in staged.iter().enumerate() {
+        match &input.loaded {
+            LoadedFile::Table(t) => {
+                tables.insert(&t.name, (index, false));
+                for (child, _) in &t.partitions {
+                    tables.insert(child, (index, true));
+                }
+            }
+            LoadedFile::Role(r) => {
+                roles.insert(&r.name, index);
+            }
+            _ => {}
+        }
+    }
+    // The table a batch renames away from, by the name it renames to: a column
+    // intent in the batch names the new table, while the files still hold the old
+    // one (the command's form) and the identity files always do.
+    let mut table_was: BTreeMap<&TableName, &TableName> = BTreeMap::new();
+    for intent in intents {
+        if let Intent::RenameTable { from, to } = intent {
+            table_was.insert(to, from);
+        }
+    }
+
+    let mut out = Decided {
+        forms: vec![Form::Resolver; intents.len()],
+        changes: Vec::new(),
+        refused: Vec::new(),
+    };
+    let mut columns = Vec::new();
+    for (at, intent) in intents.iter().enumerate() {
+        let (facts, mut subject, file, change) = match intent {
+            Intent::RenameTable { from, to } => {
+                let old = tables.get(from).copied();
+                let facts = Facts {
+                    old_declared: old.is_some(),
+                    new_declared: tables.contains_key(to),
+                    old_recorded: ids.tables.values().any(|t| t == from),
+                    new_recorded: ids.tables.values().any(|t| t == to),
+                    same_name: from == to,
+                    new_name_ok: true,
+                    old_is_partition: old.is_some_and(|(_, child)| child),
+                };
+                let subject = Subject {
+                    kind: "table",
+                    scope: None,
+                    old: from.shown().to_string(),
+                    new: to.shown().to_string(),
+                    file: None,
+                    path: None,
+                    computed: false,
+                    by_module: false,
+                };
+                let change = Change::Table {
+                    from: from.clone(),
+                    to: to.clone(),
+                };
+                (facts, subject, old.or(tables.get(to).copied()), change)
+            }
+            Intent::RenameRole { from, to } => {
+                let facts = Facts {
+                    old_declared: roles.contains_key(from),
+                    new_declared: roles.contains_key(to),
+                    old_recorded: ids.roles.values().any(|r| r == from),
+                    new_recorded: ids.roles.values().any(|r| r == to),
+                    same_name: from == to,
+                    new_name_ok: !to.raw().is_empty(),
+                    old_is_partition: false,
+                };
+                let subject = Subject {
+                    kind: "role",
+                    scope: None,
+                    old: from.shown().to_string(),
+                    new: to.shown().to_string(),
+                    file: None,
+                    path: None,
+                    computed: false,
+                    by_module: false,
+                };
+                let at_file = roles.get(from).or(roles.get(to)).map(|i| (*i, false));
+                let change = Change::Role {
+                    from: from.clone(),
+                    to: to.clone(),
+                };
+                (facts, subject, at_file, change)
+            }
+            Intent::RenameColumn { .. } => {
+                columns.push(at);
+                continue;
+            }
+            _ => continue,
+        };
+        subject.path = file.map(|(index, _)| staged[index].path.clone());
+        subject.file = subject.path.as_deref().map(&shown);
+        match decide(facts) {
+            Ok(Form::Command) => {
+                // A name in a view's or routine's namespace is as taken as a table's.
+                let module = match intent {
+                    Intent::RenameTable { to, .. } => staged.iter().any(|input| {
+                        matches!(&input.loaded, LoadedFile::Module(m)
+                            if m.id.referenced_name().as_ref() == Some(to)
+                                && dialect.shares_namespace_with_tables(m.module.kind))
+                    }),
+                    _ => false,
+                };
+                if module {
+                    subject.by_module = true;
+                    out.refused.push(finding(Why::NewExists, &subject));
+                } else {
+                    out.forms[at] = Form::Command;
+                    out.changes.push((at, change));
+                }
+            }
+            Ok(form) => out.forms[at] = form,
+            Err(why) => out.refused.push(finding(why, &subject)),
+        }
+    }
+
+    for at in columns {
+        let Intent::RenameColumn { table, from, to } = &intents[at] else {
+            continue;
+        };
+        // Where the files hold the table: under the new name when the user already
+        // changed it, under the old one when this batch renames it by command.
+        let was = table_was.get(table).copied();
+        let file_table = if tables.contains_key(table) {
+            table
+        } else {
+            was.unwrap_or(table)
+        };
+        let holder = tables.get(file_table).copied();
+        let found = holder.and_then(|(index, _)| table_in(&staged[index].loaded, file_table));
+        let stored = |name: &ColumnName| found.is_some_and(|t| t.columns.contains_key(name));
+        let computed = |name: &ColumnName| found.is_some_and(|t| t.computed.contains_key(name));
+        let recorded = |name: &ColumnName| {
+            ids.columns.values().any(|c| {
+                c.name == *name
+                    && (c.table == *table || c.table == *file_table || Some(&c.table) == was)
+            })
+        };
+        // A computed column has no identity, so a stored one that was recorded under
+        // its name and was renamed away has not been declared "again" by it (the
+        // walk lists what refers to the name). It counts as the old name only when
+        // nothing was recorded under it, to say why it cannot be renamed.
+        let old_declared = stored(from) || (computed(from) && !recorded(from));
+        let new_declared = stored(to) || computed(to);
+        let facts = Facts {
+            old_declared,
+            new_declared,
+            old_recorded: recorded(from),
+            new_recorded: recorded(to),
+            same_name: from == to,
+            new_name_ok: !to.raw().is_empty() && !to.raw().contains('.'),
+            old_is_partition: holder.is_some_and(|(_, child)| child),
+        };
+        let path = holder.map(|(index, _)| staged[index].path.clone());
+        let subject = Subject {
+            kind: "column",
+            scope: Some(table.shown().to_string()),
+            old: from.shown().to_string(),
+            new: to.shown().to_string(),
+            file: path.as_deref().map(&shown),
+            path,
+            computed: computed(from),
+            by_module: false,
+        };
+        match decide(facts) {
+            Ok(Form::Command) => {
+                out.forms[at] = Form::Command;
+                out.changes.push((
+                    at,
+                    Change::Column {
+                        table: file_table.clone(),
+                        from: from.clone(),
+                        to: to.clone(),
+                    },
+                ));
+            }
+            Ok(form) => out.forms[at] = form,
+            Err(why) => out.refused.push(finding(why, &subject)),
+        }
+    }
+    out
+}
+
+/// Renames the declaration's own key, in the file that holds it and in the
+/// declared schema the walk consults, moving what is there and copying nothing
+/// of it. Columns are renamed before their table is. A column keeps its place among the columns; a table's pending column
+/// renames go with it, since the renderer keeps one only while its table name
+/// matches the file's.
+pub(crate) fn apply(changes: &[(usize, Change)], files: &mut [LoadedFile], declared: &mut Schema) {
+    // Columns first, while their table is still under the name the files hold: a
+    // table renamed by this batch is found by its old name.
+    for change in changes {
+        let Change::Column { table, from, to } = &change.1 else {
+            continue;
+        };
+        for file in files.iter_mut() {
+            if let LoadedFile::Table(t) = file {
+                if t.name == *table {
+                    rekey(&mut t.table, from, to);
+                }
+                for (child, partition) in &mut t.partitions {
+                    if child == table {
+                        rekey(partition, from, to);
+                    }
+                }
+            }
+        }
+        if let Some(t) = declared.tables.get_mut(table) {
+            rekey(t, from, to);
+        }
+    }
+    for change in changes {
+        match &change.1 {
+            Change::Table { from, to } => {
+                for file in files.iter_mut() {
+                    if let LoadedFile::Table(t) = file
+                        && t.name == *from
+                    {
+                        t.name = to.clone();
+                        for intent in &mut t.intents {
+                            if let Intent::RenameColumn { table, .. } = intent
+                                && table == from
+                            {
+                                *table = to.clone();
+                            }
+                        }
+                    }
+                }
+                if let Some(table) = declared.tables.remove(from) {
+                    declared.tables.insert(to.clone(), table);
+                }
+            }
+            Change::Role { from, to } => {
+                for file in files.iter_mut() {
+                    if let LoadedFile::Role(r) = file
+                        && r.name == *from
+                    {
+                        r.name = to.clone();
+                    }
+                }
+                if let Some(role) = declared.roles.remove(from) {
+                    declared.roles.insert(to.clone(), role);
+                }
+            }
+            Change::Column { .. } => {}
+        }
+    }
+}
+
+/// The column's key changed where it stands, so the canonical file keeps its
+/// order; the map is rebuilt from its own entries, not copied.
+fn rekey(table: &mut Table, from: &ColumnName, to: &ColumnName) {
+    table.columns = std::mem::take(&mut table.columns)
+        .into_iter()
+        .map(|(name, column)| {
+            if name == *from {
+                (to.clone(), column)
+            } else {
+                (name, column)
+            }
+        })
+        .collect();
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    fn facts(
+        old_declared: bool,
+        new_declared: bool,
+        old_recorded: bool,
+        new_recorded: bool,
+    ) -> Facts {
+        Facts {
+            old_declared,
+            new_declared,
+            old_recorded,
+            new_recorded,
+            same_name: false,
+            new_name_ok: true,
+            old_is_partition: false,
+        }
+    }
+
+    /// Every one of the sixteen states has an answer, and the named ones are the
+    /// ones plan2 §2.4 names.
+    #[test]
+    fn every_state_of_the_four_facts_has_the_answer_the_table_gives() {
+        let answers = [
+            ((true, false, true, false), Ok(Form::Command)),
+            ((true, false, true, true), Ok(Form::Command)),
+            ((false, true, true, false), Ok(Form::EditedFirst)),
+            ((true, true, true, true), Err(Why::NewExists)),
+            ((true, true, true, false), Err(Why::BothDeclared)),
+            ((false, false, true, false), Err(Why::NeitherDeclared)),
+            ((true, false, false, false), Err(Why::NotRecorded)),
+            ((false, true, false, true), Err(Why::AlreadyRecorded)),
+            ((false, false, false, false), Err(Why::Unknown)),
+            ((false, true, false, false), Err(Why::Unknown)),
+            // Everything else is the resolver's, as it always was.
+            ((false, true, true, true), Ok(Form::Resolver)),
+            ((false, false, true, true), Ok(Form::Resolver)),
+            ((true, true, false, false), Ok(Form::Resolver)),
+            ((true, true, false, true), Ok(Form::Resolver)),
+            ((true, false, false, true), Ok(Form::Resolver)),
+            ((false, false, false, true), Ok(Form::Resolver)),
+        ];
+        for ((a, b, c, d), expected) in answers {
+            assert_eq!(decide(facts(a, b, c, d)), expected, "{a} {b} {c} {d}");
+        }
+    }
+
+    #[test]
+    fn the_shape_of_the_names_is_judged_before_the_state() {
+        let mut same = facts(true, false, true, false);
+        same.same_name = true;
+        assert_eq!(decide(same), Err(Why::SameName));
+        let mut bad = facts(true, false, true, false);
+        bad.new_name_ok = false;
+        assert_eq!(decide(bad), Err(Why::NewName));
+        let mut partition = facts(true, false, true, false);
+        partition.old_is_partition = true;
+        assert_eq!(decide(partition), Err(Why::Partition));
+        // A partition whose key was edited first is the planner's to refuse, as before.
+        let mut edited = facts(false, true, true, false);
+        edited.old_is_partition = true;
+        assert_eq!(decide(edited), Ok(Form::EditedFirst));
+    }
+}

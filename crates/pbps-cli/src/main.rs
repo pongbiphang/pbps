@@ -45,6 +45,7 @@ mod publication;
 mod reason_input;
 mod rehearsal;
 mod rename_files;
+mod rename_state;
 mod report;
 mod resolution;
 mod retirements;
@@ -5312,6 +5313,10 @@ fn cmd_intent_with(
     // other intent only reads them, as before.
     let (mut loaded, rewrite) = if rename_files::carries(&supplied) {
         let (loaded, rewrite) = rename_files::plan_rewrite(project, &ids, &supplied)?;
+        if rewrite.is_stopped() {
+            rewrite.show_refused();
+            return Err(Found::reported().into());
+        }
         (loaded, Some(rewrite))
     } else {
         (load(project, dialect(project)?.as_ref())?, None)

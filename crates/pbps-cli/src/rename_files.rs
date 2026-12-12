@@ -25,7 +25,7 @@ use pbps_model::name_slots::{self, Dangling, Holder};
 use pbps_model::object_ref::{ObjectDeps, ObjectRef, Registry, Root};
 use pbps_model::{ColumnRef, IdsFile, Intent, ModuleId, Schema, Table, TableName};
 
-use crate::{FmtInput, Found, output, report};
+use crate::{FmtInput, Found, output, rename_state, report};
 
 /// More files than this and the remedy is plain `pbps fmt`: a command nobody
 /// reads is not a command anybody checks before running.
@@ -52,6 +52,9 @@ pub(crate) struct Rewrite {
     inputs: Vec<(PathBuf, String)>,
     /// Why nothing may be written, if anything says so.
     refused: Vec<output::Finding>,
+    /// The refusal is of the rename itself, decided before any file was changed in
+    /// memory (`rename_state`): identity is not asked, and nothing is read further.
+    stopped: bool,
     report: Report,
 }
 
@@ -74,6 +77,12 @@ impl Rewrite {
     /// among them, in one run.
     pub(crate) fn show_refused(&self) {
         eprint!("{}", output::human(&self.refused));
+    }
+
+    /// Whether the rename was refused for what it is, so that the identity
+    /// resolver's wording of the same state would only repeat it worse.
+    pub(crate) fn is_stopped(&self) -> bool {
+        self.stopped
     }
 }
 
@@ -141,7 +150,7 @@ pub(crate) fn plan_rewrite(
         .with_context(|| format!("cannot list `{}`", dir.display()))?;
     let staged = crate::stage_fmt_inputs(&paths).map_err(crate::load_failed)?;
     // From the files as parsed, not read and parsed again.
-    let before = crate::load_parsed(
+    let mut before = crate::load_parsed(
         project,
         dialect,
         staged
@@ -149,9 +158,34 @@ pub(crate) fn plan_rewrite(
             .map(|input| (input.path.as_path(), &input.loaded)),
     )?;
 
+    // What each rename is, from the files already read. A refusal writes nothing.
+    let decided = rename_state::decide_all(&staged, ids, intents, dialect, |path| {
+        shown_in(project, path)
+    });
+    if !decided.refused.is_empty() {
+        return Ok((
+            before,
+            Rewrite {
+                files: Vec::new(),
+                inputs: Vec::new(),
+                refused: decided.refused,
+                stopped: true,
+                report: Report {
+                    changes: Vec::new(),
+                    left: Vec::new(),
+                    old_names: BTreeSet::new(),
+                    written: Vec::new(),
+                },
+            },
+        ));
+    }
+    let mut walked: Vec<LoadedFile> = staged.iter().map(|input| input.loaded.clone()).collect();
+    // A rename the command makes: the declaration's own key changes first, in the
+    // files and in the declared schema the walk asks, and the walk and the writer
+    // then see what they see when the user edited the key (DEC-3325.6).
+    rename_state::apply(&decided.changes, &mut walked, &mut before.schema);
     let mut rule = Dangling::new(&before.schema, intents);
     let trigger_text = dialect.trigger_table_is_in_text();
-    let mut walked: Vec<LoadedFile> = staged.iter().map(|input| input.loaded.clone()).collect();
     let (moved, holders) = walk(&mut walked, !trigger_text, &mut rule);
     let mut left = remainder(&staged, &holders, &moved, trigger_text, &rule);
     let mut refused = Vec::new();
@@ -243,13 +277,15 @@ pub(crate) fn plan_rewrite(
         .collect();
     let mut changes = Vec::new();
     let mut old_names = BTreeSet::new();
-    for intent in intents {
+    for (at, intent) in intents.iter().enumerate() {
         let Some(renamed) = Renamed::of(intent) else {
             continue;
         };
+        // Only a name the user changed first was already in its file.
         let declared_in = before
             .sources
             .get(&renamed.declaration)
+            .filter(|_| decided.forms[at] != rename_state::Form::Command)
             .map(|path| format!(" (already in {})", shown_in(project, path)))
             .unwrap_or_default();
         changes.push(format!("{} -> {}{declared_in}", renamed.old, renamed.new));
@@ -260,6 +296,15 @@ pub(crate) fn plan_rewrite(
                 shown_in(project, &staged[*index].path),
                 slots.join(", ")
             ));
+        }
+        if let Intent::RenameTable { from, to } = intent
+            && let Some(path) = before
+                .sources
+                .get(&Declaration::Table(from.clone()))
+                .or_else(|| before.sources.get(&Declaration::Table(to.clone())))
+            && let Some(note) = file_name_note(path, from, to)
+        {
+            changes.push(note);
         }
         left.extend(contracts(
             project,
@@ -295,6 +340,7 @@ pub(crate) fn plan_rewrite(
             // Moved, not copied: the texts `staged` already owns.
             inputs: staged.into_iter().map(|i| (i.path, i.original)).collect(),
             refused,
+            stopped: false,
             report: Report {
                 changes,
                 left,
@@ -749,6 +795,23 @@ fn contracts(
         .collect()
 }
 
+/// The YAML file keeps its name: file names mean nothing to the loader, and the
+/// identity file follows the YAML file's name, not the table's (SPEC 5.1). A name
+/// that still says the old table is told once, so the user can move the file when
+/// they like and run `plan`, which moves the identity file after it.
+fn file_name_note(path: &Path, from: &TableName, to: &TableName) -> Option<String> {
+    let name = path.file_name()?.to_string_lossy();
+    // The whole name always; its table part only when that is what changed.
+    let says_old = name.contains(&from.shown().to_string())
+        || (from.name != to.name && name.contains(from.name.as_str()));
+    says_old.then(|| {
+        format!(
+            "the file is still `{}`; rename it if you like, then run `pbps plan`",
+            pbps_model::escape::Escaped(&name)
+        )
+    })
+}
+
 fn unreadable_result(path: &Path, why: &str) -> output::Finding {
     output::Finding::error(
         "rename.unreadable-result",
@@ -873,6 +936,7 @@ mod tests {
                 files,
                 inputs,
                 refused,
+                stopped: false,
                 report,
             },
         )

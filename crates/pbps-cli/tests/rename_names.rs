@@ -380,14 +380,461 @@ fn a_table_rename_carries_foreign_keys_grants_and_depends_on() {
     }
 }
 
+/// The command does the whole rename (#3325 a1b): the declaration is untouched, and
+/// the old name was recorded. It reverts to "matches nothing" without the key step.
 #[test]
-fn an_untouched_declaration_is_still_refused_and_nothing_is_written() {
-    let p = Project::standard(POSTGRES);
+fn an_untouched_declaration_is_renamed_by_the_command() {
+    for engine in ENGINES {
+        let s = engine.schema;
+        let p = Project::standard(engine);
+        let said = p.ok(&["rename", &format!("{s}.parent.code"), "label"]);
+        // Nothing says the name was already in its file: the command put it there.
+        assert!(
+            said.contains(&format!("{s}.parent.code -> label\n")),
+            "{said}"
+        );
+        let parent = p.read("parent.yml");
+        assert!(
+            parent.contains("label") && !parent.contains("code"),
+            "{parent}"
+        );
+        assert!(p.read("child.yml").contains("parent(label)"));
+        p.ok(&["validate"]);
+        p.ok(&["fmt", "--check"]);
+        // Recorded as a rename: the plan has nothing left to say.
+        let planned = p.ok(&["plan", "--check"]);
+        assert!(planned.contains("rename column code -> label"), "{planned}");
+
+        let p = Project::standard(engine);
+        let said = p.ok(&[
+            "rename-table",
+            &format!("{s}.parent"),
+            &format!("{s}.master"),
+        ]);
+        assert!(
+            said.contains(&format!("{s}.parent -> {s}.master\n")),
+            "{said}"
+        );
+        assert!(p.read("parent.yml").contains(&format!("table: {s}.master")));
+        assert!(p.read("child.yml").contains(&format!("{s}.master(code)")));
+        p.ok(&["validate"]);
+        p.ok(&["fmt", "--check"]);
+
+        if engine.roles {
+            let p = Project::standard(engine);
+            p.ok(&["rename-role", "reader", "auditor"]);
+            assert!(p.read("reader.yml").contains("role: auditor"));
+            p.ok(&["validate"]);
+        }
+    }
+}
+
+#[test]
+fn the_renamed_column_keeps_its_position() {
+    for engine in ENGINES {
+        let p = Project::standard(engine);
+        p.ok(&["rename", &format!("{}.parent.id", engine.schema), "ident"]);
+        let parent = p.read("parent.yml");
+        let (ident, code) = (
+            parent.find("  ident:").unwrap(),
+            parent.find("  code:").unwrap(),
+        );
+        assert!(ident < code, "{parent}");
+        // Negative: the other column stayed where it was too.
+        assert!(parent.find("columns:").unwrap() < ident, "{parent}");
+    }
+}
+
+/// The two forms differ in who changed the key, and in nothing the files say.
+#[test]
+fn the_command_and_the_edited_first_form_write_the_same_bytes() {
+    let declarations = |p: &Project| -> Vec<String> {
+        ["parent.yml", "child.yml", "v.yml", "reader.yml"]
+            .iter()
+            .filter(|name| p.path(name).exists())
+            .map(|name| p.read(name))
+            .collect()
+    };
+    for engine in ENGINES {
+        let s = engine.schema;
+        let by_command = Project::standard(engine);
+        by_command.ok(&["rename", &format!("{s}.parent.code"), "label"]);
+        let edited = Project::standard(engine);
+        edited.edit("parent.yml", "\n  code:\n", "\n  label:\n");
+        edited.ok(&["rename", &format!("{s}.parent.code"), "label"]);
+        assert_eq!(declarations(&by_command), declarations(&edited));
+
+        let by_command = Project::standard(engine);
+        by_command.ok(&[
+            "rename-table",
+            &format!("{s}.parent"),
+            &format!("{s}.master"),
+        ]);
+        let edited = Project::standard(engine);
+        edited.edit(
+            "parent.yml",
+            &format!("table: {s}.parent"),
+            &format!("table: {s}.master"),
+        );
+        edited.ok(&[
+            "rename-table",
+            &format!("{s}.parent"),
+            &format!("{s}.master"),
+        ]);
+        assert_eq!(declarations(&by_command), declarations(&edited));
+    }
+}
+
+/// Every refusal of a rename is made before anything is changed: declarations,
+/// identity files and intent files are as they were, byte for byte.
+fn refused(p: &Project, args: &[&str], says: &str) {
     let before = p.snapshot();
-    let o = p.run(&["rename", "app.parent.code", "label"]);
-    assert_eq!(code(&o), 2, "{}", text(&o));
-    assert!(text(&o).contains("matches nothing"), "{}", text(&o));
-    assert_eq!(p.snapshot(), before);
+    let o = p.run(args);
+    assert_eq!(code(&o), 2, "{args:?}: {}", text(&o));
+    assert!(text(&o).contains(says), "{args:?}: {}", text(&o));
+    assert!(!text(&o).contains("updated "), "{}", text(&o));
+    assert_eq!(p.snapshot(), before, "{args:?}");
+}
+
+#[test]
+fn a_new_name_that_is_already_a_recorded_column_is_refused_as_existing() {
+    for engine in ENGINES {
+        let p = Project::standard(engine);
+        let s = engine.schema;
+        refused(
+            &p,
+            &["rename", &format!("{s}.parent.code"), "id"],
+            &format!("`{s}.parent` already has a column `id`."),
+        );
+        refused(
+            &p,
+            &[
+                "rename-table",
+                &format!("{s}.parent"),
+                &format!("{s}.child"),
+            ],
+            &format!("a table `{s}.child` already exists."),
+        );
+        if engine.roles {
+            let p = Project::standard(engine);
+            p.write("other.yml", "role: other\n");
+            p.record();
+            refused(
+                &p,
+                &["rename-role", "reader", "other"],
+                "a role `other` already exists.",
+            );
+        }
+        // Negative: a free name is renamed.
+        p.ok(&["rename", &format!("{s}.parent.code"), "free"]);
+    }
+}
+
+#[test]
+fn a_name_taken_by_a_view_is_refused_as_existing() {
+    for engine in ENGINES {
+        let p = Project::standard(engine);
+        let s = engine.schema;
+        refused(
+            &p,
+            &["rename-table", &format!("{s}.parent"), &format!("{s}.v")],
+            &format!("`{s}.v` is already the name of a view or routine"),
+        );
+    }
+}
+
+#[test]
+fn a_column_declared_beside_its_old_name_is_refused_as_both_declared() {
+    for engine in ENGINES {
+        let p = Project::standard(engine);
+        let s = engine.schema;
+        p.edit(
+            "parent.yml",
+            "\n  code:\n",
+            &format!("\n  label:\n    type: {}\n  code:\n", engine.text),
+        );
+        let said = format!(
+            "{} declares both `code` and `label`.",
+            native("schema/parent.yml")
+        );
+        refused(&p, &["rename", &format!("{s}.parent.code"), "label"], &said);
+    }
+}
+
+#[test]
+fn a_key_edited_to_a_third_name_is_refused_as_neither_declared() {
+    for engine in ENGINES {
+        let p = Project::standard(engine);
+        let s = engine.schema;
+        p.edit("parent.yml", "\n  code:\n", "\n  other:\n");
+        refused(
+            &p,
+            &["rename", &format!("{s}.parent.code"), "label"],
+            &format!("`{s}.parent` declares neither `code` nor `label`."),
+        );
+    }
+}
+
+#[test]
+fn a_declared_name_that_was_never_recorded_is_refused_as_not_recorded() {
+    for engine in ENGINES {
+        let p = Project::standard(engine);
+        let s = engine.schema;
+        p.edit(
+            "parent.yml",
+            "\n  code:\n",
+            &format!("\n  extra:\n    type: {}\n  code:\n", engine.text),
+        );
+        refused(
+            &p,
+            &["rename", &format!("{s}.parent.extra"), "x"],
+            &format!("`{s}.parent.extra` is not recorded yet, so there is nothing to rename."),
+        );
+    }
+}
+
+#[test]
+fn a_recorded_rename_run_again_says_so_and_writes_nothing() {
+    for engine in ENGINES {
+        let p = Project::standard(engine);
+        let s = engine.schema;
+        p.ok(&["rename", &format!("{s}.parent.code"), "label"]);
+        let after = p.snapshot();
+        let o = p.run(&["rename", &format!("{s}.parent.code"), "label"]);
+        let said = text(&o);
+        assert_eq!(code(&o), 2, "{said}");
+        assert!(
+            said.contains("`label` is already recorded and nothing is called `code`"),
+            "{said}"
+        );
+        assert!(!said.contains("typo"), "{said}");
+        assert_eq!(p.snapshot(), after);
+    }
+}
+
+/// Only the state that is a mistyped name says so.
+#[test]
+fn only_an_unknown_name_is_called_a_typo() {
+    for engine in ENGINES {
+        let p = Project::standard(engine);
+        let s = engine.schema;
+        refused(
+            &p,
+            &["rename", &format!("{s}.parent.nothing"), "x"],
+            &format!("there is no column `{s}.parent.nothing`: this intent matches nothing"),
+        );
+        refused(
+            &p,
+            &["rename-table", &format!("{s}.nothing"), &format!("{s}.x")],
+            "there is no table",
+        );
+        // Negative: a state with a wording of its own does not call itself a typo.
+        let o = p.run(&["rename", &format!("{s}.parent.code"), "id"]);
+        assert!(!text(&o).contains("likely a typo"), "{}", text(&o));
+    }
+}
+
+#[test]
+fn the_same_name_is_refused_for_every_kind() {
+    for engine in ENGINES {
+        let p = Project::standard(engine);
+        let s = engine.schema;
+        let same = "the old and new names are the same.";
+        refused(&p, &["rename", &format!("{s}.parent.code"), "code"], same);
+        refused(
+            &p,
+            &[
+                "rename-table",
+                &format!("{s}.parent"),
+                &format!("{s}.parent"),
+            ],
+            same,
+        );
+        if engine.roles {
+            refused(&p, &["rename-role", "reader", "reader"], same);
+        }
+    }
+}
+
+#[test]
+fn a_qualified_or_blank_new_name_is_refused() {
+    for engine in ENGINES {
+        let p = Project::standard(engine);
+        let s = engine.schema;
+        let says = "give the new column name alone";
+        refused(
+            &p,
+            &[
+                "rename",
+                &format!("{s}.parent.code"),
+                &format!("{s}.parent.label"),
+            ],
+            says,
+        );
+        refused(&p, &["rename", &format!("{s}.parent.code"), ""], says);
+        if engine.roles {
+            refused(
+                &p,
+                &["rename-role", "reader", ""],
+                "give a role name that is not blank",
+            );
+        }
+        // Negative: a plain name is taken.
+        p.ok(&["rename", &format!("{s}.parent.code"), "label"]);
+    }
+}
+
+#[test]
+fn a_partition_rename_is_refused_before_any_file_changes() {
+    let p = Project::new(POSTGRES);
+    p.write(
+        "app.ev.yml",
+        "table: app.ev\ncolumns:\n  id: {type: integer, nullable: false}\n  ts: {type: date, \
+         nullable: false}\nprimary_key: [id, ts]\npartition_by: [ts]\npartitions:\n  \
+         ev_2026_11: {from: ['2026-11-01'], to: ['2026-12-01']}\n  ev_rest: default\n",
+    );
+    p.record();
+    refused(
+        &p,
+        &["rename-table", "app.ev_2026_11", "app.ev_2026_p"],
+        "`app.ev_2026_11` is a partition. pbps can create one but not change it yet",
+    );
+    // Negative: the partitioned parent is renamed, and its partitions stay in their schema
+    // while the parent moves to another.
+    p.ok(&["rename-table", "app.ev", "other.ev"]);
+    let ev = p.read("app.ev.yml");
+    assert!(
+        ev.contains("table: other.ev") && ev.contains("app.ev_2026_11:"),
+        "{ev}"
+    );
+    p.ok(&["validate"]);
+}
+
+#[test]
+fn a_table_rename_keeps_the_file_and_its_identity_path_and_says_so() {
+    for engine in ENGINES {
+        let s = engine.schema;
+        let p = Project::standard(engine);
+        std::fs::rename(p.path("parent.yml"), p.path(&format!("{s}.parent.yml"))).unwrap();
+        p.record();
+        let files = || -> Vec<String> {
+            let mut names: Vec<String> = std::fs::read_dir(p.dir.join("schema"))
+                .unwrap()
+                .chain(std::fs::read_dir(p.dir.join(".pbps/ids")).unwrap())
+                .map(|e| e.unwrap().file_name().to_string_lossy().into_owned())
+                .collect();
+            names.sort();
+            names
+        };
+        let before = files();
+        let said = p.ok(&[
+            "rename-table",
+            &format!("{s}.parent"),
+            &format!("{s}.master"),
+        ]);
+        assert!(
+            said.contains(&format!(
+                "the file is still `{s}.parent.yml`; rename it if you like, then run `pbps plan`"
+            )),
+            "{said}"
+        );
+        assert_eq!(files(), before);
+        p.ok(&["plan", "--check"]);
+        // Negative: a file whose name never held the table says nothing.
+        let q = Project::standard(engine);
+        let said = q.ok(&["rename-table", &format!("{s}.child"), &format!("{s}.kid")]);
+        assert!(said.contains("the file is still `child.yml`"), "{said}");
+        let q = Project::standard(engine);
+        q.write("t.yml", &format!("table: {s}.zzz\ncolumns:\n  id: {{type: {}, nullable: false}}\nprimary_key: [id]\n", engine.int));
+        q.record();
+        let said = q.ok(&["rename-table", &format!("{s}.zzz"), &format!("{s}.yyy")]);
+        assert!(!said.contains("the file is still"), "{said}");
+    }
+}
+
+#[test]
+fn a_pending_renamed_from_survives_a_table_rename() {
+    for engine in ENGINES {
+        let s = engine.schema;
+        let p = Project::standard(engine);
+        p.edit("parent.yml", "  id:\n", "  idx:\n");
+        p.edit("parent.yml", "primary_key: [id]", "primary_key: [idx]");
+        p.edit("parent.yml", "columns: [code, id]", "columns: [code, idx]");
+        p.edit(
+            "parent.yml",
+            "    nullable: false\n  code:",
+            "    nullable: false\n    renamed_from: id\n  code:",
+        );
+        p.ok(&[
+            "rename-table",
+            &format!("{s}.parent"),
+            &format!("{s}.master"),
+        ]);
+        // The pending rename is still pending, and the plan records it with the table's.
+        assert!(p.read("parent.yml").contains("renamed_from: id"));
+        let planned = p.ok(&["plan", "--no-input"]);
+        assert!(planned.contains("rename column id -> idx"), "{planned}");
+    }
+}
+
+#[test]
+fn a_batch_with_a_table_and_a_column_composes_and_one_refused_intent_writes_nothing() {
+    for engine in ENGINES {
+        let s = engine.schema;
+        let p = Project::standard(engine);
+        let said = p.ok(&[
+            "intent",
+            "--rename-table",
+            &format!("{s}.parent"),
+            &format!("{s}.master"),
+            "--rename",
+            &format!("{s}.master.code"),
+            "label",
+        ]);
+        assert!(
+            said.contains(&format!("{s}.master.code -> label")),
+            "{said}"
+        );
+        let child = p.read("child.yml");
+        assert!(child.contains(&format!("{s}.master(label)")), "{child}");
+        p.ok(&["validate"]);
+
+        let p = Project::standard(engine);
+        refused(
+            &p,
+            &[
+                "intent",
+                "--rename",
+                &format!("{s}.parent.code"),
+                "label",
+                "--rename",
+                &format!("{s}.parent.nothing"),
+                "x",
+            ],
+            "there is no column",
+        );
+    }
+}
+
+/// A run that stopped after some of its files is finished by the same command,
+/// from each state the stop can leave: the key's file written first, or last.
+#[test]
+fn a_run_that_stopped_halfway_is_finished_by_the_same_command() {
+    for engine in ENGINES {
+        let s = engine.schema;
+        let args = ["rename", &format!("{s}.parent.code"), "label"];
+        let p = Project::standard(engine);
+        p.ok(&args);
+        let whole = p.snapshot();
+        // The key's file is written and nothing else: identity not recorded.
+        p.git(&["checkout", "-q", "--", ".pbps", "schema/child.yml"]);
+        p.ok(&args);
+        assert_eq!(p.snapshot(), whole);
+        // Everything but the key's file: it still holds the old name.
+        p.git(&["checkout", "-q", "--", ".pbps", "schema/parent.yml"]);
+        p.ok(&args);
+        assert_eq!(p.snapshot(), whole);
+    }
 }
 
 #[test]
