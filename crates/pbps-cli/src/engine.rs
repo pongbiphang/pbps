@@ -1212,18 +1212,26 @@ pub async fn lock_read_gap(driver: Driver, connection: &str) -> pbps_db::doctor:
 /// with the name quoted as an identifier. It is not SQL-escaped for the
 /// operator, and it cannot be: pbps does not know which principal they will
 /// grant to.
+/// The account a remedy is written for, as the quoted placeholder every
+/// remedy prints, and the clause that says how to fill it in.
+pub fn remedy_principal(driver: Driver) -> (String, String) {
+    let facts = profile::profile(driver);
+    let principal = crate::report::placeholder(facts.lock_principal_placeholder);
+    let replaced = format!(
+        "with {principal} (quotes included) replaced by this {}'s name quoted as an identifier",
+        facts.lock_principal_noun
+    );
+    (principal, replaced)
+}
+
 pub fn lock_remedy(driver: Driver, gap: Option<pbps_db::doctor::LockReadGap>) -> LockRemedy {
     use pbps_db::doctor::LockReadGap;
     let gap = gap.unwrap_or(LockReadGap::Unexplained);
-    let facts = profile::profile(driver);
-    let noun = facts.lock_principal_noun;
-    let principal = crate::report::placeholder(facts.lock_principal_placeholder);
-    let how = format!(
-        "run the remedy as a principal allowed to grant it, with {principal} (quotes \
-         included) replaced by this {noun}'s name quoted as an identifier, then rerun doctor"
-    );
+    let (principal, replaced) = remedy_principal(driver);
+    let how =
+        format!("run the remedy as a principal allowed to grant it, {replaced}, then rerun doctor");
     let next = "if the lock is still unreadable after that, doctor names the next grant";
-    (facts.lock_remedy)(gap, &how, next, &principal)
+    (profile::profile(driver).lock_remedy)(gap, &how, next, &principal)
 }
 
 /// What to check when `doctor` could not read the account's permissions, in

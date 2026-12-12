@@ -1776,6 +1776,21 @@ with each part withheld and once with all of them, by
   rare. A table found when the question is asked (referrers, a closure) is
   not matched. The grantees are bound as one JSON array: a role's name may
   hold the comma a list would be split on.
+- A missing or advised right carries a remedy (round 10), as SPEC §14.1
+  promises every doctor failure. The engine writes it from the answer's own
+  words (`Engine::remedy`), since a derived answer (a referrer's columns, a
+  schema's `USAGE`) has no demand of its own: a privilege gets the narrowest
+  `GRANT ... TO <account>` (a column list stays the grant's; "any one column"
+  names a placeholder column), ownership the `ALTER ... OWNER TO`, the
+  authority to give a new object to its owner the two `GRANT`s that make it,
+  and the authority to revoke another's entry an instruction, since no
+  statement of the account's own gives it. The account is the quoted
+  placeholder the lock's remedy prints, filled in by the operator, who runs
+  the statement as a role allowed to. A name that needs escaping to be shown,
+  or a securable no statement names, gets no statement rather than a broken
+  one. The plan-free `doctor`'s `permission.missing` has none yet: the lock
+  and the absent schema are its only remedies, and sharing this path with it
+  is a follow-up.
 - A numbering source put on a column (an identity or an owned sequence, by
   `AlterColumnNumbering` or with `AddColumn`): ownership and `CREATE` on the
   table's schema, which the sequence goes into, an identity's too; and

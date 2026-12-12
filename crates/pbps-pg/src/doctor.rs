@@ -59,10 +59,12 @@ mod managed;
 mod partitions;
 mod plan;
 mod referenced;
+mod remedy;
 
 pub use partitions::partition_runway;
 pub use pbps_db::doctor::Ask;
 pub use plan::{plan_rights, spell_demand};
+pub use remedy::remedy;
 
 /// Where a permission has to be held for a deployment to succeed.
 ///
@@ -168,6 +170,11 @@ const fn req(name: &'static str, why: &'static str, needed: Needed) -> Requireme
 /// a copy-pastable line that fails. The remedy is `ALTER TABLE ... OWNER TO`
 /// or `GRANT <owning role> TO <deployer>`, and the caller writes it.
 pub const OWNERSHIP: &str = "OWNERSHIP";
+
+/// What `doctor --plan` calls the right to give a new object to its owner,
+/// and the right to install an extension: the words the remedy knows them by.
+pub(crate) const GIVE_TO_OWNER: &str = "the authority to give a new object to its owner";
+pub(crate) const INSTALL: &str = "CREATE on the database, or SUPERUSER";
 
 pub const REQUIRED: [Requirement; 13] = [
     req(

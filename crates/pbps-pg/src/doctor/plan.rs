@@ -10,7 +10,10 @@ use pbps_db::doctor::{Answer, Asked, Holding, PlanRights, Right, Securable as On
 use pbps_db::{Conn, DbError, Param};
 use pbps_model::{ObjectName, Permission};
 
-use super::{Held, OWNERSHIP, Securable, flag, ledger_tables, optional_flag, spelled, text};
+use super::{
+    GIVE_TO_OWNER, Held, INSTALL, OWNERSHIP, Securable, flag, ledger_tables, optional_flag,
+    spelled, text,
+};
 
 /// Every asked demand's answer, and the ledger and lock rights every apply
 /// spends, asked as the plan-free `doctor` asks them.
@@ -384,13 +387,13 @@ fn reported(right: &Right) -> String {
         },
         Right::Ownership => OWNERSHIP.to_owned(),
         Right::Drop => format!("{OWNERSHIP} (of it or of its schema)"),
-        Right::GiveToOwner => "the authority to give a new object to its owner".to_owned(),
+        Right::GiveToOwner => GIVE_TO_OWNER.to_owned(),
         Right::GrantOption(p) => format!("{} WITH GRANT OPTION", grant_word(*p)),
         Right::Revoke(role, p) => {
             let (word, role) = (grant_word(*p), spelled(role.raw()));
             format!("the authority to revoke {word} from {role}")
         }
-        Right::Install(_) => "CREATE on the database, or SUPERUSER".to_owned(),
+        Right::Install(_) => INSTALL.to_owned(),
     }
 }
 

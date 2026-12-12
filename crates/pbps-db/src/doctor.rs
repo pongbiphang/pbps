@@ -812,7 +812,7 @@ pub struct Answer {
 
 /// One demand to ask, and whether an earlier statement of the plan creates
 /// its securable: then only its default privileges can answer (decision 484).
-#[derive(Debug, Clone, PartialEq, Eq)]
+#[derive(Debug, Clone, PartialEq, Eq, PartialOrd, Ord)]
 pub struct Asked {
     pub demand: Demand,
     pub created: bool,

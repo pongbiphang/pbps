@@ -8,6 +8,7 @@ use std::path::Path;
 use pbps_config::Project;
 use pbps_db::doctor::{Asked, Demand, Demands, Holding, Right, Securable};
 use pbps_dialect::Statement;
+use pbps_model::escape::Escaped;
 use pbps_model::{Change, ObjectName};
 
 use super::Requested;
@@ -32,6 +33,10 @@ pub(crate) struct Walk {
     /// named by its change's statements, not one of them, since the arm
     /// that states it does not say which statement spends it.
     pub spans: BTreeMap<usize, usize>,
+    /// Where each asked demand stands in `asked`: a demand met again is
+    /// found by this, not by a scan of every earlier one, which made a plan's
+    /// walk quadratic in its demands.
+    index: BTreeMap<Asked, usize>,
 }
 
 impl Walk {
@@ -77,9 +82,10 @@ impl Walk {
             created,
             regranted,
         };
-        match self.asked.iter().position(|a| *a == asked) {
-            Some(i) => self.spent_by[i].push(by),
+        match self.index.get(&asked) {
+            Some(&i) => self.spent_by[i].push(by),
             None => {
+                self.index.insert(asked.clone(), self.asked.len());
                 self.asked.push(asked);
                 self.spent_by.push(vec![by]);
             }
@@ -399,18 +405,29 @@ pub fn cmd_doctor_plan(
         Err((id, message)) => return refuse(id, message),
     };
     let subject = crate::engine::permission_subject(driver);
+    let repair = Repair::of(engine, driver);
     let mut findings: Vec<Finding> = (rights.every_apply.iter())
         .map(|g| {
-            let (right, on, why) = (g.permission, &g.securable, &g.why);
+            let (right, on, why) = (g.permission, Escaped(&g.securable), &g.why);
             let message = format!("{label}: the {subject} lacks {right} on {on} — {why}");
-            Finding::error("permission.missing", message)
+            repair.attach(
+                Finding::error("permission.missing", message),
+                right,
+                &g.securable,
+            )
         })
         .collect();
     findings.extend(rights.every_apply_absent.iter().map(|(on, why)| {
         let message = format!("{label}: {on} is not there — {why}");
         Finding::error("securable.absent", message)
     }));
-    findings.extend(findings_of(&plan, &rights.answers, &label, subject));
+    findings.extend(findings_of(
+        &plan,
+        &rights.answers,
+        &label,
+        subject,
+        &repair,
+    ));
     findings.extend(held_by_creation(&plan, engine, &label));
     findings.extend(probe_findings(probes, &label, subject));
     let report = output::Report::<()>::plain(COMMAND, findings);
@@ -514,7 +531,10 @@ fn probe_findings(
             "{label}: the {subject} may not read what apply's pre-flight check of {what} \
              reads (SQLSTATE 42501) — it runs before any statement"
         );
-        Finding::error("permission.missing", message)
+        // The engine's error names no statement a grant could be copied from.
+        let remedy = "grant the account what that read needs on the table it names, then rerun \
+                      `doctor --plan`";
+        Finding::error("permission.missing", message).remedy(remedy)
     });
     refused
         .chain(explained.unchecked.iter().cloned().map(unchecked))
@@ -529,6 +549,7 @@ fn findings_of(
     answers: &[pbps_db::doctor::Answer],
     label: &str,
     subject: &str,
+    repair: &Repair<'_>,
 ) -> Vec<Finding> {
     let mut grouped: BTreeMap<(&str, &str), (Holding, bool, Vec<Spender>)> = BTreeMap::new();
     for a in answers {
@@ -549,7 +570,9 @@ fn findings_of(
         spent.sort_by_key(|s| s.unwrap_or(usize::MAX));
         spent.dedup();
         let why = spender(plan, spent[0], spent.len() - 1);
-        out.push(match (holding, advised) {
+        // Names out of the plan are shown escaped, as a refusal shows them.
+        let (right, on) = (Escaped(right), Escaped(on));
+        let finding = match (holding, advised) {
             (Holding::Held, _) => continue,
             (Holding::Unverified, _) => Finding::note(
                 "permission.unverified",
@@ -574,9 +597,53 @@ fn findings_of(
                 "permission.missing",
                 format!("{label}: the {subject} lacks {right} on {on} — {why}"),
             ),
+        };
+        let missing = matches!(
+            finding.id.as_str(),
+            "permission.missing" | "permission.advised"
+        );
+        out.push(match missing {
+            true => repair.attach(finding, &right.to_string(), &on.to_string()),
+            false => finding,
         });
     }
     out
+}
+
+/// What repairs a missing right, spelled by the engine for the account
+/// every remedy writes as a placeholder, as the lock's remedy does.
+struct Repair<'a> {
+    engine: &'a dyn pbps_db::engine::Engine,
+    principal: String,
+    /// How to fill the placeholder in and run the statement.
+    how: String,
+}
+
+impl<'a> Repair<'a> {
+    fn of(engine: &'a dyn pbps_db::engine::Engine, driver: pbps_db::Driver) -> Self {
+        let (principal, replaced) = crate::engine::remedy_principal(driver);
+        let how = format!(
+            "run the remedy as a role allowed to run it, {replaced}, then rerun doctor --plan"
+        );
+        Self {
+            engine,
+            principal,
+            how,
+        }
+    }
+
+    /// The finding with the engine's remedy for the right it names. A
+    /// remedy that names the account says how to fill it in.
+    fn attach(&self, finding: Finding, right: &str, on: &str) -> Finding {
+        let Some(remedy) = self.engine.remedy(right, on, &self.principal) else {
+            return finding;
+        };
+        let how = remedy
+            .contains(&self.principal)
+            .then(|| format!("; {}", self.how));
+        let message = format!("{}{}", finding.message, how.unwrap_or_default());
+        Finding { message, ..finding }.remedy(remedy)
+    }
 }
 
 /// One note per right an earlier creation in the plan meets, spelled as the

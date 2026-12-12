@@ -358,6 +358,14 @@ pub trait Engine: Send + Sync {
         None
     }
 
+    /// What repairs a right `doctor --plan` found missing, as this engine's
+    /// statements write it: `right` and `on` are an answer's own words, and
+    /// `principal` is the account, already quoted. `None` where nothing is
+    /// certain, and the finding carries no remedy. Default: none.
+    fn remedy(&self, _right: &str, _on: &str, _principal: &str) -> Option<String> {
+        None
+    }
+
     /// Whether the connected account holds each asked demand, and what every
     /// apply needs besides (DEC-3443.1). Required knowledge; default: not
     /// answered.

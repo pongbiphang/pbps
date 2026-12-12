@@ -79,6 +79,27 @@ fn doctor_plan(d: &Demo, login: &str, plan: &std::path::Path) -> (i32, Vec<Strin
     (code(&output), missing, json.to_string())
 }
 
+/// The remedy of the `permission.missing` finding whose message says `want`.
+fn remedy_of(json: &str, want: &str) -> String {
+    let json: serde_json::Value = serde_json::from_str(json).unwrap();
+    let found =
+        json["findings"].as_array().unwrap().iter().find(|f| {
+            f["id"] == "permission.missing" && f["message"].as_str().unwrap().contains(want)
+        });
+    let found = found.unwrap_or_else(|| panic!("no finding says {want}: {json}"));
+    found["remedy"]
+        .as_str()
+        .unwrap_or_else(|| panic!("no remedy on {found}"))
+        .to_owned()
+}
+
+/// A remedy as the operator runs it: the account's placeholder filled in.
+fn filled(remedy: &str, account: &str, column: &str) -> String {
+    remedy
+        .replace("\"<database role>\"", &format!("\"{account}\""))
+        .replace("\"<column>\"", &format!("\"{column}\""))
+}
+
 pub(super) fn names_what_apply_spends_and_apply_agrees(server: &str) {
     let roles = roles(server, "dp3443");
     let [dep, reader, other, helper] = [&roles.1[0], &roles.1[1], &roles.1[2], &roles.1[3]];
@@ -163,6 +184,23 @@ pub(super) fn names_what_apply_spends_and_apply_agrees(server: &str) {
         );
     }
     assert_eq!(missing.len(), expected.len(), "exactly these: {json}");
+    // Each carries the statement that repairs it, as the engine writes it,
+    // and the message says how to run it.
+    let remedies = expected.map(|want| remedy_of(&json, want));
+    assert_eq!(
+        remedies,
+        [
+            "ALTER TABLE \"app\".\"old\" OWNER TO \"<database role>\";",
+            "GRANT SELECT (\"code\") ON TABLE \"app\".\"child\" TO \"<database role>\";",
+            "GRANT SELECT ON TABLE \"app\".\"g\" TO \"<database role>\" WITH GRANT OPTION;",
+            "GRANT UPDATE (\"<column>\") ON TABLE \"app\".\"ref\" TO \"<database role>\";",
+        ],
+        "{json}"
+    );
+    assert!(
+        missing.iter().all(|m| m.contains("quotes included")),
+        "{json}"
+    );
     // The delete's probe finds the child in the catalog when it runs, which
     // no `EXPLAIN` sees: a note. The guard inside the delete's statement
     // reads the child too, and that read is the demand above.
@@ -201,18 +239,19 @@ pub(super) fn names_what_apply_spends_and_apply_agrees(server: &str) {
     let said = format!("{}{}", stdout(&refused), stderr(&refused));
     assert!(said.contains("permission denied for table child"), "{said}");
 
-    // Every remedy granted: nothing is missing, and the plan applies. The
-    // login is itself a declared role here (`pull` found its schema grants),
-    // and `apply` refuses a column grant or a grant option on a declared
-    // role; so the two privileges come through a role it inherits.
-    on_server(
-        connection,
-        &format!(
-            "ALTER TABLE app.old OWNER TO {dep}; GRANT SELECT (code) ON app.child TO {helper}; \
-             GRANT SELECT ON app.g TO {helper} WITH GRANT OPTION; \
-             GRANT UPDATE (code) ON app.ref TO {helper}"
-        ),
-    );
+    // Every printed remedy run, as the operator would: nothing is missing,
+    // and the plan applies. The login is itself a declared role here (`pull`
+    // found its schema grants), and `apply` refuses a column grant or a
+    // grant option on a declared role; so the privileges are granted to a
+    // role it inherits, and ownership to the login.
+    for remedy in &remedies {
+        let account = if remedy.starts_with("ALTER") {
+            dep
+        } else {
+            helper
+        };
+        on_server(connection, &filled(remedy, account, "code"));
+    }
     let (exit, missing, json) = doctor_plan(&d, &login, &plan);
     assert_eq!((exit, missing.len()), (0, 0), "{json}");
     let applied = apply();
@@ -520,6 +559,16 @@ pub(super) fn an_unreadable_sequence_schema_loses_no_answer(server: &str) {
     assert!(!json.contains("permission.unknown"), "{json}");
     assert!(count(&missing, usage) > 0, "{json}");
     assert!(count(&missing, grant) > 0, "{json}");
+    // The schema's `USAGE` has its own statement, and running it as the
+    // owner of the schema's objects makes the plan answerable again.
+    let remedy = remedy_of(&json, usage);
+    assert_eq!(
+        remedy,
+        "GRANT USAGE ON SCHEMA \"app\" TO \"<database role>\";"
+    );
+    on_server(connection, &filled(&remedy, dep, "id"));
+    let (_, missing, json) = doctor_plan(&d, &login, &plan);
+    assert_eq!(count(&missing, usage), 0, "{json}");
     drop(own);
     drop(roles);
 }

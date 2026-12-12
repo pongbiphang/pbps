@@ -52,6 +52,13 @@ fn walked(changes: &[Change]) -> Walk {
     walk(changes, &steps, std::iter::empty(), pg).unwrap()
 }
 
+fn repair() -> Repair<'static> {
+    Repair::of(
+        crate::engine::of(pbps_db::Driver::Postgres),
+        pbps_db::Driver::Postgres,
+    )
+}
+
 fn asks(walk: &Walk, right: Right, on: Securable) -> bool {
     walk.asked
         .iter()
@@ -208,7 +215,7 @@ fn a_right_spent_by_several_statements_is_one_finding_naming_the_first() {
             holding: Holding::Held,
         },
     ];
-    let findings = findings_of(&plan, &answers, "dev", "role");
+    let findings = findings_of(&plan, &answers, "dev", "role", &repair());
     let missing: Vec<&Finding> = findings
         .iter()
         .filter(|f| f.id == "permission.missing")
@@ -230,7 +237,7 @@ fn a_right_spent_by_several_statements_is_one_finding_naming_the_first() {
         holding: Holding::Absent,
         ..answers[0].clone()
     }];
-    let findings = findings_of(&plan, &absent, "dev", "role");
+    let findings = findings_of(&plan, &absent, "dev", "role", &repair());
     assert!(
         findings.iter().any(|f| f.id == "securable.absent"),
         "{findings:?}"
@@ -607,7 +614,7 @@ fn a_right_spent_after_an_earlier_grant_or_revoke_carries_its_grantee() {
         on: "TABLE \"app\".\"t\"".into(),
         holding: Holding::Unverified,
     }];
-    let findings = findings_of(&plan, &answers, "dev", "role");
+    let findings = findings_of(&plan, &answers, "dev", "role", &repair());
     assert_eq!(findings.len(), 1, "{findings:?}");
     assert_eq!(findings[0].id, "permission.unverified");
     assert_eq!(
@@ -1057,4 +1064,130 @@ fn a_privilege_on_what_the_plan_creates_is_asked_and_ownership_is_met() {
         "{:?}",
         walk.by_creation
     );
+}
+
+/// A demand met again joins the one already asked, found by its place in an
+/// index and not by a scan: many distinct demands and their repeats give
+/// what a scan of the earlier ones gives, in the order each was first met.
+#[test]
+fn many_demands_and_their_repeats_deduplicate_in_first_met_order() {
+    let demand = |n: usize| {
+        let right = Right::Privilege(if n.is_multiple_of(2) {
+            "SELECT"
+        } else {
+            "UPDATE"
+        });
+        Demand::new(right, Securable::Relation(t(&format!("app.t{}", n / 2))))
+    };
+    // Three passes over 600 distinct demands, the later ones reversed.
+    let order: Vec<usize> = (0..600)
+        .chain((0..600).rev())
+        .chain((0..600).step_by(7))
+        .collect();
+    let mut walk = Walk::default();
+    for (at, n) in order.iter().enumerate() {
+        walk.take(demand(*n), Some(at), &[], &[], &[], &[]);
+    }
+    // What a scan of the earlier demands gives.
+    let mut firsts: Vec<(Demand, Vec<Spender>)> = Vec::new();
+    for (at, n) in order.iter().enumerate() {
+        match firsts.iter().position(|(d, _)| *d == demand(*n)) {
+            Some(i) => firsts[i].1.push(Some(at)),
+            None => firsts.push((demand(*n), vec![Some(at)])),
+        }
+    }
+    assert_eq!(walk.asked.len(), 600);
+    let asked: Vec<&Demand> = walk.asked.iter().map(|a| &a.demand).collect();
+    assert_eq!(asked, firsts.iter().map(|(d, _)| d).collect::<Vec<_>>());
+    assert_eq!(
+        walk.spent_by,
+        firsts.into_iter().map(|(_, s)| s).collect::<Vec<_>>()
+    );
+    // Negative: demands that differ in right or in what they are asked of
+    // stay apart, and one with the same demand but another grantee too.
+    let mut apart = Walk::default();
+    let one = demand(0);
+    let other = Demand::new(Right::Privilege("INSERT"), one.on.clone());
+    let regranted = std::iter::once("g".into()).collect::<BTreeSet<_>>();
+    apart.take(one.clone(), Some(0), &[], &[], &[], &[]);
+    apart.take(other, Some(1), &[], &[], &[], &[]);
+    let grant = (
+        one.on.clone(),
+        BTreeSet::from([pbps_model::Permission::Select]),
+        "g".into(),
+    );
+    apart.take(one, Some(2), &[], &[], &[], &[grant]);
+    assert_eq!(apart.asked.len(), 3, "{:?}", apart.asked);
+    assert!(apart.asked.iter().any(|a| a.regranted == regranted));
+}
+
+/// A missing right carries the engine's remedy beside the sentence naming it,
+/// a grantable one a `GRANT` and one no grant gives its own statement; a
+/// held right is no finding at all.
+#[test]
+fn a_missing_right_carries_the_remedy_the_engine_spells() {
+    let walk = walked(&[
+        set_default("app.t"),
+        set_default("app.u"),
+        set_default("app.v"),
+    ]);
+    let plan = Plan {
+        heads: vec!["ALTER TABLE a".into(); 3],
+        walk,
+    };
+    let ownership = |on: &str| {
+        (plan.walk.asked.iter())
+            .position(|a| {
+                a.demand.right == Right::Ownership && a.demand.on == Securable::Relation(t(on))
+            })
+            .unwrap()
+    };
+    let answer = |asked, right: &str, on: &str, holding| Answer {
+        asked,
+        right: right.into(),
+        on: on.into(),
+        holding,
+    };
+    let table = |name: &str| format!("TABLE \"app\".\"{name}\"");
+    let [at_t, at_u, at_v] = ["app.t", "app.u", "app.v"].map(ownership);
+    let answers = vec![
+        answer(at_t, "OWNERSHIP", &table("t"), Holding::Missing),
+        answer(at_u, "SELECT", &table("u"), Holding::Missing),
+        answer(at_v, "OWNERSHIP", &table("v"), Holding::Held),
+    ];
+    let findings = findings_of(&plan, &answers, "dev", "role", &repair());
+    let remedy = |on: &str| {
+        let found = findings.iter().find(|f| f.message.contains(on)).unwrap();
+        (found.id.clone(), found.remedy.clone().unwrap_or_default())
+    };
+    let (id, owner) = remedy("\"t\"");
+    assert_eq!(id, "permission.missing");
+    assert_eq!(
+        owner,
+        "ALTER TABLE \"app\".\"t\" OWNER TO \"<database role>\";"
+    );
+    assert_eq!(
+        remedy("\"u\"").1,
+        "GRANT SELECT ON TABLE \"app\".\"u\" TO \"<database role>\";"
+    );
+    // The statement names a placeholder, and the finding says how to fill it.
+    let said = &findings[0].message;
+    assert!(said.contains("quotes included"), "{said}");
+    assert!(!crate::report::has_bare_placeholder(
+        &findings[0].remedy.clone().unwrap()
+    ));
+    // Negative: a held right is no finding, so no remedy either.
+    assert!(
+        !findings.iter().any(|f| f.message.contains("\"v\"")),
+        "{findings:?}"
+    );
+    // Advice takes one too, and a note or an absent securable none.
+    let mut plan = plan;
+    plan.walk.asked[at_t].demand.advised = true;
+    let findings = findings_of(&plan, &answers[..1], "dev", "role", &repair());
+    assert_eq!(findings[0].id, "permission.advised");
+    assert!(findings[0].remedy.is_some(), "{findings:?}");
+    let unverified = vec![answer(at_t, "OWNERSHIP", &table("t"), Holding::Unverified)];
+    let findings = findings_of(&plan, &unverified, "dev", "role", &repair());
+    assert_eq!(findings[0].remedy, None, "{findings:?}");
 }
