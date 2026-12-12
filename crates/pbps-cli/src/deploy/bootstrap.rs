@@ -772,6 +772,18 @@ pub(super) async fn bootstrap_async(
                     "bootstrap",
                 )?;
                 cluster_roles::refuse_missing_cluster_roles(&dialect, &built.missing_roles)?;
+                // A partition's own default the engine stored as its parent's
+                // reads back as none, and the next connected plan would set it
+                // again: the check the apply runs at its closing read (DEC-3441.1),
+                // here before the record is written. The transaction is the
+                // build's own, so it rolls back and the database stays empty.
+                let names = pbps_model::plan_names::PlanNames::of(&cs.changes, &ids)?;
+                guard::refuse_stored_as_parent(cs, &names, &built.schema).map_err(|e| {
+                    anyhow::anyhow!(
+                        "{e:#}\n\nNothing has been built — the transaction was rolled back and \
+                         the database is as it was."
+                    )
+                })?;
                 // And it can take one back. `ddl_command_end` fires on `GRANT`
                 // and on `REVOKE` (measured), so a trigger already in the
                 // database can reverse what this build just settled about

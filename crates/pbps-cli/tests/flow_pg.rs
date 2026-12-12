@@ -32921,7 +32921,10 @@ fn a_warning_stays_in_the_envelope_beside_a_spelling_refusal() {
 /// A partition's own default the engine stores in its parent's text is
 /// refused by the apply's closing check, naming both texts and the remedy
 /// (#3441, DEC-3441.1). `plan --db` stores no DDL on the target meanwhile: an
-/// event trigger on `ddl_command_start` sees nothing during it. `(1)` under a
+/// event trigger on `ddl_command_start` sees nothing during it. The trigger
+/// advances a sequence, which a rollback does not undo: a log row would roll
+/// back with the DDL that fired it, and so could not tell a probe that ran
+/// DDL in a transaction it then rolled back (the deleted one) from no DDL at all. `(1)` under a
 /// parent's `1` on a standing partition, and `('x'::text)` under a parent's
 /// `'x'::text` on one the plan creates, are each refused with the transaction
 /// rolled back: the ledger, the stored default and the table list are as they
@@ -32959,9 +32962,9 @@ fn a_partitions_own_default_stored_as_its_parents_is_refused_at_apply_naming_bot
         // Outside the managed schema, so the plan does not declare it away.
         on_server(
             &conn,
-            "CREATE SCHEMA watch; CREATE TABLE watch.log (tag text); \
+            "CREATE SCHEMA watch; CREATE SEQUENCE watch.seen; \
              CREATE FUNCTION watch.on_ddl() RETURNS event_trigger LANGUAGE plpgsql AS \
-                 $$ BEGIN INSERT INTO watch.log VALUES (tg_tag); END $$; \
+                 $$ BEGIN PERFORM nextval('watch.seen'); END $$; \
              CREATE EVENT TRIGGER pbps_3441_watch ON ddl_command_start \
                  EXECUTE FUNCTION watch.on_ddl()",
         );
@@ -32969,7 +32972,22 @@ fn a_partitions_own_default_stored_as_its_parents_is_refused_at_apply_naming_bot
         let pulled = std::fs::read_to_string(&path).unwrap();
         let own = "      v: {default: \"7\"}\n";
         assert!(pulled.contains(own), "{pulled}");
-        let events = || scalar(&conn, "SELECT count(*) FROM watch.log");
+        let events = || {
+            scalar(
+                &conn,
+                "SELECT CASE WHEN is_called THEN last_value ELSE 0 END FROM watch.seen",
+            )
+        };
+        // The witness has to see DDL that is rolled back, as a probe's was.
+        let silent = events();
+        on_server(
+            &conn,
+            "BEGIN; CREATE TABLE watch.witness (x integer); ROLLBACK",
+        );
+        assert!(
+            events() > silent,
+            "{version}: the witness does not see a rolled-back DDL statement"
+        );
         // A refused apply audits itself with a `failed` entry and records no state.
         let entries = |kind: &str| {
             scalar(
@@ -33087,6 +33105,75 @@ fn a_partitions_own_default_stored_as_its_parents_is_refused_at_apply_naming_bot
             2,
             "{version}"
         );
+    }
+}
+
+/// `bootstrap --db` runs the same check on what it built, before it records
+/// (#3441, DEC-3441.1): a partition's own default `(1)` under a parent's `1` is
+/// refused with the apply's text and the build's own rollback line, no state
+/// entry is recorded, and the database is as empty as it was. Negative: the
+/// same declarations with a default that differs (`2`) bootstrap and verify.
+/// On 16 and 18.
+#[test]
+#[ignore = "needs both live PostgreSQL versions; see scripts/live-tests-pg.sh"]
+fn bootstrap_refuses_a_partition_default_stored_as_its_parents() {
+    let old = std::env::var("PBPS_TEST_PG_OLD_DB").expect("PBPS_TEST_PG_OLD_DB");
+    for (version, server) in [("18", server()), ("16", old)] {
+        let own = OwnDatabase::new(&server, &format!("boot-3441-{version}"));
+        let conn = own.connection().to_owned();
+        on_server(&conn, "CREATE SCHEMA app");
+        let declared = |own_default: &str| {
+            format!(
+                "table: app.ev\ncolumns:\n  k: {{type: integer}}\n  v: {{type: integer, default: '1'}}\n\
+                 partition_by: [k]\npartitions:\n  ev_a:\n    from: [0]\n    to: [10]\n    \
+                 columns:\n      v: {{default: \"{own_default}\"}}\n"
+            )
+        };
+        let d = Demo::new(&format!("boot-3441-{version}"));
+        d.table(&declared("(1)"));
+        succeeds(d.run(&["plan", "--no-dev"]));
+        d.commit();
+        let recorded = || {
+            scalar(
+                &conn,
+                "SELECT CASE WHEN pg_catalog.to_regclass('public.__pbps_state') IS NULL THEN 0 \
+                 ELSE (pg_catalog.xpath('/row/c/text()', pg_catalog.query_to_xml( \
+                     'SELECT count(*) AS c FROM public.__pbps_state WHERE kind <> ''failed''', \
+                     false, true, '')))[1]::text::int8 END",
+            )
+        };
+        let o = d.run(&["bootstrap", "--db", &conn]);
+        assert_eq!(code(&o), 1, "{version}: {}{}", stdout(&o), stderr(&o));
+        let err = stderr(&o);
+        for part in [
+            "partition app.ev_a column `v`: its own default \"(1)\" is stored by the engine as \"1\"",
+            "Declare the default on the parent only, or give the partition a value the engine \
+             stores differently.",
+            "Nothing has been built \u{2014} the transaction was rolled back and the database is as it was.",
+        ] {
+            assert!(err.contains(part), "{version}: {part}: {err}");
+        }
+        assert_eq!(
+            recorded(),
+            0,
+            "{version}: a refused bootstrap recorded a state"
+        );
+        assert_eq!(
+            scalar(
+                &conn,
+                "SELECT count(*) FROM pg_catalog.pg_class WHERE relname IN ('ev', 'ev_a')"
+            ),
+            0,
+            "{version}: the refused bootstrap left a table behind"
+        );
+
+        // Negative: a default that differs is kept as its own.
+        d.table(&declared("2"));
+        succeeds(d.run(&["plan", "--no-dev"]));
+        d.commit();
+        succeeds(d.run(&["bootstrap", "--db", &conn]));
+        succeeds(d.run(&["verify", "--db", &conn]));
+        assert_eq!(recorded(), 1, "{version}");
     }
 }
 

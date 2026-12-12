@@ -31,10 +31,12 @@ impl StoredAsParent {
 }
 
 /// One partition's own default as the plan leaves it: the parent column it
-/// belongs to, and the declared text, `None` when the plan clears it.
+/// belongs to, the declared text (`None` when the plan clears it), and the
+/// index of the change that set it.
 struct Declared<'a> {
     parent: TableName,
     text: Option<&'a str>,
+    at: usize,
 }
 
 /// Refuses a partition own default this plan sets that the read-back holds as
@@ -43,7 +45,9 @@ struct Declared<'a> {
 ///
 /// The declared text is folded over the whole plan, so a default set and then
 /// cleared, or replaced by a later change to the parent's default (which
-/// replaces every partition's, #1610), is not asked about. Only a finished
+/// replaces every partition's, #1610), is not asked about. The parent's last
+/// change is kept by index and compared in the final pass, so the work is
+/// linear in the plan however many partitions and parents it names. Only a finished
 /// read can be asked: a checkpoint in the middle of a staged run has not run
 /// the statements that set it.
 // A change that sets or clears a partition's own default is one of the four
@@ -55,6 +59,9 @@ pub(crate) fn refuse_stored_as_parent(
     after: &Schema,
 ) -> Result<(), StoredAsParent> {
     let mut held: BTreeMap<(TableName, ColumnName), Declared<'_>> = BTreeMap::new();
+    // The last change of each parent's column default: it replaces every
+    // partition's own default set before it (#1610).
+    let mut parent_set: BTreeMap<(TableName, ColumnName), usize> = BTreeMap::new();
     for (i, planned) in changes.changes.iter().enumerate() {
         let before = At::Before(i);
         match &planned.change {
@@ -63,7 +70,7 @@ pub(crate) fn refuse_stored_as_parent(
                     &mut held,
                     names,
                     (name, At::After(i)),
-                    before,
+                    (before, i),
                     table.partition_of.as_ref(),
                 );
             }
@@ -72,7 +79,7 @@ pub(crate) fn refuse_stored_as_parent(
                     &mut held,
                     names,
                     (table, before),
-                    before,
+                    (before, i),
                     shape.partition_of.as_ref(),
                 );
             }
@@ -93,6 +100,7 @@ pub(crate) fn refuse_stored_as_parent(
                         Declared {
                             parent,
                             text: to.as_deref(),
+                            at: i,
                         },
                     );
                 }
@@ -103,11 +111,7 @@ pub(crate) fn refuse_stored_as_parent(
                     final_table(names, &column.table, before),
                     final_column(names, &column.table, &column.name, before),
                 ) {
-                    for ((_, own), set) in &mut held {
-                        if *own == name && set.parent == parent {
-                            set.text = None;
-                        }
-                    }
+                    parent_set.insert((parent, name), i);
                 }
             }
             _ => {}
@@ -117,6 +121,12 @@ pub(crate) fn refuse_stored_as_parent(
         .into_iter()
         .filter_map(|((partition, column), set)| {
             let declared = set.text?;
+            if parent_set
+                .get(&(set.parent.clone(), column.clone()))
+                .is_some_and(|replaced| *replaced > set.at)
+            {
+                return None;
+            }
             let of = after.tables.get(&partition)?.partition_of.as_ref()?;
             if of.columns.get(&column).is_some_and(|c| c.default.is_some()) {
                 return None;
@@ -149,7 +159,7 @@ fn declare<'a>(
     held: &mut BTreeMap<(TableName, ColumnName), Declared<'a>>,
     names: &PlanNames<'_>,
     (table, table_at): (&TableName, At),
-    at: At,
+    (at, index): (At, usize),
     of: Option<&'a pbps_model::PartitionOf>,
 ) {
     let (Some(of), Some(table)) = (of, final_table(names, table, table_at)) else {
@@ -170,6 +180,7 @@ fn declare<'a>(
                 Declared {
                     parent: parent.clone(),
                     text: Some(text),
+                    at: index,
                 },
             );
         }
@@ -326,5 +337,30 @@ mod tests {
             &read_back(Some("5"), None),
         )
         .expect_err("an own setting after the parent's is the one asked about");
+    }
+
+    #[test]
+    fn an_unrelated_parents_default_change_does_not_replace_an_own_one() {
+        let other = TableName::new("app", "other");
+        let mut after = read_back(Some("1"), None);
+        let mut column = pbps_model::Column::new("integer".parse().unwrap());
+        column.value_source = ValueSource::Default("5".to_owned());
+        after
+            .tables
+            .entry(other.clone())
+            .or_default()
+            .columns
+            .insert("v".into(), column);
+        let elsewhere = Change::Column(ColumnChange::AlterColumnDefault {
+            uid: "c_000002".parse().unwrap(),
+            column: other.column("v"),
+            from: None,
+            to: Some("5".to_owned()),
+        });
+        refusal(vec![set(Some("(1)")), elsewhere.clone()], &after)
+            .expect_err("another table's default does not take this partition's setting back");
+        // Negative: the same change on the partition's own parent does.
+        refusal(vec![set(Some("(1)")), parent_default("5")], &after)
+            .expect("the partition's parent replaced it");
     }
 }

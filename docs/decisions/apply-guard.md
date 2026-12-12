@@ -1738,6 +1738,10 @@ committed and the refusal is the failed entry's reason. The error is the typed
 alone: the usual "`pbps verify` shows what moved; then apply again" would be
 wrong, since nothing moved and applying again is refused the same way. No
 command writes a JSON envelope for an `apply` failure, so it has no finding id.
+`bootstrap --db` runs the same function on the schema it read back, before it records, so
+a build the next connected plan would change again is rolled back with the build's own
+tail ("Nothing has been built") and records nothing. The parent's last default change is kept
+by index and compared in one final pass, so the work is linear in the plan.
 
 The check cannot tell the engine's storing the text as the parent's from
 another session clearing the partition's own default between the statement and
