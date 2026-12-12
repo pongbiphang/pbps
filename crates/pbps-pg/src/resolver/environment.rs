@@ -13,12 +13,12 @@
 //! side (AGENTS.md: absent, empty and unreadable are three different things).
 
 use super::compatibility::{OPTIONAL_SETTINGS, SETTINGS};
-use pbps_db::DbError;
 use pbps_db::resolver::Observation;
 use pbps_db::resolver::environment::{
     CatalogFacts, CollationFact, ExtensionFact, SettingFact, render_visibility,
 };
 use pbps_db::transport::QueryConnection;
+use pbps_db::{DbError, Row};
 use std::collections::BTreeMap;
 
 /// The schemas a plan's write path starts with, and the extras the dialect
@@ -32,9 +32,8 @@ pub struct Scope<'a> {
 
 // Version-dependent locale fields are projected by name from the catalog
 // row (PostgreSQL 17 renamed daticulocale to datlocale); a missing field is
-// NULL and stays unreported. `pg_database_collation_actual_version` is what
-// the provider reports today, which is what comparisons actually use, as
-// opposed to `datcollversion`, which is what was recorded at creation.
+// NULL and stays unreported. `datcollversion` is the provider version recorded
+// at creation; the one it reports today is read apart, below.
 const DATABASE: &str = "\
 SELECT pg_catalog.current_setting('server_version') AS server_version,
        pg_catalog.current_setting('server_version_num') AS server_version_num,
@@ -45,8 +44,7 @@ SELECT pg_catalog.current_setting('server_version') AS server_version,
        COALESCE(pg_catalog.to_jsonb(d)->>'datlocale',
                 pg_catalog.to_jsonb(d)->>'daticulocale') AS database_locale,
        pg_catalog.to_jsonb(d)->>'daticurules' AS database_icu_rules,
-       pg_catalog.to_jsonb(d)->>'datcollversion' AS database_collation_recorded_version,
-       pg_catalog.pg_database_collation_actual_version(d.oid) AS database_collation_actual_version
+       pg_catalog.to_jsonb(d)->>'datcollversion' AS database_collation_recorded_version
 FROM pg_catalog.pg_database d
 WHERE d.datname = pg_catalog.current_database()";
 
@@ -60,7 +58,6 @@ const DATABASE_FIELDS: &[&str] = &[
     "database_locale",
     "database_icu_rules",
     "database_collation_recorded_version",
-    "database_collation_actual_version",
 ];
 
 // User-defined collations only: the catalog's own thousand rows are a
@@ -73,12 +70,27 @@ SELECT n.nspname::text || '.' || c.collname::text AS key,
        COALESCE(pg_catalog.to_jsonb(c)->>'colllocale',
                 pg_catalog.to_jsonb(c)->>'colliculocale') AS locale,
        pg_catalog.to_jsonb(c)->>'collicurules' AS rules,
-       c.collversion AS recorded_version,
-       pg_catalog.pg_collation_actual_version(c.oid) AS actual_version
+       c.collversion AS recorded_version
 FROM pg_catalog.pg_collation c
 JOIN pg_catalog.pg_namespace n ON n.oid = c.collnamespace
 WHERE n.nspname NOT IN ('pg_catalog', 'pg_toast')
 ORDER BY 1";
+
+// What each provider reports today, asked apart from the facts above. It is
+// recorded and compared by nobody (DEC-3437.1), and a server that revoked
+// EXECUTE on either function from PUBLIC refuses the whole statement that
+// names it, rows or none (measured on 16 and 18).
+const DATABASE_ACTUAL_VERSION: &str = "\
+SELECT pg_catalog.pg_database_collation_actual_version(d.oid) AS actual_version
+FROM pg_catalog.pg_database d
+WHERE d.datname = pg_catalog.current_database()";
+
+const COLLATION_ACTUAL_VERSIONS: &str = "\
+SELECT n.nspname::text || '.' || c.collname::text AS key,
+       pg_catalog.pg_collation_actual_version(c.oid) AS actual_version
+FROM pg_catalog.pg_collation c
+JOIN pg_catalog.pg_namespace n ON n.oid = c.collnamespace
+WHERE n.nspname NOT IN ('pg_catalog', 'pg_toast')";
 
 // A LEFT JOIN keeps an extension whose namespace row could not be read; an
 // inner join would certify an incomplete inventory. `requires` is what the
@@ -135,6 +147,23 @@ pub async fn read(
             Observation::reported(row.try_get::<&str>(field)?),
         );
     }
+    let database_actual = match apart(conn, DATABASE_ACTUAL_VERSION).await? {
+        Ok(rows) => match rows.as_slice() {
+            [row] => Observation::reported(row.try_get::<&str>("actual_version")?),
+            _ => Observation::Unknown {
+                reason: "the statement reading the database's actual collation version did \
+                         not report one database"
+                    .into(),
+            },
+        },
+        Err(error) => Observation::Unknown {
+            reason: refused("pg_database_collation_actual_version", &error),
+        },
+    };
+    observations.insert(
+        "database_collation_actual_version".to_owned(),
+        database_actual.clone(),
+    );
     let mut collations = vec![CollationFact {
         key: "default".into(),
         provider: required(
@@ -145,16 +174,40 @@ pub async fn read(
         locale: observations["database_locale"].clone(),
         rules: observations["database_icu_rules"].clone(),
         recorded_version: observations["database_collation_recorded_version"].clone(),
-        actual_version: observations["database_collation_actual_version"].clone(),
+        actual_version: database_actual,
     }];
-    for row in conn.query(COLLATIONS).await? {
+    let user = conn.query(COLLATIONS).await?;
+    // A collation the second statement does not answer for stays unknown:
+    // never read is not the NULL of a provider without a version.
+    let mut versions = BTreeMap::new();
+    let mut unread = "no actual version was read for this collation".to_owned();
+    if !user.is_empty() {
+        match apart(conn, COLLATION_ACTUAL_VERSIONS).await? {
+            Ok(rows) => {
+                for row in rows {
+                    versions.insert(
+                        required(&row, "key", "a collation's name")?,
+                        Observation::reported(row.try_get::<&str>("actual_version")?),
+                    );
+                }
+            }
+            Err(error) => unread = refused("pg_collation_actual_version", &error),
+        }
+    }
+    for row in user {
+        let key = required(&row, "key", "a collation's name")?;
+        let actual_version = versions
+            .remove(&key)
+            .unwrap_or_else(|| Observation::Unknown {
+                reason: unread.clone(),
+            });
         collations.push(CollationFact {
-            key: required(&row, "key", "a collation's name")?,
+            key,
             provider: required(&row, "provider", "a collation's provider")?,
             locale: Observation::reported(row.try_get::<&str>("locale")?),
             rules: Observation::reported(row.try_get::<&str>("rules")?),
             recorded_version: Observation::reported(row.try_get::<&str>("recorded_version")?),
-            actual_version: Observation::reported(row.try_get::<&str>("actual_version")?),
+            actual_version,
         });
     }
 
@@ -224,6 +277,30 @@ pub async fn read(
         settings,
         visibility,
     })
+}
+
+/// Runs the statement of an optional fact, so that its failure is that fact's
+/// alone. Inside a transaction a failed statement aborts every later one, so it
+/// runs under a savepoint; outside one the server refuses the `SAVEPOINT`
+/// itself, which changes nothing. The outer error is the connection's state
+/// failing to be put back, which the required facts cannot be read past.
+async fn apart(
+    conn: &mut impl QueryConnection,
+    sql: &str,
+) -> Result<Result<Vec<Row>, DbError>, DbError> {
+    let framed = conn.query("SAVEPOINT pbps_optional").await.is_ok();
+    let read = conn.query(sql).await;
+    if framed {
+        if read.is_err() {
+            conn.query("ROLLBACK TO SAVEPOINT pbps_optional").await?;
+        }
+        conn.query("RELEASE SAVEPOINT pbps_optional").await?;
+    }
+    Ok(read)
+}
+
+fn refused(function: &str, error: &DbError) -> String {
+    format!("{function} could not be read by this login: {error}")
 }
 
 /// The engine's own effective schema order for one write path, as the
@@ -326,7 +403,19 @@ fn required(row: &pbps_db::Row, field: &str, what: &str) -> Result<String, DbErr
 
 #[cfg(test)]
 mod tests {
-    use super::{json_list, render_path, render_visibility, without_temp_schemas};
+    use super::{
+        AVAILABLE, COLLATIONS, DATABASE, EXTENSIONS, json_list, render_path, render_visibility,
+        without_temp_schemas,
+    };
+
+    /// A revoked EXECUTE refuses the whole statement naming the function, so
+    /// no statement carrying required facts may name one.
+    #[test]
+    fn the_providers_current_version_is_asked_apart_from_the_required_facts() {
+        for required in [DATABASE, COLLATIONS, EXTENSIONS, AVAILABLE] {
+            assert!(!required.contains("_actual_version("), "{required}");
+        }
+    }
 
     #[tokio::test]
     #[ignore = "needs both live PostgreSQL versions; PBPS_TEST_PG_DB and PBPS_TEST_PG_OLD_DB"]

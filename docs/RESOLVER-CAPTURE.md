@@ -64,8 +64,11 @@ Effective current/session roles are resolved against the snapshot's public
 role rows. Configuration-reload observations and a closing session observation
 bound the non-snapshot setting read; a missing required setting or unqualified
 lifetime refuses. Actual provider versions are read for required collations
-and the current database, separately from recorded catalog versions. Executable
-content is not compared (#1636).
+and the current database, separately from recorded catalog versions. A login
+that may not execute the function records the version as unreadable, which is
+not the NULL of a provider without one, and a provider upgrade is not seen by
+this field for such a login (DEC-3437.1). Executable content is not compared
+(#1636).
 
 ## Logical identities, complete properties and coverage
 

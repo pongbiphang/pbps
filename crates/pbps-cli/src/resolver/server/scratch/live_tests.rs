@@ -983,21 +983,24 @@ async fn resolver_empties_the_supplied_database_when_the_run_refuses() {
     for server in SERVERS {
         let mut fixture = Fixture::new(server);
         let target_db = fixture.target().await;
-        // A compared setting this login's own default changes, and the
-        // target's deployer has no default for: the run refuses after it
-        // created the schemas.
+        // A compared setting given one value on the target and another on the
+        // scratch login, so the cluster's own locale cannot make them equal:
+        // the run refuses after it created the schemas. The target takes it
+        // from its connection, since a stored default of the deployer's would
+        // be replayed onto the scratch session.
         let (login, scratch_db) = fixture.confined().await;
         fixture
             .admin()
             .await
-            .execute(&format!("ALTER ROLE {} SET lc_numeric = 'C'", login.0))
+            .execute(&format!("ALTER ROLE {} SET lc_numeric = 'POSIX'", login.0))
             .await
             .unwrap();
+        let target_connection = format!("{} options='-c lc_numeric=C'", fixture.on(&target_db));
         let inputs = Inputs::overload();
         let key = ProjectKey::new(true);
         let result = produce(
             &fixture.as_login(&scratch_db, &login),
-            &fixture.on(&target_db),
+            &target_connection,
             &inputs,
             &key,
         )

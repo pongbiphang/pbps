@@ -292,6 +292,89 @@ async fn resolver_plans_for_a_deployer_whose_preload_default_names_a_library_the
     }
 }
 
+/// A target that revoked EXECUTE on the collation version functions still
+/// plans: the version is a named limitation, not a required fact, for the
+/// scope read and for the capture alike (DEC-3437.1).
+#[tokio::test]
+#[ignore = "requires the pinned PostgreSQL servers and Docker images"]
+async fn resolver_plans_for_a_deployer_who_may_not_ask_the_collation_version() {
+    for &(server, image_var) in DOCKER_PAIRS {
+        let image = setting(image_var);
+        let key = ProjectKey::new(true);
+        let inputs = Inputs::overload();
+        let mut fixture = Fixture::new(server);
+        let deployer = fixture
+            .login("d", "NOSUPERUSER NOCREATEDB NOCREATEROLE")
+            .await;
+        let target_db = fixture.database("t", Some(&deployer.0)).await;
+        let as_deployer = fixture.as_login(&target_db, &deployer);
+        let mut setup = Conn::connect(Driver::Postgres, &as_deployer).await.unwrap();
+        for statement in cases::TARGET_SETUP {
+            setup.execute(statement).await.unwrap();
+        }
+        // `pg_proc` is per database, so the revoke ends with the target.
+        Conn::connect(Driver::Postgres, &fixture.on(&target_db))
+            .await
+            .unwrap()
+            .execute(
+                "REVOKE EXECUTE ON FUNCTION pg_catalog.pg_database_collation_actual_version(oid), \
+                 pg_catalog.pg_collation_actual_version(oid) FROM PUBLIC",
+            )
+            .await
+            .unwrap();
+        // The premise, from the engine: the deployer may not ask.
+        let denied = setup
+            .query(
+                "SELECT pg_catalog.pg_database_collation_actual_version(d.oid) AS v \
+                 FROM pg_catalog.pg_database d WHERE d.datname = pg_catalog.current_database()",
+            )
+            .await;
+        assert!(denied.is_err(), "{server}: the revoke reaches the deployer");
+        drop(setup);
+
+        let (login, scratch_db) = fixture.confined().await;
+        let supplied = produce(
+            &fixture.as_login(&scratch_db, &login),
+            &as_deployer,
+            &inputs,
+            &key,
+        )
+        .await;
+        // A run-owned scratch on another cluster, whose own login may ask.
+        let docker = produce_in_docker(
+            &image,
+            pbps_config::resolver::PullPolicy::Never,
+            &as_deployer,
+            None,
+            &inputs,
+            &key,
+            None,
+            pbps_model::resolver::OutsideWrites::Refused,
+        )
+        .await;
+        fixture.drop().await;
+        let supplied = supplied.unwrap_or_else(|error| panic!("{server}/supplied: {error}"));
+        assert_answers_the_overload(&supplied);
+        let docker = docker.unwrap_or_else(|error| panic!("{server}/docker: {error}"));
+        assert_answers_the_overload_from(
+            &docker,
+            pbps_model::resolver::ScratchSource::Docker {
+                image: image.into(),
+            },
+        );
+        for plan in [supplied, docker] {
+            let limitations = &plan.evidence.qualification().limitations;
+            assert!(
+                limitations.iter().any(|(name, text)| {
+                    name.raw() == "collation:default:actual-version"
+                        && text.raw().contains("unreadable")
+                }),
+                "{server}: {limitations:?}"
+            );
+        }
+    }
+}
+
 async fn replacement(connection: &str) {
     use pbps_pg::resolver::environment::{Scope, read};
     let mut checked = Conn::connect(Driver::Postgres, connection).await.unwrap();

@@ -356,6 +356,114 @@ mod scope610 {
             .unwrap();
     }
 
+    /// A server may revoke EXECUTE on the two version functions from PUBLIC,
+    /// and the engine then refuses every statement that names one, rows or
+    /// none. The version is optional: it is unknown, and every required fact
+    /// is still read, outside a transaction, in the read's own snapshot and
+    /// in a caller's transaction.
+    #[tokio::test]
+    #[ignore = "needs PostgreSQL 18 and 16; set PBPS_TEST_PG_DB and PBPS_TEST_PG_OLD_DB"]
+    async fn a_collation_version_the_login_may_not_ask_for_is_unknown_and_nothing_else_is() {
+        for variable in ["PBPS_TEST_PG_DB", "PBPS_TEST_PG_OLD_DB"] {
+            let server = std::env::var(variable).unwrap();
+            let pid = std::process::id();
+            let database = format!("pbps_version3437_{pid}");
+            let login = format!("pbps_version3437_{pid}");
+            let mut admin = connect(&server).await;
+            admin
+                .execute(&format!(
+                    "CREATE DATABASE {database} TEMPLATE template0 LC_COLLATE 'en_US.utf8' LC_CTYPE 'en_US.utf8'"
+                ))
+                .await
+                .unwrap();
+            admin
+                .execute(&format!(
+                    "CREATE ROLE {login} LOGIN PASSWORD 'pbps-3437' NOSUPERUSER"
+                ))
+                .await
+                .unwrap();
+            let mut setup = connect(&format!("{server} dbname={database}")).await;
+            // `pg_proc` is per database, so the revoke ends with this one.
+            setup
+                .execute(
+                    "CREATE COLLATION public.c3437 (provider = icu, locale = 'de-DE'); \
+                     REVOKE EXECUTE ON FUNCTION pg_catalog.pg_database_collation_actual_version(oid), \
+                     pg_catalog.pg_collation_actual_version(oid) FROM PUBLIC",
+                )
+                .await
+                .unwrap();
+            let url = server
+                .split_whitespace()
+                .filter(|part| !part.starts_with("user=") && !part.starts_with("password="))
+                .collect::<Vec<_>>()
+                .join(" ");
+            let mut denied = connect(&format!(
+                "{url} dbname={database} user={login} password=pbps-3437"
+            ))
+            .await;
+            let scope = Scope {
+                schemas: &[],
+                write_path_extras: &[],
+            };
+            let allowed = read(&mut setup, &scope).await.unwrap();
+            let unframed = read(&mut denied, &scope).await.unwrap();
+            let (snapshot, _) = pbps_pg::resolver::scope_facts(&mut denied, &scope, &[])
+                .await
+                .unwrap();
+            denied.execute("BEGIN").await.unwrap();
+            let (framed, _) =
+                pbps_pg::resolver::scope_facts_in_transaction(&mut denied, &scope, &[])
+                    .await
+                    .unwrap();
+            // The transaction is still usable.
+            denied.query("SELECT 1 AS one").await.unwrap();
+            denied.execute("COMMIT").await.unwrap();
+
+            for facts in [unframed, snapshot, framed] {
+                assert_eq!(facts.collations.len(), 2, "{variable}: {facts:?}");
+                for collation in &facts.collations {
+                    assert!(
+                        matches!(
+                            &collation.actual_version,
+                            Observation::Unknown { reason } if reason.contains("permission denied")
+                        ),
+                        "{variable}: {collation:?}"
+                    );
+                    assert!(
+                        collation.recorded_version.value().is_some(),
+                        "{variable}: {collation:?}"
+                    );
+                }
+                let report = compare_reported(&facts, &allowed);
+                assert_eq!(
+                    report.verdict(),
+                    Verdict::Verified,
+                    "{variable}: {report:?}"
+                );
+                // The rule compares the database's default collation alone.
+                assert!(
+                    report.limitations["collation:default:actual-version"].contains("unreadable"),
+                    "{variable}: {report:?}"
+                );
+            }
+            assert!(
+                allowed
+                    .collations
+                    .iter()
+                    .all(|c| c.actual_version.value().is_some()),
+                "{variable}: {allowed:?}"
+            );
+
+            drop(denied);
+            drop(setup);
+            admin
+                .execute(&format!("DROP DATABASE {database} WITH (FORCE)"))
+                .await
+                .unwrap();
+            admin.execute(&format!("DROP ROLE {login}")).await.unwrap();
+        }
+    }
+
     #[tokio::test]
     #[ignore = "needs PostgreSQL 18 and 16; set PBPS_TEST_PG_DB and PBPS_TEST_PG_OLD_DB"]
     async fn the_rule_refuses_version_and_collation_differences_between_real_servers_and_verifies_a_matching_side()

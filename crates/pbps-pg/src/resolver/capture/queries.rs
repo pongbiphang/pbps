@@ -7,12 +7,27 @@ use super::render::Selection;
 
 type Result<T> = std::result::Result<T, Uncovered>;
 
-pub(super) fn batch(major: u32, selection: Option<&Selection>) -> Result<String> {
+/// Whether this login may ask each provider for its current version. A server
+/// can revoke EXECUTE on either function from PUBLIC, and the engine checks it
+/// when the statement starts, a branch never taken included, so a login
+/// without it must not be sent the name (measured on 16 and 18).
+#[derive(Debug, Clone, Copy)]
+pub(super) struct Providers {
+    pub(super) collation: bool,
+    pub(super) database: bool,
+}
+
+pub(super) const PROVIDERS: &str = "\
+SELECT pg_catalog.has_function_privilege('pg_catalog.pg_collation_actual_version(oid)', 'EXECUTE')::pg_catalog.text AS collations,
+       pg_catalog.has_function_privilege('pg_catalog.pg_database_collation_actual_version(oid)', 'EXECUTE')::pg_catalog.text AS database_default";
+
+/// The first pass, which renders nothing, takes no `rendering`.
+pub(super) fn batch(major: u32, rendering: Option<(&Selection, Providers)>) -> Result<String> {
     let mut parts = Vec::new();
     for &class in properties::CLASSES {
-        let selected = selection.map_or_else(
+        let selected = rendering.map_or_else(
             || "false".to_owned(),
-            |selection| selection.predicate(class),
+            |(selection, _)| selection.predicate(class),
         );
         let mut columns = Vec::new();
         let mut definitions = Vec::new();
@@ -47,7 +62,7 @@ pub(super) fn batch(major: u32, selection: Option<&Selection>) -> Result<String>
             };
             columns.push(format!("'{name}', {expression}"));
             if field == Field::Definition {
-                let definition = if selection.is_some() {
+                let definition = if rendering.is_some() {
                     let renderer = renderer(class, name)?;
                     format!(
                         "CASE WHEN {qualified} IS NULL OR {qualified}::text = '<>' OR NOT ({selected}) THEN NULL ELSE {renderer} END"
@@ -60,18 +75,27 @@ pub(super) fn batch(major: u32, selection: Option<&Selection>) -> Result<String>
         }
         if let Some(function) = provider_version(class) {
             // The provider's current version is outside MVCC. False is the
-            // raw/unselected marker; NULL is a qualified provider absence.
-            let actual = if selection.is_some() {
-                format!(
-                    "CASE WHEN {selected} THEN pg_catalog.to_jsonb(pg_catalog.{function}(c.oid)) ELSE 'false'::jsonb END"
-                )
+            // raw/unselected marker; NULL is a qualified provider absence;
+            // the object is a version this login may not ask for.
+            let actual = if let Some((_, providers)) = rendering {
+                let may_ask = if class == "pg_collation" {
+                    providers.collation
+                } else {
+                    providers.database
+                };
+                let version = if may_ask {
+                    format!("pg_catalog.to_jsonb(pg_catalog.{function}(c.oid))")
+                } else {
+                    "pg_catalog.jsonb_build_object('unreadable', true)".into()
+                };
+                format!("CASE WHEN {selected} THEN {version} ELSE 'false'::jsonb END")
             } else {
                 "'false'::jsonb".into()
             };
             definitions.push(format!("'actual_provider_version', {actual}"));
         }
         if let Some(definition) = complete_definition(class) {
-            let definition = if selection.is_some() {
+            let definition = if rendering.is_some() {
                 format!("CASE WHEN {selected} THEN {definition} ELSE NULL END")
             } else {
                 "NULL".into()
@@ -87,7 +111,7 @@ pub(super) fn batch(major: u32, selection: Option<&Selection>) -> Result<String>
         // The rendering pass reads the selected rows alone: an unselected
         // row renders nothing, so it is the first pass's row unchanged and
         // the caller keeps that one (#1538).
-        let filter = clause(class, selection.map(|_| selected.as_str()));
+        let filter = clause(class, rendering.map(|_| selected.as_str()));
         // A marker represents an empty but successfully read catalog. Each
         // following row is fetched through the same snapshot cursor; a large
         // unrelated catalog must not become one oversized JSON value.
@@ -199,14 +223,37 @@ fn provider_version(class: &str) -> Option<&'static str> {
 mod tests {
     use super::*;
 
+    const ASKED: Providers = Providers {
+        collation: true,
+        database: true,
+    };
+
+    /// The engine checks EXECUTE when the statement starts, so a login that
+    /// may not ask must not be sent the name in any branch.
+    #[test]
+    fn a_login_that_may_not_ask_a_provider_is_not_sent_its_function() {
+        let selection = Selection::default();
+        for (collation, database) in [(true, true), (false, true), (true, false), (false, false)] {
+            let providers = Providers {
+                collation,
+                database,
+            };
+            let sql = batch(18, Some((&selection, providers))).unwrap();
+            let names = |function: &str| sql.contains(&format!("pg_catalog.{function}("));
+            assert_eq!(names("pg_collation_actual_version"), collation);
+            assert_eq!(names("pg_database_collation_actual_version"), database);
+            assert_eq!(sql.contains("'unreadable'"), !(collation && database));
+        }
+    }
+
     #[test]
     fn every_expression_property_has_an_engine_renderer_and_unknown_versions_refuse() {
         for major in [16, 18] {
             assert!(batch(major, None).is_ok());
-            assert!(batch(major, Some(&Selection::default())).is_ok());
+            assert!(batch(major, Some((&Selection::default(), ASKED))).is_ok());
         }
         assert_eq!(
-            batch(17, Some(&Selection::default())),
+            batch(17, Some((&Selection::default(), ASKED))),
             Err(Uncovered::Version)
         );
         assert_eq!(

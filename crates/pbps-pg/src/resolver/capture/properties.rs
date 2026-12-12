@@ -457,7 +457,13 @@ pub(super) fn normalize(
     let mut output = BTreeMap::new();
     if provider {
         let actual = &definitions["actual_provider_version"];
-        if !actual.is_null() && !actual.as_str().is_some_and(|value| !value.is_empty()) {
+        // A version this login may not ask for is recorded as that, never as
+        // the NULL of a provider that has none (DEC-3437.1).
+        let unreadable = *actual == serde_json::json!({"unreadable": true});
+        if !unreadable
+            && !actual.is_null()
+            && !actual.as_str().is_some_and(|value| !value.is_empty())
+        {
             return Err(Uncovered::Definition);
         }
         output.insert("actual_provider_version".into(), actual.clone());

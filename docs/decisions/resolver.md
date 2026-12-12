@@ -7756,6 +7756,17 @@ vouches for that now (DEC-1672.1).
 | `build:product_version` | version, level, update level or update reference are not known to be equal |
 | `host_platform` | the platforms are not known to be the same |
 
+**The actual collation version is optional in every read.** A server may
+revoke EXECUTE on `pg_collation_actual_version` or
+`pg_database_collation_actual_version` from PUBLIC, and the engine then refuses
+every statement naming one, a branch never taken and a statement over no rows
+included (measured on 16 and 18). The scope read asks for the version in a
+statement of its own, under a savepoint inside a transaction, and records a
+failure as unknown. The capture asks `has_function_privilege` first and records
+a version it may not ask for as unreadable, never as the NULL of a provider
+without one. For such a login a provider upgrade between plan and apply is not
+seen by this field; the recorded version is still compared.
+
 **The preload settings are not replayed either.** They leave the authorization
 context with the compared list, which moves it to `pg-auth-v3`. A role default
 naming a library the scratch lacks would stop the run's own login from logging
@@ -7783,13 +7794,17 @@ and limitations are maps, so no shape changed.
 
 **Pinned by** `versions_are_compared_by_major_alone`,
 `the_preload_settings_are_named_and_not_compared`,
-`a_different_actual_collation_version_is_a_named_limitation` and
-`an_encoding_or_locale_name_still_refuses_across_a_patch_release` (`pbps-pg`);
+`a_different_actual_collation_version_is_a_named_limitation`,
+`an_encoding_or_locale_name_still_refuses_across_a_patch_release`,
+`a_login_that_may_not_ask_a_provider_is_not_sent_its_function` and, live,
+`a_collation_version_the_login_may_not_ask_for_is_unknown_and_nothing_else_is`
+(`pbps-pg`);
 `a_different_build_of_one_major_is_a_named_limitation`,
 `another_or_unreadable_host_platform_is_a_named_limitation` and
 `another_or_unmeasured_major_is_refused_before_anything_else_is_compared`
 (`pbps-mssql`); `the_vet_goes_on_across_a_patch_release_and_stops_across_a_major`
 and, live,
-`resolver_accepts_a_scratch_without_the_targets_preloaded_libraries` and
+`resolver_accepts_a_scratch_without_the_targets_preloaded_libraries`,
 `resolver_plans_for_a_deployer_whose_preload_default_names_a_library_the_scratch_lacks`
+and `resolver_plans_for_a_deployer_who_may_not_ask_the_collation_version`
 (`pbps-cli`).
