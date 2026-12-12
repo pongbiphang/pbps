@@ -9,6 +9,7 @@
 use std::collections::{BTreeMap, BTreeSet};
 
 use pbps_model::ColumnChange;
+use pbps_model::ColumnName;
 use pbps_model::GrantChange;
 use pbps_model::IndexChange;
 use pbps_model::PartitionChange;
@@ -271,6 +272,7 @@ fn table_identities(cs: &ChangeSet) -> Vec<Option<usize>> {
 /// the index of the change it attaches to.
 pub fn plan(cs: &ChangeSet, policies: &Policies, ctx: &Context) -> Vec<(usize, Finding)> {
     let mut out = Vec::new();
+    let rebuilt = rebuilt(cs);
 
     if let Some(live) = Live::of(policies, rules::CHANGE_EXPAND_CONTRACT, ctx) {
         // Per table: the first add, and the first drop or narrowing, with
@@ -318,6 +320,14 @@ pub fn plan(cs: &ChangeSet, policies: &Policies, ctx: &Context) -> Vec<(usize, F
                     None
                 }
                 Change::Column(ColumnChange::DropColumn { column, .. }) => Some(&column.table),
+                // A rebuild that takes a column as the rowid narrows what the
+                // table holds, whether or not a part of it retypes the column.
+                Change::Table(TableChange::RebuildTable {
+                    name,
+                    before,
+                    rowid,
+                    ..
+                }) if rowid.taken(before).is_some() => Some(name),
                 // Narrowing, and tightening to NOT NULL: the rule's own words
                 // are "drop **or narrow**", and a column that stops accepting
                 // NULL accepts less than it did — `intrinsic_risks` calls it
@@ -418,7 +428,40 @@ pub fn plan(cs: &ChangeSet, policies: &Policies, ctx: &Context) -> Vec<(usize, F
     }
 
     if let Some(live) = Live::of(policies, rules::CHANGE_NARROWING_ON_DATA, ctx) {
+        // The columns whose own retype is noted: their rebuild is not noted
+        // for them again.
+        let retyped: BTreeSet<(&TableName, &ColumnName)> = cs
+            .changes
+            .iter()
+            .filter(|p| p.risks.contains(&RiskClass::Narrowing))
+            .filter_map(|p| {
+                if let Change::Column(ColumnChange::AlterColumnType { column, .. }) = &p.change {
+                    Some((&column.table, &column.name))
+                } else {
+                    None
+                }
+            })
+            .collect();
         for (i, p) in cs.changes.iter().enumerate() {
+            if let Change::Table(TableChange::RebuildTable {
+                name,
+                before,
+                rowid,
+                ..
+            }) = &p.change
+                && let Some(column) = rowid.taken(before)
+                && !retyped.contains(&(name, column))
+            {
+                let message = format!(
+                    "{name}.{column}: becomes the rowid of its table, which depends on what is \
+                     already stored: the table rebuild replaces each row's rowid with the \
+                     column's value, and refuses a NULL or a value that is no integer",
+                    name = name.shown(),
+                    column = column.shown(),
+                );
+                let subject = name.raw().to_string();
+                out.extend(live.finding(Some(&subject), message).map(|f| (i, f)));
+            }
             if let Change::Column(ColumnChange::AlterColumnType {
                 column,
                 from,
@@ -456,7 +499,7 @@ pub fn plan(cs: &ChangeSet, policies: &Policies, ctx: &Context) -> Vec<(usize, F
                         from = from.shown(),
                         to = to.shown(),
                     )
-                } else if rebuilt(cs, &column.table) {
+                } else if rebuilt.contains(&column.table) {
                     // No probe asks: the copy takes every value.
                     format!(
                         "{column}: {from} -> {to} depends on what is already stored; the \
@@ -606,11 +649,18 @@ pub fn parse_window(s: &str) -> Result<Window, String> {
     })
 }
 
-/// Whether the plan writes `table` by a rebuild.
-fn rebuilt(cs: &ChangeSet, table: &TableName) -> bool {
-    cs.changes.iter().any(|p| {
-        matches!(&p.change, Change::Table(TableChange::RebuildTable { name, .. }) if name == table)
-    })
+/// The tables the plan rebuilds.
+fn rebuilt(cs: &ChangeSet) -> BTreeSet<&TableName> {
+    cs.changes
+        .iter()
+        .filter_map(|p| {
+            if let Change::Table(TableChange::RebuildTable { name, .. }) = &p.change {
+                Some(name)
+            } else {
+                None
+            }
+        })
+        .collect()
 }
 
 #[cfg(test)]
@@ -1253,6 +1303,7 @@ mod tests {
         retype.risks.insert(RiskClass::Narrowing);
         let said = |name: TableName| {
             let head = PlannedChange::new(Change::Table(TableChange::RebuildTable {
+                rowid: Default::default(),
                 uid: "t_aaaaaa".parse().unwrap(),
                 name,
                 before: Box::default(),
@@ -1277,6 +1328,78 @@ mod tests {
         assert!(!rebuilt.contains("pre-flight"), "{rebuilt}");
         let other = said("dbo.other".parse().unwrap());
         assert!(other.contains("pre-flight probe"), "{other}");
+    }
+
+    /// A column that becomes the rowid narrows its table with no retype to say
+    /// so, and both rules read it from the rebuild; where the column's own
+    /// retype is noted the rebuild adds nothing. Negative: a key that stays.
+    #[test]
+    fn a_column_a_rebuild_takes_as_the_rowid_is_narrowed_once() {
+        let column = table().column("n");
+        let head = |before: Option<&ColumnName>, after: Option<&ColumnName>| {
+            let mut was = pbps_model::Table::default();
+            was.columns
+                .insert(column.name.clone(), Column::new("integer".parse().unwrap()));
+            PlannedChange::new(Change::Table(TableChange::RebuildTable {
+                uid: "t_aaaaaa".parse().unwrap(),
+                name: table(),
+                before: Box::new(was),
+                after: Box::default(),
+                layout: Box::default(),
+                statistics: false,
+                max_rows: 1,
+                rowid: pbps_model::RowidColumns {
+                    before: before.cloned(),
+                    after: after.cloned(),
+                },
+            }))
+        };
+        let found = |changes: Vec<PlannedChange>, rule: &str| {
+            plan(&cs(changes), &Policies::default(), &ctx())
+                .into_iter()
+                .filter(|(_, f)| f.id == rule)
+                .map(|(at, f)| (at, f.message))
+                .collect::<Vec<_>>()
+        };
+        let taken = head(None, Some(&column.name));
+        let narrowed = found(vec![taken.clone()], "change.narrowing-on-data");
+        assert_eq!(narrowed.len(), 1, "{narrowed:?}");
+        assert!(narrowed[0].1.contains("becomes the rowid"), "{narrowed:?}");
+
+        let mut retype = PlannedChange::new(Change::Column(ColumnChange::AlterColumnType {
+            uid: "c_aaaaaa".parse().unwrap(),
+            column: column.clone(),
+            from: "text".parse().unwrap(),
+            to: "integer".parse().unwrap(),
+            from_nullable: true,
+            to_nullable: true,
+            from_collation: None,
+            to_collation: None,
+            through_external_partitions: false,
+            using: None,
+        }));
+        retype.risks.insert(RiskClass::Narrowing);
+        let both = found(vec![taken.clone(), retype], "change.narrowing-on-data");
+        assert_eq!(both.len(), 1, "{both:?}");
+        assert_eq!(both[0].0, 1, "on the retype: {both:?}");
+
+        let added = PlannedChange::new(Change::Column(ColumnChange::AddColumn {
+            uid: "c_bbbbbb".parse().unwrap(),
+            table: table(),
+            name: "extra".into(),
+            column: Box::new(Column::new("text".parse().unwrap())),
+        }));
+        assert_eq!(
+            found(vec![added.clone(), taken], "change.expand-contract").len(),
+            1
+        );
+        for kept in [
+            head(Some(&column.name), Some(&column.name)),
+            head(Some(&column.name), None),
+        ] {
+            assert!(found(vec![kept.clone()], "change.narrowing-on-data").is_empty());
+            assert!(found(vec![added.clone(), kept], "change.expand-contract").is_empty());
+        }
     }
 
     #[test]

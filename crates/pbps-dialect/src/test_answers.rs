@@ -329,9 +329,9 @@ macro_rules! answers_of {
             $crate::Dialect::needs_table_rebuild(&$b, change)
         }
     };
-    (@one $b:expr, rebuild_risks) => {
-        fn rebuild_risks(&self, before: &$crate::__t::Table, after: &$crate::__t::Table) -> ::std::collections::BTreeSet<$crate::__t::RiskClass> {
-            $crate::Dialect::rebuild_risks(&$b, before, after)
+    (@one $b:expr, rowid_column) => {
+        fn rowid_column<'t>(&self, table: &'t $crate::__t::Table) -> ::std::option::Option<&'t $crate::__t::model::ColumnName> {
+            $crate::Dialect::rowid_column(&$b, table)
         }
     };
     (@one $b:expr, rebuild_performs) => {
@@ -531,7 +531,7 @@ mod tests {
         alters_modules_in_place,
         rebuilds_tables,
         needs_table_rebuild,
-        rebuild_risks,
+        rowid_column,
         rebuild_performs,
         rebuild_heads,
         table_rebuild_refusal,

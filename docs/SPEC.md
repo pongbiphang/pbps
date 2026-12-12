@@ -3511,9 +3511,17 @@ each with its own risk classes, beside the step's `table-rebuild`. A column
 rename stays a statement of its own before it.
 
 The copy converts values by SQLite's type affinity and checks none, which the
-plan line says. A column that becomes the rowid under another type is gated as
-`narrowing`; a change of length alone moves no value, since SQLite enforces
+plan line says. A change of length alone moves no value, since SQLite enforces
 none.
+
+A column is the table's rowid when it alone is the primary key and its type is
+`integer`, so a retype, a respelling such as `integer(5)` to `integer`, or a
+change of the key alone can make it one. Each replaces every row's rowid with
+the column's value and refuses a row where that is NULL or no integer, so it is
+gated as `narrowing` on the rebuild and by `change.narrowing-on-data`, and the
+rebuild's line says so (DEC-2950.35). A column that stops being the rowid keeps
+its values and the rows their rowids; it no longer numbers a new row, which the
+line says too.
 
 The plan is refused by name, and nothing is written:
 

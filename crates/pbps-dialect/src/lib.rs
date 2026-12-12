@@ -2949,9 +2949,6 @@ pub trait Dialect {
     /// checked against this same answer so artifact validation cannot disagree.
     fn change_risks(&self, change: &Change) -> std::collections::BTreeSet<RiskClass> {
         let mut risks = change.intrinsic_risks_with(self.lexicon().identifier_continues);
-        if let Change::Table(pbps_model::TableChange::RebuildTable { before, after, .. }) = change {
-            risks.extend(self.rebuild_risks(before, after));
-        }
         if let Change::Partition(PartitionChange::CopyTableRows(copy)) = change {
             for column in &copy.columns {
                 if let Some(source) = &column.source {
@@ -3817,11 +3814,12 @@ pub trait Dialect {
         false
     }
 
-    /// What a table rebuild that makes `after` of `before` risks beyond the
-    /// rewrite itself, which only the two shapes together say: a part of it
-    /// carries what its own change risks. Nothing, the default.
-    fn rebuild_risks(&self, _before: &Table, _after: &Table) -> BTreeSet<RiskClass> {
-        BTreeSet::new()
+    /// The column of `table` that is its rowid, where the engine has such a
+    /// thing: the number each row is stored under. The differ asks it of both
+    /// sides of a table rebuild ([`pbps_model::RowidColumns`]). `None`, the
+    /// default.
+    fn rowid_column<'t>(&self, _table: &'t Table) -> Option<&'t pbps_model::ColumnName> {
+        None
     }
 
     /// Whether a rebuild of its table performs `change`, as a part of it that

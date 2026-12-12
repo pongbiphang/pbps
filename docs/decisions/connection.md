@@ -3480,8 +3480,10 @@ reading of the catalog; a second diff to learn them first was rejected.
 After the comparison, a table where `Dialect::needs_table_rebuild` names a change
 and which has facts gets one `RebuildTable`. `before` is the base as the plan's
 column renames leave it, since those stay statements before the rebuild;
-`after` is the declaration. Both carry the types in the spelling the changes use,
-and an unnamed declared primary key takes the stored name. A rename onto the name
+`after` is the declaration. Both carry the types in the engine's one spelling,
+and an unnamed declared primary key takes the stored name. A part carries what
+its change was made from, an added column's type as declared, so the emitter
+compares the replayed parts and `after` in that spelling on both sides. A rename onto the name
 of a column the same rebuild drops is refused: the drop runs after the rename.
 
 The parts are gathered behind their head after the sort, not by sort keys of
@@ -3512,10 +3514,29 @@ stands. A primary key changes only by a rebuild, which writes the declared one,
 so a column of a key the plan changes is not held by it.
 
 A retype's risk is its types' (`Dialect::type_change_risk`), and its plan line says the
-copy converts by affinity, unchecked. A column that becomes the rowid under
-another type is `Narrowing` on the rebuild (`Dialect::rebuild_risks`), which has
-the key the type pair does not; the same pair elsewhere risks nothing.
+copy converts by affinity, unchecked. What a column that becomes the rowid risks
+is DEC-2950.35.
 
 The refusals named by DEC-2950.29 are reworded: outside a rebuild the emitter
 says it is planned only against a database, and the drop check that the plan
 holds none.
+
+<a id="dec-2950-35"></a>
+
+**DEC-2950.35. Which column is the rowid is stated on the rebuild once, and read from there (#2950).**
+A column is the rowid by its type and its key together. Judging it from a
+retype's two types missed a change of the key alone, and called a respelling
+into the rowid harmless. So the differ asks the engine for the rowid column of
+`before` and of `after` (`Dialect::rowid_column`) and records both on the head
+(`RebuildTable::rowid`). The risk gate, `change.narrowing-on-data`,
+`change.expand-contract` and the plan's lines read it. The emitter refuses a
+head whose statement is not what its two tables make, so that a plan cannot
+drop the gate by saying otherwise.
+
+Measured on the bundled library: a column that becomes the rowid, however it
+does, gives each row the column's value as its rowid; a NULL there would be
+numbered, which the precheck refuses, and a value that is no integer fails the
+copy. That is `Narrowing` on the rebuild. A column that stops being the rowid
+keeps its values, and the rows their rowids; only a later insert is no longer
+numbered, which is said and not gated. `change.narrowing-on-data` notes the
+column once: on its retype where that is itself narrowing, else on the rebuild.

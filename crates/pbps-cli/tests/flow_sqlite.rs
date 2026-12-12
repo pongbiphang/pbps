@@ -1595,6 +1595,128 @@ fn a_key_column_is_dropped_with_its_key_by_a_table_rebuild() {
     );
 }
 
+/// A connected plan that declares an added column under an alias of its type
+/// rebuilds the table and applies.
+#[test]
+fn a_column_added_under_another_spelling_is_applied_by_the_rebuild() {
+    let p = starter_with_rows("rebuild-spelling");
+    p.write_schema(
+        "main.items.yml",
+        &ITEMS_TABLE.replace(
+            "    nullable: false\nprimary_key:",
+            "    nullable: false\n    default: \"'z'\"\n  note:\n    \
+             type: character varying(10)\nprimary_key:",
+        ),
+    );
+    assert_eq!(code(&p.pbps(&["plan"])), 0);
+    let (plan, said) = planned(&p, "spelling.plan.json", &[]);
+    assert!(said.contains("rebuild table main.items"), "{said}");
+    applies_and_settles(&p, &plan, "table-rebuild");
+    assert_eq!(
+        names(
+            &p.db,
+            "SELECT type FROM pragma_table_info('items') WHERE name = 'note'"
+        ),
+        ["varchar(10)"]
+    );
+}
+
+/// `change.narrowing-on-data` set to `error` stops each way a column becomes the
+/// rowid, a retype or not, and the rebuild's line says which. Negative: giving
+/// the rowid up is planned under the same rule.
+#[test]
+fn the_narrowing_rule_stops_every_way_a_column_becomes_the_rowid() {
+    let table = |ty: &str, key: &str| {
+        let key = if key.is_empty() {
+            String::new()
+        } else {
+            format!("primary_key: [{key}]\n")
+        };
+        format!(
+            "table: main.t\ncolumns:\n  k: {{type: {ty}, nullable: false}}\n  \
+             j: {{type: integer, nullable: false}}\n{key}"
+        )
+    };
+    let takes =
+        |c: &str| format!("{c} becomes the rowid, so each row's rowid is replaced by its value");
+    let gives = |c: &str| format!("{c} stops being the rowid, so it no longer numbers a new row");
+    for (tag, was, now, lines, stopped) in [
+        (
+            "retype",
+            ("int", "k"),
+            ("integer", "k"),
+            vec![takes("k")],
+            true,
+        ),
+        (
+            "spelling",
+            ("integer(5)", "k"),
+            ("integer", "k"),
+            vec![takes("k")],
+            true,
+        ),
+        (
+            "key",
+            ("integer", ""),
+            ("integer", "k"),
+            vec![takes("k")],
+            true,
+        ),
+        (
+            "moved",
+            ("integer", "k"),
+            ("integer", "j"),
+            vec![takes("j"), gives("k")],
+            true,
+        ),
+        (
+            "out",
+            ("integer", "k"),
+            ("int", "k"),
+            vec![gives("k")],
+            false,
+        ),
+        (
+            "unkeyed",
+            ("integer", "k"),
+            ("integer", ""),
+            vec![gives("k")],
+            false,
+        ),
+    ] {
+        let p = SqliteProject::new(&format!("rowid-{tag}"));
+        p.write_schema("main.t.yml", &table(was.0, was.1));
+        assert_eq!(code(&p.pbps(&["plan"])), 0);
+        let boot = p.pbps(&["bootstrap", "--db", p.db_str(), "--create"]);
+        assert_eq!(code(&boot), 0, "{}", stderr(&boot));
+        exec_sqlite(&p.db, "INSERT INTO t VALUES (50, 3)");
+        p.write_schema("main.t.yml", &table(now.0, now.1));
+        let (_, said) = planned(&p, "noted.plan.json", &[]);
+        for line in &lines {
+            assert!(said.contains(line), "{tag}: {said}");
+        }
+        assert_eq!(
+            said.contains("[narrowing, table-rebuild]"),
+            stopped,
+            "{tag}: {said}"
+        );
+        assert!(
+            !(stopped && said.contains("no stored value changes")),
+            "{tag}: {said}"
+        );
+        std::fs::write(
+            p.root.join("pbps.yml"),
+            "dialect: sqlite\npolicies:\n  rules:\n    change.narrowing-on-data: error\n",
+        )
+        .unwrap();
+        let file = p.dir.join("ruled.plan.json");
+        let out = p.pbps(&["plan", "--db", p.db_str(), "--out", file.to_str().unwrap()]);
+        let said = format!("{}\n{}", stdout(&out), stderr(&out));
+        assert_eq!(code(&out) != 0, stopped, "{tag}: {said}");
+        assert_eq!(!file.exists(), stopped, "{tag}: {said}");
+    }
+}
+
 const CHILD_OF_ITEMS: &str = "\
 table: main.child
 columns:
@@ -1752,6 +1874,16 @@ const ITEM_ROWS: [&str; 2] = [
 ];
 
 /// What `pbps` reads of the table `table` of the file.
+/// The rowid columns a rebuild head states, asked as the differ asks them.
+fn rowid_of(before: &pbps_model::Table, after: &pbps_model::Table) -> pbps_model::RowidColumns {
+    use pbps_dialect::Dialect as _;
+    let dialect = pbps_sqlite::dialect::Sqlite::default();
+    pbps_model::RowidColumns {
+        before: dialect.rowid_column(before).cloned(),
+        after: dialect.rowid_column(after).cloned(),
+    }
+}
+
 fn read_table(db: &Path, table: &str) -> pbps_model::Table {
     let mut file =
         pbps_db::sqlite::Connection::open(db, pbps_db::sqlite::OpenMode::ExistingOnly).unwrap();
@@ -2049,6 +2181,7 @@ impl HandRebuild {
         let held = read_table(&self.p.db, table);
         let baseline = read_baseline(&self.p.db, table);
         pbps_model::Change::Table(pbps_model::TableChange::RebuildTable {
+            rowid: rowid_of(&held, &held),
             uid: uid_of(&self.plan, &name),
             name,
             before: Box::new(held.clone()),
@@ -2103,6 +2236,7 @@ impl HandRebuild {
     fn saved(&self) -> PathBuf {
         let mut plan = self.plan.clone();
         let rebuild = pbps_model::Change::Table(pbps_model::TableChange::RebuildTable {
+            rowid: rowid_of(&self.before, &self.after),
             uid: self.uid.clone(),
             name: self.name.clone(),
             before: Box::new(self.before.clone()),
@@ -2328,6 +2462,7 @@ fn a_staged_rebuild_is_refused_before_anything_runs() {
     staged.mode = pbps_model::PlanMode::Staged;
     staged.changes.changes = vec![pbps_model::PlannedChange::new(pbps_model::Change::Table(
         pbps_model::TableChange::RebuildTable {
+            rowid: rowid_of(&r.before, &r.before),
             uid: r.uid.clone(),
             name: r.name.clone(),
             before: Box::new(r.before.clone()),

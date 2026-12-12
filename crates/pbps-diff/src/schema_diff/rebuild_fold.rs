@@ -13,31 +13,37 @@
 //! an offline plan writes no rebuild.
 
 use super::*;
-use pbps_model::{Column, DEFAULT_REBUILD_MAX_ROWS};
+use pbps_model::{Column, DEFAULT_REBUILD_MAX_ROWS, RowidColumns};
 
 /// Adds the head of each rebuild the changes ask for. The parts stay where they
-/// are; [`gather`] moves them behind it once the plan is sorted.
+/// are; [`gather`] moves them behind it once the plan is sorted. `identity` is
+/// the differ's own index of the declarations' identities.
 pub(super) fn add_heads(
     base: Side<'_>,
     declared: Side<'_>,
+    identity: &pbps_model::IdsIndex<'_>,
     renames: &Renames,
     dialect: &(impl Dialect + ?Sized),
     hints: &Hints,
     changes: &mut Vec<Change>,
-    errs: &mut Vec<DiffError>,
-) {
-    let asked: Vec<_> = wanted(base, declared, dialect, changes.iter())
-        .into_iter()
-        .map(|(name, asked)| (name, asked.uid, asked.base_name))
+) -> Vec<DiffError> {
+    let mut errs = Vec::new();
+    let asked: Vec<_> = asked(dialect, changes.iter())
+        .into_keys()
+        .cloned()
         .collect();
-    for (name, uid, base_name) in asked {
+    for name in asked {
+        let Some((uid, base_name)) = standing(base, identity, &name) else {
+            continue;
+        };
         let (Some(facts), Some(stood), Some(declares)) = (
-            hints.rebuilds.get(&uid),
-            base.schema.tables.get(&base_name),
+            hints.rebuilds.get(uid),
+            base.schema.tables.get(base_name),
             declared.schema.tables.get(&name),
         ) else {
             continue;
         };
+        let (uid, base_name) = (uid.clone(), base_name.clone());
         let before = match as_renamed(stood, &base_name, renames) {
             Ok(before) => before,
             Err(column) => {
@@ -51,6 +57,10 @@ pub(super) fn add_heads(
         let before = comparable(before, dialect);
         let mut after = comparable(declares.clone(), dialect);
         keep_key_name(&before, &mut after);
+        let rowid = RowidColumns {
+            before: dialect.rowid_column(&before).cloned(),
+            after: dialect.rowid_column(&after).cloned(),
+        };
         changes.push(Change::Table(TableChange::RebuildTable {
             uid,
             name,
@@ -59,48 +69,39 @@ pub(super) fn add_heads(
             layout: Box::new(facts.layout.clone()),
             statistics: facts.statistics,
             max_rows: DEFAULT_REBUILD_MAX_ROWS,
+            rowid,
         }));
     }
+    errs
 }
 
-/// A table of the base that a change asks a rebuild of.
-struct Asked<'c> {
-    uid: Uid,
-    base_name: TableName,
-    /// The first change that asks.
-    change: &'c Change,
-}
-
-/// The tables `changes` ask a rebuild of, by the name the declarations give
-/// each.
-fn wanted<'c>(
-    base: Side<'_>,
-    declared: Side<'_>,
+/// The tables `changes` hold a change of that the dialect has no statement for,
+/// each with the first such change. Nothing of the schema is read for it.
+fn asked<'c>(
     dialect: &(impl Dialect + ?Sized),
     changes: impl Iterator<Item = &'c Change>,
-) -> BTreeMap<TableName, Asked<'c>> {
-    let identity = declared.ids.index();
-    let mut wanted = BTreeMap::new();
+) -> BTreeMap<&'c TableName, &'c Change> {
+    let mut asked = BTreeMap::new();
     for change in changes {
-        if !dialect.needs_table_rebuild(change) {
-            continue;
-        }
-        let Some(table) = change.table() else {
-            continue;
-        };
-        // A table the plan creates has no identity in the base: what is asked
-        // of it is written inside its `CREATE`.
-        if let Some(uid) = identity.table_uid(table)
-            && let Some(base_name) = base.ids.tables.get(uid)
+        if dialect.needs_table_rebuild(change)
+            && let Some(table) = change.table()
         {
-            wanted.entry(table.clone()).or_insert_with(|| Asked {
-                uid: uid.clone(),
-                base_name: base_name.clone(),
-                change,
-            });
+            asked.entry(table).or_insert(change);
         }
     }
-    wanted
+    asked
+}
+
+/// The identity of the declared table `name` and the name it has in the base. A
+/// table the plan creates has none there: what is asked of it is written inside
+/// its `CREATE`.
+fn standing<'a>(
+    base: Side<'a>,
+    identity: &pbps_model::IdsIndex<'a>,
+    name: &TableName,
+) -> Option<(&'a Uid, &'a TableName)> {
+    let uid = identity.table_uid(name)?;
+    Some((uid, base.ids.tables.get(uid)?))
 }
 
 /// The tables whose changes need a rebuild that `planned` does not hold, each
@@ -112,15 +113,22 @@ pub fn unplanned_rebuilds(
     dialect: &(impl Dialect + ?Sized),
     planned: &[PlannedChange],
 ) -> Vec<(TableName, String)> {
-    let mut asked = wanted(base, declared, dialect, planned.iter().map(|p| &p.change));
+    let mut asked = asked(dialect, planned.iter().map(|p| &p.change));
     for p in planned {
         if let Some((_, name)) = head(&p.change) {
             asked.remove(name);
         }
     }
+    // Indexing the identities costs what the schema holds, so it is done only
+    // where something asks.
+    if asked.is_empty() {
+        return Vec::new();
+    }
+    let identity = declared.ids.index();
     asked
         .into_iter()
-        .map(|(table, asked)| (table, change_in_words(asked.change)))
+        .filter(|(table, _)| standing(base, &identity, table).is_some())
+        .map(|(table, change)| (table.clone(), change_in_words(change)))
         .collect()
 }
 

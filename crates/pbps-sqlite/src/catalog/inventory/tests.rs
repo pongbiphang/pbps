@@ -2049,6 +2049,7 @@ fn drop_blockers_refuses_rebuild_changes_absent_targets_and_unreadable_or_missin
 /// shape from it.
 fn rebuild_of(table: &str) -> Change {
     Change::Table(TableChange::RebuildTable {
+        rowid: Default::default(),
         uid: uid(UidKind::Table, &format!("main.{table}")),
         name: TableName::new("main", table),
         before: Box::default(),

@@ -816,15 +816,15 @@ pub(crate) fn diff_partial_rebuilding(
         changes.extend(comments);
     }
     crate::order::drop_parameter_changes_of_rebuilt_indexes(&mut changes, |c| c);
-    rebuild_fold::add_heads(
+    errs.extend(rebuild_fold::add_heads(
         base,
         declared,
+        &index.declared,
         &renames,
         dialect,
         hints,
         &mut changes,
-        &mut errs,
-    );
+    ));
     let mut planned: Vec<PlannedChange> = changes.into_iter().map(PlannedChange::new).collect();
     for p in &mut planned {
         // Attached here, not looked up at emit time: the plan file is the

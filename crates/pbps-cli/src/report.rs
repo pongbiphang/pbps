@@ -1432,12 +1432,22 @@ fn performed<'a>(
         .into_iter()
         .zip(&cs.changes)
         .map(|(head, p)| {
-            head?;
-            let Change::Column(ColumnChange::AlterColumnType { from, to, .. }) = &p.change else {
+            let head = &cs.changes.get(head?)?.change;
+            let Change::Column(ColumnChange::AlterColumnType {
+                column, from, to, ..
+            }) = &p.change
+            else {
                 return Some("  (done by the rebuild above)");
             };
+            // A column that becomes the rowid moves every row's, whatever its
+            // own type does; the rebuild's line says so.
+            let taken = matches!(
+                head,
+                Change::Table(TableChange::RebuildTable { before, rowid, .. })
+                    if rowid.taken(before) == Some(&column.name)
+            );
             Some(match dialect.type_change_risk(from, to) {
-                pbps_dialect::TypeChangeRisk::Safe if from.base == to.base => {
+                pbps_dialect::TypeChangeRisk::Safe if from.base == to.base && !taken => {
                     "  (done by the rebuild above; no stored value changes: SQLite enforces no \
                      length)"
                 }
@@ -2362,18 +2372,37 @@ fn describe_step(c: &Change, revalidate: pbps_model::Revalidate) -> String {
         ),
         Change::Table(TableChange::RebuildTable {
             name,
+            before,
+            after,
             statistics,
             max_rows,
+            rowid,
             ..
-        }) => format!(
-            "~ rebuild table {name} (every row is copied, at most {max_rows} rows are allowed{again})",
-            name = name.shown(),
-            again = if *statistics {
-                ", and ANALYZE reads the table again for its statistics"
-            } else {
-                ""
+        }) => {
+            let mut line = format!(
+                "~ rebuild table {name} (every row is copied, at most {max_rows} rows are \
+                 allowed{again})",
+                name = name.shown(),
+                again = if *statistics {
+                    ", and ANALYZE reads the table again for its statistics"
+                } else {
+                    ""
+                }
+            );
+            if let Some(column) = rowid.taken(before) {
+                line.push_str(&format!(
+                    "; {} becomes the rowid, so each row's rowid is replaced by its value",
+                    column.shown()
+                ));
             }
-        ),
+            if let Some(column) = rowid.given_up(after) {
+                line.push_str(&format!(
+                    "; {} stops being the rowid, so it no longer numbers a new row",
+                    column.shown()
+                ));
+            }
+            line
+        }
         Change::Column(ColumnChange::AddColumn { name, column, .. }) => {
             format!(
                 "+ add column {name} {}",
@@ -2988,6 +3017,7 @@ mod tests {
             }))
         };
         let head = PlannedChange::new(Change::Table(TableChange::RebuildTable {
+            rowid: Default::default(),
             uid: "t_aaaaaa".parse().unwrap(),
             name: table.clone(),
             before: Box::default(),

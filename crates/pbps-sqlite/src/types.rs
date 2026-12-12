@@ -503,7 +503,7 @@ pub fn strict_allows(ty: &ColumnType) -> bool {
 ///   `Safe`, since SQLite enforces none.
 /// - **Into** the rowid alias (`int` to `integer`): the storage rule below.
 ///   Only the key says whether the column becomes the rowid, so the rebuild
-///   carries that risk (`Dialect::rebuild_risks`).
+///   carries that risk (`pbps_model::RowidColumns`).
 /// - **Out of** the alias (`integer` to `int`, `numeric` or `integer(5)`): the
 ///   ordinary storage rule below. An `integer primary key` holds no NULL and
 ///   keeps every value under any other name (measured, rebuilt by hand into

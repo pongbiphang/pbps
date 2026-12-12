@@ -342,6 +342,7 @@ mod table_rebuild_tests {
         );
         let rebuild = pbps_model::PlannedChange::new(pbps_model::Change::Table(
             pbps_model::TableChange::RebuildTable {
+                rowid: Default::default(),
                 uid: "t_000001".parse().expect("a uid"),
                 name: pbps_model::TableName::new("main", "t"),
                 before: Box::new(table.clone()),

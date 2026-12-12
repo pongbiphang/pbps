@@ -1407,7 +1407,44 @@ pub enum TableChange {
         /// bound is the plan's own, under its checksum, and `DEFAULT_REBUILD_MAX_ROWS`
         /// unless the project says otherwise. No default, as the two above.
         max_rows: u64,
+        /// The column that is the table's rowid on each side, asked of the
+        /// engine once, when the rebuild is planned. What moving it does to the
+        /// rows is read from here by the risk gate, the plan rules and the
+        /// plan's lines, so that none of them judges it from a column's types.
+        rowid: RowidColumns,
     },
+}
+
+/// The column that is a rebuilt table's rowid before the rebuild and after it,
+/// where one is. A column is that by its type and its key together, so a
+/// change of either alone can move it.
+#[derive(
+    Debug, Clone, Default, PartialEq, Eq, serde::Serialize, serde::Deserialize, JsonSchema,
+)]
+#[serde(deny_unknown_fields)]
+pub struct RowidColumns {
+    /// Under the name the rebuild finds it by, after the plan's renames.
+    pub before: Option<ColumnName>,
+    pub after: Option<ColumnName>,
+}
+
+impl RowidColumns {
+    /// The column of `before` that becomes the rowid: each row's rowid is
+    /// replaced by the value it holds. Not a column the plan adds, which holds
+    /// none yet.
+    pub fn taken<'a>(&'a self, before: &Table) -> Option<&'a ColumnName> {
+        self.after.as_ref().filter(|column| {
+            self.before.as_ref() != Some(*column) && before.columns.contains_key(*column)
+        })
+    }
+
+    /// The column that stops being the rowid and stays: its values and the
+    /// rows' rowids are kept, and a new row is no longer numbered by it.
+    pub fn given_up<'a>(&'a self, after: &Table) -> Option<&'a ColumnName> {
+        self.before.as_ref().filter(|column| {
+            self.after.as_ref() != Some(*column) && after.columns.contains_key(*column)
+        })
+    }
 }
 
 /// The rows a table rebuild may copy when nothing says otherwise: the
@@ -3480,10 +3517,15 @@ Change::Partition(PartitionChange::CopyTableRows(_)) | Change::Partition(Partiti
             Change::TypeValue(TypeValueChange::EnumRebuild { .. }) => {
                 r.insert(RiskClass::TypeRebuild);
             }
-            // The rewrite alone. What the rewrite does to columns and
-            // constraints is classed on the parts that follow it.
-            Change::Table(TableChange::RebuildTable { .. }) => {
+            // The rewrite, and what only the two shapes together say: a column
+            // that becomes the rowid replaces every row's, refusing a NULL or
+            // a value that is no integer. What the rewrite does to columns and
+            // constraints otherwise is classed on the parts that follow it.
+            Change::Table(TableChange::RebuildTable { before, rowid, .. }) => {
                 r.insert(RiskClass::TableRebuild);
+                if rowid.taken(before).is_some() {
+                    r.insert(RiskClass::Narrowing);
+                }
             }
             // An alteration carries the class only when the catalog could not show what stands
             // behind a function body or a dictionary it cannot read (DEC-2728.3); what the
@@ -4980,6 +5022,7 @@ mod tests {
     fn a_table_rebuild_is_gated_and_leaves_its_parts_their_own_classes() {
         let table = TableName::new("main", "t");
         let rebuild = Change::Table(TableChange::RebuildTable {
+            rowid: Default::default(),
             uid: "t_aaaaaa".parse().unwrap(),
             name: table.clone(),
             before: Box::default(),

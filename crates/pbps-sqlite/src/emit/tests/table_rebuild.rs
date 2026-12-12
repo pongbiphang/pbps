@@ -62,6 +62,10 @@ fn rebuild_of(
     statistics: bool,
 ) -> PlannedChange {
     PlannedChange::new(Change::Table(TableChange::RebuildTable {
+        rowid: pbps_model::RowidColumns {
+            before: table_rebuild::alias(before).cloned(),
+            after: table_rebuild::alias(after).cloned(),
+        },
         uid: uid(UidKind::Table, table),
         name: tn(table),
         before: Box::new(before.clone()),
@@ -1692,4 +1696,48 @@ fn the_tables_created_are_collected_once_and_answer_as_the_scan_does() {
             crate::emit::need::written_inside_create(&plan, &planned.change)
         );
     }
+}
+
+/// The plan's statement of which column is the rowid is what gates the risk of
+/// moving it, so a head whose statement its two tables do not make is refused.
+#[test]
+fn a_rebuild_that_misstates_the_rowid_is_not_written() {
+    let before = table(&[("a", col("integer"))]);
+    let mut after = before.clone();
+    after.primary_key = Some(PrimaryKey {
+        name: None,
+        columns: vec!["a".into()],
+        storage_parameters: Default::default(),
+        filegroup: None,
+    });
+    let set = PlannedChange::new(Change::Constraint(ConstraintChange::SetPrimaryKey {
+        table: tn("t"),
+        from: None,
+        to: after.primary_key.clone(),
+        nonclustered: false,
+    }));
+    let mut plan = vec![rebuild(&before, &after), set];
+    emitted(&plan).expect("as the tables make it");
+    let Change::Table(TableChange::RebuildTable { rowid, .. }) = &mut plan[0].change else {
+        panic!("a rebuild");
+    };
+    *rowid = Default::default();
+    let said = refused(&plan);
+    assert!(
+        said.contains("does not say which column is the rowid"),
+        "{said}"
+    );
+}
+
+/// A part's type is taken in the engine's spelling, as the head's are, and a
+/// part of another type is still a difference.
+#[test]
+fn a_part_that_spells_a_type_another_way_is_taken_and_another_type_is_not() {
+    let before = table(&[("a", col("integer"))]);
+    let mut after = before.clone();
+    after.columns.insert("c".into(), col("varchar(10)"));
+    let plan = |spelled: &str| [rebuild(&before, &after), add_column("c", col(spelled))];
+    emitted(&plan("character varying(10)")).expect("one type");
+    let said = refused(&plan("character varying(20)"));
+    assert!(said.contains("do not make the whole difference"), "{said}");
 }

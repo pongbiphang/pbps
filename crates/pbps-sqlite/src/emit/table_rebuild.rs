@@ -306,11 +306,19 @@ pub(crate) fn emit(changes: &[PlannedChange], head: usize) -> Sql {
         layout: stored,
         statistics,
         max_rows,
+        rowid,
     }) = &changes[head].change
     else {
         return Err(invalid("this change is not a table rebuild".to_owned()));
     };
     let shown = name.shown();
+    // The risk gate reads the plan's statement, so it is held to the tables.
+    if rowid.before.as_ref() != alias(before) || rowid.after.as_ref() != alias(after) {
+        return Err(invalid(format!(
+            "the rebuild of `{shown}`: the plan does not say which column is the rowid as the two \
+             tables make it"
+        )));
+    }
     stored
         .fits(before)
         .map_err(|why| invalid(format!("the rebuild of `{shown}`: {why}")))?;
@@ -338,7 +346,7 @@ pub(crate) fn emit(changes: &[PlannedChange], head: usize) -> Sql {
     }
     let made = replayed(before, parts(changes, head, name))
         .map_err(|why| invalid(format!("the rebuild of `{shown}`: {why}")))?;
-    if undescribed(&made) != undescribed(after) {
+    if compared(&made) != compared(after) {
         return Err(invalid(format!(
             "the rebuild of `{shown}`: the changes that follow it do not make the whole difference \
              between the table as it stands and as it is declared"
@@ -575,11 +583,18 @@ fn key_columns(table: &Table) -> Option<&[ColumnName]> {
     table.primary_key.as_ref().map(|key| &key.columns[..])
 }
 
-fn undescribed(table: &Table) -> Table {
+/// `table` as the replay compares it: without what a rebuild does not write,
+/// and every type in this engine's one spelling. The head's tables carry that
+/// spelling, while a part carries what its change was made from (an added
+/// column's is as declared), so both sides take it here, whatever the part.
+fn compared(table: &Table) -> Table {
     let mut table = table.clone();
     table.description = None;
     for column in table.columns.values_mut() {
         column.description = None;
+        if let Ok(normal) = types::normalize(&column.ty) {
+            column.ty = normal;
+        }
     }
     table
 }

@@ -352,28 +352,149 @@ fn a_rebuild_keeps_the_name_of_a_key_declared_without_one() {
     out.assert_declared();
 }
 
-/// `int` to `integer` can lose values only where the column becomes the rowid
-/// with it, and the rebuild, which has the key, says so; of any other column the
-/// same retype risks nothing.
+/// A column is the rowid by its type and its key together, so a retype, a change
+/// of spelling or a change of the key alone can make it one, and each replaces
+/// every row's rowid: the rebuild says which column, and is gated for it. Of any
+/// other column, and where one stops being the rowid, nothing is risked.
 #[test]
-fn a_column_that_becomes_the_rowid_is_gated_on_the_rebuild_and_no_other_retype_is() {
-    let narrowing = |ddl: &str| {
-        let out = applied(ddl, &[], |s| column(s, "a").ty = ty("integer"));
-        assert_eq!(out.rebuilt(), ["t"]);
-        out.plan
-            .iter()
-            .filter(|p| p.risks.contains(&pbps_model::RiskClass::Narrowing))
-            .map(|p| matches!(p.change, Change::Table(TableChange::RebuildTable { .. })))
-            .collect::<Vec<_>>()
+fn a_column_that_becomes_the_rowid_is_gated_on_the_rebuild_whatever_made_it_one() {
+    type Case = (
+        &'static str,
+        &'static str,
+        Edit,
+        Option<&'static str>,
+        Option<&'static str>,
+    );
+    let to_integer: Edit = |s| column(s, "a").ty = ty("integer");
+    let key_b: Edit = |s| {
+        t(s).primary_key.as_mut().expect("a key").columns = vec!["b".into()];
     };
-    let key = "CREATE TABLE t(a int NOT NULL, b text, PRIMARY KEY (a))";
-    assert_eq!(narrowing(key), [true], "on the rebuild, and there alone");
-    for other in [
-        "CREATE TABLE t(a int, b text)",
-        "CREATE TABLE t(a int NOT NULL, b int NOT NULL, PRIMARY KEY (a, b))",
-    ] {
-        assert_eq!(narrowing(other), Vec::<bool>::new(), "{other}");
+    let cases: [Case; 9] = [
+        (
+            "into by retype",
+            "a int NOT NULL, b text, PRIMARY KEY (a)",
+            to_integer,
+            None,
+            Some("a"),
+        ),
+        (
+            "into by spelling",
+            "a integer(5) NOT NULL, b text, PRIMARY KEY (a)",
+            to_integer,
+            None,
+            Some("a"),
+        ),
+        (
+            "into by the key alone",
+            "a integer NOT NULL, b text",
+            |s| {
+                t(s).primary_key = Some(PrimaryKey {
+                    name: None,
+                    columns: vec!["a".into()],
+                    storage_parameters: Default::default(),
+                    filegroup: None,
+                });
+            },
+            None,
+            Some("a"),
+        ),
+        (
+            "moved by the key",
+            "a integer NOT NULL, b integer NOT NULL, PRIMARY KEY (a)",
+            key_b,
+            Some("a"),
+            Some("b"),
+        ),
+        (
+            "out by retype",
+            "a integer NOT NULL, b text, PRIMARY KEY (a)",
+            |s| column(s, "a").ty = ty("int"),
+            Some("a"),
+            None,
+        ),
+        (
+            "out by spelling",
+            "a integer NOT NULL, b text, PRIMARY KEY (a)",
+            |s| column(s, "a").ty = ty("integer(5)"),
+            Some("a"),
+            None,
+        ),
+        (
+            "out by the key alone",
+            "a integer NOT NULL, b text, PRIMARY KEY (a)",
+            |s| t(s).primary_key = None,
+            Some("a"),
+            None,
+        ),
+        (
+            "a retype of no key",
+            "a int, b text",
+            to_integer,
+            None,
+            None,
+        ),
+        (
+            "a retype in a key of two",
+            "a int NOT NULL, b int NOT NULL, PRIMARY KEY (a, b)",
+            to_integer,
+            None,
+            None,
+        ),
+    ];
+    for (what, body, edit, before, after) in cases {
+        let ddl = format!("CREATE TABLE t({body}); INSERT INTO t VALUES (50, 3), (7, 9)");
+        let mut out = applied(&ddl, &[], edit);
+        assert_eq!(out.rebuilt(), ["t"], "{what}");
+        let named = |column: &Option<ColumnName>| column.as_ref().map(|c| c.raw().to_owned());
+        let Some((head, rowid)) = out.plan.iter().find_map(|p| {
+            if let Change::Table(TableChange::RebuildTable { rowid, .. }) = &p.change {
+                Some((p, rowid.clone()))
+            } else {
+                None
+            }
+        }) else {
+            panic!("{what}: no rebuild");
+        };
+        assert_eq!(named(&rowid.before).as_deref(), before, "{what}");
+        assert_eq!(named(&rowid.after).as_deref(), after, "{what}");
+        let gated = head.risks.contains(&pbps_model::RiskClass::Narrowing);
+        let taken = after.filter(|_| after != before);
+        assert_eq!(gated, taken.is_some(), "{what}: {:?}", head.risks);
+        assert!(
+            out.plan
+                .iter()
+                .filter(|p| !matches!(p.change, Change::Table(_)))
+                .all(|p| !p.risks.contains(&pbps_model::RiskClass::Narrowing)),
+            "{what}: a part that keeps affinity carries none"
+        );
+        // What is measured: a row is stored under the taken column's value, and
+        // under the rowid it had otherwise.
+        let stored = out.rows("SELECT rowid FROM t ORDER BY rowid");
+        let expected = match taken {
+            Some("b") => ["3", "9"],
+            Some(_) => ["7", "50"],
+            None if before.is_some() => ["7", "50"],
+            None => ["1", "2"],
+        };
+        assert_eq!(stored, expected.map(|v| vec![v.to_owned()]), "{what}");
     }
+}
+
+/// The head carries every type in the engine's one spelling and an added column
+/// carries its declared one, which the rebuild takes for the same type.
+#[test]
+fn a_column_added_under_another_spelling_is_part_of_the_rebuild() {
+    let mut out = applied(PLAIN, &[], |s| {
+        column(s, "a").value_source = ValueSource::Default("5".into());
+        t(s).columns
+            .insert("c".into(), col("character varying(10)"));
+        t(s).columns.insert("d".into(), col("double precision"));
+    });
+    assert_eq!(out.rebuilt(), ["t"]);
+    assert_eq!(
+        out.rows("SELECT type FROM pragma_table_info('t') WHERE name IN ('c', 'd')"),
+        [["varchar(10)"], ["double"]]
+    );
 }
 
 /// What a statement does is left to it, facts or not. SQLite adds and drops a

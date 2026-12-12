@@ -693,6 +693,7 @@ mod effects_of_each_kind {
             (
                 "RebuildTable",
                 Change::Table(TableChange::RebuildTable {
+                    rowid: Default::default(),
                     uid: t.clone(),
                     name: tn("t"),
                     before: Box::new(w.schema.tables[&tn("t")].clone()),
