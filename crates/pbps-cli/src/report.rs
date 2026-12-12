@@ -911,12 +911,17 @@ pub fn blocker_finding(b: &Blocker) -> crate::output::Finding {
 }
 
 /// A table or type the database has and the pull left out: said as that, never as a drop,
-/// with what the user can do (DEC-3498.2).
+/// with the one thing that unblocks the next pull (DEC-3498.2). The pull reads the database,
+/// not the declarations, so editing the declarations, recording an intent or a drop changes
+/// nothing (each measured: the same pull refuses again); only the reported condition in the
+/// database does.
+const LEFT_OUT_REMEDY: &str = "Pull reads the database, not the declarations, so editing them does not \
+     help: remove that condition in the database, then pull again";
+
 fn left_out_text(kind: &str, name: &str, why: &str) -> String {
     format!(
         "  {kind} `{name}` exists in the database and was left out of the pull: {why}. Its \
-         identity remains recorded, so pull will not publish its absence. Declare it in a form \
-         pbps takes, or change the database\n"
+         identity remains recorded, so pull will not publish its absence. {LEFT_OUT_REMEDY}\n"
     )
 }
 
@@ -4403,6 +4408,8 @@ mod tests {
         );
         assert!(finding.message.contains("app.d_bit"), "{finding:?}");
         assert!(!finding.message.contains("drop"), "{finding:?}");
+        assert!(finding.message.contains(LEFT_OUT_REMEDY), "{finding:?}");
+        assert!(!finding.message.contains("Declare it"), "{finding:?}");
         assert!(finding.remedy.is_none());
     }
 
@@ -4427,6 +4434,8 @@ mod tests {
                 finding.message.contains("exists in the database"),
                 detail.is_some()
             );
+            // The same words for a table and a type, and none for an absence.
+            assert_eq!(finding.message.contains(LEFT_OUT_REMEDY), detail.is_some());
             if let Some(detail) = detail {
                 assert!(finding.message.contains(&detail));
             }

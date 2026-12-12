@@ -2301,8 +2301,15 @@ was not this PR's alone.
   trigger is in no relation namespace and hides nothing.
 - **The words.** The blocker says the object exists in the database and was left out
   because of the reason, that its identity remains recorded so pull will not publish
-  its absence, and that the user can declare it in a form pbps takes or change the
-  database. It speaks of no drop and offers no drop command.
+  its absence, and the one thing that unblocks the next pull: pull reads the database,
+  not the declarations, so the user removes the reported condition in the database and
+  pulls again (review of #3511, round 3 found the first wording, "declare it in a form
+  pbps takes", false). Measured on PostgreSQL 18: editing the declarations, and
+  `pbps intent --drop-table` (which matches nothing while the table is there), leave
+  the same pull refusing; changing the database (dropping the column, restoring the
+  type) lets it succeed; `pbps.yml` has no ignore rule to offer. The same words serve a
+  table and a type, since fixing the type clears the table that carries it. It speaks of
+  no drop and offers no drop command.
 - **What hangs off it.** The pull refuses whole, so a trigger, partition or grant of a
   left-out managed table is not published as a deletion either; the live test has a
   trigger on the table.
