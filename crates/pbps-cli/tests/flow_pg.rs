@@ -22640,7 +22640,8 @@ fn doctor_tells_a_role_that_cannot_read_the_lock_the_engines_error_and_no_statem
 /// met. The refusal names the statement and how many there are, the engine's
 /// sentence and its code; a transaction takes the whole plan back, and the
 /// ledger gains one `failed` entry and keeps what it had recorded. Staged, the
-/// refusal carries the code beside the line that says how to go on.
+/// refusal carries the code and the way on: with no checkpoint yet that is the
+/// same plan without `--resume`, and once the right is granted it applies.
 #[test]
 #[ignore = "needs a live PostgreSQL; set PBPS_TEST_PG_DB"]
 fn apply_without_create_on_a_schema_names_the_refused_statement_and_applies_nothing() {
@@ -22716,7 +22717,8 @@ fn apply_without_create_on_a_schema_names_the_refused_statement_and_applies_noth
         );
     };
 
-    // Staged first: the one statement is the refused one.
+    // Staged first: the one statement is the refused one, so there is no
+    // checkpoint to resume from.
     declare("b.v");
     let staged = connected_artifact(&d, &login, true);
     let refused = approved_apply(&d, &login, &staged, &["--staged"]);
@@ -22727,14 +22729,23 @@ fn apply_without_create_on_a_schema_names_the_refused_statement_and_applies_noth
         "the database rejected statement 1 of 1; earlier committed statements were not \
          rolled back (server code 42501):",
         "permission denied for schema b",
-        "pbps apply --staged --resume",
+        "There is no staged checkpoint",
+        "start this plan again with `pbps apply --staged` without `--resume`",
     ] {
         assert!(said.contains(part), "{part:?} in {said}");
     }
     assert!(!exists("b.v"));
+    on_server(connection, &format!("GRANT CREATE ON SCHEMA b TO {name}"));
+    succeeds(approved_apply(&d, &login, &staged, &["--staged"]));
+    assert!(exists("b.v"), "the recommended command applies the plan");
+    on_server(
+        connection,
+        &format!("REVOKE CREATE ON SCHEMA b FROM {name}"),
+    );
 
     // Transactional, behind a statement that would have succeeded.
     declare("a.u");
+    declare("b.w");
     let plan = connected_artifact(&d, &login, false);
     let recorded = latest();
     let (applied, failed) = (entries("<> 'failed'"), entries("= 'failed'"));
@@ -22745,12 +22756,12 @@ fn apply_without_create_on_a_schema_names_the_refused_statement_and_applies_noth
     for part in [
         "the database rejected this statement, and the whole plan was rolled back \
          (statement 2 of 2, server code 42501):",
-        "\"b\".\"v\"",
+        "\"b\".\"w\"",
         "permission denied for schema b",
     ] {
         assert!(said.contains(part), "{part:?} in {said}");
     }
-    assert!(!exists("a.u") && !exists("b.v"), "nothing is applied");
+    assert!(!exists("a.u") && !exists("b.w"), "nothing is applied");
     assert_eq!(entries("<> 'failed'"), applied, "no state was recorded");
     assert_eq!(entries("= 'failed'"), failed + 1, "the refusal is audited");
     let audited = latest();
