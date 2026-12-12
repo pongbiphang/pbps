@@ -2246,35 +2246,42 @@ fn cmd_pull(
     let ids = existing_ids.clone().unwrap_or_default();
     // What the pull left out of a recorded name, with its reason: hidden, not absent.
     let mut left_out = pbps_diff::LeftOut::default();
+    // Indexed once, so that the cost of a limitation does not grow with the recorded
+    // names: one pass over each identity map, then a lookup per limitation.
+    let recorded_types: std::collections::BTreeMap<(&str, &str), &pbps_model::TypeRef> = ids
+        .types
+        .values()
+        .map(|name| ((name.schema(), name.name()), name))
+        .collect();
+    let recorded_tables: std::collections::BTreeSet<&TableName> = ids.tables.values().collect();
     for limitation in &pulled.limitations {
         use pbps_db::catalog::LimitationTarget as Target;
-        match &limitation.target {
+        let (why, detail) = match &limitation.target {
             Target::Type(target) => {
-                if let Some(name) = ids
-                    .types
-                    .values()
-                    .find(|name| target.schema == name.schema() && target.name == name.name())
-                {
-                    let why = left_out.types.entry(name.clone()).or_default();
-                    if !why.is_empty() {
-                        why.push_str("; ");
-                    }
-                    why.push_str(&limitation.detail);
-                }
+                let Some(name) =
+                    recorded_types.get(&(target.schema.as_str(), target.name.as_str()))
+                else {
+                    continue;
+                };
+                (
+                    left_out.types.entry((*name).clone()).or_default(),
+                    &limitation.detail,
+                )
             }
-            Target::Relation(table) if ids.tables.values().any(|name| name == table) => {
-                let why = left_out.tables.entry(table.clone()).or_default();
-                if !why.is_empty() {
-                    why.push_str("; ");
-                }
-                why.push_str(&limitation.detail);
-            }
+            Target::Relation(table) if recorded_tables.contains(table) => (
+                left_out.tables.entry(table.clone()).or_default(),
+                &limitation.detail,
+            ),
             Target::Relation(_)
             | Target::Search(_)
             | Target::SharedModule(_)
             | Target::Module(_)
-            | Target::UnnameableModule(_) => {}
+            | Target::UnnameableModule(_) => continue,
+        };
+        if !why.is_empty() {
+            why.push_str("; ");
         }
+        why.push_str(detail);
     }
     let resolution =
         pbps_diff::resolve_pulled(&pulled.schema, &ids, &left_out, &context(project.root())?);

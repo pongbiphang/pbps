@@ -283,3 +283,42 @@ fn a_recorded_table_or_type_that_is_left_out_is_refused_whole_and_not_read_as_ab
         said(&out)
     );
 }
+
+/// The negative of the hiding rule (DEC-3498.2, DEC-1533.1): a recorded partition of a parent
+/// that `--partitions-external` hands to another tool is a drop decision by design, not a table
+/// left out of the pull. The pull rewrites the parent's declaration and asks for `drop-table`
+/// with a reason for each partition; it does not say a table exists and was left out.
+#[test]
+#[ignore = "needs a live PostgreSQL; set PBPS_TEST_PG_DB (see scripts/live-tests-pg.sh)"]
+fn a_recorded_partition_handed_to_an_external_manager_still_asks_for_its_drop_reason() {
+    let server = server();
+    let own = OwnDatabase::new(&server, "pull-type3498-external");
+    let connection = own.connection();
+    on_server(
+        connection,
+        "CREATE SCHEMA app; \
+         CREATE TABLE app.ev (id integer, ts date NOT NULL) PARTITION BY RANGE (ts); \
+         CREATE TABLE app.ev_2026 PARTITION OF app.ev FOR VALUES FROM ('2026-01-01') TO ('2027-01-01')",
+    );
+    let d = managed("pull-type3498-external", connection);
+    let out = d.run(&[
+        "pull",
+        "--force",
+        "--partitions-external",
+        "app.ev",
+        "--db",
+        connection,
+    ]);
+    let text = said(&out);
+    assert_eq!(code(&out), 2, "{text}");
+    assert!(
+        text.contains(
+            "table app.ev_2026 disappeared from the declarations, but a drop must record why"
+        ),
+        "{text}"
+    );
+    assert!(
+        !text.contains("exists in the database and was left out"),
+        "{text}"
+    );
+}

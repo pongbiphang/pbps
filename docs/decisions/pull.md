@@ -2242,14 +2242,15 @@ taking it).
   the staged check (DEC-902.1), unchanged.
 - **What needs it goes with it, and says so.** A domain whose base is a type that
   was left out, and a table with a column whose type (an array's element too) is
-  one, are left out in turn, repeating until nothing more needs a left-out type, so
-  a chain of domains is followed. Each is named with the type it needed: "table
+  one, are left out in turn, so a chain of domains is followed. Each is named with the type it needed: "table
   `app.direct` was left out: column `b` is of the type `app.d_bit`, which was left
   out". No rule of dependents is shared with the other kinds: each kind of
   leave-out has its own loop (a trigger goes with its table, a partition with its
   parent), and this is one more beside them, not a general mechanism. The domains
-  are followed to their fixed point first and the tables are scanned once after,
-  so the cost does not grow with the length of a chain.
+  are followed from the types left out through an index from each base type to the
+  domains over it, built in one pass, so each domain is visited once whatever the
+  length or order of its chain (round 2 of review of #3511 found the first form
+  rescanned every type once per level); the tables are scanned once after.
 - **What is not followed.** A view or routine that merely mentions a left-out type
   in its text or arguments is written, as one that mentions a left-out table is:
   the reader does not parse SQL, and `validate` does not refuse it. Before this the
@@ -2296,10 +2297,19 @@ was not this PR's alone.
   nothing for `resolve_pulled` to retire; a refused module is already named in
   `unmanaged_modules` and left untouched. A role `validate` refuses is a reserved
   name (`PUBLIC`, `pg_`) that cannot hold a recorded identity.
+- **The exception: a partition handed to an external manager.** `pull --partitions-external
+  <parent>` takes the parent's partitions out of the declarations because the user asked,
+  in the open, for another tool to own them. A partition the project holds is then a drop
+  decision by design (DEC-1533.1: handing partitions over is made by dropping or detaching
+  them in a plan of their own first), not a hidden table: `hand_over_external_partitions`
+  records no reason, and the pull asks for `drop-table` with its reason.
 - **Pinned by** the unit `a_recorded_table_left_out_is_hidden_and_one_that_is_gone_is_dropped`,
   `a_left_out_table_is_said_to_exist_and_is_not_offered_a_drop` and, for the chain
   ordered child-before-parent and the limitations,
-  `a_refused_type_is_left_out_with_what_needs_it_and_the_rest_stays`; and the live
+  `a_refused_type_is_left_out_with_what_needs_it_and_the_rest_stays` and
+  `a_long_domain_chain_over_a_refused_type_is_left_out_whole_in_any_order`; and the live
+  `a_recorded_partition_handed_to_an_external_manager_still_asks_for_its_drop_reason`
+  (the exception's negative) and the live
   `a_recorded_table_or_type_that_is_left_out_is_refused_whole_and_not_read_as_absent`
   (the three causes, declarations and identity files byte-equal, the fresh adoption
   that skips, the table that really disappeared).
