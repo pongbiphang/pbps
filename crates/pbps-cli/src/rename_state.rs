@@ -98,8 +98,11 @@ pub(crate) fn decide(facts: Facts) -> Result<Form, Why> {
         facts.old_recorded,
         facts.new_recorded,
     ) {
-        // A new name recorded for something else too is for the resolver to
-        // refuse once the key is changed: it knows the other owner.
+        // A new name recorded and no longer declared: its declaration was deleted
+        // by hand without a `drop`. The resolver refuses once the key is changed
+        // (it knows the other owner), before anything is written; the test
+        // `a_new_name_recorded_for_a_deleted_declaration_is_refused_before_any_write`
+        // pins both.
         (true, false, true, _) if facts.old_is_partition => Err(Why::Partition),
         (true, false, true, _) => Ok(Form::Command),
         (false, true, true, false) => Ok(Form::EditedFirst),
@@ -143,10 +146,17 @@ fn finding(why: Why, s: &Subject<'_>) -> output::Finding {
             full(old)
         ),
         Why::NewName => format!("give a {kind} name that is not blank."),
-        Why::Partition => format!(
-            "`{old}` is a partition. pbps can create one but not change it yet, so this \
-             rename could not be planned."
-        ),
+        // The table is the partition, even when the rename is of one of its columns.
+        Why::Partition => match scope {
+            Some(scope) => format!(
+                "`{scope}` is a partition, so its column `{old}` cannot be renamed yet: pbps \
+                 can create a partition but not change one, so this rename could not be planned."
+            ),
+            None => format!(
+                "`{old}` is a partition. pbps can create one but not change it yet, so this \
+                 rename could not be planned."
+            ),
+        },
         Why::NewExists if s.by_module => format!(
             "`{new}` is already the name of a view or routine, and a table cannot share it."
         ),
@@ -594,5 +604,41 @@ mod tests {
         let mut edited = facts(false, true, true, false);
         edited.old_is_partition = true;
         assert_eq!(decide(edited), Ok(Form::EditedFirst));
+    }
+
+    /// A column of a partition names the table, not the column, as the partition.
+    #[test]
+    fn a_column_of_a_partition_says_the_table_is_the_partition() {
+        let column = |table: &str| {
+            Renamed::of(&Intent::RenameColumn {
+                table: table.parse().unwrap(),
+                from: "ts".into(),
+                to: "x".into(),
+            })
+            .unwrap()
+        };
+        let say = |renamed: &Renamed| {
+            let subject = Subject {
+                renamed,
+                path: None,
+                file: None,
+                computed: false,
+                by_module: false,
+            };
+            finding(Why::Partition, &subject).message
+        };
+        let said = say(&column("app.ev_2026_11"));
+        assert!(
+            said.contains("`app.ev_2026_11` is a partition, so its column `ts` cannot be renamed"),
+            "{said}"
+        );
+        assert!(!said.contains("`ts` is a partition"), "{said}");
+        // The table form is unchanged.
+        let table = Renamed::of(&Intent::RenameTable {
+            from: "app.ev_2026_11".parse().unwrap(),
+            to: "app.ev_p".parse().unwrap(),
+        })
+        .unwrap();
+        assert!(say(&table).contains("`app.ev_2026_11` is a partition. pbps can create one"));
     }
 }

@@ -2353,3 +2353,152 @@ fn a_missing_or_regular_file_declarations_directory_is_still_no_declarations_dir
         }
     }
 }
+
+#[test]
+fn a_table_whose_name_is_part_of_a_file_name_gets_no_note_and_a_file_named_for_it_does() {
+    for engine in ENGINES {
+        let s = engine.schema;
+        let table = |name: &str| {
+            format!(
+                "table: {s}.{name}\ncolumns:\n  id: {{type: {}, nullable: false}}\nprimary_key: \
+                 [id]\n",
+                engine.int
+            )
+        };
+        // `par` is part of `partner.yml` and of the standard `parent.yml`, and is neither.
+        let p = Project::standard(engine);
+        p.write("partner.yml", &table("par"));
+        p.record();
+        let said = p.ok(&["rename-table", &format!("{s}.par"), &format!("{s}.pax")]);
+        assert!(!said.contains("the file is still"), "{said}");
+        // Positive: the file named for the table part, and for the whole name.
+        for file in ["par.yml".to_owned(), format!("{s}.par.yml")] {
+            let p = Project::standard(engine);
+            p.write(&file, &table("par"));
+            p.record();
+            let said = p.ok(&["rename-table", &format!("{s}.par"), &format!("{s}.pax")]);
+            assert!(
+                said.contains(&format!("the file is still `{file}`")),
+                "{said}"
+            );
+        }
+    }
+}
+
+/// The new name is recorded and its declaration was deleted by hand, with no
+/// `drop`. The key step would make the rename look possible; the resolver
+/// refuses, and it does so before any byte is written.
+#[test]
+fn a_new_name_recorded_for_a_deleted_declaration_is_refused_before_any_write() {
+    for engine in ENGINES {
+        let s = engine.schema;
+        let p = Project::new(engine);
+        let (int, txt) = (engine.int, engine.text);
+        p.write(
+            "parent.yml",
+            &format!(
+                "table: {s}.parent\ncolumns:\n  id: {{type: {int}, nullable: false}}\n  \
+                 code: {{type: {txt}}}\n  label: {{type: {txt}}}\nprimary_key: [id]\n"
+            ),
+        );
+        p.record();
+        p.write(
+            "parent.yml",
+            &format!(
+                "table: {s}.parent\ncolumns:\n  id: {{type: {int}, nullable: false}}\n  \
+                 code: {{type: {txt}}}\nprimary_key: [id]\n"
+            ),
+        );
+        p.ok(&["fmt"]);
+        p.git(&["add", "-A"]);
+        p.git(&["commit", "-qm", "label deleted by hand"]);
+        let before = p.snapshot();
+        let o = p.run(&["rename", &format!("{s}.parent.code"), "label"]);
+        let said = text(&o);
+        assert_eq!(code(&o), 2, "{said}");
+        assert!(
+            said.contains("already exists in the declarations"),
+            "{said}"
+        );
+        assert!(!said.contains("updated "), "{said}");
+        assert_eq!(p.snapshot(), before, "{said}");
+    }
+}
+
+impl Project {
+    /// `pbps` as a person types it: no `--no-input`, and a standard input that is
+    /// not a terminal, so what keeps it from asking is that nobody is there.
+    fn run_plain(&self, args: &[&str], input: &str) -> Output {
+        use std::io::Write as _;
+        let mut child = Command::new(BIN)
+            .arg("--project")
+            .arg(&self.dir)
+            .args(args)
+            .stdin(std::process::Stdio::piped())
+            .stdout(std::process::Stdio::piped())
+            .stderr(std::process::Stdio::piped())
+            .spawn()
+            .unwrap();
+        child
+            .stdin
+            .take()
+            .unwrap()
+            .write_all(input.as_bytes())
+            .unwrap();
+        child.wait_with_output().unwrap()
+    }
+}
+
+/// `plan` never rewrites the user's YAML except after an explicit answer at the
+/// prompt (SPEC 6.2), so a plan that cannot ask asks nothing and writes nothing.
+fn pending_rename(engine: Engine) -> Project {
+    let p = Project::standard(engine);
+    p.edit("parent.yml", "\n  code:\n", "\n  label:\n");
+    p
+}
+
+fn assert_asks_nothing_and_writes_nothing(p: &Project, o: &Output, engine: Engine) {
+    let said = text(o);
+    assert_eq!(code(o), 2, "{said}");
+    assert!(
+        said.contains("could not be decided automatically"),
+        "{said}"
+    );
+    assert!(
+        said.contains(&format!("pbps rename {}.parent.code label", engine.schema)),
+        "{said}"
+    );
+    assert!(!said.contains("Which is it?"), "{said}");
+    assert!(!said.contains("A rename answer also updates"), "{said}");
+    let _ = p;
+}
+
+#[test]
+fn plan_check_writes_no_declaration() {
+    for engine in ENGINES {
+        let p = pending_rename(engine);
+        let before = p.snapshot();
+        // An answer waiting on standard input is not read either.
+        let o = p.run_plain(&["plan", "--check"], "1\n");
+        assert_asks_nothing_and_writes_nothing(&p, &o, engine);
+        assert_eq!(p.snapshot(), before);
+        // Positive: the command the output names does carry the names.
+        p.ok(&["rename", &format!("{}.parent.code", engine.schema), "label"]);
+        assert!(p.read("child.yml").contains("parent(label)"));
+    }
+}
+
+#[test]
+fn no_input_writes_no_declaration() {
+    for engine in ENGINES {
+        let p = pending_rename(engine);
+        let before = p.snapshot();
+        let o = p.run(&["plan"]);
+        assert_asks_nothing_and_writes_nothing(&p, &o, engine);
+        assert_eq!(p.snapshot(), before);
+        // Without `--no-input` and with no terminal it is the same.
+        let o = p.run_plain(&["plan"], "1\n");
+        assert_asks_nothing_and_writes_nothing(&p, &o, engine);
+        assert_eq!(p.snapshot(), before);
+    }
+}

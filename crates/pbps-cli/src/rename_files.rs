@@ -727,7 +727,7 @@ pub(crate) struct Renamed {
 }
 
 impl Renamed {
-    fn of(intent: &Intent) -> Option<Self> {
+    pub(crate) fn of(intent: &Intent) -> Option<Self> {
         match intent {
             Intent::RenameColumn { table, from, to } => Some(Self {
                 kind: "column",
@@ -868,18 +868,24 @@ fn contracts(
 }
 
 /// The YAML file keeps its name: file names mean nothing to the loader, and the
-/// identity file follows the YAML file's name, not the table's (SPEC 5.1). A name
-/// that still says the old table is told once, so the user can move the file when
-/// they like and run `plan`, which moves the identity file after it.
+/// identity file follows the YAML file's name, not the table's (SPEC 5.1). A file
+/// named for the old table is told once, so the user can move it when they like and
+/// run `plan`, which moves the identity file after it.
+///
+/// Named for it means the file's stem *is* the old name: the whole `schema.table`
+/// always, its table part only when that is what changed. A name that merely holds
+/// the table's, a `t` in `parent.yml`, says nothing about the table.
 fn file_name_note(path: &Path, from: &TableName, to: &TableName) -> Option<String> {
-    let name = path.file_name()?.to_string_lossy();
-    // The whole name always; its table part only when that is what changed.
-    let says_old = name.contains(&from.shown().to_string())
-        || (from.name != to.name && name.contains(from.name.as_str()));
+    let (stem, file) = (
+        path.file_stem()?.to_string_lossy(),
+        path.file_name()?.to_string_lossy(),
+    );
+    let says_old =
+        stem == from.shown().to_string() || (from.name != to.name && stem == from.name.as_str());
     says_old.then(|| {
         format!(
             "the file is still `{}`; rename it if you like, then run `pbps plan`",
-            pbps_model::escape::Escaped(&name)
+            pbps_model::escape::Escaped(&file)
         )
     })
 }
