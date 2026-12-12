@@ -1392,7 +1392,9 @@ fn a_trusted_role_that_names_the_old_role_is_listed_and_not_rewritten() {
     };
     let said = rename_role("reader, other");
     assert!(
-        said.contains("`trusted_roles` still names `reader`; edit it by hand"),
+        said.contains(
+            "`trusted_roles` still names `reader` (role `reader` is now `auditor`); edit it by hand"
+        ),
         "{said}"
     );
     // Negative: another role in the set is none of this rename's business.
@@ -1427,7 +1429,9 @@ fn a_contract_naming_a_partition_root_column_through_a_leaf_is_listed() {
     let said = p.ok(&["rename", "app.ev.ts", "at"]);
     for at in ["consumers.report.uses", "policies.suppress `naming.table`"] {
         // The entry as it is written, the leaf, not the root's name.
-        let line = format!("`{at}` still names `app.ev_rest.ts`; edit it by hand");
+        let line = format!(
+            "`{at}` still names `app.ev_rest.ts` (column `app.ev.ts` is now `at`); edit it by hand"
+        );
         assert!(said.contains(&line), "{said}");
     }
     // Negative: another column of the same leaf is none of this rename's business.
@@ -1734,7 +1738,8 @@ fn an_empty_declarations_directory_is_not_a_missing_one() {
 /// The entry is for the column as much as for the table, and the user who edits
 /// only what the table's line says would write a column that no longer exists.
 #[test]
-fn a_contract_on_a_column_is_listed_by_its_own_text_when_the_same_batch_renames_its_table() {
+fn a_contract_on_a_column_is_listed_for_the_table_and_for_the_column_when_the_same_batch_renames_both()
+ {
     let config = "dialect: postgres\nconsumers:\n  report:\n    uses: [app.parent.code]\n  \
                   other:\n    uses: [app.parent.id]\n";
     let p = Project::standard(POSTGRES);
@@ -1750,21 +1755,30 @@ fn a_contract_on_a_column_is_listed_by_its_own_text_when_the_same_batch_renames_
         "app.master.code",
         "label",
     ]);
-    // The spelling the entry has, which the user can find in `pbps.yml`: once, and
-    // not the declaration's name for it, which the file does not hold.
-    let line = |who: &str, entry: &str| format!("`consumers.{who}.uses` still names `{entry}`");
-    assert_eq!(
-        said.matches(&line("report", "app.parent.code")).count(),
-        1,
-        "{said}"
-    );
+    // The entry as the file has it, listed for each rename it is an entry of, so
+    // that the user is told the column is `label` now as well as the table
+    // `app.master`: following the table's line alone writes a column that is gone.
+    let line = |who: &str, entry: &str, what: &str| {
+        format!("`consumers.{who}.uses` still names `{entry}` ({what}); edit it by hand")
+    };
+    let table = "table `app.parent` is now `app.master`";
+    let column = "column `app.master.code` is now `label`";
+    for what in [table, column] {
+        assert_eq!(
+            said.matches(&line("report", "app.parent.code", what))
+                .count(),
+            1,
+            "{said}"
+        );
+    }
     assert!(!said.contains("`app.master.code`; edit"), "{said}");
-    // Another column of the renamed table is an entry of the table all the same.
+    // Another column of the renamed table is an entry of the table alone.
     assert_eq!(
-        said.matches(&line("other", "app.parent.id")).count(),
+        said.matches(&line("other", "app.parent.id", table)).count(),
         1,
         "{said}"
     );
+    assert!(!said.contains("`app.parent.id` (column"), "{said}");
 }
 
 /// Item 5's negative: a column rename with no table rename prints one line for
@@ -1777,7 +1791,10 @@ fn a_contract_on_a_column_gets_one_line_when_its_table_is_not_renamed() {
     p.edit("parent.yml", "\n  code:\n", "\n  label:\n");
     let said = p.ok(&["rename", "app.parent.code", "label"]);
     assert_eq!(said.matches("edit it by hand").count(), 1, "{said}");
-    assert!(said.contains("still names `app.parent.code`"), "{said}");
+    assert!(
+        said.contains("still names `app.parent.code` (column `app.parent.code` is now `label`)"),
+        "{said}"
+    );
 }
 
 /// A list that holds several entries of the renamed name has every one listed, each
@@ -1803,8 +1820,12 @@ fn every_matching_entry_of_a_list_is_listed_by_its_own_text() {
     std::fs::write(p.dir.join("pbps.yml"), config).unwrap();
     p.edit("ev.yml", "\n  ts:\n", "\n  at:\n");
     let said = p.ok(&["rename", "app.ev.ts", "at"]);
-    let line =
-        |entry: &str| format!("`consumers.report.uses` still names `{entry}`; edit it by hand");
+    let line = |entry: &str| {
+        format!(
+            "`consumers.report.uses` still names `{entry}` (column `app.ev.ts` is now `at`); \
+             edit it by hand"
+        )
+    };
     let first = said.find(&line("app.ev.ts")).expect(&said);
     let second = said.find(&line("app.ev_rest.ts")).expect(&said);
     assert!(first < second, "{said}");
@@ -1829,7 +1850,10 @@ fn a_table_rename_lists_a_column_entry_of_the_table_by_its_own_text() {
     p.edit("parent.yml", "table: app.parent\n", "table: app.master\n");
     let said = p.ok(&["rename-table", "app.parent", "app.master"]);
     for entry in ["app.parent", "app.parent.code"] {
-        let line = format!("`consumers.report.uses` still names `{entry}`; edit it by hand");
+        let line = format!(
+            "`consumers.report.uses` still names `{entry}` (table `app.parent` is now \
+             `app.master`); edit it by hand"
+        );
         assert!(said.contains(&line), "{said}");
     }
     assert!(!said.contains("still names `app.child`"), "{said}");

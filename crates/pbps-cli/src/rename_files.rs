@@ -231,6 +231,16 @@ pub(crate) fn plan_rewrite(
                 .insert(slot);
         }
     }
+    // A contract spells the table as it was, whatever the batch calls it now.
+    let table_renames: BTreeMap<TableName, TableName> = intents
+        .iter()
+        .filter_map(|intent| {
+            let Intent::RenameTable { from, to } = intent else {
+                return None;
+            };
+            Some((from.clone(), to.clone()))
+        })
+        .collect();
     let mut changes = Vec::new();
     let mut old_names = BTreeSet::new();
     for intent in intents {
@@ -251,7 +261,12 @@ pub(crate) fn plan_rewrite(
                 slots.join(", ")
             ));
         }
-        left.extend(contracts(project, &before.schema.tables, &renamed));
+        left.extend(contracts(
+            project,
+            &before.schema.tables,
+            &table_renames,
+            &renamed,
+        ));
         old_names.insert(renamed.leaf);
     }
 
@@ -599,6 +614,8 @@ fn remainder(
 
 /// One rename, in the words the report uses.
 struct Renamed {
+    /// The kind of name, as the contract lines say it.
+    kind: &'static str,
     old: String,
     new: String,
     /// The old name alone, as SQL text would most likely spell it.
@@ -611,6 +628,7 @@ impl Renamed {
     fn of(intent: &Intent) -> Option<Self> {
         match intent {
             Intent::RenameColumn { table, from, to } => Some(Self {
+                kind: "column",
                 old: format!("{}.{}", table.shown(), from.shown()),
                 new: to.shown().to_string(),
                 leaf: from.shown().to_string(),
@@ -618,6 +636,7 @@ impl Renamed {
                 declaration: Declaration::Table(table.clone()),
             }),
             Intent::RenameTable { from, to } => Some(Self {
+                kind: "table",
                 old: from.shown().to_string(),
                 new: to.shown().to_string(),
                 leaf: pbps_model::escape::Escaped(&from.name).to_string(),
@@ -625,6 +644,7 @@ impl Renamed {
                 declaration: Declaration::Table(to.clone()),
             }),
             Intent::RenameRole { from, to } => Some(Self {
+                kind: "role",
                 old: from.shown().to_string(),
                 new: to.shown().to_string(),
                 leaf: from.shown().to_string(),
@@ -650,6 +670,7 @@ impl Renamed {
 fn contracts(
     project: &Project,
     tables: &BTreeMap<TableName, Table>,
+    table_renames: &BTreeMap<TableName, TableName>,
     renamed: &Renamed,
 ) -> Vec<output::Finding> {
     // A partition's columns are its root's: an entry may spell either.
@@ -663,9 +684,13 @@ fn contracts(
             text.parse::<TableName>().is_ok_and(|t| t == *from)
                 || text.parse::<ColumnRef>().is_ok_and(|c| c.table == *from)
         }
-        Root::Column(column) => text
-            .parse::<ColumnRef>()
-            .is_ok_and(|c| c.name == column.name && root(&c.table) == root(&column.table)),
+        // The renamed column's table is the one the declarations have now, and an
+        // entry still spells the one the same batch renamed away from: it is an
+        // entry of the column as much as of the table, and each rename says so.
+        Root::Column(column) => text.parse::<ColumnRef>().is_ok_and(|c| {
+            let table = table_renames.get(&c.table).unwrap_or(&c.table);
+            c.name == column.name && root(table) == root(&column.table)
+        }),
         Root::Role(from) => text.strip_prefix("role ") == Some(from.raw()),
         // `Renamed::of` makes no other kind.
         Root::Type(_) | Root::Module(_) => false,
@@ -712,7 +737,12 @@ fn contracts(
         .map(|(at, names)| {
             output::Finding::warning(
                 "rename.contract",
-                format!("`{at}` still names `{names}`; edit it by hand"),
+                // Which rename it is about: a batch can rename a table and its column,
+                // and an entry of both is one line for each, told apart by this.
+                format!(
+                    "`{at}` still names `{names}` ({} `{}` is now `{}`); edit it by hand",
+                    renamed.kind, renamed.old, renamed.new
+                ),
             )
             .at(project.root().join("pbps.yml"), None)
         })
