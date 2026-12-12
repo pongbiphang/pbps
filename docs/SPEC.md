@@ -2207,7 +2207,10 @@ Everything that can refuse does so before anything is written: a file that has t
 change and is not in canonical form (`pbps fmt` is printed), or an identity tree
 that cannot be planned, records nothing, and the commands of 6.4 follow. Then the
 declarations are written, then the identity files, and the plan is made from the
-files as they now are (DEC-3325.7).
+files as they now are (DEC-3325.7). An answer is valid for the bytes that produced
+the question: if the declarations differ when it is carried (an editor, a pull, a
+collaborator, while the person thought), nothing is written or recorded, one line
+says so, and the plan asks again from the files as they are.
 
 Four properties hold it to that:
 

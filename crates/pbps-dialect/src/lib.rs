@@ -4440,6 +4440,20 @@ pub trait Dialect {
 /// signature — and on an engine that keeps them in one namespace per schema
 /// that is a pair of objects it cannot have. Removing the reason for a
 /// guarantee is not the same as replacing it.
+/// The name a module holds in the namespace its schema's tables are in, where the
+/// engine keeps the two together (`Dialect::shares_namespace_with_tables`), and
+/// `None` where it does not. The one place that says so, for the check below and for
+/// a command that must not hand a table a name such a module holds (`rename-table`).
+pub fn name_shared_with_tables(
+    dialect: &(impl Dialect + ?Sized),
+    id: &ModuleId,
+    module: &Module,
+) -> Option<ObjectName> {
+    dialect
+        .shares_namespace_with_tables(module.kind)
+        .then(|| id.object_name())
+}
+
 pub fn check_module_names(schema: &Schema, dialect: &(impl Dialect + ?Sized)) -> Vec<String> {
     let mut problems = Vec::new();
     if dialect.trigger_names_are_database_wide() {
@@ -4467,8 +4481,7 @@ pub fn check_module_names(schema: &Schema, dialect: &(impl Dialect + ?Sized)) ->
     // of their own, where `ModuleId` is already the whole identity.
     let mut shared: BTreeMap<ObjectName, &ModuleId> = BTreeMap::new();
     for (id, module) in &schema.modules {
-        if dialect.shares_namespace_with_tables(module.kind) {
-            let name = id.object_name();
+        if let Some(name) = name_shared_with_tables(dialect, id, module) {
             if let Some(first) = shared.insert(name.clone(), id)
                 && first != id
             {

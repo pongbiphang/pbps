@@ -2630,3 +2630,88 @@ fn a_consumer_naming_a_partitions_column_is_listed_when_the_parent_is_renamed_to
     // Negative: an entry of an unrelated table is not listed, for either rename.
     assert!(!said.contains("still names `other.t.ts`"), "{said}");
 }
+
+/// A trigger's name is a table's name where the engine keeps them in one namespace
+/// per schema (SQL Server): the rename is refused before anything is written, as it is
+/// for a view. Where the trigger's name is its own (PostgreSQL, SQLite) it is allowed.
+#[test]
+fn a_name_a_trigger_holds_is_refused_only_where_the_engine_keeps_it_beside_tables() {
+    for engine in ENGINES {
+        let s = engine.schema;
+        let definition = match engine.dialect {
+            "mssql" => "AFTER INSERT AS SELECT 1".to_owned(),
+            "postgres" => {
+                format!("BEFORE INSERT ON {s}.child FOR EACH ROW EXECUTE FUNCTION {s}.noop()")
+            }
+            _ => format!("AFTER INSERT ON {s}.child BEGIN SELECT 1; END"),
+        };
+        let with_trigger = || {
+            let p = Project::standard(engine);
+            p.write(
+                "trg.yml",
+                &format!("trigger: {s}.audit\non: {s}.child\ndefinition: {definition}\n"),
+            );
+            p
+        };
+        let args = [
+            "rename-table",
+            &format!("{s}.parent"),
+            &format!("{s}.audit"),
+        ];
+        if engine.dialect == "mssql" {
+            refused(
+                &with_trigger(),
+                &args,
+                &format!("`{s}.audit` is already the name of a view or routine"),
+            );
+        } else {
+            let said = with_trigger().ok(&args);
+            assert!(!said.contains("declared both as a table"), "{said}");
+        }
+    }
+}
+
+/// A table or a role can be declared under both names in two files: the refusal names
+/// both files, each with what it declares. A column's two names are in one file, and the
+/// wording for one file stays for it.
+#[test]
+fn both_declared_names_both_files_when_they_are_two() {
+    for engine in ENGINES {
+        let s = engine.schema;
+        let p = Project::standard(engine);
+        p.write(
+            "other.yml",
+            &format!(
+                "table: {s}.master\ncolumns:\n  id: {{type: {}, nullable: false}}\nprimary_key: [id]\n",
+                engine.int
+            ),
+        );
+        let said = format!(
+            "{} declares `{s}.parent` and {} declares `{s}.master`.",
+            native("schema/parent.yml"),
+            native("schema/other.yml")
+        );
+        refused(
+            &p,
+            &[
+                "rename-table",
+                &format!("{s}.parent"),
+                &format!("{s}.master"),
+            ],
+            &said,
+        );
+        if engine.roles {
+            let p = Project::standard(engine);
+            p.write(
+                "other_role.yml",
+                &format!("role: reader2\ngrants:\n  {s}.parent: [select]\n"),
+            );
+            let said = format!(
+                "{} declares `reader` and {} declares `reader2`.",
+                native("schema/reader.yml"),
+                native("schema/other_role.yml")
+            );
+            refused(&p, &["rename-role", "reader", "reader2"], &said);
+        }
+    }
+}

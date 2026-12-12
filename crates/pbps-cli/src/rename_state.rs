@@ -122,6 +122,9 @@ struct Subject<'a> {
     /// The declaration file, where one is known.
     path: Option<PathBuf>,
     file: Option<String>,
+    /// Where the new name is declared, when that is not the file above: a table or a
+    /// role can be declared under both names in two files.
+    other_file: Option<String>,
     /// The old name is a computed column, which has no identity.
     computed: bool,
     /// The new name is taken by a view or routine in the tables' namespace.
@@ -164,10 +167,17 @@ fn finding(why: Why, s: &Subject<'_>) -> output::Finding {
             Some(scope) => format!("`{scope}` already has a column `{new}`."),
             None => format!("a {kind} `{new}` already exists."),
         },
-        Why::BothDeclared => format!(
-            "{file} declares both `{old}` and `{new}`. Delete `{new}` and run this again to \
-             have pbps rename `{old}`, or delete `{old}` if you renamed it by hand."
-        ),
+        Why::BothDeclared => match &s.other_file {
+            Some(other) => format!(
+                "{file} declares `{old}` and {other} declares `{new}`. Delete `{new}` and run \
+                 this again to have pbps rename `{old}`, or delete `{old}` if you renamed it by \
+                 hand."
+            ),
+            None => format!(
+                "{file} declares both `{old}` and `{new}`. Delete `{new}` and run this again to \
+                 have pbps rename `{old}`, or delete `{old}` if you renamed it by hand."
+            ),
+        },
         Why::NeitherDeclared => match scope {
             Some(scope) => format!(
                 "`{scope}` declares neither `{old}` nor `{new}`. Put `{old}` back, or check the \
@@ -274,6 +284,8 @@ struct Looked {
     facts: Facts,
     /// The file that holds the object, by its place among the files read.
     file: Option<usize>,
+    /// The file that holds the new name, by the same count.
+    new_file: Option<usize>,
     /// The change of key this would be, spelled as the files hold the names.
     change: Change,
     computed: bool,
@@ -345,6 +357,7 @@ impl<'a> Held<'a> {
                         old_is_partition: old.is_some_and(|(_, child)| child),
                     },
                     file: old.or(self.tables.get(to).copied()).map(|(index, _)| index),
+                    new_file: self.tables.get(to).map(|(index, _)| *index),
                     change: change.clone(),
                     computed: false,
                 }
@@ -360,6 +373,7 @@ impl<'a> Held<'a> {
                     old_is_partition: false,
                 },
                 file: self.roles.get(from).or(self.roles.get(to)).copied(),
+                new_file: self.roles.get(to).copied(),
                 change: change.clone(),
                 computed: false,
             },
@@ -405,6 +419,7 @@ impl<'a> Held<'a> {
                         old_is_partition: holder.is_some_and(|(_, child)| child),
                     },
                     file: holder.map(|(index, _)| index),
+                    new_file: None,
                     change: Change::Column {
                         table: file_table.clone(),
                         from: from.clone(),
@@ -421,10 +436,12 @@ impl<'a> Held<'a> {
         let Change::Table { to, .. } = change else {
             return false;
         };
+        // The question `validate` asks of the same names, so a trigger the engine
+        // keeps beside tables (SQL Server) is as taken as a view.
         self.staged.iter().any(|input| {
             matches!(&input.loaded, LoadedFile::Module(m)
-                if m.id.referenced_name().as_ref() == Some(to)
-                    && dialect.shares_namespace_with_tables(m.module.kind))
+                if pbps_dialect::name_shared_with_tables(dialect, &m.id, &m.module).as_ref()
+                    == Some(to))
         })
     }
 }
@@ -454,6 +471,10 @@ pub(crate) fn decide_all(
         let mut subject = Subject {
             renamed,
             file: path.as_deref().map(&shown),
+            other_file: looked
+                .new_file
+                .filter(|index| Some(*index) != looked.file)
+                .map(|index| shown(&staged[index].path)),
             path,
             computed: looked.computed,
             by_module: false,
@@ -653,6 +674,7 @@ mod tests {
                 renamed,
                 path: None,
                 file: None,
+                other_file: None,
                 computed: false,
                 by_module: false,
             };

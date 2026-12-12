@@ -55,6 +55,9 @@ pub(crate) struct Rewrite {
     /// The refusal is of the rename itself, decided before any file was changed in
     /// memory (`rename_state`): identity is not asked, and nothing is read further.
     stopped: bool,
+    /// The declarations are not what the question was asked from: the answer is for
+    /// other bytes, and nothing was decided.
+    stale: bool,
     report: Report,
 }
 
@@ -83,6 +86,29 @@ impl Rewrite {
     /// resolver's wording of the same state would only repeat it worse.
     pub(crate) fn is_stopped(&self) -> bool {
         self.stopped
+    }
+
+    /// Whether the declarations changed since they were read to ask the question.
+    pub(crate) fn is_stale(&self) -> bool {
+        self.stale
+    }
+
+    /// Nothing decided and nothing to write: a refusal made before any file was
+    /// changed in memory, or an answer to a question about other files.
+    fn halted(refused: Vec<output::Finding>, stale: bool) -> Self {
+        Self {
+            files: Vec::new(),
+            inputs: Vec::new(),
+            refused,
+            stopped: true,
+            stale,
+            report: Report {
+                changes: Vec::new(),
+                left: Vec::new(),
+                old_names: BTreeSet::new(),
+                written: Vec::new(),
+            },
+        }
     }
 
     /// Whether anything forbids the write: what [`apply_rewrite`] would refuse.
@@ -143,10 +169,15 @@ impl Report {
 
 /// Reads every declaration once, carries the renames into the ones that still
 /// use an old name, and loads the project as those files would then say it.
+///
+/// `asked_from` is the project an answer was given to, where an answer is what is
+/// carried: the files are read here, and if they no longer say what that read did,
+/// the answer is for other bytes and nothing is decided (the rewrite is stale).
 pub(crate) fn plan_rewrite(
     project: &Project,
     ids: &IdsFile,
     intents: &[Intent],
+    asked_from: Option<&pbps_load::Loaded>,
 ) -> anyhow::Result<(pbps_load::Loaded, Rewrite)> {
     let dialect = crate::dialect(project)?;
     let dialect = dialect.as_ref();
@@ -163,6 +194,9 @@ pub(crate) fn plan_rewrite(
             .map(|input| (input.path.as_path(), &input.loaded)),
     )?;
 
+    if asked_from.is_some_and(|asked| *asked != before) {
+        return Ok((before, Rewrite::halted(Vec::new(), true)));
+    }
     // What each rename is, from the files already read. A refusal writes nothing.
     let renamed: Vec<Option<Renamed>> = intents.iter().map(Renamed::of).collect();
     let decided =
@@ -170,21 +204,7 @@ pub(crate) fn plan_rewrite(
             shown_in(project, path)
         });
     if !decided.refused.is_empty() {
-        return Ok((
-            before,
-            Rewrite {
-                files: Vec::new(),
-                inputs: Vec::new(),
-                refused: decided.refused,
-                stopped: true,
-                report: Report {
-                    changes: Vec::new(),
-                    left: Vec::new(),
-                    old_names: BTreeSet::new(),
-                    written: Vec::new(),
-                },
-            },
-        ));
+        return Ok((before, Rewrite::halted(decided.refused, false)));
     }
     let mut walked: Vec<LoadedFile> = staged.iter().map(|input| input.loaded.clone()).collect();
     // A rename the command makes: the declaration's own key changes first, in the
@@ -348,6 +368,7 @@ pub(crate) fn plan_rewrite(
             inputs: staged.into_iter().map(|i| (i.path, i.original)).collect(),
             refused,
             stopped: false,
+            stale: false,
             report: Report {
                 changes,
                 left,
@@ -404,6 +425,10 @@ pub(crate) enum Carry {
     Refused,
     /// The declarations and the identity files are written, in that order.
     Recorded(Report),
+    /// The declarations are not what the question was asked from: the answer was
+    /// given about other bytes, so nothing was written or recorded, and the plan
+    /// asks again from the files as they are.
+    Stale,
 }
 
 /// Carries what the prompt's answers rename, and records them.
@@ -414,9 +439,13 @@ pub(crate) enum Carry {
 /// as they were; then the declarations, then the identity files, so that a run
 /// that stops between them is finished by asking again (DEC-3325.3). Recording
 /// first, as the prompt did, left the plan to fail on the names it had not carried.
+///
+/// The answer is valid for the bytes that produced the question, `asked_from`: the
+/// files are read once more to carry it, and if they differ nothing is decided.
 pub(crate) fn carry_answers(
     project: &Project,
     ids: &IdsFile,
+    asked_from: &pbps_load::Loaded,
     answered: &[Intent],
     resolved: &IdsFile,
     quiet: bool,
@@ -424,16 +453,34 @@ pub(crate) fn carry_answers(
     if !carries(answered) {
         return Ok(Carry::Nothing);
     }
-    let (after, rewrite) = plan_rewrite(project, ids, answered)?;
+    let (after, rewrite) = plan_rewrite(project, ids, answered, Some(asked_from))?;
+    if rewrite.is_stale() {
+        return Ok(Carry::Stale);
+    }
     if rewrite.is_refused() {
         rewrite.show_refused();
         return Ok(Carry::Refused);
     }
-    let tree = crate::ids_store::plan(
-        project,
-        resolved,
-        &after.declared_paths(&project.schema_dir())?,
-    )?;
+    // Nothing is written yet, so a tree that cannot be planned (two declarations that
+    // map to one identity path) is a refusal like the others, and the prompt falls
+    // through to the commands; a failure after the first write stays an error.
+    let planned = after
+        .declared_paths(&project.schema_dir())
+        .map_err(anyhow::Error::from)
+        .and_then(|paths| crate::ids_store::plan(project, resolved, &paths));
+    let tree = match planned {
+        Ok(tree) => tree,
+        Err(error) => {
+            eprint!(
+                "{}",
+                output::human(&[output::Finding::error(
+                    "rename.identity-tree",
+                    format!("{error:#}")
+                )])
+            );
+            return Ok(Carry::Refused);
+        }
+    };
     let report = apply_rewrite(rewrite)?;
     output::or_unanswerable("plan", quiet, "identity.unwritable", tree.apply())
         .map_err(|error| identity_failed(Some(&report), error))?;
@@ -1016,6 +1063,7 @@ mod tests {
                 inputs,
                 refused,
                 stopped: false,
+                stale: false,
                 report,
             },
         )
@@ -1170,7 +1218,10 @@ mod tests {
 
     /// What the prompt gives back for the key being edited, and what resolving
     /// identity with those answers records.
-    fn answered(project: &Project, typed: &str) -> (IdsFile, Vec<Intent>, IdsFile) {
+    fn answered(
+        project: &Project,
+        typed: &str,
+    ) -> (pbps_load::Loaded, IdsFile, Vec<Intent>, IdsFile) {
         let (loaded, ids) = state(project);
         let ctx = crate::context(project.root()).unwrap();
         let count = loaded.intents.len();
@@ -1183,7 +1234,7 @@ mod tests {
         let resolved =
             pbps_diff::resolve_with_annotations(&loaded.schema, &ids, &intents, count, &ctx)
                 .unwrap();
-        (ids, answers, resolved.ids)
+        (loaded, ids, answers, resolved.ids)
     }
 
     fn tree(project: &Project) -> Vec<(PathBuf, Vec<u8>)> {
@@ -1209,9 +1260,9 @@ mod tests {
         let file = project.schema_dir().join("parent.yml");
         let text = std::fs::read_to_string(&file).unwrap();
         std::fs::write(&file, text.replace("  code:", "  note:")).unwrap();
-        let (ids, answers, resolved) = answered(&project, "1\n");
+        let (asked, ids, answers, resolved) = answered(&project, "1\n");
         let Carry::Recorded(report) =
-            carry_answers(&project, &ids, &answers, &resolved, true).unwrap()
+            carry_answers(&project, &ids, &asked, &answers, &resolved, true).unwrap()
         else {
             panic!("the answer renames a column");
         };
@@ -1247,9 +1298,9 @@ mod tests {
             format!("# kept by hand\n{}", text.replace("  code:", "  note:")),
         )
         .unwrap();
-        let (ids, answers, resolved) = answered(&project, "1\n");
+        let (asked, ids, answers, resolved) = answered(&project, "1\n");
         let before = tree(&project);
-        let carry = carry_answers(&project, &ids, &answers, &resolved, true).unwrap();
+        let carry = carry_answers(&project, &ids, &asked, &answers, &resolved, true).unwrap();
         assert!(matches!(carry, Carry::Refused));
         // Neither the declaration nor the identity files changed by a byte.
         assert_eq!(tree(&project), before);
@@ -1262,9 +1313,9 @@ mod tests {
         let file = project.schema_dir().join("parent.yml");
         let text = std::fs::read_to_string(&file).unwrap();
         std::fs::write(&file, text.replace("  code:", "  note:")).unwrap();
-        let (ids, answers, resolved) = answered(&project, "2\nno longer needed\n");
+        let (asked, ids, answers, resolved) = answered(&project, "2\nno longer needed\n");
         let before = tree(&project);
-        let carry = carry_answers(&project, &ids, &answers, &resolved, true).unwrap();
+        let carry = carry_answers(&project, &ids, &asked, &answers, &resolved, true).unwrap();
         assert!(matches!(carry, Carry::Nothing));
         assert_eq!(tree(&project), before);
     }
@@ -1285,13 +1336,67 @@ mod tests {
             .replace("  code:", "  note:"),
         )
         .unwrap();
-        let (ids, answers, resolved) = answered(&project, "1\n");
-        let Carry::Recorded(_) = carry_answers(&project, &ids, &answers, &resolved, true).unwrap()
+        let (asked, ids, answers, resolved) = answered(&project, "1\n");
+        let Carry::Recorded(_) =
+            carry_answers(&project, &ids, &asked, &answers, &resolved, true).unwrap()
         else {
             panic!("the answer renames a column of a table that is itself being renamed");
         };
         let carried = std::fs::read_to_string(&file).unwrap();
         assert!(carried.contains("uq: [note]"), "{carried}");
         assert!(carried.contains("renamed_from: main.parent"), "{carried}");
+    }
+
+    /// The answer is valid for the bytes that produced the question. A declaration
+    /// that was changed back while the person thought is not the one they were asked
+    /// about: carrying the answer would rename a key they never saw.
+    #[test]
+    fn an_answer_for_declarations_that_changed_meanwhile_writes_and_records_nothing() {
+        let project = recorded("stale");
+        let file = project.schema_dir().join("parent.yml");
+        let text = std::fs::read_to_string(&file).unwrap();
+        std::fs::write(&file, text.replace("  code:", "  note:")).unwrap();
+        let (asked, ids, answers, resolved) = answered(&project, "1\n");
+        // Changed back between the question and the answer.
+        std::fs::write(&file, &text).unwrap();
+        let before = tree(&project);
+        let carry = carry_answers(&project, &ids, &asked, &answers, &resolved, true).unwrap();
+        assert!(matches!(carry, Carry::Stale));
+        assert_eq!(tree(&project), before);
+        assert_eq!(crate::read_ids(&project).unwrap(), ids);
+        // Positive: the same answer on the files it was asked of is carried.
+        std::fs::write(&file, text.replace("  code:", "  note:")).unwrap();
+        let carry = carry_answers(&project, &ids, &asked, &answers, &resolved, true).unwrap();
+        assert!(matches!(carry, Carry::Recorded(_)));
+    }
+
+    /// Two declarations that map to one identity path cannot be planned. Nothing is
+    /// written at that point, so it is a refusal like the others: its own text is
+    /// printed, and the prompt falls through to the commands.
+    #[test]
+    fn an_identity_tree_that_cannot_be_planned_is_a_refusal_not_an_error() {
+        let project = recorded("clash");
+        let dir = project.schema_dir();
+        let file = dir.join("parent.yml");
+        let text = std::fs::read_to_string(&file).unwrap();
+        std::fs::write(&file, text.replace("  code:", "  note:")).unwrap();
+        std::fs::write(
+            dir.join("other.yml"),
+            "table: main.other\ncolumns:\n  id: {type: integer, nullable: false}\nprimary_key: \
+             [id]\n",
+        )
+        .unwrap();
+        std::fs::write(
+            dir.join("other.yaml"),
+            "table: main.another\ncolumns:\n  id: {type: integer, nullable: false}\nprimary_key: \
+             [id]\n",
+        )
+        .unwrap();
+        let (asked, ids, answers, resolved) = answered(&project, "1\n");
+        let before = tree(&project);
+        let carry = carry_answers(&project, &ids, &asked, &answers, &resolved, true)
+            .expect("a refusal, not an error");
+        assert!(matches!(carry, Carry::Refused));
+        assert_eq!(tree(&project), before);
     }
 }

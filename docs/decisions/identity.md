@@ -2319,6 +2319,22 @@ change N`, measured); the plan is now made again from the files as they stand. T
 refusal of a rename the prompt cannot carry is always the same refusal the command
 makes, because both call `plan_rewrite`.
 
+An answer is valid for the bytes that produced the question (round 1 of review of
+this decision found it was not). `plan` asks from one read of the declarations, and
+carrying the answer reads them again; a file changed meanwhile (changed back by an
+editor, a pull) would have classified the answer against bytes the person never saw,
+possibly as the command's form, renaming a key they did not write, and recorded an
+identity resolved against the first read. The second read is therefore compared with
+the first, as parsed (`Loaded` equality, the same project the question was asked of):
+a difference writes nothing, records nothing, prints one line, and the plan starts
+again from the files (`Resolved::Reload`). The whole-project read is the one the carry
+makes anyway; no third read is added, and the write-time check of DEC-3325.3 still
+guards the window after it. Where an answer carries nothing (a drop, a type) the
+identity is recorded from the first read as it was before this decision; that path is
+not changed here. An identity tree that cannot be planned (two declarations that map
+to one identity path) is a refusal with its own text, then the commands of 6.4, not an
+error that leaves `plan`: nothing is written at that point.
+
 <a id="dec-3325-8"></a>
 
 **DEC-3325.8. Three points the design left open (#3325 part a1b).** (1) A result of

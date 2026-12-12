@@ -5312,7 +5312,7 @@ fn cmd_intent_with(
     // A rename the walk can carry reads and rewrites the declarations; every
     // other intent only reads them, as before.
     let (mut loaded, rewrite) = if rename_files::carries(&supplied) {
-        let (loaded, rewrite) = rename_files::plan_rewrite(project, &ids, &supplied)?;
+        let (loaded, rewrite) = rename_files::plan_rewrite(project, &ids, &supplied, None)?;
         if rewrite.is_stopped() {
             rewrite.show_refused();
             return Err(Found::reported().into());
@@ -5451,7 +5451,18 @@ fn resolve_with_intent(
                     // (a file that is not canonical) leaves nothing recorded, so the
                     // user is back where they started with the reason named.
                     let answered = &intents[annotation_count..];
-                    match rename_files::carry_answers(project, ids, answered, &r.ids, quiet)? {
+                    match rename_files::carry_answers(
+                        project, ids, loaded, answered, &r.ids, quiet,
+                    )? {
+                        rename_files::Carry::Stale => {
+                            if !quiet {
+                                eprintln!(
+                                    "The declarations changed while you were answering, so nothing \
+                                     was recorded. Asking again from the files as they are now."
+                                );
+                            }
+                            return Ok(Resolved::Reload);
+                        }
                         rename_files::Carry::Refused => break,
                         rename_files::Carry::Recorded(report) => {
                             if !quiet {
