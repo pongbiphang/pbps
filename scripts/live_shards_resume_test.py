@@ -53,8 +53,9 @@ if args[:1] == ["metadata"]:
     if "FAKE_METADATA" in os.environ:
         sys.stdout.write(os.environ["FAKE_METADATA"])
         sys.exit(int(os.environ.get("FAKE_METADATA_CODE", "0")))
-    # Cargo reads the build directory as a template, where a brace opens a variable.
-    if "{{" in os.environ.get("CARGO_BUILD_BUILD_DIR", ""):
+    # Cargo reads the build directory as a template, where a brace opens a variable,
+    # from the variable and from the configuration alike (measured on Cargo 1.100).
+    if "{{" in (os.environ.get("CARGO_BUILD_BUILD_DIR") or os.environ.get("FAKE_BUILD_DIR") or ""):
         sys.stderr.write("error: unexpected variable in build.build-dir path\\n")
         sys.exit(101)
     target = os.environ.get("CARGO_TARGET_DIR") or os.path.join(os.getcwd(), "target")
@@ -1290,6 +1291,37 @@ class IndependentFailures(Harness):
         self.assertFalse(path.exists())
         self.assertFalse(seen.exists(), "the child must not have run")
 
+    def test_a_build_directory_that_resolves_to_a_braced_target_is_told_its_own_spelling(self):
+        # Configured through a brace-free link to the very directory a braced target
+        # names, the build directory does not follow the new target, so it is set. It
+        # is set from its own spelling: the target's text is not a valid template.
+        tree = git(self.repo, "rev-parse", "HEAD^{tree}")
+        braced = self.own_directory("{ssd}") / "cache"
+        braced.mkdir()
+        link = self.runs / f"same-directory-link-{self.counter}"
+        link.symlink_to(braced, target_is_directory=True)
+        for check_args in (None, ["--python", "scripts/check_demo.py"]):
+            with self.subTest(check_args=check_args):
+                seen = self.runs / f"same-link-env-{self.counter}"
+                result, path = self.image_proof(env={"CARGO_TARGET_DIR": str(braced), "FAKE_BUILD_DIR": str(link),
+                                                     "FAKE_CARGO_ENV": str(seen)}, check_args=check_args)
+                self.assertEqual(result.returncode, 0, result.stdout + result.stderr)
+                own = str(self.proof_directory(braced, tree))
+                self.assertIn("{ssd}", own)
+                self.assertEqual(json.loads(path.read_text())["cargo_directories"], [own])
+                self.assertEqual(json.loads(seen.read_text().splitlines()[0]),
+                                 {"CARGO_TARGET_DIR": own, "CARGO_BUILD_BUILD_DIR": str(link / "pbps-proof" / tree)})
+        # Negative: a build directory configured with braces of its own is Cargo's
+        # refusal, raised on the configuration itself, before any child runs.
+        broken = self.own_directory("{configured}")
+        seen = self.runs / f"same-link-refused-env-{self.counter}"
+        result, path = self.image_proof(env={"CARGO_TARGET_DIR": str(braced), "FAKE_BUILD_DIR": str(broken),
+                                             "FAKE_CARGO_ENV": str(seen)})
+        self.assertNotEqual(result.returncode, 0)
+        self.assertIn("cargo metadata failed", result.stderr)
+        self.assertFalse(path.exists())
+        self.assertFalse(seen.exists(), "the child must not have run")
+
     def test_a_build_directory_variable_a_cargo_without_one_ignores_is_not_checked(self):
         # Before 1.91 Cargo reports no build directory: an inherited variable moves
         # nothing, so it is removed and not held to the per-tree name.
@@ -1306,7 +1338,8 @@ class IndependentFailures(Harness):
 
     def test_a_build_directory_configured_to_the_target_path_is_set_and_a_braced_one_refused(self):
         # Configured to equal the target, it does not follow the new target, so it is
-        # set; as a template a braced path then fails, before any child runs.
+        # set, from its own spelling. Braces in a configured build directory are
+        # Cargo's own refusal (measured on 1.100), raised before any child runs.
         tree = git(self.repo, "rev-parse", "HEAD^{tree}")
         base = self.own_directory("configured-equal")
         seen = self.runs / f"configured-equal-env-{self.counter}"
