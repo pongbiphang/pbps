@@ -17530,96 +17530,81 @@ fn doctor_examines_a_postgres_environment() {
     assert_eq!(code(&o), 2, "{}{}", stdout(&o), stderr(&o));
 }
 
+/// A `__pbps_state` without the projected columns is a ledger this build cannot
+/// read: every command that meets it says so by name, none reads it as a
+/// database with no ledger or as one that is not pbps's, and the table keeps
+/// its shape and its row (DEC-3406.3).
 #[test]
 #[ignore = "needs a live PostgreSQL; set PBPS_TEST_PG_DB (see scripts/live-tests-pg.sh)"]
-fn ledger_migration_guidance_keeps_the_explicit_or_configured_target() {
-    struct Role(String, String);
-    impl Drop for Role {
-        fn drop(&mut self) {
-            let _ = try_on_server(&self.0, &format!("DROP ROLE {}", self.1));
+fn every_command_refuses_a_ledger_without_the_projected_columns_by_name() {
+    let server = server();
+    let own = OwnDatabase::new(&server, "unprojected3406");
+    let connection = own.connection();
+    let d = Demo::new("unprojected3406");
+    d.table(ONE_COLUMN);
+    assert_eq!(code(&d.run(&["plan"])), 0);
+    d.commit();
+    let o = d.run(&["baseline", "--db", connection, "--reason", "current"]);
+    assert_eq!(code(&o), 0, "{}{}", stdout(&o), stderr(&o));
+    // A plan saved while the ledger was current, for `apply` to meet the other.
+    d.table(TWO_COLUMNS);
+    assert_eq!(code(&d.run(&["plan"])), 0);
+    d.commit();
+    let plan = d.dir.join("plan.json");
+    let plan = plan.to_str().unwrap();
+    let o = d.run(&["plan", "--db", connection, "--out", plan]);
+    assert_eq!(code(&o), 0, "{}{}", stdout(&o), stderr(&o));
+    let checksum = plan_checksum(std::path::Path::new(plan));
+    on_server(
+        connection,
+        "ALTER TABLE public.__pbps_state DROP COLUMN state_version, DROP COLUMN tables_count, DROP COLUMN modules_count, DROP COLUMN staged_completed, DROP COLUMN staged_total",
+    );
+
+    let refusal = pbps_db::ledger::unreadable_ledger("public.__pbps_state");
+    let refusal = refusal.lines().next().expect("a first line");
+    let commands: [&[&str]; 7] = [
+        &["state", "list", "--db", connection],
+        &["state", "prune", "--db", connection, "--keep", "1"],
+        &["plan", "--db", connection],
+        &[
+            "apply",
+            "--db",
+            connection,
+            "--plan",
+            plan,
+            "--checksum",
+            &checksum,
+        ],
+        &["baseline", "--db", connection, "--reason", "again"],
+        &["bootstrap", "--db", connection],
+        &["doctor", "--db", connection],
+    ];
+    for args in commands {
+        let o = d.run(args);
+        let said = format!("{}{}", stdout(&o), stderr(&o));
+        assert_ne!(code(&o), 0, "{args:?}: {said}");
+        assert!(said.contains(refusal), "{args:?}: {said}");
+        for other in ["no pbps ledger", "not the ones pbps creates"] {
+            assert!(!said.contains(other), "{args:?}: {said}");
         }
     }
-    let server = server();
-    let role = Role(
-        server.clone(),
-        format!("pbps_target444_{}", std::process::id()),
-    );
-    let password = "pbpsTarget444!1";
-    let own = OwnDatabase::new(&server, "migration_target444");
-    let rt = tokio::runtime::Builder::new_current_thread()
-        .enable_all()
-        .build()
-        .unwrap();
-    rt.block_on(async {
-        let mut conn = pbps_db::Conn::connect(pbps_db::Driver::Postgres, own.connection()).await.unwrap();
-        pbps_pg::state::ensure_tables(&mut conn).await.unwrap();
-        conn.execute("ALTER TABLE public.__pbps_state DROP COLUMN state_version, DROP COLUMN tables_count, DROP COLUMN modules_count, DROP COLUMN staged_completed, DROP COLUMN staged_total").await.unwrap();
-    });
     on_server(
-        own.connection(),
-        &format!(
-            "CREATE ROLE {0} LOGIN PASSWORD '{password}'; GRANT USAGE ON SCHEMA public TO {0}; GRANT SELECT, INSERT, DELETE ON public.__pbps_state, public.__pbps_lock TO {0};",
-            role.1
-        ),
+        connection,
+        "DO $$ BEGIN
+             IF EXISTS (SELECT 1 FROM pg_attribute WHERE attrelid = 'public.__pbps_state'::regclass
+                        AND attname = 'state_version' AND NOT attisdropped)
+             THEN RAISE EXCEPTION 'the refusal added a column'; END IF;
+             IF (SELECT count(*) FROM public.__pbps_state) <> 1
+             THEN RAISE EXCEPTION 'the ledger''s rows changed'; END IF;
+         END $$",
     );
-    let connection = format!(
-        "{} user={} password={password}",
-        own.connection()
-            .split_whitespace()
-            .filter(|w| !w.starts_with("user=") && !w.starts_with("password="))
-            .collect::<Vec<_>>()
-            .join(" "),
-        role.1
-    );
-    let d = Demo::new("migration-target444");
-    succeeds(d.run(&["plan"]));
-    d.commit();
-    // The first refusal has no configured environment that bare doctor could inspect.
-    for configured in [false, true] {
-        let output = if configured {
-            std::fs::write(d.dir.join("pbps.yml"), "dialect: postgres\nenvironments:\n  target:\n    url_env: PBPS_MIGRATION_TARGET444\n").unwrap();
-            d.commit();
-            d.run_with_env(
-                &["bootstrap", "--env", "target"],
-                &[("PBPS_MIGRATION_TARGET444", &connection)],
-            )
-        } else {
-            d.run(&["bootstrap", "--db", &connection])
-        };
-        let message = format!("{}{}", stdout(&output), stderr(&output));
-        assert_eq!(code(&output), 1, "{message}");
-        assert!(
-            message.contains("public.__pbps_state is missing the timeline columns"),
-            "{message}"
-        );
-        assert!(
-            message.contains("state_version") && message.contains("staged_total"),
-            "{message}"
-        );
-        assert!(
-            message.contains("needs ownership of public.__pbps_state"),
-            "{message}"
-        );
-        // Before issue #167 this seam rendered the ownership refusal as the
-        // literal `db error`; the server's own sentence is what a reader
-        // needs beside the guidance the assertion above already checks.
-        assert!(
-            message.contains("this role could not add them.")
-                && message.contains("must be owner of table __pbps_state"),
-            "{message}"
-        );
-        assert!(
-            message.contains(
-                "Connect as the table's owner, or as a role that inherits its privileges"
-            ),
-            "{message}"
-        );
-        assert!(!message.contains("pbps doctor"), "{message}");
-        assert!(
-            !message.contains(password) && !message.contains(&connection),
-            "credentials must stay out of guidance"
-        );
-    }
+    // What the refusal says to do, and it works: drop the old table, record again.
+    on_server(connection, "DROP TABLE public.__pbps_state");
+    let o = d.run(&["baseline", "--db", connection, "--reason", "again"]);
+    assert_eq!(code(&o), 0, "{}{}", stdout(&o), stderr(&o));
+    let o = d.run(&["state", "list", "--db", connection]);
+    assert_eq!(code(&o), 0, "{}{}", stdout(&o), stderr(&o));
+    assert!(stdout(&o).contains("baseline"), "{}", stdout(&o));
 }
 
 /// #820: a deploying role that may not `SELECT` from `public.__pbps_state` is

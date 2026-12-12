@@ -500,6 +500,10 @@ entry here.
     `Msg 2714: There is already an object named '__pbps_state' in the
     database.` — rather than skip. No corresponding change was made there.
 
+    Superseded in part by DEC-3406.3 (#3406): `migrate_timeline_columns` and its
+    `ALTER` are deleted, so of the two later failures named above only the
+    insert's remains.
+
 <a id="dec-313-1"></a>
 
 **DEC-313.1. Before its first write, a PostgreSQL command compares the ledger's two
@@ -530,6 +534,8 @@ recipe pbps created as someone else's. A `__pbps_state`
 missing any of #103's five timeline columns is the recipe too: each is
 a plain nullable integer with no default, and the migration adds
 whichever are missing.
+
+Superseded by DEC-3406.3 (#3406): a `__pbps_state` missing any of those columns is no longer the recipe and nothing adds them; it is refused by name as a ledger this build cannot read.
 
 **And the owner**, because the shape alone is checked once: an owner can
 add a trigger after the check passes. Trusted is the deployment account,
@@ -773,6 +779,8 @@ A subset of #103's timeline columns stays the recipe, but the migration now
 asks for all five rather than `state_version` alone, so a ledger lacking one of
 the others is migrated before `record` writes to it (#841).
 
+Superseded by DEC-3406.3 (#3406): there is no migration and no accepted subset; a ledger lacking one column is refused like one lacking all five.
+
 Because the recipe now requires `heap`, both `CREATE TABLE`s say `USING heap`
 instead of taking `default_table_access_method`: a deployment account whose
 setting names another installed method would otherwise create a ledger that the
@@ -1009,6 +1017,8 @@ owner an event trigger blocks, and by
 `a_role_without_ownership_is_refused_by_name_on_a_pre_migration_ledger` for
 the DML-only non-owner who is correctly told to obtain ownership (both in
 `crates/pbps-pg/tests/live.rs`).
+
+Superseded by DEC-3406.3 (#3406): the timeline-column migration, its `42501` diagnosis and these tests are deleted; no command runs `ALTER TABLE` on the ledger.
 
 <a id="dec-898-1"></a>
 
@@ -1330,7 +1340,7 @@ Rejected:
 
 - **A read creates nothing and writes nothing.** A fresh database's schema is empty after any read, and a read of a ledger changes neither the data version nor the schema version. The only thing a read sets on the connection is the wait for another writer. A read is not stopped by a writer elsewhere in either journal mode (measured: the reader sees the last committed data while another connection holds `BEGIN IMMEDIATE`).
 - **Three answers.** No state table is `NotInitialized`, whose remedy is `baseline` or `bootstrap`. A table with no entries is `Ok(None)` or an empty list. An entry that cannot be read is `BadEntry` for the call that asked for it, naming its id, and the raw entry stays reachable through `entry` so the caller learns why. Something that is not an ordinary table in the state name is refused and is neither absent nor present, as in DEC-2950.11. Every reader asks first, so `deployed_revision` and `has_applied_plan` also answer `NotInitialized` for an absent ledger; PostgreSQL answers those two with the engine's "no such table", which this engine cannot tell from any other error (the generic code 1, text only), and an absent ledger read as `false` or `None` would be the wrong answer to "was this applied".
-- **One statement for the timeline.** It selects the projected columns, and `state_json` only for a row with no `state_version`, as `CASE WHEN state_version IS NULL THEN state_json END`. PostgreSQL and SQL Server need a second, chunked statement because a role may be denied the column and because a ledger from before the projection exists; this ledger is created with the projection and SQLite has no column privileges, so there is no migration, no probe for the columns and no chunking, and no window in which a concurrent prune takes a row between two statements. A row whose projection is complete never reads or parses its snapshot (tested with a snapshot that is not JSON).
+- **One statement for the timeline.** It selects the projected columns, and `state_json` only for a row with no `state_version`, as `CASE WHEN state_version IS NULL THEN state_json END`. PostgreSQL and SQL Server need a second, chunked statement because a role may be denied the column and because a ledger from before the projection exists (superseded by DEC-3406.3, #3406: neither server engine reads `state_json` for the timeline at all); this ledger is created with the projection and SQLite has no column privileges, so there is no migration, no probe for the columns and no chunking, and no window in which a concurrent prune takes a row between two statements. A row whose projection is complete never reads or parses its snapshot (tested with a snapshot that is not JSON).
 - **An unreadable row is that row's.** A version outside the readable range, a count that is negative, NULL beside a version, a half staged pair, a value of the wrong type in a projected column, and a snapshot that does not parse are each carried as `Unreadable` on the row, and the rows around it are intact. The version is asked before any other projected column is read, so a newer build's row that also holds a value this build cannot parse is refused as the version it is. A column of the statement that is missing or NULL where the table says `NOT NULL`, and a statement that returned the wrong number of columns, are thrown, because they would show on every row. A wrong type in a projected integer column is carried because SQLite does not enforce a column's type, so a hand-edited row can hold one and a drifted statement could not.
 - **Nothing is defaulted.** A NULL optional column is `None`, never an empty string; `Record::optional_text` and `Record::optional_integer` read NULL as absent and a value of another type as an error, so a mistyped value cannot read as its absence.
 - **`LIMIT` is bound from a `u32`**, which is never negative; a negative value would read as "no limit".
@@ -1395,6 +1405,8 @@ Rejected:
 - **The steps the flow calls and does not contain are three hooks:** `ensure_tables` (creation, its race, the trust or misspelling check, the migration), `refuse_untrusted` (asked before the deletes of `prune` and `unlock`) and `timeline_columns_present`. They are a small trait beside the spec and arrive with the flow that calls them; the reads need none.
 - **The engines keep their public functions.** `pbps_pg::state::latest(conn)` and the like stay, as one call into the flow with the engine's spec, with the engine's measured reasons in their comments. No caller and no live test changes; both live suites passing unchanged is the acceptance of each step.
 - **The stop point of #2988 is recorded as not met.** Measured before any code, the flow that is the same is about a third of PostgreSQL's module and somewhat over half of SQL Server's, so neither module ends "well under half". The larger part of each is that engine's own safety work. The maintainer chose to go ahead: a fix to the flow is then made once, and a new engine writes no flow, only its statements, its codes and its own hazards.
+
+Superseded by DEC-3406.3 (#3406): there are two hooks, `ensure_tables` without a migration and `refuse_untrusted`; `timeline_columns_present` is gone.
 
 Rejected:
 - **Statements built from fragments** (a table, a placeholder style, a timestamp rendering, a limit clause). It removes more lines and puts each engine's grammar in `pbps-db`; an engine with neither `RETURNING` nor `OUTPUT` would then need a change to the builder and to the flow.
@@ -1466,3 +1478,20 @@ Rejected:
 Rejected:
 - **A second persisted field for the addresses.** The identity map already is that record.
 - **Replaying the statements so far at each checkpoint.** It gives the same map at O(N) a checkpoint and keeps no state a resume can trust.
+
+<a id="dec-3406-3"></a>
+
+**DEC-3406.3. A `__pbps_state` without the projected columns is a ledger this build cannot read, refused by name; nothing migrates it, and no server engine reads `state_json` for the timeline (#3406).** DEC-3406.1 applied to the ledger table: the `ALTER TABLE` that added the five columns of DECISIONS 435, the query for a table without them, the second query that read an old row's `state_json`, and the shape hook that chose between them are deleted.
+
+- **One refusal, one wording** (`pbps_db::ledger::unreadable_ledger`), for every read and write. It names the table, says it was left as it was found, and says how to start again. The remedy is to drop the table, not to rename it: a renamed table keeps its constraint and index names, which the new one needs.
+- **The probe is where it is asked.** `is_initialized` already runs before every read, `prune` included, so its statement names the five columns and the engine's "no such column" answer (SQL Server 207, PostgreSQL 42703, `LedgerSpec::missing_column`) becomes the refusal. No query is added. The answer alone is not enough elsewhere: `latest`, `history` and `entry` name only older columns and would read an old table as a current one.
+- **The writes.** SQL Server's `ensure_tables` asks the same probe after creating what is missing, so `lock` refuses before an apply runs a statement. PostgreSQL already compares the ledger with its recipe before a write (DEC-313.1); a state table that is the recipe less some projected columns, with no other difference, gets this refusal there and not "not the ones pbps creates" (`LedgerFit::Unprojected`). `doctor`'s trust check reports nothing for it, since its read of the ledger says the refusal. PostgreSQL's `unlock` runs the recipe check and so refuses; SQL Server's `unlock` touches only the lock table and still releases.
+- **A row with no `state_version`** in a table that has the columns is carried in the timeline as `UnsupportedVersion`, like a row at a version this build does not read (DECISIONS 218). Its `state_json` is not asked for.
+- **`Unreadable::Denied` is gone**, with `state.entry-denied` and the `denied` kind of `state list`: only the deleted query could produce them. A principal denied `state_json` still lists the timeline, which never asks for it.
+
+SQLite's ledger was created with the columns and never had the migration.
+
+Rejected:
+- **A shape probe before each command.** It is a second query on the path every `plan` and `apply` takes, for a table only a development build made.
+- **Reading an old table's rows as unreadable entries.** A write would still need the columns, so `state list` would show a history that no command can add to.
+

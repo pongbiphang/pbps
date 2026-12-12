@@ -3457,23 +3457,6 @@
             "kind",
             "detail"
           ]
-        },
-        {
-          "description": "The engine refused this reader's principal the recorded state. `detail`\nis what the engine said was refused — a permission to grant, not a\nbuild to change and not damage to repair.",
-          "type": "object",
-          "properties": {
-            "detail": {
-              "type": "string"
-            },
-            "kind": {
-              "type": "string",
-              "const": "denied"
-            }
-          },
-          "required": [
-            "kind",
-            "detail"
-          ]
         }
       ]
     },

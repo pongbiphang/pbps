@@ -151,10 +151,9 @@ pub struct TimelineEntry {
 
 /// The four numbers [`crate::TimelineEntry`] draws from a recorded state.
 ///
-/// Read straight from the ledger's projected columns for a row recorded after
-/// they existed; read out of a full [`StateSnapshot`] parse for one recorded
-/// before (DECISIONS 435) — either way the timeline needs only these, never
-/// the schema or the identity mapping the full snapshot also carries.
+/// Read straight from the ledger's projected columns (DECISIONS 435): the
+/// timeline needs only these, never the schema or the identity mapping the full
+/// snapshot also carries.
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 pub struct TimelineState {
     /// The recorded state's own format version ([`StateSnapshot::version`]).
@@ -172,9 +171,8 @@ pub struct TimelineState {
 }
 
 impl TimelineState {
-    /// Reads the four numbers off a fully-parsed snapshot — the fallback path
-    /// for a row recorded before the projected columns existed, or written by
-    /// hand (DECISIONS 435).
+    /// Reads the four numbers off a fully-parsed snapshot: for a ledger that
+    /// reads a row with no projection from its own JSON (DEC-2950.12).
     pub fn from_snapshot(snapshot: &StateSnapshot) -> Self {
         TimelineState {
             version: snapshot.version,
@@ -187,9 +185,8 @@ impl TimelineState {
         }
     }
 
-    /// Builds from the ledger's own projected columns — the fast path for a
-    /// row recorded after they existed (DECISIONS 435) — refusing first if
-    /// `version` is not one this build reads.
+    /// Builds from the ledger's own projected columns (DECISIONS 435),
+    /// refusing first if `version` is not one this build reads.
     ///
     /// The only constructor that takes a bare `version: u32` rather than a
     /// parsed [`StateSnapshot`], and the only place
@@ -197,9 +194,9 @@ impl TimelineState {
     /// row a newer pbps wrote populates these columns like any other, so
     /// without this check a reader on the projected path would present its
     /// counts as ordinary data instead of refusing it the way
-    /// [`StateSnapshot::read_json`]'s fallback already does (a round-1 review
-    /// finding on #103's own PR — the two paths had come to disagree about
-    /// what "readable" means). Routing every projected row through this one
+    /// [`StateSnapshot::read_json`] does (a round-1 review finding on #103's
+    /// own PR — the two readers had come to disagree about what "readable"
+    /// means). Routing every projected row through this one
     /// function, rather than checking the version and calling a plain
     /// constructor beside it, is what keeps a third path from skipping the
     /// check the same way.
@@ -378,6 +375,23 @@ pub fn holder_application_name(locked_by: &str) -> Option<String> {
         .strip_prefix(APPLICATION_NAME_MARKER)?
         .strip_suffix(']')?;
     serde_json::from_str::<String>(quoted).ok()
+}
+
+/// What every command says about a state table that lacks the projected
+/// columns (DEC-3406.3): a table this build cannot read, which is neither an
+/// absent ledger nor an empty one. `table` is the engine's own qualified name.
+///
+/// The remedy is to drop the table and not to rename it: the constraint and
+/// index names stay with a renamed table and would refuse the new one.
+#[must_use]
+pub fn unreadable_ledger(table: &str) -> String {
+    format!(
+        "{table} is a ledger this build cannot read: it lacks columns this build records \
+         (state_version, tables_count, modules_count, staged_completed, staged_total). \
+         It was left as it was found.\n\
+         If its history matters, save its rows first. Then drop the table and record the \
+         database again with `pbps baseline --reason ...`."
+    )
 }
 
 #[derive(Debug, thiserror::Error)]

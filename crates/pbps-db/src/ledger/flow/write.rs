@@ -1,8 +1,8 @@
 //! The ledger's writes and its lock, once for every engine.
 //!
 //! As with the reads, each function sends the engine's own statement from its
-//! [`LedgerSpec`]. The steps that are the engine's own work — creating and
-//! migrating the tables, refusing a ledger it must not write through — are
+//! [`LedgerSpec`]. The steps that are the engine's own work — creating the
+//! tables, refusing a ledger it must not write through — are
 //! called through [`LedgerSteps`] at the point the order requires them.
 
 use pbps_model::StateSnapshot;

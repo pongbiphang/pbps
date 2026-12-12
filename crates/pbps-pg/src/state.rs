@@ -42,6 +42,7 @@ use pbps_db::ledger::flow::{
 };
 use pbps_db::ledger::{
     LOCK_TABLE_NAME, LedgerEntry, LedgerError, LockInfo, STATE_TABLE_NAME, TimelineEntry,
+    unreadable_ledger,
 };
 use pbps_db::{Conn, DbError, Row};
 use pbps_model::StateSnapshot;
@@ -104,28 +105,6 @@ CREATE TABLE IF NOT EXISTS public.__pbps_state (
     staged_completed integer NULL,
     staged_total     integer NULL
 ) USING heap";
-
-/// Adds the five timeline columns to a `__pbps_state` created before issue
-/// #103, if they are not there yet.
-///
-/// [`crate::state::migrate_timeline_columns`] sends this only once it has
-/// already confirmed, from the catalog, that the columns are missing —
-/// **measured** against 18.6: `ALTER TABLE ... ADD COLUMN IF NOT EXISTS`,
-/// sent by a role holding `SELECT`/`INSERT`/`DELETE` and not ownership, fails
-/// with `must be owner of table t` even when every column already exists —
-/// this engine checks ownership before it looks at `IF NOT EXISTS` at all,
-/// unlike the other engine's guarded `IF COL_LENGTH(...) IS NULL` batch (see
-/// `pbps_mssql::state::ADD_TIMELINE_COLUMNS`, which is why that one can skip
-/// the Rust-side probe this one cannot). `IF NOT EXISTS` on each column is
-/// still worth keeping, as belt beside the probe's suspenders: it is what
-/// keeps a race against a concurrent migration idempotent.
-const ADD_TIMELINE_COLUMNS: &str = "\
-ALTER TABLE public.__pbps_state
-    ADD COLUMN IF NOT EXISTS state_version    integer NULL,
-    ADD COLUMN IF NOT EXISTS tables_count     integer NULL,
-    ADD COLUMN IF NOT EXISTS modules_count    integer NULL,
-    ADD COLUMN IF NOT EXISTS staged_completed integer NULL,
-    ADD COLUMN IF NOT EXISTS staged_total     integer NULL";
 
 /// The width of `__pbps_state.reason`, in the unit `varchar(n)` is measured in
 /// on this engine: **characters** ([`ClipUnit::Characters`]).
@@ -232,7 +211,7 @@ fn select_by_id() -> String {
 const SELECT_APPLIED_PLAN: &str = "SELECT id FROM ONLY public.__pbps_state WHERE kind = $1 AND plan_checksum = $2 ORDER BY id DESC LIMIT 1";
 
 /// The newest row at or below an id whose kind is one of `kinds` bound
-/// values. Built from the count alone, like [`select_legacy_state_json`].
+/// values. Built from the count alone, never from a kind's text.
 fn select_deployed_revision(kinds: usize) -> String {
     let slots = (0..kinds)
         .map(|i| format!("${}", i + 2))
@@ -243,42 +222,16 @@ fn select_deployed_revision(kinds: usize) -> String {
     )
 }
 
-/// The timeline reads the projected columns — including the five issue #103
-/// added — and never `state_json`: a row this build cannot read, or may not
-/// read, is still a row, and getting that without ever asking for
-/// `state_json` is what lets `state list` succeed against a ledger whose
-/// `state_json` this role cannot see (the sharp test issue #103 names). A row
-/// from before the migration has `state_version IS NULL`; [`timeline`] asks
-/// [`select_legacy_state_json`] for exactly those rows, in a second
-/// statement, so the common case — every row already migrated — never sends
-/// `state_json` at all.
+/// The timeline reads the projected columns and never `state_json`: a row this
+/// build cannot read, or may not read, is still a row, and getting that without
+/// ever asking for `state_json` is what lets `state list` succeed against a
+/// ledger whose `state_json` this role cannot see (the sharp test issue #103
+/// names).
 fn select_timeline() -> String {
     let applied_at = rendered("applied_at");
     format!(
         "SELECT id, {applied_at}, kind, git_sha, plan_checksum, operator, reason,
                 state_version, tables_count, modules_count, staged_completed, staged_total
-  FROM ONLY {STATE_TABLE}
- ORDER BY id DESC LIMIT $1"
-    )
-}
-
-/// [`select_timeline`] without the five columns a `__pbps_state` from before
-/// issue #103 does not have.
-///
-/// `state list` is a read and must never require ownership of the table to
-/// run, so it cannot call [`ensure_tables`] to make the columns appear. An unmigrated ledger is a known shape instead — "absent,
-/// empty and unreadable are three different things," and this is a fourth
-/// [`timeline`] already knows how to serve: every row on it is legacy, by
-/// construction, so [`timeline`] sends this query rather than
-/// [`select_timeline`] and then asks [`select_legacy_state_json`] for every
-/// id it got back, exactly as it already does for the legacy rows a
-/// partly-migrated ledger has (a round-1 review finding on #103's own PR:
-/// the first version of this change only tested the migrated and the
-/// partly-migrated shapes, never the one a real upgrade meets first).
-fn select_timeline_unmigrated() -> String {
-    let applied_at = rendered("applied_at");
-    format!(
-        "SELECT id, {applied_at}, kind, git_sha, plan_checksum, operator, reason
   FROM ONLY {STATE_TABLE}
  ORDER BY id DESC LIMIT $1"
     )
@@ -296,17 +249,6 @@ fn select_timeline_unmigrated() -> String {
 /// parameters of its own first, so this number is not adjusted down the way
 /// the other dialect's is.
 pub(crate) const MAX_PARAMETERS: usize = 65535;
-
-/// `state_json` for exactly the rows [`timeline`] could not answer from the
-/// projected columns. Never sent when there are none, so the common case
-/// this issue exists to make cheap never runs it.
-fn select_legacy_state_json(count: usize) -> String {
-    let slots: Vec<String> = (1..=count).map(|i| format!("${i}")).collect();
-    format!(
-        "SELECT id, state_json FROM ONLY {STATE_TABLE} WHERE id IN ({})",
-        slots.join(", ")
-    )
-}
 
 /// `RETURNING id` is one round trip and cannot be confused by a trigger someone
 /// added to the ledger — the reason the other dialect writes
@@ -362,10 +304,13 @@ const INSERT_LOCK: &str =
 
 const DELETE_LOCK: &str = "DELETE FROM ONLY public.__pbps_lock WHERE id = 1";
 
-/// The cheapest statement that resolves the ledger and checks the permission to
-/// read it without returning a row. See [`is_initialized`] for why it is a
-/// statement at all.
-const PROBE_STATE: &str = "SELECT 1 AS present FROM ONLY public.__pbps_state LIMIT 0";
+/// The cheapest statement that resolves the ledger, its projected columns and
+/// the permission to read them without returning a row. See [`is_initialized`]
+/// for why it is a statement at all. It names the projected columns so that a
+/// table without them is refused here, `42703`, with no probe of its own
+/// (DEC-3406.3).
+const PROBE_STATE: &str = "SELECT state_version, tables_count, modules_count, staged_completed, staged_total \
+     FROM ONLY public.__pbps_state LIMIT 0";
 
 /// Whether both tables are already there, asked of the catalog.
 ///
@@ -419,8 +364,6 @@ static LEDGER: LazyLock<LedgerSpec> = LazyLock::new(|| LedgerSpec {
     select_deployed_revision,
     select_lock: select_lock().into(),
     select_timeline: select_timeline().into(),
-    select_timeline_unmigrated: select_timeline_unmigrated().into(),
-    select_legacy_state_json,
     insert_state_staged: INSERT_STATE_STAGED.into(),
     insert_state_not_staged: INSERT_STATE_NOT_STAGED.into(),
     select_ids: SELECT_IDS.into(),
@@ -429,14 +372,14 @@ static LEDGER: LazyLock<LedgerSpec> = LazyLock::new(|| LedgerSpec {
     delete_lock: DELETE_LOCK.into(),
     session_application_name: SESSION_APPLICATION_NAME.into(),
     row_limit: ROW_LIMIT,
-    max_parameters: MAX_PARAMETERS,
     operator_clip: (ClipUnit::Characters, OPERATOR_CHARS),
     // `ON CONFLICT DO NOTHING`: a held lock is an insert that changed nothing,
     // so a failed insert here is never "locked" — and inside a transaction it
     // has aborted the transaction, so the holder could not be read after it.
     held_lock: HeldLock::ChangesNoRow,
     missing_table: UNDEFINED_TABLE,
-    select_denied: INSUFFICIENT_PRIVILEGE,
+    missing_column: UNDEFINED_COLUMN,
+    state_table: STATE_TABLE,
     savepoint: Some(Savepoint {
         take: SAVEPOINT,
         release: RELEASE_SAVEPOINT,
@@ -456,10 +399,6 @@ impl LedgerSteps for Steps {
 
     async fn refuse_untrusted(conn: &mut Conn) -> Result<(), DbError> {
         refuse_an_untrusted_ledger(conn).await
-    }
-
-    async fn timeline_columns_present(conn: &mut Conn) -> Result<bool, DbError> {
-        timeline_columns_present(conn).await
     }
 }
 
@@ -546,14 +485,9 @@ pub async fn ensure_tables(conn: &mut Conn) -> Result<(), DbError> {
     // Ordinary tables of the right names are not yet the ledger pbps made: an
     // untrusted role with CREATE on the schema could have made them first and
     // attached code the deployment account would run on its next write
-    // (issue #313). Refused before `migrate_timeline_columns`' ALTER and
-    // before any caller's INSERT or DELETE.
-    refuse_an_untrusted_ledger(conn).await?;
-    // Both tables exist by this point, freshly created or already there —
-    // either way a `__pbps_state` from before issue #103 still needs its
-    // five timeline columns, and one just created by [`CREATE_STATE`] above
-    // already has them, so this is cheap in the common case (DECISIONS 435).
-    migrate_timeline_columns(conn).await
+    // (issue #313). Refused before any caller's INSERT or DELETE, and so is
+    // an earlier build's ledger (DEC-3406.3).
+    refuse_an_untrusted_ledger(conn).await
 }
 
 /// After the block above — whether it sent the DDL or skipped it because a
@@ -579,9 +513,8 @@ pub async fn ensure_tables(conn: &mut Conn) -> Result<(), DbError> {
 /// auto-updatable view, which does not even fail this check's own catalog
 /// question until it is asked. Nothing here makes an occupant of the right
 /// *kind* a trustworthy ledger; what it does is turn the case that already
-/// failed — loudly for the view (`must be owner of table t` from
-/// [`migrate_timeline_columns`]'s `ALTER`, or a confusing insert failure from
-/// [`record`]) or not at all for the matching decoy table — into a clear,
+/// failed — loudly for the view (a confusing insert failure from [`record`])
+/// or not at all for the matching decoy table — into a clear,
 /// named refusal for the loud case, rather than a reported success.
 ///
 /// It runs on the [`ensure_tables`] path, which only [`record`] and [`lock`]
@@ -661,13 +594,32 @@ async fn confirm_ledger_relations(conn: &mut Conn) -> Result<(), DbError> {
 /// refused `CREATE TRIGGER` with `permission denied for schema public`, so it
 /// cannot change the ledger and is no reason to refuse it.
 ///
-/// A `__pbps_state` missing any of issue #103's five timeline columns is the
-/// recipe too: [`migrate_timeline_columns`] adds whichever are missing.
+/// A state table that is the recipe without some of the projected columns, and
+/// has no other difference, is not reported: there is nothing in it to repair
+/// by hand, and every command that reads or writes it refuses it as a ledger
+/// this build cannot read (DEC-3406.3).
 ///
 /// Read-only and world-readable catalogs only, so `doctor` can ask it of the
 /// least-privileged account SPEC §8.1 describes. A ledger that is not there
 /// yet has no problems: absent is [`ensure_tables`]' business.
 pub async fn ledger_problems(conn: &mut Conn) -> Result<Vec<String>, DbError> {
+    Ok(match ledger_fit(conn).await? {
+        LedgerFit::Unprojected => Vec::new(),
+        LedgerFit::Differences(problems) => problems,
+    })
+}
+
+/// How the two ledger tables compare with the recipe.
+pub(crate) enum LedgerFit {
+    /// The state table is the recipe without one or more of the projected
+    /// columns and nothing else differs: a ledger this build cannot read
+    /// (DEC-3406.3).
+    Unprojected,
+    /// Every other difference; empty for a ledger this build writes to.
+    Differences(Vec<String>),
+}
+
+async fn ledger_fit(conn: &mut Conn) -> Result<LedgerFit, DbError> {
     // Under the catalog reader's canonical settings, not the session's: the
     // facts are deparsed text, and a setting the deployment role carries —
     // measured, `quote_all_identifiers = on` renders `PRIMARY KEY ("id")` —
@@ -680,16 +632,13 @@ pub async fn ledger_problems(conn: &mut Conn) -> Result<Vec<String>, DbError> {
         Some(row) => text(row, "me")?,
         None => return Err(DbError::BadRow("current_user returned no row".into())),
     };
-    ledger_problems_from_facts(&rows, &me)
+    ledger_fit_from_facts(&rows, &me)
 }
 
 /// Compare the same complete recipe for ordinary writes and resolver reads.
 /// Callers own the snapshot and canonical rendering scope; this comparison
 /// performs no transaction, migration, grant or other database operation.
-pub(crate) fn ledger_problems_from_facts(
-    rows: &[Row],
-    account: &str,
-) -> Result<Vec<String>, DbError> {
+pub(crate) fn ledger_fit_from_facts(rows: &[Row], account: &str) -> Result<LedgerFit, DbError> {
     let me = quoted_ident(account);
     let mut state = std::collections::BTreeSet::new();
     let mut lock = std::collections::BTreeSet::new();
@@ -732,38 +681,24 @@ pub(crate) fn ledger_problems_from_facts(
             table.insert(fact);
         }
     }
+    let mut unprojected = false;
     if !state.is_empty() {
         let full: std::collections::BTreeSet<String> =
             STATE_RECIPE.iter().map(|f| (*f).to_owned()).collect();
-        let before_103: std::collections::BTreeSet<String> = STATE_RECIPE
+        let rest: std::collections::BTreeSet<String> = STATE_RECIPE
             .iter()
             .filter(|f| {
-                !STATE_TIMELINE_COLUMNS
+                !PROJECTED_COLUMNS
                     .iter()
                     .any(|c| f.starts_with(&format!("column {c} ")))
             })
             .map(|f| (*f).to_owned())
             .collect();
-        // Every fact of the pre-#103 recipe, and nothing outside the full
-        // one. Any subset of the five timeline columns passes: each is a
-        // plain nullable integer with no default, so none can run code, and
-        // `migrate_timeline_columns` adds whichever are missing
-        // (`ADD COLUMN IF NOT EXISTS`).
-        if !(state.is_subset(&full) && before_103.is_subset(&state)) {
-            let extra: std::collections::BTreeSet<String> =
-                state.difference(&full).cloned().collect();
-            let lacking: std::collections::BTreeSet<String> =
-                before_103.difference(&state).cloned().collect();
-            problems.extend(differences(
-                STATE_TABLE_NAME,
-                &extra,
-                &std::collections::BTreeSet::new(),
-            ));
-            problems.extend(
-                lacking
-                    .iter()
-                    .map(|f| format!("{LEDGER_SCHEMA}.{STATE_TABLE_NAME} lacks {f}")),
-            );
+        if state != full {
+            unprojected = state.is_subset(&full) && rest.is_subset(&state);
+            if !unprojected {
+                problems.extend(differences(STATE_TABLE_NAME, &state, &full));
+            }
         }
     }
     if !lock.is_empty() {
@@ -773,7 +708,11 @@ pub(crate) fn ledger_problems_from_facts(
             problems.extend(differences(LOCK_TABLE_NAME, &lock, &recipe));
         }
     }
-    Ok(problems)
+    Ok(if unprojected && problems.is_empty() {
+        LedgerFit::Unprojected
+    } else {
+        LedgerFit::Differences(problems)
+    })
 }
 
 /// One line per fact the table holds that the recipe does not, and per recipe
@@ -793,17 +732,19 @@ fn differences(
 }
 
 /// Refuses, with [`untrusted_ledger_message`], when [`ledger_problems`] finds
-/// anything: the one gate in front of every statement that writes to the
+/// anything, and an earlier build's ledger as one this build cannot read: the
+/// one gate in front of every statement that writes to the
 /// ledger. [`ensure_tables`] asks it for `record` and `lock`; [`prune`] and
 /// [`unlock`] ask it before their DELETE (#396), because a DELETE fires a
 /// trigger and follows a view exactly as an INSERT does, and a stale lock is
 /// cleared under the same account that would run whatever is attached.
 async fn refuse_an_untrusted_ledger(conn: &mut Conn) -> Result<(), DbError> {
-    let problems = ledger_problems(conn).await?;
-    if problems.is_empty() {
-        Ok(())
-    } else {
-        Err(DbError::Refused(untrusted_ledger_message(&problems)))
+    match ledger_fit(conn).await? {
+        LedgerFit::Unprojected => Err(DbError::Refused(unreadable_ledger(STATE_TABLE))),
+        LedgerFit::Differences(problems) if problems.is_empty() => Ok(()),
+        LedgerFit::Differences(problems) => {
+            Err(DbError::Refused(untrusted_ledger_message(&problems)))
+        }
     }
 }
 
@@ -829,9 +770,9 @@ pub fn untrusted_ledger_message(problems: &[String]) -> String {
     )
 }
 
-/// The five columns issue #103 added to `__pbps_state`, which a ledger from
-/// before it may still lack.
-const STATE_TIMELINE_COLUMNS: [&str; 5] = [
+/// The columns of `__pbps_state` that project the recorded state for the
+/// timeline (DECISIONS 435).
+const PROJECTED_COLUMNS: [&str; 5] = [
     "state_version",
     "tables_count",
     "modules_count",
@@ -1168,113 +1109,6 @@ fn relkind_name(relkind: &str) -> &'static str {
     }
 }
 
-/// Whether the ledger's timeline-projection columns (issue #103) are already
-/// there — **all five**, not `state_version` alone (#841). The integrity check
-/// accepts any subset of them, since each is a plain nullable integer with no
-/// default; asking only for `state_version` let a ledger that had it and lacked
-/// another skip the migration, and `record`'s INSERT then failed on the missing
-/// column. Every caller wants "can the five be read and written": the
-/// migration adds whichever are missing (`ADD COLUMN IF NOT EXISTS`), and the
-/// timeline falls back to `state_json` until it has.
-///
-/// `pg_attribute` joined by name, like [`ledger_is_there`]: world-readable, so
-/// this can be asked before [`migrate_timeline_columns`] decides whether to
-/// send `ALTER TABLE` at all — which this engine's ownership rule makes
-/// mandatory rather than an optimization (see that function's doc comment).
-pub(crate) async fn timeline_columns_present(conn: &mut Conn) -> Result<bool, DbError> {
-    let rows = conn.query(&timeline_columns_probe()).await?;
-    let present: i64 = rows
-        .first()
-        .map(|row| number(row, "present"))
-        .transpose()?
-        .unwrap_or(0);
-    Ok(present == STATE_TIMELINE_COLUMNS.len() as i64)
-}
-
-fn timeline_columns_probe() -> String {
-    let columns = STATE_TIMELINE_COLUMNS
-        .iter()
-        .map(|c| format!("'{c}'"))
-        .collect::<Vec<_>>()
-        .join(", ");
-    format!(
-        "SELECT count(*)::int8 AS present
-           FROM pg_catalog.pg_attribute a
-           JOIN pg_catalog.pg_class c ON c.oid = a.attrelid
-           JOIN pg_catalog.pg_namespace n ON n.oid = c.relnamespace
-          WHERE n.nspname = '{LEDGER_SCHEMA}' AND c.relname = '{STATE_TABLE_NAME}'
-            AND a.attname IN ({columns})
-            AND a.attnum > 0 AND NOT a.attisdropped"
-    )
-}
-
-/// Adds the timeline columns to a `__pbps_state` from before issue #103, if
-/// [`timeline_columns_present`] says they are not there yet.
-///
-/// The failure is rewritten rather than passed through: `must be owner of
-/// table t` names neither the ledger nor what the `ALTER` was for. `doctor`
-/// asks for ownership before migration, but callers that deploy without
-/// running it still need an actionable error.
-async fn migrate_timeline_columns(conn: &mut Conn) -> Result<(), DbError> {
-    if timeline_columns_present(conn).await? {
-        return Ok(());
-    }
-    let guard = Recoverable::take(conn, &LEDGER).await?;
-    match conn.execute(ADD_TIMELINE_COLUMNS).await {
-        Ok(()) => {
-            guard.release(conn).await?;
-            Ok(())
-        }
-        Err(e) => {
-            guard.rewind_quietly(conn).await;
-            let ownership_missing =
-                if e.server_error_code().as_deref() == Some(INSUFFICIENT_PRIVILEGE) {
-                    migration_ownership_missing(conn).await == Some(true)
-                } else {
-                    false
-                };
-            Err(migration_error(e, ownership_missing))
-        }
-    }
-}
-
-async fn migration_ownership_missing(conn: &mut Conn) -> Option<bool> {
-    // 42501 also comes from event triggers. Only prescribe ownership when
-    // the catalog establishes its absence; a failed diagnostic must retain
-    // the original migration error and leave the caller's transaction usable
-    // (DEC-463.1).
-    let guard = Recoverable::take(conn, &LEDGER).await.ok()?;
-    let result = conn
-        .query(
-            "SELECT NOT pg_catalog.pg_has_role(current_user, c.relowner, 'USAGE') AS missing
-         FROM pg_catalog.pg_class c
-         JOIN pg_catalog.pg_namespace n ON n.oid = c.relnamespace
-         WHERE n.nspname = 'public' AND c.relname = '__pbps_state'",
-        )
-        .await;
-    guard.rewind_quietly(conn).await;
-    result.ok()?.first()?.try_get::<bool>("missing").ok()?
-}
-
-fn migration_error(e: DbError, ownership_missing: bool) -> DbError {
-    let code = e.server_error_code();
-    let guidance = if code.as_deref() == Some(INSUFFICIENT_PRIVILEGE) && ownership_missing {
-        "This is a one-time migration that needs ownership of \
-         public.__pbps_state -- PostgreSQL authorizes ALTER TABLE by ownership, \
-         not by a grantable privilege. Connect as the table's owner, or as a \
-         role that inherits its privileges, before retrying."
-    } else {
-        "The timeline-column migration failed. Investigate the original database \
-         or connection error in the error chain before retrying."
-    };
-    e.context(format!(
-        "public.__pbps_state is missing the timeline columns (state_version, \
-                     tables_count, modules_count, staged_completed, staged_total) issue \
-                     #103 added, and this role could not add them.\n\
-                     {guidance}"
-    ))
-}
-
 /// The savepoint [`ensure_tables`] takes, named for what takes it: a caller
 /// that already holds one of its own keeps it, because a `SAVEPOINT` of the
 /// same name shadows rather than replaces, and the `RELEASE` below ends only
@@ -1369,15 +1203,10 @@ pub async fn history(conn: &mut Conn, limit: u32) -> Result<Vec<LedgerEntry>, Le
 /// state-format change keeps rows at a number this build does not read, and
 /// one of them must not erase the history above it (DECISIONS 218).
 ///
-/// [`select_timeline`] never asks for `state_json` (DECISIONS 435): a second
-/// query, [`select_legacy_state_json`], asks for it only for the rows that
-/// predate the migration — `state_version IS NULL` — and only for those ids.
-/// In the common case, once a ledger's rows are all migrated, that second
-/// query is never sent, which is the property issue #103's sharp test pins: a
-/// fully-migrated ledger whose `state_json` this role may not see still
-/// answers `state list`.
+/// [`select_timeline`] never asks for `state_json` (DECISIONS 435): a ledger
+/// whose `state_json` this role may not see still answers `state list`.
 pub async fn timeline(conn: &mut Conn, limit: u32) -> Result<Vec<TimelineEntry>, LedgerError> {
-    flow::timeline::<Steps>(conn, &LEDGER, limit).await
+    flow::timeline(conn, &LEDGER, limit).await
 }
 
 /// Appends one state to the ledger and returns its id.
@@ -1448,6 +1277,9 @@ pub fn session_lookup(locked_by: &str) -> Option<String> {
 /// the schema's absence and the ledger's visible.
 const UNDEFINED_TABLE: &str = "42P01";
 
+/// `undefined_column`: the relation is there and has no such column.
+const UNDEFINED_COLUMN: &str = "42703";
+
 /// `duplicate_table` and `unique_violation`: what a concurrent creator leaves
 /// behind. See [`ensure_tables`].
 const DUPLICATE_TABLE: &str = "42P07";
@@ -1456,14 +1288,6 @@ const UNIQUE_VIOLATION: &str = "23505";
 /// composite row type between this session's relation check and its own type
 /// insert (#898, DEC-898.1).
 const DUPLICATE_OBJECT: &str = "42710";
-
-/// `insufficient_privilege`: this engine's one code for "you may not touch
-/// this", table-level and column-level alike — unlike the other engine, which
-/// has 229 and 230 for the two. By the time [`timeline`]'s fallback query
-/// could meet this, [`is_initialized`]'s probe and [`select_timeline`] have
-/// already succeeded against this same table, so a 42501 here can only be
-/// about `state_json` — the shape issue #103's sharp test builds.
-const INSUFFICIENT_PRIVILEGE: &str = "42501";
 
 /// Whether a failure means "somebody else created it first".
 fn made_by_someone_else(e: &DbError) -> bool {
@@ -1512,48 +1336,13 @@ mod tests {
         }
     }
 
-    #[test]
-    fn only_verified_missing_ownership_recommends_obtaining_rights() {
-        for ownership_missing in [false, true] {
-            for code in [Some("42501"), Some("40P01"), None] {
-                let original = "original driver failure";
-                let error = migration_error(
-                    DbError::Driver {
-                        diagnostic: None,
-                        message: original.into(),
-                        code: code.map(str::to_owned),
-                    },
-                    ownership_missing,
-                );
-                assert_eq!(error.server_error_code().as_deref(), code);
-                let message = error.to_string();
-                assert!(!message.contains(original));
-                assert_eq!(
-                    std::error::Error::source(&error).unwrap().to_string(),
-                    original
-                );
-                assert_eq!(
-                    message.contains("as a role that inherits its privileges"),
-                    code == Some("42501") && ownership_missing
-                );
-                // It names the right and sends nobody to `doctor`, which
-                // checks none (DEC-3443.1).
-                assert!(!message.contains("pbps doctor"), "{message}");
-                assert_eq!(
-                    message.contains("Investigate the original"),
-                    code != Some("42501") || !ownership_missing
-                );
-            }
-        }
-    }
-
     /// Every statement this module can send, in one list, so that a rule
     /// asserted about "the SQL here" cannot quietly stop covering a statement
     /// somebody adds. The ones the shared flow sends come from the spec's own
     /// list, which names every field; the rest are listed here. Some are
     /// built rather than written, which is why the list holds `String`s.
     fn state_statements() -> Vec<String> {
-        [CREATE_STATE, ADD_TIMELINE_COLUMNS]
+        [CREATE_STATE]
             .into_iter()
             .map(str::to_owned)
             .chain(LEDGER.statements().state)
@@ -1579,10 +1368,6 @@ mod tests {
         assert_eq!(LEDGER.select_history, select_history());
         assert_eq!(LEDGER.select_lock, select_lock());
         assert_eq!(LEDGER.select_timeline, select_timeline());
-        assert_eq!(
-            LEDGER.select_timeline_unmigrated,
-            select_timeline_unmigrated()
-        );
         assert_eq!(LEDGER.insert_state_staged, INSERT_STATE_STAGED);
         assert_eq!(LEDGER.insert_state_not_staged, INSERT_STATE_NOT_STAGED);
         assert_eq!(LEDGER.select_ids, SELECT_IDS);
@@ -1590,9 +1375,9 @@ mod tests {
         assert_eq!(LEDGER.insert_lock, INSERT_LOCK);
         assert_eq!(LEDGER.delete_lock, DELETE_LOCK);
         assert_eq!(LEDGER.missing_table, "42P01");
-        assert_eq!(LEDGER.select_denied, "42501");
+        assert_eq!(LEDGER.missing_column, "42703");
+        assert_eq!(LEDGER.state_table, STATE_TABLE);
         assert_eq!(LEDGER.row_limit, RowLimit::I64);
-        assert_eq!(LEDGER.max_parameters, 65535);
         assert_eq!(LEDGER.operator_clip, (ClipUnit::Characters, 128));
         let savepoint = LEDGER.savepoint.expect("a failed statement aborts here");
         assert_eq!(savepoint.outside_a_transaction, "25P01");
@@ -1615,8 +1400,6 @@ mod tests {
         );
         assert_eq!(slots(&(LEDGER.select_deployed_revision)(1)), 2);
         assert_eq!(slots(&LEDGER.select_timeline), 1);
-        assert_eq!(slots(&LEDGER.select_timeline_unmigrated), 1);
-        assert_eq!(slots(&(LEDGER.select_legacy_state_json)(3)), 3);
         assert_eq!(slots(&LEDGER.insert_state_staged), 11);
         assert_eq!(slots(&LEDGER.insert_state_not_staged), 9);
         assert_eq!(slots(&LEDGER.select_ids), 0);
@@ -1706,6 +1489,16 @@ mod tests {
         assert!(cut.chars().all(|c| c == '😀'));
     }
 
+    /// A table without a projected column is refused by the probe itself, so
+    /// the probe has to name every one of them (DEC-3406.3).
+    #[test]
+    fn the_probe_names_every_projected_column() {
+        for column in PROJECTED_COLUMNS {
+            assert!(PROBE_STATE.contains(column), "{column}: {PROBE_STATE}");
+            assert!(CREATE_STATE.contains(column), "{column}: {CREATE_STATE}");
+        }
+    }
+
     /// The two table names in the SQL must be the ones `pbps-db` documents and
     /// the ones the catalog query excludes; a mismatch would have the tool
     /// planning changes to its own ledger.
@@ -1769,19 +1562,6 @@ mod tests {
         );
     }
 
-    /// One placeholder per id asked about, in order.
-    #[test]
-    fn the_legacy_query_binds_one_placeholder_per_id() {
-        assert_eq!(
-            select_legacy_state_json(3),
-            format!("SELECT id, state_json FROM ONLY {STATE_TABLE} WHERE id IN ($1, $2, $3)")
-        );
-        assert_eq!(
-            select_legacy_state_json(1),
-            format!("SELECT id, state_json FROM ONLY {STATE_TABLE} WHERE id IN ($1)")
-        );
-    }
-
     /// The timestamp is rendered by a pattern and never cast, on every
     /// statement that returns one. A `::text` here would read differently in a
     /// session whose `DateStyle` is not this one's.
@@ -1792,7 +1572,6 @@ mod tests {
             select_by_id(),
             select_history(),
             select_timeline(),
-            select_timeline_unmigrated(),
             select_lock(),
         ] {
             assert!(

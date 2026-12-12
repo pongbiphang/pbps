@@ -562,6 +562,13 @@ how to add an entry here.
 
     Superseded by DEC-3406.1 (#3406): `OLDEST_READABLE_VERSION` is gone; the projected path's version gate admits `CURRENT_VERSION` only.
 
+    Superseded by DEC-3406.3 (#3406): no ledger is migrated, a table without
+    the five columns is refused by name, a row with no `state_version` is
+    carried as unreadable without asking for its `state_json`, and the chunked
+    fallback, the shape probe and `Unreadable::Denied` are gone. The
+    steady-state rule still holds, now for every row: `state list`'s timeline
+    never reads `state_json`.
+
 <a id="decision-465"></a>
 
 465. **A published schema version identifies a fixed set of documents (issue #191).**

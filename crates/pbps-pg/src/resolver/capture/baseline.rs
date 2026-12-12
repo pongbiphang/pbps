@@ -36,9 +36,9 @@ pub(super) async fn read(
         .try_get::<&str>("me")
         .map_err(|_| Failure::Incomplete)?
         .ok_or(Failure::Incomplete)?;
-    let problems = crate::state::ledger_problems_from_facts(&facts, account)
-        .map_err(|_| Failure::Incomplete)?;
-    if !problems.is_empty() {
+    let fit =
+        crate::state::ledger_fit_from_facts(&facts, account).map_err(|_| Failure::Incomplete)?;
+    if !matches!(fit, crate::state::LedgerFit::Differences(problems) if problems.is_empty()) {
         // Recipe differences may contain private defaults or role names.
         // The capture boundary reports the failed qualification, never SQL.
         return Err(Failure::Coverage(super::Uncovered::class(
@@ -92,7 +92,6 @@ pub(super) async fn read(
                 super::Uncovered::class("recorded-baseline", "state format is not supported"),
             ),
             pbps_model::Unreadable::Malformed(_) => Failure::Incomplete,
-            pbps_model::Unreadable::Denied(_) => Failure::Read,
         },
     )?;
     let state = serde_json::from_str(text).map_err(|_| Failure::Incomplete)?;

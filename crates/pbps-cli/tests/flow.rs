@@ -13630,16 +13630,11 @@ fn state_list_routes_an_unreadable_ledger_to_the_operator_not_to_findings() {
     d.table(ONE_COLUMN);
     d.commit();
 
-    // The tool's own path to a real ledger, a row written the way a build
-    // from before issue #103 wrote it — the six original columns, none of
-    // the five timeline columns this build now reads first — and then
-    // `state_json` renamed out from under the reader. The row has to be a
-    // legacy one: `state list`'s fast path no longer names `state_json` at
-    // all, so it would not notice the rename by itself, and the fallback it
-    // takes for exactly this row is what has to break instead. The table
-    // resolves and the principal may read it, so this is "present and
-    // unreadable" rather than absent or denied — the case a test can build
-    // without a second login.
+    // The tool's own path to a real ledger, and then a column the timeline
+    // selects renamed out from under the reader. Not a projected one: a table
+    // without those is refused by name, a different answer. The table resolves
+    // and the principal may read it, so this is "present and unreadable" rather
+    // than absent or denied — the case a test can build without a second login.
     {
         let rt = tokio::runtime::Builder::new_current_thread()
             .enable_all()
@@ -13650,25 +13645,9 @@ fn state_list_routes_an_unreadable_ledger_to_the_operator_not_to_findings() {
             pbps_mssql::state::ensure_tables(&mut conn)
                 .await
                 .expect("ensure tables");
-            conn.execute_with(
-                "INSERT INTO dbo.__pbps_state (kind, git_sha, plan_checksum, state_json, \
-                 operator, reason) VALUES (@P1, @P2, @P3, @P4, @P5, @P6);",
-                &[
-                    "apply".into(),
-                    None::<&str>.into(),
-                    None::<&str>.into(),
-                    r#"{"version":1}"#.into(),
-                    "state-list-broken".into(),
-                    None::<&str>.into(),
-                ],
-            )
-            .await
-            .expect("write a legacy row by hand");
-            conn.execute(
-                "EXEC sp_rename 'dbo.__pbps_state.state_json', 'was_state_json', 'COLUMN';",
-            )
-            .await
-            .expect("rename the column out from under the reader");
+            conn.execute("EXEC sp_rename 'dbo.__pbps_state.operator', 'was_operator', 'COLUMN';")
+                .await
+                .expect("rename the column out from under the reader");
         });
     }
 
@@ -13704,97 +13683,81 @@ fn state_list_routes_an_unreadable_ledger_to_the_operator_not_to_findings() {
     );
 }
 
+/// A `__pbps_state` without the projected columns is a ledger this build cannot
+/// read: every command that meets it says so by name, none reads it as a
+/// database with no ledger or as one that is not pbps's, and the table keeps
+/// its shape and its row (DEC-3406.3).
 #[test]
 #[ignore = "needs a live SQL Server; set PBPS_TEST_DB (see scripts/live-tests.sh)"]
-fn ledger_migration_guidance_keeps_the_explicit_or_configured_target() {
-    struct Login(String, String);
-    impl Drop for Login {
-        fn drop(&mut self) {
-            drop_test_login(&self.0, &self.1);
-        }
-    }
+fn every_command_refuses_a_ledger_without_the_projected_columns_by_name() {
     let server = std::env::var("PBPS_TEST_DB").expect("PBPS_TEST_DB is not set");
-    let login = Login(
-        server.clone(),
-        format!("pbps_target444_{}", std::process::id()),
-    );
-    let password = "pbpsTarget444!1";
-    let own = OwnDatabase::new(&server, "migration_target444");
-    let rt = tokio::runtime::Builder::new_current_thread()
-        .enable_all()
-        .build()
-        .unwrap();
-    rt.block_on(async {
-        let mut conn = connect_live(own.connection()).await.unwrap();
-        pbps_mssql::state::ensure_tables(&mut conn).await.unwrap();
-        conn.execute("ALTER TABLE dbo.__pbps_state DROP COLUMN state_version, tables_count, modules_count, staged_completed, staged_total;").await.unwrap();
-    });
-    on_server(
-        &server,
-        &format!(
-            "CREATE LOGIN [{}] WITH PASSWORD = '{password}', CHECK_POLICY = OFF;",
-            login.1
-        ),
-    );
-    on_server(
-        own.connection(),
-        &format!(
-            "CREATE USER [{0}] FOR LOGIN [{0}]; GRANT SELECT, INSERT, DELETE ON dbo.__pbps_state TO [{0}]; GRANT SELECT, INSERT, DELETE ON dbo.__pbps_lock TO [{0}];",
-            login.1
-        ),
-    );
-    let connection = with_key(
-        &with_key(own.connection(), "User Id", &login.1),
-        "Password",
-        password,
-    );
-    let d = Demo::new("migration-target444");
+    let own = OwnDatabase::new(&server, "unprojected3406");
+    let connection = own.connection();
+    let d = Demo::new("unprojected3406");
+    d.table(ONE_COLUMN);
     assert_eq!(code(&d.run(&["plan"])), 0);
     d.commit();
-    // The first refusal has no configured environment that bare doctor could inspect.
-    for configured in [false, true] {
-        let output = if configured {
-            std::fs::write(
-                d.dir.join("pbps.yml"),
-                "dialect: mssql\nenvironments:\n  target:\n    url_env: PBPS_MIGRATION_TARGET444\n",
-            )
-            .unwrap();
-            d.commit();
-            Command::new(BIN)
-                .arg("--project")
-                .arg(&d.dir)
-                .args(["bootstrap", "--env", "target"])
-                .env("PBPS_MIGRATION_TARGET444", &connection)
-                .output()
-                .unwrap()
-        } else {
-            d.run(&["bootstrap", "--db", &connection])
-        };
-        let message = format!("{}{}", stdout(&output), stderr(&output));
-        assert_eq!(code(&output), 1, "{message}");
-        assert!(
-            message.contains("dbo.__pbps_state is missing the timeline columns"),
-            "{message}"
-        );
-        assert!(
-            message.contains("state_version") && message.contains("staged_total"),
-            "{message}"
-        );
-        assert!(
-            message.contains("needs ALTER on dbo.__pbps_state"),
-            "{message}"
-        );
-        assert!(message.contains("Cannot find the object"), "{message}");
-        assert!(
-            message.contains("Connect as a login that holds it"),
-            "{message}"
-        );
-        assert!(!message.contains("pbps doctor"), "{message}");
-        assert!(
-            !message.contains(password) && !message.contains(&connection),
-            "credentials must stay out of guidance"
-        );
+    let o = d.run(&["baseline", "--db", connection, "--reason", "current"]);
+    assert_eq!(code(&o), 0, "{}{}", stdout(&o), stderr(&o));
+    // A plan saved while the ledger was current, for `apply` to meet the other.
+    d.table(
+        "table: dbo.t\ncolumns:\n  id: {type: bigint, nullable: false}\n  \
+         label: {type: varchar(50)}\n",
+    );
+    assert_eq!(code(&d.run(&["plan"])), 0);
+    d.commit();
+    let plan = d.dir.join("plan.json");
+    let plan = plan.to_str().unwrap();
+    let o = d.run(&["plan", "--db", connection, "--out", plan]);
+    assert_eq!(code(&o), 0, "{}{}", stdout(&o), stderr(&o));
+    let checksum = plan_checksum(std::path::Path::new(plan));
+    on_server(
+        connection,
+        "ALTER TABLE dbo.__pbps_state DROP COLUMN state_version, tables_count, modules_count, staged_completed, staged_total;",
+    );
+
+    let refusal = pbps_db::ledger::unreadable_ledger("dbo.__pbps_state");
+    let refusal = refusal.lines().next().expect("a first line");
+    let commands: [&[&str]; 7] = [
+        &["state", "list", "--db", connection],
+        &["state", "prune", "--db", connection, "--keep", "1"],
+        &["plan", "--db", connection],
+        &[
+            "apply",
+            "--db",
+            connection,
+            "--plan",
+            plan,
+            "--checksum",
+            &checksum,
+        ],
+        &["baseline", "--db", connection, "--reason", "again"],
+        &["bootstrap", "--db", connection],
+        &["doctor", "--db", connection],
+    ];
+    for args in commands {
+        let o = d.run(args);
+        let said = format!("{}{}", stdout(&o), stderr(&o));
+        assert_ne!(code(&o), 0, "{args:?}: {said}");
+        assert!(said.contains(refusal), "{args:?}: {said}");
+        for other in ["no pbps ledger", "not the ones pbps creates"] {
+            assert!(!said.contains(other), "{args:?}: {said}");
+        }
     }
+    on_server(
+        connection,
+        "IF COL_LENGTH('dbo.__pbps_state', 'state_version') IS NOT NULL
+             THROW 50000, 'the refusal added a column', 1;
+         IF (SELECT COUNT(*) FROM dbo.__pbps_state) <> 1
+             THROW 50000, 'the ledger''s rows changed', 1;",
+    );
+    // What the refusal says to do, and it works: drop the old table, record again.
+    on_server(connection, "DROP TABLE dbo.__pbps_state;");
+    let o = d.run(&["baseline", "--db", connection, "--reason", "again"]);
+    assert_eq!(code(&o), 0, "{}{}", stdout(&o), stderr(&o));
+    let o = d.run(&["state", "list", "--db", connection]);
+    assert_eq!(code(&o), 0, "{}{}", stdout(&o), stderr(&o));
+    assert!(stdout(&o).contains("baseline"), "{}", stdout(&o));
 }
 
 /// A real ledger comes back newest first, with the fields a timeline is drawn
@@ -13964,40 +13927,35 @@ fn state_list_carries_an_unreadable_entry_rather_than_losing_the_timeline() {
         0
     );
 
-    // Row 2: from before this build's version. The reader takes
-    // the version out of the envelope before parsing the shape, so this is a
-    // version answer and not "unknown field `on`" — which is what makes it
-    // worth writing by hand rather than copying a current row.
+    // Row 2: at a version this build does not read, with the columns a row at
+    // that version would have.
     let old = pbps_model::state::CURRENT_VERSION - 1;
     on_server(
         &connection,
         &format!(
             "INSERT INTO dbo.__pbps_state \
-                 (kind, git_sha, plan_checksum, state_json, operator, reason) \
-             VALUES ('apply', NULL, NULL, \
-                     N'{{\"version\": {old}, \"kind\": \"apply\", \"operator\": \"someone\"}}', \
-                     N'someone', N'from before');"
+                 (kind, state_json, operator, reason, state_version, tables_count, modules_count) \
+             VALUES ('apply', N'{{}}', N'someone', N'from before', {old}, 0, 0);"
         ),
     );
 
-    // Row 3: a state that is not JSON at all — damage, which no version of this
+    // Row 3: a value no write path produces — damage, which no version of this
     // tool reads.
+    let this_build = pbps_model::state::CURRENT_VERSION;
     on_server(
         &connection,
-        "INSERT INTO dbo.__pbps_state (kind, git_sha, plan_checksum, state_json, operator, reason) \
-         VALUES ('apply', NULL, NULL, N'{not json', N'someone-else', NULL);",
+        &format!(
+            "INSERT INTO dbo.__pbps_state \
+                 (kind, state_json, operator, state_version, tables_count, modules_count) \
+             VALUES ('apply', N'{{}}', N'someone-else', {this_build}, -1, 0);"
+        ),
     );
-    // Row 4: a *readable* version carrying a field this build does not know.
-    // The version says yes and the strict parse says no, and the answer has to
-    // be damage rather than a version problem — the case that tells the reader
-    // apart from one that looks only at the stamp.
+    // Row 4: no `state_version`, so not written by this build, though its
+    // `state_json` is the baseline's own and would parse (DEC-3406.3).
     on_server(
         &connection,
-        "INSERT INTO dbo.__pbps_state \
-             (kind, git_sha, plan_checksum, state_json, operator, reason) \
-         SELECT 'apply', NULL, NULL, JSON_MODIFY(state_json, '$.surprise', 'x'), \
-                N'a-third', N'hand-edited' \
-           FROM dbo.__pbps_state WHERE id = 1;",
+        "INSERT INTO dbo.__pbps_state (kind, state_json, operator) \
+         SELECT 'apply', state_json, N'a-third' FROM dbo.__pbps_state WHERE id = 1;",
     );
 
     let o = d.run(&["state", "list", "--db", &connection, "--format", "json"]);
@@ -14011,21 +13969,23 @@ fn state_list_carries_an_unreadable_entry_rather_than_losing_the_timeline() {
     let entries = v["data"]["entries"].as_array().unwrap();
     assert_eq!(entries.len(), 4, "every row is listed: {v}");
 
-    // Newest first: the hand-edited row, the unparseable one, the old-format
+    // Newest first: the row with no version, the damaged one, the old-format
     // one, the baseline.
-    let (edited, damaged, old_row, current) = (&entries[0], &entries[1], &entries[2], &entries[3]);
+    let (unversioned, damaged, old_row, current) =
+        (&entries[0], &entries[1], &entries[2], &entries[3]);
     assert_eq!(
-        edited["unreadable"]["kind"], "malformed",
-        "a readable version with an unknown field is a damaged row, not a \
-         version problem: {v}"
+        unversioned["unreadable"]["kind"], "unsupported-version",
+        "a row this build did not write is not read from its JSON: {v}"
     );
+    assert!(unversioned.get("tables").is_none(), "{v}");
+    assert_eq!(unversioned["operator"], "a-third", "{v}");
     assert_eq!(
         damaged["unreadable"]["kind"], "malformed",
-        "a row that does not parse is damage, not a version: {v}"
+        "a count no write produces is damage, not a version: {v}"
     );
     assert!(
         damaged["unreadable"]["detail"].is_string(),
-        "the parser's own words are kept: {v}"
+        "the reader's own words are kept: {v}"
     );
     assert_eq!(damaged["operator"], "someone-else", "{v}");
     assert!(
@@ -14064,7 +14024,7 @@ fn state_list_carries_an_unreadable_entry_rather_than_losing_the_timeline() {
     assert_eq!(
         ids,
         vec![
-            "state.entry-malformed",
+            "state.entry-unsupported-version",
             "state.entry-malformed",
             "state.entry-unsupported-version"
         ],
