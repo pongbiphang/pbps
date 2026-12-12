@@ -1341,12 +1341,15 @@ def run_with_fixtures(selected, command, assigned, source):
                          settle=fixtures.settle)
 
 
-def cargo_reported(env):
-    """The resolved target directory Cargo reports for ROOT, and its build directory.
+def cargo_spelled(env):
+    """The absolute target directory Cargo reports for ROOT, and its build directory, as spelled.
 
-    The build directory is None for a Cargo before 1.91, which has none (#3106).
-    Ask Cargo rather than the environment, which covers an unset variable, a
-    `target` symlink and `.cargo/config` alike.
+    A symlink is kept as Cargo reports it (Cargo 1.100), so the spelling can be
+    handed back to Cargo, which a resolved path cannot: the build directory is a
+    template, and a brace in the link's destination reads as a variable. The build
+    directory is None for a Cargo before 1.91, which has none (#3106). Ask Cargo
+    rather than the environment, which covers an unset variable, a `target`
+    symlink and `.cargo/config` alike.
     """
     result = subprocess.run(["cargo", "metadata", "--format-version", "1", "--no-deps"],
                             cwd=ROOT, env=env, text=True, capture_output=True)
@@ -1362,8 +1365,16 @@ def cargo_reported(env):
     except (ValueError, KeyError, TypeError) as error:
         raise ValueError(f"{problem}: {error!r}") from error
     require(all(isinstance(path, str) and os.path.isabs(path) for path in reported), f"{problem}: {reported}")
-    resolved = [str(Path(path).resolve()) for path in reported]
-    return resolved[0], (resolved[1] if len(resolved) > 1 else None)
+    return reported[0], (reported[1] if len(reported) > 1 else None)
+
+
+def resolve_pair(spelled):
+    """The resolved form of `cargo_spelled`'s pair: what isolation is judged on and recorded."""
+    return tuple(None if path is None else str(Path(path).resolve()) for path in spelled)
+
+
+def cargo_reported(env):
+    return resolve_pair(cargo_spelled(env))
 
 
 def cargo_directories(env):
@@ -1389,15 +1400,19 @@ def per_tree_cargo_environment(env, tree):
     build directory that does not follow the target. The inputs digest is taken
     from the caller's environment before this, so a gate's digest still matches.
     """
-    target, build = cargo_reported(env)
-    child = dict(env, CARGO_TARGET_DIR=str(Path(target) / RERUN.PROOF_DIRECTORY / tree))
+    # The child is told the spelling Cargo reported and only the check below uses
+    # the resolved paths: a build directory reached through a brace-free link to a
+    # braced destination is valid, and its resolved form is not (#3510).
+    spelled_target, spelled_build = spelled = cargo_spelled(env)
+    target, build = resolve_pair(spelled)
+    child = dict(env, CARGO_TARGET_DIR=str(Path(spelled_target) / RERUN.PROOF_DIRECTORY / tree))
     # Cargo reads `CARGO_TARGET_DIR` as a literal path but `CARGO_BUILD_BUILD_DIR`
     # as a template, so exporting a target path with braces as the build directory
     # fails. A build directory that follows the target follows the new one without
     # it; an inherited value would keep it at the old directory (Cargo 1.100).
     child.pop("CARGO_BUILD_BUILD_DIR", None)
     if build is not None and build != target:
-        child["CARGO_BUILD_BUILD_DIR"] = str(Path(build) / RERUN.PROOF_DIRECTORY / tree)
+        child["CARGO_BUILD_BUILD_DIR"] = str(Path(spelled_build) / RERUN.PROOF_DIRECTORY / tree)
     # Before any child runs: the evidence check after the build cannot undo a
     # build that went into another tree's directory through a symlink. Ask Cargo
     # under the child's environment, so what it will use is what is checked.

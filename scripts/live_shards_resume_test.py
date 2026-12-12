@@ -1204,8 +1204,10 @@ class IndependentFailures(Harness):
                 self.assertEqual((proof["version"], proof["cargo_directories"]), (3, sorted([own_target, own_build])))
                 # The child built where the proof says: the operator's directory is
                 # the base, and the build directory Cargo reported is too.
+                # It is told the spelling Cargo reported, a link included (#3510).
                 self.assertEqual({tuple(json.loads(line).items()) for line in seen.read_text().splitlines()},
-                                 {(("CARGO_TARGET_DIR", own_target), ("CARGO_BUILD_BUILD_DIR", own_build))})
+                                 {(("CARGO_TARGET_DIR", str(link / "pbps-proof" / tree)),
+                                   ("CARGO_BUILD_BUILD_DIR", str(build.resolve() / "pbps-proof" / tree)))})
         # Cargo before 1.91 reports no build directory, so none is set for it, and
         # an unset target directory may not exist yet.
         unbuilt = self.runs / f"unbuilt-{self.counter}"
@@ -1248,6 +1250,45 @@ class IndependentFailures(Harness):
         self.assertEqual(json.loads(path.read_text())["cargo_directories"], sorted([own_target, own_build]))
         self.assertEqual(json.loads(seen.read_text().splitlines()[0]),
                          {"CARGO_TARGET_DIR": own_target, "CARGO_BUILD_BUILD_DIR": own_build})
+
+    def test_a_build_directory_through_a_brace_free_link_to_a_braced_path_is_told_as_spelled(self):
+        # Cargo reads the build directory as a template. The link's resolved path has
+        # a brace and fails there, so the child is told the spelling Cargo reported
+        # and only the recorded, canonical path names the destination (#3510).
+        tree = git(self.repo, "rev-parse", "HEAD^{tree}")
+        braced = self.own_directory("{ssd}")
+        (braced / "build").mkdir()
+        link = self.runs / f"build-link-{self.counter}"
+        link.symlink_to(braced / "build", target_is_directory=True)
+        target = self.own_directory("link-target")
+        for check_args in (None, ["--python", "scripts/check_demo.py"]):
+            with self.subTest(check_args=check_args):
+                seen = self.runs / f"link-env-{self.counter}"
+                result, path = self.image_proof(env={"CARGO_TARGET_DIR": str(target), "FAKE_BUILD_DIR": str(link),
+                                                     "FAKE_CARGO_ENV": str(seen)}, check_args=check_args)
+                self.assertEqual(result.returncode, 0, result.stdout + result.stderr)
+                own_target = str(self.proof_directory(target, tree))
+                own_build = str(self.proof_directory(braced / "build", tree))
+                self.assertIn("{ssd}", own_build)
+                self.assertEqual(json.loads(path.read_text())["cargo_directories"], sorted([own_target, own_build]))
+                self.assertEqual(json.loads(seen.read_text().splitlines()[0]),
+                                 {"CARGO_TARGET_DIR": own_target, "CARGO_BUILD_BUILD_DIR": str(link / "pbps-proof" / tree)})
+        # Negative: the same link whose per-tree leaf is redirected is still refused
+        # before any child runs, judged on the resolved path.
+        other = self.own_directory("link-other")
+        (other / "pbps-proof" / ("0" * 40)).mkdir(parents=True)
+        (braced / "build" / "pbps-proof").mkdir()
+        (braced / "build" / "pbps-proof" / tree).symlink_to(other / "pbps-proof" / ("0" * 40),
+                                                            target_is_directory=True)
+        seen = self.runs / f"link-redirect-env-{self.counter}"
+        result, path = self.image_proof(env={"CARGO_TARGET_DIR": str(target), "FAKE_BUILD_DIR": str(link),
+                                             "FAKE_CARGO_ENV": str(seen)})
+        self.assertNotEqual(result.returncode, 0)
+        self.assertIn("CARGO_BUILD_BUILD_DIR ", result.stderr)
+        self.assertIn(f"pbps-proof/{tree}, this tree's own directory", result.stderr)
+        self.assertNotIn("Traceback", result.stderr)
+        self.assertFalse(path.exists())
+        self.assertFalse(seen.exists(), "the child must not have run")
 
     def test_a_build_directory_variable_a_cargo_without_one_ignores_is_not_checked(self):
         # Before 1.91 Cargo reports no build directory: an inherited variable moves

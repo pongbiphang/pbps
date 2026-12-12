@@ -2823,6 +2823,12 @@ stays, as a second line behind it.
   the build directory fails, and one that follows the target needs no variable;
   any inherited value is removed, and `cargo metadata` under the child's
   environment must report both directories under `pbps-proof/<tree>`.
+- *Which spelling.* The child is told the path as Cargo reports it, a symlink
+  included (measured on Cargo 1.100), and only the isolation check and the
+  recorded `cargo_directories` use the resolved path. A build directory reached
+  through a brace-free link to a path with braces is valid, and its resolved
+  form read back as a template fails `cargo metadata` before the proof runs
+  (#3510).
 - *The inputs digest.* It is taken from the caller's environment before the
   directories are set, as `CARGO_TARGET_DIR` already was left out of it. A
   caller's own `CARGO_BUILD_BUILD_DIR` is still an input, as DEC-3106.1 says.
