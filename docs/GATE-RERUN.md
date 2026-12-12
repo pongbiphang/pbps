@@ -12,23 +12,35 @@ execute only the named live test, or the whole named Python/Cargo check, and rec
 commit, tree, input digest and validated result. Keep outputs outside both
 worktrees.
 
-**Use one target directory per proved tree** (DEC-3106.1). In a shared one,
-Cargo can read the other tree's build as fresh and run its binary, even when the
-crates differ. `proof` records the canonical directories `cargo metadata`
-reports for the proved worktree, its target and build directories, and
-`--rerun-unregistered` refuses a `master` pass and a head pass of different trees
-that name a directory in common, through a symlink too. This applies to whole
-Python and Cargo checks as well.
+**`proof` builds each tree into a directory of its own** (DEC-3106.1,
+DEC-3164.1). In a shared one, Cargo can read the other tree's build as fresh and
+run its binary, even when the crates differ. `proof` asks Cargo, under your
+environment, where it builds the proved worktree, and builds into
+`<target directory>/pbps-proof/<tree>` instead, with `CARGO_TARGET_DIR` set for
+its child. Where Cargo reports a build directory (1.91 and later) it sets
+`CARGO_BUILD_BUILD_DIR` to `<build directory>/pbps-proof/<tree>` as well, which
+overrides a configured `build.build-dir`, a template included. `<tree>` is the
+git tree id of the proved worktree. The proof records the canonical directories
+Cargo reports for that child, through a symlink too. This applies to whole Python
+and Cargo checks as well.
 
-- Set `CARGO_TARGET_DIR` for each tree, as below, to a directory no other tree
-  has built into. Unset, each worktree's own `target` serves, if it does not
-  lead to a shared directory.
-- A `build.build-dir` setting must separate the trees too, for example with
-  `{workspace-path-hash}`. `CARGO_BUILD_BUILD_DIR` is part of the inputs digest,
-  so its text must match the gate's.
-- Only the two proofs are compared. A directory that the gate or a discarded
-  proof built **another** tree into is not detected, and a new proof in it is
-  not independent. After a refusal, record both proofs again in clean ones.
+`--rerun-unregistered` refuses a proof of which any recorded directory has no
+`pbps-proof/<its own tree>` component, so a proof from before this rule, or one
+recorded into a directory another tree may have built into, is refused: record it
+again with the current `live-shards.py proof`. It also still refuses a `master`
+pass and a head pass of different trees that name a directory in common.
+
+- Your `CARGO_TARGET_DIR`, or the `target` of the worktree when unset, is the
+  base, not the directory. Both proofs may be given the same one: each tree gets
+  its own below it.
+- Your `CARGO_BUILD_BUILD_DIR` is part of the inputs digest, so its text must
+  match the gate's. The per-tree directories `proof` sets are not.
+- The cost is a cold build for each proof, which the shared sccache softens. The
+  `pbps-proof/` directories stay where they are: remove them when the evidence is
+  no longer needed.
+- A directory the gate or a discarded proof built into cannot be a proof's
+  directory, since no other run names it. Do not point the build at one by hand
+  (`--target-dir`, `--config` and `--manifest-path` are refused).
 
 For isolated live tests, `proof` supplies the three scratch/dev image defaults
 from the clean worktree's runner scripts only to the child, refuses an unreadable
@@ -205,4 +217,4 @@ Resume inputs also pin Python startup flags, the executable/search path,
 Cargo/Rust/Python/Node and Git configuration environment, locale, temporary-directory
 settings (`TMPDIR`, `TMP`, `TEMP`), and the UTC
 expiry day. Build jobs and the target directory are scheduling/storage settings, outside the digest. Keep the digested context identical for isolated proofs
-and resumption, with one target directory per proved tree; a different expiry day requires fresh evidence.
+and resumption; `proof` gives each proved tree its own target directory. A different expiry day requires fresh evidence.
