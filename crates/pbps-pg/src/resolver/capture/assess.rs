@@ -435,7 +435,7 @@ fn derived(
         matches!(
             binding.target.class.as_str(),
             "pg_proc" | "pg_operator" | "pg_type"
-        ) && resolved_by_name(binding)
+        ) && resolved_by_name(&binding.node, &binding.path)
     }) {
         sets.insert(
             CandidateSet {
@@ -452,7 +452,7 @@ fn derived(
     for binding in input
         .bindings
         .iter()
-        .filter(|binding| resolved_by_name(binding))
+        .filter(|binding| resolved_by_name(&binding.node, &binding.path))
     {
         let target = &binding.target;
         let (Some(class), [namespace, name]) =
@@ -864,9 +864,8 @@ const DETERMINED: &[(&str, &str)] = &[
 /// Whether a binding's object was selected by name resolution, so that a
 /// same-named object could have been selected instead. The field is the
 /// binding path's last named step; a trailing number is a list position.
-fn resolved_by_name(binding: &super::bindings::Binding) -> bool {
-    let mut named = binding
-        .path
+pub fn resolved_by_name(node: &str, path: &[String]) -> bool {
+    let mut named = path
         .iter()
         .rev()
         .filter(|step| step.parse::<usize>().is_err());
@@ -876,14 +875,14 @@ fn resolved_by_name(binding: &super::bindings::Binding) -> bool {
     // An ordering operator comes from the type's default operator class,
     // except under an ORDER BY, a window's included, where `USING <` can
     // name it and it is stored no differently.
-    if binding.node == "SORTGROUPCLAUSE" && field == "sortop" {
+    if node == "SORTGROUPCLAUSE" && field == "sortop" {
         return named.any(|step| step == "sortClause" || step == "orderClause");
     }
     let collation = field.ends_with("collid") || field == "collation";
     !collation
         && !DETERMINED
             .iter()
-            .any(|(node, determined)| *node == binding.node && determined == field)
+            .any(|(determined_node, determined)| *determined_node == node && determined == field)
 }
 
 /// Whether a call with exactly one argument can reach `routine`: its
@@ -949,7 +948,7 @@ fn compiled_early(
     input
         .bindings
         .iter()
-        .filter(|binding| resolved_by_name(binding))
+        .filter(|binding| resolved_by_name(&binding.node, &binding.path))
         .any(|binding| {
             let [bound_schema, bound] = binding.target.name.as_slice() else {
                 return false;

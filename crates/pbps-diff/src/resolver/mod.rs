@@ -323,6 +323,7 @@ fn scheduled(
         graph::Names {
             reaches: &|from, to| dialect.name_reaches(from, to),
             rivals: &|bound, other| dialect.may_bind_instead(bound, other),
+            by_name: &|node, path| dialect.resolved_by_name(node, path),
         },
     ) {
         schedule.edge(c.before, c.after, c.source, c.reason);

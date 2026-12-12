@@ -1441,6 +1441,12 @@ impl Dialect for Postgres {
         resolver::capture::may_bind_instead(bound, other)
     }
 
+    /// The capture's own rule for which references a same-named object
+    /// could displace.
+    fn resolved_by_name(&self, node: &str, path: &[String]) -> bool {
+        resolver::capture::resolved_by_name(node, path)
+    }
+
     fn generation_may_call(&self, text: &str, name: &str) -> bool {
         generated::may_call(text, name)
     }
@@ -3260,6 +3266,17 @@ mod tests {
         assert!(pg.may_bind_instead("pg_proc", "pg_proc"));
         assert!(!pg.may_bind_instead("pg_class", "pg_proc"));
         assert!(!pg.may_bind_instead("pg_operator", "pg_proc"));
+    }
+
+    /// A call's result type is recorded but not looked up by name; the
+    /// routine of the call is (DEC-3222.1).
+    #[test]
+    fn a_calls_result_type_is_not_resolved_by_name_but_its_routine_is() {
+        use pbps_dialect::Dialect;
+        let pg = super::Postgres::new();
+        let path = |steps: &[&str]| steps.iter().map(|s| (*s).to_owned()).collect::<Vec<_>>();
+        assert!(!pg.resolved_by_name("FUNCEXPR", &path(&["indexprs", "0", "funcresulttype"])));
+        assert!(pg.resolved_by_name("FUNCEXPR", &path(&["indexprs", "0", "funcid"])));
     }
 
     #[test]

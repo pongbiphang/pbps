@@ -3928,6 +3928,17 @@ pub trait Dialect {
         bound == other
     }
 
+    /// Whether a binding the engine recorded, by the tag of the node that
+    /// holds the reference and the path to the field, was chosen by looking
+    /// a name up. On PostgreSQL a function call's result type is recorded
+    /// too, though no lookup chose it, and a same-named routine cannot
+    /// displace it. The resolver reads only such bindings as calls of a
+    /// departing routine's overloads (DEC-3222.1). Every other engine takes
+    /// each binding for a lookup.
+    fn resolved_by_name(&self, _node: &str, _path: &[String]) -> bool {
+        true
+    }
+
     /// Whether this engine compares two names it holds by their exact
     /// spelling, so that two different spellings are never one name (#1964,
     /// DEC-1964.1). PostgreSQL's identifiers are compared byte for byte once

@@ -7992,7 +7992,11 @@ for both lost the first rule's edge for a departing view. The overload search
 groups a surface's calls by name and schema, and by target class for an
 unmanaged target, with the exact targets of the group kept to hold the
 exclusion, and scans each bucket of departures once per group: the work
-follows the groups and the departures, not the number of overloads called.
+follows the groups and the departures, not the number of overloads called. It
+reads only the bindings the engine resolved by name (`Dialect::resolved_by_name`,
+the predicate capture uses): a function call's recorded result type is no call
+of a routine of its name. It is skipped when no routine departs, as when a plan
+rebuilds a view and drops none (#3222 review round 11).
 
 **Rejected.**
 - **A second edge for new surfaces only, beside DEC-3154.2's.** It would leave a

@@ -649,6 +649,10 @@ pub(super) struct Names<'a> {
     /// Whether a name bound to a target of catalog class `bound` could bind
     /// a same-named object of class `other` (`Dialect::may_bind_instead`).
     pub rivals: &'a dyn Fn(&str, &str) -> bool,
+    /// Whether a binding, by its node and path, was chosen by looking a name
+    /// up (`Dialect::resolved_by_name`); one the engine only recorded is no
+    /// call.
+    pub by_name: &'a dyn Fn(&str, &[String]) -> bool,
 }
 
 #[cfg(test)]
@@ -657,6 +661,7 @@ impl Names<'static> {
     pub(super) const EXACT: Self = Self {
         reaches: &same,
         rivals: &same,
+        by_name: &|_, _| true,
     };
 }
 
@@ -738,6 +743,9 @@ fn overloads_dropped<'a>(
     reach: Reach<'_>,
 ) -> BTreeSet<(usize, &'a ModuleId)> {
     let mut found = BTreeSet::new();
+    if departing.by_name.is_empty() && departing.by_target.is_empty() {
+        return found;
+    }
     let managed: BTreeSet<(&str, &str)> = binding
         .managed_inputs
         .iter()
@@ -761,6 +769,9 @@ fn overloads_dropped<'a>(
     }
     let mut groups: BTreeMap<(&str, &str, &str), Targets<'_>> = BTreeMap::new();
     for call in &binding.bindings {
+        if !(reach.names.by_name)(&call.node, &call.path) {
+            continue;
+        }
         let target = &call.target;
         let Some((name, qualifier)) = target.name.split_last() else {
             continue;
@@ -2610,6 +2621,7 @@ mod departure {
             Names {
                 reaches: &reaches,
                 rivals: &rivals,
+                by_name: &|_, _| true,
             },
         );
         let found: Vec<_> = found
@@ -2633,5 +2645,118 @@ mod departure {
         assert_eq!(edges_many, expected);
         assert!(few >= dropped, "{few}");
         assert_eq!(few, many);
+    }
+
+    /// A target the engine recorded without looking its name up, as a call's
+    /// result type, is no call of an overload: it takes no edge to the drop
+    /// of a routine of its name, where the same target on a path a name
+    /// lookup chose does (#3222 review round 11).
+    #[test]
+    fn a_target_no_name_lookup_chose_takes_no_overload_edge() {
+        let (_, add_n) = index_steps("n");
+        let drop = drop_module("app.t(integer)", pbps_model::ModuleKind::Function);
+        let found = |path: &str| -> Vec<_> {
+            let mut closing = target("pg_type", "app.t", &[]);
+            closing.path = vec!["indexprs".into(), "0".into(), path.into()];
+            let observed = [
+                SurfaceResolution {
+                    surface: index_surface("n"),
+                    current: None,
+                    desired: Some(BoundSurface {
+                        bindings: vec![closing],
+                        managed_inputs: BTreeSet::new(),
+                        ..bound("app.t(integer)").unwrap()
+                    }),
+                },
+                SurfaceResolution {
+                    surface: routine("app.t(integer)"),
+                    current: Some(BoundSurface {
+                        object: target("pg_proc", "app.t", &["int4"]).target,
+                        bindings: Vec::new(),
+                        managed_inputs: BTreeSet::new(),
+                    }),
+                    desired: None,
+                },
+            ];
+            let schema = Schema {
+                tables: [(TableName::new("app", "t"), Table::default())].into(),
+                ..Default::default()
+            };
+            let pg = |bound: &str, other: &str| {
+                bound == other || (bound == "pg_type" && other == "pg_proc")
+            };
+            let by_name = |_: &str, path: &[String]| {
+                path.last().map(String::as_str) != Some("funcresulttype")
+            };
+            let found = constrained_in(
+                &schema,
+                vec![drop.clone(), add_n.clone()],
+                &[Origin::Whole(0), Origin::Whole(1)],
+                &observed,
+                Names {
+                    rivals: &pg,
+                    by_name: &by_name,
+                    ..Names::EXACT
+                },
+            );
+            found
+                .into_iter()
+                .map(|c| (c.before, c.after, c.source))
+                .collect()
+        };
+        assert_eq!(guesses(&found("funcid")), [(0, 1)]);
+        assert_eq!(guesses(&found("funcresulttype")), []);
+    }
+
+    /// A plan that drops a view and no routine asks the engine's rules
+    /// nothing in the overload search, and still puts a view rebuilt off the
+    /// dropped one back after its drop (#3222 review round 11).
+    #[test]
+    fn a_plan_that_drops_no_routine_skips_the_overload_search() {
+        let view = pbps_model::ModuleKind::View;
+        let asked = std::cell::Cell::new(0);
+        let count = |_: &str, _: &str| {
+            asked.set(asked.get() + 1);
+            true
+        };
+        let by_name = |_: &str, _: &[String]| {
+            asked.set(asked.get() + 1);
+            true
+        };
+        let steps = vec![
+            drop_module("app.w", view),
+            drop_module("app.v", view),
+            create_module("app.w", view),
+        ];
+        let observations = [SurfaceResolution {
+            surface: routine("app.w"),
+            current: bound("app.v"),
+            desired: Some(BoundSurface {
+                bindings: vec![target("pg_proc", "util.f", &["int4"])],
+                managed_inputs: [routine("util.v")].into(),
+                ..bound("util.v").unwrap()
+            }),
+        }];
+        let schema = Schema {
+            tables: [(TableName::new("app", "t"), Table::default())].into(),
+            ..Default::default()
+        };
+        let origins: Vec<_> = (0..steps.len()).map(Origin::Whole).collect();
+        let found: Vec<_> = constrained_in(
+            &schema,
+            steps,
+            &origins,
+            &observations,
+            Names {
+                reaches: &count,
+                rivals: &count,
+                by_name: &by_name,
+            },
+        )
+        .into_iter()
+        .map(|c| (c.before, c.after, c.source))
+        .collect();
+        assert_eq!(guesses(&found), [(1, 2)], "{found:?}");
+        assert_eq!(asked.get(), 0);
     }
 }
