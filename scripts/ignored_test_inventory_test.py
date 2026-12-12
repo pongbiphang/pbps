@@ -711,10 +711,16 @@ class CargoSelectors(unittest.TestCase):
                 '[profile.live-test]\ninherits="test"\n', encoding="utf-8")
             (root / "src/lib.rs").write_text(
                 '#[test] #[ignore] fn owned() {}\n#[test] #[ignore] fn other() {}\n', encoding="utf-8")
-            # `proof --python` exports a build directory too, which would take this
-            # crate's artifacts out of its own target (#3164).
-            environment = dict(os.environ, CARGO_TARGET_DIR=str(root / "target"))
-            environment.pop("CARGO_BUILD_BUILD_DIR", None)
+            # Both directories are this fixture's own. `proof --python` exports a
+            # per-tree build directory, and a configured `build.build-dir` (here the
+            # fixture's own config, as a user's `$CARGO_HOME` one would be) would
+            # otherwise share another run's binaries with it (#3164).
+            shared = root / "shared-build"
+            (root / ".cargo").mkdir()
+            (root / ".cargo/config.toml").write_text(
+                f'[build]\nbuild-dir = "{shared}"\n', encoding="utf-8")
+            environment = dict(os.environ, CARGO_TARGET_DIR=str(root / "target"),
+                               CARGO_BUILD_BUILD_DIR=str(root / "build"))
             cases = [
                 (["missing"], ["--ignored"], set()),
                 (["owned"], ["--ignored"], {"owned"}),
@@ -760,6 +766,10 @@ class CargoSelectors(unittest.TestCase):
                     selection = audit.cargo_selection(command)
                     self.assertEqual({name for name in ("owned", "other")
                                       if audit.selects(selection, KEY, name)}, actual)
+            # The configured shared directory was never built into: every run
+            # used the fixture's own.
+            self.assertFalse(shared.exists(), "the fixture built into the configured shared directory")
+            self.assertTrue((root / "build").is_dir())
 
 
 class SourceWitnesses(unittest.TestCase):
