@@ -458,7 +458,7 @@ fn every_approved_member_change_resolves_to_the_switched_file() {
         for resolution in [
             crate::resolve(&case.desired, &approval, &[], &ctx()),
             crate::resolve_with_annotations(&case.desired, &approval, &[], 0, &ctx()),
-            crate::resolve_pulled(&case.desired, &approval, &BTreeMap::new(), &ctx()),
+            crate::resolve_pulled(&case.desired, &approval, &Default::default(), &ctx()),
         ] {
             let resolution = match resolution {
                 Ok(resolution) => resolution,
@@ -687,7 +687,7 @@ fn pulled_type_resolution_keeps_the_switched_identities() {
             values: vec!["one".into()],
         },
     );
-    let added = crate::resolve_pulled(&desired, &approval, &BTreeMap::new(), &ctx())
+    let added = crate::resolve_pulled(&desired, &approval, &Default::default(), &ctx())
         .unwrap()
         .ids;
     assert!(added.type_uid(&name).is_some());
@@ -698,7 +698,7 @@ fn pulled_type_resolution_keeps_the_switched_identities() {
     added.validate().unwrap();
     desired.types.clear();
     assert!(matches!(
-        &crate::resolve_pulled(&desired, &added, &BTreeMap::new(), &ctx()).unwrap_err()[..],
+        &crate::resolve_pulled(&desired, &added, &Default::default(), &ctx()).unwrap_err()[..],
         [crate::Blocker::MissingType { .. }]
     ));
 }

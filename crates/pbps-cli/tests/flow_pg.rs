@@ -131,6 +131,8 @@ mod domain_defaults2537;
 mod gin_tsvector1984;
 #[path = "support/managed_types.rs"]
 mod managed_types;
+#[path = "support/pull_type3498.rs"]
+mod pull_type3498;
 #[path = "support/sequences2721.rs"]
 mod sequences2721;
 #[path = "support/snapshot_comments3280.rs"]

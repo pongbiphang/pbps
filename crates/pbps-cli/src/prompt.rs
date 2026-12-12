@@ -278,6 +278,7 @@ pub fn choices(b: &Blocker) -> Vec<Choice> {
         Blocker::IdentityReplaced { .. }
         | Blocker::UnrepresentableName { .. }
         | Blocker::MissingType { .. }
+        | Blocker::MissingTable { .. }
         | Blocker::MoveNotBesideDefault { .. } => {}
     }
     out
@@ -561,6 +562,12 @@ fn question(b: &Blocker) -> String {
         }
         Blocker::MissingType { name, .. } => {
             format!("type {} cannot be retired by pull", name.shown())
+        }
+        Blocker::MissingTable { name, .. } => {
+            format!(
+                "table {} was left out of the pull, not dropped",
+                name.shown()
+            )
         }
     }
 }

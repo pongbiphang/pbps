@@ -444,10 +444,22 @@ fn missing_managed_types_refuse_pull_before_any_project_write() {
                 let out = d.run(&args);
                 let message = stderr(&out);
                 assert_ne!(code(&out), 0, "{case}: {}", stdout(&out));
-                assert!(
-                    message.contains("app.mood") && message.contains("pull cannot record a drop"),
-                    "{case}, force={force}: {message}"
-                );
+                // A type that is really missing is a drop pull cannot record; one the pull
+                // left out although the database has it is said to exist (DEC-3498.2).
+                if case == "unrepresentable" {
+                    assert!(message.contains("app.mood"), "{case}: {message}");
+                    assert!(
+                        !message.contains("pull cannot record a drop"),
+                        "{case}, force={force}: {message}"
+                    );
+                } else {
+                    assert!(
+                        message.contains("app.mood")
+                            && message.contains("pull cannot record a drop"),
+                        "{case}, force={force}: {message}"
+                    );
+                    assert!(!message.contains("exists in the database"), "{message}");
+                }
                 if let Some(name) = unrepresentable {
                     assert!(message.contains(name), "{message}");
                     assert!(message.contains("cannot be represented"), "{message}");
@@ -455,10 +467,14 @@ fn missing_managed_types_refuse_pull_before_any_project_write() {
                 if case == "unrepresentable" {
                     assert!(
                         message.lines().any(|line| {
-                            line.contains("type `app.mood`")
-                                && line.contains("is unrepresentable")
+                            line.contains("type `app.mood` exists in the database")
+                                && line.contains("was left out of the pull")
                                 && line.contains("_base")
                         }),
+                        "{message}"
+                    );
+                    assert!(
+                        message.contains("remove what is named above in the database"),
                         "{message}"
                     );
                     assert!(
