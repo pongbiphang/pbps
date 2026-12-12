@@ -84,8 +84,9 @@ fn plan_refusal(
     if let Some(why) = need::reason(change) {
         return table_rebuild::head_of(changes, index).is_none().then(|| {
             format!(
-                "SQLite has no statement for this, and the table rebuild that would write it is \
-                 not built yet (item 8 of #2950): {why}"
+                "SQLite has no statement for this, and the plan holds no table rebuild that \
+                 writes it (one is planned only against a database, `pbps plan --db` or \
+                 `--env`): {why}"
             )
         });
     }

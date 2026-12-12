@@ -179,7 +179,7 @@ fn add_column(table: &TableName, name: &ColumnName, column: &Column) -> Option<S
         .is_some_and(|text| !text.eq_ignore_ascii_case("null"));
     (!column.nullable && !valued).then(|| {
         format!(
-            "adding the NOT NULL column `{shown}` without a default: SQLite refuses it unless the table is empty, which a plan cannot know. Give the column a default, or wait for the table rebuild (item 8 of #2950)"
+            "adding the NOT NULL column `{shown}` without a default: SQLite takes it only on an empty table. Give the column a default if the table has rows"
         )
     })
 }

@@ -5,7 +5,8 @@ use pbps_model::{Column, ColumnChange, ColumnName, TableName, ValueSource};
 
 use super::need;
 use super::{
-    Form, Gate, Sql, allowed, closed, is_rowid_name, local, qualified, rebuild, statement,
+    Form, Gate, Sql, allowed, closed, is_rowid_name, local, needs_rebuild, qualified, rebuild,
+    statement,
 };
 use crate::dialect::Sqlite;
 use crate::types;
@@ -14,7 +15,7 @@ use crate::validate::{self, not_built, unsupported};
 pub(super) fn emit(dialect: &Sqlite, gate: Gate, change: &ColumnChange) -> Sql {
     // What no statement does is the rebuild's, and one function says which.
     if let Some(why) = need::column(change) {
-        return Err(rebuild(&why));
+        return Err(needs_rebuild(&why));
     }
     match change {
         ColumnChange::AddColumn {

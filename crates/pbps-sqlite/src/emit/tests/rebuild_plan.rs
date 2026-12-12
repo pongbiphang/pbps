@@ -317,6 +317,30 @@ fn a_rebuild_keeps_the_name_of_a_key_declared_without_one() {
     out.assert_declared();
 }
 
+/// `int` to `integer` can lose values only where the column becomes the rowid
+/// with it, and the rebuild, which has the key, says so; of any other column the
+/// same retype risks nothing.
+#[test]
+fn a_column_that_becomes_the_rowid_is_gated_on_the_rebuild_and_no_other_retype_is() {
+    let narrowing = |ddl: &str| {
+        let out = applied(ddl, &[], |s| column(s, "a").ty = ty("integer"));
+        assert_eq!(out.rebuilt(), ["t"]);
+        out.plan
+            .iter()
+            .filter(|p| p.risks.contains(&pbps_model::RiskClass::Narrowing))
+            .map(|p| matches!(p.change, Change::Table(TableChange::RebuildTable { .. })))
+            .collect::<Vec<_>>()
+    };
+    let key = "CREATE TABLE t(a int NOT NULL, b text, PRIMARY KEY (a))";
+    assert_eq!(narrowing(key), [true], "on the rebuild, and there alone");
+    for other in [
+        "CREATE TABLE t(a int, b text)",
+        "CREATE TABLE t(a int NOT NULL, b int NOT NULL, PRIMARY KEY (a, b))",
+    ] {
+        assert_eq!(narrowing(other), Vec::<bool>::new(), "{other}");
+    }
+}
+
 /// What a statement does is left to it, facts or not. SQLite adds and drops a
 /// named check, and sets or drops NOT NULL, in place.
 #[test]

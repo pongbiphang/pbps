@@ -186,6 +186,27 @@ impl Dialect for Sqlite {
         types::change_risk(from, to)
     }
 
+    /// A column that becomes the rowid under another type: a NULL in it would
+    /// be numbered and another value refused, so the change is gated as one
+    /// that can change stored values. The types alone do not say it: the same
+    /// `int` to `integer` of any other column keeps every value.
+    fn rebuild_risks(
+        &self,
+        before: &Table,
+        after: &Table,
+    ) -> std::collections::BTreeSet<pbps_model::RiskClass> {
+        let becomes_the_rowid = crate::emit::table_rebuild::alias(after).is_some_and(|key| {
+            before
+                .columns
+                .get(key)
+                .is_some_and(|was| !types::rowid_alias(&was.ty))
+        });
+        becomes_the_rowid
+            .then_some(pbps_model::RiskClass::Narrowing)
+            .into_iter()
+            .collect()
+    }
+
     fn needs_table_rebuild(&self, change: &pbps_model::Change) -> bool {
         crate::emit::need::reason(change).is_some()
     }
@@ -526,11 +547,11 @@ mod tests {
             .map(|_| ()),
         ] {
             match result {
-                Err(DialectError::NotBuilt {
+                Err(DialectError::Invalid {
                     dialect: "sqlite",
-                    part,
-                }) => assert!(part.contains("table rebuild"), "{part}"),
-                other => panic!("expected NotBuilt, got {other:?}"),
+                    message,
+                }) => assert!(message.contains("table rebuild"), "{message}"),
+                other => panic!("expected the rebuild's refusal, got {other:?}"),
             }
         }
     }

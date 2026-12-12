@@ -303,6 +303,7 @@ impl Snapshot {
         table: &TableName,
         layout: &StoredLayout,
         max_rows: u64,
+        dropped: &[&str],
     ) -> Result<Option<String>, DbError> {
         let name = &table.name;
         let stored = self.stored(name);
@@ -315,7 +316,13 @@ impl Snapshot {
         if let Some(why) = undeclared_index(c, name, layout)? {
             return Ok(Some(why));
         }
-        let held = self.raw.triggers.iter();
+        // A trigger the plan drops is gone before the rebuild's statements
+        // run, as the precheck finds it.
+        let held = self
+            .raw
+            .triggers
+            .iter()
+            .filter(|trigger| !dropped.iter().any(|name| ident::same(name, &trigger.name)));
         if let Some(why) = trigger_on(
             held.map(|trigger| (trigger.name.as_str(), trigger.table.as_str())),
             name,

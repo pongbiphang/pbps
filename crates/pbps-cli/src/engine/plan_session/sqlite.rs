@@ -7,6 +7,7 @@
 //! drop-blocker and final-order checks (`check_final_order`).
 
 use super::*;
+use anyhow::Context as _;
 use pbps_dialect::Dialect as _;
 use pbps_sqlite::catalog::inventory::{self, Inventory};
 use pbps_sqlite::dialect::Sqlite;
@@ -43,6 +44,68 @@ pub(in crate::engine) fn sqlite_conn(
             "the SQLite session was given a connection that is not to a SQLite file".into(),
         )
     })
+}
+
+/// Refuses, by name, a rebuild this plan holds that could not be carried out: a
+/// foreign key in or out, or something its table holds that the rebuild would
+/// lose, the row cap included. Asked of the tables the plan really rebuilds,
+/// after the diff, and of one reading of the catalog (#2950, DEC-2950.34).
+fn refuse_rebuilds(
+    dialect: &Sqlite,
+    c: &pbps_db::sqlite::Connection,
+    changes: &ChangeSet,
+    frame: Frame<'_>,
+) -> anyhow::Result<()> {
+    use pbps_model::{Change, ModuleChange, TableChange};
+    let mut rebuilds = Vec::new();
+    let mut dropped_triggers = Vec::new();
+    for planned in &changes.changes {
+        if let Change::Table(TableChange::RebuildTable {
+            uid,
+            name,
+            layout,
+            max_rows,
+            ..
+        }) = &planned.change
+        {
+            rebuilds.push((uid, name, layout, *max_rows));
+        } else if let Change::Module(ModuleChange::DropModule {
+            id: pbps_model::ModuleId::Trigger { name, .. },
+            ..
+        }) = &planned.change
+        {
+            dropped_triggers.push(name.as_str());
+        }
+    }
+    if rebuilds.is_empty() {
+        return Ok(());
+    }
+    let snapshot = pbps_sqlite::rebuild::Snapshot::read(c)?;
+    for (uid, name, layout, max_rows) in rebuilds {
+        // The planning read is of the table as it stands, under its old name.
+        let from = frame.base.ids.tables.get(uid).with_context(|| {
+            format!(
+                "the rebuild of `{}`: the recorded state has no such table",
+                name.shown()
+            )
+        })?;
+        let why = match dialect.table_rebuild_refusal(
+            frame.base.schema,
+            from,
+            frame.declared.schema,
+            name,
+        ) {
+            Some(why) => Some(why),
+            None => snapshot.refusal_to_plan(c, from, layout, max_rows, &dropped_triggers)?,
+        };
+        if let Some(why) = why {
+            anyhow::bail!(
+                "the rebuild of `{}`: {why}; nothing was planned",
+                name.shown()
+            );
+        }
+    }
+    Ok(())
 }
 
 /// Why role-management questions refuse on SQLite rather than answer empty.
@@ -607,7 +670,7 @@ impl PlanSession for Sqlite {
         frame: Frame<'_>,
     ) -> anyhow::Result<FinalOrderChecks> {
         use pbps_model::{Change, ModuleChange as MC, ModuleKind, ModuleOptions};
-        let _ = sqlite_conn(conn)?;
+        refuse_rebuilds(self, sqlite_conn(conn)?, changes, frame)?;
         let held = |kind| matches!(kind, ModuleKind::View | ModuleKind::Trigger);
         for p in &changes.changes {
             if let Change::Module(

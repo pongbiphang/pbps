@@ -501,12 +501,9 @@ pub fn strict_allows(ty: &ColumnType) -> bool {
 ///
 /// - Equal: `Safe`. A different length or precision with the same name:
 ///   `Safe`, since SQLite enforces none.
-/// - **Into** the rowid alias (`int` to `integer`, `integer(5)` to `integer`,
-///   `numeric` to `integer`): `Narrowing`. An `int` primary key may hold NULLs
-///   and a rebuild as `integer primary key` turns each into a number (measured:
-///   two NULLs became 1 and 2). The function sees types and not keys, so this
-///   holds for a column that is not a key too, where no value moves; that is
-///   the conservative side.
+/// - **Into** the rowid alias (`int` to `integer`): the storage rule below.
+///   Only the key says whether the column becomes the rowid, so the rebuild
+///   carries that risk (`Dialect::rebuild_risks`).
 /// - **Out of** the alias (`integer` to `int`, `numeric` or `integer(5)`): the
 ///   ordinary storage rule below. An `integer primary key` holds no NULL and
 ///   keeps every value under any other name (measured, rebuilt by hand into
@@ -526,9 +523,6 @@ pub fn change_risk(from: &ColumnType, to: &ColumnType) -> TypeChangeRisk {
     };
     if from == to {
         return TypeChangeRisk::Safe;
-    }
-    if !rowid_alias(&from) && rowid_alias(&to) {
-        return TypeChangeRisk::Narrowing;
     }
     // Which affinities store a value the same way.
     let storage = |t: &ColumnType| match affinity_of(t) {
@@ -1318,13 +1312,10 @@ mod tests {
             Safe,
             "INTEGER and NUMERIC store alike"
         );
-        // Into the rowid alias: stored NULLs would become numbers.
+        // Into the alias the types alone move no value: whether the column is
+        // the key, and so the rowid, is the rebuild's to say.
         for from in ["int", "bigint", "numeric", "integer(5)"] {
-            assert_eq!(
-                risk(from, "integer"),
-                Narrowing,
-                "{from} into the rowid alias"
-            );
+            assert_eq!(risk(from, "integer"), Safe, "{from} into the rowid alias");
         }
         // Out of it: no value moves, so the ordinary storage rule applies.
         for to in ["int", "bigint", "numeric", "integer(5)"] {

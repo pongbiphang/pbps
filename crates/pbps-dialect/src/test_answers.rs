@@ -329,6 +329,11 @@ macro_rules! answers_of {
             $crate::Dialect::needs_table_rebuild(&$b, change)
         }
     };
+    (@one $b:expr, rebuild_risks) => {
+        fn rebuild_risks(&self, before: &$crate::__t::Table, after: &$crate::__t::Table) -> ::std::collections::BTreeSet<$crate::__t::RiskClass> {
+            $crate::Dialect::rebuild_risks(&$b, before, after)
+        }
+    };
     (@one $b:expr, rebuild_performs) => {
         fn rebuild_performs(&self, change: &$crate::__t::Change) -> bool {
             $crate::Dialect::rebuild_performs(&$b, change)

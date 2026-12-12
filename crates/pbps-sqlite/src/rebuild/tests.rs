@@ -20,7 +20,7 @@ fn refusal_to_plan(
     layout: &StoredLayout,
     max_rows: u64,
 ) -> Result<Option<String>, pbps_db::DbError> {
-    Snapshot::read(c)?.refusal_to_plan(c, table, layout, max_rows)
+    Snapshot::read(c)?.refusal_to_plan(c, table, layout, max_rows, &[])
 }
 
 fn database(sql: &str) -> Fresh {
@@ -1553,7 +1553,7 @@ fn a_key_to_the_table_that_the_model_does_not_hold_refuses_its_rebuild() {
             .layout
     };
     let why = snapshot
-        .refusal_to_plan(c, &name("t"), &layout("t"), 10)
+        .refusal_to_plan(c, &name("t"), &layout("t"), 10, &[])
         .expect("reads")
         .expect("a key names it");
     assert!(
@@ -1562,7 +1562,7 @@ fn a_key_to_the_table_that_the_model_does_not_hold_refuses_its_rebuild() {
     );
     assert_eq!(
         snapshot
-            .refusal_to_plan(c, &name("free"), &layout("free"), 10)
+            .refusal_to_plan(c, &name("free"), &layout("free"), 10, &[])
             .expect("reads"),
         None
     );
@@ -1613,7 +1613,7 @@ fn several_tables_are_answered_from_one_reading_of_the_catalog() {
     let asked = |snapshot: &Snapshot, c: &Connection, table: &str| {
         let found = snapshot.baseline(c, table, table).expect("reads");
         let why = snapshot
-            .refusal_to_plan(c, &name(table), &StoredLayout::default(), 10)
+            .refusal_to_plan(c, &name(table), &StoredLayout::default(), 10, &[])
             .expect("reads");
         (found, why)
     };
