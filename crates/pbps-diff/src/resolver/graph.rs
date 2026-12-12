@@ -447,9 +447,9 @@ pub(super) fn constraints(
                 }
             }
         }
-        // Where no step makes this surface, or the plan drops no routine, no
+        // Where no step makes this surface, or the plan removes no module, no
         // edge can follow: the bindings are not scanned (#3222 review round 7).
-        if creates.is_empty() || departing.by_name.is_empty() {
+        if creates.is_empty() || departing.is_empty() {
             continue;
         }
         // A routine the plan drops is there for an expression to bind until
@@ -461,9 +461,10 @@ pub(super) fn constraints(
         // holds for a surface torn down off it and put back (DEC-3154.2), one
         // the plan creates for the first time, which has no opening binding
         // to tell, and one rewritten in place from text that never bound the
-        // routine (DEC-3222.1). A surface torn down off a routine the plan
-        // drops, which its opening binding names and its closing one does
-        // not, is put back after that drop too: its text reached the routine.
+        // routine (DEC-3222.1). A surface torn down off a module the plan
+        // drops, of any kind, which its opening binding names and its closing
+        // one does not, is put back after that drop too: its text reached the
+        // module (DEC-3154.2).
         // Not a step that lets go of the routine, being a rewrite whose
         // opening binding names it: the binding edges above put that step
         // before the drop, so a guess the other way would close a cycle. A
@@ -495,19 +496,19 @@ pub(super) fn constraints(
             .iter()
             .filter(|o| !o.removes.is_empty())
             .flat_map(|o| departing.named_by(o.current))
-            .filter(|&(_, routine)| !names_routine(wanted, routine));
+            .filter(|&(_, id)| !names_module(wanted, id));
         let dropped: BTreeSet<_> = overloads_dropped(&departing, wanted, reach)
             .into_iter()
             .chain(torn_down)
             .collect();
-        for (drop, routine) in dropped {
+        for (drop, id) in dropped {
             // A step that releases the surface, or rewrites it in place,
             // while its opening binding names this routine. Of these, the
             // ones that release it are exactly the steps the binding edges
             // put before this drop.
             let lets_go = |create: usize| {
                 openings.iter().any(|o| {
-                    names_routine(o.current, routine)
+                    names_module(o.current, id)
                         && (o.removes.contains(&create) || rewrites(&parts[create], surface))
                 })
             };
@@ -553,13 +554,19 @@ fn modules<'a>(
 #[derive(Clone, Copy)]
 struct Departure<'a> {
     drop: usize,
+    id: &'a ModuleId,
     routine: &'a RoutineId,
     object: Option<&'a ObjectIdentity>,
 }
 
-/// The routines the plan removes.
+/// The modules the plan removes, for the two questions asked of them. They
+/// keep separate indexes: the first is exact and covers every kind of module,
+/// the second is by name and covers routines only (DEC-3222.1).
 struct Departing<'a> {
-    /// By the name their overloads share, without its schema.
+    /// Every module, by identity, with the steps that drop it: what an
+    /// opening binding names (DEC-3154.2).
+    modules: BTreeMap<&'a ModuleId, Vec<usize>>,
+    /// The routines, by the name their overloads share, without its schema.
     by_name: BTreeMap<&'a str, Vec<Departure<'a>>>,
     /// By the last name part of their observed identity. An overload the
     /// plan does not manage is no managed input of a binding, only its
@@ -579,16 +586,19 @@ impl<'a> Departing<'a> {
             .filter_map(|o| Some((&o.surface, &o.current.as_ref()?.object)))
             .collect();
         let mut departing = Self {
+            modules: BTreeMap::new(),
             by_name: BTreeMap::new(),
             by_target: BTreeMap::new(),
         };
         for (drop, id) in modules(parts, |e| e == Effect::Removed) {
+            departing.modules.entry(id).or_default().push(drop);
             let ModuleId::Routine(routine) = id else {
                 continue;
             };
             let object = observed.get(&Surface::Module(id.clone())).copied();
             let departure = Departure {
                 drop,
+                id,
                 routine,
                 object,
             };
@@ -610,26 +620,22 @@ impl<'a> Departing<'a> {
         departing
     }
 
-    /// The drops of the departing routines `binding` names.
+    fn is_empty(&self) -> bool {
+        self.modules.is_empty()
+    }
+
+    /// The drops of the departing modules `binding` names, of any kind.
     #[allow(clippy::wildcard_enum_match_arm)]
-    fn named_by(&self, binding: &'a BoundSurface) -> impl Iterator<Item = (usize, &'a RoutineId)> {
+    fn named_by(&self, binding: &BoundSurface) -> Vec<(usize, &'a ModuleId)> {
         binding
             .managed_inputs
             .iter()
             .filter_map(|input| match input {
-                Surface::Module(ModuleId::Routine(routine)) => {
-                    Some((routine, self.by_name.get(routine.name.name.as_str())?))
-                }
+                Surface::Module(id) => self.modules.get_key_value(id),
                 _ => None,
             })
-            .flat_map(|(routine, departures)| {
-                departures
-                    .iter()
-                    .filter(move |d| d.routine == routine)
-                    .map(|d| (d.drop, d.routine))
-            })
-            .collect::<Vec<_>>()
-            .into_iter()
+            .flat_map(|(&id, drops)| drops.iter().map(move |&drop| (drop, id)))
+            .collect()
     }
 }
 
@@ -693,6 +699,26 @@ fn home(surface: &Surface) -> Option<&str> {
     }
 }
 
+/// The exact targets of one group of calls, as many as tell "a target other
+/// than this object" apart: two distinct ones are enough.
+struct Targets<'a> {
+    first: &'a ObjectIdentity,
+    second: Option<&'a ObjectIdentity>,
+}
+
+impl<'a> Targets<'a> {
+    fn add(&mut self, target: &'a ObjectIdentity) {
+        if self.first != target && self.second.is_none() {
+            self.second = Some(target);
+        }
+    }
+
+    /// Whether some call of the group has a target other than `object`.
+    fn other_than(&self, object: &ObjectIdentity) -> bool {
+        self.first != object || self.second.is_some()
+    }
+}
+
 /// The drops of routines `binding` could have bound instead of one it names:
 /// routines of the same name, in the same schema or in another that a call
 /// from the surface reaches as well, which the plan removes. A named routine
@@ -700,61 +726,82 @@ fn home(surface: &Surface) -> Option<&str> {
 /// target alone, of the name the departing routine was observed under and of
 /// a class whose name binds a routine instead, as a type's `t(x)` does
 /// (#3222 review).
+///
+/// The answer depends on a call's name, its schema and, for a target, its
+/// class, not on its signature. Calls are grouped by that key first and each
+/// bucket of departures is scanned once per group, so the work follows the
+/// groups and the departures, not the number of overloads called.
 #[allow(clippy::wildcard_enum_match_arm)]
 fn overloads_dropped<'a>(
-    departing: &'a Departing<'_>,
-    binding: &'a BoundSurface,
-    reach: Reach<'a>,
-) -> BTreeSet<(usize, &'a RoutineId)> {
-    let managed = binding
+    departing: &Departing<'a>,
+    binding: &BoundSurface,
+    reach: Reach<'_>,
+) -> BTreeSet<(usize, &'a ModuleId)> {
+    let mut found = BTreeSet::new();
+    let managed: BTreeSet<(&str, &str)> = binding
         .managed_inputs
         .iter()
         .filter_map(|input| match input {
-            Surface::Module(ModuleId::Routine(routine)) => Some((
-                routine.name.schema.as_str(),
-                departing.by_name.get(routine.name.name.as_str())?,
-            )),
+            Surface::Module(ModuleId::Routine(routine)) => {
+                Some((routine.name.name.as_str(), routine.name.schema.as_str()))
+            }
             _ => None,
         })
-        .flat_map(move |(schema, departures)| {
+        .collect();
+    for (name, schema) in managed {
+        let Some(departures) = departing.by_name.get(name) else {
+            continue;
+        };
+        found.extend(
             departures
                 .iter()
-                .filter(move |d| reach.shares(schema, &d.routine.name.schema))
-        });
-    // The expansion depends on a binding's target alone, and a view calls one
-    // target from many places: expand each distinct target once.
-    let targets: BTreeSet<_> = binding.bindings.iter().map(|b| &b.target).collect();
-    let targeted = targets
-        .into_iter()
-        .filter_map(|target| {
-            let (name, qualifier) = target.name.split_last()?;
-            let departures = departing.by_target.get(name.as_str())?;
-            Some((target, qualifier.last()?, departures))
-        })
-        .flat_map(move |(target, schema, departures)| {
-            departures.iter().filter(move |d| {
-                d.object.is_some_and(|object| {
-                    object != target && (reach.names.rivals)(&target.class, &object.class)
-                }) && reach.shares(schema, &d.routine.name.schema)
-            })
-        });
-    // A view calling K overloads of a name meets each departing overload K
-    // times: deduplicate first, then ask the set, so the work follows the
-    // departures, not their product with the inputs.
-    let candidates: BTreeSet<(usize, &RoutineId)> = managed
-        .chain(targeted)
-        .map(|d| (d.drop, d.routine))
-        .collect();
-    candidates
-        .into_iter()
-        .filter(|(_, routine)| !names_routine(binding, routine))
-        .collect()
+                .filter(|d| reach.shares(schema, &d.routine.name.schema))
+                .map(|d| (d.drop, d.id)),
+        );
+    }
+    let mut groups: BTreeMap<(&str, &str, &str), Targets<'_>> = BTreeMap::new();
+    for call in &binding.bindings {
+        let target = &call.target;
+        let Some((name, qualifier)) = target.name.split_last() else {
+            continue;
+        };
+        let Some(schema) = qualifier.last() else {
+            continue;
+        };
+        let key = (name.as_str(), schema.as_str(), target.class.as_str());
+        groups
+            .entry(key)
+            .and_modify(|group| group.add(target))
+            .or_insert(Targets {
+                first: target,
+                second: None,
+            });
+    }
+    for ((name, schema, class), targets) in groups {
+        let Some(departures) = departing.by_target.get(name) else {
+            continue;
+        };
+        found.extend(
+            departures
+                .iter()
+                .filter(|d| {
+                    d.object.is_some_and(|object| {
+                        targets.other_than(object)
+                            && (reach.names.rivals)(class, &object.class)
+                            && reach.shares(schema, &d.routine.name.schema)
+                    })
+                })
+                .map(|d| (d.drop, d.id)),
+        );
+    }
+    found.retain(|&(_, id)| !names_module(binding, id));
+    found
 }
 
-fn names_routine(binding: &BoundSurface, routine: &RoutineId) -> bool {
+fn names_module(binding: &BoundSurface, id: &ModuleId) -> bool {
     binding
         .managed_inputs
-        .contains(&Surface::Module(ModuleId::Routine(routine.clone())))
+        .contains(&Surface::Module(id.clone()))
 }
 
 /// The column a column step is about, by its recorded UID.
@@ -2474,5 +2521,117 @@ mod departure {
         assert_eq!(guesses(&found(target("pg_type", "app.t", &[]))), [(0, 1)]);
         assert_eq!(guesses(&found(target("pg_type", "app.u", &[]))), []);
         assert_eq!(guesses(&found(target("pg_class", "app.t", &[]))), []);
+    }
+
+    /// A view torn down off a view the plan drops, and put back on another
+    /// of the same name in a schema on the write path, is put back after the
+    /// drop: DEC-3154.2 names every kind of module, not the routines alone
+    /// (#3222 review round 10). A view whose opening binding names no
+    /// departing module, or whose closing binding still names it, takes no
+    /// edge.
+    #[test]
+    fn a_view_rebuilt_off_a_departing_view_is_put_back_after_its_drop() {
+        let view = pbps_model::ModuleKind::View;
+        let observed = |opening: &str, closing: &str| {
+            [SurfaceResolution {
+                surface: routine("app.w"),
+                current: bound(opening),
+                desired: bound(closing),
+            }]
+        };
+        let steps = |drops_v: bool| {
+            let mut steps = vec![drop_module("app.w", view)];
+            steps.extend(drops_v.then(|| drop_module("app.v", view)));
+            steps.push(create_module("app.w", view));
+            steps
+        };
+        let found = edges_on(steps(true), &observed("app.v", "util.v"), true);
+        assert_eq!(guesses(&found), [(1, 2)], "{found:?}");
+        let found = edges_on(steps(false), &observed("app.v", "util.v"), true);
+        assert_eq!(guesses(&found), [], "{found:?}");
+        let found = edges_on(steps(true), &observed("app.v", "app.v"), true);
+        assert_eq!(guesses(&found), [], "{found:?}");
+        let found = edges_on(steps(true), &observed("app.x", "util.v"), true);
+        assert_eq!(guesses(&found), [], "{found:?}");
+    }
+
+    /// How often the engine's rules are asked about a new index that calls
+    /// `calls` overloads of `app.f`, none of them managed or dropped, while
+    /// the plan drops `dropped` others, and the edges found.
+    fn questions(calls: usize, dropped: usize) -> (usize, Vec<(usize, usize)>) {
+        let asked = std::cell::Cell::new(0);
+        let reaches = |from: &str, to: &str| {
+            asked.set(asked.get() + 1);
+            on_the_path(from, to)
+        };
+        let rivals = |bound: &str, other: &str| {
+            asked.set(asked.get() + 1);
+            bound == other
+        };
+        let (_, add) = index_steps("n");
+        let mut steps: Vec<_> = (0..dropped)
+            .map(|i| drop_module(&format!("app.f(d{i})"), pbps_model::ModuleKind::Function))
+            .collect();
+        steps.push(add);
+        let mut observations: Vec<_> = (0..dropped)
+            .map(|i| SurfaceResolution {
+                surface: routine(&format!("app.f(d{i})")),
+                current: Some(BoundSurface {
+                    object: target("pg_proc", "app.f", &[&format!("d{i}")]).target,
+                    bindings: Vec::new(),
+                    managed_inputs: BTreeSet::new(),
+                }),
+                desired: None,
+            })
+            .collect();
+        observations.push(SurfaceResolution {
+            surface: index_surface("n"),
+            current: None,
+            desired: Some(BoundSurface {
+                bindings: (0..calls)
+                    .map(|i| target("pg_proc", "app.f", &[&format!("c{i}")]))
+                    .collect(),
+                managed_inputs: (0..calls)
+                    .map(|i| routine(&format!("app.f(c{i})")))
+                    .collect(),
+                ..bound("app.f(integer)").unwrap()
+            }),
+        });
+        let schema = Schema {
+            tables: [(TableName::new("app", "t"), Table::default())].into(),
+            ..Default::default()
+        };
+        let origins: Vec<_> = (0..steps.len()).map(Origin::Whole).collect();
+        let found = constrained_in(
+            &schema,
+            steps,
+            &origins,
+            &observations,
+            Names {
+                reaches: &reaches,
+                rivals: &rivals,
+            },
+        );
+        let found: Vec<_> = found
+            .into_iter()
+            .map(|c| (c.before, c.after, c.source))
+            .collect();
+        (asked.get(), guesses(&found))
+    }
+
+    /// The questions put to the engine's rules follow the departures and the
+    /// groups of calls, not the number of overloads a surface calls: a view
+    /// calling 40 overloads of one name asks no more than one calling 2
+    /// (#3222 review round 10).
+    #[test]
+    fn the_search_for_dropped_overloads_does_not_grow_with_the_overloads_called() {
+        let dropped = 8;
+        let (few, edges_few) = questions(2, dropped);
+        let (many, edges_many) = questions(40, dropped);
+        let expected: Vec<_> = (0..dropped).map(|i| (i, dropped)).collect();
+        assert_eq!(edges_few, expected);
+        assert_eq!(edges_many, expected);
+        assert!(few >= dropped, "{few}");
+        assert_eq!(few, many);
     }
 }

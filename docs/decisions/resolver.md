@@ -7981,6 +7981,19 @@ drop. Measured on 16.15 and 18.6 (`leavenew-index`).
   `app.f((id)::numeric)`, runs before the drop, binds the routine that stays,
   and applies (measured on 18.6).
 
+**Two rules, two indexes.** The graph answers two questions about the removed
+modules, and each keeps its own index (#3222 review round 10). The opening
+binding's rule (DEC-3154.2) asks by exact identity and covers every kind of
+module: a removed view, routine or named module that the opening binding names
+and the closing one does not puts the surface's restoration after that drop.
+The overload rule above asks by name and covers routines only, subject to the
+write path, the class rivalry and the exclusion of the exact target. One index
+for both lost the first rule's edge for a departing view. The overload search
+groups a surface's calls by name and schema, and by target class for an
+unmanaged target, with the exact targets of the group kept to hold the
+exclusion, and scans each bucket of departures once per group: the work
+follows the groups and the departures, not the number of overloads called.
+
 **Rejected.**
 - **A second edge for new surfaces only, beside DEC-3154.2's.** It would leave a
   surface rebuilt for another reason, whose opening binding did not name the
@@ -8063,7 +8076,9 @@ Pinned by
 `a_rebinding_in_place_beside_an_added_inner_call_is_left_to_the_edges`,
 `a_rebinding_in_place_beside_a_rebuilt_overload_is_left_to_the_edges`,
 `a_rebinding_in_place_beside_a_renamed_read_column_is_left_to_the_edges` and
-`a_new_cast_of_a_type_named_as_a_departing_routine_is_put_after_its_drop`
+`a_new_cast_of_a_type_named_as_a_departing_routine_is_put_after_its_drop`,
+`a_view_rebuilt_off_a_departing_view_is_put_back_after_its_drop` and
+`the_search_for_dropped_overloads_does_not_grow_with_the_overloads_called`
 (pbps-diff),
 `a_name_reaches_its_own_schema_and_the_write_path` and
 `a_type_and_a_routine_of_one_name_may_bind_instead_of_each_other` (pbps-pg),
