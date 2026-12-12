@@ -2225,3 +2225,41 @@ held table brought every index with it.
   `parts_over_columns_name_the_packages_that_provide_what_they_use`. A chain or a
   swap of renames is pinned in
   `a_constraint_name_a_standing_index_holds_is_refused_where_the_engine_refuses_it`.
+
+<a id="dec-3498-1"></a>
+
+**DEC-3498.1. A type `validate` refuses is left out of a pull and named, with what
+needs it (#3498).** `pull` of a database with a domain over `bit(3)` among ten
+others wrote nothing: "type `app.d_bit`: postgres has no type `bit(3)`". Tables,
+modules and roles were already left out one by one (DEC-902.1); a type was not, so
+one type refused the whole adoption (measured on PostgreSQL 18 with the issue's
+database, and with the type under a table, under a domain chain and under a function
+taking it).
+
+- **Rule.** Each enum and domain the dialect's `validate_type` refuses is taken out
+  and named: "type `app.d_bit` was left out: `pbps validate` refuses its
+  declaration — <reason>". Its comment goes with it. Whole-schema checks stay in
+  the staged check (DEC-902.1), unchanged.
+- **What needs it goes with it, and says so.** A domain whose base is a type that
+  was left out, and a table with a column whose type (an array's element too) is
+  one, are left out in turn, repeating until nothing more needs a left-out type, so
+  a chain of domains is followed. Each is named with the type it needed: "table
+  `app.direct` was left out: column `b` is of the type `app.d_bit`, which was left
+  out". No rule of dependents is shared with the other kinds: each kind of
+  leave-out has its own loop (a trigger goes with its table, a partition with its
+  parent), and this is one more beside them, about 75 lines, not a general
+  mechanism.
+- **What is not followed.** A view or routine that merely mentions a left-out type
+  in its text or arguments is written, as one that mentions a left-out table is:
+  the reader does not parse SQL, and `validate` does not refuse it. Before this the
+  whole pull failed, so it is no regression.
+- **The count.** `adopt::pulled_line` counts after the leaving out, so a left-out
+  type is not in "Pulled ... type(s)".
+- **Pinned by** the unit
+  `a_refused_type_is_left_out_with_what_needs_it_and_the_rest_stays` and the live
+  (`flow_pg`, PostgreSQL 18)
+  `a_type_validate_refuses_is_left_out_and_named_and_the_other_ten_are_pulled` and
+  `what_needs_a_left_out_type_is_left_out_with_it_and_a_table_that_does_not_is_written`:
+  the project written passes `validate`, and pulling it again mints no identity and
+  plans empty after a baseline.
+

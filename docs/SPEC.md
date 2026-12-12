@@ -3292,9 +3292,11 @@ hundred tables by hand.
 What `pull` and `init --from` write is what `validate` accepts. An object the
 reader can express but the validator refuses — an identity whose increment
 outruns its type, a table in a schema named `$user` — is left out and named with
-the validator's reason, as anything the model cannot express already is; what
-is written is staged, loaded back and validated before any file reaches the
-project (DEC-902.1). The project's own declaration rules are evaluated over the
+the validator's reason, as anything the model cannot express already is; so is
+an enum or domain type, and what cannot stand without it (a table with a column of
+it, another domain over it, transitively) is left out with it and named with the
+type it needed (DEC-3498.1); what is written is staged, loaded back and validated
+before any file reaches the project (DEC-902.1). The project's own declaration rules are evaluated over the
 same staged files; one at `error` means nothing is written (DEC-919.1).
 
 **The onboarding workflow**: `pull` designates one **source-of-truth environment**
