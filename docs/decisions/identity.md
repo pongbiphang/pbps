@@ -2405,3 +2405,33 @@ recorded before, or a name is mistyped; nothing is written and the names of a
 recorded rename are not carried. A run stopped halfway is finished through the
 edited-first form (the key is then already written and the rename not yet
 recorded), never through this state, which needs the new name recorded.
+
+<a id="dec-3325-9"></a>
+
+**DEC-3325.9. A batch of renames is decided as a batch, from one index (#3503 round 7).**
+Seven rounds of review found three classes (a collision, a stale answer, the JSON) and each
+closed by one mechanism and stayed closed; what remained had one root: the batch was decided
+as N independent renames, each looked up against the files as they were and applied by
+scanning, with no model of the batch. So (a) what two renames do to each other was found
+late, by the loader, as a load error (exit 1, on files that were valid), and (b) every step
+paid per rename. The fix is the batch model, in one place. `Held::new` builds the index once:
+each table (a partition too) with its file, its table and whether it is a partition, each role
+with its file, the recorded columns by `IdsIndex::column_uid`, and the table a rename moves
+away from. `look` asks it by lookup; nothing in `rename_state.rs` loops over the files, the
+declared tables or a table's columns per rename. `decide_all` then judges the batch, after the
+per-rename decisions and before `apply`: the changes the command makes are keyed by the name
+they move to (by kind: table, role, and a column with its table as the files hold it), and a
+second change to a taken name is refused as `rename.meets`, an intent refusal (exit 2, files
+byte-equal), naming both renames. Each change carries the file that holds its key to `apply`,
+which groups a table's column changes into one pass and finds what refers to a renamed table
+in one pass for the batch.
+The rule for each shape, measured on the commit before and pinned by tests: two tables, two
+roles or two columns of one table to one new name: refused as `rename.meets` (before, the
+first two were a load error, and the columns the identity resolver's answer); a chain
+`a -> b, b -> c`, a swap, and a rename onto a name another rename vacates: refused as
+existing, which is true of the files as they stand (the first step sees the new name declared;
+a batch does not rely on the order of its renames) and is not widened; a column rename and
+its table's rename: allowed, composed; the same rename given twice: one rename; one key to two
+new names: the first is made and the other is the identity resolver's, as before. The
+read-back collision check of round 5 stays the judge of what is allowed. `rename.meets` is a
+new id because `rename.new-exists` says the name exists, which is false here.

@@ -10,12 +10,20 @@
 //!
 //! The declarations are only read here. A refusal writes nothing, not even the
 //! intent or identity files, because nothing past this point has run.
+//!
+//! A batch is decided as a batch (DEC-3325.9). [`Held`] indexes the files and the identity
+//! files once, so that no rename looks anything up by scanning; each rename is judged by
+//! [`decide`] against the files as they are; and [`decide_all`] then judges what the
+//! command's own key changes would make of the names they move, so that two renames meeting
+//! on one name are refused by name, as an intent, before any file is rekeyed. What a change
+//! needs is carried to [`apply`] with it (the file that holds the key), so applying never
+//! searches either.
 
-use std::collections::BTreeMap;
+use std::collections::{BTreeMap, BTreeSet};
 use std::path::PathBuf;
 
 use pbps_load::LoadedFile;
-use pbps_model::{ColumnName, IdsFile, Intent, RoleName, Schema, Table, TableName};
+use pbps_model::{ColumnName, ColumnRef, IdsFile, Intent, RoleName, Schema, Table, TableName};
 
 use crate::rename_files::Renamed;
 use crate::{FmtInput, output};
@@ -46,6 +54,9 @@ pub(crate) enum Why {
     NotRecorded,
     AlreadyRecorded,
     Unknown,
+    /// Two renames of one batch name the same destination. Each is fine alone, since the
+    /// name is unused in the files; together they would make one name of two objects.
+    Meets,
 }
 
 impl Why {
@@ -60,6 +71,7 @@ impl Why {
             Self::NotRecorded => "rename.not-recorded",
             Self::AlreadyRecorded => "rename.already-recorded",
             Self::Unknown => "rename.unknown",
+            Self::Meets => "rename.meets",
         }
     }
 }
@@ -130,6 +142,8 @@ struct Subject<'a> {
     other_file: Option<String>,
     /// The old name is a computed column, which has no identity.
     computed: bool,
+    /// The rename of the same batch that already takes the new name ([`Why::Meets`]).
+    rival: Option<&'a Renamed>,
 }
 
 fn finding(why: Why, s: &Subject<'_>) -> output::Finding {
@@ -208,6 +222,27 @@ fn finding(why: Why, s: &Subject<'_>) -> output::Finding {
              or the identity file, likely a typo",
             full(old)
         ),
+        // Said of the later of the two, naming the earlier: the batch is wrong, not a file.
+        Why::Meets => {
+            let other = s.rival.map(|rival| {
+                let leaf = if rival.scope.is_some() {
+                    &rival.leaf
+                } else {
+                    &rival.old
+                };
+                match &rival.scope {
+                    Some(scope) => format!("{scope}.{leaf}"),
+                    None => leaf.clone(),
+                }
+            });
+            format!(
+                "this batch renames both `{}` and `{}` to `{}`, and one name holds one {kind}. \
+                 Give them different new names, or drop one of the two.",
+                other.unwrap_or_default(),
+                full(old),
+                full(new)
+            )
+        }
     };
     let finding = output::Finding::error(why.id(), text);
     // A file is named where the message is about what it declares.
@@ -243,39 +278,36 @@ pub(crate) enum Change {
 pub(crate) struct Decided {
     /// For each intent, in the order given.
     pub forms: Vec<Form>,
-    /// The keys to change: each [`Form::Command`] rename, with a column's table
-    /// as the files hold it ([`apply`] renames columns before their table).
+    /// The keys to change: each [`Form::Command`] rename, with the file that holds its key
+    /// (a column's file is its table's) and a column's table as the files hold it
+    /// ([`apply`] renames columns before their table).
     pub changes: Vec<(usize, Change)>,
     /// Every refusal, so that the user learns of all of them in one run.
     pub refused: Vec<output::Finding>,
 }
 
-fn table_in<'a>(file: &'a LoadedFile, name: &TableName) -> Option<&'a Table> {
-    let LoadedFile::Table(t) = file else {
-        return None;
-    };
-    if t.name == *name {
-        return Some(&t.table);
-    }
-    t.partitions
-        .iter()
-        .find(|(child, _)| child == name)
-        .map(|(_, table)| table)
-}
-
 /// What the files and the identity files hold, indexed once for a batch.
 struct Held<'a> {
-    staged: &'a [FmtInput],
     /// What the identity files record, by name, built once for the batch.
     ids: pbps_model::ids::IdsIndex<'a>,
-    /// Each table the files declare, a partition too, with its file and whether it is one.
-    tables: BTreeMap<&'a TableName, (usize, bool)>,
+    /// Each table the files declare, a partition too, by name: found by lookup, never by
+    /// searching a file's partitions or a table's columns.
+    tables: BTreeMap<&'a TableName, Declared<'a>>,
     roles: BTreeMap<&'a RoleName, usize>,
     /// The table a rename moves away from, by the name it moves to: the batch's
     /// and the declarations' own (`renamed_from:`, still pending). A column intent
     /// names the new table, while the identity files still hold the old one, and
     /// the files hold it too when the command makes the rename.
     table_was: BTreeMap<&'a TableName, &'a TableName>,
+}
+
+/// Where a table is declared.
+#[derive(Clone, Copy)]
+struct Declared<'a> {
+    /// The file, by its place among the files read.
+    file: usize,
+    partition: bool,
+    table: &'a Table,
 }
 
 /// What was found of one rename.
@@ -298,7 +330,6 @@ impl<'a> Held<'a> {
         pending: &'a [Intent],
     ) -> Self {
         let mut held = Self {
-            staged,
             ids: ids.index(),
             tables: BTreeMap::new(),
             roles: BTreeMap::new(),
@@ -307,9 +338,23 @@ impl<'a> Held<'a> {
         for (index, input) in staged.iter().enumerate() {
             match &input.loaded {
                 LoadedFile::Table(t) => {
-                    held.tables.insert(&t.name, (index, false));
-                    for (child, _) in &t.partitions {
-                        held.tables.insert(child, (index, true));
+                    held.tables.insert(
+                        &t.name,
+                        Declared {
+                            file: index,
+                            partition: false,
+                            table: &t.table,
+                        },
+                    );
+                    for (child, table) in &t.partitions {
+                        held.tables.insert(
+                            child,
+                            Declared {
+                                file: index,
+                                partition: true,
+                                table,
+                            },
+                        );
                     }
                 }
                 LoadedFile::Role(r) => {
@@ -355,10 +400,10 @@ impl<'a> Held<'a> {
                         new_name_ok: !pbps_model::name::is_blank(&to.name),
                         is_partition: old
                             .or(self.tables.get(to).copied())
-                            .is_some_and(|(_, child)| child),
+                            .is_some_and(|held| held.partition),
                     },
-                    file: old.or(self.tables.get(to).copied()).map(|(index, _)| index),
-                    new_file: self.tables.get(to).map(|(index, _)| *index),
+                    file: old.or(self.tables.get(to).copied()).map(|held| held.file),
+                    new_file: self.tables.get(to).map(|held| held.file),
                     change: change.clone(),
                     computed: false,
                 }
@@ -389,17 +434,27 @@ impl<'a> Held<'a> {
                     was.unwrap_or(table)
                 };
                 let holder = self.tables.get(file_table).copied();
-                let found =
-                    holder.and_then(|(index, _)| table_in(&self.staged[index].loaded, file_table));
+                let found = holder.map(|held| held.table);
                 let stored =
                     |name: &ColumnName| found.is_some_and(|t| t.columns.contains_key(name));
                 let computed =
                     |name: &ColumnName| found.is_some_and(|t| t.computed.contains_key(name));
+                // By the index's own lookup, once for each distinct table a column may be
+                // recorded under: the names the intent and the files give, and the old
+                // table's when the batch renames it.
                 let recorded = |name: &ColumnName| {
-                    [Some(table), Some(file_table), was]
-                        .into_iter()
-                        .flatten()
-                        .any(|held| self.ids.columns_of(held).any(|(_, c)| c.name == *name))
+                    let mut seen: [Option<&TableName>; 3] = [Some(table), None, None];
+                    if file_table != table {
+                        seen[1] = Some(file_table);
+                    }
+                    if let Some(was) = was.filter(|was| *was != table && *was != file_table) {
+                        seen[2] = Some(was);
+                    }
+                    seen.into_iter().flatten().any(|held| {
+                        self.ids
+                            .column_uid(&ColumnRef::new(held.clone(), name.clone()))
+                            .is_some()
+                    })
                 };
                 // A computed column has no identity, so a stored one that was recorded
                 // under its name and was renamed away has not been declared "again" by
@@ -415,9 +470,9 @@ impl<'a> Held<'a> {
                         same_name: from == to,
                         new_name_ok: !pbps_model::name::is_blank(to.raw())
                             && !to.raw().contains('.'),
-                        is_partition: holder.is_some_and(|(_, child)| child),
+                        is_partition: holder.is_some_and(|held| held.partition),
                     },
-                    file: holder.map(|(index, _)| index),
+                    file: holder.map(|held| held.file),
                     new_file: None,
                     change: Change::Column {
                         table: file_table.clone(),
@@ -431,8 +486,38 @@ impl<'a> Held<'a> {
     }
 }
 
+/// The name a [`Change`] moves a key to, with what must be unique about it: the kind, and for
+/// a column its table as the files hold it.
+#[derive(PartialEq, Eq, PartialOrd, Ord)]
+enum Destination<'a> {
+    Table(&'a TableName),
+    Role(&'a RoleName),
+    Column(&'a TableName, &'a ColumnName),
+}
+
+impl<'a> Destination<'a> {
+    /// The new name when `moved_to` is true, the old one otherwise: the same shape, so one
+    /// type says both what is taken and what is already moving.
+    fn of(change: &'a Change, moved_to: bool) -> Self {
+        match change {
+            Change::Table { from, to } => Self::Table(if moved_to { to } else { from }),
+            Change::Role { from, to } => Self::Role(if moved_to { to } else { from }),
+            Change::Column { table, from, to } => {
+                Self::Column(table, if moved_to { to } else { from })
+            }
+        }
+    }
+}
+
 /// Decides every rename of a column, table or role, from the files as read,
-/// whatever its kind. Reads only; nothing is cloned but names.
+/// whatever its kind: first each one by itself, against the files as they are, and then
+/// the batch, against the names its own changes would leave (DEC-3325.9). Reads only;
+/// nothing is cloned but names.
+///
+/// The second step exists because the first cannot see it: two renames of one batch to
+/// one new name each find that name unused. A chain (`a` to `b`, `b` to `c`) or a swap does
+/// not reach it, since the first step already refuses the later name as existing, which is
+/// true of the files as they stand. The same rename given twice is one rename.
 pub(crate) fn decide_all(
     staged: &[FmtInput],
     ids: &IdsFile,
@@ -446,14 +531,19 @@ pub(crate) fn decide_all(
         changes: Vec::new(),
         refused: Vec::new(),
     };
-    for (at, renamed) in renamed.iter().enumerate() {
-        let Some(renamed) = renamed else {
+    // Each destination the commands take, with the rename that took it first.
+    let mut taken: BTreeMap<Destination<'_>, usize> = BTreeMap::new();
+    // Each key a change moves: the first rename of a key is the one made, as the
+    // sequential edit it replaces made it; a later one finds nothing to rename.
+    let mut moving: BTreeSet<Destination<'_>> = BTreeSet::new();
+    for (at, renamed_one) in renamed.iter().enumerate() {
+        let Some(renamed_one) = renamed_one else {
             continue;
         };
-        let looked = held.look(&renamed.change);
+        let looked = held.look(&renamed_one.change);
         let path = looked.file.map(|index| staged[index].path.clone());
-        let subject = Subject {
-            renamed,
+        let mut subject = Subject {
+            renamed: renamed_one,
             file: path.as_deref().map(&shown),
             other_file: looked
                 .new_file
@@ -461,11 +551,32 @@ pub(crate) fn decide_all(
                 .map(|index| shown(&staged[index].path)),
             path,
             computed: looked.computed,
+            rival: None,
         };
         match decide(looked.facts) {
             Ok(Form::Command) => {
                 out.forms[at] = Form::Command;
-                out.changes.push((at, looked.change));
+                let file = looked
+                    .file
+                    .expect("a rename the command makes found its old name declared");
+                match taken.entry(Destination::of(&renamed_one.change, true)) {
+                    std::collections::btree_map::Entry::Vacant(slot) => {
+                        slot.insert(at);
+                    }
+                    // The same rename twice is one rename; another from the same new name
+                    // is a rename that would meet it.
+                    std::collections::btree_map::Entry::Occupied(first) => {
+                        let first = renamed[*first.get()].as_ref().expect("taken by a rename");
+                        if !same_key_change(&first.change, &renamed_one.change) {
+                            subject.rival = Some(first);
+                            out.refused.push(finding(Why::Meets, &subject));
+                            continue;
+                        }
+                    }
+                }
+                if moving.insert(Destination::of(&renamed_one.change, false)) {
+                    out.changes.push((file, looked.change));
+                }
             }
             Ok(form) => out.forms[at] = form,
             Err(why) => out.refused.push(finding(why, &subject)),
@@ -474,78 +585,92 @@ pub(crate) fn decide_all(
     out
 }
 
+/// Whether two changes move the same key to the same name, as the files hold them.
+fn same_key_change(a: &Change, b: &Change) -> bool {
+    match (a, b) {
+        (Change::Table { from: f1, to: t1 }, Change::Table { from: f2, to: t2 }) => {
+            f1 == f2 && t1 == t2
+        }
+        (Change::Role { from: f1, to: t1 }, Change::Role { from: f2, to: t2 }) => {
+            f1 == f2 && t1 == t2
+        }
+        (
+            Change::Column {
+                table: a1,
+                from: f1,
+                to: t1,
+            },
+            Change::Column {
+                table: a2,
+                from: f2,
+                to: t2,
+            },
+        ) => a1 == a2 && f1 == f2 && t1 == t2,
+        _ => false,
+    }
+}
+
 /// Renames the declaration's own key, in the file that holds it and in the
 /// declared schema the walk consults, moving what is there and copying nothing
-/// of it. Columns are renamed before their table is. A column keeps its place among the columns; a table's pending column
-/// renames go with it, since the renderer keeps one only while its table name
-/// matches the file's.
+/// of it. Columns are renamed before their table is. A column keeps its place among the
+/// columns; a table's pending column renames go with it, since the renderer keeps one only
+/// while its table name matches the file's.
+///
+/// Each change carries the file that holds its key, so nothing is searched for: the
+/// column changes of a table are made in one pass over its columns, and what refers to a
+/// renamed table in the declared schema is found in one pass over it for the batch. A
+/// command's change is never of a partition (it is refused first), so the file's own table
+/// is the one a column change is of.
 pub(crate) fn apply(changes: &[(usize, Change)], files: &mut [LoadedFile], declared: &mut Schema) {
     // Columns first, while their table is still under the name the files hold: a
     // table renamed by this batch is found by its old name.
-    for change in changes {
-        let Change::Column { table, from, to } = &change.1 else {
-            continue;
-        };
-        for file in files.iter_mut() {
-            if let LoadedFile::Table(t) = file {
-                if t.name == *table {
-                    rekey(&mut t.table, from, to);
-                }
-                for (child, partition) in &mut t.partitions {
-                    if child == table {
-                        rekey(partition, from, to);
-                    }
-                }
-            }
-        }
-        if let Some(t) = declared.tables.get_mut(table) {
-            rekey(t, from, to);
+    let mut in_file: BTreeMap<usize, BTreeMap<&ColumnName, &ColumnName>> = BTreeMap::new();
+    let mut in_declared: BTreeMap<&TableName, BTreeMap<&ColumnName, &ColumnName>> = BTreeMap::new();
+    for (file, change) in changes {
+        if let Change::Column { table, from, to } = change {
+            in_file.entry(*file).or_default().insert(from, to);
+            in_declared.entry(table).or_default().insert(from, to);
         }
     }
-    for change in changes {
-        match &change.1 {
+    for (file, renames) in &in_file {
+        if let Some(LoadedFile::Table(t)) = files.get_mut(*file) {
+            rekey(&mut t.table, renames);
+        }
+    }
+    for (table, renames) in &in_declared {
+        if let Some(t) = declared.tables.get_mut(*table) {
+            rekey(t, renames);
+        }
+    }
+    let mut tables: BTreeMap<&TableName, &TableName> = BTreeMap::new();
+    for (file, change) in changes {
+        match change {
             Change::Table { from, to } => {
-                for file in files.iter_mut() {
-                    if let LoadedFile::Table(t) = file
-                        && t.name == *from
-                    {
-                        t.name = to.clone();
-                        // The loader names the file's table as each partition's parent.
-                        for (_, partition) in &mut t.partitions {
-                            if let Some(of) = &mut partition.partition_of {
-                                of.parent = to.clone();
-                            }
+                tables.insert(from, to);
+                if let Some(LoadedFile::Table(t)) = files.get_mut(*file) {
+                    t.name = to.clone();
+                    // The loader names the file's table as each partition's parent.
+                    for (_, partition) in &mut t.partitions {
+                        if let Some(of) = &mut partition.partition_of {
+                            of.parent = to.clone();
                         }
-                        for intent in &mut t.intents {
-                            if let Intent::RenameColumn { table, .. } = intent
-                                && table == from
-                            {
-                                *table = to.clone();
-                            }
+                    }
+                    // Only this file's own intents: the file is the one renamed.
+                    for intent in &mut t.intents {
+                        if let Intent::RenameColumn { table, .. } = intent
+                            && table == from
+                        {
+                            *table = to.clone();
                         }
                     }
                 }
                 if let Some(table) = declared.tables.remove(from) {
                     declared.tables.insert(to.clone(), table);
                 }
-                // As the loader makes them when the user edits the key: each partition
-                // names its parent by the key it has now, so whatever follows a
-                // partition to its root (a contract entry, a column's owner) finds it.
-                for table in declared.tables.values_mut() {
-                    if let Some(of) = &mut table.partition_of
-                        && of.parent == *from
-                    {
-                        of.parent = to.clone();
-                    }
-                }
             }
             Change::Role { from, to } => {
-                for file in files.iter_mut() {
-                    if let LoadedFile::Role(r) = file
-                        && r.name == *from
-                    {
-                        r.name = to.clone();
-                    }
+                if let Some(LoadedFile::Role(r)) = files.get_mut(*file) {
+                    r.name = to.clone();
                 }
                 if let Some(role) = declared.roles.remove(from) {
                     declared.roles.insert(to.clone(), role);
@@ -554,19 +679,29 @@ pub(crate) fn apply(changes: &[(usize, Change)], files: &mut [LoadedFile], decla
             Change::Column { .. } => {}
         }
     }
+    if tables.is_empty() {
+        return;
+    }
+    // As the loader makes them when the user edits the key: each partition names its
+    // parent by the key it has now, so whatever follows a partition to its root (a
+    // contract entry, a column's owner) finds it. One pass for the whole batch.
+    for table in declared.tables.values_mut() {
+        if let Some(of) = &mut table.partition_of
+            && let Some(to) = tables.get(&of.parent)
+        {
+            of.parent = (*to).clone();
+        }
+    }
 }
 
-/// The column's key changed where it stands, so the canonical file keeps its
-/// order; the map is rebuilt from its own entries, not copied.
-fn rekey(table: &mut Table, from: &ColumnName, to: &ColumnName) {
+/// The columns' keys changed where they stand, so the canonical file keeps its order; the
+/// map is rebuilt from its own entries, not copied, once for however many of them change.
+fn rekey(table: &mut Table, renames: &BTreeMap<&ColumnName, &ColumnName>) {
     table.columns = std::mem::take(&mut table.columns)
         .into_iter()
-        .map(|(name, column)| {
-            if name == *from {
-                (to.clone(), column)
-            } else {
-                (name, column)
-            }
+        .map(|(name, column)| match renames.get(&name) {
+            Some(to) => ((*to).clone(), column),
+            None => (name, column),
         })
         .collect();
 }
@@ -655,6 +790,7 @@ mod tests {
                 file: None,
                 other_file: None,
                 computed: false,
+                rival: None,
             };
             finding(Why::Partition, &subject).message
         };

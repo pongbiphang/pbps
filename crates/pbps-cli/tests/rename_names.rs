@@ -3022,3 +3022,253 @@ fn a_batch_whose_renames_meet_each_other_is_refused_whole_and_a_clean_one_goes_t
     let args = batch("orders", "line_items");
     p.ok(&args.iter().map(String::as_str).collect::<Vec<_>>());
 }
+
+/// The batch is decided as a whole (DEC-3325.9). Two renames to one new name each find it
+/// unused in the files, so only the batch can see them meet: refused as an intent (exit 2,
+/// every file byte-equal), naming both, for each kind of name. Before, two tables or two roles
+/// were rekeyed to one key and the loader reported a duplicate declaration (exit 1), though
+/// the files on disk were valid.
+#[test]
+fn two_renames_to_one_new_name_are_refused_by_name_before_any_file_changes() {
+    for engine in ENGINES {
+        let s = engine.schema;
+        let p = Project::standard(engine);
+        refused(
+            &p,
+            &[
+                "intent",
+                "--rename-table",
+                &format!("{s}.parent"),
+                &format!("{s}.n"),
+                "--rename-table",
+                &format!("{s}.child"),
+                &format!("{s}.n"),
+            ],
+            &format!(
+                "this batch renames both `{s}.parent` and `{s}.child` to `{s}.n`, and one name \
+                 holds one table"
+            ),
+        );
+        refused(
+            &p,
+            &[
+                "intent",
+                "--rename",
+                &format!("{s}.parent.code"),
+                "label",
+                "--rename",
+                &format!("{s}.parent.id"),
+                "label",
+            ],
+            &format!(
+                "this batch renames both `{s}.parent.code` and `{s}.parent.id` to \
+                 `{s}.parent.label`, and one name holds one column"
+            ),
+        );
+        // The same new name in two tables is two columns, not one: nothing meets.
+        p.ok(&[
+            "intent",
+            "--rename",
+            &format!("{s}.parent.code"),
+            "label",
+            "--rename",
+            &format!("{s}.child.parent_code"),
+            "label",
+        ]);
+        if engine.roles {
+            let p = Project::standard(engine);
+            p.write("other.yml", "role: other\n");
+            p.record();
+            refused(
+                &p,
+                &[
+                    "intent",
+                    "--rename-role",
+                    "reader",
+                    "q",
+                    "--rename-role",
+                    "other",
+                    "q",
+                ],
+                "this batch renames both `reader` and `other` to `q`, and one name holds one role",
+            );
+        }
+    }
+}
+
+/// What the files already say decides a chain, a swap and a rename onto a name another
+/// rename of the batch vacates: the new name is declared now, so each is refused as existing,
+/// which is true. They are pinned, not widened: a batch is not allowed to rely on the order
+/// of its own renames.
+#[test]
+fn a_chain_a_swap_and_a_rename_onto_a_vacated_name_stay_refused_as_existing() {
+    for engine in ENGINES {
+        let s = engine.schema;
+        let p = Project::standard(engine);
+        let table = |from: &str, to: &str| {
+            vec![
+                "--rename-table".to_owned(),
+                format!("{s}.{from}"),
+                format!("{s}.{to}"),
+            ]
+        };
+        let batch = |parts: Vec<Vec<String>>| {
+            let mut args = vec!["intent".to_owned()];
+            args.extend(parts.into_iter().flatten());
+            args
+        };
+        for (args, says) in [
+            // A chain, in either order, and a rename onto a name another vacates.
+            (
+                batch(vec![table("parent", "child"), table("child", "n")]),
+                format!("a table `{s}.child` already exists."),
+            ),
+            (
+                batch(vec![table("child", "n"), table("parent", "child")]),
+                format!("a table `{s}.child` already exists."),
+            ),
+            // A swap.
+            (
+                batch(vec![table("parent", "child"), table("child", "parent")]),
+                format!("a table `{s}.child` already exists."),
+            ),
+            // Columns of one table: a swap.
+            (
+                batch(vec![])
+                    .into_iter()
+                    .chain([
+                        "--rename".to_owned(),
+                        format!("{s}.parent.id"),
+                        "code".to_owned(),
+                        "--rename".to_owned(),
+                        format!("{s}.parent.code"),
+                        "id".to_owned(),
+                    ])
+                    .collect(),
+                format!("`{s}.parent` already has a column `code`."),
+            ),
+        ] {
+            let args: Vec<&str> = args.iter().map(String::as_str).collect();
+            refused(&p, &args, &says);
+        }
+        if engine.roles {
+            let p = Project::standard(engine);
+            p.write("other.yml", "role: other\n");
+            p.record();
+            refused(
+                &p,
+                &[
+                    "intent",
+                    "--rename-role",
+                    "reader",
+                    "other",
+                    "--rename-role",
+                    "other",
+                    "reader",
+                ],
+                "a role `other` already exists.",
+            );
+        }
+    }
+}
+
+/// A rename given twice is one rename: the declarations are the ones the single rename
+/// gives. One key to two new names is not a rename of the batch's own: nothing is written
+/// (the identity resolver, as before).
+#[test]
+fn the_same_rename_given_twice_is_one_rename_and_one_key_to_two_names_is_refused() {
+    for engine in ENGINES {
+        let s = engine.schema;
+        let declarations = |p: &Project| -> Vec<String> {
+            ["parent.yml", "child.yml", "v.yml"]
+                .iter()
+                .map(|name| p.read(name))
+                .collect()
+        };
+        let once = Project::standard(engine);
+        once.ok(&[
+            "intent",
+            "--rename-table",
+            &format!("{s}.parent"),
+            &format!("{s}.master"),
+            "--rename",
+            &format!("{s}.master.code"),
+            "label",
+        ]);
+        let twice = Project::standard(engine);
+        twice.ok(&[
+            "intent",
+            "--rename-table",
+            &format!("{s}.parent"),
+            &format!("{s}.master"),
+            "--rename-table",
+            &format!("{s}.parent"),
+            &format!("{s}.master"),
+            "--rename",
+            &format!("{s}.master.code"),
+            "label",
+            "--rename",
+            &format!("{s}.master.code"),
+            "label",
+        ]);
+        assert_eq!(declarations(&once), declarations(&twice));
+        twice.ok(&["validate"]);
+
+        let p = Project::standard(engine);
+        refused(
+            &p,
+            &[
+                "intent",
+                "--rename",
+                &format!("{s}.parent.code"),
+                "a",
+                "--rename",
+                &format!("{s}.parent.code"),
+                "b",
+            ],
+            "matches nothing",
+        );
+    }
+}
+
+/// Many columns of one table, and a column in each of many tables, in one batch: each key
+/// goes to its own place, the columns of a table are rekeyed in one pass and keep their
+/// positions, and the project validates. (The cost is pinned by the structure: a change
+/// carries its file, so applying searches no file; this pins that the grouping is right.)
+#[test]
+fn a_wide_batch_renames_each_key_in_its_own_file_and_keeps_the_columns_in_place() {
+    let engine = POSTGRES;
+    let s = engine.schema;
+    let p = Project::named(engine, "-wide");
+    for n in 0..12 {
+        p.write(
+            &format!("t{n}.yml"),
+            &format!(
+                "table: {s}.t{n}\ncolumns:\n  id: {{type: integer, nullable: false}}\n  \
+                 a: {{type: text}}\n  b: {{type: text}}\n  c: {{type: text}}\nprimary_key: [id]\n"
+            ),
+        );
+    }
+    p.record();
+    let mut args = vec!["intent".to_owned()];
+    for n in 0..12 {
+        for (from, to) in [("a", "pa"), ("c", "pc"), ("b", "pb")] {
+            args.extend([
+                "--rename".to_owned(),
+                format!("{s}.t{n}.{from}"),
+                to.to_owned(),
+            ]);
+        }
+    }
+    p.ok(&args.iter().map(String::as_str).collect::<Vec<_>>());
+    for n in 0..12 {
+        let file = p.read(&format!("t{n}.yml"));
+        let at = |name: &str| file.find(&format!("\n  {name}:")).unwrap_or(usize::MAX);
+        assert!(
+            at("id") < at("pa") && at("pa") < at("pb") && at("pb") < at("pc"),
+            "{file}"
+        );
+        assert!(at("a") == usize::MAX && at("b") == usize::MAX && at("c") == usize::MAX);
+    }
+    p.ok(&["validate"]);
+}
