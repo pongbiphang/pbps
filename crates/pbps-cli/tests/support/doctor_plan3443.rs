@@ -386,3 +386,140 @@ pub(super) fn explains_apply_s_own_probes(server: &str) {
     drop(own);
     drop(roles);
 }
+
+/// How many `permission.missing` findings say `want`.
+fn count(missing: &[String], want: &str) -> usize {
+    missing.iter().filter(|m| m.contains(want)).count()
+}
+
+/// A membership the login does not inherit passes none of the group's
+/// privileges to it, so a grant to that group earlier in the plan changes
+/// nothing the login spends: the gap stays a gap (DEC-3443.1). A group it
+/// does inherit may have changed it, and the answer is unverified.
+pub(super) fn a_group_the_login_does_not_inherit_hides_no_gap(server: &str) {
+    let roles = roles(server, "dg3443");
+    let [dep, group, other] = [&roles.1[0], &roles.1[1], &roles.1[2]];
+    let own = OwnDatabase::new(server, "doctor-group3443");
+    let connection = own.connection();
+    on_server(
+        connection,
+        &format!(
+            "CREATE ROLE {dep} LOGIN PASSWORD '{PASSWORD}'; CREATE ROLE {group}; \
+             CREATE ROLE {other}; CREATE SCHEMA app AUTHORIZATION {other}; \
+             GRANT USAGE ON SCHEMA app TO {dep}, {group}; \
+             GRANT CREATE ON SCHEMA public TO {dep}; \
+             CREATE TABLE app.g (id bigint PRIMARY KEY); ALTER TABLE app.g OWNER TO {other}; \
+             GRANT SELECT, INSERT ON app.g TO {dep}"
+        ),
+    );
+    let login = as_login(connection, dep);
+    let d = Demo::new("doctor-group3443");
+    succeeds(d.run(&["pull", "--db", &login]));
+    d.commit();
+    succeeds(d.run(&["baseline", "--db", &login, "--reason", "adopt"]));
+    // A grant of `SELECT` to the group, then the read-back of the table's
+    // rows, which spends `SELECT` on it: the grant may change that answer
+    // where the login belongs to the group.
+    std::fs::write(
+        d.dir.join("schema/app.g.yml"),
+        "table: app.g\ncolumns:\n  id: {type: bigint, nullable: false}\n\
+         primary_key: {name: g_pkey, columns: [id]}\n\
+         data:\n  mode: exact\n  rows:\n    1: {}\n",
+    )
+    .unwrap();
+    std::fs::write(
+        d.dir.join(format!("schema/roles/{group}.yml")),
+        format!("role: {group}\ngrants:\n  schema::app: [usage]\n  app.g: [select]\n"),
+    )
+    .unwrap();
+    succeeds(d.run(&["plan"]));
+    d.commit();
+    let plan = d.dir.join("plan.json");
+    succeeds(d.run(&["plan", "--db", &login, "--out", plan.to_str().unwrap()]));
+    // Planning read the rows back; the saved plan is checked without that.
+    on_server(connection, &format!("REVOKE SELECT ON app.g FROM {dep}"));
+    let read = "lacks SELECT on TABLE \"app\".\"g\" — reading the declared rows back";
+
+    let member = |inherit: &str| {
+        on_server(
+            connection,
+            &format!("REVOKE {group} FROM {dep}; GRANT {group} TO {dep} WITH INHERIT {inherit}"),
+        );
+    };
+    // Not inherited: the group's grant is nothing the login holds, so the
+    // read-back is missing, as it is with no grant at all.
+    member("FALSE");
+    let (exit, missing, json) = doctor_plan(&d, &login, &plan);
+    assert_eq!((exit, count(&missing, read)), (2, 1), "{json}");
+    assert!(!json.contains("permission.unverified"), "{json}");
+    // Negative: inherited, the grant may have given it, so it is unverified.
+    member("TRUE");
+    let (exit, missing, json) = doctor_plan(&d, &login, &plan);
+    assert_eq!((exit, count(&missing, read)), (2, 0), "{json}");
+    assert!(json.contains("permission.unverified"), "{json}");
+    drop(own);
+    drop(roles);
+}
+
+/// A column's owned sequence is found by its OID, so a login without `USAGE`
+/// on the table's schema still gets every answer of the plan: the missing
+/// `USAGE` among them, and the exit is 2, not the 1 of a failed question.
+pub(super) fn an_unreadable_sequence_schema_loses_no_answer(server: &str) {
+    let roles = roles(server, "ds3443");
+    let [dep, reader, other] = [&roles.1[0], &roles.1[1], &roles.1[2]];
+    let own = OwnDatabase::new(server, "doctor-seq3443");
+    let connection = own.connection();
+    on_server(
+        connection,
+        &format!(
+            "CREATE ROLE {dep} LOGIN PASSWORD '{PASSWORD}'; CREATE ROLE {reader}; \
+             CREATE ROLE {other}; CREATE SCHEMA app AUTHORIZATION {other}; \
+             GRANT USAGE ON SCHEMA app TO {dep}, {reader}; \
+             GRANT CREATE ON SCHEMA public TO {dep}; \
+             CREATE TABLE app.t (id serial PRIMARY KEY); ALTER TABLE app.t OWNER TO {other}; \
+             CREATE TABLE app.g (id bigint PRIMARY KEY); ALTER TABLE app.g OWNER TO {other}"
+        ),
+    );
+    let login = as_login(connection, dep);
+    let d = Demo::new("doctor-seq3443");
+    succeeds(d.run(&["pull", "--db", &login]));
+    d.commit();
+    succeeds(d.run(&["baseline", "--db", &login, "--reason", "adopt"]));
+    std::fs::write(
+        d.dir.join(format!("schema/roles/{reader}.yml")),
+        format!(
+            "role: {reader}\ngrants:\n  schema::app: [usage]\n  sequence::app.t.id: [usage]\n  \
+             app.g: [select]\n"
+        ),
+    )
+    .unwrap();
+    succeeds(d.run(&["plan"]));
+    d.commit();
+    let plan = d.dir.join("plan.json");
+    succeeds(d.run(&["plan", "--db", &login, "--out", plan.to_str().unwrap()]));
+    let usage = "lacks USAGE on SCHEMA \"app\"";
+    let grant = "lacks SELECT WITH GRANT OPTION on TABLE \"app\".\"g\"";
+    let sequence = "lacks USAGE WITH GRANT OPTION on SEQUENCE";
+
+    // With the schema readable, the other two gaps are the whole answer.
+    let (exit, missing, json) = doctor_plan(&d, &login, &plan);
+    assert_eq!(exit, 2, "{json}");
+    assert_eq!(count(&missing, usage), 0, "{json}");
+    assert!(
+        count(&missing, grant) > 0 && count(&missing, sequence) > 0,
+        "{json}"
+    );
+    // Without it, name resolution of the sequence would raise: every answer
+    // stays, and the schema is a gap of its own.
+    on_server(
+        connection,
+        &format!("REVOKE USAGE ON SCHEMA app FROM {dep}"),
+    );
+    let (exit, missing, json) = doctor_plan(&d, &login, &plan);
+    assert_eq!(exit, 2, "{json}");
+    assert!(!json.contains("permission.unknown"), "{json}");
+    assert!(count(&missing, usage) > 0, "{json}");
+    assert!(count(&missing, grant) > 0, "{json}");
+    drop(own);
+    drop(roles);
+}

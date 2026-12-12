@@ -328,13 +328,25 @@ pub(super) fn question(
     match target {
         GrantTarget::Sequence(c) => (
             Securable::Sequence(c.clone()),
-            "SELECT COALESCE(pg_catalog.has_sequence_privilege(
-                        pg_catalog.pg_get_serial_sequence(pg_catalog.format('%I.%I', n.nspname, t.relname), $3), $4), true) AS held,
-                    pg_catalog.pg_get_serial_sequence(pg_catalog.format('%I.%I', n.nspname, t.relname), $3)
-                      IS NOT NULL AS present,
+            // The owned sequence is found by OID, as `catalog_question` finds
+            // it: `pg_get_serial_sequence` resolves a qualified name, which
+            // raises where the login lacks `USAGE` on the schema, and one
+            // such error discards every other answer of the plan.
+            "SELECT COALESCE(pg_catalog.has_sequence_privilege(s.oid, $4), true) AS held,
+                    s.oid IS NOT NULL AS present,
                     pg_catalog.has_schema_privilege(n.oid, 'USAGE') AS usage_ok
                FROM pg_catalog.pg_class t
                JOIN pg_catalog.pg_namespace n ON n.oid = t.relnamespace
+               LEFT JOIN pg_catalog.pg_attribute a
+                 ON a.attrelid = t.oid AND a.attname = $3 AND a.attnum > 0 AND NOT a.attisdropped
+               LEFT JOIN LATERAL (
+                 SELECT sc.oid FROM pg_catalog.pg_depend d
+                   JOIN pg_catalog.pg_class sc ON sc.oid = d.objid AND sc.relkind = 'S'
+                  WHERE d.refobjid = t.oid AND d.refobjsubid = a.attnum
+                    AND d.deptype IN ('a', 'i')
+                    AND d.classid = 'pg_catalog.pg_class'::pg_catalog.regclass
+                    AND d.refclassid = 'pg_catalog.pg_class'::pg_catalog.regclass
+                  ORDER BY sc.oid LIMIT 1) s ON true
               WHERE n.nspname = $1 AND t.relname = $2 AND t.relkind IN ('r', 'p')".to_owned(),
             vec![Param::Str(&c.table.schema), Param::Str(&c.table.name), Param::Str(c.name.raw())],
         ),
@@ -512,10 +524,7 @@ mod tests {
             let (securable, sql, params) = question(&target, right);
             assert_eq!(securable, Securable::Sequence("app.t.id".parse().unwrap()));
             assert_eq!(params.len(), 3);
-            assert!(
-                sql.contains("pg_catalog.pg_get_serial_sequence")
-                    && sql.contains("has_sequence_privilege")
-            );
+            assert!(sql.contains("pg_catalog.pg_depend") && sql.contains("has_sequence_privilege"));
             assert!(!sql.contains("has_table_privilege"));
             assert!(manages(
                 &securable,

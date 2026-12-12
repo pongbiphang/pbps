@@ -1763,9 +1763,14 @@ with each part withheld and once with all of them, by
 - A `GRANT` or `REVOKE` earlier in the plan changes what is held for its
   grantee. The walk records each one's securable and grantee, and a demand
   on that securable spent after it carries the grantees (`regranted`); the
-  engine answers it `Unverified` where the account belongs to one of them
-  (`pg_has_role(..., 'MEMBER')`), held or missing alike, which `doctor
-  --plan` reports as a note and counts as a check it could not make. Not
+  engine answers it `Unverified` where the account inherits the privileges
+  of one of them (`pg_has_role(..., 'USAGE')`), held or missing alike, which
+  `doctor --plan` reports as a note and counts as a check it could not make.
+  Bare membership is not enough: a membership granted `INHERIT FALSE`
+  (PostgreSQL 16 and later), or held by a `NOINHERIT` login before 16, passes
+  nothing of the group to the login, so a grant to that group changes neither
+  what the login holds nor what apply spends as it (round 9, measured on 16
+  and 18); the ownership and default-ACL questions already ask `USAGE`. Not
   tracking the effective rights is the smaller route: it needs no model of
   grants through roles, and a plan that changes the rights it spends later is
   rare. A table found when the question is asked (referrers, a closure) is

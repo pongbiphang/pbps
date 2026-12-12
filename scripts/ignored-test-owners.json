@@ -4001,7 +4001,11 @@
         "doctor_plan_asks_nothing_the_plan_does_not_spend::pg16",
         "doctor_plan_asks_nothing_the_plan_does_not_spend::pg18",
         "doctor_plan_explains_apply_s_own_probes::pg16",
-        "doctor_plan_explains_apply_s_own_probes::pg18"
+        "doctor_plan_explains_apply_s_own_probes::pg18",
+        "doctor_plan_a_group_the_login_does_not_inherit_hides_no_gap::pg16",
+        "doctor_plan_a_group_the_login_does_not_inherit_hides_no_gap::pg18",
+        "doctor_plan_an_unreadable_sequence_schema_loses_no_answer::pg16",
+        "doctor_plan_an_unreadable_sequence_schema_loses_no_answer::pg18"
       ]
     },
     {

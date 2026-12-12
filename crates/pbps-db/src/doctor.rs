@@ -785,7 +785,7 @@ impl Securable {
 pub enum Holding {
     Held,
     /// Not known: an earlier `GRANT` or `REVOKE` in the plan changes it for
-    /// a role the account belongs to, so the answer now is not the one apply
+    /// a role the account inherits from, so the answer now is not the one apply
     /// meets.
     Unverified,
     Missing,

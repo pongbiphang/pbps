@@ -555,7 +555,7 @@ fn findings_of(
                 "permission.unverified",
                 format!(
                     "{label}: whether the {subject} holds {right} on {on} depends on an earlier \
-                     GRANT or REVOKE in this plan to a role it belongs to, so it was not checked \
+                     GRANT or REVOKE in this plan to a role it inherits from, so it was not checked \
                      — {why}"
                 ),
             ),

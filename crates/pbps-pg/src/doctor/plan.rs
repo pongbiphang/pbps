@@ -24,6 +24,16 @@ pub async fn plan_rights(conn: &mut Conn, asked: &[Asked]) -> Result<PlanRights,
     let mut catalog = Vec::new();
     let mut referrers = Vec::new();
     let mut revokes = Vec::new();
+    // The default ACL's answer depends on these three alone, so a plan that
+    // creates many tables in one schema asks it once, not once per table.
+    let mut defaults = BTreeMap::new();
+    for key in default_acl_questions(asked) {
+        let (schema, kind, word) = key;
+        defaults.insert(
+            key,
+            super::data::future_privilege(conn, schema, kind, word).await?,
+        );
+    }
     for (
         i,
         Asked {
@@ -41,12 +51,10 @@ pub async fn plan_rights(conn: &mut Conn, asked: &[Asked]) -> Result<PlanRights,
             rights.answers.extend(serial_schemas(conn, i, table).await?);
         }
         // What this plan creates has no ACL yet: what its owner will hold is
-        // the deployer's default ACL (decision 484).
-        if *created
-            && let (Right::Privilege(word), Some((schema, kind))) =
-                (&demand.right, created_kind(&demand.on))
-        {
-            let held = super::data::future_privilege(conn, schema, kind, word).await?;
+        // the deployer's default ACL (decision 484), asked above once per
+        // schema, kind and privilege.
+        if let Some(key) = default_acl_key(demand, *created) {
+            let held = defaults[&key];
             let on = spell(&demand.on);
             let right = reported(&demand.right);
             rights.answers.push(answer(i, right, on, held.into()));
@@ -88,8 +96,29 @@ pub async fn plan_rights(conn: &mut Conn, asked: &[Asked]) -> Result<PlanRights,
     Ok(rights)
 }
 
+/// What a default ACL's answer depends on: the schema, the kind of object
+/// created and the privilege.
+type DefaultAcl<'a> = (&'a str, super::data::Created, &'static str);
+
+/// The default-ACL question a created securable's privilege demand asks.
+fn default_acl_key(demand: &pbps_db::doctor::Demand, created: bool) -> Option<DefaultAcl<'_>> {
+    let Right::Privilege(word) = &demand.right else {
+        return None;
+    };
+    let (schema, kind) = created_kind(&demand.on).filter(|_| created)?;
+    Some((schema, kind, word))
+}
+
+/// Each distinct default-ACL question the plan asks.
+fn default_acl_questions(asked: &[Asked]) -> BTreeSet<DefaultAcl<'_>> {
+    let keys = asked
+        .iter()
+        .filter_map(|a| default_acl_key(&a.demand, a.created));
+    keys.collect()
+}
+
 /// What an earlier `GRANT` or `REVOKE` in the plan changes for a role the
-/// account belongs to is not known now: its answer, held or missing, is
+/// account inherits from is not known now: its answer, held or missing, is
 /// [`Holding::Unverified`]. An absent securable stays absent.
 async fn unverified(
     conn: &mut Conn,
@@ -112,7 +141,7 @@ async fn unverified(
                FROM pg_catalog.pg_roles r
               WHERE r.rolname = ANY (ARRAY(
                       SELECT pg_catalog.json_array_elements_text($1::text::pg_catalog.json)))
-                AND pg_catalog.pg_has_role(r.oid, 'MEMBER')",
+                AND pg_catalog.pg_has_role(r.oid, 'USAGE')",
             &[Param::Str(&names)],
         )
         .await?;
@@ -733,11 +762,12 @@ async fn partition_root(conn: &mut Conn, table: &ObjectName) -> Result<ObjectNam
     let rows = conn
         .query_with(
             "SELECT n.nspname AS schema_name, c.relname AS object_name
-               FROM (SELECT pg_catalog.to_regclass(pg_catalog.format('%I.%I', $1::text, $2::text))
-                     AS oid) t
+               FROM pg_catalog.pg_class t
+               JOIN pg_catalog.pg_namespace tn ON tn.oid = t.relnamespace
                JOIN pg_catalog.pg_class c
                  ON c.oid = COALESCE(pg_catalog.pg_partition_root(t.oid), t.oid)
-               JOIN pg_catalog.pg_namespace n ON n.oid = c.relnamespace",
+               JOIN pg_catalog.pg_namespace n ON n.oid = c.relnamespace
+              WHERE tn.nspname = $1 AND t.relname = $2",
             &[Param::Str(&table.schema), Param::Str(&table.name)],
         )
         .await?;
@@ -851,6 +881,52 @@ async fn revoke_answers(
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    fn created(on: On, word: &'static str, created: bool) -> Asked {
+        Asked {
+            demand: pbps_db::doctor::Demand::new(Right::Privilege(word), on),
+            created,
+            regranted: BTreeSet::new(),
+        }
+    }
+
+    /// The default ACL answers by schema, kind and privilege alone, so a plan
+    /// that creates many tables in one schema asks it once for each
+    /// privilege, however many tables spend it.
+    #[test]
+    fn the_default_acl_is_asked_once_per_schema_kind_and_privilege() {
+        let table = |n: usize| On::Relation(ObjectName::new("app", format!("t{n}")));
+        let mut asked: Vec<Asked> = (0..40)
+            .flat_map(|n| {
+                [
+                    created(table(n), "SELECT", true),
+                    created(table(n), "INSERT", true),
+                ]
+            })
+            .collect();
+        asked.push(created(
+            On::Relation(ObjectName::new("other", "t")),
+            "SELECT",
+            true,
+        ));
+        asked.push(created(
+            On::Type(ObjectName::new("app", "e")),
+            "USAGE",
+            true,
+        ));
+        let questions = default_acl_questions(&asked);
+        assert_eq!(questions.len(), 4, "{questions:?}");
+        // Negative: a demand on what exists already, or one that is no
+        // privilege, asks the default ACL nothing.
+        let existing = [created(table(0), "SELECT", false)];
+        assert!(default_acl_questions(&existing).is_empty());
+        let owner = Asked {
+            demand: pbps_db::doctor::Demand::new(Right::Ownership, table(0)),
+            created: true,
+            regranted: BTreeSet::new(),
+        };
+        assert!(default_acl_questions(&[owner]).is_empty());
+    }
 
     /// A plan of many demands is asked in several questions, each binding at
     /// most its share of parameters, and every demand's cells, its index

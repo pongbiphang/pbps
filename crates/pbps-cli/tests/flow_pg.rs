@@ -172,6 +172,10 @@ on_both_servers! {
         |pg| doctor_plan3443::asks_nothing_the_plan_does_not_spend(&pg.url()),
     doctor_plan_explains_apply_s_own_probes =>
         |pg| doctor_plan3443::explains_apply_s_own_probes(&pg.url()),
+    doctor_plan_a_group_the_login_does_not_inherit_hides_no_gap =>
+        |pg| doctor_plan3443::a_group_the_login_does_not_inherit_hides_no_gap(&pg.url()),
+    doctor_plan_an_unreadable_sequence_schema_loses_no_answer =>
+        |pg| doctor_plan3443::an_unreadable_sequence_schema_loses_no_answer(&pg.url()),
 }
 
 #[path = "support/domain_check_rebuild2563.rs"]

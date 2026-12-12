@@ -96,7 +96,7 @@ pub(super) async fn missing(
 }
 
 /// A kind of object a plan creates, as the default ACL files it.
-#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+#[derive(Debug, Clone, Copy, PartialEq, Eq, PartialOrd, Ord)]
 pub(super) enum Created {
     Table,
     Sequence,

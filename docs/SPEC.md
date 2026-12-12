@@ -4831,8 +4831,8 @@ applies.
   ledger's schema and an extension version the target lacks included); `permission.advised` for a right the
   statement survives without (PostgreSQL's `ANALYZE` skips a table its role
   does not own); `permission.unverified`, a note, for a right an earlier
-  `GRANT` or `REVOKE` in the plan changes for a role the account belongs
-  to, which is counted as a check not made. With no blocking gap, the human
+  `GRANT` or `REVOKE` in the plan changes for a role the account inherits
+  from, which is counted as a check not made. With no blocking gap, the human
   report ends by saying the
   account holds every right the plan spends only when no check was left
   unmade and no advised right is missing; otherwise it says no blocking gap
