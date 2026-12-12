@@ -2841,6 +2841,8 @@ stays, as a second line behind it.
   recorder that isolates writes 3 and `gate_rerun.py` refuses any other version
   with the message above.
 
+*Following, checked.* Before any child runs, `proof` asks Cargo under the child's environment and requires its build directory, where one is reported, to equal its target. A build directory configured to a base that already ends in `pbps-proof/<tree>` stays there while the target moves one level deeper, and both would pass the suffix check alone.
+
 *Cost.* A tree builds cold the first time it is proved under a base, which the
 shared sccache softens. Later proofs of the same tree reuse its directory. The
 guarantee is separation from other trees, not from earlier runs of the same

@@ -1215,6 +1215,8 @@ class IndependentFailures(Harness):
         # Cargo reads a build directory as a template, so no spelling of the per-tree
         # path is safe to hand back to it (#3164). `proof` needs it to follow the target.
         target = self.own_directory("refused-target")
+        suffixed = self.own_directory("suffixed-base") / "pbps-proof" / git(self.repo, "rev-parse", "HEAD^{tree}")
+        suffixed.mkdir(parents=True)
         cases = {
             "exported": ({"CARGO_TARGET_DIR": str(target), "CARGO_BUILD_BUILD_DIR": str(self.own_directory("build1"))},
                          "remove CARGO_BUILD_BUILD_DIR from the environment"),
@@ -1229,6 +1231,12 @@ class IndependentFailures(Harness):
                                                "remove `build.build-dir` from the Cargo configuration"),
             "configured to the target's own path": ({"CARGO_TARGET_DIR": str(target), "FAKE_BUILD_DIR": str(target)},
                                                     "the build directory resolves to"),
+
+            # A base that already ends in the tree's own suffix: the build directory
+            # stays there while the target moves deeper, and both end in the suffix.
+            "configured to a base with the tree's suffix": (
+                {"CARGO_TARGET_DIR": str(suffixed), "FAKE_BUILD_DIR": str(suffixed)},
+                "the build directory stayed at"),
         }
         for kind, check_args in {"test": None, "python": ["--python", "scripts/check_demo.py"]}.items():
             for label, (env, message) in cases.items():

@@ -1412,13 +1412,21 @@ def per_tree_cargo_environment(env, tree):
     # Also before any child runs: the evidence check after the build cannot undo a
     # build that went into another tree's directory through a symlink. Ask Cargo
     # under the child's environment, so what it will use is what is checked.
+    reported = cargo_reported(child)
     names = (f"CARGO_TARGET_DIR {child['CARGO_TARGET_DIR']}", "the build directory")
-    for name, canonical in zip(names, cargo_reported(child)):
+    for name, canonical in zip(names, reported):
         if canonical is not None:
             require(Path(canonical).parts[-2:] == (RERUN.PROOF_DIRECTORY, tree),
                     f"{name} resolves to {canonical}, which is not "
                     f"{RERUN.PROOF_DIRECTORY}/{tree}, this tree's own directory; "
                     "remove the redirecting link and any `build.build-dir` and prove again")
+    # The suffix alone cannot show the build directory moved: one configured to a
+    # base that already ends in `pbps-proof/<tree>` stays there while the target
+    # moves one level deeper, and both pass. Require that it followed (#3164).
+    child_target, child_build = reported
+    require(child_build is None or child_build == child_target,
+            f"the build directory stayed at {child_build} while the target moved to {child_target}; "
+            "`proof` needs the build directory to follow the target: remove `build.build-dir` and prove again")
     return child
 
 
