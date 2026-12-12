@@ -911,17 +911,30 @@ pub fn blocker_finding(b: &Blocker) -> crate::output::Finding {
 }
 
 /// A table or type the database has and the pull left out: said as that, never as a drop,
-/// with the one thing that unblocks the next pull (DEC-3498.2). The pull reads the database,
-/// not the declarations, so editing the declarations, recording an intent or a drop changes
-/// nothing (each measured: the same pull refuses again); only the reported condition in the
-/// database does.
-const LEFT_OUT_REMEDY: &str = "Pull reads the database, not the declarations, so editing them does not \
-     help: remove that condition in the database, then pull again";
-
-fn left_out_text(kind: &str, name: &str, why: &str) -> String {
+/// with the one thing that unblocks the next pull, which depends on the REASON and arrives
+/// with it (DEC-3498.2). Pull reads the database, not the declarations, so editing them, or
+/// recording an intent or a drop, changes nothing (each measured: the same pull refuses
+/// again); a database fact is cured in the database. A table left out only because its
+/// provider is not managed is cured by managing the provider, the very command the
+/// leave-out warning names.
+fn left_out_text(kind: &str, name: &str, why: &str, remedy: &pbps_diff::LeftOutRemedy) -> String {
+    let remedy = match remedy {
+        pbps_diff::LeftOutRemedy::ChangeDatabase => {
+            "Pull reads the database, not the declarations, so editing them does not help: \
+             remove that condition in the database, then pull again"
+                .to_owned()
+        }
+        pbps_diff::LeftOutRemedy::ManageExtension(extension) => {
+            let argument = shell_arg(extension).unwrap_or_else(|| placeholder("extension name"));
+            format!(
+                "Manage the extension and pull again, with no change to the database: \
+                 pbps pull --extension {argument}, or declare the extension in the project"
+            )
+        }
+    };
     format!(
         "  {kind} `{name}` exists in the database and was left out of the pull: {why}. Its \
-         identity remains recorded, so pull will not publish its absence. {LEFT_OUT_REMEDY}\n"
+         identity remains recorded, so pull will not publish its absence. {remedy}\n"
     )
 }
 
@@ -963,7 +976,12 @@ fn one_blocker(b: &Blocker) -> String {
             name,
             unrepresentable,
         } => match unrepresentable {
-            Some(detail) => left_out_text("type", &name.shown().to_string(), detail),
+            Some(detail) => left_out_text(
+                "type",
+                &name.shown().to_string(),
+                detail,
+                &Default::default(),
+            ),
             None => format!(
                 "  type `{name}` is absent from the pulled schema; its identity remains \
                      recorded; pull cannot record a drop without explicit human intent\n",
@@ -973,7 +991,8 @@ fn one_blocker(b: &Blocker) -> String {
         Blocker::MissingTable {
             name,
             unrepresentable,
-        } => left_out_text("table", &name.shown().to_string(), unrepresentable),
+            remedy,
+        } => left_out_text("table", &name.shown().to_string(), unrepresentable, remedy),
         Blocker::ProvisionalTableIdentity { from, to, blocker } => format!(
             "  if {from} -> {to} is what you meant (provisional table identity):\n{}",
             one_blocker(blocker),
@@ -4391,6 +4410,36 @@ mod tests {
         assert!(finding.message.contains("a.b"), "{finding:?}");
     }
 
+    /// The database remedy, as the blocker says it.
+    const DATABASE_REMEDY: &str = "Pull reads the database, not the declarations, so editing \
+         them does not help: remove that condition in the database, then pull again";
+
+    /// The remedy belongs to the reason: a table left out because its provider is not managed
+    /// is told to manage it, with the command the leave-out warning names, and not to change
+    /// the database; every other reason keeps the database remedy.
+    #[test]
+    fn the_remedy_of_a_left_out_table_is_the_one_its_reason_recorded() {
+        use pbps_diff::LeftOutRemedy;
+        let said = |remedy: LeftOutRemedy| {
+            blocker_finding(&Blocker::MissingTable {
+                name: "app.t".parse().unwrap(),
+                unrepresentable: "column `c` is of the type `public.citext`".into(),
+                remedy,
+            })
+            .message
+        };
+        let database = said(LeftOutRemedy::ChangeDatabase);
+        assert!(database.contains(DATABASE_REMEDY), "{database}");
+        assert!(!database.contains("--extension"), "{database}");
+        let opt_in = said(LeftOutRemedy::ManageExtension("citext".into()));
+        assert!(opt_in.contains("pbps pull --extension citext"), "{opt_in}");
+        assert!(opt_in.contains("declare the extension"), "{opt_in}");
+        assert!(
+            !opt_in.contains("remove that condition in the database"),
+            "{opt_in}"
+        );
+    }
+
     /// A recorded table the pull left out exists: its blocker says so with the reason, offers no
     /// drop, and has no remedy command (DEC-3498.2).
     #[test]
@@ -4398,6 +4447,7 @@ mod tests {
         let blocker = Blocker::MissingTable {
             name: "app.t".parse().unwrap(),
             unrepresentable: "column `b` is of the type `app.d_bit`, which was left out".into(),
+            remedy: Default::default(),
         };
         let finding = blocker_finding(&blocker);
         assert_eq!(finding.id, "identity.missing-table");
@@ -4408,7 +4458,7 @@ mod tests {
         );
         assert!(finding.message.contains("app.d_bit"), "{finding:?}");
         assert!(!finding.message.contains("drop"), "{finding:?}");
-        assert!(finding.message.contains(LEFT_OUT_REMEDY), "{finding:?}");
+        assert!(finding.message.contains(DATABASE_REMEDY), "{finding:?}");
         assert!(!finding.message.contains("Declare it"), "{finding:?}");
         assert!(finding.remedy.is_none());
     }
@@ -4435,7 +4485,7 @@ mod tests {
                 detail.is_some()
             );
             // The same words for a table and a type, and none for an absence.
-            assert_eq!(finding.message.contains(LEFT_OUT_REMEDY), detail.is_some());
+            assert_eq!(finding.message.contains(DATABASE_REMEDY), detail.is_some());
             if let Some(detail) = detail {
                 assert!(finding.message.contains(&detail));
             }

@@ -224,8 +224,15 @@ pub fn cmd_init(root: &Path, args: &InitArgs) -> anyhow::Result<()> {
                         crate::engine::introspect(&mut conn, crate::engine::Read::Snapshot).await?;
                     // As `pull` does without its flag: pg_partman's parents
                     // are declared with external partitions (#1533).
-                    crate::adopt::hand_over_external_partitions(&mut conn, &mut pulled, &[])
-                        .await?;
+                    // `init` has no recorded identity to protect, so what each leave-out
+                    // needs is not asked here.
+                    crate::adopt::hand_over_external_partitions(
+                        &mut conn,
+                        &mut pulled,
+                        &[],
+                        &mut Default::default(),
+                    )
+                    .await?;
                     Ok::<_, anyhow::Error>(pulled)
                 })?;
                 // As `pull` does, and before identities are minted for it:
@@ -235,10 +242,15 @@ pub fn cmd_init(root: &Path, args: &InitArgs) -> anyhow::Result<()> {
                 // every package is unmanaged: a table of a type one provides
                 // goes first, so its triggers follow it through the one
                 // cleanup below (DEC-2447.12).
-                crate::adopt::leave_out_unmanaged_providers(&mut pulled, &Default::default());
+                crate::adopt::leave_out_unmanaged_providers(
+                    &mut pulled,
+                    &Default::default(),
+                    &mut Default::default(),
+                );
                 crate::adopt::leave_out_what_validate_refuses(
                     &mut pulled,
                     crate::dialect_for(config.dialect).as_ref(),
+                    &mut Default::default(),
                 );
                 crate::adopt::leave_out_cluster_roles_without_grants(
                     &mut pulled,

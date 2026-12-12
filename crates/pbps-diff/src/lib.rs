@@ -34,8 +34,9 @@ pub mod row_defaults;
 pub mod schema_diff;
 
 pub use identity::{
-    Blocker, Context, LeftOut, RenameSide, RenameSource, Resolution, intent_is_absorbed, resolve,
-    resolve_pulled, resolve_with_annotations, resolve_with_annotations_against,
+    Blocker, Context, LeftOut, LeftOutRemedy, RenameSide, RenameSource, Resolution,
+    intent_is_absorbed, resolve, resolve_pulled, resolve_with_annotations,
+    resolve_with_annotations_against,
 };
 pub use managed::{
     Scoped, external_parents, observed_ids, observed_ids_reserving, own_parts, scope,
