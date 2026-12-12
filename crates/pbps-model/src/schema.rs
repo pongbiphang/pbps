@@ -2168,6 +2168,58 @@ impl IndexColumn {
     }
 }
 
+/// A declared expression key that names no operator class, under GiST or GIN:
+/// where the engine's default for it may be a package's, which is written by
+/// name, and only a rehearsal can say which (DEC-3296.1).
+#[derive(Debug, Clone, Copy)]
+pub struct BareExpressionKey<'a> {
+    pub table: &'a TableName,
+    /// What holds the key, as a refusal names it.
+    pub kind: &'static str,
+    pub name: &'a ObjectLocalName,
+    /// `Gist` or `Gin`: the two differ in what a user can do about the key.
+    /// An exclusion constraint is always `Gist`.
+    pub method: IndexMethod,
+    pub key: &'a IndexColumn,
+}
+
+impl Schema {
+    /// Every [`BareExpressionKey`] of the declared indexes and GiST exclusion
+    /// constraints, in declaration order of their tables.
+    pub fn bare_expression_keys(&self) -> impl Iterator<Item = BareExpressionKey<'_>> {
+        self.tables.iter().flat_map(|(table, definition)| {
+            let indexes = definition.indexes.iter().flat_map(move |(name, index)| {
+                let keys = index.columns.iter();
+                keys.map(move |key| ("index", name, index.method, key))
+            });
+            // Only GiST can back an exclusion, and a GIN one is refused for its
+            // method whatever class its keys write: no class advice can help.
+            let exclusions = definition
+                .exclude
+                .iter()
+                .filter(|(_, exclusion)| exclusion.method == IndexMethod::Gist)
+                .flat_map(|(name, exclusion)| {
+                    let keys = exclusion.keys.iter();
+                    keys.map(move |k| ("exclusion constraint", name, exclusion.method, &k.key))
+                });
+            indexes
+                .chain(exclusions)
+                .filter(|(_, _, method, key)| {
+                    matches!(method, IndexMethod::Gist | IndexMethod::Gin)
+                        && key.opclass.is_none()
+                        && key.key.expression().is_some()
+                })
+                .map(move |(kind, name, method, key)| BareExpressionKey {
+                    table,
+                    kind,
+                    name,
+                    method,
+                    key,
+                })
+        })
+    }
+}
+
 /// How a key is written to a state or a plan: `name` for a column, as every
 /// key was before expressions existed, so an older file reads unchanged and a
 /// column key writes byte for byte what it always did; `expression` for an
@@ -2233,6 +2285,50 @@ impl From<IndexColumn> for RawIndexColumn {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    /// Only an expression key that names no class, under GiST or GIN, is one
+    /// whose default only a rehearsal can name (DEC-3296.1): a column's is
+    /// known offline, a written class is the answer, and no other method's
+    /// default is a package's.
+    #[test]
+    fn only_a_bare_gist_or_gin_expression_key_is_reported_as_not_asked() {
+        let table: Table = serde_json::from_str(
+            r#"{
+              "columns": {},
+              "indexes": {
+                "a_gist": {"method": "gist", "columns": [
+                  {"name": "c", "descending": false},
+                  {"expression": "c + 1", "descending": false},
+                  {"expression": "c + 2", "descending": false, "opclass": "ext.gist_int4_ops"}]},
+                "b_gin": {"method": "gin", "columns": [
+                  {"expression": "c + 3", "descending": false}]},
+                "c_btree": {"columns": [{"expression": "c + 4", "descending": false}]}
+              },
+              "exclude": {
+                "d_ex": {"method": "gist", "keys": [
+                  {"key": {"expression": "c + 5", "descending": false}, "operator": "="}]},
+                "e_gin_ex": {"method": "gin", "keys": [
+                  {"key": {"expression": "c + 6", "descending": false}, "operator": "="}]}
+              }
+            }"#,
+        )
+        .unwrap();
+        let mut schema = Schema::default();
+        schema.tables.insert(TableName::new("app", "t"), table);
+        let asked: Vec<(&str, &str)> = schema
+            .bare_expression_keys()
+            .map(|k| (k.kind, k.key.key.text()))
+            .collect();
+        assert_eq!(
+            asked,
+            [
+                ("index", "c + 1"),
+                ("index", "c + 3"),
+                ("exclusion constraint", "c + 5")
+            ]
+        );
+        assert_eq!(Schema::default().bare_expression_keys().count(), 0);
+    }
 
     /// An index key's bytes are what they were before the class became a
     /// reference: a bare class and an absent one write exactly the old text,

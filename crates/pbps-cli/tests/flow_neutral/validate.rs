@@ -1034,3 +1034,43 @@ fn constraint_name_collisions_are_refused_before_connecting_on_both_dialects() {
         assert_eq!(code(&out), 0, "{dialect}: {}{}", stdout(&out), stderr(&out));
     }
 }
+
+/// Only an engine with packages says a bare expression key's class was not
+/// asked. Both refuse the declaration offline and open no connection; the one
+/// that has packages adds that `plan --db` does not ask the target which class
+/// the key takes (DEC-3296.1).
+#[test]
+fn only_an_engine_with_packages_reports_a_bare_keys_class_as_not_asked() {
+    for (dialect, method, unreachable, asks) in [
+        (
+            "mssql",
+            "gist",
+            "Server=127.0.0.1,1;User Id=sa;Password=no;TrustServerCertificate=true",
+            false,
+        ),
+        (
+            "postgres",
+            // PostgreSQL refuses a GiST key offline only by its class, which it
+            // cannot know there; a GIN one it refuses without it.
+            "gin",
+            "host=127.0.0.1 port=1 user=postgres password=no dbname=none",
+            true,
+        ),
+    ] {
+        let d = Demo::new(&format!("bare-key-asked-{dialect}"));
+        std::fs::write(d.dir.join("pbps.yml"), format!("dialect: {dialect}\n")).unwrap();
+        d.table(&format!(
+            "table: app.t\ncolumns:\n  id: {{type: int, nullable: false}}\nprimary_key: [id]\n\
+             indexes:\n  ix:\n    method: {method}\n    keys:\n      - {{expression: \"id + 0\"}}\n"
+        ));
+        let out = d.run(&["plan", "--db", unreachable, "--format", "json"]);
+        let message = format!("{}{}", stdout(&out), stderr(&out));
+        assert_ne!(code(&out), 0, "{dialect}: {message}");
+        assert!(message.contains("dialect.rejected"), "{dialect}: {message}");
+        assert_eq!(
+            message.contains("plan.operator-class-unasked"),
+            asks,
+            "{dialect}: {message}"
+        );
+    }
+}
