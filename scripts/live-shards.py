@@ -1392,6 +1392,16 @@ def per_tree_cargo_environment(env, tree):
     child = dict(env, CARGO_TARGET_DIR=str(Path(target) / RERUN.PROOF_DIRECTORY / tree))
     if build is not None:
         child["CARGO_BUILD_BUILD_DIR"] = str(Path(build) / RERUN.PROOF_DIRECTORY / tree)
+    # Before any child runs: the evidence check after the build cannot undo a
+    # build that went into another tree's directory through a symlink.
+    for name in ("CARGO_TARGET_DIR", "CARGO_BUILD_BUILD_DIR"):
+        if name in child:
+            # `resolve` follows what exists and appends what does not yet.
+            canonical = Path(child[name]).resolve()
+            require(canonical.parts[-2:] == (RERUN.PROOF_DIRECTORY, tree),
+                    f"{name} {child[name]} resolves to {canonical}, which is not "
+                    f"{RERUN.PROOF_DIRECTORY}/{tree}, this tree's own directory; "
+                    "remove the redirecting link and prove again")
     return child
 
 

@@ -711,7 +711,10 @@ class CargoSelectors(unittest.TestCase):
                 '[profile.live-test]\ninherits="test"\n', encoding="utf-8")
             (root / "src/lib.rs").write_text(
                 '#[test] #[ignore] fn owned() {}\n#[test] #[ignore] fn other() {}\n', encoding="utf-8")
+            # `proof --python` exports a build directory too, which would take this
+            # crate's artifacts out of its own target (#3164).
             environment = dict(os.environ, CARGO_TARGET_DIR=str(root / "target"))
+            environment.pop("CARGO_BUILD_BUILD_DIR", None)
             cases = [
                 (["missing"], ["--ignored"], set()),
                 (["owned"], ["--ignored"], {"owned"}),

@@ -28,7 +28,10 @@ from unittest import mock
 ROOT = Path(__file__).resolve().parents[1]
 # A caller may export it, as a gate does; every proof recorded here would then
 # name one Cargo directory. A case that wants one sets it itself.
-os.environ.pop("CARGO_TARGET_DIR", None)
+# `proof --python` of this very file exports both, on a Cargo that has a build
+# directory; the fake Cargo would prefer them to `FAKE_BUILD_DIR` (#3164).
+for _variable in ("CARGO_TARGET_DIR", "CARGO_BUILD_BUILD_DIR"):
+    os.environ.pop(_variable, None)
 SCRIPTS = ("live-shards.py", "live-transport.py", "gate_rerun.py", "known_flakes.py", "ignored_test_inventory.py",
            "ci_release_scope.py", "live-test-status.sh")
 GIT = ["git", "-c", "user.name=t", "-c", "user.email=t@t"]
@@ -1188,6 +1191,44 @@ class IndependentFailures(Harness):
         self.assertEqual(json.loads(seen.read_text()),
                          {"CARGO_TARGET_DIR": str(self.proof_directory(unbuilt, tree)), "CARGO_BUILD_BUILD_DIR": None})
 
+    def test_a_redirected_per_tree_directory_is_refused_before_any_child_runs(self):
+        # `pbps-proof/<A>` linked to `pbps-proof/<B>` would build A into B's directory,
+        # which the evidence check after the build cannot undo.
+        tree = git(self.repo, "rev-parse", "HEAD^{tree}")
+        kinds = {"test": None, "python": ["--python", "scripts/check_demo.py"]}
+        for kind, check_args in kinds.items():
+            for variable in ("CARGO_TARGET_DIR", "CARGO_BUILD_BUILD_DIR"):
+                for redirect in ("leaf", "parent"):
+                    with self.subTest(kind=kind, variable=variable, redirect=redirect):
+                        base = self.own_directory("redirect-base")
+                        other = self.own_directory("redirect-other")
+                        if redirect == "leaf":
+                            (base / "pbps-proof").mkdir()
+                            (other / "pbps-proof" / ("0" * 40)).mkdir(parents=True)
+                            (base / "pbps-proof" / tree).symlink_to(other / "pbps-proof" / ("0" * 40),
+                                                                    target_is_directory=True)
+                        else:
+                            (base / "pbps-proof").symlink_to(other, target_is_directory=True)
+                        seen = self.runs / f"redirect-env-{self.counter}"
+                        env = {variable: str(base), "FAKE_CARGO_ENV": str(seen)}
+                        if variable == "CARGO_BUILD_BUILD_DIR":
+                            env["CARGO_TARGET_DIR"] = str(self.own_directory("redirect-target"))
+                        result, path = self.image_proof(env=env, check_args=check_args)
+                        self.assertNotEqual(result.returncode, 0)
+                        self.assertIn(f"{variable} ", result.stderr)
+                        self.assertIn(f"pbps-proof/{tree}, this tree's own directory", result.stderr)
+                        self.assertNotIn("Traceback", result.stderr)
+                        self.assertFalse(path.exists())
+                        self.assertFalse(seen.exists(), "the child must not have run")
+        # Negative: a base reached through a symlink resolves to its own directory.
+        real = self.own_directory("redirect-real")
+        link = self.runs / f"redirect-link-{self.counter}"
+        link.symlink_to(real, target_is_directory=True)
+        result, path = self.image_proof(env={"CARGO_TARGET_DIR": str(link)})
+        self.assertEqual(result.returncode, 0, result.stdout + result.stderr)
+        self.assertEqual(json.loads(path.read_text())["cargo_directories"],
+                         [str(self.proof_directory(real, tree))])
+
     def test_the_per_tree_directory_leaves_the_inputs_digest_to_the_callers_environment(self):
         # The digest is what the gate's own run is compared against. A caller's build
         # directory is an input, as DEC-3106.1 says; the one `proof` adds is not.
@@ -1972,6 +2013,32 @@ class WholeCargoChecks(Harness):
         self.assertEqual(proof["cargo_directories"], [own])
         self.assertEqual(json.loads(seen.read_text()),
                          {"CARGO_TARGET_DIR": own, "CARGO_BUILD_BUILD_DIR": own})
+
+    def test_a_cargo_proof_refuses_a_redirected_per_tree_directory_before_it_builds(self):
+        tree = git(self.repo, "rev-parse", "HEAD^{tree}")
+        for redirect in ("leaf", "parent"):
+            with self.subTest(redirect=redirect):
+                base = self.runs / f"cargo-redirect-base-{redirect}-{self.counter}"
+                other = self.runs / f"cargo-redirect-other-{redirect}-{self.counter}"
+                (base / "pbps-proof").parent.mkdir()
+                (other / "pbps-proof" / "elsewhere").mkdir(parents=True)
+                if redirect == "leaf":
+                    (base / "pbps-proof").mkdir()
+                    (base / "pbps-proof" / tree).symlink_to(other / "pbps-proof" / "elsewhere",
+                                                            target_is_directory=True)
+                else:
+                    (base / "pbps-proof").symlink_to(other, target_is_directory=True)
+                seen = self.runs / f"cargo-redirect-env-{redirect}-{self.counter}"
+                path = self.runs / f"cargo-redirect-proof-{redirect}-{self.counter}.json"
+                result = subprocess.run([sys.executable, str(self.repo / "scripts/live-shards.py"),
+                    "proof", "--cargo-check", "--output", str(path)], cwd=self.repo, text=True,
+                    capture_output=True, timeout=60,
+                    env=dict(os.environ, PATH=f"{self.bin}{os.pathsep}{os.environ['PATH']}",
+                             FAKE_CARGO_ENV=str(seen), CARGO_TARGET_DIR=str(base)))
+                self.assertNotEqual(result.returncode, 0)
+                self.assertIn(f"pbps-proof/{tree}, this tree's own directory", result.stderr)
+                self.assertFalse(path.exists())
+                self.assertFalse(seen.exists(), "the child must not have run")
 
     def test_a_cargo_proof_cannot_select_only_one_unit_test(self):
         result = subprocess.run([sys.executable, "scripts/live-shards.py", "proof", "--cargo-check",
