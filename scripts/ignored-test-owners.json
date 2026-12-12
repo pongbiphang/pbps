@@ -1129,6 +1129,7 @@
         "pull_type3498::a_recorded_table_or_type_that_is_left_out_is_refused_whole_and_not_read_as_absent",
         "pull_type3498::a_recorded_partition_handed_to_an_external_manager_still_asks_for_its_drop_reason",
         "pull_type3498::a_recorded_table_replaced_by_a_view_of_its_name_is_dropped_and_not_read_as_left_out",
+        "pull_type3498::a_recorded_table_left_out_for_an_unmanaged_extension_is_restored_by_managing_it",
         "text_search2728::a_plan_whose_only_object_in_a_schema_is_a_text_search_object_converges_on_the_scratch",
         "text_search2728::declared_text_search_objects_are_created_in_order_and_dropped_with_a_reason",
         "text_search2728::a_missing_dictionary_is_refused_and_a_server_file_is_named_and_checked_by_the_create",
