@@ -314,8 +314,9 @@ struct Held<'a> {
     /// the files hold it too when the command makes the rename.
     table_was: BTreeMap<&'a TableName, &'a TableName>,
     /// The tables an approved rebuild replaces its source with (`pbps rebuild-table`), by
-    /// identity. Such a partition is created anew by the rebuild, so a rename of it is one
-    /// that can be planned, unlike any other partition's (DEC-2298.12).
+    /// identity. Such a partition is created anew by the rebuild, so a rename of it that
+    /// the user made in the declaration is one that can be planned, unlike any other
+    /// partition's (DEC-2298.12).
     rebuilt: BTreeSet<&'a pbps_model::Uid>,
 }
 
@@ -424,10 +425,13 @@ impl<'a> Held<'a> {
                         is_partition: old
                             .or(self.tables.get(to).copied())
                             .is_some_and(|held| held.partition)
-                            && !self
-                                .ids
-                                .table_uid(from)
-                                .is_some_and(|uid| self.rebuilt.contains(uid)),
+                            // Only where the user changed the key already: the command
+                            // does not write a partition's key, whoever replaces it.
+                            && !(old.is_none()
+                                && self
+                                    .ids
+                                    .table_uid(from)
+                                    .is_some_and(|uid| self.rebuilt.contains(uid))),
                     },
                     file: old.or(self.tables.get(to).copied()).map(|held| held.file),
                     new_file: self.tables.get(to).map(|held| held.file),
@@ -654,18 +658,11 @@ pub(crate) fn apply(changes: &[(usize, Change)], files: &mut [LoadedFile], decla
         match change {
             Change::Table { from, to } => {
                 tables.insert(from, to);
+                // Never a partition: the command form of one is refused (`decide`), and
+                // the edited form writes no key.
                 if let Some(LoadedFile::Table(t)) = files.get_mut(*file)
-                    && t.name != *from
+                    && t.name == *from
                 {
-                    // A partition is a key of its parent's file (one an approved rebuild
-                    // replaces, the only kind that gets here): its own entry is rekeyed,
-                    // and the file's table, its other partitions and its intents stay.
-                    for (child, _) in &mut t.partitions {
-                        if child == from {
-                            *child = to.clone();
-                        }
-                    }
-                } else if let Some(LoadedFile::Table(t)) = files.get_mut(*file) {
                     t.name = to.clone();
                     // The loader names the file's table as each partition's parent.
                     for (_, partition) in &mut t.partitions {
