@@ -3514,6 +3514,20 @@ pub(crate) fn dialect_for(name: DialectName) -> emission::SelectedDialect {
     }
 }
 
+/// The project's declarations directory, or the load error every command gives
+/// for a project that has none. One check, so a command that lists the files
+/// itself (`rename`) reports it as `validate` and `plan` do.
+pub(crate) fn declarations_dir(project: &Project) -> Result<PathBuf, Vec<pbps_load::LoadError>> {
+    let dir = project.schema_dir();
+    if dir.is_dir() {
+        return Ok(dir);
+    }
+    Err(vec![pbps_load::LoadError::Io {
+        path: dir,
+        source: std::io::Error::new(std::io::ErrorKind::NotFound, "no declarations directory"),
+    }])
+}
+
 /// Loads the declarations, returning every error in one pass.
 ///
 /// Silent, because `validate` has to decide how to render these — as miette
@@ -3522,13 +3536,7 @@ pub(crate) fn dialect_for(name: DialectName) -> emission::SelectedDialect {
 pub(crate) fn load_quiet(
     project: &Project,
 ) -> Result<pbps_load::Loaded, Vec<pbps_load::LoadError>> {
-    let dir = project.schema_dir();
-    if !dir.is_dir() {
-        return Err(vec![pbps_load::LoadError::Io {
-            path: dir.clone(),
-            source: std::io::Error::new(std::io::ErrorKind::NotFound, "no declarations directory"),
-        }]);
-    }
+    let dir = declarations_dir(project)?;
     let mut loaded = pbps_load::load_schema_dir(&dir)?;
     // Both the quiet planning path and the ordinary loader compare this side.
     // The marker has no declaration spelling, so validation can ignore it.

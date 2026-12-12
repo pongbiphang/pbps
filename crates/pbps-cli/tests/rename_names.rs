@@ -1690,3 +1690,40 @@ fn a_clean_rewrite_beside_a_refusal_prints_the_refusal_alone() {
     assert!(said.contains("are both declared at"), "{said}");
     assert!(!said.contains("canonical"), "{said}");
 }
+
+/// #3398 item 2: a project with no declarations directory gets the problem
+/// report `validate` and `plan` print, not a bare listing error.
+#[test]
+fn a_missing_declarations_directory_is_the_load_error_validate_prints() {
+    for engine in ENGINES {
+        let p = Project::new(engine);
+        std::fs::remove_dir_all(p.dir.join("schema")).unwrap();
+        let validate = p.run(&["validate"]);
+        let said = String::from_utf8_lossy(&validate.stderr).into_owned();
+        // The load error itself: what `validate` adds after it is its own.
+        let end = said.find("no declarations directory").expect(&said) + 25;
+        let report = said[..end].to_owned();
+        assert!(report.contains("pbps::load::io"), "{report}");
+        for args in [
+            &["rename", "a.b.c", "d"][..],
+            &["rename-table", "a.b", "a.c"],
+        ] {
+            let o = p.run(args);
+            let said = text(&o);
+            assert_eq!(code(&o), 1, "{said}");
+            assert!(said.contains(&report), "{said}");
+            assert!(!said.contains("cannot list"), "{said}");
+        }
+    }
+}
+
+/// Item 2's negative: an empty directory is a project with nothing declared, not
+/// a missing one.
+#[test]
+fn an_empty_declarations_directory_is_not_a_missing_one() {
+    let p = Project::new(POSTGRES);
+    let o = p.run(&["rename-table", "app.a", "app.b"]);
+    let said = text(&o);
+    assert!(!said.contains("no declarations directory"), "{said}");
+    assert!(!said.contains("cannot list"), "{said}");
+}

@@ -136,7 +136,7 @@ pub(crate) fn plan_rewrite(
 ) -> anyhow::Result<(pbps_load::Loaded, Rewrite)> {
     let dialect = crate::dialect(project)?;
     let dialect = dialect.as_ref();
-    let dir = project.schema_dir();
+    let dir = crate::declarations_dir(project).map_err(crate::load_failed)?;
     let paths = pbps_load::schema_files(&dir)
         .with_context(|| format!("cannot list `{}`", dir.display()))?;
     let staged = crate::stage_fmt_inputs(&paths).map_err(crate::load_failed)?;
