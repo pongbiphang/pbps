@@ -385,18 +385,6 @@ pub struct ListCollision {
     pub ty: String,
 }
 
-/// A partition's declared own default that the engine stores in the same text
-/// as its parent's, so reads back as no default of its own (#1609).
-#[derive(Debug, Clone, PartialEq, Eq)]
-pub struct DefaultAsParents {
-    pub partition: TableName,
-    pub column: ColumnName,
-    /// The partition's own default, as declared.
-    pub declared: String,
-    /// The text the engine stores for both.
-    pub stored: String,
-}
-
 /// Where an [`Ambiguous`] literal is declared.
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub enum LiteralAt {
@@ -453,12 +441,6 @@ pub struct Spellings {
     pub bounds: Vec<MisspeltBound>,
     /// LIST values of two partitions the engine takes as one (#1632).
     pub list_collisions: Vec<ListCollision>,
-    /// Partitions' own defaults the engine stores as their parents' (#1609).
-    pub defaults_as_parents: Vec<DefaultAsParents>,
-    /// Partitions' own defaults the engine could not be asked about, each
-    /// with why. Not a finding: the apply's closing check still refuses one
-    /// that reads back as the parent's, after it runs (DEC-1609.1).
-    pub defaults_unasked: Vec<String>,
     /// Declared date/time literals the engine reads differently under
     /// different session settings (#1756). A cell or bound listed here is left
     /// out of `misspelt` and `bounds`, whose remedy — "write the engine's

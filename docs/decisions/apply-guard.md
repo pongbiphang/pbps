@@ -1701,3 +1701,105 @@ Pinned by `deploy::row_cost_tests` in `pbps-cli` (the per-row bounds, the
 refused row and the missing role), `guard_reuse` in `pbps-pg`'s live suite (a
 change between two rows is judged) and the eviction tests in
 `pbps-db/src/postgres.rs`.
+
+<a id="dec-3441-1"></a>
+
+**DEC-3441.1. A partition's own default that the engine stores as its parent's is refused by the apply's closing check, which says so; no plan stores DDL on the target to ask (PostgreSQL).**
+Supersedes the plan-time probe of DEC-1609.1 and DEC-1663.1's use of the role
+walk for it (#3441).
+
+The reader drops a partition's own default whose stored text is its parent's
+(DEC-1578.1), so a declared `(1)` beside the parent's `1`, or `('x'::text)`
+beside `'x'`, applies and then reads back as no default of its own. DEC-1609.1
+asked the engine first: `plan --db` stored each pair in a temporary table on
+the target and read both texts back. That made a read-only command (SPEC §9.8)
+run DDL, and the DDL had to be fenced three ways: no enabled DDL event trigger
+(#1669), no `pg_temp` in a text (#1706), and no role that could change the
+catalog (#1663, #1707). On an ordinary multi-role database the last fence left
+the probe unrun, so the user got a warning and the apply's check anyway. The
+probe cost five issues and answered nothing the closing check does not.
+
+**What is checked, and where.** `guard::refuse_stored_as_parent` runs at the top
+of `refuse_pinned_movement`, which the transactional apply and the staged
+apply's whole and closing reads all go through, and before the generic
+comparisons, so the refusal is not read as another session's change. It folds
+the plan's own defaults for partitions: a created or attached partition's own
+column default, a `SetPartitionDefault { to: Some(_) }`, cleared by a later
+`to: None` or by a later change of the parent's default, which replaces every
+partition's own (#1610). Where the read-back partition holds no own default
+for a column and the parent's column holds one, the plan is refused. The
+stored text is the parent's read-back default, so no query is asked. It names
+the partition, the column, the declared text and the stored text, and gives
+the remedy: declare the default on the parent only, or give the partition a
+value the engine stores differently. The caller's tail says what was done: in
+a transaction nothing has been applied; in a staged run the statement has
+committed and the refusal is the failed entry's reason. The error is the typed
+`StoredAsParent`, so the transactional apply ends it with the rollback line
+alone: the usual "`pbps verify` shows what moved; then apply again" would be
+wrong, since nothing moved and applying again is refused the same way. No
+command writes a JSON envelope for an `apply` failure, so it has no finding id.
+`bootstrap --db` runs the same function on the schema it read back, before it records, so
+a build the next connected plan would change again is rolled back with the build's own
+tail ("Nothing was built — the build's transaction was rolled back"), which claims no more: the
+failed bootstrap still adds its `failed` audit entry, as any other refused build does. It records no state. The parent's last default change is kept
+by index and compared in one final pass, so the work is linear in the plan.
+Bootstrap builds the plan's name index for the check only when `sets_a_partition_own_default` holds
+(it reads the same own texts the fold declares), so a schema with no partition default pays nothing
+inside the open DDL transaction.
+A parent whose default is a serial's (`ValueSource::Sequence`, DEC-2217.1) is asked the same way:
+a partition that declares the call of the parent's sequence reads back as having none (measured
+on 16 and 18), and the message names the call as the dialect renders it
+(`owned_sequence_default`). An identity or generated parent has no default text for an own one to
+equal: the engine keeps the partition's own default beside an identity (measured, 16 and 18) and
+refuses one beside a generated column, so neither is asked. Before this the parent's source was
+read only as a plain default: `bootstrap --db` recorded the serial case as a success and an apply
+was refused with the generic "moved while this plan was running" text.
+
+**The tails.** What follows this refusal is decided in one place, `StoredAsParent::told`, which
+takes the caller and falls back to the caller's own tail for any other error (round 8, past seven
+rounds: by mechanism, not by case). A transactional apply says nothing has been applied and the
+transaction was rolled back; a bootstrap says nothing was built; neither says to apply again or
+that something moved. A staged apply, at its final checkpoint or its closing read, says the
+statements committed and the ledger records them, that `--resume` reads the same database and is
+refused the same way (a checkpoint does not hold what the engine will not store, so resuming
+accepts nothing and the closing read is not a movement after it), and gives the way out: correct
+the declaration, then `pbps baseline --reason ...` takes the database as it stands (the staged
+tails of DEC-190 name the same command), and `pbps plan --db` shows what is left. Pinned by
+`a_staged_apply_refused_for_a_default_stored_as_its_parents_says_what_works`, which follows the
+path to a clean `verify` on 16 and 18. Every text in the message that a declaration or the catalog
+supplies, the rendered serial call included, is shown through `Escaped`, so a name with a line
+break cannot split it.
+
+The check cannot tell the engine's storing the text as the parent's from
+another session clearing the partition's own default between the statement and
+the read: both read back as none beside a parent default. Either way nothing
+is recorded.
+
+**What stays.** The reader of DEC-1578.1, and `validate`'s refusal of an own
+default whose declared text is the parent's byte for byte. There is no offline
+normalizer: `(1)` beside `1` passes `validate`, since which texts the engine
+stores alike is the engine's to say, and a normalizer would refuse more than
+the engine does. DEC-1663.1's walk stays for the input-path gate, the
+admission rule and the user-type reads. A connected plan's rehearsal, where
+one runs, finds the same plan not converging and refuses it with its generic
+`rehearsal.structural` message; it does not reuse this one.
+
+**What goes.** The finding `plan.partition-default-unasked`, the model's
+`defaults_as_parents` and `defaults_unasked`, the plumbing that told the probe
+whether a type routine awaited review, and the probe's tests. No saved format
+changes.
+
+Pinned on 16 and 18 by the CLI's
+`a_partitions_own_default_stored_as_its_parents_is_refused_at_apply_naming_both_texts`:
+- with a `ddl_command_start` event trigger logging into a table, `plan --db`
+  with an own `(1)` beside the parent's `1` succeeds and logs nothing, and its
+  apply is refused naming `app.ev_a`, `v`, `"(1)"`, `"1"` and the remedy, with
+  no state recorded and the default unchanged;
+- a new partition's `('x'::text)` beside `'x'` is refused the same way, and no
+  table is left behind;
+- negatives: own defaults `2` and `'other'`, and `(false = NULL)` under a
+  database that sets `transform_null_equals`, plan, apply and verify.
+
+The function's own unit tests are in `guard/own_defaults.rs`, and
+`a_partition_default_follows_the_last_parent_or_own_setting` holds the
+ordering against the parent's.

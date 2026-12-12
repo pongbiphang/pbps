@@ -460,7 +460,6 @@ pub(super) async fn plan_db_selected(
                 notice,
             ));
         }
-        let mut unasked = Vec::new();
         let probe_schema = pbps_diff::enum_labels::probe_schema(
             pbps_diff::Side { schema: &entry.snapshot.schema, ids: &recorded_ids },
             pbps_diff::Side { schema: &loaded.schema, ids: &resolved.ids },
@@ -468,24 +467,12 @@ pub(super) async fn plan_db_selected(
         );
         let misspelt = dialect
             .misspelt(
-                &plan_state,
                 &mut conn,
                 &probe_schema,
                 &catalogued_as(&loaded.schema, &resolved.ids, &recorded_ids),
             )
             .await;
-        let refused = refuse_misspelt_read(misspelt, &loaded.schema, &mut unasked);
-        // In the envelope, not beside it: a warning-only result of a
-        // read-only command stays in its one JSON report (SPEC §9.8; #1660).
-        for w in unasked {
-            if !json {
-                eprintln!("warning: {}", w);
-            }
-            findings.push(crate::output::Finding::warning(
-                "plan.partition-default-unasked",
-                w,
-            ));
-        }
+        let refused = refuse_misspelt_read(misspelt, &loaded.schema);
         // Printed already in human mode; in JSON they are carried to the
         // envelope of any failure from here on, the spelling refusal just
         // below included (#1702, #1703).

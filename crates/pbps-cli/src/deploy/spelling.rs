@@ -2,12 +2,6 @@
 
 use super::*;
 
-pub(crate) fn warn_unasked(unasked: &[String]) {
-    for w in unasked {
-        eprintln!("warning: {}", w);
-    }
-}
-
 /// Refuses a declaration whose text the engine would not read back as
 /// written, before anything is written (DECISIONS 101).
 ///
@@ -16,16 +10,6 @@ pub(crate) fn warn_unasked(unasked: &[String]) {
 /// and a text the type cannot read at all comes back as a failed insert —
 /// each a plan that never converges or never applies, and each a question
 /// only the engine answers the same way it will answer at read time.
-///
-/// Hands back, as warnings, what it could not ask: a partition's own default it
-/// could not deparse (DEC-1609.1). Not a finding and not a pass — the apply's
-/// closing check still refuses one stored as the parent's, after its
-/// statement — so each caller reports them where its other warnings go: a
-/// connected plan in its JSON envelope (#1660), the rest on stderr through
-/// [`warn_unasked`]. They go to `unasked` whether or not it refuses: beside
-/// the error, never inside it, so a refusal is the plain error every caller
-/// and every downcast already knows, and the caller writes the warnings
-/// wherever it writes the refusal (#1702, DEC-1726.1).
 ///
 /// What it hands back, when it does not refuse, is `schema` as the engine
 /// reads it: every date or time value it read one way only in the engine's
@@ -38,32 +22,20 @@ pub(crate) async fn refuse_misspelt<S: crate::engine::PlanSession>(
     conn: &mut Conn,
     schema: &Schema,
     at: &pbps_db::catalog::CatalogNames,
-    unasked: &mut Vec<String>,
 ) -> anyhow::Result<Schema> {
-    // A fresh state: no type-routine review has run, so no routine is waiting
-    // on the probe's answer.
-    let found = session
-        .misspelt(&S::State::default(), conn, schema, at)
-        .await;
-    refuse_misspelt_read(found, schema, unasked)
+    let found = session.misspelt(conn, schema, at).await;
+    refuse_misspelt_read(found, schema)
 }
 
 /// What [`refuse_misspelt`] does with the engine's answer, for a caller that
 /// asked at its own position of the engine (`plan --db`, whose probe schema is
-/// not the declared one and whose engine keeps the review flag itself). The
-/// answer is `found`; `schema` is what gets read back.
+/// not the declared one). The answer is `found`; `schema` is what gets read
+/// back.
 pub(super) fn refuse_misspelt_read(
     found: Result<pbps_db::catalog::Spellings, pbps_db::catalog::RowsError>,
     schema: &Schema,
-    unasked: &mut Vec<String>,
 ) -> anyhow::Result<Schema> {
     let mut found = found.context("cannot ask the engine how it reads the declared rows")?;
-    unasked.extend(found.defaults_unasked.iter().map(|why| {
-        format!(
-            "not checked before the plan whether the engine stores it as the parent's \
-             default: {why}"
-        )
-    }));
     // A date or time the engine reads, and reads one way only — the probe
     // has already moved every text with two readings to `ambiguous` — is the
     // value it reads (DEC-1883.1). Every other type keeps DECISIONS 101.
@@ -79,7 +51,6 @@ pub(super) fn refuse_misspelt_read(
         && found.conflicts.is_empty()
         && found.bounds.is_empty()
         && found.list_collisions.is_empty()
-        && found.defaults_as_parents.is_empty()
         && found.ambiguous.is_empty()
     {
         return Ok(as_read(schema, &cells, &bounds));
@@ -141,18 +112,6 @@ pub(super) fn refuse_misspelt_read(
             b.column.shown(),
             b.declared
         ),
-    }));
-    // A partition's own default stored as its parent's reads back as none of
-    // its own, so every plan would set it again (#1609).
-    lines.extend(found.defaults_as_parents.iter().map(|d| {
-        format!(
-            "partition {} column `{}`: its own default {:?} is stored as {:?}, which is its \
-             parent's; drop the partition's own default, it is the parent's",
-            d.partition.shown(),
-            d.column.shown(),
-            d.declared,
-            d.stored
-        )
     }));
     let mut sections = Vec::new();
     if !lines.is_empty() {

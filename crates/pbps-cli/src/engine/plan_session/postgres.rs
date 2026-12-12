@@ -10,11 +10,6 @@ use super::*;
 /// What PostgreSQL carries from one position of a plan to a later one.
 #[derive(Default)]
 pub(crate) struct PlanState {
-    /// Whether a routine a declared type's input path calls still needs review
-    /// (sealed at the start, read by the misspelling probe, which would
-    /// otherwise call that routine on a value it parses). Neutral code never
-    /// reads it, so it is state and not a return value.
-    type_routines_need_review: bool,
     /// What the name read of the planning transaction found (#951), which the
     /// schedule may undo by planning the revision afresh: ordered and checked
     /// again over the same reads once it has run (#1767).
@@ -279,32 +274,29 @@ impl PlanSession for pbps_pg::Postgres {
 
     async fn seal_declared_type_pins(
         &self,
-        state: &mut PlanState,
+        _state: &mut PlanState,
         conn: &mut Conn,
         declared: &Schema,
         trusted: &BTreeSet<pbps_model::RoleName>,
         pin_routines: bool,
     ) -> anyhow::Result<()> {
-        state.type_routines_need_review = features::type_prerequisites::seal_declared_type_pins(
+        features::type_prerequisites::seal_declared_type_pins(
             self,
             conn,
             declared,
             trusted,
             pin_routines,
         )
-        .await?;
-        Ok(())
+        .await
     }
 
     async fn misspelt(
         &self,
-        state: &PlanState,
         conn: &mut Conn,
         schema: &Schema,
         at: &CatalogNames,
     ) -> Result<Spellings, RowsError> {
-        features::value_spellings::misspelt(self, conn, schema, at, state.type_routines_need_review)
-            .await
+        features::value_spellings::misspelt(self, conn, schema, at).await
     }
 
     async fn schema_spellings(

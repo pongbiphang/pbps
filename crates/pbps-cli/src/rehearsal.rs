@@ -429,7 +429,6 @@ pub async fn rehearse_in<D: pbps_cli::resolver::server::PlanningDialect>(
     // *previous* revision, so a table or key column this plan renames is still
     // spelt the old way here too (DECISIONS 148).
     let declared = if base.asks_spelling() {
-        let mut unasked = Vec::new();
         // SQL Server only: PostgreSQL is refused before connecting.
         let refused = pbps_cli::with_plan_dialect!(&selected, |session| {
             crate::deploy::refuse_misspelt(
@@ -437,12 +436,9 @@ pub async fn rehearse_in<D: pbps_cli::resolver::server::PlanningDialect>(
                 conn,
                 declared,
                 &crate::deploy::catalogued_as(declared, declared_ids, base.ids()),
-                &mut unasked,
             )
             .await
         });
-        // Before the refusal, beside it, as the plan prints them (DEC-1726.1).
-        crate::deploy::warn_unasked(&unasked);
         // What the rows are compared against: a date or time as the engine reads
         // it, which is what the plan's statements stored (DEC-1883.1).
         refused?

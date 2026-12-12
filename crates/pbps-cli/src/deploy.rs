@@ -322,8 +322,6 @@ pub(crate) fn catalogued_as(
     out
 }
 
-/// Prints what [`refuse_misspelt`] could not ask, for a command whose
-/// warnings go to stderr.
 /// What this command's sweeps found (#2410): a note for what was removed, a
 /// warning with the removing statement for what was not.
 pub(crate) fn recovery_findings() -> Vec<crate::output::Finding> {

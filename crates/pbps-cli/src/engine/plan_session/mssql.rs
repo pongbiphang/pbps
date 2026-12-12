@@ -384,12 +384,11 @@ impl PlanSession for pbps_mssql::Mssql {
 
     async fn misspelt(
         &self,
-        _state: &PlanState,
         conn: &mut Conn,
         schema: &Schema,
         at: &CatalogNames,
     ) -> Result<Spellings, RowsError> {
-        features::value_spellings::misspelt(self, conn, schema, at, false).await
+        features::value_spellings::misspelt(self, conn, schema, at).await
     }
 
     async fn schema_spellings(

@@ -370,12 +370,11 @@ impl PlanSession for Sqlite {
     /// declared rows and partitions by table and otherwise answers empty.
     async fn misspelt(
         &self,
-        _state: &PlanState,
         conn: &mut Conn,
         schema: &Schema,
         at: &CatalogNames,
     ) -> Result<Spellings, RowsError> {
-        features::value_spellings::misspelt(self, conn, schema, at, false).await
+        features::value_spellings::misspelt(self, conn, schema, at).await
     }
 
     /// SQLite's pure steps depend on the project's version floor, which `self`
@@ -1194,10 +1193,9 @@ mod tests {
     fn misspelt_is_empty_for_plain_tables_and_refuses_declared_rows_and_partitions_by_table() {
         let (_tmp, mut conn) = TempDb::create();
         let dialect = Sqlite::default();
-        let state = PlanState::default();
         let at = CatalogNames::new();
 
-        let ok = now(dialect.misspelt(&state, &mut conn, &plain_schema(), &at)).expect("plain");
+        let ok = now(dialect.misspelt(&mut conn, &plain_schema(), &at)).expect("plain");
         assert_eq!(ok, Spellings::default());
 
         // Negative: a table declaring reference data is refused naming the table and SQLite.
@@ -1207,7 +1205,7 @@ mod tests {
             mode: pbps_model::DataMode::Ensure,
             rows: BTreeMap::new(),
         });
-        match now(dialect.misspelt(&state, &mut conn, &with_rows, &at)) {
+        match now(dialect.misspelt(&mut conn, &with_rows, &at)) {
             Err(RowsError::Unreadable { table, why }) => {
                 assert_eq!(table, row_table);
                 assert!(why.contains("SQLite"), "{why}");
@@ -1226,7 +1224,7 @@ mod tests {
             bound: pbps_model::PartitionBound::Default,
             columns: Default::default(),
         });
-        match now(dialect.misspelt(&state, &mut conn, &with_partition, &at)) {
+        match now(dialect.misspelt(&mut conn, &with_partition, &at)) {
             Err(RowsError::Unreadable { table, why }) => {
                 assert_eq!(table, row_table);
                 assert!(why.contains("SQLite") && why.contains("partition"), "{why}");

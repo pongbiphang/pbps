@@ -879,53 +879,6 @@ async fn read_each(
         .collect())
 }
 
-/// A pre-approval probe may not execute non-immutable input-path code, even
-/// built-ins admitted by the deployment gate. Read facts twice as the gate
-/// does; this is catalog inspection, never evaluation of the expressions.
-pub(crate) async fn probes_are_immutable(
-    conn: &mut Conn,
-    types: &[UserType],
-) -> Result<bool, DbError> {
-    if types.is_empty() {
-        return Ok(true);
-    }
-    conn.begin(&OWN_TRANSACTION).await?;
-    let result = async {
-        conn.query("SELECT pg_catalog.set_config('search_path', '', true) AS was_set")
-            .await?;
-        let mut passes = Vec::new();
-        for _ in 0..2 {
-            let major = server_major(conn).await?;
-            let denied = runs_sql_oids(conn).await?.map_err(DbError::BadRow)?;
-            let mut facts = Vec::new();
-            for ty in types {
-                for own_default in [true, false] {
-                    facts.push(
-                        gather(conn, major, &denied, Added::new(ty, own_default))
-                            .await
-                            .map_err(|e| match e {
-                                Failure::Read(e) => e,
-                                Failure::Uncertified(why) => DbError::BadRow(why),
-                            })?,
-                    );
-                }
-            }
-            passes.push(facts);
-        }
-        if passes[0] != passes[1] {
-            return Err(DbError::BadRow(
-                "the input path changed while its probe eligibility was being read".to_owned(),
-            ));
-        }
-        Ok(passes[0].iter().all(|f| !f.non_immutable))
-    }
-    .await;
-    let closed = conn.rollback(&OWN_TRANSACTION).await;
-    let immutable = result?;
-    closed?;
-    Ok(immutable)
-}
-
 /// Why one type cannot be certified, or that the whole read failed.
 enum Failure {
     /// The engine or the connection failed: no type was learned.

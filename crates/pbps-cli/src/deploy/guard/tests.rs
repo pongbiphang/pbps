@@ -289,10 +289,15 @@ fn a_partition_default_follows_the_last_parent_or_own_setting() {
                 read,
             )
             .expect_err("the earlier statement cannot excuse the wrong final presence");
-            assert!(
-                format!("{error:#}").contains("own column defaults or NOT NULLs"),
-                "{error:#}"
-            );
+            // An own default the read-back lacks beside the parent's is told as
+            // the engine's doing (DEC-3441.1); one it holds that the plan clears
+            // is the generic comparison's.
+            let told = if own_is_last {
+                "is stored by the engine as"
+            } else {
+                "own column defaults or NOT NULLs"
+            };
+            assert!(format!("{error:#}").contains(told), "{error:#}");
         }
         // Midpoint default policy applies to one setting, not the composed
         // parent/own plan whose last promise is tested transactionally above.
