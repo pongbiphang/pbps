@@ -670,7 +670,7 @@ pub(super) fn refuse_pinned_movement(
     // Before the generic refusals, which would read a default the engine stored
     // as the parent's as another session's change to the partition (DEC-3441.1).
     if settled.whole() {
-        guard::refuse_stored_as_parent(changes, &names, after)?;
+        guard::refuse_stored_as_parent(dialect, changes, &names, after)?;
     }
     // Each owned sequence under the name it has, before anything below maps
     // a column or table across a rename: a held name is `None` where it is

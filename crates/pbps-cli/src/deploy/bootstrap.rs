@@ -778,11 +778,12 @@ pub(super) async fn bootstrap_async(
                 // here before the record is written. The transaction is the
                 // build's own, so it rolls back and the database stays empty.
                 let names = pbps_model::plan_names::PlanNames::of(&cs.changes, &ids)?;
-                guard::refuse_stored_as_parent(cs, &names, &built.schema).map_err(|e| {
-                    anyhow::anyhow!(
-                        "{e:#}\n\nNothing was built — the build's transaction was rolled back."
-                    )
-                })?;
+                guard::refuse_stored_as_parent(dialect.as_ref(), cs, &names, &built.schema)
+                    .map_err(|e| {
+                        anyhow::anyhow!(
+                            "{e:#}\n\nNothing was built — the build's transaction was rolled back."
+                        )
+                    })?;
                 // And it can take one back. `ddl_command_end` fires on `GRANT`
                 // and on `REVOKE` (measured), so a trigger already in the
                 // database can reverse what this build just settled about

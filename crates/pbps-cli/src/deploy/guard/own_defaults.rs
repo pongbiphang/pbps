@@ -54,6 +54,7 @@ struct Declared<'a> {
 // below; every other kind leaves them as they are.
 #[allow(clippy::wildcard_enum_match_arm)]
 pub(crate) fn refuse_stored_as_parent(
+    dialect: &dyn pbps_dialect::Dialect,
     changes: &ChangeSet,
     names: &PlanNames<'_>,
     after: &Schema,
@@ -132,12 +133,29 @@ pub(crate) fn refuse_stored_as_parent(
                 return None;
             }
             let parent = after.tables.get(&of.parent)?.columns.get(&column)?;
-            let ValueSource::Default(stored) = &parent.value_source else {
-                return None;
+            // What the parent's column holds that the own text can be stored
+            // as. A serial's default is its own source, not a plain default,
+            // and a partition that declares the call of that sequence reads
+            // back as having none too (DEC-2217.1). An identity or a generated
+            // column has no default text for an own one to equal: the engine
+            // keeps the partition's, or refuses it (measured on 16 and 18).
+            let held = match &parent.value_source {
+                ValueSource::Default(stored) => {
+                    format!("is stored by the engine as {stored:?}, which is its parent's")
+                }
+                ValueSource::Sequence(sequence) => {
+                    match dialect.owned_sequence_default(&of.parent, column.raw(), sequence) {
+                        Ok(call) => format!("is the call `{call}` of its parent's owned sequence"),
+                        Err(_) => "is the call of its parent's owned sequence".to_owned(),
+                    }
+                }
+                ValueSource::None | ValueSource::Identity(_) | ValueSource::Generated(_) => {
+                    return None;
+                }
             };
             Some(format!(
-                "partition {} column `{}`: its own default {declared:?} is stored by the engine \
-                 as {stored:?}, which is its parent's, so it reads back as no default of its own",
+                "partition {} column `{}`: its own default {declared:?} {held}, so it reads \
+                 back as no default of its own",
                 partition.shown(),
                 column.shown(),
             ))
@@ -264,7 +282,8 @@ mod tests {
         };
         let ids = super::super::fixture_ids(&changes, after);
         let names = PlanNames::of(&changes.changes, &ids).unwrap();
-        refuse_stored_as_parent(&changes, &names, after).map_err(|e| e.to_string())
+        refuse_stored_as_parent(&pbps_pg::Postgres::new(), &changes, &names, after)
+            .map_err(|e| e.to_string())
     }
 
     #[test]
@@ -337,6 +356,63 @@ mod tests {
             &read_back(Some("5"), None),
         )
         .expect_err("an own setting after the parent's is the one asked about");
+    }
+
+    /// The read-back with the parent's column a serial, as the catalog holds it.
+    fn serial_parent(own: Option<&str>) -> Schema {
+        let mut after = read_back(None, own);
+        let parent = after.tables.get_mut(&parent_name()).unwrap();
+        parent.columns.get_mut("v").unwrap().value_source =
+            ValueSource::Sequence(pbps_model::OwnedSequence::serial());
+        after
+    }
+
+    #[test]
+    fn an_own_default_calling_the_parents_serial_is_refused_when_it_reads_back_as_none() {
+        let message = refusal(
+            vec![set(Some("nextval('app.events_v_seq'::regclass)"))],
+            &serial_parent(None),
+        )
+        .unwrap_err();
+        for part in [
+            "partition app.ev_a column `v`",
+            "\"nextval('app.events_v_seq'::regclass)\"",
+            "of its parent's owned sequence",
+            "`pg_catalog.nextval('\"app\".\"events_v_seq\"'::regclass)`",
+        ] {
+            assert!(message.contains(part), "{part}: {message}");
+        }
+        // Negative: an own default the engine kept, or none declared, is not asked.
+        refusal(
+            vec![set(Some("nextval('app.other'::regclass)"))],
+            &serial_parent(Some("nextval('app.other'::regclass)")),
+        )
+        .expect("the read-back holds the own default");
+        refusal(Vec::new(), &serial_parent(None)).expect("nothing of the plan sets it");
+    }
+
+    #[test]
+    fn an_identity_or_generated_parent_has_no_default_an_own_one_can_be_stored_as() {
+        for source in [
+            ValueSource::Identity(pbps_model::Identity::new(1, 1)),
+            ValueSource::Generated(pbps_model::Generated {
+                expression: "1".to_owned(),
+                stored: true,
+            }),
+            ValueSource::None,
+        ] {
+            let mut after = read_back(None, None);
+            after
+                .tables
+                .get_mut(&parent_name())
+                .unwrap()
+                .columns
+                .get_mut("v")
+                .unwrap()
+                .value_source = source;
+            refusal(vec![set(Some("5"))], &after)
+                .expect("the engine keeps or refuses an own default here; it never reads it as the parent's");
+        }
     }
 
     #[test]

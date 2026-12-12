@@ -33113,7 +33113,9 @@ fn a_partitions_own_default_stored_as_its_parents_is_refused_at_apply_naming_bot
 /// refused with the apply's text and the build's own rollback line, no state
 /// entry is recorded (the one `failed` audit entry is) and no table is left.
 /// Negative: the same declarations with a default that differs (`2`) bootstrap and verify.
-/// On 16 and 18.
+/// A serial parent is asked the same way (#3441 round 5): a partition declaring the call
+/// of its sequence is refused by `bootstrap --db` and by the apply, with the new text and
+/// not the generic one. On 16 and 18.
 #[test]
 #[ignore = "needs both live PostgreSQL versions; see scripts/live-tests-pg.sh"]
 fn bootstrap_refuses_a_partition_default_stored_as_its_parents() {
@@ -33183,6 +33185,70 @@ fn bootstrap_refuses_a_partition_default_stored_as_its_parents() {
         succeeds(d.run(&["bootstrap", "--db", &conn]));
         succeeds(d.run(&["verify", "--db", &conn]));
         assert_eq!(recorded(), 1, "{version}");
+
+        // A serial parent: its default is its own source, and a partition that
+        // declares the call of the sequence reads back as having none, too.
+        let own = OwnDatabase::new(&server, &format!("boot-3441-serial-{version}"));
+        let conn = own.connection().to_owned();
+        on_server(&conn, "CREATE SCHEMA app");
+        let serial = |own: &str| {
+            format!(
+                "table: app.sv\ncolumns:\n  id: {{type: serial}}\n  k: {{type: integer}}\n\
+                 partition_by: [k]\npartitions:\n  sv_a:\n    from: [0]\n    to: [10]\n{own}"
+            )
+        };
+        let call = "    columns:\n      id: {default: \"nextval('app.sv_id_seq'::regclass)\"}\n";
+        let refused = |err: &str| {
+            for part in [
+                "partition app.sv_a column `id`: its own default \"nextval('app.sv_id_seq'::regclass)\" \
+                 is the call `pg_catalog.nextval('\"app\".\"sv_id_seq\"'::regclass)` of its parent's \
+                 owned sequence",
+                "Declare the default on the parent only, or give the partition a value the engine \
+                 stores differently.",
+            ] {
+                assert!(err.contains(part), "{version}: {part}: {err}");
+            }
+            assert!(
+                !err.contains("moved while this plan was running"),
+                "{version}: the generic refusal answered: {err}"
+            );
+        };
+        let d = Demo::new(&format!("boot-3441-serial-{version}"));
+        d.table(&serial(call));
+        succeeds(d.run(&["plan", "--no-dev"]));
+        d.commit();
+        let o = d.run(&["bootstrap", "--db", &conn]);
+        assert_eq!(code(&o), 1, "{version}: {}{}", stdout(&o), stderr(&o));
+        refused(&stderr(&o));
+        assert_eq!(
+            scalar(
+                &conn,
+                "SELECT count(*) FROM pg_catalog.pg_class WHERE relname IN ('sv', 'sv_a')"
+            ),
+            0,
+            "{version}: the refused bootstrap left a table behind"
+        );
+
+        // The same declaration applied to a database that holds the serial
+        // parent: refused with the same text, not the generic one, and the
+        // partition keeps taking its parent's default.
+        d.table(&serial(""));
+        succeeds(d.run(&["plan", "--no-dev"]));
+        d.commit();
+        succeeds(d.run(&["bootstrap", "--db", &conn]));
+        d.table(&serial(call));
+        succeeds(d.run(&["plan", "--no-dev"]));
+        d.commit();
+        let plan = d.dir.join("serial.json");
+        succeeds(d.run(&["plan", "--db", &conn, "--out", plan.to_str().unwrap()]));
+        let o = approved_apply(&d, &conn, &plan, &[]);
+        assert_eq!(code(&o), 1, "{version}: {}{}", stdout(&o), stderr(&o));
+        refused(&stderr(&o));
+        assert!(
+            stderr(&o).contains("Nothing has been applied"),
+            "{version}: {}",
+            stderr(&o)
+        );
     }
 }
 

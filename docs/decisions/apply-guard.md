@@ -1743,6 +1743,14 @@ a build the next connected plan would change again is rolled back with the build
 tail ("Nothing was built — the build's transaction was rolled back"), which claims no more: the
 failed bootstrap still adds its `failed` audit entry, as any other refused build does. It records no state. The parent's last default change is kept
 by index and compared in one final pass, so the work is linear in the plan.
+A parent whose default is a serial's (`ValueSource::Sequence`, DEC-2217.1) is asked the same way:
+a partition that declares the call of the parent's sequence reads back as having none (measured
+on 16 and 18), and the message names the call as the dialect renders it
+(`owned_sequence_default`). An identity or generated parent has no default text for an own one to
+equal: the engine keeps the partition's own default beside an identity (measured, 16 and 18) and
+refuses one beside a generated column, so neither is asked. Before this the parent's source was
+read only as a plain default: `bootstrap --db` recorded the serial case as a success and an apply
+was refused with the generic "moved while this plan was running" text.
 
 The check cannot tell the engine's storing the text as the parent's from
 another session clearing the partition's own default between the statement and
