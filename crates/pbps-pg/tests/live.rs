@@ -14746,6 +14746,18 @@ async fn a_schema_that_is_absent_is_reported_and_a_closed_one_is_not() {
             .is_empty()
     );
 
+    // More names than one statement may bind: asked in several, and the
+    // present one among them is still left out.
+    let many: Vec<String> = (0..=65_535).map(|i| format!("not_here_{i:05}")).collect();
+    let mut wanted = vec!["closed".to_owned()];
+    wanted.extend(many.iter().cloned());
+    assert_eq!(
+        doctor::absent_schemas(&mut theirs, &wanted)
+            .await
+            .expect("read the schemas past the parameter limit"),
+        many
+    );
+
     db.drop().await;
 }
 

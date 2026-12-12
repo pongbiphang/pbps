@@ -4683,7 +4683,11 @@ simplest one owns what pbps manages:
   them, with `CREATE TABLE`, `CREATE VIEW`, `CREATE PROCEDURE`,
   `CREATE FUNCTION` and `VIEW DEFINITION` on the database. pbps's own reads
   need the last: without it the catalog read meets definitions it may not see,
-  and a delete of declared rows cannot check row-level security.
+  and a delete of declared rows cannot check row-level security. Some plans
+  also read `sys.sql_expression_dependencies` and need `SELECT` on it, which
+  only `db_owner` holds by default (DEC-1644.1): one that alters or drops a
+  function, drops a module along with another module or a table, drops a
+  computed column, or changes a column of a table that has computed columns.
 
 An owner holds by default the data rights declared rows use: `INSERT` and
 `UPDATE` under `ensure`, and `DELETE` too under `exact` (ADR-0004). On

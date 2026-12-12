@@ -295,7 +295,7 @@ fn select_timeline_unmigrated() -> String {
 /// — unlike SQL Server's `sp_executesql` wrapper, nothing here spends
 /// parameters of its own first, so this number is not adjusted down the way
 /// the other dialect's is.
-const MAX_PARAMETERS: usize = 65535;
+pub(crate) const MAX_PARAMETERS: usize = 65535;
 
 /// `state_json` for exactly the rows [`timeline`] could not answer from the
 /// projected columns. Never sent when there are none, so the common case

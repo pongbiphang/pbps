@@ -7,6 +7,7 @@
 use pbps_db::{Conn, DbError, Param};
 
 use crate::ownership::{text, values_list};
+use crate::state::MAX_PARAMETERS;
 
 mod identity;
 mod partitions;
@@ -54,25 +55,30 @@ pub async fn server_version(conn: &mut Conn) -> Result<Version, DbError> {
 /// `pg_namespace` is readable by every role, so a schema this role cannot
 /// enter is still present: absent is never how an unreadable one reads.
 pub async fn absent_schemas(conn: &mut Conn, schemas: &[String]) -> Result<Vec<String>, DbError> {
-    if schemas.is_empty() {
-        return Ok(Vec::new());
+    let mut absent = Vec::new();
+    for (sql, names) in absent_schema_lookups(schemas) {
+        let params: Vec<Param<'_>> = names.iter().map(|s| Param::Str(s.as_str())).collect();
+        for row in conn.query_with(&sql, &params).await? {
+            absent.push(text(&row, "schema_name")?);
+        }
     }
-    let sql = format!(
-        "WITH wanted(schema_name) AS (VALUES {})
+    absent.sort();
+    Ok(absent)
+}
+
+/// The statements that ask about `schemas`, each with the names it binds: as
+/// many as the protocol's parameter limit needs, and none for no name.
+fn absent_schema_lookups(schemas: &[String]) -> impl Iterator<Item = (String, &[String])> {
+    schemas.chunks(MAX_PARAMETERS).map(|names| {
+        let sql = format!(
+            "WITH wanted(schema_name) AS (VALUES {})
 SELECT w.schema_name FROM wanted w
  WHERE NOT EXISTS (SELECT 1 FROM pg_catalog.pg_namespace n
                     WHERE n.nspname OPERATOR(pg_catalog.=) w.schema_name)",
-        values_list(schemas.len(), 1)
-    );
-    let params: Vec<Param<'_>> = schemas.iter().map(|s| Param::Str(s.as_str())).collect();
-    let mut absent = conn
-        .query_with(&sql, &params)
-        .await?
-        .iter()
-        .map(|row| text(row, "schema_name"))
-        .collect::<Result<Vec<_>, _>>()?;
-    absent.sort();
-    Ok(absent)
+            values_list(names.len(), 1)
+        );
+        (sql, names)
+    })
 }
 
 /// The role the connection runs as, for a report to show.
@@ -84,4 +90,38 @@ pub async fn account(conn: &mut Conn) -> Result<String, DbError> {
         .first()
         .ok_or_else(|| DbError::BadRow("the account question returned no row".into()))?;
     text(row, "account")
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn a_schema_lookup_past_the_parameter_limit_is_asked_in_several_statements() {
+        let schemas: Vec<String> = (0..=MAX_PARAMETERS).map(|i| format!("s{i}")).collect();
+        let lookups: Vec<_> = absent_schema_lookups(&schemas).collect();
+        assert_eq!(
+            lookups
+                .iter()
+                .map(|(_, names)| names.len())
+                .collect::<Vec<_>>(),
+            [MAX_PARAMETERS, 1]
+        );
+        // Each statement numbers its own parameters, and no name is lost.
+        assert!(
+            lookups[0].0.contains("($65535::text))"),
+            "the first ends there"
+        );
+        assert!(
+            lookups[1].0.contains("(VALUES ($1::text))"),
+            "{}",
+            lookups[1].0
+        );
+        assert_eq!(
+            lookups.iter().flat_map(|(_, n)| n.iter()).count(),
+            schemas.len()
+        );
+        assert!(lookups.iter().flat_map(|(_, n)| n.iter()).eq(&schemas));
+        assert_eq!(absent_schema_lookups(&[]).count(), 0);
+    }
 }
