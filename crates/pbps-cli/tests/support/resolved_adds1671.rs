@@ -754,3 +754,77 @@ fn a_resolved_parent_exclusion_leaves_rebuilds_and_takes_as_the_engine_does_on_1
     standing(&p, &[("ev_1_diff", ""), ("ev_1_gone", "ev_x")]);
     p.in_sync();
 }
+
+/// A standing tree whose partition holds owns under the engine's own names for them,
+/// `ev_1_n_idx` and `ev_1_expr_idx`, which no copy of the parent's takes (#3108 review,
+/// DEC-3108.1).
+const DEFAULT_NAMED: &str = "CREATE SCHEMA app; \
+    CREATE TABLE app.ev (k integer NOT NULL, m integer, n integer) PARTITION BY RANGE (k); \
+    CREATE TABLE app.ev_1 PARTITION OF app.ev FOR VALUES FROM (0) TO (10); \
+    CREATE INDEX ON app.ev_1 (n); \
+    CREATE INDEX ev_k ON app.ev (k); \
+    CREATE INDEX ON app.ev_1 ((m + 0)); \
+    INSERT INTO app.ev VALUES (1, 1, 1)";
+
+/// A resolver's bootstrap forms the declarations from nothing, every partition after its
+/// parent's copies (#3108 review, DEC-3108.1). The parent's new index on `m` sends the own over
+/// `m + 0` to a resolver (DEC-1671.3), which builds that bootstrap. Over a standing tree whose
+/// owns hold the engine's names for them, which no copy takes, the plan resolves, applies,
+/// keeps both owns and gives the copy its first name. Negative: an own under the name the
+/// copy of the parent's standing index takes from nothing, `ev_1_k_idx`, which stands because
+/// the own was built first and the copy took `ev_1_k_idx1`, is refused by name: the scratch
+/// builds it after the copy.
+#[test]
+#[ignore = "needs PostgreSQL 18 and 16 and a Docker daemon; set PBPS_TEST_PG_DB, PBPS_TEST_PG_OLD_DB and their scratch images"]
+fn a_resolvers_bootstrap_plans_a_standing_own_no_copy_takes_the_name_of() {
+    engines(|server, image| {
+        let p = Project::new(server, "copies-bootstrap-3108", DEFAULT_NAMED);
+        let held = oids(&p, &["ev_1_n_idx", "ev_1_expr_idx", "ev_1_k_idx"]);
+        parent_gains(&p, "indexes", "  ev_m:\n    columns: [m]\n");
+        p.select(Resolver::Docker(image));
+        let (plan, said) = p.plan("kept", &[]);
+        let saved = saved(&plan);
+        assert!(
+            matches!(
+                saved.analysis,
+                pbps_model::resolver::PlanAnalysis::Resolved(_)
+            ),
+            "{said}"
+        );
+        assert_eq!(drops(&saved), Vec::<String>::new(), "{said}");
+        succeeds(p.apply(&plan, &[]));
+        unchanged(&p, &held);
+        standing(
+            &p,
+            &[
+                ("ev_1_n_idx", ""),
+                ("ev_1_expr_idx", ""),
+                ("ev_1_k_idx", "ev_k"),
+                ("ev_1_m_idx", "ev_m"),
+            ],
+        );
+        p.in_sync();
+
+        // Negative: an own under the name its copy takes from nothing.
+        let taken = DEFAULT_NAMED.replace(
+            "CREATE INDEX ON app.ev_1 (n); ",
+            "CREATE INDEX ev_1_k_idx ON app.ev_1 (n); ",
+        );
+        let p = Project::new(server, "copies-bootstrap-3108-taken", &taken);
+        assert_eq!(p.parent_of("ev_1_k_idx1"), "app.ev_k");
+        assert_eq!(p.parent_of("ev_1_k_idx"), "");
+        parent_gains(&p, "indexes", "  ev_m:\n    columns: [m]\n");
+        p.select(Resolver::Docker(image));
+        succeeds(p.d.run(&["plan"]));
+        p.d.commit();
+        let out = p.run(&["plan", "--env", "prod"]);
+        let said = format!("{}{}", stdout(&out), stderr(&out));
+        assert_ne!(code(&out), 0, "{said}");
+        assert!(
+            said.contains("bootstrap cannot be formed")
+                && said.contains("index `ev_1_k_idx` on `app.ev_1` is built after")
+                && said.contains("the copy of `app.ev`'s index `ev_k` on `app.ev_1`"),
+            "{said}"
+        );
+    });
+}

@@ -50,6 +50,21 @@ pub enum DiffError {
         name: pbps_model::ObjectLocalName,
         reason: String,
     },
+    /// A partition's own index, key or exclusion constraint the plan builds
+    /// after the engine's copies of a parent's, where that cannot stand
+    /// (DEC-3108.1).
+    #[error(
+        "{what} `{}` on `{}` is built after partitions' copies of their parents' indexes, \
+         keys and exclusion constraints: {reason} (DEC-3108.1)",
+        .name.shown(),
+        .table.shown()
+    )]
+    OwnBuiltAfterCopies {
+        table: TableName,
+        name: pbps_model::ObjectLocalName,
+        what: &'static str,
+        reason: String,
+    },
     #[error("check `{}` on `{}`: {reason} (DEC-3272.1)", .name.shown(), .table.shown())]
     CheckRefused {
         table: TableName,

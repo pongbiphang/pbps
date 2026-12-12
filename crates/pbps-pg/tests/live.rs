@@ -39579,3 +39579,191 @@ async fn catalog_prose_live_readers_keep_raw_names_and_draft_only_line_comments(
     assert_eq!(data[0].try_get::<&str>("n").unwrap(), Some("7"));
     assert_eq!(ledger[0].try_get::<&str>("n").unwrap(), Some("0"));
 }
+
+/// The names PostgreSQL gives its copies of a parent's indexes, keys and exclusion on a
+/// partition, created or attached, are each one `partition_copy_names` gives for its own copy and for
+/// no other (DEC-3108.1), on 16 and 18: column, expression, repeated, `INCLUDE` and long
+/// names, `float(p)` on each side of 24, a retry where two copies would share a name, a
+/// 55-byte leaf and a leaf of two-byte characters, both cut to 63 bytes. The exclusion on 18 alone, where a parent may hold one.
+#[tokio::test]
+#[ignore = "needs live PostgreSQL 16 and 18; set PBPS_TEST_PG_DB and PBPS_TEST_PG_OLD_DB"]
+async fn a_partitions_copies_take_the_names_the_dialect_answers_for() {
+    use pbps_dialect::PartitionCopy;
+    use pbps_model::{ExclusionConstraint, ExclusionKey, Index, IndexColumn, IndexKey};
+    use pbps_model::{OperatorRef, UniqueConstraint};
+    let c50 = "c".repeat(50);
+    let index = |keys: &[&str], include: &[&str], unique: bool| Index {
+        columns: keys
+            .iter()
+            .map(|k| match k.strip_prefix('=') {
+                Some(text) => IndexColumn {
+                    key: IndexKey::Expression(text.into()),
+                    ..IndexColumn::column("x")
+                },
+                None => IndexColumn::column(*k),
+            })
+            .collect(),
+        include: include.iter().map(|&c| c.into()).collect(),
+        unique,
+        filter: None,
+        method: Default::default(),
+        storage_parameters: Default::default(),
+        filegroup: None,
+    };
+    let unique = UniqueConstraint {
+        columns: vec!["k".into(), "w".into()],
+        storage_parameters: Default::default(),
+        filegroup: None,
+    };
+    let exclusion = ExclusionConstraint {
+        method: Default::default(),
+        keys: ["k", "v"]
+            .iter()
+            .map(|&c| ExclusionKey {
+                key: IndexColumn::column(c),
+                operator: OperatorRef::symbol("=").unwrap(),
+            })
+            .collect(),
+        include: Vec::new(),
+        filter: None,
+        storage_parameters: Default::default(),
+        timing: Default::default(),
+    };
+    // The parent's, by name: its statement, and its model.
+    let indexes = [
+        ("ev_a", "(v)", index(&["v"], &[], false)),
+        ("ev_a2", "(v)", index(&["v"], &[], false)),
+        ("ev_b", "(lower(w))", index(&["=lower(w)"], &[], false)),
+        (
+            "ev_c",
+            "((v + 1), w)",
+            index(&["=(v + 1)", "w"], &[], false),
+        ),
+        ("ev_d", "(v, v)", index(&["v", "v"], &[], false)),
+        (
+            "ev_e",
+            "(w) INCLUDE (note)",
+            index(&["w"], &["note"], false),
+        ),
+        (
+            "ev_f",
+            "(CAST(w AS varchar))",
+            index(&["=CAST(w AS varchar)"], &[], false),
+        ),
+        (
+            "ev_g",
+            "(((v + 1)::text))",
+            index(&["=((v + 1)::text)"], &[], false),
+        ),
+        (
+            "ev_h",
+            "(note, lower(w), lower(note))",
+            index(&["note", "=lower(w)", "=lower(note)"], &[], false),
+        ),
+        ("ev_i", "(k, v)", index(&["k", "v"], &[], true)),
+        // `float(p)` is `float4` up to 24 and `float8` past it.
+        (
+            "ev_j",
+            "(((v + 1)::float(24)))",
+            index(&["=((v + 1)::float(24))"], &[], false),
+        ),
+        (
+            "ev_k",
+            "(((v + 1)::float(25)))",
+            index(&["=((v + 1)::float(25))"], &[], false),
+        ),
+    ];
+    let mut copies: Vec<(&str, PartitionCopy<'_>)> = indexes
+        .iter()
+        .map(|(name, _, i)| (*name, PartitionCopy::Index(i)))
+        .collect();
+    let long = index(&[&c50, "k"], &[], false);
+    copies.push(("ev_l", PartitionCopy::Index(&long)));
+    copies.push(("ev_u", PartitionCopy::Unique(&unique)));
+    copies.push(("ev_p", PartitionCopy::PrimaryKey));
+    let old = std::env::var("PBPS_TEST_PG_OLD_DB").expect("the PostgreSQL 16 fixture");
+    for (version, url) in [("18", conn_str()), ("16", old)] {
+        let mut conn = Conn::connect(Driver::Postgres, &url)
+            .await
+            .expect("connect to the live server");
+        let s = format!("copies3108_{}", std::process::id());
+        let (leaf_long, wide) = ("l".repeat(55), "é".repeat(31));
+        let mut sql = format!(
+            "DROP SCHEMA IF EXISTS {s} CASCADE; CREATE SCHEMA {s};
+             CREATE TABLE {s}.ev (k int NOT NULL, v int, w text, note text NOT NULL, {c50} int)
+               PARTITION BY RANGE (k);
+             CREATE INDEX ev_l ON {s}.ev ({c50}, k);
+             ALTER TABLE {s}.ev ADD CONSTRAINT ev_u UNIQUE (k, w);
+             ALTER TABLE {s}.ev ADD CONSTRAINT ev_p PRIMARY KEY (k, note);"
+        );
+        for (name, definition, i) in &indexes {
+            let unique = if i.unique { "UNIQUE " } else { "" };
+            sql.push_str(&format!(
+                "CREATE {unique}INDEX {name} ON {s}.ev {definition};"
+            ));
+        }
+        if version == "18" {
+            sql.push_str(&format!(
+                "ALTER TABLE {s}.ev ADD CONSTRAINT ev_x EXCLUDE USING btree (k WITH =, v WITH =);"
+            ));
+        }
+        sql.push_str(&format!(
+            "CREATE TABLE {s}.ev_2 PARTITION OF {s}.ev FOR VALUES FROM (0) TO (10);
+             CREATE TABLE {s}.{leaf_long} PARTITION OF {s}.ev FOR VALUES FROM (10) TO (20);
+             CREATE TABLE {s}.\"{wide}\" (LIKE {s}.ev);
+             ALTER TABLE {s}.ev ATTACH PARTITION {s}.\"{wide}\" FOR VALUES FROM (20) TO (30);"
+        ));
+        conn.execute(&sql)
+            .await
+            .unwrap_or_else(|e| panic!("{version}: the tree: {e}"));
+        let mut copies = copies.clone();
+        if version == "18" {
+            copies.push(("ev_x", PartitionCopy::Exclusion(&exclusion)));
+        }
+        let rows = conn
+            .query(&format!(
+                "SELECT p.relname AS parent, c.relname AS copy, t.relname AS leaf
+                 FROM pg_inherits i
+                 JOIN pg_class c ON c.oid = i.inhrelid
+                 JOIN pg_class p ON p.oid = i.inhparent
+                 JOIN pg_index x ON x.indexrelid = c.oid
+                 JOIN pg_class t ON t.oid = x.indrelid
+                 WHERE p.relnamespace = '{s}'::regnamespace AND p.relkind = 'I'"
+            ))
+            .await
+            .expect("the copies");
+        let mut seen = std::collections::BTreeMap::<String, usize>::new();
+        for row in &rows {
+            let text = |c: &str| row.try_get::<&str>(c).unwrap().unwrap().to_owned();
+            let (parent, copy, leaf) = (text("parent"), text("copy"), text("leaf"));
+            let leaf = TableName::new(&s, &leaf);
+            *seen.entry(leaf.name.clone()).or_default() += 1;
+            for (name, answered) in &copies {
+                let same = *name == parent
+                    || [*name, parent.as_str()] == ["ev_a", "ev_a2"]
+                    || [*name, parent.as_str()] == ["ev_a2", "ev_a"];
+                let pg = Postgres::new();
+                let named = pg.partition_copy_retry(&copy).is_some_and(|(stem, r)| {
+                    pg.partition_copy_names(&leaf, answered, &[(stem, [r].into())].into())
+                        == [copy.as_str()]
+                });
+                assert_eq!(
+                    named, same,
+                    "{version}: `{copy}`, the copy of `{parent}` on `{}`, asked as `{name}`'s",
+                    leaf.name
+                );
+            }
+        }
+        // Every copy on each leaf was read: the attached one too.
+        for leaf in ["ev_2", leaf_long.as_str(), wide.as_str()] {
+            assert_eq!(
+                seen.get(leaf),
+                Some(&copies.len()),
+                "{version}: {leaf}: {seen:?}"
+            );
+        }
+        conn.execute(&format!("DROP SCHEMA {s} CASCADE"))
+            .await
+            .expect("drop");
+    }
+}

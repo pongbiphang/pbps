@@ -77,6 +77,16 @@ use pbps_model::{
     RoutineArg, Schema, SessionZone, Strategy, Table, TableName,
 };
 
+/// A parent's index, key or exclusion constraint, of which the engine builds a
+/// copy on each of its partitions (DEC-3108.1).
+#[derive(Debug, Clone, Copy)]
+pub enum PartitionCopy<'a> {
+    PrimaryKey,
+    Unique(&'a pbps_model::UniqueConstraint),
+    Index(&'a pbps_model::Index),
+    Exclusion(&'a pbps_model::ExclusionConstraint),
+}
+
 /// What a dialect refuses, in a sentence that names the object it refused.
 ///
 /// Message fields contain prose whose artifact-controlled operands have already
@@ -3437,6 +3447,29 @@ pub trait Dialect {
     /// coexists with it.
     fn keys_claim_index_name(&self) -> bool {
         true
+    }
+
+    /// The stem and retry a copy's name `name` would be: retry 0 for the name a
+    /// copy tries first, `n` for its `n`th, where that is taken; none for a
+    /// name no copy takes. Which one a copy takes depends on every name its
+    /// schema holds, so a caller asks [`Dialect::partition_copy_names`] of the
+    /// names its schema's would be. The default, none, is right for an engine
+    /// that copies nothing onto a partition.
+    fn partition_copy_retry<'n>(&self, _name: &'n str) -> Option<(&'n str, usize)> {
+        None
+    }
+
+    /// Of `asked`, the retries of each stem [`Dialect::partition_copy_retry`]
+    /// reads a schema's names as, the names this engine's copy of `copy` on the
+    /// partition `leaf` takes at one of them (DEC-3108.1): no other name, so
+    /// its cost follows the names asked of it, never every retry of the schema.
+    fn partition_copy_names(
+        &self,
+        _leaf: &TableName,
+        _copy: &PartitionCopy<'_>,
+        _asked: &BTreeMap<&str, BTreeSet<usize>>,
+    ) -> Vec<String> {
+        Vec::new()
     }
 
     /// The names this engine gives `table`'s constraints itself, which no

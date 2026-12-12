@@ -98,7 +98,6 @@ use dependents::refuse_unjoinable_foreign_keys;
 use dependents::split_tightenings_from_retypes;
 pub use error::DiffError;
 use exclusions::Released;
-pub use exclusions::adopts_exclusion;
 use exclusions::asked_tables;
 use exclusions::column_hazards;
 use exclusions::diff_exclusions;
@@ -130,8 +129,8 @@ use partitions::detach::detached_names;
 use partitions::detach::parent_shape_changes;
 use partitions::refusals::parent_column;
 pub(crate) use partitions::refusals::refuse_own_parts;
-use partitions::refusals::refuse_own_parts_of_dropped_columns;
 use partitions::refusals::refuse_partition_changes;
+use partitions::refusals::{refuse_own_parts_of_dropped_columns, refuse_owns_after_copies};
 pub use partitions::rehearsal::{AdditionQuestion, Question, Questions, candidates, questions};
 use partitions::rehearsal::{leave_to_engine, record_additions, say_skipped};
 pub use restoration::restoration_comparison;
@@ -226,6 +225,7 @@ pub fn bootstrap(
         // From nothing, no module stands to be rebuilt, so the only difference
         // from `diff` is that the plan is not observed.
         Rebinding::Evidence,
+        Purpose::Scratch,
         Screen::Text,
         None,
     )
@@ -259,6 +259,7 @@ pub fn diff_rebuilding(
         hints,
         also,
         Rebinding::Candidates,
+        Purpose::Deployment,
         Screen::Text,
         None,
     )
@@ -274,6 +275,20 @@ pub(crate) enum Rebinding {
     /// A candidate is a reason to resolve, not proof that a rebuild is
     /// needed (ADR-0016 §1, DEC-1515.1), so the differ adds none of its own.
     Evidence,
+}
+
+/// What a plan is built for, where that changes what is asked of it. Said by the
+/// caller and never read from [`Rebinding`]: the resolver's own deployment plans
+/// take its evidence too (DEC-3108.1).
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub(crate) enum Purpose {
+    /// A plan that is applied, or that a plan that is applied is made from: every
+    /// plan but [`bootstrap`]'s.
+    Deployment,
+    /// [`bootstrap`]'s: a resolver's scratch builds it from nothing for what its
+    /// modules bind, and reads no key back, so no foreign key's binding to a
+    /// partition's copy is asked of it.
+    Scratch,
 }
 
 /// Who judges a standing SQL Server computed column against the plan's
@@ -313,6 +328,7 @@ pub fn diff_read_back(
         hints,
         also,
         Rebinding::Candidates,
+        Purpose::Deployment,
         screen,
         Some(read_back),
     )
@@ -334,6 +350,7 @@ pub fn diff_connected(
         hints,
         also,
         Rebinding::Candidates,
+        Purpose::Deployment,
         Screen::Catalog,
         None,
     )
@@ -347,11 +364,12 @@ pub(crate) fn rebuilding_by(
     hints: &Hints,
     also: &BTreeSet<ModuleId>,
     rebinding: Rebinding,
+    purpose: Purpose,
     screen: Screen,
     read_back: Option<&Schema>,
 ) -> Result<crate::order::DiffPlan, Vec<DiffError>> {
     let mut d = diff_partial_rebuilding(
-        base, declared, dialect, hints, also, rebinding, screen, read_back,
+        base, declared, dialect, hints, also, rebinding, purpose, screen, read_back,
     );
     // Only an extended input takes the general route, and only then can an
     // annotation edge discharge a refusal that a module-only plan keeps: a
@@ -488,6 +506,7 @@ pub fn diff_partial(
         hints,
         &BTreeSet::new(),
         Rebinding::Candidates,
+        Purpose::Deployment,
         Screen::Text,
         None,
     )
@@ -503,6 +522,7 @@ pub(crate) fn diff_partial_rebuilding(
     hints: &Hints,
     also: &BTreeSet<ModuleId>,
     rebinding: Rebinding,
+    purpose: Purpose,
     screen: Screen,
     read_back: Option<&Schema>,
 ) -> Diffed {
@@ -647,6 +667,7 @@ pub(crate) fn diff_partial_rebuilding(
         hints,
         also,
         rebinding,
+        purpose,
         screen,
         read_back,
         &mut changes,
@@ -772,6 +793,7 @@ pub(crate) fn diff_partial_rebuilding(
     // After every pass that drops a partition's own index or exclusion: the
     // drop that releases one is looked for in the whole list.
     refuse_own_parts_of_dropped_columns(base, declared, dialect, &changes, &mut errs);
+    refuse_owns_after_copies(declared, dialect, &changes, purpose, &mut errs);
     // After every pass that states a parent's addition.
     record_additions(given, dialect, &answered, &mut changes);
     // After every pass that drops a table, an index or an exclusion constraint: a

@@ -1959,29 +1959,6 @@ impl Dialect for Postgres {
                 });
             }
         }
-        // An own exclusion the engine would take for one of its parent's, which it does
-        // on `ATTACH` and when the parent's is added after it, and which then goes with the
-        // parent's (measured on 18, DEC-2448.7). The shape decides, never the name, the
-        // timing or the parameters, which `adopts_exclusion` leaves out as the engine does.
-        for (name, x) in &partition.exclude {
-            if let Some((parents, _)) = parent
-                .exclude
-                .iter()
-                .find(|(_, p)| pbps_diff::adopts_exclusion(p, x))
-            {
-                found.push(DialectError::Invalid {
-                    dialect: crate::types::DIALECT,
-                    message: format!(
-                        "exclusion constraint `{name}` is its parent's `{parents}` again in \
-                         method, keys, operators, `include` and `where`, which the partition \
-                         already has as a clone and which the engine takes it for; declare it \
-                         on the parent only, or make it differ",
-                        name = name.shown(),
-                        parents = parents.shown(),
-                    ),
-                });
-            }
-        }
         // Its own default and NOT NULL, each an override of one of the
         // parent's columns (#1578). One equal to the parent's is not an
         // override, and would be planned against a read-back that has none.
@@ -3114,6 +3091,19 @@ impl Dialect for Postgres {
         true
     }
 
+    fn partition_copy_retry<'n>(&self, name: &'n str) -> Option<(&'n str, usize)> {
+        partition_index::copy_retry(name)
+    }
+
+    fn partition_copy_names(
+        &self,
+        leaf: &TableName,
+        copy: &pbps_dialect::PartitionCopy<'_>,
+        asked: &BTreeMap<&str, BTreeSet<usize>>,
+    ) -> Vec<String> {
+        partition_index::copy_names(leaf, copy, asked)
+    }
+
     fn preflight_with(
         &self,
         names: &pbps_model::plan_names::PlanNames<'_>,
@@ -3811,17 +3801,16 @@ mod tests {
         ));
     }
 
-    /// A partition's own exclusion is held to the parent's columns, and the engine takes one
-    /// for its parent's clone when the partition is attached or the parent's is added after it,
-    /// which then goes with the parent's (measured on 18.6, DEC-2448.7). So one equal to the
-    /// parent's in method, keys, operators, `INCLUDE` and predicate is refused whatever its name,
-    /// timing and parameters; one that differs in key order, `INCLUDE` or predicate is accepted,
-    /// and the parent's own name and a column the parent lacks are refused.
+    /// A partition's own exclusion is held to the parent's columns. One equal to the parent's in
+    /// method, keys, operators, `INCLUDE` and predicate is accepted, whatever its name, timing
+    /// and parameters: a plan builds it after the parent's, where the engine keeps it apart
+    /// (measured on 18.6, DEC-3108.1, which amends DEC-2448.7). The foreign-key twin stays
+    /// refused (#1632). A column the parent lacks is refused.
     #[test]
-    fn a_partitions_own_exclusion_equal_to_its_parents_is_refused_and_one_that_differs_is_not() {
+    fn a_partitions_own_exclusion_equal_to_its_parents_is_accepted_and_a_foreign_key_twin_is_not() {
         use pbps_model::{
-            ExclusionConstraint, ExclusionKey, ExclusionTiming, IndexColumn, OperatorRef,
-            PartitionBound, PartitionOf,
+            ExclusionConstraint, ExclusionKey, ExclusionTiming, ForeignKey, IndexColumn,
+            OperatorRef, PartitionBound, PartitionOf,
         };
         let key = |column: &str| ExclusionKey {
             key: IndexColumn::column(column),
@@ -3835,10 +3824,18 @@ mod tests {
             storage_parameters: Default::default(),
             timing: ExclusionTiming::Immediate,
         };
+        let fk = ForeignKey {
+            columns: vec!["v".into()],
+            references_table: "app.r".parse().unwrap(),
+            references_columns: vec!["id".into()],
+            on_delete: Default::default(),
+            on_update: Default::default(),
+        };
         let mut parent = partitioned(&["id", "v"], &["id"]);
         parent
             .exclude
             .insert("slot".into(), exclusion(&["id", "v"]));
+        parent.foreign_keys.insert("to_r".into(), fk.clone());
         let leaf = |name: &str, own: ExclusionConstraint| Table {
             partition_of: Some(PartitionOf {
                 parent: "app.t".parse().unwrap(),
@@ -3856,22 +3853,23 @@ mod tests {
                 .map(ToString::to_string)
                 .collect()
         };
-        // Equal in shape: refused, with another name, another timing, other parameters.
+        // Equal in shape: accepted, as is one with another timing and other parameters.
         let mut twin = exclusion(&["id", "v"]);
-        assert!(
-            found(&leaf("twin", twin.clone()))
-                .iter()
-                .any(|m| m.contains("is its parent's `slot` again")),
-            "{:?}",
-            found(&leaf("twin", twin.clone()))
-        );
+        let said = found(&leaf("twin", twin.clone()));
+        assert!(said.is_empty(), "{said:?}");
         twin.timing = ExclusionTiming::DeferrableDeferred;
         twin.storage_parameters
             .insert("fillfactor".into(), "70".into());
+        let said = found(&leaf("twin", twin));
+        assert!(said.is_empty(), "{said:?}");
+        // Negative: the foreign-key twin beside it is still refused (#1632).
+        let mut with_key = leaf("twin", exclusion(&["id", "v"]));
+        with_key.foreign_keys.insert("own_to_r".into(), fk);
+        let said = found(&with_key);
         assert!(
-            found(&leaf("twin", twin))
-                .iter()
-                .any(|m| m.contains("is its parent's `slot` again"))
+            said.iter()
+                .any(|m| m.contains("is its parent's `to_r` again")),
+            "{said:?}"
         );
         // Another key order, an `INCLUDE`, a predicate: its own, and accepted.
         let mut included = exclusion(&["id", "v"]);

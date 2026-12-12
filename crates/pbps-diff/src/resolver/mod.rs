@@ -106,6 +106,7 @@ pub fn ordinary(
         hints,
         &BTreeSet::new(),
         crate::schema_diff::Rebinding::Evidence,
+        crate::schema_diff::Purpose::Deployment,
         crate::schema_diff::Screen::Text,
         None,
     )
@@ -420,6 +421,7 @@ fn prepare(
         hints,
         &modules,
         crate::schema_diff::Rebinding::Evidence,
+        crate::schema_diff::Purpose::Deployment,
         crate::schema_diff::Screen::Text,
         None,
     )

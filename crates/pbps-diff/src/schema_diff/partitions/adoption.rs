@@ -240,28 +240,50 @@ pub(super) fn standing<'a, P>(
 /// is bound to is not in the model, so each is taken as referenced.
 pub(super) fn referencing_key<'a>(
     declared: &'a Schema,
-    partition: &TableName,
+    partition: &'a TableName,
     own: &Index,
 ) -> Option<(&'a TableName, &'a pbps_model::ObjectLocalName)> {
     if !own.unique || own.filter.is_some() {
         return None;
     }
-    // In any order: a key names the index's columns as it likes. The counts
-    // must agree too: the engine binds a key only to an index with as many
-    // keys, and refuses a key that names a column twice, so `(a)` is never
-    // bound to `(a, a)` (measured on 18.7, draft round 2).
-    let keys = own.column_keys()?;
-    let columns: BTreeSet<&ColumnName> = keys.iter().collect();
-    declared.tables.iter().find_map(|(table, t)| {
+    referencing_columns(declared, partition, &own.column_keys()?).next()
+}
+
+/// The foreign keys the declarations hold that reference `partition` over the
+/// columns `keys`, which a unique index, key or primary key over them may be
+/// bound to ([`referencing_key`]).
+fn referencing_columns<'a>(
+    declared: &'a Schema,
+    partition: &'a TableName,
+    keys: &[ColumnName],
+) -> impl Iterator<Item = (&'a TableName, &'a pbps_model::ObjectLocalName)> {
+    declared.tables.iter().flat_map(move |(table, t)| {
+        #[cfg(test)]
+        TABLES_READ_FOR_KEYS.with(|n| n.set(n.get() + 1));
         t.foreign_keys
             .iter()
-            .find(|(_, key)| {
+            .filter(move |(_, key)| {
                 key.references_table == *partition
-                    && key.references_columns.len() == keys.len()
-                    && key.references_columns.iter().collect::<BTreeSet<_>>() == columns
+                    && same_key_columns(&key.references_columns, keys)
             })
-            .map(|(name, _)| (table, name))
+            .map(move |(name, _)| (table, name))
     })
+}
+
+#[cfg(test)]
+thread_local! {
+    /// How many declared tables this thread has read for the keys referencing a partition.
+    pub(in super::super) static TABLES_READ_FOR_KEYS: std::cell::Cell<usize> =
+        const { std::cell::Cell::new(0) };
+}
+
+/// Whether a key over `a` may be bound to an index over `b`. In any order: a
+/// key names the index's columns as it likes. The counts must agree too: the
+/// engine binds a key only to an index with as many keys, and refuses a key
+/// that names a column twice, so `(a)` is never bound to `(a, a)` (measured on
+/// 18.7, draft round 2).
+pub(super) fn same_key_columns(a: &[ColumnName], b: &[ColumnName]) -> bool {
+    a.len() == b.len() && a.iter().collect::<BTreeSet<_>>() == b.iter().collect()
 }
 
 /// Every standing partition's own index that a parent's new index might take,

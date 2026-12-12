@@ -10293,6 +10293,10 @@ before it.*
 
 *The open item is closed by [DEC-2990.1](#dec-2990-1).*
 
+*Superseded in part by [DEC-3108.1](#dec-3108-1): a declared own exclusion
+equal to its parent's is accepted, and one the plan adds is built after the
+parent's.*
+
 <a id="dec-2961-1"></a>
 
 **DEC-2961.1. An expression key's operator class decides adoption, as a column key's does (#2961).**
@@ -10498,6 +10502,10 @@ the add after it, which of the parent's may take the index.*
 
 *Amended by [DEC-3100.1](#dec-3100-1): a parent's primary key and unique
 constraint over the same columns contest the attached table's keys over them.*
+
+*Superseded in part by [DEC-3108.1](#dec-3108-1): of the "still refused"
+cases, an own index of a created partition, an own exclusion the plan adds and
+a declared own exclusion equal to its parent's are planned.*
 
 <a id="dec-1671-2"></a>
 
@@ -11475,3 +11483,276 @@ fails the schema-path run with the trap's error; the pinned-path run passes
 either way, since that path reaches nothing.
 
 Formats: none.
+
+<a id="dec-3108-1"></a>
+
+**DEC-3108.1. A partition's own index or exclusion that its parent's might take
+is built after the parent's, and may be declared equal to it (#3108, #2992).**
+
+**Context.** DEC-1671.1 kept three refusals where nothing could be moved out of
+the way: an own index of a partition the plan creates, which the creation built
+before a parent's new index; an own exclusion the plan adds, which a parent's
+new exclusion would take; and, at load, any declared own exclusion equal to its
+parent's (DEC-2448.7), because the declaration "cannot say a state the engine
+only reaches by order".
+
+**Measured** (raw statements, `~/t3108/raw.sql` and `~/t3108/raw_x.sql`; the
+index on 16.15 and 18.6, the exclusion on 18.6):
+
+| Order | Result |
+|---|---|
+| The partition's own first, then the parent's | The own becomes the parent's clone (an exclusion `conislocal f`, `coninhcount 1`), and the parent's drop removes it. |
+| The parent's first, then the own | The clone is built under the engine's name (`<leaf>_<keys>_idx`, `<leaf>_<keys>_excl`), and the own stays the partition's (`conislocal t`, `coninhcount 0`, no parent). |
+
+So a plan reaches the state whenever it builds the parent's first, and the
+declaration may say it. The maintainer chose on 2026-12-10 to lift all three in
+one change (option X1).
+
+**The rule.**
+- **Index.** A created partition's own index that one of its parent's declared
+  indexes `may_adopt`s is split out of the `CreateTable` into an `AddIndex` of
+  its own, as its exclusions already are (DEC-2448.3).
+  `before_its_partitions_indexes` already puts the parent's `AddIndex` ahead of
+  it. Only those are split: every other own index stays in the creation, which a
+  plan shows as one step. Where the parent's index stands already, the clone is
+  built with the partition and the own after it, which changes nothing. A
+  resolver's reconstruction of the declared namespace, whose bootstrap now
+  carries such an `AddIndex` too, builds it as a step of its own, as it builds a
+  new table's exclusion; it refused every `AddIndex` that was not a generated
+  part, and so refused every resolved plan over such a declaration (found by
+  `adds1671`, `rehearsal1671` and `resolved_adds1671`).
+- **Exclusion.** The load rule of `validate_partition` and the differ's refusal
+  are removed. A created partition's exclusions are their own `SetExclusion`
+  changes already, and the same pass puts the parent's add ahead of each.
+  `adopts_exclusion`, the engine's exact match, has no caller left and is
+  removed; `adopts` keeps its one caller, the referenced own index below.
+
+**The other paths that meet a declared twin**, measured on 18.6 through `pbps`
+with the twin declared (`~/t3108/m2.sh`), need no change:
+- a parent's new exclusion over a standing twin rebuilds it around the add
+  (DEC-1671.1): drop, the parent's add, add back; the own stays local;
+- an attach of a table holding the twin drops it before the `ATTACH` and adds it
+  after (DEC-1671.1); the engine builds the clone, and the own stays local;
+- a `RebuildPartitionedTable` restores the own on the new leaf before the
+  parent's recipe, which builds the clone under the engine's name and attaches
+  it by name (`ALTER INDEX .. ATTACH PARTITION`, DEC-2448.7); the own stays
+  local;
+- read back, the reader already admits a leaf's local exclusion beside a clone
+  (DEC-2448.7), so `pull`, `validate` and `plan` round-trip.
+
+So #2992's proposal that attach and rebuild refuse the twin by name is not
+needed: both keep it. Every path ends with `verify` clean and an empty re-plan.
+
+**Still refused:** a standing own unique index a foreign key references, that
+the parent's new index `adopts` (DEC-1671.1); the partition-key rules,
+`strategy: online` and a check under a name a partition holds (DEC-1688.1,
+DEC-1689.1, DEC-2448.6). The foreign-key twin stays refused at load (#1632):
+nothing rebuilds a key around an attach or a parent's new key, and this entry
+does not change that rule.
+
+**What building the own after the copy costs** (draft review rounds 1 to 3,
+measured on 16.15 and 18.6 with raw statements). The copies come first on a
+partition the plan creates, whose `CREATE` builds one of each of its parent's
+indexes, keys and exclusions before any own (an own key inline in the `CREATE`
+included); on a table the plan attaches, whose `ATTACH` builds them, and whose
+own the plan adds or adds back (DEC-1671.1) after it; and on a standing
+partition where the plan adds one to the parent: an own the plan builds there,
+the own rebuilt around it (DEC-1671.1) among them, follows the parent's. Two
+rules ask every own so built, and refuse it by name before any statement as
+`DiffError::OwnBuiltAfterCopies`:
+- **The copy-name rule** (round 3). A copy takes the first name free of those
+  `ChooseRelationName(<leaf>, <column part>, <label>)` gives it: the name
+  `makeObjectName` forms, then the label numbered from 1 (`ev_2_v_idx`,
+  `ev_2_v_idx1`), each cut to 63 bytes. An own built after it under that name
+  fails, `relation "ev_2_v_idx" already exists`. So an own is refused when its
+  name is the first name or a numbered one of a copy it is built after
+  (`Dialect::partition_copy_names`, each copy named once). Which copies those are is
+  read from the plan's steps (docs/ORDERING.md), not from the final
+  declaration (draft round 4): an own a created partition's `CREATE` holds is
+  built with it in class 7, so it meets the copies of what the parent holds
+  then, and none of what the plan adds to the parent apart in class 13, whose
+  copy is built later and takes the next name (measured: a new partition with
+  an own `leaf_v_idx` over `w`, then the parent's new index on `v`, whose copy
+  becomes `leaf_v_idx1`). An own built apart is in class 13 too, after the
+  parent's indexes and exclusions and in no fixed order with its keys, so it
+  meets every copy of the parent's on a created or attached partition, and the
+  parent's new ones on a standing one.
+  **The name space is the schema** (draft round 5). A relation's name is one in
+  its schema, and a copy on another partition holds it as one on the own's does:
+  measured on 16.15 and 18.6, `p1` and `p2` created, the parent's new index on
+  `v` builds `p1_v_idx` and `p2_v_idx`, and `p1`'s own `p2_v_idx` built after
+  it fails, `relation "p2_v_idx" already exists`; the same name in another
+  schema is built. So the copies an own is asked against are every copy the
+  plan builds before it in its partition's schema: its own partition's, a
+  sibling's, those on every partition the plan creates or attaches there, and
+  other parents'. They are read once per plan into one set by schema
+  (`PlannedCopies`), each with its class: built with a creation or attach in
+  class 7, or apart in class 13 where the plan adds what it copies. An own built
+  with its creation is asked against the class 7 copies, whose creations and
+  attaches come in no fixed order among themselves; one built apart against all
+  of them. Copies standing before the plan are not in the set (see below).
+  The number stands for a retry on a name another relation holds, which is not
+  predicted. Which retry a copy takes is `ChooseRelationName`'s question over
+  the whole schema: measured on 16.15 and 18.6, a table named `p3_v_idx` makes
+  the copy on a new `p3` `p3_v_idx1`. Since every retry is answered, the
+  relations elsewhere in the schema change which name a copy takes but not the
+  set of names asked. Each copy is named once per plan, and only at the names
+  the owns in its schema ask of it: `Dialect::partition_copy_retry` reads an
+  own's name as a stem and a retry, and none where its stem ends in no copy's
+  label (`own_1`); a copy looks up the retries of its own stem for each width
+  of a retry's number, which alone changes how its name is cut. The names are
+  kept by schema and class, so an own is asked by one lookup, not by naming
+  every copy again (draft round 6: a plan creating N partitions, each with an
+  own, named N² copies; round 7: owns `own_1` to `own_N`, or each a retry of
+  one copy's name, made N² names). Measured: the column part is the parent's index attribute names
+  (`ChooseIndexColumnNames`), `INCLUDE` columns among them, a repeated one
+  numbered (`v_v1`), and an expression's the name `FigureColname` gives the
+  parent's expression (`lower`, `f` for `m.f(w)`, `w` for a cast of `w`, `text`
+  for `(v + 1)::text`, `coalesce`, `case`, and `expr` for an operator):
+  `ev_2_lower_idx`, `ev_2_expr_w_idx`, `ev_2_lower_lower1_idx`,
+  `ev_2_k_w_note_key`, `ev_2_k_v_excl`, `ev_2_pkey`. The label is `idx` for an
+  index, unique or not, `key` for a unique constraint, `excl` for an exclusion
+  and `pkey` for a primary key, whose name has no column part. A primary key's
+  copy exists only where the parent has one, and a partition holds its own only
+  where the parent has none, so an own primary key is never refused by this
+  rule. The model keeps an expression as text, so `FigureColname` is read from
+  its tokens (`partition_index::label`): a function call, a column, a cast, a
+  `COLLATE`, `CASE`, a row and an array as the engine names them, and any other
+  shape as `expr`. The tokens are read from the shared scanner's reading of the
+  text (`Lexicon::header`, `Lexicon::string_literal_spans`), not a second
+  spelling of the engine's lexis (draft round 5): a block comment nests, so a
+  local reader that ended it at its first `*/` read `lower(w) /* a /* b */ c */`
+  as `expr`; `U&"\0077"` is the name `w` it decodes to; a vertical tab
+  separates (on 18; 16 refuses it). Measured on 16.15 and 18.6 for each shape
+  in `a_label_reads_comments_and_literals_as_the_shared_scanner_does`. Of the
+  words read as operators only `AND`, `OR`, `NOT` and `IN` are reserved; the
+  others are operators only after an operand (draft round 6). Measured on 16.15
+  and 18.6: `at`, `between` and `operator` name a column (`at::varchar` and
+  `"at"::varchar` both name the copy `.._at_idx`); `like(..)`, `overlaps(..)`,
+  `app.at(..)`, `app.operator(..)` and `app.between(..)` name a function by
+  their word; `is`, `isnull`, `notnull`, `like`, `ilike`, `similar`,
+  `overlaps` and `collate` name no column (a syntax error). `AT` is an
+  operator only before `TIME ZONE` or `LOCAL`, and `OPERATOR` only as an
+  unqualified `OPERATOR(..)`. A cast's type is named as the catalog names it, with its
+  modifiers left out but the one that picks the type: `float(p)` is `float4` up
+  to a precision of 24 and `float8` past it, `float` alone `float8`. An `ARRAY`
+  or `SETOF` type is named as its element (`int ARRAY` is `int4`). Measured on
+  16.15 and 18.6 over the key word types that take a modifier (`float`,
+  `numeric`, `bit`, `character`, `interval`, `time`, draft round 4); no other
+  modifier changes the name. An own with no name is not asked: the engine names it, and
+  retries past a name a copy holds.
+- **The foreign-key rule.** A key binds to the older of two unique indexes over
+  its columns. Measured: the parent's new unique index `ev_kv (k, v)`, then the
+  own `ev_2_kv`: a key referencing `ev_2 (k, v)` binds to the copy
+  `ev_2_k_v_idx`, whether added in the same plan or a later one; so do copies
+  of a new primary key (`ev_2_pkey`) and unique constraint (`ev_2_v_k_key`, its
+  columns in another order). A partial or expression unique copy is never bound,
+  and the key binds to the own. So an own unique index, key or primary key built
+  after the copy of a unique index (with no predicate and column keys only), key
+  or primary key **this plan adds** to the parent over the same columns, that a
+  key **this plan adds** references, is refused: a new
+  key, or one added again because the plan drops or rebuilds what it was bound
+  to (draft round 5). The keys added are read once per plan, by the partition
+  they reference, so an own reads no declared table for them (draft round 7). A key the plan leaves standing keeps the index it is
+  bound to, a standing unique `(v, k)` beside the parent's new `(k, v)`, which
+  cannot take it (`adopts` compares positions), and an own `(k, v)` the plan
+  adds: nothing binds the key again, so nothing is refused. Nor is a key the
+  plan adds where the partition holds an older unique index, key or primary
+  key over the same columns (with no predicate and column keys only): one
+  standing that the plan neither drops nor builds again, or one its creation
+  builds ahead of a copy built apart (draft round 6). Measured on 18.6: a
+  standing `ev_2` with a unique index, a unique constraint or a primary key
+  over `(s, k)`, then the parent's new unique `(k, s)` and the own `(k, s)`: a
+  new key referencing `ev_2 (k, s)` binds to the standing one; with that
+  standing index partial, or dropped and created again after the parent's, it
+  binds to the copy `ev_2_k_s_idx`. The same columns are the
+  same count and the same set, as a key's are compared, so a parent's unique
+  index over `(k, k)`, which the engine takes, does not back a key to an own's
+  `(k, v)` (draft round 4). Such an own is refused, naming the key and the
+  parent's object. An own primary key with no name is asked too, and named as
+  the engine names it (`Dialect::unnamed_primary_key_name`, `ev_2_pkey`). A key
+  on a copy is not read back: the apply that adds it fails on its read-back,
+  "enforced against a uniqueness on the referenced table that this pull left
+  out" (measured through `pbps`). So the remedy is to leave out the parent's
+  object, and the key binds to the own (applied by the live test), or the key;
+  leaving the own out, or adding the key in a later plan, binds it to the copy
+  all the same. A parent's that stands already is not asked: its copy was older
+  than any own a plan could build there before this entry too, and this entry
+  does not change that binding. An own a created partition's `CREATE` holds is
+  older than what the plan adds to a standing parent, and is asked only where
+  the plan creates the parent too.
+
+**Not asked here: copies standing before the plan.** A copy the engine built in
+an earlier plan, of a parent's index that stands, holds its name in the schema
+as a planned one does. The set above holds only the copies this plan builds:
+a standing copy is not a change of this plan, and the model keeps a
+partition's own and leaves its clones out. Whether another check meets an own
+named as a standing copy is not settled by this entry (found in draft round 5).
+
+**A resolver's bootstrap** (`pbps_diff::bootstrap`, for the resolver's scratch
+and the rehearsal) forms the declarations from nothing, so every partition and
+its parent count as created, and every own as built after its copies. The
+scratch does build them so: a standing tree whose own holds the name its copy
+takes from nothing (the own built first, the copy then numbered) fails there,
+"relation already exists", and is refused by the copy-name rule as an ordinary
+plan from nothing is. A standing own under a name no copy takes plans. The
+foreign-key rule is not asked there: the scratch reads no key back, and a key's
+binding in it is nobody's evidence. `bootstrap` says so by passing
+`Purpose::Scratch`, and every other plan `Purpose::Deployment`. Round 3 read it
+from `Rebinding::Evidence`, which the resolver's own deployment plans
+(`resolver::ordinary`, `resolver::prepare`) pass too, so a resolved `plan`
+skipped the rule (draft round 4).
+
+**Rejected: refusing every name of the copies' form** (round 2). Round 2
+refused an own under any name of the form `<leaf>_<anything>_<label>[n]`,
+since which retry a copy takes is not predicted. It refused names no copy can
+take: a primary key's `<leaf>_pkey` under a parent with none, an index's whose
+column part is no copy's (`ev_2_note_idx` beside the parent's `(v)`), and so
+every standing tree whose own has the engine's own default name, in a
+resolver's bootstrap, whatever the plan changed (draft review round 3). The
+per-copy rule refuses only the names a copy it is built after can take, at the
+cost of reading an expression's label from its text. Round 1 predicted one name
+for each copy and missed the retry; the per-copy rule answers every retry.
+
+The parent alone is asked. A grandparent's index reaches a leaf through the
+sub-partitioned parent's copy and takes the leaf's own as a parent's does
+(measured), but nested partitioning is not held: `check_partitions` refuses the
+declaration and the reader leaves such a tree out, so no plan meets it.
+
+Amends DEC-2448.7 (the declaration rule and the differ's refusal of an own the
+plan adds) and DEC-1671.1 (the three refusals above).
+
+Pinned by `a_partitioned_parents_indexes_change_and_a_partitions_own_is_not_taken`,
+`a_parents_new_exclusion_comes_before_an_own_the_plan_adds_and_rebuilds_a_standing_one`
+(formerly `a_parents_new_exclusion_rebuilds_a_standing_own_and_refuses_one_the_plan_adds`),
+`a_partitions_own_exclusion_equal_to_its_parents_is_accepted_and_a_foreign_key_twin_is_not`,
+`an_own_unique_index_built_after_its_parents_new_unique_copy_that_a_key_references_is_refused`,
+`an_own_built_after_its_parents_copies_under_a_copys_name_is_refused`,
+`an_unnamed_own_primary_key_a_key_references_is_asked_by_the_key_rule`,
+`a_resolvers_bootstrap_refuses_only_an_own_its_copy_takes_the_name_of`,
+`a_resolvers_deployment_plan_asks_the_key_rule_its_bootstrap_does_not`,
+`an_own_built_with_its_partition_meets_only_the_copies_standing_then`,
+`a_parents_repeated_key_column_is_not_taken_for_an_owns_other_column`,
+`an_own_named_as_a_sibling_partitions_copy_in_its_schema_is_refused`,
+`a_foreign_key_the_plan_leaves_standing_does_not_refuse_an_own_built_after_a_copy`,
+`each_planned_copy_is_named_only_at_the_names_owns_ask_of_it`,
+`the_key_rule_reads_no_table_for_each_own`,
+`a_copy_is_named_at_the_names_asked_of_it_alone`,
+`a_label_reads_comments_and_literals_as_the_shared_scanner_does`,
+`an_operator_word_names_a_column_or_function_where_no_operand_comes_before_it`,
+`a_copys_name_is_its_own_copys_and_no_other_copys`,
+`an_expressions_label_is_the_engines`,
+and on 16 and 18 by `support/exclude2448_partitions.rs`:
+`a_created_partitions_own_index_the_parents_new_one_might_take_is_built_after_it`,
+`a_key_on_a_created_partitions_own_index_the_parents_new_one_might_take_is_refused`,
+`a_key_on_an_own_index_built_after_its_parents_new_primary_key_is_refused_and_its_remedy_holds`,
+`a_created_partitions_own_under_its_parents_copys_name_is_refused_before_anything_runs`,
+`an_own_an_attach_builds_after_its_copies_under_a_copys_name_is_refused`,
+`a_partitions_own_exclusion_equal_to_its_parents_plans_applies_and_reads_back_on_18`,
+`a_declared_twin_exclusion_is_kept_through_a_parents_add_an_attach_and_a_rebuild_on_18`
+`a_partitions_own_exclusion_the_parents_would_take_is_declared_and_one_left_out_is_dropped`,
+by `resolved_adds1671.rs`: `a_resolvers_bootstrap_plans_a_standing_own_no_copy_takes_the_name_of`,
+and by `pbps-pg`'s `live.rs`: `a_partitions_copies_take_the_names_the_dialect_answers_for`.
+
+Formats: none. The plan already carries an `AddIndex` on a created table's
+partition, and the declaration document already holds a partition's `exclude:`.

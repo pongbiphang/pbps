@@ -1,7 +1,8 @@
 //! Changes to a partitioned table the engine does not carry through its partitions, and why they are refused.
 
 use super::super::*;
-use super::adoption::referencing_key;
+use super::adoption::{referencing_key, same_key_columns};
+use pbps_dialect::PartitionCopy;
 
 #[allow(clippy::too_many_arguments)]
 pub(in super::super) fn refuse_partition_changes(
@@ -567,6 +568,405 @@ pub(in super::super) fn refuse_partition_changes(
     );
 }
 
+/// An index, key or exclusion constraint a change builds, by name, with the
+/// columns a foreign key may be bound to it by: none for a predicate, an
+/// expression key or an exclusion, which the engine never binds a key to.
+#[derive(Clone)]
+struct Built<'a> {
+    name: Option<&'a pbps_model::ObjectLocalName>,
+    what: &'static str,
+    backs: Option<Vec<ColumnName>>,
+    /// What it is, for the name of the copy a parent's has on each partition.
+    copy: PartitionCopy<'a>,
+}
+
+impl Built<'_> {
+    /// As a message names it: `index `ev_kv``, or `primary key` with no name.
+    fn shown(&self) -> String {
+        match self.name {
+            Some(name) => format!("{} `{}`", self.what, name.shown()),
+            None => self.what.to_owned(),
+        }
+    }
+}
+
+fn index_built<'a>(name: &'a pbps_model::ObjectLocalName, index: &'a Index) -> Built<'a> {
+    Built {
+        name: Some(name),
+        what: "index",
+        backs: (index.unique && index.filter.is_none())
+            .then(|| index.column_keys())
+            .flatten(),
+        copy: PartitionCopy::Index(index),
+    }
+}
+
+fn key_built<'a>(
+    name: &'a pbps_model::ObjectLocalName,
+    key: &'a pbps_model::UniqueConstraint,
+) -> Built<'a> {
+    Built {
+        name: Some(name),
+        what: "key",
+        backs: Some(key.columns.clone()),
+        copy: PartitionCopy::Unique(key),
+    }
+}
+
+fn primary_built(key: &pbps_model::PrimaryKey) -> Built<'_> {
+    Built {
+        name: key.name.as_ref(),
+        what: "primary key",
+        backs: Some(key.columns.clone()),
+        copy: PartitionCopy::PrimaryKey,
+    }
+}
+
+fn exclusion_built<'a>(
+    name: &'a pbps_model::ObjectLocalName,
+    exclusion: &'a pbps_model::ExclusionConstraint,
+) -> Built<'a> {
+    Built {
+        name: Some(name),
+        what: "exclusion constraint",
+        backs: None,
+        copy: PartitionCopy::Exclusion(exclusion),
+    }
+}
+
+/// What a table's creation builds with it. Its exclusions are not among them:
+/// the creation never carries one (DEC-2448.3).
+fn created_with(table: &Table) -> Vec<Built<'_>> {
+    let indexes = table
+        .indexes
+        .iter()
+        .map(|(name, index)| index_built(name, index));
+    let keys = table.unique.iter().map(|(name, key)| key_built(name, key));
+    let primary = table.primary_key.iter().map(primary_built);
+    indexes.chain(keys).chain(primary).collect()
+}
+
+/// What a table holds of which a partition gets a copy: its exclusions too.
+fn copied_from(table: &Table) -> Vec<Built<'_>> {
+    let mut all = created_with(table);
+    all.extend(
+        table
+            .exclude
+            .iter()
+            .map(|(name, x)| exclusion_built(name, x)),
+    );
+    all
+}
+
+/// What a change builds apart from a creation, on the table it names.
+#[allow(clippy::wildcard_enum_match_arm)]
+fn built_by(change: &Change) -> Option<(&TableName, Built<'_>)> {
+    match change {
+        Change::Index(IndexChange::AddIndex {
+            table, name, index, ..
+        }) => Some((table, index_built(name, index))),
+        Change::Constraint(ConstraintChange::AddUnique {
+            table,
+            name,
+            constraint,
+            ..
+        }) => Some((table, key_built(name, constraint))),
+        Change::Constraint(ConstraintChange::SetPrimaryKey {
+            table,
+            to: Some(key),
+            ..
+        }) => Some((table, primary_built(key))),
+        Change::Constraint(ConstraintChange::SetExclusion {
+            table,
+            name,
+            to: Some(exclusion),
+            ..
+        }) => Some((table, exclusion_built(name, exclusion))),
+        _ => None,
+    }
+}
+
+/// A partition's own index, key or exclusion constraint that the plan builds
+/// after copies the engine builds of a parent's, where that cannot stand
+/// (DEC-3108.1). The copies come first on a partition the plan creates or
+/// attaches, whose `CREATE` or `ATTACH` builds one of each of its parent's,
+/// and on a standing partition where the plan adds one to its parent: an own
+/// the plan builds there, the rebuilt own of DEC-1671.1 among them, follows
+/// the parent's. Measured on 16.15 and 18.6:
+/// - a copy takes the first name free of the ones the engine gives it, and an
+///   own built after it under that name fails, "relation already exists". A
+///   relation's name is one in its schema, so an own is refused when named as
+///   any copy the plan builds before it in that schema, on its own partition,
+///   a sibling or another parent's partition ([`Dialect::partition_copy_names`],
+///   each copy named once, and no other name): [`PlannedCopies`]. A copy built
+///   after it takes the next name instead (`leaf_v_idx1`);
+/// - a foreign key binds to the older of two unique indexes over its columns.
+///   Where the plan adds the parent's unique index, key or primary key that a
+///   key could be bound to, the copy is older than an own built after it, and a
+///   key that references the own's columns, which this plan adds or adds
+///   again, binds to the copy, in this plan or a later one, where no read holds
+///   it. A key the plan leaves standing keeps the index it is bound to, and
+///   one the partition holds over the same columns that is older than the
+///   copy, standing or built with its creation ahead of a copy built apart,
+///   takes the key instead (measured on 18.6). A parent's that stands already
+///   is not asked: its copy was older than such an own before DEC-3108.1 too. An own with no name is asked too, named as the
+///   engine names it. Not asked of a [`Purpose::Scratch`] plan, which no key is
+///   read back from.
+pub(in super::super) fn refuse_owns_after_copies<'a>(
+    declared: Side<'a>,
+    dialect: &(impl Dialect + ?Sized),
+    changes: &'a [Change],
+    purpose: Purpose,
+    errs: &mut Vec<DiffError>,
+) {
+    let tables = &declared.schema.tables;
+    let mut created = BTreeSet::new();
+    let mut attached = BTreeSet::new();
+    // What the plan builds on each parent, whose copies it builds on every partition, and
+    // whether apart from the parent's creation.
+    let mut added: BTreeMap<&TableName, Vec<(Built<'_>, bool)>> = BTreeMap::new();
+    // What it builds on each partition as its own, and whether apart from its creation.
+    let mut owns = Vec::new();
+    // The same, by partition and object, so the older-key check below asks one object's timing
+    // without scanning `owns` (the first of an object's builds, as a scan would find).
+    let mut apart_of: BTreeMap<(&TableName, &str, Option<&pbps_model::ObjectLocalName>), bool> =
+        BTreeMap::new();
+    // The foreign keys it adds, new or added again around a drop of what they were bound to,
+    // by the partition and columns they reference as declared: read once per plan, so an own
+    // looks up its partition's alone, and none where the plan adds no key.
+    let mut keys_added: BTreeMap<&TableName, BTreeMap<_, &[ColumnName]>> = BTreeMap::new();
+    for change in changes {
+        let (table, built, apart) =
+            if let Change::Table(TableChange::CreateTable { name, table, .. }) = change {
+                created.insert(name);
+                (name, created_with(table), false)
+            } else if let Change::Partition(PartitionChange::AttachPartition { table, .. }) = change
+            {
+                attached.insert(table);
+                continue;
+            } else if let Change::Constraint(ConstraintChange::AddForeignKey {
+                table, name, ..
+            }) = change
+            {
+                if let Some(key) = tables.get(table).and_then(|t| t.foreign_keys.get(name)) {
+                    keys_added
+                        .entry(&key.references_table)
+                        .or_default()
+                        .insert((table, name), &key.references_columns);
+                }
+                continue;
+            } else if let Some((table, built)) = built_by(change) {
+                (table, vec![built], true)
+            } else {
+                continue;
+            };
+        match tables.get(table) {
+            Some(t) if t.partition_by.is_some() => added
+                .entry(table)
+                .or_default()
+                .extend(built.into_iter().map(|b| (b, apart))),
+            Some(t) if t.partition_of.is_some() => {
+                for b in built {
+                    apart_of.entry((table, b.what, b.name)).or_insert(apart);
+                    owns.push((table, b, apart));
+                }
+            }
+            _ => {}
+        }
+    }
+    // The retries of a copy's name the owns' names in each schema would be, by stem: a copy is
+    // named at those alone, and an own's name no copy takes asks nothing.
+    let mut asked: BTreeMap<&str, BTreeMap<&str, BTreeSet<usize>>> = BTreeMap::new();
+    for (leaf, own, _) in &owns {
+        if let Some((stem, retry)) = own.name.and_then(|n| dialect.partition_copy_retry(n.raw())) {
+            let schema = asked.entry(&leaf.schema).or_default();
+            schema.entry(stem).or_default().insert(retry);
+        }
+    }
+    let copies = PlannedCopies::of(declared, dialect, &asked, &created, &attached, &added);
+    for (leaf, own, apart) in &owns {
+        let (leaf, apart) = (*leaf, *apart);
+        // The parent alone: nested partitioning is not held (`check_partitions`), so no
+        // other ancestor builds a copy here.
+        let Some(parent) = tables[leaf].partition_of.as_ref().map(|of| &of.parent) else {
+            continue;
+        };
+        // An own with no name is named by the engine, which takes a name no copy holds:
+        // the name rule is not asked of it, only the key rule, which names it so.
+        let Some(name) = own
+            .name
+            .cloned()
+            .or_else(|| dialect.unnamed_primary_key_name(leaf).map(Into::into))
+        else {
+            continue;
+        };
+        let refuse = |reason: String| DiffError::OwnBuiltAfterCopies {
+            table: leaf.clone(),
+            name: name.clone(),
+            what: own.what,
+            reason,
+        };
+        if let Some(declared) = own.name
+            && let Some(copy) = copies.named(leaf, apart, declared.raw())
+        {
+            errs.push(refuse(format!(
+                "the copy of `{parent}`'s {copy} on `{on}`, which PostgreSQL builds first, may \
+                 take this name: a relation's name is one in its schema, and the copy takes the \
+                 first one free of the partition's name, the columns' and a label, and that \
+                 name numbered. The {what}'s creation then fails; rename the {what}",
+                parent = copy.parent.shown(),
+                copy = copy.built.shown(),
+                on = copy.leaf.shown(),
+                what = own.what,
+            )));
+        }
+        // An own the creation holds is older than what the plan adds to a parent that
+        // stands, and younger than what a parent it creates is created with.
+        let after = purpose == Purpose::Deployment && (apart || created.contains(parent));
+        if let Some(keys) = own.backs.as_ref().filter(|_| after)
+            // A parent's `(k, k)` is not taken for an own's `(k, v)`.
+            && let Some((copy, copy_apart)) = added
+                .get(parent)
+                .into_iter()
+                .flatten()
+                .find(|(p, _)| p.backs.as_ref().is_some_and(|b| same_key_columns(b, keys)))
+            && let Some(&(from, key)) = keys_added
+                .get(leaf)
+                .into_iter()
+                .flatten()
+                .find(|(_, columns)| same_key_columns(columns, keys))
+                .map(|(fk, _)| fk)
+            // The key binds to an older one over its columns where the partition has one: one
+            // standing that the plan neither drops nor builds again, or one its creation
+            // builds ahead of a copy built apart (measured on 18.6).
+            && !created_with(&tables[leaf]).iter().any(|older| {
+                (older.what, older.name) != (own.what, own.name)
+                    && older.backs.as_ref().is_some_and(|b| same_key_columns(b, keys))
+                    && {
+                        #[cfg(test)]
+                        OLDER_KEYS_EXAMINED.with(|n| n.set(n.get() + 1));
+                        apart_of
+                            .get(&(leaf, older.what, older.name))
+                            .is_none_or(|built_apart| !built_apart && *copy_apart)
+                    }
+            })
+        {
+            errs.push(refuse(format!(
+                "the foreign key `{key}` of `{from}` references its columns, and PostgreSQL \
+                 binds that key to the copy of the parent's {copy}, which this plan adds and \
+                 builds first, and never to this {what}, in this plan or a later one; a key \
+                 on a copy is not read back. Leave out the parent's {copy} or the foreign key",
+                key = key.shown(),
+                from = from.shown(),
+                copy = copy.shown(),
+                what = own.what,
+            )));
+        }
+    }
+}
+
+#[cfg(test)]
+thread_local! {
+    /// How many built objects this thread's key rule has examined to place an older key.
+    pub(in super::super) static OLDER_KEYS_EXAMINED: std::cell::Cell<usize> =
+        const { std::cell::Cell::new(0) };
+    /// How many copies this thread has enumerated to be named.
+    pub(in super::super) static COPIES_ENUMERATED: std::cell::Cell<usize> =
+        const { std::cell::Cell::new(0) };
+}
+
+/// A copy the plan builds on a partition of its parent's index, key or
+/// exclusion constraint.
+struct PlannedCopy<'a> {
+    leaf: &'a TableName,
+    parent: &'a TableName,
+    built: Built<'a>,
+}
+
+/// The copies the plan builds that may take a name an own in their schema is
+/// named (DEC-3108.1), by schema and name: the first built with a creation or
+/// attach, in class 7, and the first of either class, class 13's built apart
+/// where the plan adds what it copies to a parent. Built once per plan, each
+/// copy named once.
+#[derive(Default)]
+struct PlannedCopies<'a>(BTreeMap<(&'a str, String), [Option<PlannedCopy<'a>>; 2]>);
+
+impl<'a> PlannedCopies<'a> {
+    /// A partition the plan creates or attaches is built with a copy of each
+    /// of what its parent holds then: all but what the plan adds to it apart.
+    /// What it adds apart is copied onto every partition the parent has, the
+    /// standing ones too. Each copy is named at the names `asked` of its
+    /// schema alone.
+    fn of(
+        declared: Side<'a>,
+        dialect: &(impl Dialect + ?Sized),
+        asked: &BTreeMap<&str, BTreeMap<&str, BTreeSet<usize>>>,
+        created: &BTreeSet<&TableName>,
+        attached: &BTreeSet<&TableName>,
+        added: &BTreeMap<&TableName, Vec<(Built<'a>, bool)>>,
+    ) -> Self {
+        let mut out = Self::default();
+        // A schema no own asked a name in has no name to take, and no copy of it is listed.
+        if asked.is_empty() {
+            return out;
+        }
+        for (leaf, table) in &declared.schema.tables {
+            let Some(names) = asked.get(leaf.schema.as_str()) else {
+                continue;
+            };
+            let Some((parent, of)) = table
+                .partition_of
+                .as_ref()
+                .and_then(|of| Some((&of.parent, declared.schema.tables.get(&of.parent)?)))
+            else {
+                continue;
+            };
+            let later: Vec<&Built<'a>> = added
+                .get(parent)
+                .into_iter()
+                .flatten()
+                .filter_map(|(b, apart)| apart.then_some(b))
+                .collect();
+            let built_with = if created.contains(leaf) || attached.contains(leaf) {
+                copied_from(of)
+            } else {
+                Vec::new()
+            };
+            let with = built_with
+                .into_iter()
+                .filter(|c| !later.iter().any(|a| a.what == c.what && a.name == c.name))
+                .map(|built| (built, false));
+            let apart = later.iter().map(|&built| (built.clone(), true));
+            for (built, apart) in with.chain(apart) {
+                #[cfg(test)]
+                COPIES_ENUMERATED.with(|n| n.set(n.get() + 1));
+                let copy = || PlannedCopy {
+                    leaf,
+                    parent,
+                    built: built.clone(),
+                };
+                for name in dialect.partition_copy_names(leaf, &built.copy, names) {
+                    let slot = out.0.entry((&leaf.schema, name)).or_default();
+                    if !apart {
+                        slot[0].get_or_insert_with(copy);
+                    }
+                    slot[1].get_or_insert_with(copy);
+                }
+            }
+        }
+        out
+    }
+
+    /// The first copy in `leaf`'s schema under `name` that may be built
+    /// before an own on it: an own built with its partition's creation, in
+    /// class 7, meets the copies of class 7, whose creations and attaches come
+    /// in no fixed order; one built apart, in class 13, meets every copy, its
+    /// own class's in no fixed order either.
+    fn named(&self, leaf: &'a TableName, apart: bool, name: &str) -> Option<&PlannedCopy<'a>> {
+        self.0.get(&(leaf.schema.as_str(), name.to_owned()))?[usize::from(apart)].as_ref()
+    }
+}
+
 /// A parent's `DROP COLUMN` under a partition's own index, check or exclusion
 /// constraint that holds the column (DEC-2990.1, DEC-3272.1). The engine drops each with
 /// the column, in every partition and without a word, where it holds it as a
@@ -690,9 +1090,10 @@ pub(crate) fn refuse_own_parts<'a>(
 /// - a new index or exclusion adopts a partition's own that matches it
 ///   (DEC-1577.1), which then becomes the parent's clone, and the partition's
 ///   own is gone from every later read. A standing partition's is rebuilt
-///   around the addition (`adoption.rs`, DEC-1671.1); one the plan creates the
-///   partition with, or for an exclusion adds, is refused by name, as is a
-///   standing own index a foreign key references, which is not rebuilt;
+///   around the addition (`adoption.rs`, DEC-1671.1), and one the plan adds or
+///   creates the partition with is built after the parent's (DEC-3108.1); a
+///   standing own index a foreign key references, which is not rebuilt, is
+///   refused by name;
 /// - a primary key or unique constraint lacking a partition-key column is
 ///   refused by the engine as a unique index is;
 /// - a new check absorbs a partition's own check of its name.
@@ -761,65 +1162,32 @@ fn refuse_parent_index(
         return missing_key(&constraint.columns).map(without_key);
     }
     // A parent's new exclusion (PostgreSQL 18 only; DEC-2448.6): the engine requires
-    // every partition-key column as a plain key with an equality, and takes a
-    // partition's own exclusion of the same shape as the parent's clone, which the
-    // parent's drop then removes. A drop has nothing to ask.
+    // every partition-key column as a plain key with an equality. A drop has nothing to
+    // ask. A partition's own of its shape is built after it, or rebuilt around it, and
+    // stays its own (DEC-1671.1, DEC-3108.1).
     if let Change::Constraint(ConstraintChange::SetExclusion {
         name,
         to: Some(exclusion),
         ..
     }) = change
     {
-        if let Some(missing) = parent.partition_by.as_ref().and_then(|by| {
-            by.columns
-                .iter()
-                .find(|key| !holds_key_with_equality(exclusion, key))
-                .cloned()
-        }) {
-            return Some(format!(
-                "add exclusion constraint `{name}` without the partition key column `{missing}` \
-                 as a plain key excluded with `=`, which PostgreSQL refuses on a partitioned \
-                 table; add `{missing}` WITH `=` to its keys",
-                missing = missing.shown(),
-                name = name.shown(),
-            ));
-        }
-        // An own the plan adds that the parent's would adopt, on a partition it creates, adds
-        // it to or redefines it on: the declaration rule (`validate_partition`, DEC-2448.7)
-        // already refuses an own of the parent's shape, because the state it declares is one
-        // the engine reaches only by order, and the order within one plan is #2992's. A
-        // standing own the plan leaves as it was is rebuilt around the parent's instead
-        // (DEC-1671.1), which runs after this and so is not seen here.
-        let adds = |partition: &TableName, own: &pbps_model::ObjectLocalName| {
-            changes.iter().any(|c| {
-                matches!(c, Change::Constraint(ConstraintChange::SetExclusion {
-                    table, name, to: Some(_), ..
-                }) if table == partition && name == own)
-            })
-        };
-        let adopted: Vec<String> = partitions()
-            .flat_map(|(partition, t)| {
-                t.exclude
+        return parent
+            .partition_by
+            .as_ref()
+            .and_then(|by| {
+                by.columns
                     .iter()
-                    .filter(move |(own, x)| adds(partition, own) && adopts_exclusion(exclusion, x))
-                    .map(move |(own, _)| {
-                        format!(
-                            "{partition}'s `{own}`",
-                            partition = partition.shown(),
-                            own = own.shown(),
-                        )
-                    })
+                    .find(|key| !holds_key_with_equality(exclusion, key))
             })
-            .collect();
-        return (!adopted.is_empty()).then(|| {
-            format!(
-                "add exclusion constraint `{name}`, which can take {} as the partition's copy \
-                 of it and leave the partition without its own; add the partition's own \
-                 exclusion in a later plan",
-                adopted.join(", "),
-                name = name.shown(),
-            )
-        });
+            .map(|missing| {
+                format!(
+                    "add exclusion constraint `{name}` without the partition key column \
+                     `{missing}` as a plain key excluded with `=`, which PostgreSQL refuses on \
+                     a partitioned table; add `{missing}` WITH `=` to its keys",
+                    missing = missing.shown(),
+                    name = name.shown(),
+                )
+            });
     }
     // A partition's own check under the parent's new check's name is
     // absorbed into it, measured on 16 and 18: the same expression makes it
@@ -895,33 +1263,7 @@ fn refuse_parent_index(
             name = name.shown(),
         ));
     }
-    // An own index of a partition the plan creates, which is built with the
-    // partition and so before its parent's. A standing partition's own is
-    // otherwise rebuilt around the parent's (DEC-1671.1), and one the plan adds
-    // to it is built after the parent's, and is its own.
-    let adopted: Vec<String> = partitions()
-        .filter(|(partition, _)| held_before(partition).is_none())
-        .flat_map(|(partition, t)| {
-            t.indexes
-                .iter()
-                .filter(|(_, own)| adopts(index, own))
-                .map(move |(own, _)| {
-                    format!(
-                        "{partition}'s `{own}`",
-                        partition = partition.shown(),
-                        own = own.shown(),
-                    )
-                })
-        })
-        .collect();
-    (!adopted.is_empty()).then(|| {
-        format!(
-            "add index `{name}`, which can take {} as the partition's copy of it and leave the \
-             partition without its own; add the partition's own index in a later plan",
-            adopted.join(", "),
-            name = name.shown(),
-        )
-    })
+    None
 }
 
 /// The column a parent's column change names, for the kinds the engine

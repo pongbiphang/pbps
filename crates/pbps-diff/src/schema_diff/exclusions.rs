@@ -17,44 +17,13 @@ pub fn holds_key_with_equality(
         .any(|k| k.key.key.column() == Some(key) && k.operator.as_symbol() == "=")
 }
 
-/// Whether a parent's new exclusion can take a partition's own as its clone:
-/// the predicate validation and the differ's refusal of an own the plan adds
-/// share (DEC-2448.6). What a plan can drop instead is asked of
-/// [`may_adopt_exclusion`] (DEC-1671.1). Measured on 18.6, on `ATTACH` and on a parent's `ADD` over a
-/// standing partition: the method, the keys in order with their classes,
-/// collations and operators, the `INCLUDE` columns and the predicate must
-/// match; the timing, the storage parameters and the name need not. As for
-/// an index, an expression key or a predicate matches whatever its text, since
-/// the engine compares what each binds to, but an expression key's class is
-/// compared, as [`adopts`] compares it (DEC-2961.1). Its collation is not:
-/// the model holds none for an expression key (`IndexColumn::collation`).
-pub fn adopts_exclusion(
-    parent: &pbps_model::ExclusionConstraint,
-    own: &pbps_model::ExclusionConstraint,
-) -> bool {
-    parent.method == own.method
-        && parent.filter.is_some() == own.filter.is_some()
-        && parent.include == own.include
-        && parent.keys.len() == own.keys.len()
-        && parent.keys.iter().zip(&own.keys).all(|(p, o)| {
-            p.operator == o.operator
-                && match (p.key.key.column(), o.key.key.column()) {
-                    (Some(p_column), Some(o_column)) => {
-                        p_column == o_column
-                            && p.key.opclass == o.key.opclass
-                            && p.key.collation == o.key.collation
-                    }
-                    (None, None) => p.key.opclass == o.key.opclass,
-                    _ => true,
-                }
-        })
-}
-
 /// Whether a parent's exclusion might take a partition's own as its clone, by
-/// a comparison looser than [`adopts_exclusion`]'s, as [`may_adopt`] is for an
-/// index (#1671, DEC-1671.1): the number of keys, and at each position the same
+/// a comparison looser than the engine's, as [`may_adopt`] is for an index
+/// (#1671, DEC-1671.1): the number of keys, and at each position the same
 /// column ([`may_share_key`]). Operators, method, predicate and `INCLUDE` are
-/// left out.
+/// left out. The engine's exact rule (method, keys with classes and operators,
+/// `INCLUDE` and predicate; DEC-2448.6, DEC-2961.1) is asked nowhere: a plan
+/// builds an own after the parent's, so nothing is refused by it (DEC-3108.1).
 pub fn may_adopt_exclusion(
     parent: &pbps_model::ExclusionConstraint,
     own: &pbps_model::ExclusionConstraint,
