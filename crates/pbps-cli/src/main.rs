@@ -20,6 +20,7 @@ mod engine;
 mod explain;
 mod externals_draft;
 mod fmt_paths;
+mod fmt_write;
 mod hooks;
 mod ids_cmd;
 mod ids_store;
@@ -4579,10 +4580,21 @@ fn write_declaration(path: &Path, text: &str) -> anyhow::Result<()> {
         .with_context(|| format!("cannot write `{}`", rename_files::shown(path)))
 }
 
+/// Why a file is not what was read from it.
+const CHANGED_AFTER_READ: &str = "it changed after it was read";
+
+/// Reads the file again: `None` when it still holds what was read from it, and
+/// what it holds now when it does not. One read for both answers, so a caller
+/// that wants to know what the file became (`fmt`) does not read it twice and
+/// is not given a second copy of the comparison.
+fn reread(path: &Path, original: &str) -> anyhow::Result<Option<String>> {
+    let now = std::fs::read_to_string(path).context("cannot read it again")?;
+    Ok((now != original).then_some(now))
+}
+
 /// The file still holds what was read from it.
 fn still_holds(path: &Path, original: &str) -> anyhow::Result<()> {
-    let now = std::fs::read_to_string(path).context("cannot read it again")?;
-    anyhow::ensure!(now == original, "it changed after it was read");
+    anyhow::ensure!(reread(path, original)?.is_none(), "{CHANGED_AFTER_READ}");
     Ok(())
 }
 
@@ -4760,21 +4772,9 @@ fn fmt_change_findings(
     let mut findings = Vec::new();
     for (path, _) in changed {
         findings.push(if check {
-            // A user who named files must not be told to rewrite the project.
-            // A path no shell can carry leaves a placeholder, which is refused
-            // if pasted, never the wider command.
-            let remedy = if named {
-                let arg = path.to_str().and_then(report::shell_arg);
-                format!(
-                    "pbps fmt {}",
-                    arg.unwrap_or_else(|| report::placeholder("file"))
-                )
-            } else {
-                "pbps fmt".to_owned()
-            };
             output::Finding::error("fmt.not-canonical", "not in canonical form")
                 .at(path, None)
-                .remedy(remedy)
+                .remedy(fmt_write::remedy(path, named))
         } else {
             output::Finding::note("fmt.rewritten", "rewritten in canonical form").at(path, None)
         });
@@ -4906,7 +4906,12 @@ fn cmd_fmt(
     // now holds, not the partitions it lacks (see `fmt_declared`).
     let registry = pbps_model::object_ref::Registry::new(&declared);
 
-    let mut changed: Vec<(PathBuf, Vec<Intent>)> = Vec::new();
+    // Rendered whole before the first write, so the writes are all that is left
+    // between a file's re-read and its replacement (#3362). Under `--check` only
+    // what the report needs is kept as each file is compared: the text read and
+    // the text rendered are dropped, as they were before.
+    let mut rendered_files: Vec<fmt_write::Rewrite> = Vec::new();
+    let mut not_canonical: Vec<(PathBuf, Vec<Intent>)> = Vec::new();
     for FmtInput {
         path,
         original,
@@ -4923,25 +4928,54 @@ fn cmd_fmt(
         if rendered == original {
             continue;
         }
-        if !check && let Err(error) = write_declaration(&path, &rendered) {
-            findings.extend(fmt_change_findings(&changed, false, named));
-            if json {
-                findings.insert(
-                    0,
-                    output::Finding::error("load.io", format!("{error:#}")).at(&path, None),
-                );
-                output::unanswerable("fmt", findings);
-            } else {
-                eprint!("{}", output::human(&findings));
-                for (written, _) in &changed {
-                    println!("rewrote {}", written.display());
-                }
-            }
-            return Err(error);
+        if check {
+            not_canonical.push((path, absorbed));
+        } else {
+            rendered_files.push(fmt_write::Rewrite {
+                path,
+                original,
+                text: rendered,
+                absorbed,
+            });
         }
-        changed.push((path, absorbed));
+    }
+    // The names and the identity are not read again, and the writes can be many.
+    drop(registry);
+    drop(declared);
+    let fmt_write::Written {
+        changed,
+        skipped,
+        failed,
+    } = if check {
+        fmt_write::Written {
+            changed: not_canonical,
+            skipped: Vec::new(),
+            failed: None,
+        }
+    } else {
+        fmt_write::write(rendered_files)
+    };
+    if let Some((path, error)) = failed {
+        findings.extend(fmt_change_findings(&changed, false, named));
+        findings.extend(fmt_write::skipped_findings(&skipped, named));
+        if json {
+            findings.insert(
+                0,
+                output::Finding::error("load.io", format!("{error:#}")).at(&path, None),
+            );
+            output::unanswerable("fmt", findings);
+        } else {
+            eprint!("{}", output::human(&findings));
+            for (written, _) in &changed {
+                println!("rewrote {}", written.display());
+            }
+        }
+        return Err(error);
     }
     findings.extend(fmt_change_findings(&changed, check, named));
+    // After the rewrites it sits beside, so a run that skipped a file ends on an
+    // error and the exit status is not success.
+    findings.extend(fmt_write::skipped_findings(&skipped, named));
 
     let report = output::Report::new(
         "fmt",
@@ -4957,7 +4991,7 @@ fn cmd_fmt(
     }
 
     eprint!("{}", output::human(&report.findings));
-    if changed.is_empty() {
+    if changed.is_empty() && skipped.is_empty() {
         println!("All {judged} file(s) are already in canonical form.");
         return report.outcome();
     }

@@ -533,3 +533,37 @@ fn the_remedy_of_a_named_check_rewrites_only_that_file() {
     let human = p.run(&["fmt", "--check"]);
     assert!(!stderr(&human).contains("same paths"), "{}", stderr(&human));
 }
+
+/// An unrestricted run lists a declaration and every `.yml` link to it, as it
+/// always did, and writes in place, so writing one path changes the bytes seen
+/// through the other. Its own write is no concurrent edit (#3362): the run
+/// writes, exits 0, and reports each path as `origin/master` did.
+#[cfg(unix)]
+#[test]
+fn a_link_to_a_declaration_is_not_reported_as_an_edit_made_during_the_run() {
+    let p = Project::new();
+    p.write("a.yml", &loose("a"));
+    p.write("b.yml", &loose("b"));
+    std::os::unix::fs::symlink(p.path("a.yml"), p.path("soft.yml")).unwrap();
+    std::fs::hard_link(p.path("b.yml"), p.path("hard.yml")).unwrap();
+
+    let json = report(&p.run(&["fmt", "--format", "json"]), 0);
+    assert!(
+        findings(&json).iter().all(|f| f["id"] == "fmt.rewritten"),
+        "{json}"
+    );
+    // Each listed path is reported, as before; the link is still a link.
+    assert_eq!(json["data"]["changed"], 4, "{json}");
+    assert!(
+        std::fs::symlink_metadata(p.path("soft.yml"))
+            .unwrap()
+            .is_symlink()
+    );
+    assert_eq!(p.read("soft.yml"), p.read("a.yml"));
+    assert_eq!(p.read("hard.yml"), p.read("b.yml"));
+    assert!(!p.read("a.yml").contains("{id:"), "{}", p.read("a.yml"));
+
+    // Negative: now canonical, a second run has nothing to say.
+    let json = report(&p.run(&["fmt", "--format", "json"]), 0);
+    assert_eq!(json["data"]["changed"], 0, "{json}");
+}
