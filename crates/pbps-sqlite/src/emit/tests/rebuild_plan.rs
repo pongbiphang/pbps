@@ -296,6 +296,41 @@ fn the_changes_of_one_table_are_one_rebuild_after_its_column_renames() {
     assert_eq!(out.rows("SELECT id, a, z FROM t"), [["7", "2", "x"]]);
 }
 
+/// The column that is renamed and retyped at once: the rename runs first, so the
+/// rebuild and its part both know the column by its new name.
+#[test]
+fn a_column_renamed_and_retyped_is_known_by_its_new_name_to_the_rebuild() {
+    let mut out = applied(PLAIN, &[("t.z", "t.a")], |s| {
+        let mut a = t(s)
+            .columns
+            .shift_remove(&ColumnName::from("a"))
+            .expect("a");
+        a.ty = ty("text");
+        t(s).columns.insert("z".into(), a);
+    });
+    assert_eq!(out.rebuilt(), ["t"]);
+    let retyped = out
+        .plan
+        .iter()
+        .find_map(|p| {
+            if let Change::Column(ColumnChange::AlterColumnType { column, .. }) = &p.change {
+                Some(column.name.clone())
+            } else {
+                None
+            }
+        })
+        .expect("a retype");
+    assert_eq!(retyped, ColumnName::from("z"));
+    // The rebuild writes the columns in the order the rename left them, which
+    // is the old one.
+    let order = out.rows("SELECT name FROM pragma_table_info('t')");
+    assert_eq!(order, [["id"], ["z"], ["b"]]);
+    assert_eq!(
+        out.rows("SELECT id, ifnull(z, ''), typeof(z) FROM t ORDER BY id"),
+        [["7", "2", "text"], ["9", "", "null"]]
+    );
+}
+
 /// A declaration that leaves the key unnamed asks for no change of its name, so
 /// the rebuild writes the name the database holds.
 #[test]
