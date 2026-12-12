@@ -780,8 +780,7 @@ pub(super) async fn bootstrap_async(
                 let names = pbps_model::plan_names::PlanNames::of(&cs.changes, &ids)?;
                 guard::refuse_stored_as_parent(cs, &names, &built.schema).map_err(|e| {
                     anyhow::anyhow!(
-                        "{e:#}\n\nNothing has been built — the transaction was rolled back and \
-                         the database is as it was."
+                        "{e:#}\n\nNothing was built — the build's transaction was rolled back."
                     )
                 })?;
                 // And it can take one back. `ddl_command_end` fires on `GRANT`

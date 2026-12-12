@@ -33111,8 +33111,8 @@ fn a_partitions_own_default_stored_as_its_parents_is_refused_at_apply_naming_bot
 /// `bootstrap --db` runs the same check on what it built, before it records
 /// (#3441, DEC-3441.1): a partition's own default `(1)` under a parent's `1` is
 /// refused with the apply's text and the build's own rollback line, no state
-/// entry is recorded, and the database is as empty as it was. Negative: the
-/// same declarations with a default that differs (`2`) bootstrap and verify.
+/// entry is recorded (the one `failed` audit entry is) and no table is left.
+/// Negative: the same declarations with a default that differs (`2`) bootstrap and verify.
 /// On 16 and 18.
 #[test]
 #[ignore = "needs both live PostgreSQL versions; see scripts/live-tests-pg.sh"]
@@ -33133,15 +33133,19 @@ fn bootstrap_refuses_a_partition_default_stored_as_its_parents() {
         d.table(&declared("(1)"));
         succeeds(d.run(&["plan", "--no-dev"]));
         d.commit();
-        let recorded = || {
+        let entries = |kind: &str| {
             scalar(
                 &conn,
-                "SELECT CASE WHEN pg_catalog.to_regclass('public.__pbps_state') IS NULL THEN 0 \
-                 ELSE (pg_catalog.xpath('/row/c/text()', pg_catalog.query_to_xml( \
-                     'SELECT count(*) AS c FROM public.__pbps_state WHERE kind <> ''failed''', \
-                     false, true, '')))[1]::text::int8 END",
+                &format!(
+                    "SELECT CASE WHEN pg_catalog.to_regclass('public.__pbps_state') IS NULL THEN 0 \
+                     ELSE (pg_catalog.xpath('/row/c/text()', pg_catalog.query_to_xml( \
+                         'SELECT count(*) AS c FROM public.__pbps_state WHERE kind {kind}', \
+                         false, true, '')))[1]::text::int8 END"
+                ),
             )
         };
+        let recorded = || entries("<> ''failed''");
+        let failed = || entries("= ''failed''");
         let o = d.run(&["bootstrap", "--db", &conn]);
         assert_eq!(code(&o), 1, "{version}: {}{}", stdout(&o), stderr(&o));
         let err = stderr(&o);
@@ -33149,10 +33153,15 @@ fn bootstrap_refuses_a_partition_default_stored_as_its_parents() {
             "partition app.ev_a column `v`: its own default \"(1)\" is stored by the engine as \"1\"",
             "Declare the default on the parent only, or give the partition a value the engine \
              stores differently.",
-            "Nothing has been built \u{2014} the transaction was rolled back and the database is as it was.",
+            "Nothing was built \u{2014} the build's transaction was rolled back.",
+            "Bootstrap failure recorded as ledger entry #",
         ] {
             assert!(err.contains(part), "{version}: {part}: {err}");
         }
+        // The audit entry is the one change the run leaves, so no claim of an
+        // unchanged database is made.
+        assert!(!err.contains("as it was"), "{version}: {err}");
+        assert_eq!(failed(), 1, "{version}: the refusal is audited once");
         assert_eq!(
             recorded(),
             0,

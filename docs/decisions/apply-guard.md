@@ -1740,7 +1740,8 @@ wrong, since nothing moved and applying again is refused the same way. No
 command writes a JSON envelope for an `apply` failure, so it has no finding id.
 `bootstrap --db` runs the same function on the schema it read back, before it records, so
 a build the next connected plan would change again is rolled back with the build's own
-tail ("Nothing has been built") and records nothing. The parent's last default change is kept
+tail ("Nothing was built — the build's transaction was rolled back"), which claims no more: the
+failed bootstrap still adds its `failed` audit entry, as any other refused build does. It records no state. The parent's last default change is kept
 by index and compared in one final pass, so the work is linear in the plan.
 
 The check cannot tell the engine's storing the text as the parent's from
