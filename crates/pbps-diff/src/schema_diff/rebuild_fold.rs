@@ -26,24 +26,11 @@ pub(super) fn add_heads(
     changes: &mut Vec<Change>,
     errs: &mut Vec<DiffError>,
 ) {
-    let identity = declared.ids.index();
-    let mut wanted = BTreeMap::new();
-    for change in changes.iter() {
-        if !dialect.needs_table_rebuild(change) {
-            continue;
-        }
-        let Some(table) = change.table() else {
-            continue;
-        };
-        // A table the plan creates has no identity in the base: what is asked
-        // of it is written inside its `CREATE`.
-        if let Some(uid) = identity.table_uid(table)
-            && let Some(base_name) = base.ids.tables.get(uid)
-        {
-            wanted.insert(table.clone(), (uid.clone(), base_name.clone()));
-        }
-    }
-    for (name, (uid, base_name)) in wanted {
+    let asked: Vec<_> = wanted(base, declared, dialect, changes.iter())
+        .into_iter()
+        .map(|(name, asked)| (name, asked.uid, asked.base_name))
+        .collect();
+    for (name, uid, base_name) in asked {
         let (Some(facts), Some(stood), Some(declares)) = (
             hints.rebuilds.get(&uid),
             base.schema.tables.get(&base_name),
@@ -74,6 +61,67 @@ pub(super) fn add_heads(
             max_rows: DEFAULT_REBUILD_MAX_ROWS,
         }));
     }
+}
+
+/// A table of the base that a change asks a rebuild of.
+struct Asked<'c> {
+    uid: Uid,
+    base_name: TableName,
+    /// The first change that asks.
+    change: &'c Change,
+}
+
+/// The tables `changes` ask a rebuild of, by the name the declarations give
+/// each.
+fn wanted<'c>(
+    base: Side<'_>,
+    declared: Side<'_>,
+    dialect: &(impl Dialect + ?Sized),
+    changes: impl Iterator<Item = &'c Change>,
+) -> BTreeMap<TableName, Asked<'c>> {
+    let identity = declared.ids.index();
+    let mut wanted = BTreeMap::new();
+    for change in changes {
+        if !dialect.needs_table_rebuild(change) {
+            continue;
+        }
+        let Some(table) = change.table() else {
+            continue;
+        };
+        // A table the plan creates has no identity in the base: what is asked
+        // of it is written inside its `CREATE`.
+        if let Some(uid) = identity.table_uid(table)
+            && let Some(base_name) = base.ids.tables.get(uid)
+        {
+            wanted.entry(table.clone()).or_insert_with(|| Asked {
+                uid: uid.clone(),
+                base_name: base_name.clone(),
+                change,
+            });
+        }
+    }
+    wanted
+}
+
+/// The tables whose changes need a rebuild that `planned` does not hold, each
+/// with the first such change in words. A plan made with no facts about a
+/// database, as an offline one is, holds none, and could not be carried out.
+pub fn unplanned_rebuilds(
+    base: Side<'_>,
+    declared: Side<'_>,
+    dialect: &(impl Dialect + ?Sized),
+    planned: &[PlannedChange],
+) -> Vec<(TableName, String)> {
+    let mut asked = wanted(base, declared, dialect, planned.iter().map(|p| &p.change));
+    for p in planned {
+        if let Some((_, name)) = head(&p.change) {
+            asked.remove(name);
+        }
+    }
+    asked
+        .into_iter()
+        .map(|(table, asked)| (table, change_in_words(asked.change)))
+        .collect()
 }
 
 /// `table` as the plan's renames leave it, its columns in the order they stood

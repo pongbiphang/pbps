@@ -134,6 +134,7 @@ use partitions::refusals::refuse_partition_changes;
 use partitions::refusals::{refuse_own_parts_of_dropped_columns, refuse_owns_after_copies};
 pub use partitions::rehearsal::{AdditionQuestion, Question, Questions, candidates, questions};
 use partitions::rehearsal::{leave_to_engine, record_additions, say_skipped};
+pub use rebuild_fold::unplanned_rebuilds;
 pub use restoration::restoration_comparison;
 use roles::diff_roles;
 pub(crate) use roles::member_depth;
