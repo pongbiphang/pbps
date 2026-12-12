@@ -386,6 +386,77 @@ pub(crate) async fn hand_over_external_partitions(
     Ok(())
 }
 
+/// Leaves out a type the dialect refuses, and what cannot stand without it: a domain
+/// over it, a table with a column of it, and what those carry in turn (#3498). Named
+/// with the type each one needed (DEC-3498.1).
+///
+/// First, so that a table left out here is an ordinary left-out table: the passes
+/// after this one take what hung off it (a partition, a trigger, a role's grants).
+/// Writing the dependents with a type that is not declared would be refused by the
+/// staged check, and so would the whole pull.
+fn leave_out_refused_types(pulled: &mut Pulled, dialect: &dyn Dialect) {
+    let schema = &mut pulled.schema;
+    let mut gone = BTreeSet::new();
+    let mut left = BTreeSet::new();
+    let mut said = Vec::new();
+    for (name, definition) in &schema.types {
+        let why = rendered(dialect.validate_type(name, definition));
+        if !why.is_empty() {
+            gone.insert(name.clone());
+            said.push(format!(
+                "type `{}` was left out: `pbps validate` refuses its declaration — {}",
+                name.shown(),
+                why.join("; ")
+            ));
+        }
+    }
+    // Until nothing more depends on what is gone: a domain over a domain, and a
+    // table of that domain, are as dependent as the first.
+    while !gone.is_empty() {
+        let before = (gone.len(), left.len());
+        for (name, definition) in &schema.types {
+            if let pbps_model::ManagedType::Domain { base, .. } = definition
+                && let Some(needed) = base.type_ref().filter(|needed| gone.contains(*needed))
+                && !gone.contains(name)
+            {
+                said.push(format!(
+                    "type `{}` was left out: it is a domain over the type `{}`, which was left out",
+                    name.shown(),
+                    needed.shown()
+                ));
+                gone.insert(name.clone());
+            }
+        }
+        for (name, table) in &schema.tables {
+            if let Some((column, needed)) = table.columns.iter().find_map(|(column, spec)| {
+                Some((
+                    column,
+                    spec.ty.type_ref().filter(|needed| gone.contains(*needed))?,
+                ))
+            }) && left.insert(name.clone())
+            {
+                said.push(format!(
+                    "table `{}` was left out: column `{}` is of the type `{}`, which was left out",
+                    name.shown(),
+                    column.shown(),
+                    needed.shown()
+                ));
+            }
+        }
+        if before == (gone.len(), left.len()) {
+            break;
+        }
+    }
+    for name in &gone {
+        schema.types.remove(name);
+        schema.type_descriptions.remove(name);
+    }
+    for name in &left {
+        schema.tables.remove(name);
+    }
+    pulled.warnings.extend(said);
+}
+
 /// Takes out of `pulled.schema` every object the dialect's validation
 /// refuses, and records each one where the adoption already reports what it
 /// left behind: a table in `warnings`, a module in `unmanaged_modules`, a
@@ -410,13 +481,15 @@ pub(crate) fn leave_out_what_validate_refuses(pulled: &mut Pulled, dialect: &dyn
         sequences: _,
         modules: _,
         roles: _,
-        // Not asked here today.
         types: _,
+        // Not asked here today.
         search: _,
         extensions: _,
-        // A type's comment is no object of its own.
+        // A type's comment goes with its type (below).
         type_descriptions: _,
     } = &*schema;
+    leave_out_refused_types(pulled, dialect);
+    let schema = &mut pulled.schema;
 
     let refused: Vec<_> = schema
         .tables
@@ -1669,6 +1742,96 @@ mod tests {
                 "{warned}"
             );
         }
+    }
+
+    /// A type `validate` refuses is left out and named, with a domain over it, a table
+    /// with a column of it (an array of it too) and what depends on those in turn
+    /// (DEC-3498.1); its comment goes with it, and what does not need it stays.
+    #[test]
+    fn a_refused_type_is_left_out_with_what_needs_it_and_the_rest_stays() {
+        use pbps_model::ManagedType;
+        let build = |with_bit: bool| {
+            let mut pulled = Pulled::default();
+            let s = &mut pulled.schema;
+            let domain = |base: &str| ManagedType::Domain {
+                base: base.parse().unwrap(),
+                not_null: false,
+                default: None,
+                checks: Default::default(),
+                collation: None,
+            };
+            s.types.insert(
+                "app.mood".parse().unwrap(),
+                ManagedType::Enum {
+                    values: vec!["sad".into()],
+                },
+            );
+            s.types
+                .insert("app.d_ok".parse().unwrap(), domain("integer"));
+            s.types
+                .insert("app.d_ok2".parse().unwrap(), domain("app.d_ok"));
+            let mut uses = |name: &str, ty: pbps_model::ColumnType| {
+                let mut t = table("integer", None);
+                t.columns.insert("v".into(), Column::new(ty));
+                s.tables.insert(name.parse().unwrap(), t);
+            };
+            uses("app.plain", "app.d_ok2".parse().unwrap());
+            if with_bit {
+                uses(
+                    "app.arr",
+                    "app.d_bit"
+                        .parse::<pbps_model::ColumnType>()
+                        .unwrap()
+                        .into_array(),
+                );
+                uses("app.chain", "app.d_chain".parse().unwrap());
+                s.types
+                    .insert("app.d_bit".parse().unwrap(), domain("bit(3)"));
+                s.types
+                    .insert("app.d_chain".parse().unwrap(), domain("app.d_bit"));
+                s.type_descriptions
+                    .insert("app.d_bit".parse().unwrap(), Default::default());
+            }
+            pulled
+        };
+        let mut pulled = build(true);
+        leave_out_what_validate_refuses(&mut pulled, pg().as_ref());
+        let kept = |p: &Pulled| -> Vec<String> {
+            p.schema
+                .types
+                .keys()
+                .map(|t| t.shown().to_string())
+                .collect()
+        };
+        assert_eq!(kept(&pulled), ["app.d_ok", "app.d_ok2", "app.mood"]);
+        let tables: Vec<_> = pulled
+            .schema
+            .tables
+            .keys()
+            .map(|t| t.shown().to_string())
+            .collect();
+        assert_eq!(tables, ["app.plain"]);
+        assert!(pulled.schema.type_descriptions.is_empty());
+        // Each is named with the type it needed.
+        for line in [
+            "type `app.d_bit` was left out: `pbps validate` refuses its declaration",
+            "type `app.d_chain` was left out: it is a domain over the type `app.d_bit`, which was left out",
+            "table `app.arr` was left out: column `v` is of the type `app.d_bit`, which was left out",
+            "table `app.chain` was left out: column `v` is of the type `app.d_chain`, which was left out",
+        ] {
+            assert!(
+                pulled.warnings.iter().any(|w| w.contains(line)),
+                "{line}: {:?}",
+                pulled.warnings
+            );
+        }
+        assert_eq!(pulled.warnings.len(), 4, "{:?}", pulled.warnings);
+        // Negative: where every type is fine nothing is left out or said.
+        let mut clean = build(false);
+        let before = clean.schema.clone();
+        leave_out_what_validate_refuses(&mut clean, pg().as_ref());
+        assert_eq!(clean.schema, before);
+        assert!(clean.warnings.is_empty(), "{:?}", clean.warnings);
     }
 
     /// A partition goes with a parent validation refuses, named, rather than
