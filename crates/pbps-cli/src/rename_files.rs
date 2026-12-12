@@ -40,6 +40,11 @@ pub(crate) fn carries(intents: &[Intent]) -> bool {
 }
 
 /// What a rename will write, decided and checked, not yet written.
+///
+/// Every way out of the command ends in one of two calls on it: [`apply_rewrite`]
+/// where identity resolved, or [`Rewrite::show_refused`] where something else
+/// refused first. So what the rewrite would have refused is never learned of a
+/// run later, and nothing is written in either case until identity is settled.
 pub(crate) struct Rewrite {
     files: Vec<Carried>,
     /// Every declaration the decision was made from, as read, in [`Carried::index`]
@@ -60,6 +65,16 @@ struct Carried {
     /// equals the walked file as edges, but only it holds the spellings `text`
     /// has, which the cross-file check reads.
     read: LoadedFile,
+}
+
+impl Rewrite {
+    /// Prints what the rewrite refuses, beside another refusal that came first
+    /// (an identity blocker, an identity tree it cannot plan). Nothing is written
+    /// whichever refuses, so the user learns of every step to take, `pbps fmt`
+    /// among them, in one run.
+    pub(crate) fn show_refused(&self) {
+        eprint!("{}", output::human(&self.refused));
+    }
 }
 
 /// What the user is told once the rename is recorded.
@@ -280,7 +295,7 @@ pub(crate) fn plan_rewrite(
 /// command (DEC-3325.3).
 pub(crate) fn apply_rewrite(rewrite: Rewrite) -> anyhow::Result<Report> {
     if !rewrite.refused.is_empty() {
-        eprint!("{}", output::human(&rewrite.refused));
+        rewrite.show_refused();
         return Err(Found::new("nothing was written").into());
     }
     let mut written = Vec::new();

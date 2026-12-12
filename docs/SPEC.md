@@ -2038,7 +2038,8 @@ a suppression's `on`, and `trusted_roles` for a role) are listed, not edited. A 
 
 A file the rename has to change must already be in canonical form (4.3):
 otherwise nothing is written, identity files included, and the refusal prints
-the `pbps fmt` command. The identity write is planned before the first declaration
+the `pbps fmt` command. The refusal is printed as well when identity cannot be resolved or its tree
+cannot be planned, which writes nothing either. The identity write is planned before the first declaration
 is written, so a refusal it can make writes nothing. Declarations are written
 first and the identity files last. A run that stops between two files is finished
 by the same command, with one exception: a stop after a moved trigger's file and

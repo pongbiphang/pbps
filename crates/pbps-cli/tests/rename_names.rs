@@ -1598,3 +1598,95 @@ fn a_failed_identity_write_with_nothing_rewritten_prints_the_bare_error() {
     assert!(!said.contains("the rename is not recorded"), "{said}");
     assert!(!said.contains("no declaration was written"), "{said}");
 }
+
+/// A project whose one declaration the rename must change is not canonical, and
+/// whose batch (`code` and `id` both renamed to `x`) has an identity blocker.
+fn blocked_batch_beside_a_file_to_change() -> Project {
+    let p = Project::standard(POSTGRES);
+    p.edit("parent.yml", "\n  code:\n", "\n  x:\n");
+    p.edit(
+        "parent.yml",
+        "\n  id:\n    type: integer\n    nullable: false\n",
+        "\n",
+    );
+    p.ok(&["fmt"]);
+    let child = p.read("child.yml");
+    p.write("child.yml", &format!("# kept by hand\n{child}"));
+    p
+}
+
+const BLOCKED: [&str; 7] = [
+    "intent",
+    "--rename",
+    "app.parent.code",
+    "x",
+    "--rename",
+    "app.parent.id",
+    "x",
+];
+
+/// #3398 item 6: the refusal of the rewrite is shown beside the identity blocker,
+/// so the `fmt` step is not learned of a run later.
+#[test]
+fn a_pending_rewrite_refusal_is_shown_beside_an_identity_blocker() {
+    let p = blocked_batch_beside_a_file_to_change();
+    let before = p.snapshot();
+    let o = p.run(&BLOCKED);
+    let said = text(&o);
+    assert_eq!(code(&o), 2, "{said}");
+    assert!(said.contains("nothing says which one you meant"), "{said}");
+    assert!(said.contains("not in canonical form"), "{said}");
+    assert!(said.contains(&native("schema/child.yml")), "{said}");
+    assert_eq!(p.snapshot(), before);
+}
+
+/// The same beside an identity-tree refusal (`child.yml` and `child.yaml` map to
+/// one identity file).
+#[test]
+fn a_pending_rewrite_refusal_is_shown_beside_an_identity_tree_refusal() {
+    let p = Project::standard(POSTGRES);
+    p.write(
+        "child.yaml",
+        "table: app.other\ncolumns:\n  id: {type: integer, nullable: false}\nprimary_key: [id]\n",
+    );
+    p.ok(&["fmt"]);
+    p.edit("parent.yml", "\n  code:\n", "\n  label:\n");
+    let child = p.read("child.yml");
+    p.write("child.yml", &format!("# kept by hand\n{child}"));
+    let before = p.snapshot();
+    let o = p.run(&["rename", "app.parent.code", "label"]);
+    let said = text(&o);
+    assert_eq!(code(&o), 1, "{said}");
+    assert!(said.contains("are both declared at"), "{said}");
+    assert!(said.contains("not in canonical form"), "{said}");
+    assert_eq!(p.snapshot(), before);
+}
+
+/// Item 6's negatives: a rewrite with nothing pending beside a blocker or an
+/// identity-tree refusal prints that alone.
+#[test]
+fn a_clean_rewrite_beside_a_refusal_prints_the_refusal_alone() {
+    let p = blocked_batch_beside_a_file_to_change();
+    p.write(
+        "child.yml",
+        &p.read("child.yml").replacen("# kept by hand\n", "", 1),
+    );
+    let o = p.run(&BLOCKED);
+    let said = text(&o);
+    assert_eq!(code(&o), 2, "{said}");
+    assert!(said.contains("nothing says which one you meant"), "{said}");
+    assert!(!said.contains("canonical"), "{said}");
+
+    let p = Project::standard(POSTGRES);
+    p.write(
+        "child.yaml",
+        "table: app.other\ncolumns:\n  id: {type: integer, nullable: false}\nprimary_key: [id]\n",
+    );
+    p.ok(&["fmt"]);
+    p.edit("parent.yml", "\n  code:\n", "\n  label:\n");
+    let o = p.run(&["rename", "app.parent.code", "label"]);
+    let said = text(&o);
+    assert_eq!(code(&o), 1, "{said}");
+    assert!(said.contains("are both declared at"), "{said}");
+    assert!(!said.contains("canonical"), "{said}");
+}

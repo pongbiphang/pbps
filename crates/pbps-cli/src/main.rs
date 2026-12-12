@@ -5313,7 +5313,12 @@ fn cmd_intent_with(
                 project,
                 &res.ids,
                 &loaded.declared_paths(&project.schema_dir())?,
-            )?;
+            )
+            .inspect_err(|_| {
+                if let Some(rewrite) = &rewrite {
+                    rewrite.show_refused();
+                }
+            })?;
             // Declarations first, identity last: a run that stops between the
             // two leaves the rename pending, and the same command finishes it.
             let report = rewrite.map(rename_files::apply_rewrite).transpose()?;
@@ -5330,6 +5335,9 @@ fn cmd_intent_with(
         }
         Err(blockers) => {
             eprintln!("{}", report::blockers_with_intents(&blockers, &supplied));
+            if let Some(rewrite) = &rewrite {
+                rewrite.show_refused();
+            }
             Err(Found::new("identity could not be resolved").into())
         }
     }
