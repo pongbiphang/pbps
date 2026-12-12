@@ -556,8 +556,15 @@ pub(super) async fn apply_staged_under_lock<D: crate::engine::ApplySession>(
                 "The ledger records everything that did complete. Fix the cause, then continue \
                  with `pbps apply --staged --resume`."
             };
+            let code = e
+                .chain()
+                .find_map(|frame| frame.downcast_ref::<pbps_db::DbError>())
+                .and_then(pbps_db::DbError::server_error_code);
+            let code = crate::engine::server_code_to_name(conn.driver(), code)
+                .map(|code| format!(" (server code {code})"))
+                .unwrap_or_default();
             return Err(e.context(format!(
-                "the database rejected statement {} of {total}; earlier committed statements were not rolled back:\n{}\n\n\
+                "the database rejected statement {} of {total}; earlier committed statements were not rolled back{code}:\n{}\n\n\
                  {recovery}",
                 i + 1,
                 stmt.sql

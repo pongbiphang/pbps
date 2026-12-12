@@ -22510,6 +22510,37 @@ fn doctor_reports_no_permission_finding_for_a_role_that_lacks_a_right() {
         serde_json::json!(["nowhere"]),
         "{absent}"
     );
+
+    // A schema question the server refuses is not "no schema is absent": it is
+    // unanswerable, and exits 1.
+    on_server(
+        connection,
+        "REVOKE SELECT ON pg_catalog.pg_namespace FROM PUBLIC",
+    );
+    let unread = d.run(&["doctor", "--db", &login, "--format", "json"]);
+    assert_eq!(code(&unread), 1, "{}{}", stdout(&unread), stderr(&unread));
+    let unread = json_output(unread);
+    let found: Vec<&serde_json::Value> = unread["findings"]
+        .as_array()
+        .unwrap()
+        .iter()
+        .filter(|f| f["id"] == "environment.unreadable")
+        .collect();
+    assert_eq!(found.len(), 1, "{unread}");
+    assert!(
+        found[0]["message"]
+            .as_str()
+            .unwrap()
+            .contains("pg_namespace"),
+        "{unread}"
+    );
+    assert!(
+        unread["data"]["environments"][0]
+            .get("absent_schemas")
+            .is_none(),
+        "{unread}"
+    );
+    assert_eq!(permission_findings(&unread), 0, "{unread}");
 }
 
 /// DEC-3443.1: a role that cannot read the deployment lock is told what the
@@ -22603,6 +22634,130 @@ fn doctor_tells_a_role_that_cannot_read_the_lock_the_engines_error_and_no_statem
 
     // The database goes before the cluster-wide role it holds grants for.
     drop(own);
+}
+
+/// DEC-3443.1: nothing predicts a missing privilege, so `apply` is where it is
+/// met. The refusal names the statement and how many there are, the engine's
+/// sentence and its code; a transaction takes the whole plan back, and the
+/// ledger gains one `failed` entry and keeps what it had recorded. Staged, the
+/// refusal carries the code beside the line that says how to go on.
+#[test]
+#[ignore = "needs a live PostgreSQL; set PBPS_TEST_PG_DB"]
+fn apply_without_create_on_a_schema_names_the_refused_statement_and_applies_nothing() {
+    struct Role(String, String);
+    impl Drop for Role {
+        fn drop(&mut self) {
+            let _ = try_on_server(&self.0, &format!("DROP ROLE IF EXISTS {}", self.1));
+        }
+    }
+    let server = server();
+    let role = Role(
+        server.clone(),
+        format!("pbps_apply3443_{}", std::process::id()),
+    );
+    let own = OwnDatabase::new(&server, "apply-refused");
+    let connection = own.connection();
+    let name = role.1.as_str();
+    // `a` is the role's; `b` it may enter and create nothing in. `public` is
+    // where its ledger goes.
+    on_server(
+        connection,
+        &format!(
+            "CREATE ROLE {name} LOGIN NOSUPERUSER PASSWORD 'apply-3443-secret'; \
+             CREATE SCHEMA a AUTHORIZATION {name}; CREATE SCHEMA b; \
+             GRANT USAGE ON SCHEMA b TO {name}; GRANT CREATE ON SCHEMA public TO {name}"
+        ),
+    );
+    let login = format!(
+        "{} user={name} password=apply-3443-secret",
+        connection
+            .split_whitespace()
+            .filter(|w| !w.starts_with("user=") && !w.starts_with("password="))
+            .collect::<Vec<_>>()
+            .join(" ")
+    );
+    let d = Demo::new("apply-refused");
+    let declare = |table: &str| {
+        std::fs::write(
+            d.dir.join(format!("schema/{table}.yml")),
+            format!("table: {table}\ncolumns:\n  id: {{type: integer}}\n"),
+        )
+        .unwrap();
+    };
+    declare("a.t");
+    succeeds(d.run(&["plan"]));
+    d.commit();
+    succeeds(d.run(&["bootstrap", "--db", &login]));
+
+    let latest = || -> serde_json::Value {
+        serde_json::from_str(&text_of(
+            connection,
+            "SELECT state_json FROM public.__pbps_state ORDER BY id DESC LIMIT 1",
+        ))
+        .unwrap()
+    };
+    let entries = |kind: &str| {
+        scalar(
+            connection,
+            &format!("SELECT count(*) FROM public.__pbps_state WHERE kind {kind}"),
+        )
+    };
+    let exists = |table: &str| {
+        scalar(
+            connection,
+            &format!("SELECT count(*) WHERE pg_catalog.to_regclass('{table}') IS NOT NULL"),
+        ) == 1
+    };
+    let no_password = |output: &Output| {
+        assert!(
+            !stdout(output).contains("apply-3443-secret")
+                && !stderr(output).contains("apply-3443-secret"),
+            "the password leaked"
+        );
+    };
+
+    // Staged first: the one statement is the refused one.
+    declare("b.v");
+    let staged = connected_artifact(&d, &login, true);
+    let refused = approved_apply(&d, &login, &staged, &["--staged"]);
+    no_password(&refused);
+    let said = stderr(&refused);
+    assert_eq!(code(&refused), 1, "{said}");
+    for part in [
+        "the database rejected statement 1 of 1; earlier committed statements were not \
+         rolled back (server code 42501):",
+        "permission denied for schema b",
+        "pbps apply --staged --resume",
+    ] {
+        assert!(said.contains(part), "{part:?} in {said}");
+    }
+    assert!(!exists("b.v"));
+
+    // Transactional, behind a statement that would have succeeded.
+    declare("a.u");
+    let plan = connected_artifact(&d, &login, false);
+    let recorded = latest();
+    let (applied, failed) = (entries("<> 'failed'"), entries("= 'failed'"));
+    let refused = approved_apply(&d, &login, &plan, &[]);
+    no_password(&refused);
+    let said = stderr(&refused);
+    assert_eq!(code(&refused), 1, "{said}");
+    for part in [
+        "the database rejected this statement, and the whole plan was rolled back \
+         (statement 2 of 2, server code 42501):",
+        "\"b\".\"v\"",
+        "permission denied for schema b",
+    ] {
+        assert!(said.contains(part), "{part:?} in {said}");
+    }
+    assert!(!exists("a.u") && !exists("b.v"), "nothing is applied");
+    assert_eq!(entries("<> 'failed'"), applied, "no state was recorded");
+    assert_eq!(entries("= 'failed'"), failed + 1, "the refusal is audited");
+    let audited = latest();
+    for part in ["schema", "ids"] {
+        assert!(!audited[part].is_null(), "{audited}");
+        assert_eq!(audited[part], recorded[part], "{part} moved");
+    }
 }
 
 #[test]

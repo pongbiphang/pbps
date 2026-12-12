@@ -1163,6 +1163,16 @@ pub fn lock_read_remedy(driver: Driver) -> String {
     (profile::profile(driver).lock_read_remedy)()
 }
 
+/// The server's code for a statement it refused, to name beside it
+/// (DEC-3443.1). `doctor` predicts no refusal, so this is where an account that
+/// lacks a right reads what the engine said.
+///
+/// `None` where the error carries no code, and where the driver's own sentence,
+/// printed below the refusal, already does.
+pub fn server_code_to_name(driver: Driver, code: Option<String>) -> Option<String> {
+    code.filter(|_| !profile::profile(driver).driver_message_names_the_code)
+}
+
 /// The step of reading an environment that failed (#1817, DEC-1817.1).
 ///
 /// A report of one environment's state is three reads: a connection, then the
@@ -1910,6 +1920,22 @@ mod tests {
             "unsafe data trigger `audit.enforce_price` on `sales.orders`: this trigger is not \
              part of the recorded baseline"
         );
+    }
+
+    /// DEC-3443.1: the refusal names the server's code once. SQL Server's
+    /// driver sentence already carries it (pinned live, where the whole report
+    /// is read); the other two do not.
+    #[test]
+    fn a_refused_statements_code_is_named_where_the_driver_does_not_name_it() {
+        let code = || Some("42501".to_owned());
+        assert_eq!(server_code_to_name(Driver::Postgres, code()), code());
+        assert_eq!(server_code_to_name(Driver::Sqlite, code()), code());
+        assert_eq!(server_code_to_name(Driver::Mssql, code()), None);
+        // Negative: a failure with no code, a connection that dropped say,
+        // names none.
+        for driver in all_drivers() {
+            assert_eq!(server_code_to_name(driver, None), None);
+        }
     }
 
     /// The shape `execute_statements` and `apply_staged_under_lock` build

@@ -65,6 +65,9 @@ pub(crate) struct Profile {
     pub revalidates_read_inside_own_transaction: bool,
     /// Read by [`lock_read_remedy`].
     pub lock_read_remedy: fn() -> String,
+    /// Whether the driver's own sentence for a server refusal already carries
+    /// the server's code (read by [`server_code_to_name`]).
+    pub driver_message_names_the_code: bool,
     /// What `doctor` advises checking when an environment cannot be reached.
     pub unreachable_remedy: &'static str,
     /// What `doctor` labels the engine's version line (`"server"` or
@@ -118,6 +121,8 @@ static MSSQL: Profile = Profile {
     truncate_reason: pbps_mssql::state::truncate_reason,
     revalidates_read_inside_own_transaction: false,
     lock_read_remedy: mssql_lock_read_remedy,
+    // `Token error: '…' on server … (code: 262, state: 1, class: 14)`.
+    driver_message_names_the_code: true,
     unreachable_remedy: "check the variable named by `url_env:`, the host, and the firewall",
     version_label: "server",
     online_depends_on_the_edition: true,
@@ -139,6 +144,7 @@ static POSTGRES: Profile = Profile {
     truncate_reason: pbps_pg::state::truncate_reason,
     revalidates_read_inside_own_transaction: true,
     lock_read_remedy: postgres_lock_read_remedy,
+    driver_message_names_the_code: false,
     unreachable_remedy: "check the variable named by `url_env:`, the host, and the firewall",
     version_label: "server",
     online_depends_on_the_edition: false,
@@ -163,6 +169,7 @@ static SQLITE: Profile = Profile {
     truncate_reason: pbps_sqlite::state::truncate_reason,
     revalidates_read_inside_own_transaction: false,
     lock_read_remedy: sqlite_lock_read_remedy,
+    driver_message_names_the_code: false,
     unreachable_remedy: "check the path in `url_env:` (or `--db`), that the file exists, and file and directory permissions",
     version_label: "library",
     online_depends_on_the_edition: false,

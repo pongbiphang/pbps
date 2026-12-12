@@ -6685,6 +6685,200 @@ fn doctor_mssql_names_no_grant_for_a_lock_name_that_is_not_a_table() {
     drop(db);
 }
 
+/// A login of a test's own that may read and alter the schemas `a` and `b` and
+/// write the ledger, and was never granted `CREATE TABLE`. Returns it with its
+/// connection string to `own`.
+fn login_without_create_table(own: &OwnDatabase, login: &str) -> String {
+    let password = "pbpsNoCreate!3443";
+    on_server(
+        &own.server,
+        &format!("CREATE LOGIN [{login}] WITH PASSWORD = '{password}', CHECK_POLICY = OFF;"),
+    );
+    on_server(
+        own.connection(),
+        &format!(
+            "CREATE USER [{login}] FOR LOGIN [{login}]; \
+             EXEC(N'CREATE SCHEMA a;'); EXEC(N'CREATE SCHEMA b;'); \
+             GRANT VIEW DEFINITION TO [{login}]; \
+             GRANT SELECT ON sys.sql_expression_dependencies TO [{login}]; \
+             GRANT SELECT, INSERT, DELETE, ALTER, REFERENCES ON SCHEMA::a TO [{login}]; \
+             GRANT SELECT, INSERT, DELETE, ALTER, REFERENCES ON SCHEMA::b TO [{login}]; \
+             GRANT SELECT, INSERT, DELETE, ALTER ON SCHEMA::dbo TO [{login}];"
+        ),
+    );
+    let base = own
+        .connection()
+        .split(';')
+        .filter(|part| {
+            let key = part.split('=').next().unwrap_or("").trim();
+            !["user id", "uid", "password", "pwd"]
+                .iter()
+                .any(|credential| key.eq_ignore_ascii_case(credential))
+        })
+        .collect::<Vec<_>>()
+        .join(";");
+    with_key(&with_key(&base, "User Id", login), "Password", password)
+}
+
+/// DEC-3443.1: `doctor` shows the account it connected as and predicts nothing
+/// about what it may do. A login that lacks a right gets no permission finding,
+/// and the exit follows the checks that remain.
+#[test]
+#[ignore = "needs a live SQL Server; set PBPS_TEST_DB"]
+fn doctor_reports_no_permission_finding_for_a_login_that_lacks_a_right() {
+    let server = std::env::var("PBPS_TEST_DB").expect("PBPS_TEST_DB");
+    let db = OwnDatabase::new(&server, "doctorlacking3443");
+    let login = format!("pbps_lacking3443_{}", std::process::id());
+    let as_login = login_without_create_table(&db, &login);
+    let refused = try_on_server(&as_login, "CREATE TABLE b.probe (id int);")
+        .expect_err("the login may not create a table");
+    assert!(
+        refused.contains("CREATE TABLE permission denied"),
+        "{refused}"
+    );
+
+    let project = Demo::new("doctorlacking3443");
+    let var = format!("PBPS_DOCTOR_LACKING3443_{}", std::process::id());
+    std::fs::write(
+        project.dir.join("pbps.yml"),
+        format!("dialect: mssql\nenvironments:\n  test:\n    url_env: {var}\n"),
+    )
+    .unwrap();
+    project.table("table: a.t\ncolumns:\n  id: {type: int}\n");
+    assert_eq!(code(&project.run(&["plan"])), 0);
+    project.commit();
+    let output = Command::new(BIN)
+        .arg("--project")
+        .arg(&project.dir)
+        .args(["doctor", "--format", "json"])
+        .env(&var, &as_login)
+        .output()
+        .unwrap();
+    let report: serde_json::Value = serde_json::from_str(&stdout(&output))
+        .unwrap_or_else(|e| panic!("{e}: {}", stdout(&output)));
+    assert_eq!(code(&output), 0, "{report}");
+    assert!(
+        !report["findings"]
+            .as_array()
+            .unwrap()
+            .iter()
+            .any(|f| f["id"].as_str().unwrap().starts_with("permission.")),
+        "{report}"
+    );
+    let environment = &report["data"]["environments"][0];
+    assert_eq!(environment["account"], login.as_str(), "{report}");
+    assert!(environment.get("missing_permissions").is_none(), "{report}");
+
+    drop_test_login(&server, &login);
+    drop(db);
+}
+
+/// DEC-3443.1: nothing predicts a missing permission, so `apply` is where it is
+/// met. The refusal names the statement and how many there are, and carries the
+/// engine's sentence and code once; the transaction takes the whole plan back,
+/// and the ledger gains one `failed` entry and keeps what it had recorded.
+#[test]
+#[ignore = "needs a live SQL Server; set PBPS_TEST_DB"]
+fn apply_without_create_table_names_the_refused_statement_and_applies_nothing() {
+    let server = std::env::var("PBPS_TEST_DB").expect("PBPS_TEST_DB");
+    let db = OwnDatabase::new(&server, "applyrefused3443");
+    let connection = db.connection();
+    let login = format!("pbps_refused3443_{}", std::process::id());
+    let as_login = login_without_create_table(&db, &login);
+    let d = Demo::new("applyrefused3443");
+    d.table("table: a.t\ncolumns:\n  id: {type: int}\n");
+    let view = d.dir.join("schema/a.w.yml");
+    std::fs::write(&view, "view: a.w\ndefinition: |-\n  SELECT id FROM a.t\n").unwrap();
+    assert_eq!(code(&d.run(&["plan"])), 0);
+    d.commit();
+    let built = d.run(&["bootstrap", "--db", connection]);
+    assert_eq!(code(&built), 0, "{}", stderr(&built));
+
+    // A view drop, which the login may run, and then a table, which it may not
+    // create.
+    std::fs::remove_file(&view).unwrap();
+    std::fs::write(
+        d.dir.join("schema/b.v.yml"),
+        "table: b.v\ncolumns:\n  id: {type: int}\n",
+    )
+    .unwrap();
+    assert_eq!(code(&d.run(&["plan"])), 0);
+    d.commit();
+    let artifact = d.dir.join("refused-plan.json");
+    let planned = d.run(&[
+        "plan",
+        "--db",
+        &as_login,
+        "--out",
+        artifact.to_str().unwrap(),
+    ]);
+    assert_eq!(code(&planned), 0, "{}", stderr(&planned));
+
+    let latest = || -> serde_json::Value {
+        serde_json::from_str(&text_on_server(
+            connection,
+            "SELECT TOP (1) state_json FROM dbo.__pbps_state ORDER BY id DESC",
+        ))
+        .unwrap()
+    };
+    let entries = |kind: &str| {
+        text_on_server(
+            connection,
+            &format!(
+                "SELECT CONVERT(nvarchar(20), COUNT(*)) FROM dbo.__pbps_state WHERE kind {kind}"
+            ),
+        )
+        .parse::<u32>()
+        .unwrap()
+    };
+    let recorded = latest();
+    let (applied, failed) = (entries("<> 'failed'"), entries("= 'failed'"));
+    let refused = d.run(&[
+        "apply",
+        "--db",
+        &as_login,
+        "--plan",
+        artifact.to_str().unwrap(),
+        "--checksum",
+        &plan_checksum(&artifact),
+        "--allow",
+        "destructive",
+    ]);
+    let said = stderr(&refused);
+    assert_eq!(code(&refused), 1, "{said}");
+    for part in [
+        "the database rejected this statement, and the whole plan was rolled back \
+         (statement 2 of 2):",
+        "CREATE TABLE [b].[v]",
+        "CREATE TABLE permission denied",
+        "code: 262",
+    ] {
+        assert!(said.contains(part), "{part:?} in {said}");
+    }
+    // The driver's own sentence carries the code, so it is not said again.
+    assert!(!said.contains("server code"), "{said}");
+    assert_eq!(said.matches("code: 262").count(), 1, "{said}");
+    assert!(!said.contains("pbpsNoCreate"), "the password leaked");
+    let exists = |object: &str| {
+        text_on_server(
+            connection,
+            &format!("SELECT CONVERT(nvarchar(1), IIF(OBJECT_ID(N'{object}') IS NULL, 0, 1))"),
+        )
+    };
+    assert_eq!(exists("a.w"), "1", "the view that was dropped is back");
+    assert_eq!(exists("b.v"), "0");
+    assert_eq!(entries("<> 'failed'"), applied, "no state was recorded");
+    assert_eq!(entries("= 'failed'"), failed + 1, "the refusal is audited");
+    let audited = latest();
+    for part in ["schema", "ids"] {
+        assert!(!audited[part].is_null(), "{audited}");
+        assert_eq!(audited[part], recorded[part], "{part} moved");
+    }
+
+    drop_test_login(&server, &login);
+    drop(db);
+}
+
 // ---- Phase 3.1: the interactive prompt (SPEC 6.3) ----
 
 /// The conversation itself is unit-tested in `prompt`; what only the real binary
