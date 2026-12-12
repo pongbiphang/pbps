@@ -231,16 +231,6 @@ pub(crate) fn plan_rewrite(
                 .insert(slot);
         }
     }
-    // A contract spells the table as it was, whatever the batch calls it now.
-    let table_renames: BTreeMap<TableName, TableName> = intents
-        .iter()
-        .filter_map(|intent| {
-            let Intent::RenameTable { from, to } = intent else {
-                return None;
-            };
-            Some((from.clone(), to.clone()))
-        })
-        .collect();
     let mut changes = Vec::new();
     let mut old_names = BTreeSet::new();
     for intent in intents {
@@ -261,12 +251,7 @@ pub(crate) fn plan_rewrite(
                 slots.join(", ")
             ));
         }
-        left.extend(contracts(
-            project,
-            &before.schema.tables,
-            &table_renames,
-            &renamed,
-        ));
+        left.extend(contracts(project, &before.schema.tables, &renamed));
         old_names.insert(renamed.leaf);
     }
 
@@ -665,7 +650,6 @@ impl Renamed {
 fn contracts(
     project: &Project,
     tables: &BTreeMap<TableName, Table>,
-    table_renames: &BTreeMap<TableName, TableName>,
     renamed: &Renamed,
 ) -> Vec<output::Finding> {
     // A partition's columns are its root's: an entry may spell either.
@@ -679,59 +663,49 @@ fn contracts(
             text.parse::<TableName>().is_ok_and(|t| t == *from)
                 || text.parse::<ColumnRef>().is_ok_and(|c| c.table == *from)
         }
-        // The renamed column's table is the one the declarations have now, and an
-        // entry still spells the one the same batch renamed away from.
-        Root::Column(column) => text.parse::<ColumnRef>().is_ok_and(|c| {
-            let table = table_renames.get(&c.table).unwrap_or(&c.table);
-            c.name == column.name && root(table) == root(&column.table)
-        }),
+        Root::Column(column) => text
+            .parse::<ColumnRef>()
+            .is_ok_and(|c| c.name == column.name && root(&c.table) == root(&column.table)),
         Root::Role(from) => text.strip_prefix("role ") == Some(from.raw()),
         // `Renamed::of` makes no other kind.
         Root::Type(_) | Root::Module(_) => false,
     };
-    // The name the line gives. Every line names what the declaration was called
-    // (`renamed.old`), which is what the entry spells, except for a column whose
-    // table the same batch renames: its entry is `app.parent.code` and the
-    // declaration is `app.master.code` by now, a spelling the user cannot find in
-    // `pbps.yml`. There the line gives the entry's own text.
-    let printed = |entry: &str| -> String {
-        let renamed_away = entry
-            .parse::<ColumnRef>()
-            .is_ok_and(|c| table_renames.contains_key(&c.table));
-        match &renamed.root {
-            Root::Column(_) if renamed_away => pbps_model::escape::Escaped(entry).to_string(),
-            Root::Column(_) | Root::Table(_) | Root::Role(_) | Root::Type(_) | Root::Module(_) => {
-                renamed.old.clone()
-            }
-        }
+    // Each line names the entry as it is written in `pbps.yml`, which is what the
+    // user can find and edit: not the declaration's name, which a partition's
+    // column spelled by its root, or a column whose table the same batch renames,
+    // would not match. One line per matching entry, so every place is listed; two
+    // entries of a list with the same text are one place.
+    let named = |at: String, entries: Vec<&str>| {
+        let mut seen = BTreeSet::new();
+        entries
+            .into_iter()
+            .filter(|entry| names_old(entry) && seen.insert(*entry))
+            .map(|entry| (at.clone(), pbps_model::escape::Escaped(entry).to_string()))
+            .collect::<Vec<_>>()
     };
     let mut at: Vec<(String, String)> = Vec::new();
     if let Root::Role(role) = &renamed.root
         && project.config.trusted_roles.contains(role)
     {
-        at.push(("trusted_roles".to_owned(), renamed.old.clone()));
+        at.push(("trusted_roles".to_owned(), role.shown().to_string()));
     }
     for (name, consumer) in &project.config.consumers {
         for (key, entries) in [("uses", &consumer.uses), ("writes", &consumer.writes)] {
-            if let Some(entry) = entries.iter().find(|entry| names_old(entry)) {
-                at.push((
-                    format!("consumers.{}.{key}", pbps_model::escape::Escaped(name)),
-                    printed(entry),
-                ));
-            }
+            at.extend(named(
+                format!("consumers.{}.{key}", pbps_model::escape::Escaped(name)),
+                entries.iter().map(String::as_str).collect(),
+            ));
         }
     }
     if let Some(policies) = &project.config.policies {
         for suppression in &policies.suppress {
-            if let Some(on) = suppression.on.as_deref().filter(|on| names_old(on)) {
-                at.push((
-                    format!(
-                        "policies.suppress `{}`",
-                        pbps_model::escape::Escaped(&suppression.rule)
-                    ),
-                    printed(on),
-                ));
-            }
+            at.extend(named(
+                format!(
+                    "policies.suppress `{}`",
+                    pbps_model::escape::Escaped(&suppression.rule)
+                ),
+                suppression.on.as_deref().into_iter().collect(),
+            ));
         }
     }
     at.into_iter()
