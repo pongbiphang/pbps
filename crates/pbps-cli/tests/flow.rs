@@ -1022,6 +1022,43 @@ fn an_offline_plan_spells_a_routine_the_same_way_on_both_sides() {
     );
 }
 
+/// An offline plan refuses `revalidate: skip` on SQL Server after the
+/// routine-identity pass, as `validate` does, so both name the routine in the
+/// dialect's spelling, not the file's (#3397).
+#[test]
+fn an_offline_plan_names_a_refused_skip_as_validate_does() {
+    let d = Demo::new("plan-skip-spelling");
+    let skip = |args: &str, revalidate: &str| {
+        std::fs::write(
+            d.dir.join("schema/dbo.f.function.yml"),
+            format!(
+                "function: dbo.f({args}){revalidate}\ndefinition: |-\n  (@a int) RETURNS int AS BEGIN RETURN @a END\n"
+            ),
+        )
+        .unwrap();
+    };
+    // `integer` is the file's spelling; SQL Server's is `int`.
+    skip("integer", "\nrevalidate:\n  skip: measured");
+    let plan = d.run(&["plan"]);
+    assert_ne!(code(&plan), 0, "{}", stdout(&plan));
+    let validate = d.run(&["validate"]);
+    assert_ne!(code(&validate), 0, "{}", stdout(&validate));
+    let named = |err: &str| {
+        err.lines()
+            .find(|l| l.contains("revalidate: skip"))
+            .map(str::to_owned)
+            .unwrap_or_else(|| panic!("no skip refusal in: {err}"))
+    };
+    let (plan_line, validate_line) = (named(&stderr(&plan)), named(&stderr(&validate)));
+    assert!(plan_line.contains("`dbo.f(int)`"), "{plan_line}");
+    assert!(!plan_line.contains("integer"), "{plan_line}");
+    assert!(validate_line.contains("`dbo.f(int)`"), "{validate_line}");
+    // Negative: without the key the offline plan has nothing to refuse.
+    skip("integer", "");
+    let o = d.run(&["plan"]);
+    assert_eq!(code(&o), 0, "{}", stderr(&o));
+}
+
 /// The routine-identity pass re-keys a role's grants too, and two targets
 /// that spell one routine are a collision to report, not a map entry to
 /// overwrite: kept silently, the later permission set would replace the

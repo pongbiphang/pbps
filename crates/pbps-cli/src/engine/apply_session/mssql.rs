@@ -86,6 +86,14 @@ impl ApplySession for pbps_mssql::Mssql {
         stored_ids: &IdsFile,
     ) -> anyhow::Result<()> {
         let found = plan_session::mssql::module_dependents(conn, changes).await?;
-        refuse_unaccounted_dependents("SQL Server", changes, &found, names, stored, stored_ids)
+        refuse_unaccounted_dependents(
+            "SQL Server",
+            true,
+            changes,
+            &found,
+            names,
+            stored,
+            stored_ids,
+        )
     }
 }

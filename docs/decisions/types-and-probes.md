@@ -6562,7 +6562,10 @@ it edited; a `skip` never reaches the differ's step, whose edited predicate is
 a new judgement; matching routine names in the check's text was
 rejected, since a quoted name or a string literal fools it either way.
 The reason is required and non-empty; the key is refused on a view or a
-trigger; `fmt` writes it back. It is an annotation, held beside the module and
+trigger; `fmt` writes it back. A forced `pull` does not: it replaces the
+declarations with what the catalog holds (DEC-1790.1), and the catalog has no
+source for the key, so it is lost there as any declaration-only key is, and
+the next rebuild validates its checks again (#3397). It is an annotation, held beside the module and
 not in it, so the module still equals the catalog's. The saved plan seals it
 as `strategy.revalidate: skip` on the change, which is what apply emits from;
 the reason is a report remark and, like every remark, is not sealed. The plan

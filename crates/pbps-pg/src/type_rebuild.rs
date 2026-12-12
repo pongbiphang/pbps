@@ -649,10 +649,10 @@ fn verdict(
         // A type rebuild does not take a domain's check off and put it back
         // (only a module rebuild does, #2563 slice 3), so it refuses here as it
         // did when the reader could not name the check.
+        // The name is shown escaped, as its siblings' are (#3397).
         Holds::DomainCheck { domain, .. } => Verdict::Refuse(format!(
-            "a constraint on domain {}.{} rather than on a table, which this model does not hold",
-            domain.schema(),
-            domain.name()
+            "a constraint on domain {} rather than on a table, which this model does not hold",
+            domain.shown()
         )),
         Holds::Unrepresentable(why) => {
             // Keys, unique and exclusion constraints and extended statistics
@@ -785,6 +785,32 @@ mod tests {
                 Verdict::Fine
             ));
         }
+    }
+
+    /// The refusal of a domain's check shows the domain's name escaped, as
+    /// its siblings do, so a name with a line break cannot forge a line of
+    /// the message (#3397).
+    #[test]
+    fn a_domain_check_refusal_shows_the_domain_name_escaped() {
+        let refused = |name: &str| {
+            let domain = pbps_model::TypeRef::new("app", name).unwrap();
+            let held = dependent(Holds::DomainCheck {
+                domain,
+                name: "c".into(),
+            });
+            match verdict(Level::Type, &held, &plan(vec![]), None, &Default::default()) {
+                Verdict::Refuse(why) => why,
+                Verdict::Fine | Verdict::Rebuild(_) => panic!("a domain's check is refused"),
+            }
+        };
+        let forged = refused("d\nerror: forged");
+        assert!(!forged.contains('\n'), "{forged}");
+        assert!(forged.contains("a constraint on domain app."), "{forged}");
+        // Negative: a plain name reads as it did.
+        assert_eq!(
+            refused("d"),
+            "a constraint on domain app.d rather than on a table, which this model does not hold"
+        );
     }
 
     #[test]

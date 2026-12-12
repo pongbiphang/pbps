@@ -114,6 +114,14 @@ impl ApplySession for pbps_pg::Postgres {
         stored_ids: &IdsFile,
     ) -> anyhow::Result<()> {
         let found = plan_session::postgres::module_dependents(conn, changes).await?;
-        refuse_unaccounted_dependents("PostgreSQL", changes, &found, names, stored, stored_ids)
+        refuse_unaccounted_dependents(
+            "PostgreSQL",
+            false,
+            changes,
+            &found,
+            names,
+            stored,
+            stored_ids,
+        )
     }
 }

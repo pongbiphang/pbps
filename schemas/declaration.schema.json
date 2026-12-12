@@ -1865,7 +1865,7 @@
           "default": null
         },
         "revalidate": {
-          "description": "`revalidate: {skip: <reason>}` on a routine: the checks put back around\nits rebuild stay `NOT VALID` rather than being checked against the rows\nalready there (#2563 slice 3). The reason is required and the plan\nshows it beside each check. Persistent, like `public_execute:`, and\npreserved by `fmt`.",
+          "description": "`revalidate: {skip: <reason>}` on a routine: the checks put back around\nits rebuild stay `NOT VALID` rather than being checked against the rows\nalready there (#2563 slice 3). The reason is required and the plan\nshows it beside each check. Persistent, like `public_execute:`, and\npreserved by `fmt`. The catalog cannot hold it, so a forced `pull`,\nwhich replaces the declarations with the catalog's, does not keep it.",
           "anyOf": [
             {
               "$ref": "#/$defs/RevalidateDto"

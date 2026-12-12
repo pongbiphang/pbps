@@ -535,7 +535,8 @@ pub struct ModuleDto {
     /// its rebuild stay `NOT VALID` rather than being checked against the rows
     /// already there (#2563 slice 3). The reason is required and the plan
     /// shows it beside each check. Persistent, like `public_execute:`, and
-    /// preserved by `fmt`.
+    /// preserved by `fmt`. The catalog cannot hold it, so a forced `pull`,
+    /// which replaces the declarations with the catalog's, does not keep it.
     #[serde(default)]
     pub revalidate: Option<RevalidateDto>,
 }

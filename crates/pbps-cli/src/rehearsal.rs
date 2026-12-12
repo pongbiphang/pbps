@@ -1061,7 +1061,7 @@ fn classify(remaining: &ChangeSet, engine: &Schema) -> (Vec<String>, Vec<String>
             // uses it — as non-convergence it would mean `plan --dev` could
             // never pass on a schema that documents a deprecated column.
             Change::Column(ColumnChange::SetColumnDeprecated { .. }) => {}
-            other => structural.push(crate::report::describe(other)),
+            _ => structural.push(crate::report::describe_planned(p)),
         }
     }
     (structural, spelling)
@@ -1431,6 +1431,46 @@ mod tests {
         // half is wrong.
         assert!(structural[0].contains("SELECT 2 AS two"), "{structural:?}");
         assert!(structural[0].contains("SELECT 1 AS one"), "{structural:?}");
+    }
+
+    /// A domain check put back under `revalidate: skip` is added `NOT VALID`,
+    /// so the rehearsal's summary of what is left must say so, as the plan's
+    /// line does, not that it validates every row (#3397).
+    #[test]
+    fn a_skipped_domain_check_left_over_is_described_as_not_validated() {
+        let domain = |checks: &[(&str, &str)]| pbps_model::ManagedType::Domain {
+            base: "text".parse().unwrap(),
+            not_null: false,
+            default: None,
+            checks: checks
+                .iter()
+                .map(|(n, t)| ((*n).into(), (*t).to_owned()))
+                .collect(),
+            collation: None,
+        };
+        let left = |revalidate| {
+            let mut p = planned(Change::TypeValue(
+                pbps_model::TypeValueChange::AlterDomain {
+                    uid: "y_000001".parse().unwrap(),
+                    name: "app.code".parse().unwrap(),
+                    from: Box::new(domain(&[])),
+                    to: Box::new(domain(&[("ck", "VALUE <> ''")])),
+                    half: pbps_model::DomainHalf::Tighten,
+                },
+            ));
+            p.strategy.revalidate = revalidate;
+            classify(&ChangeSet { changes: vec![p] }, &Schema::default()).0
+        };
+        let skipped = left(pbps_model::Revalidate::Skip);
+        assert_eq!(skipped.len(), 1, "{skipped:?}");
+        assert!(skipped[0].contains("NOT VALID"), "{skipped:?}");
+        assert!(!skipped[0].contains("every existing row"), "{skipped:?}");
+        // Negative: a check put back validated still says it validates.
+        let validated = left(pbps_model::Revalidate::Rows);
+        assert!(
+            validated[0].contains("validated over every existing row"),
+            "{validated:?}"
+        );
     }
 
     /// Deprecation is a fact about the declarations; the emitter writes nothing

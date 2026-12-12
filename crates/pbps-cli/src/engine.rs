@@ -1637,9 +1637,11 @@ pub async fn planning_dialect(conn: &mut Conn) -> anyhow::Result<pbps_pg::Postgr
 
 /// What the saved plan must still remove before each module's drop, given the
 /// dependents the engine just read: the one refusal both engines share, said in
-/// the engine's name.
+/// the engine's name. `in_place` is for an engine that changes a module in
+/// place (SQL Server's `CREATE OR ALTER`), whose plan may drop nothing.
 fn refuse_unaccounted_dependents(
     engine: &str,
+    in_place: bool,
     changes: &ChangeSet,
     found: &BTreeMap<pbps_model::ModuleId, Vec<pbps_pg::modules::Dependent>>,
     names: pbps_model::plan_names::PlanNames<'_>,
@@ -1657,13 +1659,28 @@ fn refuse_unaccounted_dependents(
     let left = crate::dependents::unaccounted(changes, found, &partitions, &sources);
     if !left.is_empty() {
         anyhow::bail!(
-            "module_dependents ({engine}): the database now holds dependents this plan does not \
-             remove before dropping what they depend on, so the engine would refuse the drop:\n  {}\n\
-             Plan again, so the plan accounts for them where the approver can see it.",
-            left.join("\n  ")
+            "{}",
+            unaccounted_dependents_refusal(engine, in_place, &left)
         );
     }
     Ok(())
+}
+
+/// The refusal's words. On an engine that changes a module in place, a holder
+/// blocks the change as it blocks a drop, and the saved plan may hold no drop
+/// at all, so the words name both (#3397).
+fn unaccounted_dependents_refusal(engine: &str, in_place: bool, left: &[String]) -> String {
+    let (before, refused) = if in_place {
+        ("changing or dropping what they depend on", "that statement")
+    } else {
+        ("dropping what they depend on", "the drop")
+    };
+    format!(
+        "module_dependents ({engine}): the database now holds dependents this plan does not \
+         remove before {before}, so the engine would refuse {refused}:\n  {}\n\
+         Plan again, so the plan accounts for them where the approver can see it.",
+        left.join("\n  ")
+    )
 }
 
 /// Artifact readers route by the engine named in the saved file, without a
@@ -1714,6 +1731,34 @@ mod command_agreement_tests;
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    /// Apply's refusal of a holder the saved plan does not remove says
+    /// "changing or dropping" where the engine changes a module in place, as
+    /// SQL Server's saved `CREATE OR ALTER` drops nothing, and keeps "the
+    /// drop" where a changed module is dropped and created (#3397).
+    #[test]
+    fn the_unaccounted_holder_refusal_names_an_in_place_change() {
+        let left = ["CHECK app.t.ck calls `app.f`".to_owned()];
+        let in_place = unaccounted_dependents_refusal("SQL Server", true, &left);
+        assert!(
+            in_place.contains("before changing or dropping what they depend on"),
+            "{in_place}"
+        );
+        assert!(
+            in_place.contains("would refuse that statement"),
+            "{in_place}"
+        );
+        assert!(!in_place.contains("the drop"), "{in_place}");
+        assert!(in_place.contains("CHECK app.t.ck"), "{in_place}");
+        // Negative: an engine that rebuilds a module keeps the drop's words.
+        let rebuilt = unaccounted_dependents_refusal("PostgreSQL", false, &left);
+        assert!(
+            rebuilt.contains(
+                "before dropping what they depend on, so the engine would refuse the drop"
+            ),
+            "{rebuilt}"
+        );
+    }
 
     /// #1630: what a server without history retention refuses is an
     /// answered question. A connected JSON plan reports it as an error
