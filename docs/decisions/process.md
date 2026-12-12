@@ -2779,3 +2779,74 @@ Rejected: folding the case into second-condition with a larger deduction,
 which gives a finding with an ordinary input and one unusual condition the
 same loss as one whose combination nobody produces. Rejected: a deduction the
 agent applies without naming the input, for the reason above.
+
+<a id="dec-3164-1"></a>
+
+**DEC-3164.1. `proof` builds into a directory named after the proved tree, and
+`--rerun-unregistered` refuses a proof recorded anywhere else.** DEC-3106.1
+compared the master and head proofs of one pair. A directory that a third run
+built another tree into passed, because only the pair was looked at: a pair
+refused for sharing a directory, then the head proof recorded again elsewhere,
+leaves the master proof in the formerly shared one (#3164).
+
+`proof` now sets `CARGO_TARGET_DIR` for its child to
+`<target directory Cargo reports>/pbps-proof/<tree>`, and nothing else. `<tree>`
+is the tree id that `tree_identity` has already checked to be hexadecimal, so it
+needs no escaping. The target is asked of Cargo under the caller's environment,
+so an operator's `CARGO_TARGET_DIR` or `target` link becomes the base and no
+longer the directory. The proof records the directories Cargo reports under the
+child's environment. `gate_rerun.py` refuses a proof of which any recorded
+directory has no `pbps-proof/<its own tree>` component pair, and says to record
+it again with the current `proof`. The shared-directory check of DEC-3106.1
+stays, as a second line behind it.
+
+- *Why documentation alone was not enough.* PR #3163 told the operator to use
+  "a directory no other tree has built into" and left it there. What that leaves
+  open is a check that passes when it should refuse, with a pass of the wrong
+  binary recorded and no error, and the realistic route above reaches it by
+  recording only the proof that was refused.
+- *Why the name, not a comparison.* A rule over the two proofs can only refuse
+  what they show. A directory derived from the tree cannot have another tree in
+  it unless someone built there by hand, and the recorded name makes that the
+  operator's choice to defend, not a gap in the check.
+- *Every kind that runs Cargo.* An exact test, `--cargo-check` and a whole
+  Python check, which builds the workspace through `ignored_test_inventory.py`.
+- *Which setting is refused.* `proof` refuses, before any child runs, a caller
+  with a configured build directory: `CARGO_BUILD_BUILD_DIR` in the
+  environment, or a `cargo metadata` under the caller's environment that
+  reports a `build_directory` which, resolved, differs from its
+  `target_directory` (a `build.build-dir` in any configuration file). The
+  message says that `proof` needs the build directory to follow the target and
+  names the setting to remove. A Cargo before 1.91 reports no build directory
+  and ignores the variable, but one exported is refused all the same, which is
+  simpler and says so. A build directory configured to the target's own path
+  passes that check, does not follow the new target (measured on Cargo 1.100),
+  and is refused by the check below.
+- *Why refuse and not set it.* Cargo reads `CARGO_TARGET_DIR` as a literal path
+  but a build directory as a template, in which a brace opens a variable. Each
+  spelling handed back to it (the target's text, a resolved path, the build
+  directory's own link) failed on some input in review rounds 3 to 6 and 8, and
+  the next one would too. The maintainer chose to stop meeting spellings and
+  refuse the class (2026-12-12). CI and the local gates configure no build
+  directory, so no gate is refused. With the target the only setting, a build
+  directory follows it (Cargo 1.91+), and `cargo metadata` under the child's
+  environment must report every directory under `pbps-proof/<tree>`, which also
+  refuses a link that redirects it (the recorded `cargo_directories` use the
+  resolved path).
+- *The inputs digest.* It is taken from the caller's environment before the
+  target is set, as `CARGO_TARGET_DIR` already was left out of it.
+- *The version moves to 3.* The proof keeps its fields, but a version 2 proof
+  may have been built in a directory shared by both trees, and one whose
+  directory happens to match the new name would pass the path check, so only the
+  recorder that isolates writes 3 and `gate_rerun.py` refuses any other version
+  with the message above.
+
+*Following, checked.* Before any child runs, `proof` asks Cargo under the child's environment and requires its build directory, where one is reported, to equal its target. A build directory configured to a base that already ends in `pbps-proof/<tree>` stays there while the target moves one level deeper, and both would pass the suffix check alone.
+
+*Cost.* A tree builds cold the first time it is proved under a base, which the
+shared sccache softens. Later proofs of the same tree reuse its directory. The
+guarantee is separation from other trees, not from earlier runs of the same
+tree, which build the same binary. The `pbps-proof/<tree>` directories are left
+in place and the operator removes them. *Limit.* Cargo's `--target-dir`, `--config` and
+`--manifest-path` stay refused, since they would build outside what is recorded;
+a proof edited by hand is not defended against, as before.

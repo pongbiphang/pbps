@@ -28,7 +28,10 @@ from unittest import mock
 ROOT = Path(__file__).resolve().parents[1]
 # A caller may export it, as a gate does; every proof recorded here would then
 # name one Cargo directory. A case that wants one sets it itself.
-os.environ.pop("CARGO_TARGET_DIR", None)
+# `proof` refuses a caller's `CARGO_BUILD_BUILD_DIR`, and the fake Cargo would
+# prefer either variable to what a case sets (#3164).
+for _variable in ("CARGO_TARGET_DIR", "CARGO_BUILD_BUILD_DIR"):
+    os.environ.pop(_variable, None)
 SCRIPTS = ("live-shards.py", "live-transport.py", "gate_rerun.py", "known_flakes.py", "ignored_test_inventory.py",
            "ci_release_scope.py", "live-test-status.sh")
 GIT = ["git", "-c", "user.name=t", "-c", "user.email=t@t"]
@@ -51,9 +54,16 @@ if args[:1] == ["metadata"]:
         sys.stdout.write(os.environ["FAKE_METADATA"])
         sys.exit(int(os.environ.get("FAKE_METADATA_CODE", "0")))
     target = os.environ.get("CARGO_TARGET_DIR") or os.path.join(os.getcwd(), "target")
-    print(json.dumps({{"target_directory": target,
-                      "build_directory": os.environ.get("FAKE_BUILD_DIR") or target}}))
+    report = {{"target_directory": target}}
+    # The build directory comes from the configuration (FAKE_BUILD_DIR here) and
+    # otherwise follows the target; before 1.91 Cargo reports none.
+    if not os.environ.get("FAKE_NO_BUILD_DIR"):
+        report["build_directory"] = os.environ.get("FAKE_BUILD_DIR") or target
+    print(json.dumps(report))
     sys.exit(0)
+if os.environ.get("FAKE_CARGO_ENV"):
+    with open(os.environ["FAKE_CARGO_ENV"], "a") as log:
+        log.write(json.dumps({{k: os.environ.get(k) for k in ("CARGO_TARGET_DIR", "CARGO_BUILD_BUILD_DIR")}}) + "\\n")
 if "--workspace" in args:
     assert args == ["test", "--workspace", "--all-targets", "--no-fail-fast"], args
     assert os.environ["INSTA_UPDATE"] == "no" and os.environ["INSTA_FORCE_PASS"] == "0"
@@ -442,7 +452,11 @@ class IndependentFailures(Harness):
         (cls.repo / "src/cases.rs").write_text("\n".join(f"fn {n}() {{}}" for n in A_NAMES) + "\n")
         (cls.repo / "fixtures/data.sql").write_text("SELECT 1;\n")
         (cls.repo / "scripts/check_demo.py").write_text(
-            "import os, sys\nsys.exit(int(os.environ.get('FAKE_PY_FAIL', '0')))\n")
+            "import json, os, sys\n"
+            "if os.environ.get('FAKE_CARGO_ENV'):\n"
+            "    keys = ('CARGO_TARGET_DIR', 'CARGO_BUILD_BUILD_DIR')\n"
+            "    open(os.environ['FAKE_CARGO_ENV'], 'a').write(json.dumps({k: os.environ.get(k) for k in keys}) + '\\n')\n"
+            "sys.exit(int(os.environ.get('FAKE_PY_FAIL', '0')))\n")
         (cls.repo / ".github/workflows").mkdir(parents=True)
         (cls.repo / ".github/workflows/ci.yml").write_text(
             "jobs:\n  lint:\n    steps:\n      - run: python3 scripts/check_demo.py\n"
@@ -466,10 +480,11 @@ class IndependentFailures(Harness):
         passes = {}
         for label, commit in (("master", self.master), ("head", git(self.repo, "rev-parse", "HEAD"))):
             path = self.runs / f"{label}-{self.counter}.json"
-            path.write_text(json.dumps({"version": 2, "commit": commit,
-                "tree": git(self.repo, "rev-parse", commit + "^{tree}"), "inputs": manifest["inputs"],
+            tree = git(self.repo, "rev-parse", commit + "^{tree}")
+            path.write_text(json.dumps({"version": 3, "commit": commit,
+                "tree": tree, "inputs": manifest["inputs"],
                 "cargo": cargo, "test": name, "status": "ok", "returncode": 0, "valid": True,
-                "cargo_directories": [str(self.runs / f"target-{label}")]}))
+                "cargo_directories": [str(self.runs / f"target-{label}" / "pbps-proof" / tree)]}))
             passes[label] = str(path)
         path = self.runs / f"evidence-{self.counter}.json"
         path.write_text(json.dumps({"version": 1, "pr": "https://github.com/o/r/pull/1#issuecomment-1",
@@ -979,41 +994,41 @@ class IndependentFailures(Harness):
         path.mkdir()
         return path
 
+    def proof_directory(self, base, tree):
+        return Path(base).resolve() / "pbps-proof" / tree
+
+    def own_directories(self, proofs, **bases):
+        return [[str(self.proof_directory(bases[label], proofs[label]["tree"]))] for label in ("master", "head")]
+
     def test_proofs_in_one_target_directory_per_tree_are_accepted(self):
+        # The caller's directory is the base: each tree builds into its own below it.
         master, head = self.own_directory("own-master"), self.own_directory("own-head")
         before, evidence, proofs = self.recorded(master={"CARGO_TARGET_DIR": str(master)},
                                                  head={"CARGO_TARGET_DIR": str(head)})
         self.assertEqual([proofs[label]["cargo_directories"] for label in ("master", "head")],
-                         [[str(master.resolve())], [str(head.resolve())]])
+                         self.own_directories(proofs, master=master, head=head))
         self.accepted_evidence(before, evidence)
 
-    def test_proofs_of_different_trees_naming_one_target_directory_are_refused(self):
-        shared = str(self.own_directory("shared"))
-        before, evidence, proofs = self.recorded(master={"CARGO_TARGET_DIR": shared},
-                                                 head={"CARGO_TARGET_DIR": shared})
+    def test_trees_given_one_base_directory_still_build_into_their_own(self):
+        # The route of #3164 cannot arise: one `CARGO_TARGET_DIR` for both trees no
+        # longer puts two trees in one place.
+        shared = self.own_directory("shared")
+        before, evidence, proofs = self.recorded(master={"CARGO_TARGET_DIR": str(shared)},
+                                                 head={"CARGO_TARGET_DIR": str(shared)})
         self.assertNotEqual(proofs["master"]["tree"], proofs["head"]["tree"])
-        result = self.refused_evidence(before, evidence, "name the same Cargo directory")
-        self.assertIn(str(Path(shared).resolve()), result.stderr)
-        self.assertIn("one Cargo target (and build) directory per proved tree", result.stderr)
+        self.assertEqual([proofs[label]["cargo_directories"] for label in ("master", "head")],
+                         self.own_directories(proofs, master=shared, head=shared))
+        self.accepted_evidence(before, evidence)
 
-    def test_one_target_directory_reached_through_a_symlink_is_still_shared(self):
+    def test_a_base_directory_reached_through_a_symlink_records_the_resolved_one(self):
         real = self.own_directory("real")
         link = self.runs / f"link-{self.counter}"
         link.symlink_to(real, target_is_directory=True)
         before, evidence, proofs = self.recorded(master={"CARGO_TARGET_DIR": str(real)},
                                                  head={"CARGO_TARGET_DIR": str(link)})
-        self.assertEqual(proofs["head"]["cargo_directories"], [str(real.resolve())])
-        self.refused_evidence(before, evidence, "name the same Cargo directory")
-
-    def test_one_build_directory_is_shared_even_between_separate_target_directories(self):
-        build = str(self.own_directory("build"))
-        for head in ({"FAKE_BUILD_DIR": build},
-                     # One tree's build directory is the other tree's target.
-                     {"CARGO_TARGET_DIR": build}):
-            with self.subTest(head=sorted(head)):
-                before, evidence, proofs = self.recorded(master={"FAKE_BUILD_DIR": build}, head=head)
-                self.assertIn(str(Path(build).resolve()), proofs["master"]["cargo_directories"])
-                self.refused_evidence(before, evidence, "name the same Cargo directory")
+        self.assertEqual(proofs["head"]["cargo_directories"],
+                         [str(self.proof_directory(real, proofs["head"]["tree"]))])
+        self.accepted_evidence(before, evidence)
 
     def test_two_commits_of_one_tree_may_share_a_target_directory(self):
         git(self.repo, "reset", "-q", "--hard", self.master)
@@ -1022,7 +1037,81 @@ class IndependentFailures(Harness):
         before, evidence, proofs = self.recorded(master=shared, head=shared)
         self.assertNotEqual(proofs["master"]["commit"], proofs["head"]["commit"])
         self.assertEqual(proofs["master"]["tree"], proofs["head"]["tree"])
+        self.assertEqual(proofs["master"]["cargo_directories"], proofs["head"]["cargo_directories"])
         self.accepted_evidence(before, evidence)
+
+    def recorded_with(self, label, directories, *, base=None):
+        """`recorded` proofs, then `label`'s directories replaced by `directories(trees)`."""
+        before, evidence, proofs = self.recorded(**({"master": base, "head": base} if base else {}))
+        trees = {name: proof["tree"] for name, proof in proofs.items()}
+        path = Path(json.loads(evidence.read_text())["names"][0][label + "_pass"])
+        proof = json.loads(path.read_text())
+        proof["cargo_directories"] = directories(trees)
+        path.write_text(json.dumps(proof))
+        return before, evidence, trees
+
+    def test_a_proof_in_a_directory_that_is_not_its_trees_own_is_refused(self):
+        # #3164's route: a pair was refused for sharing a directory, the head proof
+        # was recorded again elsewhere, and the master proof kept the formerly shared
+        # one, which a third run may have built the head's tree into. The pair no
+        # longer shares it, so only the proof's own name can refuse it.
+        formerly_shared = str(self.own_directory("formerly-shared"))
+        for label in ("master", "head"):
+            with self.subTest(label=label):
+                before, evidence, _ = self.recorded_with(label, lambda trees: [formerly_shared])
+                result = self.refused_evidence(before, evidence, "its own tree's directory")
+                self.assertIn(f"built into {formerly_shared}", result.stderr)
+                self.assertIn("record the proof again with the current `live-shards.py proof`", result.stderr)
+                self.assertNotIn("name the same Cargo directory", result.stderr)
+
+    def test_a_proof_in_a_directory_named_for_another_tree_is_refused(self):
+        base = {"CARGO_TARGET_DIR": str(self.own_directory("named"))}
+        for label, other in (("master", "head"), ("head", "master")):
+            with self.subTest(label=label):
+                before, evidence, trees = self.recorded_with(
+                    label, lambda trees: [str(self.proof_directory(base["CARGO_TARGET_DIR"], trees[other]))],
+                    base=base)
+                directory = str(self.proof_directory(base["CARGO_TARGET_DIR"], trees[other]))
+                result = self.refused_evidence(before, evidence, f"built into {directory}")
+                self.assertIn(f"pbps-proof/{trees[label]}", result.stderr)
+
+    def test_one_of_several_recorded_directories_outside_the_trees_own_refuses_the_proof(self):
+        base = {"CARGO_TARGET_DIR": str(self.own_directory("several"))}
+        stray = str(self.own_directory("stray"))
+        before, evidence, trees = self.recorded_with(
+            "head", lambda trees: [str(self.proof_directory(base["CARGO_TARGET_DIR"], trees["head"])), stray],
+            base=base)
+        self.refused_evidence(before, evidence, f"built into {stray}")
+
+    def test_a_directory_that_only_looks_like_the_trees_own_is_refused(self):
+        # Only the adjacent components `pbps-proof/<tree>` name the tree's directory.
+        base = self.own_directory("looks-like")
+        for label in ("master", "head"):
+            for shape in ("{tree}/pbps-proof", "pbps-proof-{tree}", "pbps-proof/{tree}x", "pbps-proof/x{tree}",
+                          "pbps-proof/x/{tree}", "other/{tree}"):
+                with self.subTest(label=label, shape=shape):
+                    before, evidence, _ = self.recorded_with(
+                        label, lambda trees: [str(base / shape.format(tree=trees[label]))])
+                    self.refused_evidence(before, evidence, "its own tree's directory")
+
+    def test_a_directory_nested_under_two_trees_names_is_still_refused_for_a_pair_sharing_it(self):
+        # #3163's check holds beyond the per-tree name: a directory below both
+        # `pbps-proof/<master tree>` and `pbps-proof/<head tree>` passes each proof's
+        # own-name test, and two proofs of different trees naming it are still refused.
+        base = self.own_directory("nested")
+        def both(trees):
+            return [str(base / "pbps-proof" / trees["master"] / "pbps-proof" / trees["head"])]
+        before, evidence, proofs = self.recorded()
+        data = json.loads(evidence.read_text())
+        trees = {label: proof["tree"] for label, proof in proofs.items()}
+        for label in ("master", "head"):
+            path = Path(data["names"][0][label + "_pass"])
+            proof = json.loads(path.read_text())
+            proof["cargo_directories"] = both(trees)
+            path.write_text(json.dumps(proof))
+        result = self.refused_evidence(before, evidence, "name the same Cargo directory")
+        self.assertIn(both(trees)[0], result.stderr)
+        self.assertIn("one Cargo target (and build) directory per proved tree", result.stderr)
 
     def altered_proof(self, label, change, message):
         _, before = self.drive(fail=["a05"], shards=1, check=1)
@@ -1048,29 +1137,166 @@ class IndependentFailures(Harness):
     def test_an_old_version_pass_proof_is_refused(self):
         # The field is present, so only the version can refuse it.
         for label in ("master", "head"):
-            for version in (1, None, "2"):
+            for version in (1, 2, None, "3"):
                 with self.subTest(label=label, version=version):
                     self.altered_proof(label, lambda proof: proof.update(version=version),
-                                       "pass proof is not version 2")
+                                       "pass proof is not version 3; record it again")
 
-    def test_every_kind_of_proof_records_the_directories_cargo_reports(self):
-        target, build = self.own_directory("reported-target"), self.own_directory("reported-build")
+    def test_a_version_2_proof_whose_directories_match_the_per_tree_name_is_refused(self):
+        # An operator's shared `/cache` target gave the old master proof exactly
+        # `<base>/pbps-proof/<master tree>`, so the path rule alone passes it; only
+        # the version says the recorder never isolated the build.
+        shared = self.own_directory("shared-v2")
+        before, evidence, proofs = self.recorded(master={"CARGO_TARGET_DIR": str(shared)},
+                                                 head={"CARGO_TARGET_DIR": str(shared)})
+        data = json.loads(evidence.read_text())
+        path = Path(data["names"][0]["master_pass"])
+        proof = json.loads(path.read_text())
+        self.assertEqual(proof["cargo_directories"], [str(self.proof_directory(shared, proofs["master"]["tree"]))])
+        proof["version"] = 2
+        path.write_text(json.dumps(proof))
+        self.refused_evidence(before, evidence, "pass proof is not version 3; record it again")
+
+    def test_a_version_3_proof_recorded_by_the_isolating_recorder_is_accepted(self):
+        shared = self.own_directory("shared-v3")
+        before, evidence, proofs = self.recorded(master={"CARGO_TARGET_DIR": str(shared)},
+                                                 head={"CARGO_TARGET_DIR": str(shared)})
+        self.assertEqual({proof["version"] for proof in proofs.values()}, {3})
+        self.accepted_evidence(before, evidence)
+
+    def test_every_kind_of_proof_builds_and_records_per_tree_directories(self):
+        target = self.own_directory("reported-target")
         link = self.runs / f"reported-link-{self.counter}"
         link.symlink_to(target, target_is_directory=True)
-        both = sorted([str(target.resolve()), str(build.resolve())])
-        env = {"CARGO_TARGET_DIR": str(link), "FAKE_BUILD_DIR": str(build)}
+        tree = git(self.repo, "rev-parse", "HEAD^{tree}")
+        own_target = str(self.proof_directory(target, tree))
         for check_args in (None, ["--python", "scripts/check_demo.py"]):
             with self.subTest(check_args=check_args):
-                result, path = self.image_proof(env=env, check_args=check_args)
+                seen = self.runs / f"cargo-env-{self.counter}-{'python' if check_args else 'test'}"
+                result, path = self.image_proof(env={"CARGO_TARGET_DIR": str(link), "FAKE_CARGO_ENV": str(seen)},
+                                                check_args=check_args)
                 self.assertEqual(result.returncode, 0, result.stdout + result.stderr)
                 proof = json.loads(path.read_text())
-                self.assertEqual((proof["version"], proof["cargo_directories"]), (2, both))
+                self.assertEqual((proof["version"], proof["cargo_directories"]), (3, [own_target]))
+                # The child built where the proof says, told the spelling Cargo
+                # reported, a link included, and only the target: the build directory
+                # follows it.
+                self.assertEqual({tuple(json.loads(line).items()) for line in seen.read_text().splitlines()},
+                                 {(("CARGO_TARGET_DIR", str(link / "pbps-proof" / tree)),
+                                   ("CARGO_BUILD_BUILD_DIR", None))})
         # Cargo before 1.91 reports no build directory, and an unset target
         # directory may not exist yet.
         unbuilt = self.runs / f"unbuilt-{self.counter}"
-        result, path = self.image_proof(env={"FAKE_METADATA": json.dumps({"target_directory": str(unbuilt)})})
+        seen = self.runs / f"cargo-env-old-{self.counter}"
+        result, path = self.image_proof(env={"FAKE_NO_BUILD_DIR": "1", "FAKE_CARGO_ENV": str(seen),
+                                             "CARGO_TARGET_DIR": str(unbuilt)})
         self.assertEqual(result.returncode, 0, result.stdout + result.stderr)
-        self.assertEqual(json.loads(path.read_text())["cargo_directories"], [str(unbuilt.resolve())])
+        self.assertEqual(json.loads(path.read_text())["cargo_directories"], [str(self.proof_directory(unbuilt, tree))])
+        self.assertEqual(json.loads(seen.read_text()),
+                         {"CARGO_TARGET_DIR": str(self.proof_directory(unbuilt, tree)), "CARGO_BUILD_BUILD_DIR": None})
+
+    def test_a_target_with_braces_and_no_build_directory_setting_records_a_per_tree_proof(self):
+        # Negative for the refusals below: a braced target is no build-directory
+        # setting, and the child is given no `CARGO_BUILD_BUILD_DIR` template to parse.
+        tree = git(self.repo, "rev-parse", "HEAD^{tree}")
+        braced = self.own_directory("{literal}")
+        for check_args in (None, ["--python", "scripts/check_demo.py"]):
+            with self.subTest(check_args=check_args):
+                seen = self.runs / f"braced-env-{self.counter}"
+                result, path = self.image_proof(env={"CARGO_TARGET_DIR": str(braced), "FAKE_CARGO_ENV": str(seen)},
+                                                check_args=check_args)
+                self.assertEqual(result.returncode, 0, result.stdout + result.stderr)
+                own = str(self.proof_directory(braced, tree))
+                self.assertEqual(json.loads(path.read_text())["cargo_directories"], [own])
+                self.assertEqual(json.loads(seen.read_text().splitlines()[0]),
+                                 {"CARGO_TARGET_DIR": own, "CARGO_BUILD_BUILD_DIR": None})
+
+    def test_a_caller_configured_build_directory_is_refused_before_any_child_runs(self):
+        # Cargo reads a build directory as a template, so no spelling of the per-tree
+        # path is safe to hand back to it (#3164). `proof` needs it to follow the target.
+        target = self.own_directory("refused-target")
+        suffixed = self.own_directory("suffixed-base") / "pbps-proof" / git(self.repo, "rev-parse", "HEAD^{tree}")
+        suffixed.mkdir(parents=True)
+        cases = {
+            "exported": ({"CARGO_TARGET_DIR": str(target), "CARGO_BUILD_BUILD_DIR": str(self.own_directory("build1"))},
+                         "remove CARGO_BUILD_BUILD_DIR from the environment"),
+            "exported without a target": ({"CARGO_BUILD_BUILD_DIR": str(self.own_directory("build2"))},
+                                          "remove CARGO_BUILD_BUILD_DIR from the environment"),
+            "exported to an old Cargo": ({"FAKE_NO_BUILD_DIR": "1", "CARGO_TARGET_DIR": str(target),
+                                          "CARGO_BUILD_BUILD_DIR": str(self.own_directory("build3"))},
+                                         "remove CARGO_BUILD_BUILD_DIR from the environment"),
+            "configured apart": ({"CARGO_TARGET_DIR": str(target), "FAKE_BUILD_DIR": str(self.own_directory("build4"))},
+                                 "remove `build.build-dir` from the Cargo configuration"),
+            "configured apart, target unset": ({"FAKE_BUILD_DIR": str(self.own_directory("build5"))},
+                                               "remove `build.build-dir` from the Cargo configuration"),
+            "configured to the target's own path": ({"CARGO_TARGET_DIR": str(target), "FAKE_BUILD_DIR": str(target)},
+                                                    "the build directory resolves to"),
+
+            # A base that already ends in the tree's own suffix: the build directory
+            # stays there while the target moves deeper, and both end in the suffix.
+            "configured to a base with the tree's suffix": (
+                {"CARGO_TARGET_DIR": str(suffixed), "FAKE_BUILD_DIR": str(suffixed)},
+                "the build directory stayed at"),
+        }
+        for kind, check_args in {"test": None, "python": ["--python", "scripts/check_demo.py"]}.items():
+            for label, (env, message) in cases.items():
+                with self.subTest(kind=kind, case=label):
+                    seen = self.runs / f"refused-env-{self.counter}"
+                    result, path = self.image_proof(env=dict(env, FAKE_CARGO_ENV=str(seen)), check_args=check_args)
+                    self.assertNotEqual(result.returncode, 0)
+                    self.assertIn(message, result.stderr)
+                    self.assertNotIn("Traceback", result.stderr)
+                    self.assertFalse(path.exists(), "no proof is written")
+                    self.assertFalse(seen.exists(), "the child must not have run")
+        # Negative: the same target with no setting records its proof.
+        result, path = self.image_proof(env={"CARGO_TARGET_DIR": str(target)})
+        self.assertEqual(result.returncode, 0, result.stdout + result.stderr)
+        self.assertTrue(path.exists())
+
+    def test_a_redirected_per_tree_directory_is_refused_before_any_child_runs(self):
+        # `pbps-proof/<A>` linked to `pbps-proof/<B>` would build A into B's directory,
+        # which the evidence check after the build cannot undo.
+        tree = git(self.repo, "rev-parse", "HEAD^{tree}")
+        kinds = {"test": None, "python": ["--python", "scripts/check_demo.py"]}
+        for kind, check_args in kinds.items():
+            for redirect in ("leaf", "parent"):
+                with self.subTest(kind=kind, redirect=redirect):
+                    base = self.own_directory("redirect-base")
+                    other = self.own_directory("redirect-other")
+                    if redirect == "leaf":
+                        (base / "pbps-proof").mkdir()
+                        (other / "pbps-proof" / ("0" * 40)).mkdir(parents=True)
+                        (base / "pbps-proof" / tree).symlink_to(other / "pbps-proof" / ("0" * 40),
+                                                                target_is_directory=True)
+                    else:
+                        (base / "pbps-proof").symlink_to(other, target_is_directory=True)
+                    seen = self.runs / f"redirect-env-{self.counter}"
+                    env = {"CARGO_TARGET_DIR": str(base), "FAKE_CARGO_ENV": str(seen)}
+                    result, path = self.image_proof(env=env, check_args=check_args)
+                    self.assertNotEqual(result.returncode, 0)
+                    self.assertIn("CARGO_TARGET_DIR ", result.stderr)
+                    self.assertIn(f"pbps-proof/{tree}, this tree's own directory", result.stderr)
+                    self.assertNotIn("Traceback", result.stderr)
+                    self.assertFalse(path.exists())
+                    self.assertFalse(seen.exists(), "the child must not have run")
+        # Negative: a base reached through a symlink resolves to its own directory.
+        real = self.own_directory("redirect-real")
+        link = self.runs / f"redirect-link-{self.counter}"
+        link.symlink_to(real, target_is_directory=True)
+        result, path = self.image_proof(env={"CARGO_TARGET_DIR": str(link)})
+        self.assertEqual(result.returncode, 0, result.stdout + result.stderr)
+        self.assertEqual(json.loads(path.read_text())["cargo_directories"],
+                         [str(self.proof_directory(real, tree))])
+
+    def test_the_per_tree_directory_leaves_the_inputs_digest_to_the_callers_environment(self):
+        # The digest is what the gate's own run is compared against. A caller's target
+        # directory is an input, as DEC-3106.1 says; the one `proof` adds is not.
+        target = {"CARGO_TARGET_DIR": str(self.own_directory("digest-target"))}
+        _, before = self.drive(shards=1, env=target, check=0)
+        result, path = self.image_proof(env=target)
+        self.assertEqual(result.returncode, 0, result.stdout + result.stderr)
+        self.assertEqual(json.loads(path.read_text())["inputs"],
+                         json.loads((before / "manifest.json").read_text())["inputs"])
 
     def test_a_proof_refuses_cargo_options_that_build_elsewhere(self):
         elsewhere = str(self.own_directory("elsewhere"))
@@ -1831,6 +2057,63 @@ class WholeCargoChecks(Harness):
             self.assertFalse(self.trace.exists())
         finally:
             git(self.repo, "update-ref", "refs/remotes/origin/master", self.master)
+
+    def test_a_cargo_proof_builds_and_records_the_per_tree_directories(self):
+        seen = self.runs / f"cargo-check-env-{self.counter}"
+        path = self.runs / f"cargo-check-proof-{self.counter}.json"
+        base = self.runs / f"cargo-check-base-{self.counter}"
+        result = subprocess.run([sys.executable, str(self.repo / "scripts/live-shards.py"),
+            "proof", "--cargo-check", "--output", str(path)], cwd=self.repo, text=True, capture_output=True,
+            env=dict(os.environ, PATH=f"{self.bin}{os.pathsep}{os.environ['PATH']}", FAKE_CARGO_ENV=str(seen),
+                     CARGO_TARGET_DIR=str(base)), timeout=60)
+        self.assertEqual(result.returncode, 0, result.stdout + result.stderr)
+        proof = json.loads(path.read_text())
+        own = str(base.resolve() / "pbps-proof" / proof["tree"])
+        self.assertEqual(proof["cargo_directories"], [own])
+        self.assertEqual(json.loads(seen.read_text()),
+                         {"CARGO_TARGET_DIR": own, "CARGO_BUILD_BUILD_DIR": None})
+
+    def test_a_cargo_proof_refuses_a_redirected_per_tree_directory_before_it_builds(self):
+        tree = git(self.repo, "rev-parse", "HEAD^{tree}")
+        for redirect in ("leaf", "parent"):
+            with self.subTest(redirect=redirect):
+                base = self.runs / f"cargo-redirect-base-{redirect}-{self.counter}"
+                other = self.runs / f"cargo-redirect-other-{redirect}-{self.counter}"
+                (base / "pbps-proof").parent.mkdir()
+                (other / "pbps-proof" / "elsewhere").mkdir(parents=True)
+                if redirect == "leaf":
+                    (base / "pbps-proof").mkdir()
+                    (base / "pbps-proof" / tree).symlink_to(other / "pbps-proof" / "elsewhere",
+                                                            target_is_directory=True)
+                else:
+                    (base / "pbps-proof").symlink_to(other, target_is_directory=True)
+                seen = self.runs / f"cargo-redirect-env-{redirect}-{self.counter}"
+                path = self.runs / f"cargo-redirect-proof-{redirect}-{self.counter}.json"
+                result = subprocess.run([sys.executable, str(self.repo / "scripts/live-shards.py"),
+                    "proof", "--cargo-check", "--output", str(path)], cwd=self.repo, text=True,
+                    capture_output=True, timeout=60,
+                    env=dict(os.environ, PATH=f"{self.bin}{os.pathsep}{os.environ['PATH']}",
+                             FAKE_CARGO_ENV=str(seen), CARGO_TARGET_DIR=str(base)))
+                self.assertNotEqual(result.returncode, 0)
+                self.assertIn(f"pbps-proof/{tree}, this tree's own directory", result.stderr)
+                self.assertFalse(path.exists())
+                self.assertFalse(seen.exists(), "the child must not have run")
+
+    def test_a_cargo_proof_refuses_a_caller_configured_build_directory_before_it_builds(self):
+        for label, env in {"exported": {"CARGO_BUILD_BUILD_DIR": str(self.runs / "exported-build")},
+                           "configured": {"FAKE_BUILD_DIR": str(self.runs / "configured-build")}}.items():
+            with self.subTest(case=label):
+                seen = self.runs / f"cargo-refused-env-{label}-{self.counter}"
+                path = self.runs / f"cargo-refused-proof-{label}-{self.counter}.json"
+                result = subprocess.run([sys.executable, str(self.repo / "scripts/live-shards.py"),
+                    "proof", "--cargo-check", "--output", str(path)], cwd=self.repo, text=True,
+                    capture_output=True, timeout=60,
+                    env=dict(os.environ, PATH=f"{self.bin}{os.pathsep}{os.environ['PATH']}",
+                             FAKE_CARGO_ENV=str(seen), **env))
+                self.assertNotEqual(result.returncode, 0)
+                self.assertIn("`proof` needs the build directory to follow the target", result.stderr)
+                self.assertFalse(path.exists())
+                self.assertFalse(seen.exists(), "the child must not have run")
 
     def test_a_cargo_proof_cannot_select_only_one_unit_test(self):
         result = subprocess.run([sys.executable, "scripts/live-shards.py", "proof", "--cargo-check",

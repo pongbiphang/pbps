@@ -1341,12 +1341,12 @@ def run_with_fixtures(selected, command, assigned, source):
                          settle=fixtures.settle)
 
 
-def cargo_directories(env):
-    """The canonical directories Cargo says it builds ROOT's executables into (#3106).
+def cargo_spelled(env):
+    """The absolute target directory Cargo reports for ROOT, and its build directory, as spelled.
 
-    Two proofs that share one can run each other's binaries: Cargo names an
-    artifact by the workspace-relative package and trusts file times, so a tree
-    checked out before the other tree's build reads as already built. Ask Cargo
+    A symlink is kept as Cargo reports it (Cargo 1.100), so the target's spelling
+    can be handed back to Cargo, which a resolved path cannot. The build directory
+    is None for a Cargo before 1.91, which has none (#3106). Ask Cargo
     rather than the environment, which covers an unset variable, a `target`
     symlink and `.cargo/config` alike.
     """
@@ -1364,7 +1364,70 @@ def cargo_directories(env):
     except (ValueError, KeyError, TypeError) as error:
         raise ValueError(f"{problem}: {error!r}") from error
     require(all(isinstance(path, str) and os.path.isabs(path) for path in reported), f"{problem}: {reported}")
-    return sorted({str(Path(path).resolve()) for path in reported})
+    return reported[0], (reported[1] if len(reported) > 1 else None)
+
+
+def resolve_pair(spelled):
+    """The resolved form of `cargo_spelled`'s pair: what isolation is judged on and recorded."""
+    return tuple(None if path is None else str(Path(path).resolve()) for path in spelled)
+
+
+def cargo_reported(env):
+    return resolve_pair(cargo_spelled(env))
+
+
+def cargo_directories(env):
+    """The canonical directories Cargo says it builds ROOT's executables into (#3106).
+
+    Two proofs that share one can run each other's binaries: Cargo names an
+    artifact by the workspace-relative package and trusts file times, so a tree
+    checked out before the other tree's build reads as already built.
+    """
+    return sorted({path for path in cargo_reported(env) if path is not None})
+
+
+def per_tree_cargo_environment(env, tree):
+    """`env` with Cargo's target directory moved into one named after the proved tree (#3164).
+
+    #3106 compared the two proofs of a pair, which misses a directory a third run
+    built another tree into: a formerly shared one kept by one proof while the
+    other is recorded again elsewhere. A directory derived from the tree cannot
+    have been built into by another tree, so no pair has to be compared. What the
+    caller's environment and configuration say becomes the base, not the directory.
+    Only `CARGO_TARGET_DIR` is set, and a build directory follows it (Cargo 1.91+).
+    A caller that configures a build directory of its own is refused: Cargo reads
+    it as a template, so no spelling of the new path is safe to hand back to it.
+    The inputs digest is taken from the caller's environment before this, so a
+    gate's digest still matches.
+    """
+    # Before any child runs, and whether or not this Cargo has a build directory:
+    # one that ignores the variable is refused too, which is simpler and says so.
+    remove = "`proof` needs the build directory to follow the target; remove "
+    require("CARGO_BUILD_BUILD_DIR" not in env, remove + "CARGO_BUILD_BUILD_DIR from the environment")
+    spelled_target, spelled_build = spelled = cargo_spelled(env)
+    target, build = resolve_pair(spelled)
+    require(build is None or build == target,
+            f"{remove}`build.build-dir` from the Cargo configuration (it reports {spelled_build}, not {spelled_target})")
+    child = dict(env, CARGO_TARGET_DIR=str(Path(spelled_target) / RERUN.PROOF_DIRECTORY / tree))
+    # Also before any child runs: the evidence check after the build cannot undo a
+    # build that went into another tree's directory through a symlink. Ask Cargo
+    # under the child's environment, so what it will use is what is checked.
+    reported = cargo_reported(child)
+    names = (f"CARGO_TARGET_DIR {child['CARGO_TARGET_DIR']}", "the build directory")
+    for name, canonical in zip(names, reported):
+        if canonical is not None:
+            require(Path(canonical).parts[-2:] == (RERUN.PROOF_DIRECTORY, tree),
+                    f"{name} resolves to {canonical}, which is not "
+                    f"{RERUN.PROOF_DIRECTORY}/{tree}, this tree's own directory; "
+                    "remove the redirecting link and any `build.build-dir` and prove again")
+    # The suffix alone cannot show the build directory moved: one configured to a
+    # base that already ends in `pbps-proof/<tree>` stays there while the target
+    # moves one level deeper, and both pass. Require that it followed (#3164).
+    child_target, child_build = reported
+    require(child_build is None or child_build == child_target,
+            f"the build directory stayed at {child_build} while the target moved to {child_target}; "
+            "`proof` needs the build directory to follow the target: remove `build.build-dir` and prove again")
+    return child
 
 
 def record_proof(argv):
@@ -1400,22 +1463,27 @@ def record_proof(argv):
         require(not args.python and not args.cargo and not args.name,
                 "a Cargo check proof must run the whole CI quick check")
         cargo, name = RERUN.cargo_check(ROOT), RERUN.CARGO_CHECK
+        env = per_tree_cargo_environment(env, tree)
         code = subprocess.run(["cargo", *cargo[1:]], cwd=ROOT, env=env).returncode
         valid = True
     elif args.python:
         require(not args.cargo and not args.name and args.python in python_checks(),
                 "proof must run one whole CI Python check")
         cargo, name = ["python", args.python], args.python
-        code = subprocess.run([sys.executable, name], cwd=ROOT).returncode
+        # The check may build the workspace (`ignored_test_inventory.py` does).
+        env = per_tree_cargo_environment(env, tree)
+        code = subprocess.run([sys.executable, name], cwd=ROOT, env=env).returncode
         valid = True
     else:
         require(args.name and args.cargo, "proof needs a cargo invocation and exact --name")
         cargo, flags, _ = libtest_args(args.cargo)
-        # `cargo metadata` above reports the workspace's own directories. These
-        # options would build elsewhere, or another workspace, unrecorded (#3106).
+        # The recorded directories come from `cargo metadata` under the per-tree
+        # environment. These options would build elsewhere, or in another
+        # workspace, unrecorded (#3106).
         moved = [a for a in cargo if a.split("=", 1)[0] in ("--target-dir", "--config", "--manifest-path")]
         require(not moved, f"a pass proof records where Cargo builds; set it in the environment, not with {moved}")
         name = args.name
+        env = per_tree_cargo_environment(env, tree)
         command = ["cargo", *cargo, *flags, "--exact", "--test-threads=1", "--format=pretty",
                    "--color=never", args.name]
         child = proof_environment(env)
@@ -1426,6 +1494,7 @@ def record_proof(argv):
         results, code, _, valid, _ = ran
     # Every kind records them, whole Python checks too: one of CI's builds the
     # workspace's test binaries and runs them (`ignored_test_inventory.py`).
+    # `env` is the child's, so these are the per-tree directories it built into.
     directories = cargo_directories(env)
     require(tree_identity(ROOT) == tree, "worktree changed during the isolated check")
     proof = {"version": RERUN.PROOF_VERSION, "commit": git_output(ROOT, "rev-parse", "HEAD").strip(),

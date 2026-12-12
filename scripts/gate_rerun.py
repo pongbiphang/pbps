@@ -35,7 +35,13 @@ SHARED_INPUTS = (
     "Cargo.toml", "Cargo.lock", "rust-toolchain.toml", ".cargo", ".github/workflows/ci.yml",
     *RUNNER_INPUTS)
 # 2 added `cargo_directories`, without which independence cannot be judged (#3106).
-PROOF_VERSION = 2
+# 3 means the proof was recorded by a `proof` that builds into a directory named
+# after the tree (#3164). A version 2 proof may have been built in a directory
+# the operator shared between the two trees, and a path rule alone cannot tell
+# one that happens to match the new name from one that was isolated.
+PROOF_VERSION = 3
+# `proof` builds into `<Cargo's reported directory>/pbps-proof/<tree>` (#3164).
+PROOF_DIRECTORY = "pbps-proof"
 
 
 def require(condition, message):
@@ -142,6 +148,15 @@ def proof(path, root, commit, tree, inputs, cargo, name):
             f"pass proof does not name the Cargo directories it built into: {path}")
     require(git(root, "rev-parse", commit + "^{tree}") == tree,
             f"pass proof tree differs from its commit: {path}")
+    # A directory that no tree but this one is named in cannot have been built
+    # into by another tree, which no comparison of the two proofs can show: a
+    # third run may have used the one a pair formerly shared (#3164).
+    for directory in directories:
+        parts = Path(directory).parts
+        require(any(pair == (PROOF_DIRECTORY, tree) for pair in zip(parts, parts[1:])),
+                f"pass proof was built into {directory}, which is not under {PROOF_DIRECTORY}/{tree}, "
+                f"its own tree's directory; record the proof again with the current "
+                f"`live-shards.py proof`: {path}")
     return data
 
 

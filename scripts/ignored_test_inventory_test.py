@@ -711,7 +711,21 @@ class CargoSelectors(unittest.TestCase):
                 '[profile.live-test]\ninherits="test"\n', encoding="utf-8")
             (root / "src/lib.rs").write_text(
                 '#[test] #[ignore] fn owned() {}\n#[test] #[ignore] fn other() {}\n', encoding="utf-8")
-            environment = dict(os.environ, CARGO_TARGET_DIR=str(root / "target"))
+            # Both directories are this fixture's own. `proof --python` exports a
+            # per-tree build directory, and a configured `build.build-dir` (here the
+            # fixture's own config, as a user's `$CARGO_HOME` one would be) would
+            # otherwise share another run's binaries with it (#3164).
+            # The override is relative too (Cargo runs with `cwd=root`): a build
+            # directory is a template, and a temporary path may hold a brace.
+            # Relative, so no native path is written into a TOML string: a Windows
+            # path's backslashes would read as escapes. Cargo resolves it against
+            # the directory that holds `.cargo`.
+            shared = root / "shared-build"
+            (root / ".cargo").mkdir()
+            (root / ".cargo/config.toml").write_text(
+                '[build]\nbuild-dir = "shared-build"\n', encoding="utf-8")
+            environment = dict(os.environ, CARGO_TARGET_DIR=str(root / "target"),
+                               CARGO_BUILD_BUILD_DIR="build")
             cases = [
                 (["missing"], ["--ignored"], set()),
                 (["owned"], ["--ignored"], {"owned"}),
@@ -757,6 +771,10 @@ class CargoSelectors(unittest.TestCase):
                     selection = audit.cargo_selection(command)
                     self.assertEqual({name for name in ("owned", "other")
                                       if audit.selects(selection, KEY, name)}, actual)
+            # The configured shared directory was never built into. A Cargo before
+            # 1.91 has no build directory and builds in `target`, so only the shared
+            # one's absence is required.
+            self.assertFalse(shared.exists(), "the fixture built into the configured shared directory")
 
 
 class SourceWitnesses(unittest.TestCase):
