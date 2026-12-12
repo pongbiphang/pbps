@@ -669,7 +669,9 @@ pub(super) fn refuse_pinned_movement(
     let names = pbps_model::plan_names::PlanNames::of(&changes.changes, plan.ids)?;
     // Before the generic refusals, which would read a default the engine stored
     // as the parent's as another session's change to the partition (DEC-3441.1).
-    if settled.whole() {
+    // Only a plan that sets a partition default can be refused, so the fold over
+    // its changes is not run for any other; the names are the other guards' below.
+    if settled.whole() && guard::sets_a_partition_own_default(changes) {
         guard::refuse_stored_as_parent(dialect, changes, &names, after)?;
     }
     // Each owned sequence under the name it has, before anything below maps
