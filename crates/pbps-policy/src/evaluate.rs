@@ -456,6 +456,16 @@ pub fn plan(cs: &ChangeSet, policies: &Policies, ctx: &Context) -> Vec<(usize, F
                         from = from.shown(),
                         to = to.shown(),
                     )
+                } else if rebuilt(cs, &column.table) {
+                    // No probe asks: the copy takes every value.
+                    format!(
+                        "{column}: {from} -> {to} depends on what is already stored; the \
+                         table rebuild converts each value by the column's new type affinity, \
+                         and nothing checks the result",
+                        column = column.shown(),
+                        from = from.shown(),
+                        to = to.shown(),
+                    )
                 } else {
                     format!(
                         "{column}: {from} -> {to} depends on what is already stored; the \
@@ -593,6 +603,13 @@ pub fn parse_window(s: &str) -> Result<Window, String> {
         days: set,
         from,
         to,
+    })
+}
+
+/// Whether the plan writes `table` by a rebuild.
+fn rebuilt(cs: &ChangeSet, table: &TableName) -> bool {
+    cs.changes.iter().any(|p| {
+        matches!(&p.change, Change::Table(TableChange::RebuildTable { name, .. }) if name == table)
     })
 }
 
@@ -1214,6 +1231,52 @@ mod tests {
         );
         assert!(plan(&cs(vec![add_not_null]), &Policies::default(), &ctx()).is_empty());
         assert!(plan(&cs(vec![tighten]), &Policies::default(), &ctx()).is_empty());
+    }
+
+    /// A table rebuild has no probe that counts rows before it copies them, so
+    /// the note says what the copy does instead. Negative: a rebuild of another
+    /// table leaves the note as it was.
+    #[test]
+    fn a_narrowing_a_table_rebuild_performs_promises_no_probe() {
+        let mut retype = PlannedChange::new(Change::Column(ColumnChange::AlterColumnType {
+            uid: "c_aaaaaa".parse().unwrap(),
+            column: table().column("n"),
+            from: "integer".parse().unwrap(),
+            to: "text".parse().unwrap(),
+            from_nullable: true,
+            to_nullable: true,
+            from_collation: None,
+            to_collation: None,
+            through_external_partitions: false,
+            using: None,
+        }));
+        retype.risks.insert(RiskClass::Narrowing);
+        let said = |name: TableName| {
+            let head = PlannedChange::new(Change::Table(TableChange::RebuildTable {
+                uid: "t_aaaaaa".parse().unwrap(),
+                name,
+                before: Box::default(),
+                after: Box::default(),
+                layout: Box::default(),
+                statistics: false,
+                max_rows: 1,
+            }));
+            plan(
+                &cs(vec![head, retype.clone()]),
+                &Policies::default(),
+                &ctx(),
+            )
+            .into_iter()
+            .find(|(_, f)| f.id == "change.narrowing-on-data")
+            .expect("noted")
+            .1
+            .message
+        };
+        let rebuilt = said(table());
+        assert!(rebuilt.contains("nothing checks the result"), "{rebuilt}");
+        assert!(!rebuilt.contains("pre-flight"), "{rebuilt}");
+        let other = said("dbo.other".parse().unwrap());
+        assert!(other.contains("pre-flight probe"), "{other}");
     }
 
     #[test]

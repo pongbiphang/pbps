@@ -197,6 +197,11 @@ fn foldable(change: &Change) -> Option<&TableName> {
     performed(change, None).map(|(table, _)| table)
 }
 
+/// Whether a rebuild of its table performs `change`.
+pub(crate) fn performs(change: &Change) -> bool {
+    foldable(change).is_some()
+}
+
 /// The table a change rebuilds, if it is a rebuild.
 fn rebuilt(change: &Change) -> Option<&TableName> {
     if let Change::Table(TableChange::RebuildTable { name, .. }) = change {
@@ -231,6 +236,24 @@ pub(crate) fn head_of(changes: &[PlannedChange], position: usize) -> Option<usiz
         }
     }
     None
+}
+
+/// [`head_of`] for every change of a plan, in one pass over it.
+pub(crate) fn heads(changes: &[PlannedChange]) -> Vec<Option<usize>> {
+    let mut current: Option<(usize, &TableName)> = None;
+    changes
+        .iter()
+        .enumerate()
+        .map(|(at, planned)| {
+            if let Some(name) = rebuilt(&planned.change) {
+                current = Some((at, name));
+                return None;
+            }
+            let part = foldable(&planned.change);
+            current = current.filter(|(_, name)| is_of(part, name));
+            current.map(|(head, _)| head)
+        })
+        .collect()
 }
 
 /// The parts of the rebuild of `table` at `head`.

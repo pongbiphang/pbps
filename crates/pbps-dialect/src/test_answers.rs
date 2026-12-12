@@ -329,9 +329,19 @@ macro_rules! answers_of {
             $crate::Dialect::needs_table_rebuild(&$b, change)
         }
     };
-    (@one $b:expr, rebuild_head_of) => {
-        fn rebuild_head_of(&self, changes: &[$crate::__t::model::PlannedChange], position: usize) -> ::core::option::Option<usize> {
-            $crate::Dialect::rebuild_head_of(&$b, changes, position)
+    (@one $b:expr, rebuild_risks) => {
+        fn rebuild_risks(&self, before: &$crate::__t::Table, after: &$crate::__t::Table) -> ::std::collections::BTreeSet<$crate::__t::RiskClass> {
+            $crate::Dialect::rebuild_risks(&$b, before, after)
+        }
+    };
+    (@one $b:expr, rebuild_performs) => {
+        fn rebuild_performs(&self, change: &$crate::__t::Change) -> bool {
+            $crate::Dialect::rebuild_performs(&$b, change)
+        }
+    };
+    (@one $b:expr, rebuild_heads) => {
+        fn rebuild_heads(&self, changes: &[$crate::__t::model::PlannedChange]) -> ::std::vec::Vec<::core::option::Option<usize>> {
+            $crate::Dialect::rebuild_heads(&$b, changes)
         }
     };
     (@one $b:expr, table_rebuild_refusal) => {
@@ -521,7 +531,9 @@ mod tests {
         alters_modules_in_place,
         rebuilds_tables,
         needs_table_rebuild,
-        rebuild_head_of,
+        rebuild_risks,
+        rebuild_performs,
+        rebuild_heads,
         table_rebuild_refusal,
         has_extensions,
         manages_row_security,

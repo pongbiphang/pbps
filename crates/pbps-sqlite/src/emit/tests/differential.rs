@@ -383,9 +383,7 @@ fn add_column_is_written_exactly_when_the_engine_takes_it_on_a_table_with_rows()
                 let mut db = built("CREATE TABLE t(a integer); INSERT INTO t VALUES (1)");
                 run(db.connection(), &out).unwrap_or_else(|e| panic!("{}: {e}", case.hand));
             }
-            Err(DialectError::NotBuilt { part, .. }) => {
-                assert!(!part.is_empty(), "{}", case.hand);
-            }
+            Err(DialectError::Invalid { message, .. }) if message.contains("table rebuild") => {}
             Err(other) => panic!("{}: {other:?}", case.hand),
         }
     }

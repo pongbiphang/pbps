@@ -6225,6 +6225,39 @@ fn cmd_plan(
             .into());
         }
 
+        // A table rebuild is made of what only the database holds, so a preview
+        // could neither be rendered nor applied. Said after the identity file
+        // is written, which the plan against the database reads.
+        let unplanned = pbps_diff::unplanned_rebuilds(
+            Side {
+                schema: &base_schema,
+                ids: &base_ids,
+            },
+            Side {
+                schema: &loaded.schema,
+                ids: &res.ids,
+            },
+            dialect.as_ref(),
+            &cs.changes,
+        );
+        if !unplanned.is_empty() {
+            let message = format!(
+                "a table rebuild is planned only against a database, and this plan needs one of \
+                 {}: run `pbps plan --db` (or `--env`)",
+                unplanned
+                    .iter()
+                    .map(|(table, change)| format!("`{}` ({change})", table.shown()))
+                    .collect::<Vec<_>>()
+                    .join(", ")
+            );
+            if json {
+                findings.push(output::Finding::error("plan.rebuild-offline", message));
+                let report = output::Report::new("plan", findings, None::<PlanData>);
+                return report.emit_json();
+            }
+            return Err(Found::new(message).into());
+        }
+
         let ordered = finished.ordered(pbps_model::PlanMode::Transactional, dialect.as_ref());
         let cs = ordered.changes();
 

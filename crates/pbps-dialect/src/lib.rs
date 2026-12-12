@@ -2949,6 +2949,9 @@ pub trait Dialect {
     /// checked against this same answer so artifact validation cannot disagree.
     fn change_risks(&self, change: &Change) -> std::collections::BTreeSet<RiskClass> {
         let mut risks = change.intrinsic_risks_with(self.lexicon().identifier_continues);
+        if let Change::Table(pbps_model::TableChange::RebuildTable { before, after, .. }) = change {
+            risks.extend(self.rebuild_risks(before, after));
+        }
         if let Change::Partition(PartitionChange::CopyTableRows(copy)) = change {
             for column in &copy.columns {
                 if let Some(source) = &column.source {
@@ -3814,16 +3817,29 @@ pub trait Dialect {
         false
     }
 
-    /// The position of the rebuild the change at `position` is a part of, when
-    /// the engine rebuilds tables and that change is one it performs, which
-    /// writes no statement of its own. `None`, the default, for every other
-    /// engine and every other change. A plan listing asks it to say so.
-    fn rebuild_head_of(
-        &self,
-        _changes: &[pbps_model::PlannedChange],
-        _position: usize,
-    ) -> Option<usize> {
-        None
+    /// What a table rebuild that makes `after` of `before` risks beyond the
+    /// rewrite itself, which only the two shapes together say: a part of it
+    /// carries what its own change risks. Nothing, the default.
+    fn rebuild_risks(&self, _before: &Table, _after: &Table) -> BTreeSet<RiskClass> {
+        BTreeSet::new()
+    }
+
+    /// Whether a rebuild of its table performs `change`, as a part of it that
+    /// writes no statement of its own where it stands behind the rebuild. The
+    /// differ asks it to put every such change of a rebuilt table there. The
+    /// default, `false`, is every engine that rebuilds no table.
+    fn rebuild_performs(&self, _change: &Change) -> bool {
+        false
+    }
+
+    /// For each change of a plan, the position of the rebuild it is a part of,
+    /// when the engine rebuilds tables and that change is one it performs, which
+    /// writes no statement of its own. `None`, the default, for every change of
+    /// every other engine and for every other change. A plan listing asks it to
+    /// say so, and the differ to see that no part stands apart. Answered for the
+    /// whole plan at once, so that asking costs one pass over it.
+    fn rebuild_heads(&self, changes: &[pbps_model::PlannedChange]) -> Vec<Option<usize>> {
+        vec![None; changes.len()]
     }
 
     /// Why a table that needs a rebuild cannot have one yet, judged from the two
@@ -6893,7 +6909,7 @@ mod tests {
             bare_name_rank, rebound_modules, schema_bound_teardown, stale_names,
             ungates_a_restated_trigger, manages_roles, changes_numbering,
             refuses_dropping_last_column, rebuilds_modules, alters_modules_in_place,
-            rebuilds_tables, needs_table_rebuild, rebuild_head_of, table_rebuild_refusal,
+            rebuilds_tables, needs_table_rebuild, rebuild_performs, rebuild_heads, table_rebuild_refusal,
             has_extensions, manages_row_security, puts_checks_back_unvalidated,
             has_cross_database_dependencies, names_relations_in_literals, filter_binds_expression,
             compares_names_exactly, engine_effects, expression_reads, symbolic_effects,
@@ -8222,7 +8238,7 @@ impl Dialect for DescribingDialect {
         declares_a_constraint, clones_to_partitions, implicit_relation_fallbacks, bare_name_rank,
         rebound_modules, schema_bound_teardown, stale_names, ungates_a_restated_trigger,
         manages_roles, changes_numbering, refuses_dropping_last_column, rebuilds_modules,
-        alters_modules_in_place, rebuilds_tables, needs_table_rebuild, rebuild_head_of,
+        alters_modules_in_place, rebuilds_tables, needs_table_rebuild, rebuild_performs, rebuild_heads,
         table_rebuild_refusal, has_extensions, manages_row_security, puts_checks_back_unvalidated,
         has_cross_database_dependencies, names_relations_in_literals, filter_binds_expression,
         compares_names_exactly, engine_effects, expression_reads, symbolic_effects, symbolic_facts,

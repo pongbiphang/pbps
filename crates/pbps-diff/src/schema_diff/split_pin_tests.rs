@@ -1221,6 +1221,14 @@ fn every_refusal() -> Vec<DiffError> {
         DiffError::StaleNamesUnanswered {
             reason: "out of memory".into(),
         },
+        DiffError::RebuildAfterRename {
+            table: t(),
+            column: "c".into(),
+        },
+        DiffError::RebuildSplit {
+            table: t(),
+            change: "add check".into(),
+        },
     ]
 }
 
@@ -1422,6 +1430,14 @@ fn pinned(error: &DiffError) -> (usize, &'static str) {
             47,
             r#"whether a kept trigger would still name something this plan removes could not be asked: out of memory (DEC-3171.1)"#,
         ),
+        DiffError::RebuildAfterRename { .. } => (
+            51,
+            r#"the rebuild of `app.t`: the column `c` is renamed to the name of a column this plan drops, and the drop is part of the rebuild, which runs after the rename. Drop that column in a plan of its own first (DEC-2950.33)"#,
+        ),
+        DiffError::RebuildSplit { .. } => (
+            52,
+            r#"the add check on `app.t` does not stand with that table's rebuild in the plan's order. Make that change in a plan of its own (DEC-2950.33)"#,
+        ),
         DiffError::IndexRefused { .. } => (
             48,
             r#"index `ix` on `app.t`: reason (DEC-2990.1, DEC-3272.1)"#,
@@ -1435,7 +1451,7 @@ fn pinned(error: &DiffError) -> (usize, &'static str) {
 }
 
 /// The count of variants of [`DiffError`]: the arms of [`pinned`] number them from zero.
-const REFUSALS: usize = 51;
+const REFUSALS: usize = 53;
 
 #[test]
 fn every_refusal_says_exactly_what_it_said_and_every_variant_is_built() {

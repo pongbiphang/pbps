@@ -17,14 +17,14 @@
 
 use pbps_model::{CheckConstraint, ConstraintChange, ObjectLocalName, TableName};
 
-use super::{Form, Gate, Sql, allowed, closed, local, need, qualified, rebuild, statement};
+use super::{Form, Gate, Sql, allowed, closed, local, need, needs_rebuild, qualified, statement};
 use crate::dialect::Sqlite;
 use crate::validate::{self, not_built, unsupported};
 
 pub(super) fn emit(dialect: &Sqlite, gate: Gate, change: &ConstraintChange) -> Sql {
     // What no statement does is the rebuild's, and one function says which.
     if let Some(why) = need::constraint(change) {
-        return Err(rebuild(&why));
+        return Err(needs_rebuild(&why));
     }
     match change {
         ConstraintChange::AddCheck {

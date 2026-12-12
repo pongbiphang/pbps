@@ -61,6 +61,7 @@ mod exclusions;
 mod modules;
 mod numbering;
 mod partitions;
+mod rebuild_fold;
 mod restoration;
 mod roles;
 mod rows;
@@ -133,6 +134,7 @@ use partitions::refusals::refuse_partition_changes;
 use partitions::refusals::{refuse_own_parts_of_dropped_columns, refuse_owns_after_copies};
 pub use partitions::rehearsal::{AdditionQuestion, Question, Questions, candidates, questions};
 use partitions::rehearsal::{leave_to_engine, record_additions, say_skipped};
+pub use rebuild_fold::unplanned_rebuilds;
 pub use restoration::restoration_comparison;
 use roles::diff_roles;
 pub(crate) use roles::member_depth;
@@ -814,6 +816,15 @@ pub(crate) fn diff_partial_rebuilding(
         changes.extend(comments);
     }
     crate::order::drop_parameter_changes_of_rebuilt_indexes(&mut changes, |c| c);
+    rebuild_fold::add_heads(
+        base,
+        declared,
+        &renames,
+        dialect,
+        hints,
+        &mut changes,
+        &mut errs,
+    );
     let mut planned: Vec<PlannedChange> = changes.into_iter().map(PlannedChange::new).collect();
     for p in &mut planned {
         // Attached here, not looked up at emit time: the plan file is the
@@ -842,7 +853,9 @@ pub(crate) fn diff_partial_rebuilding(
     // (#1908). The cache keeps equal keys in their original order, as the
     // stable sort did, so the order is the same.
     crate::order::normalization::sort_draft(&mut planned, |p| facts.key(p));
+    let planned = rebuild_fold::gather(planned, dialect, hints);
     let mut diffed = finish_sort(planned, base, declared, dialect, renames, errs);
+    rebuild_fold::check_blocks(&diffed.changes.changes, dialect, &mut diffed.errors);
     say_why(
         given,
         declared.schema,

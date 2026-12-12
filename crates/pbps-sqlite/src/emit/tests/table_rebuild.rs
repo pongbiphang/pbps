@@ -1,5 +1,6 @@
-//! The table rebuild's statements, on plans written by hand: nothing plans one
-//! yet (item 8 of #2950).
+//! The table rebuild's statements, on plans written by hand, which reach forms
+//! the differ does not plan yet (item 8 of #2950). `rebuild_plan` covers the
+//! planned ones.
 
 use pbps_dialect::lower::lower_all;
 use pbps_dialect::{Dialect as _, NewKey, PlanDialect as _, RebuildSequence};
@@ -1427,6 +1428,19 @@ fn a_change_needs_a_rebuild_when_no_statement_does_it_and_a_rebuild_performs_it(
     }
 }
 
+/// The refusal prints the declared default escaped, so that a line break or a
+/// control character of a declaration cannot shape the message.
+#[test]
+fn the_default_of_a_refused_added_column_is_printed_on_one_line() {
+    let column = Column {
+        value_source: ValueSource::Default("(1 +\n\u{1b}[2J 2)".into()),
+        ..col("integer")
+    };
+    let why = crate::emit::need::reason(&add_column("b", column).change).expect("named");
+    assert!(why.contains(r"(1 +\n\u{1b}[2J 2)"), "{why}");
+    assert!(!why.contains(['\n', '\u{1b}']), "{why:?}");
+}
+
 #[test]
 fn a_change_with_a_statement_of_its_own_needs_no_rebuild() {
     let d = Sqlite::default();
@@ -1473,11 +1487,16 @@ fn the_dialect_names_the_head_of_each_part_and_of_nothing_else() {
         add_check("t", "k", "a > 0"),
         add_check("u", "k", "a > 0"),
     ];
-    assert_eq!(d.rebuild_head_of(&plan, 0), None, "a head is no part");
-    assert_eq!(d.rebuild_head_of(&plan, 1), Some(0));
-    assert_eq!(d.rebuild_head_of(&plan, 2), Some(0));
-    assert_eq!(d.rebuild_head_of(&plan, 3), None, "another table's change");
-    assert_eq!(d.rebuild_head_of(&plan[1..], 0), None, "no head before it");
+    assert_eq!(
+        d.rebuild_heads(&plan),
+        [None, Some(0), Some(0), None],
+        "a head is no part, and another table's change none"
+    );
+    assert_eq!(
+        d.rebuild_heads(&plan[1..]),
+        [None; 3],
+        "no head before them"
+    );
 }
 
 /// The bundled library refuses to drop a column that holds a rowid's name

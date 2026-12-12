@@ -3398,17 +3398,16 @@ none, so the cap is under the plan's checksum and no saved-plan field is added.
 The default is 1,000,000 (`DEFAULT_REBUILD_MAX_ROWS`), applied to every plan made
 against a database; nothing in this change lets a project change it.
 
-`rebuild::over_row_cap` decides by reading at most `max_rows + 1` rows, so a table
-far over the cap costs no more to refuse than one just over it, and reads the
-exact count only to say it. The precheck asks it where the plan runs, and
+`rebuild::over_row_cap` counts the rows once (DEC-2950.32 replaced a bounded
+read followed by a second, exact one). The precheck asks it where the plan runs, and
 planning is to ask it when the plan is made, through `rebuild::refusal_to_plan`; a
 table at the cap passes. A cap SQLite cannot count to cannot be exceeded.
 
 <a id="dec-2950-31"></a>
 
 **DEC-2950.31. What a plan is to read of the tables it rebuilds, and what it is to refuse before it is made (#2950).**
-Nothing plans a rebuild yet; these are the pieces the change that does asks for,
-each tested where it stands.
+These are the pieces planning asks for (DEC-2950.33, DEC-2950.34), each tested
+where it stands.
 
 `Hints::rebuilds` holds, per table identity, a `RebuildFacts`: the order the
 database holds the table's parts in, whether it has statistics under the name the
@@ -3418,14 +3417,14 @@ not read, which is not an entry with an order of none. `rebuild::baselines`
 reads the three for several tables from one reading of the catalog, in the order
 asked, and a table the reader cannot read fails the whole ask.
 
-`rebuild::refusal_to_plan` gives, by the precheck's words and from the same
+`rebuild::Snapshot::refusal_to_plan` gives, by the precheck's words and from the same
 helpers, what stops a table being rebuilt: a table that is not there, what the
 table's own text holds that no rebuild writes back, an index no declaration
 holds, a trigger on the table, and more rows than the cap (DEC-2950.30). A table
 with a foreign key to or from it is refused by name for now
 (`Dialect::table_rebuild_refusal`, from the two schemas alone), because the order
 of keys across tables is the next part of the same item. A plan listing asks the
-dialect (`Dialect::rebuild_head_of`) which changes a rebuild performs, to say
+dialect (`Dialect::rebuild_heads`) which changes a rebuild performs, to say
 that they write nothing of their own.
 
 <a id="dec-3444-1"></a>
@@ -3457,3 +3456,66 @@ Rejected:
 - **A `TestDialect` trait with today's defaults and a blanket
   `impl<T: TestDialect> Dialect for T`.** It restates all of `Dialect`'s
   signatures twice, and every new question then has three definitions.
+
+<a id="dec-2950-32"></a>
+
+**DEC-2950.32. The row cap is one `count(*)` (#2950, #3476).**
+A count bounded at `max_rows + 1` was to make a table far over the cap cost no
+more than one just over it, and then read the exact count to say it. Measured on
+the bundled library (debug build, file database, median of seven), a plain
+`count(*)` is cheaper at every size tried, because SQLite counts a b-tree without
+visiting its rows one by one and a bounded subquery does visit them: 1,000,000
+narrow rows 3.5 ms against 20 ms (1.6 against 19 with an index), 1,000,000 rows
+of 200 bytes 42 against 71 ms without an index, 4,000,000 narrow rows 14 against
+20 ms. So the check reads once, and says the count it read.
+
+<a id="dec-2950-33"></a>
+
+**DEC-2950.33. The differ plans one rebuild per table from facts read before it (#2950).**
+The plan session reads the facts (DEC-3291.5) of every table that stands in both
+schemas by identity and differs, before the differ, and hands them in
+`Hints::rebuilds`. That over-approximates the tables rebuilt, at the cost of one
+reading of the catalog; a second diff to learn them first was rejected.
+
+After the comparison, a table where `Dialect::needs_table_rebuild` names a change
+and which has facts gets one `RebuildTable`. `before` is the base as the plan's
+column renames leave it, since those stay statements before the rebuild;
+`after` is the declaration. Both carry the types in the spelling the changes use,
+and an unnamed declared primary key takes the stored name. A rename onto the name
+of a column the same rebuild drops is refused: the drop runs after the rename.
+
+The parts are gathered behind their head after the sort, not by sort keys of
+their own: each change keeps one key, and the parts keep the order the sort gave
+them, which their replay depends on. Rebuilds run oldest table first. A part
+left outside its block is refused by name. The head's effects read the columns as
+the baseline holds them, or the order verifier would put a part that changes one
+before the rebuild that performs it.
+
+With no facts the changes are left as found, so that a comparison that is no
+plan, `verify` among them, is unaffected. The offline `plan` command refuses such
+a change after writing the identity file, which the connected plan reads; the
+emitter refuses it too.
+
+<a id="dec-2950-34"></a>
+
+**DEC-2950.34. A plan refuses the rebuilds it cannot carry out, after the diff (#2950, #3476).**
+In the planning transaction, for the tables the plan really rebuilds: a foreign
+key in or out by the two schemas (`Dialect::table_rebuild_refusal`), then, from
+one `rebuild::Snapshot` of the catalog for all of them, what the table holds
+that a rebuild would lose, a trigger the plan does not drop, a foreign key to it
+that the model leaves out (a `DEFERRABLE` one), and the row cap. A plan so reads
+the catalog twice, for the facts and for these, whatever the number of tables.
+The precheck does not ask about keys: what runs a rebuild handles them.
+
+The drop check reads the stored catalog, where a key the plan removes still
+stands. A primary key changes only by a rebuild, which writes the declared one,
+so a column of a key the plan changes is not held by it.
+
+A retype's risk is its types' (`Dialect::type_change_risk`), and its plan line says the
+copy converts by affinity, unchecked. A column that becomes the rowid under
+another type is `Narrowing` on the rebuild (`Dialect::rebuild_risks`), which has
+the key the type pair does not; the same pair elsewhere risks nothing.
+
+The refusals named by DEC-2950.29 are reworded: outside a rebuild the emitter
+says it is planned only against a database, and the drop check that the plan
+holds none.
