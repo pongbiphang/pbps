@@ -372,3 +372,69 @@ fn a_recorded_table_replaced_by_a_view_of_its_name_is_dropped_and_not_read_as_le
         "CREATE VIEW app.t AS SELECT 1 AS id; ALTER VIEW app.t ALTER COLUMN id SET DEFAULT 7",
     );
 }
+
+/// What unblocks a refused pull belongs to the REASON (DEC-3498.2). A recorded table that gains
+/// a column of an installed but unmanaged extension's type is left out for that, and the same
+/// pull is refused with the opt-in remedy, the very command the leave-out line names, and not
+/// with "change the database": declarations and identity files byte-equal; then
+/// `--extension citext` takes it back, and so does a declared extension, with no change to the
+/// database either time. **Negative**: a table left out for a fact about the database (the
+/// neighbouring test) is still told to change the database, and never to manage an extension.
+#[test]
+#[ignore = "needs a live PostgreSQL; set PBPS_TEST_PG_DB (see scripts/live-tests-pg.sh)"]
+fn a_recorded_table_left_out_for_an_unmanaged_extension_is_restored_by_managing_it() {
+    let server = server();
+    let refused = |label: &str| {
+        let own = OwnDatabase::new(&server, label);
+        let connection = own.connection().to_owned();
+        on_server(
+            &connection,
+            "CREATE SCHEMA app; CREATE TABLE app.t (id integer PRIMARY KEY)",
+        );
+        let d = managed(label, &connection);
+        on_server(
+            &connection,
+            "CREATE EXTENSION citext SCHEMA public; ALTER TABLE app.t ADD c public.citext",
+        );
+        let before = snapshot(&d);
+        let out = d.run(&["pull", "--force", "--db", &connection]);
+        let text = said(&out);
+        assert_eq!(code(&out), 1, "{label}: {text}");
+        assert!(
+            text.contains("table `app.t` was left out: column `c` is of the type `public.citext`")
+                && text.contains("pbps pull --extension citext"),
+            "{label}: {text}"
+        );
+        assert!(
+            text.contains("table `app.t` exists in the database and was left out of the pull")
+                && text.contains("Manage the extension and pull again, with no change to the database: pbps pull --extension citext"),
+            "{label}: {text}"
+        );
+        assert!(
+            !text.contains("remove that condition in the database"),
+            "{text}"
+        );
+        assert_eq!(snapshot(&d), before, "nothing is published: {text}");
+        (own, d, connection)
+    };
+    // The flag.
+    let (_own, d, connection) = refused("pull-type3498-ext-flag");
+    let out = d.run(&[
+        "pull",
+        "--force",
+        "--extension",
+        "citext",
+        "--db",
+        &connection,
+    ]);
+    assert_eq!(code(&out), 0, "{}", said(&out));
+    // A declared extension, no flag.
+    let (_own, d, connection) = refused("pull-type3498-ext-declared");
+    std::fs::write(
+        d.dir.join("schema").join("citext.yml"),
+        "extension: citext\nschema: public\nversion: '1.4'\n",
+    )
+    .unwrap();
+    let out = d.run(&["pull", "--force", "--db", &connection]);
+    assert_eq!(code(&out), 0, "{}", said(&out));
+}

@@ -201,7 +201,23 @@ pub enum Blocker {
     MissingTable {
         name: pbps_model::TableName,
         unrepresentable: String,
+        /// What unblocks the next pull, chosen where the reason was recorded.
+        remedy: LeftOutRemedy,
     },
+}
+
+/// What lets a pull take back a table it left out, decided by the REASON it was left out for
+/// and recorded with it (DEC-3498.2); never read back out of the reason's text.
+#[derive(Debug, Clone, Default, PartialEq, Eq)]
+pub enum LeftOutRemedy {
+    /// The reason is a fact about the database (a shape the model cannot hold, a declaration
+    /// `validate` refuses, pg_partman's template): pull reads only the database, so only a
+    /// change there lets the same pull succeed.
+    #[default]
+    ChangeDatabase,
+    /// The table is left out because its provider is installed but not managed: opting the
+    /// extension in, by `--extension` or a declaration, restores it with no database change.
+    ManageExtension(String),
 }
 
 /// The half of a rename that two intents fought over.
@@ -275,6 +291,9 @@ pub fn resolve(
 pub struct LeftOut {
     pub types: BTreeMap<pbps_model::TypeRef, String>,
     pub tables: BTreeMap<pbps_model::TableName, String>,
+    /// The remedy of a table whose reason is not a database fact; an absent one is
+    /// [`LeftOutRemedy::ChangeDatabase`].
+    pub table_remedies: BTreeMap<pbps_model::TableName, LeftOutRemedy>,
 }
 
 /// Resolves a pulled schema without publishing an orphaned type identity.
@@ -306,6 +325,11 @@ pub fn resolve_pulled(
                 Some(Blocker::MissingTable {
                     name: name.clone(),
                     unrepresentable: left_out.tables.get(name)?.clone(),
+                    remedy: left_out
+                        .table_remedies
+                        .get(name)
+                        .cloned()
+                        .unwrap_or_default(),
                 })
             }),
     );
@@ -2335,6 +2359,24 @@ mod tests {
             vec![Blocker::MissingTable {
                 name: name.clone(),
                 unrepresentable: "a column of a refused type".into(),
+                remedy: LeftOutRemedy::ChangeDatabase,
+            }]
+        );
+        // A reason recorded with its own remedy carries it to the blocker.
+        let opted = LeftOut {
+            table_remedies: [(
+                name.clone(),
+                LeftOutRemedy::ManageExtension("citext".into()),
+            )]
+            .into(),
+            ..left_out.clone()
+        };
+        assert_eq!(
+            resolve_pulled(&declared, &ids, &opted, &ctx()).unwrap_err(),
+            vec![Blocker::MissingTable {
+                name: name.clone(),
+                unrepresentable: "a column of a refused type".into(),
+                remedy: LeftOutRemedy::ManageExtension("citext".into()),
             }]
         );
         let gone = resolve_pulled(&declared, &ids, &Default::default(), &ctx()).unwrap_err();

@@ -2299,17 +2299,33 @@ was not this PR's alone.
   and never `Relation`, so a `Relation` limitation there is a table's, and its single
   object namespace means the table and a module cannot both hold the name. A routine or
   trigger is in no relation namespace and hides nothing.
-- **The words.** The blocker says the object exists in the database and was left out
-  because of the reason, that its identity remains recorded so pull will not publish
-  its absence, and the one thing that unblocks the next pull: pull reads the database,
-  not the declarations, so the user removes the reported condition in the database and
-  pulls again (review of #3511, round 3 found the first wording, "declare it in a form
-  pbps takes", false). Measured on PostgreSQL 18: editing the declarations, and
-  `pbps intent --drop-table` (which matches nothing while the table is there), leave
-  the same pull refusing; changing the database (dropping the column, restoring the
-  type) lets it succeed; `pbps.yml` has no ignore rule to offer. The same words serve a
-  table and a type, since fixing the type clears the table that carries it. It speaks of
-  no drop and offers no drop command.
+- **The words, and the remedy that belongs to the reason.** The blocker says the object
+  exists in the database and was left out because of the reason, that its identity remains
+  recorded so pull will not publish its absence, and what unblocks the next pull. That last
+  part depends on the REASON, so it is recorded with it, where the reason is recorded
+  (`adopt::note_left_out_table` takes a typed `LeftOutRemedy`, kept in `adopt::Remedies` and
+  carried by `LeftOut` into `Blocker::MissingTable`), and never read back out of the reason's
+  text (review of #3511, rounds 3 and 4 found the first two wordings false for a case each).
+  There are two real answers. `ChangeDatabase`: pull reads the database, not the declarations,
+  so the user removes the reported condition in the database and pulls again. Measured on
+  PostgreSQL 18: editing the declarations and `pbps intent --drop-table` leave the same pull
+  refusing, and `pbps.yml` has no ignore rule. `ManageExtension(name)`: the table is left out
+  only because its provider is installed but not managed, so `pbps pull --extension <name>`, or
+  a declared extension, restores it with no change to the database (measured: both succeed),
+  which is the command the leave-out warning above it already names. The sweep, each site
+  with its answer:
+  | where the reason is recorded | answer |
+  |---|---|
+  | `leave_out_unmanaged_providers`, a column of an unmanaged package's type | `ManageExtension` (measured) |
+  | a partition of such a table, left out with it | the parent's, inherited when recorded |
+  | pg_partman's template table, in `hand_over_external_partitions` | `ChangeDatabase` (measured: `--extension pg_partman` does not restore it; ending pg_partman's maintenance of the parent does) |
+  | a table with a column of a type `validate` refuses (`leave_out_refused_types`) | `ChangeDatabase` (measured, round 3) |
+  | a table whose declaration `validate` refuses | `ChangeDatabase`: `validate` reads the pulled schema alone |
+  | a partitioned parent left out for its partition `validate` refuses | `ChangeDatabase`, the same reading |
+  | a partition of a parent left out for any of those | the parent's |
+  | a reader's limitation on the table itself | `ChangeDatabase`, for every one: a reader sees only the catalog (no flag or declaration reaches it), so its reasons are facts about the database; measured for a table that inherits (`--extension` changes nothing, `NO INHERIT` lets the pull succeed) |
+  A table with no recorded remedy is a reader's. A type has only the database answer (the
+  one type pass is `validate`'s). The blocker speaks of no drop and offers no drop command.
 - **What hangs off it.** The pull refuses whole, so a trigger, partition or grant of a
   left-out managed table is not published as a deletion either; the live test has a
   trigger on the table.
@@ -2330,6 +2346,9 @@ was not this PR's alone.
   `a_long_domain_chain_over_a_refused_type_is_left_out_whole_in_any_order`; and the live
   `a_recorded_partition_handed_to_an_external_manager_still_asks_for_its_drop_reason`
   (the exception's negative), the live
+  `a_recorded_table_left_out_for_an_unmanaged_extension_is_restored_by_managing_it` (the
+  opt-in remedy, by flag and by declaration), the unit `each_left_out_table_carries_the_remedy_of_its_reason`
+  and `the_remedy_of_a_left_out_table_is_the_one_its_reason_recorded`, the live
   `a_recorded_table_replaced_by_a_view_of_its_name_is_dropped_and_not_read_as_left_out`
   (a materialized view, and a held view with a column default) and the live
   `a_recorded_table_or_type_that_is_left_out_is_refused_whole_and_not_read_as_absent`
