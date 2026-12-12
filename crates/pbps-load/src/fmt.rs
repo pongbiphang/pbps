@@ -742,6 +742,21 @@ pub fn scalar(s: &str) -> String {
     }
 }
 
+/// [`scalar`] for text a person reads before they paste it, such as a refusal's
+/// suggested declaration: a character that draws nothing or moves the text
+/// around it (a bidi override, a zero-width character, a tag character) is
+/// written as a YAML escape, so what is shown is what is held, and the loader
+/// reads the same text back. `scalar` itself keeps writing such a name as it
+/// always has, because the declarations `fmt` and the pull write are pinned
+/// byte for byte (`name_compatibility` fixtures, DEC-3296.1).
+pub fn shown_scalar(s: &str) -> String {
+    if needs_quotes(s) || s.chars().any(pbps_model::escape::hides_or_moves) {
+        quoted_as(s, true)
+    } else {
+        s.to_owned()
+    }
+}
+
 /// A column's type as a YAML scalar. A type reference may hold double quotes
 /// (`"App"."Mood"`, #1523), which `scalar` would escape one by one; single
 /// quotes keep the name as it is written, and YAML has nothing to escape inside
@@ -783,6 +798,13 @@ fn needs_escape(c: char) -> bool {
 /// Raw line breaks inside quotes are folded by YAML; a literal block cannot
 /// replace them in a flow mapping or preserve a bare carriage return (#1795).
 fn quoted(s: &str) -> String {
+    quoted_as(s, false)
+}
+
+/// [`quoted`], and where `invisible` is set also the characters `fmt` leaves as
+/// they are that no terminal draws (`escape::hides_or_moves`), as `\uXXXX`, or
+/// `\UXXXXXXXX` past the first plane.
+fn quoted_as(s: &str, invisible: bool) -> String {
     let mut out = String::from("\"");
     for c in s.chars() {
         match c {
@@ -805,6 +827,13 @@ fn quoted(s: &str) -> String {
             }
             c if c.is_control() => {
                 let _ = write!(out, "\\x{:02X}", c as u32);
+            }
+            c if invisible && pbps_model::escape::hides_or_moves(c) => {
+                if u32::from(c) > 0xFFFF {
+                    let _ = write!(out, "\\U{:08X}", c as u32);
+                } else {
+                    let _ = write!(out, "\\u{:04X}", c as u32);
+                }
             }
             c => out.push(c),
         }
@@ -1653,6 +1682,36 @@ mod tests {
         assert!(out.starts_with("table: app.t\n"), "{out}");
         assert!(out.contains("{b: true, \"n\": -7, v: null}"), "{out}");
         assert_eq!(scalar("plain_name"), "plain_name");
+    }
+
+    /// A name for a person to read and paste has its invisible characters
+    /// written as escapes and reads back as the same text; `scalar`, which
+    /// writes the files, keeps its bytes, and an ordinary name is unchanged by
+    /// either (DEC-3296.1).
+    #[test]
+    fn a_shown_scalar_escapes_invisible_characters_and_reads_back() {
+        for text in ["a\u{202e}b", "a\u{200b}b", "a\u{e0041}b", "a\u{ad}b"] {
+            let written = shown_scalar(text);
+            assert!(
+                written.starts_with('"') && written.is_ascii(),
+                "{text:?}: {written}"
+            );
+            let back: String = serde_saphyr::from_str(&written).unwrap();
+            assert_eq!(back, text, "{written}");
+            // The file's own writer is not changed by this.
+            assert_ne!(scalar(text), written, "{text:?}");
+        }
+        // Negatives: a visible non-ASCII name, a variation selector and a plain
+        // name are written as `scalar` writes them.
+        for text in [
+            "caf\u{e9}",
+            "\u{2764}\u{fe0f}",
+            "plain_name",
+            "ext.gist_int4_ops",
+        ] {
+            assert_eq!(shown_scalar(text), scalar(text), "{text:?}");
+        }
+        assert_eq!(shown_scalar("a\"b"), scalar("a\"b"));
     }
 
     #[test]

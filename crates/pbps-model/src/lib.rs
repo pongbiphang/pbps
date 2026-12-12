@@ -164,13 +164,13 @@ pub use rehearsal::{AuthorizationRehearsal, Rehearsal};
 pub use rename::Renames;
 pub use role::{GrantTarget, Permission, Role};
 pub use schema::{
-    BoundDatum, CheckConstraint, Clustered, Collation, Column, ComputedColumn, ExclusionConstraint,
-    ExclusionKey, ExclusionTiming, Extension, Filegroup, ForeignKey, Generated, Identity, Index,
-    IndexColumn, IndexKey, IndexMethod, ListDatum, OwnedSequence, PartDescriptions, PartitionBound,
-    PartitionBy, PartitionColumn, PartitionOf, PartitionStrategy, PolicyCommand, PolicyRoles,
-    PrimaryKey, ReferentialAction, ReplicaIdentity, Retention, RetentionUnit, RowPolicy,
-    RowSecurity, Schema, SequenceOptions, SystemTime, SystemVersioning, Table, TypeDescriptions,
-    UniqueConstraint, ValueSource,
+    BareExpressionKey, BoundDatum, CheckConstraint, Clustered, Collation, Column, ComputedColumn,
+    ExclusionConstraint, ExclusionKey, ExclusionTiming, Extension, Filegroup, ForeignKey,
+    Generated, Identity, Index, IndexColumn, IndexKey, IndexMethod, ListDatum, OwnedSequence,
+    PartDescriptions, PartitionBound, PartitionBy, PartitionColumn, PartitionOf, PartitionStrategy,
+    PolicyCommand, PolicyRoles, PrimaryKey, ReferentialAction, ReplicaIdentity, Retention,
+    RetentionUnit, RowPolicy, RowSecurity, Schema, SequenceOptions, SystemTime, SystemVersioning,
+    Table, TypeDescriptions, UniqueConstraint, ValueSource,
 };
 pub use search::{SearchCensus, SearchKind, SearchName, SearchObject, SearchRef};
 pub use sequence::Sequence;

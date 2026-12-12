@@ -2533,6 +2533,19 @@ impl Dialect for Postgres {
         Some(generated_name(&table.name, None, "pkey"))
     }
 
+    fn unnamed_default_class(
+        &self,
+        method: pbps_model::IndexMethod,
+        declared: &[&pbps_model::IndexColumn],
+        stored: &[&pbps_model::IndexColumn],
+    ) -> Vec<pbps_dialect::UnnamedDefaultClass> {
+        index_policy::unnamed_package_default_class(
+            method,
+            declared.iter().copied(),
+            stored.iter().copied(),
+        )
+    }
+
     fn identity_sequence_name(&self, table: &TableName, column: &str) -> Option<String> {
         Some(generated_name(&table.name, Some(column), "seq"))
     }

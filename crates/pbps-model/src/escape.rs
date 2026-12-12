@@ -93,7 +93,7 @@ pub fn shown_as_is(c: char) -> bool {
     !hides_or_moves(c)
 }
 
-fn hides_or_moves(c: char) -> bool {
+pub fn hides_or_moves(c: char) -> bool {
     c.is_control()
         || matches!(
             c,
