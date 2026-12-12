@@ -36,6 +36,20 @@ pub fn interactive() -> bool {
     std::io::stdin().is_terminal() && std::io::stderr().is_terminal()
 }
 
+/// What the prompt says before its first question when a choice can be a rename
+/// that carries its names (SPEC 6.3). Said once, because the answer changes files
+/// and a prompt that did that without saying so would be a surprise.
+pub const CARRY_NOTICE: &str =
+    "A rename answer also updates the other places in your declarations that use the old name.";
+
+/// Whether any choice of these blockers is a rename of a column, table or role.
+pub fn offers_carrying_rename(blockers: &[Blocker]) -> bool {
+    blockers.iter().flat_map(choices).any(|choice| {
+        matches!(&choice.kind, ChoiceKind::Rename(intent)
+            if crate::rename_files::carries(std::slice::from_ref(intent)))
+    })
+}
+
 /// One answer the user can pick.
 #[derive(Debug, Clone, PartialEq)]
 pub struct Choice {

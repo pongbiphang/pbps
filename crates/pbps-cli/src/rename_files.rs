@@ -84,6 +84,11 @@ impl Rewrite {
     pub(crate) fn is_stopped(&self) -> bool {
         self.stopped
     }
+
+    /// Whether anything forbids the write: what [`apply_rewrite`] would refuse.
+    pub(crate) fn is_refused(&self) -> bool {
+        !self.refused.is_empty()
+    }
 }
 
 /// What the user is told once the rename is recorded.
@@ -386,6 +391,51 @@ pub(crate) fn apply_rewrite(rewrite: Rewrite) -> anyhow::Result<Report> {
             anyhow::bail!("a declaration could not be written")
         }
     }
+}
+
+/// What came of carrying the renames a person answered at the prompt.
+pub(crate) enum Carry {
+    /// No answer renames a column, table or role: only the identity is recorded.
+    Nothing,
+    /// A declaration forbids the carry; what it says was printed, and nothing was
+    /// written or recorded.
+    Refused,
+    /// The declarations and the identity files are written, in that order.
+    Recorded(Report),
+}
+
+/// Carries what the prompt's answers rename, and records them.
+///
+/// The order is the command's: everything that can refuse does so first (a file
+/// that is not canonical, a result that does not read back, an identity tree that
+/// cannot be planned), so a refusal leaves the declarations and the identity files
+/// as they were; then the declarations, then the identity files, so that a run
+/// that stops between them is finished by asking again (DEC-3325.3). Recording
+/// first, as the prompt did, left the plan to fail on the names it had not carried.
+pub(crate) fn carry_answers(
+    project: &Project,
+    ids: &IdsFile,
+    answered: &[Intent],
+    resolved: &IdsFile,
+    quiet: bool,
+) -> anyhow::Result<Carry> {
+    if !carries(answered) {
+        return Ok(Carry::Nothing);
+    }
+    let (after, rewrite) = plan_rewrite(project, ids, answered)?;
+    if rewrite.is_refused() {
+        rewrite.show_refused();
+        return Ok(Carry::Refused);
+    }
+    let tree = crate::ids_store::plan(
+        project,
+        resolved,
+        &after.declared_paths(&project.schema_dir())?,
+    )?;
+    let report = apply_rewrite(rewrite)?;
+    output::or_unanswerable("plan", quiet, "identity.unwritable", tree.apply())
+        .map_err(|error| identity_failed(Some(&report), error))?;
+    Ok(Carry::Recorded(report))
 }
 
 /// What the identity files' failing to be written means after the declarations
@@ -1052,5 +1102,146 @@ mod tests {
         let error = format!("{error:#}");
         assert!(error.contains(r"b\nc.yml"), "{error}");
         assert!(!error.contains('\n'), "{error}");
+    }
+
+    /// A SQLite project with one table whose column is recorded, as a user has it
+    /// after the first `plan`.
+    fn recorded(tag: &str) -> Project {
+        let dir = std::env::temp_dir().join(format!("pbps-carry-{tag}-{}", std::process::id()));
+        let _ = std::fs::remove_dir_all(&dir);
+        std::fs::create_dir_all(dir.join("schema")).unwrap();
+        std::fs::write(dir.join("pbps.yml"), "dialect: sqlite\n").unwrap();
+        std::fs::write(
+            dir.join("schema/parent.yml"),
+            "table: main.parent\ncolumns:\n  id: {type: integer, nullable: false}\n  \
+             code: {type: text}\nprimary_key: [id]\nunique:\n  uq: [code]\n",
+        )
+        .unwrap();
+        let project = Project::load(&dir.join("pbps.yml")).unwrap();
+        crate::cmd_fmt(&project, &[], false, crate::OutputFormat::Human).unwrap();
+        let (loaded, ids) = state(&project);
+        let ctx = crate::context(project.root()).unwrap();
+        let first = pbps_diff::resolve_with_annotations(
+            &loaded.schema,
+            &ids,
+            &loaded.intents,
+            loaded.intents.len(),
+            &ctx,
+        )
+        .unwrap();
+        crate::write_ids(&project, &first.ids).unwrap();
+        project
+    }
+
+    fn state(project: &Project) -> (pbps_load::Loaded, IdsFile) {
+        let dialect = crate::dialect(project).unwrap();
+        let loaded = crate::load(project, dialect.as_ref()).unwrap();
+        (loaded, crate::read_ids(project).unwrap())
+    }
+
+    /// What the prompt gives back for the key being edited, and what resolving
+    /// identity with those answers records.
+    fn answered(project: &Project, typed: &str) -> (IdsFile, Vec<Intent>, IdsFile) {
+        let (loaded, ids) = state(project);
+        let ctx = crate::context(project.root()).unwrap();
+        let count = loaded.intents.len();
+        let blockers =
+            pbps_diff::resolve_with_annotations(&loaded.schema, &ids, &loaded.intents, count, &ctx)
+                .unwrap_err();
+        let answers = crate::prompt::ask_from(&blockers, typed.as_bytes()).unwrap();
+        let mut intents = loaded.intents.clone();
+        intents.extend(answers.iter().cloned());
+        let resolved =
+            pbps_diff::resolve_with_annotations(&loaded.schema, &ids, &intents, count, &ctx)
+                .unwrap();
+        (ids, answers, resolved.ids)
+    }
+
+    fn tree(project: &Project) -> Vec<(PathBuf, Vec<u8>)> {
+        let mut out = Vec::new();
+        let mut stack = vec![project.root().to_path_buf()];
+        while let Some(dir) = stack.pop() {
+            for entry in std::fs::read_dir(dir).unwrap() {
+                let path = entry.unwrap().path();
+                if path.is_dir() {
+                    stack.push(path);
+                } else {
+                    out.push((path.clone(), std::fs::read(path).unwrap()));
+                }
+            }
+        }
+        out.sort();
+        out
+    }
+
+    #[test]
+    fn an_answered_rename_carries_the_names() {
+        let project = recorded("carries");
+        let file = project.schema_dir().join("parent.yml");
+        let text = std::fs::read_to_string(&file).unwrap();
+        std::fs::write(
+            &file,
+            text.replace("  code:", "  note:")
+                .replace("[code]", "[code]"),
+        )
+        .unwrap();
+        let (ids, answers, resolved) = answered(&project, "1\n");
+        let Carry::Recorded(report) =
+            carry_answers(&project, &ids, &answers, &resolved, true).unwrap()
+        else {
+            panic!("the answer renames a column");
+        };
+        let carried = std::fs::read_to_string(&file).unwrap();
+        // The unique key followed the answer; and the identity files hold the rename.
+        assert!(carried.contains("uq: [note]"), "{carried}");
+        assert!(!carried.contains("code"), "{carried}");
+        assert!(
+            report
+                .changes
+                .iter()
+                .any(|line| line.contains("main.parent.code -> note"))
+        );
+        assert_eq!(crate::read_ids(&project).unwrap(), resolved);
+        // Negative: nothing else of the project was touched.
+        let (loaded, _) = state(&project);
+        assert!(
+            loaded
+                .schema
+                .tables
+                .values()
+                .all(|t| t.columns.contains_key("note"))
+        );
+    }
+
+    #[test]
+    fn a_non_canonical_file_records_nothing() {
+        let project = recorded("uncanonical");
+        let file = project.schema_dir().join("parent.yml");
+        let text = std::fs::read_to_string(&file).unwrap();
+        std::fs::write(
+            &file,
+            format!("# kept by hand\n{}", text.replace("  code:", "  note:")),
+        )
+        .unwrap();
+        let (ids, answers, resolved) = answered(&project, "1\n");
+        let before = tree(&project);
+        let carry = carry_answers(&project, &ids, &answers, &resolved, true).unwrap();
+        assert!(matches!(carry, Carry::Refused));
+        // Neither the declaration nor the identity files changed by a byte.
+        assert_eq!(tree(&project), before);
+        assert_eq!(crate::read_ids(&project).unwrap(), ids);
+    }
+
+    #[test]
+    fn an_answered_drop_changes_no_declaration() {
+        let project = recorded("drop");
+        let file = project.schema_dir().join("parent.yml");
+        let text = std::fs::read_to_string(&file).unwrap();
+        std::fs::write(&file, text.replace("  code:", "  note:")).unwrap();
+        let (ids, answers, resolved) = answered(&project, "2\nno longer needed\n");
+        let before = tree(&project);
+        let carry = carry_answers(&project, &ids, &answers, &resolved, true).unwrap();
+        assert!(matches!(carry, Carry::Nothing));
+        assert_eq!(tree(&project), before);
     }
 }

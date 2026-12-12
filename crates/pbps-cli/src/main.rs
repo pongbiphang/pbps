@@ -5401,7 +5401,7 @@ fn resolve_with_intent(
     baseline: pbps_diff::Side<'_>,
     may_prompt: bool,
     quiet: bool,
-) -> anyhow::Result<Result<pbps_diff::Resolution, Vec<pbps_diff::Blocker>>> {
+) -> anyhow::Result<Resolved> {
     let mut intents = loaded.intents.clone();
     let annotation_count = loaded.intents.len();
     let original = match pbps_diff::identity::resolve_with_baseline(
@@ -5412,12 +5412,15 @@ fn resolve_with_intent(
         baseline,
         &context(project.root())?,
     ) {
-        Ok(r) => return Ok(Ok(r)),
+        Ok(r) => return Ok(Resolved::Done(r)),
         Err(b) => b,
     };
     let mut blockers = original.clone();
 
     if may_prompt && prompt::interactive() {
+        if prompt::offers_carrying_rename(&blockers) {
+            eprintln!("{}", prompt::CARRY_NOTICE);
+        }
         // The copy-pastable commands are *not* printed above the prompt. They
         // are the no-TTY answer (§6.4), and offering to do the thing while
         // telling the user to go and type it is one instruction too many.
@@ -5443,6 +5446,24 @@ fn resolve_with_intent(
                 &context(project.root())?,
             ) {
                 Ok(r) => {
+                    // A rename answered here carries its names, as the command does:
+                    // declarations first, identity last, and a refusal of the carry
+                    // (a file that is not canonical) leaves nothing recorded, so the
+                    // user is back where they started with the reason named.
+                    let answered = &intents[annotation_count..];
+                    match rename_files::carry_answers(project, ids, answered, &r.ids, quiet)? {
+                        rename_files::Carry::Refused => break,
+                        rename_files::Carry::Recorded(report) => {
+                            if !quiet {
+                                report.print_changes();
+                                println!("updated {}", project.ids_dir().display());
+                                report.print_remainder(project)?;
+                            }
+                            // The plan is made from the files as they now are.
+                            return Ok(Resolved::Reload);
+                        }
+                        rename_files::Carry::Nothing => {}
+                    }
                     // Written now, so the answers survive whatever the rest of
                     // this plan does. They are the user's decisions, and losing
                     // them to a later failure would mean asking again.
@@ -5462,7 +5483,7 @@ fn resolve_with_intent(
                         "identity.unwritable",
                         write_ids(project, &r.ids),
                     )?;
-                    return Ok(Ok(r));
+                    return Ok(Resolved::Done(r));
                 }
                 Err(again) => blockers = again,
             }
@@ -5485,7 +5506,15 @@ fn resolve_with_intent(
     if !quiet {
         eprintln!("{}", report::blockers(&blockers));
     }
-    Ok(Err(blockers))
+    Ok(Resolved::Blocked(blockers))
+}
+
+/// What came of resolving identity for a plan.
+enum Resolved {
+    Done(pbps_diff::Resolution),
+    Blocked(Vec<pbps_diff::Blocker>),
+    /// An answer rewrote declarations: the plan starts again from the files.
+    Reload,
 }
 
 /// What `plan` produced, for `--format json`.
@@ -5799,8 +5828,23 @@ fn cmd_plan(
             may_prompt,
             json,
         )? {
-            Ok(r) => r,
-            Err(blockers) => {
+            Resolved::Done(r) => r,
+            Resolved::Reload => {
+                return cmd_plan(
+                    project,
+                    source,
+                    PlanOptions {
+                        check,
+                        out,
+                        sql,
+                        dev,
+                        no_dev,
+                        may_prompt,
+                        format,
+                    },
+                );
+            }
+            Resolved::Blocked(blockers) => {
                 // A finding, not a tool failure: pbps did its job and is asking a
                 // question only a human can answer (SPEC §6.1). CI must be able to
                 // tell that apart from "the tool broke".
