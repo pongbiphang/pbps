@@ -122,8 +122,8 @@ impl Fixture {
     }
 
     /// A login confined to a database it owns: no superuser, no
-    /// `CREATEROLE`, no `CREATEDB`. `pg_read_all_settings` lets it read the
-    /// settings the compatibility rule compares, as the rule's refusal says.
+    /// `CREATEROLE`, no `CREATEDB`, and no predefined role, since the rule
+    /// compares nothing a plain login cannot read (DEC-3437.1).
     /// A confined login and the database it owns. The login may hold one
     /// connection at a time: every scratch write, cleanup included, must go
     /// through the connection the run checked (#1678 review).
@@ -134,11 +134,6 @@ impl Fixture {
                 "NOSUPERUSER NOCREATEDB NOCREATEROLE CONNECTION LIMIT 1",
             )
             .await;
-        self.admin()
-            .await
-            .execute(&format!("GRANT pg_read_all_settings TO {}", login.0))
-            .await
-            .unwrap();
         let database = self.database("s", Some(&login.0)).await;
         (login, database)
     }
@@ -988,15 +983,16 @@ async fn resolver_empties_the_supplied_database_when_the_run_refuses() {
     for server in SERVERS {
         let mut fixture = Fixture::new(server);
         let target_db = fixture.target().await;
-        // Without pg_read_all_settings the login cannot read the settings
-        // the rule compares: the run refuses after it created the schemas.
-        let login = fixture
-            .login(
-                "u",
-                "NOSUPERUSER NOCREATEDB NOCREATEROLE CONNECTION LIMIT 1",
-            )
-            .await;
-        let scratch_db = fixture.database("s", Some(&login.0)).await;
+        // A compared setting this login's own default changes, and the
+        // target's deployer has no default for: the run refuses after it
+        // created the schemas.
+        let (login, scratch_db) = fixture.confined().await;
+        fixture
+            .admin()
+            .await
+            .execute(&format!("ALTER ROLE {} SET lc_numeric = 'C'", login.0))
+            .await
+            .unwrap();
         let inputs = Inputs::overload();
         let key = ProjectKey::new(true);
         let result = produce(
@@ -1009,7 +1005,7 @@ async fn resolver_empties_the_supplied_database_when_the_run_refuses() {
         let left = fixture.foreign_objects(&scratch_db).await;
         fixture.drop().await;
         assert!(
-            matches!(&result, Err(ProduceError::Run(Error::Scope(reason))) if reason.contains("setting:shared_preload_libraries")),
+            matches!(&result, Err(ProduceError::Run(Error::Incompatible(facts))) if facts == &["setting:lc_numeric"]),
             "{server}: {:?}",
             result.err().map(|e| e.to_string())
         );
@@ -4401,8 +4397,6 @@ async fn resolver_reproduces_the_deployers_usage_of_a_schema_the_externals_file_
         ),
         format!("GRANT USAGE ON SCHEMA {EXTERNAL} TO {}", deployer.0),
         format!("GRANT SELECT ON {EXTERNAL}.t TO {}", deployer.0),
-        // The compatibility rule compares settings only this role reads.
-        format!("GRANT pg_read_all_settings TO {}", deployer.0),
     ];
     let target_db = staging_target(&mut target, &setup).await;
     setup.clear();
@@ -4456,7 +4450,6 @@ async fn resolver_reproduces_the_deployers_usage_of_a_schema_an_extension_carrie
     setup.extend([
         format!("GRANT USAGE ON SCHEMA {EXTERNAL} TO {}", deployer.0),
         format!("GRANT SELECT ON {EXTERNAL}.t TO {}", deployer.0),
-        format!("GRANT pg_read_all_settings TO {}", deployer.0),
     ]);
     let target_db = staging_target(&mut target, &setup).await;
     let mut as_deployer = Conn::connect(Driver::Postgres, &target.as_login(&target_db, &deployer))
@@ -5563,9 +5556,13 @@ async fn resolver_seals_an_accepted_build_limitation_and_rechecks_it() {
                         .unwrap_or_else(|| panic!("{server}: {limitations:?}"));
                     assert!(named.raw().contains(build), "{server}: {:?}", named.raw());
                 }
-                None => assert!(
-                    limitations.is_empty(),
-                    "{server}: identical strings seal no limitation: {limitations:?}"
+                None => assert_eq!(
+                    limitations
+                        .keys()
+                        .map(|name| name.raw())
+                        .collect::<Vec<_>>(),
+                    ["not-compared:preload"],
+                    "{server}: identical strings seal no build limitation"
                 ),
             }
         }

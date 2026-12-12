@@ -705,6 +705,13 @@ carries the normative text, and DEC-1528.1 and DEC-1636.1 the reasons.
   operator vouches for. The cases, the assessment, the fingerprint key, the
   sealing and the refusal classes are those designed above.
 - **Decision 4, as amended.**
+  - *Amended again (#3437, DEC-3437.1):* "version" below means the major
+    alone. "'Same major' … is not by itself an exemption" no longer holds for
+    it: a patch level or cumulative update, the collation provider's actual
+    version, the preload settings and the host platform are named as
+    limitations of the evidence, not compared. So a stock Linux container can
+    stand in for a managed or OS-packaged server; a feature only the target's
+    platform has fails in the rehearsal or at apply.
   - "Verify the chosen environment" keeps the shared compatibility
     qualification (version, with the build string recorded rather than
     compared per DEC-1672.1, extensions, encoding, collation, deployment
@@ -816,8 +823,9 @@ carries the normative text, and DEC-1528.1 and DEC-1636.1 the reasons.
   - `resolver_publishes_its_rechecked_plan_in_the_exact_order` (`flow_pg`):
     `explain` of the published plan from the file alone, and `--staged`
     refused by name (#1517)
-  - `resolver_refuses_a_scratch_whose_preloaded_libraries_differ_from_the_target`
-    (readable shared/session/local preload settings, on both scratch kinds)
+  - `resolver_accepts_a_scratch_without_the_targets_preloaded_libraries`
+    (shared, session and local preload settings, on both scratch kinds: named
+    as a limitation, DEC-3437.1)
   - `resolver_replacement_backend_invalidates_the_registered_session`
     (case 14's compatibility inputs; a changed backend invalidates the old
     continuation, and only fresh registered state can use matching facts)

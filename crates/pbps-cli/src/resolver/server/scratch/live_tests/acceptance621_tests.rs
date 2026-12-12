@@ -1,4 +1,7 @@
 //! Real reported-library differences and backend replacement (ADR-0016 14/23).
+
+/// A library only the private target holds, under a name no stock image has.
+const PROVIDER_LIBRARY: &str = "pbps3437_provider";
 use super::*;
 use pbps_db::resolver::environment::{FactStatus, Verdict};
 use pbps_pg::resolver::session::{Reset, RestoreError, SessionState, reset_and_restore};
@@ -10,12 +13,13 @@ struct LibraryTarget {
 }
 
 impl LibraryTarget {
-    async fn start(image: &str, setting: &str) -> Self {
+    async fn start(image: &str, setting: &str, library: &str) -> Self {
         // local_preload_libraries searches only the plugins subdirectory.
         // Install a real shipped module there in this private target container;
         // an empty list or an unloaded spelling would not exercise the guard.
         let install = r#"mkdir -p "/usr/lib/postgresql/$PG_MAJOR/lib/plugins"
 ln -s ../auto_explain.so "/usr/lib/postgresql/$PG_MAJOR/lib/plugins/auto_explain.so"
+ln -s auto_explain.so "/usr/lib/postgresql/$PG_MAJOR/lib/pbps3437_provider.so"
 exec /usr/local/bin/docker-entrypoint.sh postgres -c "$1""#;
         let name = format!("pbps-2487-libraries-{:032x}", rand::random::<u128>());
         let started = Command::new("docker")
@@ -38,7 +42,7 @@ exec /usr/local/bin/docker-entrypoint.sh postgres -c "$1""#;
                 "-ec",
                 install,
                 "library-target",
-                &format!("{setting}=auto_explain"),
+                &format!("{setting}={library}"),
             ])
             .output()
             .expect("Docker starts the private target");
@@ -72,8 +76,8 @@ exec /usr/local/bin/docker-entrypoint.sh postgres -c "$1""#;
                     .unwrap();
                 assert_eq!(
                     value[0].try_get::<&str>("library").unwrap(),
-                    Some("auto_explain"),
-                    "the differing setting was loaded by the real server"
+                    Some(library),
+                    "the setting was loaded by the real server"
                 );
                 return owned;
             }
@@ -117,54 +121,30 @@ impl Drop for LibraryTarget {
     }
 }
 
-fn incompatible(result: &Result<ResolvedPlan, ProduceError>, setting: &str) -> bool {
-    matches!(result, Err(ProduceError::Run(Error::Incompatible(_))))
-        && result.as_ref().err().unwrap().to_string().contains(setting)
+/// The evidence says which settings were left out of the comparison.
+fn assert_preload_named(plan: &ResolvedPlan) {
+    let limitations = &plan.evidence.qualification().limitations;
+    assert!(
+        limitations.iter().any(|(name, text)| {
+            name.raw() == "not-compared:preload" && text.raw().contains("shared_preload_libraries")
+        }),
+        "{limitations:?}"
+    );
 }
 
 #[tokio::test]
 #[ignore = "requires the pinned PostgreSQL servers and Docker images"]
-async fn resolver_refuses_a_scratch_whose_preloaded_libraries_differ_from_the_target() {
+async fn resolver_accepts_a_scratch_without_the_targets_preloaded_libraries() {
     for &(server, image_var) in DOCKER_PAIRS {
         let image = setting(image_var);
         let key = ProjectKey::new(true);
         let inputs = Inputs::overload();
-        // Matching empty values pass the full producer on both scratch kinds.
-        let mut control = Fixture::new(server);
-        let target_db = control.target().await;
-        let (login, scratch_db) = control.confined().await;
-        let native = produce(
-            &control.as_login(&scratch_db, &login),
-            &control.on(&target_db),
-            &inputs,
-            &key,
-        )
-        .await;
-        let docker = produce_in_docker(
-            &image,
-            pbps_config::resolver::PullPolicy::Never,
-            &control.on(&target_db),
-            None,
-            &inputs,
-            &key,
-            None,
-            pbps_model::resolver::OutsideWrites::Refused,
-        )
-        .await;
-        control.drop().await;
-        assert_answers_the_overload(&native.unwrap());
-        assert_answers_the_overload_from(
-            &docker.unwrap(),
-            pbps_model::resolver::ScratchSource::Docker {
-                image: image.clone().into(),
-            },
-        );
         for library in [
             "shared_preload_libraries",
             "session_preload_libraries",
             "local_preload_libraries",
         ] {
-            let owned = LibraryTarget::start(&image, library).await;
+            let owned = LibraryTarget::start(&image, library, "auto_explain").await;
             let mut target = owned.fixture();
             let target_db = target.target().await;
             let mut scratch = Fixture::new(server);
@@ -195,23 +175,120 @@ async fn resolver_refuses_a_scratch_whose_preloaded_libraries_differ_from_the_ta
             scratch.drop().await;
             target.drop().await;
             owned.remove();
-            assert!(
-                incompatible(&native, library),
-                "{server}/{library}/server: {:?}",
-                native.err()
+            let native =
+                native.unwrap_or_else(|error| panic!("{server}/{library}/server: {error}"));
+            assert_answers_the_overload(&native);
+            assert_preload_named(&native);
+            let docker =
+                docker.unwrap_or_else(|error| panic!("{server}/{library}/docker: {error}"));
+            assert_answers_the_overload_from(
+                &docker,
+                pbps_model::resolver::ScratchSource::Docker {
+                    image: image.clone().into(),
+                },
             );
-            assert!(
-                incompatible(&docker, library),
-                "{server}/{library}/docker: {:?}",
-                docker.err()
-            );
-            assert_eq!(before, after, "refusal left no run-owned names");
-            assert_eq!(empty.1, 0, "refusal left no supplied objects: {empty:?}");
+            assert_preload_named(&docker);
+            assert_eq!(before, after, "the run left no run-owned names");
+            assert_eq!(empty.1, 0, "the run left no supplied objects: {empty:?}");
             assert_eq!(
                 containers, containers_after,
-                "the refused Docker scratch was removed"
+                "the Docker scratch was removed"
             );
         }
+    }
+}
+
+/// A role default is replayed on the run's own login, and a login whose
+/// preload names a library the scratch lacks cannot start. The preload
+/// settings are not compared, so the default is not replayed either; and the
+/// deployer, holding no predefined role, is not asked to read them
+/// (DEC-3437.1).
+#[tokio::test]
+#[ignore = "requires the pinned PostgreSQL servers and Docker images"]
+async fn resolver_plans_for_a_deployer_whose_preload_default_names_a_library_the_scratch_lacks() {
+    for &(server, image_var) in DOCKER_PAIRS {
+        let image = setting(image_var);
+        let key = ProjectKey::new(true);
+        let inputs = Inputs::overload();
+        let owned = LibraryTarget::start(&image, "session_preload_libraries", "").await;
+        let mut target = owned.fixture();
+        let deployer = target
+            .login("d", "NOSUPERUSER NOCREATEDB NOCREATEROLE")
+            .await;
+        let target_db = target.database("t", Some(&deployer.0)).await;
+        let as_deployer = target.as_login(&target_db, &deployer);
+        let mut setup = Conn::connect(Driver::Postgres, &as_deployer).await.unwrap();
+        for statement in cases::TARGET_SETUP {
+            setup.execute(statement).await.unwrap();
+        }
+        target
+            .admin()
+            .await
+            .execute(&format!(
+                "ALTER ROLE {} SET session_preload_libraries = '{PROVIDER_LIBRARY}'",
+                deployer.0
+            ))
+            .await
+            .unwrap();
+        // The premise, from the engines: the deployer's sessions load the
+        // library, and the scratch side has none of that name.
+        let mut loaded = Conn::connect(Driver::Postgres, &as_deployer).await.unwrap();
+        let hidden = loaded
+            .query(
+                "SELECT count(*)::text AS n FROM pg_catalog.pg_settings \
+                 WHERE name = 'session_preload_libraries'",
+            )
+            .await
+            .unwrap();
+        assert_eq!(hidden[0].try_get::<&str>("n").unwrap(), Some("0"));
+        drop(loaded);
+        drop(setup);
+
+        let mut scratch = Fixture::new(server);
+        let absent = scratch
+            .admin()
+            .await
+            .execute(&format!("LOAD '{PROVIDER_LIBRARY}'"))
+            .await;
+        assert!(absent.is_err(), "the stock server lacks the library");
+        let (login, scratch_db) = scratch.confined().await;
+        let supplied = produce(
+            &scratch.as_login(&scratch_db, &login),
+            &as_deployer,
+            &inputs,
+            &key,
+        )
+        .await;
+        // A superuser on another cluster: the run makes its own login, which
+        // is where a role default is replayed.
+        let run_owned = produce(&scratch.server, &as_deployer, &inputs, &key).await;
+        let docker = produce_in_docker(
+            &image,
+            pbps_config::resolver::PullPolicy::Never,
+            &as_deployer,
+            None,
+            &inputs,
+            &key,
+            None,
+            pbps_model::resolver::OutsideWrites::Refused,
+        )
+        .await;
+        scratch.drop().await;
+        target.drop().await;
+        owned.remove();
+        for (placement, result) in [("supplied", supplied), ("run-owned", run_owned)] {
+            let plan = result.unwrap_or_else(|error| panic!("{server}/{placement}: {error}"));
+            assert_answers_the_overload(&plan);
+            assert_preload_named(&plan);
+        }
+        let plan = docker.unwrap_or_else(|error| panic!("{server}/docker: {error}"));
+        assert_answers_the_overload_from(
+            &plan,
+            pbps_model::resolver::ScratchSource::Docker {
+                image: image.clone().into(),
+            },
+        );
+        assert_preload_named(&plan);
     }
 }
 

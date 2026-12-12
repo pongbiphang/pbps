@@ -23,20 +23,23 @@ use pbps_db::resolver::environment::{CatalogFacts, FactStatus, RuleVersion, Scop
 #[cfg(test)]
 use std::collections::BTreeMap;
 
-/// Rule `mssql-reported-scope-v2`, measured on SQL Server 2025 (17.0) for
+/// Rule `mssql-reported-scope-v3`, measured on SQL Server 2025 (17.0) for
 /// Linux. It was `mssql-analysis-scope-v1` while it also compared the
 /// measured profiles' executables (#1636).
 ///
+/// A scratch is compared with its target by product major version, so that a
+/// stock Linux container can stand in for a server a cumulative update away
+/// or on Windows. The rest of the build and the host platform are named in the
+/// report's limitations and not compared (DEC-3437.1).
+///
 /// The identifier moves whenever the set of facts the rule compares does:
-/// `OBSERVATIONS`, `OPTIONAL_OBSERVATIONS`, `SETTINGS` or a family of facts
-/// `compare_reported` reports. Evidence would seal the identifier, and an older
-/// build would accept evidence by it alone, so a changed set under an
-/// unchanged identifier would be read by that build as the coverage it
-/// required (DEC-2012.1). No evidence seals this rule yet (#620), so
-/// nothing reads it and no earlier identifier is refused;
-/// `the_compared_facts_move_with_the_rule_identifier` is what keeps the first
-/// reader from inheriting a set that moved unnoticed.
-pub const REPORTED_RULE: &str = "mssql-reported-scope-v2";
+/// `OBSERVATIONS`, `SETTINGS` or a family of facts `compare_reported` reports.
+/// Evidence seals the identifier and is accepted by it alone, so a changed set
+/// under an unchanged identifier would be read by another build as the
+/// coverage it required (DEC-2012.1). `validate_evidence` reads the current
+/// one only, and `the_compared_facts_move_with_the_rule_identifier` fails when
+/// the two part.
+pub const REPORTED_RULE: &str = "mssql-reported-scope-v3";
 
 /// The product major versions the rule was measured on. Anything else is
 /// unknown, not incompatible.
@@ -50,9 +53,6 @@ const BOXED_FAMILY: &[&str] = &["2", "3", "4"];
 
 /// Facts every database reports; a NULL here is unreadable, not absent.
 pub(crate) const OBSERVATIONS: &[&str] = &[
-    "product_version",
-    "product_level",
-    "host_platform",
     "server_collation",
     "database_collation",
     "database_compatibility_level",
@@ -67,14 +67,19 @@ pub(crate) const OBSERVATIONS: &[&str] = &[
     "database_quoted_identifier",
 ];
 
-/// Facts that are legitimately NULL: an RTM build has no update level and no
-/// update reference. NULL on both sides is a known absence and matches.
-const OPTIONAL_OBSERVATIONS: &[&str] = &["product_update_level", "product_update_reference"];
+/// The facts that name a build within a major, recorded together as one
+/// limitation. An RTM build has no update level and no update reference.
+const BUILD: &[&str] = &[
+    "product_version",
+    "product_level",
+    "product_update_level",
+    "product_update_reference",
+];
 
 pub fn compare_reported(target: &CatalogFacts, resolver: &CatalogFacts) -> ScopeReport {
     let mut report = ScopeReport::new(RuleVersion::new(REPORTED_RULE));
     if let Some(gate) = version_gate(target, resolver) {
-        report.facts.insert("product_version".into(), gate);
+        report.facts.insert("product_major".into(), gate);
         return report;
     }
     if let Some(gate) = family_gate(target, resolver) {
@@ -90,15 +95,10 @@ pub fn compare_reported(target: &CatalogFacts, resolver: &CatalogFacts) -> Scope
             ),
         );
     }
-    for key in OPTIONAL_OBSERVATIONS {
-        report.facts.insert(
-            (*key).into(),
-            optional_observation(
-                target.observations.get(*key),
-                resolver.observations.get(*key),
-            ),
-        );
-    }
+    report
+        .facts
+        .insert("product_major".into(), FactStatus::Match);
+    not_compared(target, resolver, &mut report);
     editions(target, resolver, &mut report);
     settings(target, resolver, &mut report);
     visibility(target, resolver, &mut report);
@@ -109,39 +109,88 @@ fn value<'a>(facts: &'a CatalogFacts, key: &str) -> Option<&'a str> {
     facts.observations.get(key)?.value()
 }
 
-/// Both sides must report a product version inside the measured range, or
-/// the rule has nothing to say. An unparseable version is unknown, not zero.
+/// Both sides must report a product major inside the measured range, or the
+/// rule has nothing to say; and the two must be one major. An unparseable
+/// version is unknown, not zero.
 fn version_gate(target: &CatalogFacts, resolver: &CatalogFacts) -> Option<FactStatus> {
-    let major = |facts: &CatalogFacts| -> Option<u32> {
-        value(facts, "product_version")?
-            .split('.')
-            .next()?
-            .parse::<u32>()
-            .ok()
+    let measured = |side, facts| {
+        let major = value(facts, "product_version")
+            .and_then(|version| version.split('.').next()?.parse::<u32>().ok());
+        let reason = match major {
+            Some(major) if MEASURED_MAJORS.contains(&major) => return Ok(major),
+            Some(major) => {
+                format!("{REPORTED_RULE} was not measured on SQL Server product major {major}")
+            }
+            None => "product_version not reported".into(),
+        };
+        Err(FactStatus::Unknown { side, reason })
     };
-    for (side, major) in [
-        (Side::Target, major(target)),
-        (Side::Resolver, major(resolver)),
-    ] {
-        match major {
-            None => {
-                return Some(FactStatus::Unknown {
-                    side,
-                    reason: "product_version not reported".into(),
-                });
-            }
-            Some(major) if !MEASURED_MAJORS.contains(&major) => {
-                return Some(FactStatus::Unknown {
-                    side,
-                    reason: format!(
-                        "{REPORTED_RULE} was not measured on SQL Server product major {major}"
-                    ),
-                });
-            }
-            Some(_) => {}
-        }
+    match (
+        measured(Side::Target, target),
+        measured(Side::Resolver, resolver),
+    ) {
+        (Err(unknown), _) | (_, Err(unknown)) => Some(unknown),
+        (Ok(target), Ok(resolver)) => other_major(target, resolver),
     }
-    None
+}
+
+/// The measured range holds one major today, so the range alone would refuse
+/// every other. A second measured major must not make the two comparable.
+fn other_major(target: u32, resolver: u32) -> Option<FactStatus> {
+    (target != resolver).then(|| FactStatus::Mismatch {
+        target: target.to_string(),
+        resolver: resolver.to_string(),
+    })
+}
+
+/// The build within the major and the host platform: what a stock container
+/// cannot match, named where the two sides are not known to agree.
+fn not_compared(target: &CatalogFacts, resolver: &CatalogFacts, report: &mut ScopeReport) {
+    let differs = |key: &str| {
+        let read = |facts: &CatalogFacts| facts.observations.get(key).cloned();
+        match (read(target), read(resolver)) {
+            (Some(Observation::NotReported), Some(Observation::NotReported)) => false,
+            (Some(target), Some(resolver)) => {
+                target.value().is_none() || target.value() != resolver.value()
+            }
+            (None, _) | (_, None) => true,
+        }
+    };
+    let stated = |facts: &CatalogFacts, key: &str| match facts.observations.get(key) {
+        Some(Observation::Observed { value }) => value.clone(),
+        Some(Observation::NotReported) => "none".into(),
+        Some(Observation::Unknown { reason }) => format!("unreadable ({reason})"),
+        None => "not read".into(),
+    };
+    if BUILD.iter().any(|key| differs(key)) {
+        let build = |facts| {
+            format!(
+                "{} (level {}, update {}, reference {})",
+                stated(facts, "product_version"),
+                stated(facts, "product_level"),
+                stated(facts, "product_update_level"),
+                stated(facts, "product_update_reference"),
+            )
+        };
+        report.limitations.insert(
+            "build:product_version".into(),
+            format!(
+                "the target reports {} and the scratch {}; the major version matched",
+                build(target),
+                build(resolver)
+            ),
+        );
+    }
+    if differs("host_platform") {
+        report.limitations.insert(
+            "host_platform".into(),
+            format!(
+                "the target's host platform is {} and the scratch's {}; the platform is not compared",
+                stated(target, "host_platform"),
+                stated(resolver, "host_platform")
+            ),
+        );
+    }
 }
 
 /// A hosted or unknown product family is refused by name before anything
@@ -237,35 +286,6 @@ fn observation(target: Option<&Observation>, resolver: Option<&Observation>) -> 
         (_, None) => FactStatus::Unknown {
             side: Side::Resolver,
             reason: reason(resolver),
-        },
-    }
-}
-
-/// `NotReported` on both sides is a known absence; only a fact that could
-/// not be read at all makes the comparison unanswerable.
-fn optional_observation(
-    target: Option<&Observation>,
-    resolver: Option<&Observation>,
-) -> FactStatus {
-    let readable = |o: Option<&Observation>| {
-        matches!(
-            o,
-            Some(Observation::Observed { .. } | Observation::NotReported)
-        )
-    };
-    match (readable(target), readable(resolver)) {
-        (false, false) => unknown(Side::Both, "not read"),
-        (false, true) => unknown(Side::Target, "not read"),
-        (true, false) => unknown(Side::Resolver, "not read"),
-        (true, true) => match (
-            target.and_then(Observation::value),
-            resolver.and_then(Observation::value),
-        ) {
-            (t, r) if t == r => FactStatus::Match,
-            (t, r) => FactStatus::Mismatch {
-                target: t.unwrap_or("not set").into(),
-                resolver: r.unwrap_or("not set").into(),
-            },
         },
     }
 }
@@ -403,7 +423,7 @@ mod tests {
     /// identifier and replaces this record; retired identifiers are not kept
     /// (DEC-2012.1, #3406).
     const PINNED_RULE: (&str, &[&str]) = (
-        "mssql-reported-scope-v2",
+        "mssql-reported-scope-v3",
         &[
             "database_ansi_null_default",
             "database_ansi_nulls",
@@ -418,12 +438,8 @@ mod tests {
             "database_quoted_identifier",
             "edition",
             "engine_edition",
-            "host_platform",
             "persisted-module-settings",
-            "product_level",
-            "product_update_level",
-            "product_update_reference",
-            "product_version",
+            "product_major",
             "server_collation",
             "setting:ansi_null_dflt_on",
             "setting:ansi_nulls",
@@ -487,29 +503,64 @@ mod tests {
         assert!(report.limitations.is_empty());
     }
 
+    /// A cumulative update apart is accepted, with both builds named
+    /// (DEC-3437.1).
     #[test]
-    fn a_different_build_or_update_is_a_mismatch_and_an_unmeasured_major_is_unknown() {
+    fn a_different_build_of_one_major_is_a_named_limitation() {
+        let rtm = side("17.0.1000.7");
+        let mut updated = side("17.0.4005.7");
+        set(&mut updated, "product_update_level", "CU1");
+        set(&mut updated, "product_update_reference", "KB5074901");
+        for (target, resolver) in [(&rtm, &updated), (&updated, &rtm)] {
+            let report = compare_reported(target, resolver);
+            assert_eq!(report.verdict(), Verdict::Verified, "{report:?}");
+            assert_eq!(report.facts["product_major"], FactStatus::Match);
+            let named = &report.limitations["build:product_version"];
+            assert!(
+                named.contains("17.0.1000.7 (level RTM, update none, reference none)")
+                    && named.contains("17.0.4005.7 (level RTM, update CU1, reference KB5074901)")
+                    && named.contains("major version matched"),
+                "{named}"
+            );
+            assert!(!report.limitations.contains_key("host_platform"));
+        }
+        // Each build fact alone is enough to name the pair.
+        for key in [
+            "product_level",
+            "product_update_level",
+            "product_update_reference",
+        ] {
+            let mut other = side("17.0.1000.7");
+            set(&mut other, key, "other");
+            let report = compare_reported(&rtm, &other);
+            assert_eq!(report.verdict(), Verdict::Verified, "{key}: {report:?}");
+            assert!(report.limitations.contains_key("build:product_version"));
+        }
+    }
+
+    #[test]
+    fn another_or_unmeasured_major_is_refused_before_anything_else_is_compared() {
         let target = side("17.0.4075.5");
-        assert_eq!(
-            compare_reported(&target, &side("17.0.4065.1")).verdict(),
-            Verdict::Mismatch(vec!["product_version".into()])
-        );
-        let mut updated = side("17.0.4075.5");
-        set(&mut updated, "product_update_level", "CU8");
-        assert_eq!(
-            compare_reported(&target, &updated).verdict(),
-            Verdict::Mismatch(vec!["product_update_level".into()])
-        );
         for unmeasured in ["16.0.4135.4", "18.0.1000.1", "seventeen", ""] {
             let report = compare_reported(&side(unmeasured), &target);
             assert_eq!(
                 report.verdict(),
-                Verdict::Unknown(vec!["product_version".into()]),
+                Verdict::Unknown(vec!["product_major".into()]),
                 "{unmeasured}"
             );
             // The gate stops the comparison: nothing below it is claimed.
             assert_eq!(report.facts.len(), 1);
+            assert!(report.limitations.is_empty(), "{report:?}");
         }
+        // Not reachable through `compare_reported` while one major is measured.
+        assert_eq!(
+            other_major(17, 18),
+            Some(FactStatus::Mismatch {
+                target: "17".into(),
+                resolver: "18".into()
+            })
+        );
+        assert_eq!(other_major(17, 17), None);
     }
 
     /// A hosted family is refused by name on either side, whatever its
@@ -554,16 +605,15 @@ mod tests {
     }
 
     #[test]
-    fn a_collation_compatibility_level_platform_or_database_option_difference_is_a_mismatch() {
+    fn a_collation_compatibility_level_or_database_option_difference_is_a_mismatch() {
         for (key, other) in [
             ("server_collation", "Latin1_General_100_CI_AS"),
             ("database_collation", "SQL_Latin1_General_CP1_CI_AS"),
             ("database_compatibility_level", "160"),
             ("database_containment", "PARTIAL"),
             ("database_ansi_padding", "1"),
-            ("host_platform", "Windows"),
         ] {
-            let mut resolver = side("17.0.4075.5");
+            let mut resolver = side("17.0.4005.7");
             set(&mut resolver, key, other);
             assert_eq!(
                 compare_reported(&side("17.0.4075.5"), &resolver).verdict(),
@@ -573,26 +623,42 @@ mod tests {
         }
     }
 
+    /// A Linux container stands in for a Windows target; a platform a login
+    /// cannot read is named as unreadable, never taken for the same one.
     #[test]
-    fn a_platform_a_login_cannot_read_is_unknown_with_the_views_reason() {
-        let mut target = side("17.0.4075.5");
-        target.observations.insert(
+    fn another_or_unreadable_host_platform_is_a_named_limitation() {
+        let linux = side("17.0.4075.5");
+        let mut windows = side("17.0.4075.5");
+        set(&mut windows, "host_platform", "Windows");
+        let mut unread = side("17.0.4075.5");
+        unread.observations.insert(
             "host_platform".into(),
             Observation::Unknown {
                 reason: "sys.dm_os_host_info is not readable by this login".into(),
             },
         );
-        let report = compare_reported(&target, &side("17.0.4075.5"));
-        assert_eq!(
-            report.facts["host_platform"],
-            FactStatus::Unknown {
-                side: Side::Target,
-                reason: "sys.dm_os_host_info is not readable by this login".into()
-            }
-        );
-        assert_eq!(
-            report.verdict(),
-            Verdict::Unknown(vec!["host_platform".into()])
+        for (target, stated) in [
+            (&windows, "Windows"),
+            (
+                &unread,
+                "unreadable (sys.dm_os_host_info is not readable by this login)",
+            ),
+        ] {
+            let report = compare_reported(target, &linux);
+            assert_eq!(report.verdict(), Verdict::Verified, "{report:?}");
+            assert!(!report.facts.contains_key("host_platform"));
+            let named = &report.limitations["host_platform"];
+            assert!(
+                named.contains(stated) && named.contains("the scratch's Linux"),
+                "{named}"
+            );
+            assert!(!report.limitations.contains_key("build:product_version"));
+        }
+        // Neither side read it: not known to be the same.
+        assert!(
+            compare_reported(&unread, &unread)
+                .limitations
+                .contains_key("host_platform")
         );
     }
 

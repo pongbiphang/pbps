@@ -83,7 +83,7 @@ fn saved_evidence_requires_a_supported_adapter_major_and_qualification_rule() {
             serde_json::json!("postgres-catalog-inputs-v4"),
         ),
         ("/before/engine_major", serde_json::json!(17)),
-        ("/authorization/rule", serde_json::json!("pg-auth-v1")),
+        ("/authorization/rule", serde_json::json!("pg-auth-v2")),
     ] {
         let mut changed = json.clone();
         *changed.pointer_mut(path).unwrap() = value;
@@ -101,7 +101,7 @@ fn saved_evidence_requires_a_supported_adapter_major_and_qualification_rule() {
 /// never read as this build's coverage.
 #[test]
 fn evidence_sealed_under_another_qualification_rule_is_refused_by_name() {
-    assert_eq!(compatibility::REPORTED_RULE, "pg-reported-scope-v2");
+    assert_eq!(compatibility::REPORTED_RULE, "pg-reported-scope-v3");
     let json = serde_json::to_value(evidence()).unwrap();
     let sealed_under = |rule: &str| -> ResolverEvidence {
         let mut changed = json.clone();
@@ -109,21 +109,23 @@ fn evidence_sealed_under_another_qualification_rule_is_refused_by_name() {
         serde_json::from_value(changed).unwrap()
     };
     // The current identifier is read.
-    validate_evidence(&sealed_under("pg-reported-scope-v2")).unwrap();
+    validate_evidence(&sealed_under("pg-reported-scope-v3")).unwrap();
     for refused in [
-        // The previous identifier, which compared `setting:xmloption` (#2010):
-        // a build that required it must not be read as this one's coverage,
-        // nor this one's evidence as theirs.
+        // The previous identifiers, which compared other sets: the patch
+        // level and the preload settings (v2, #3437), `setting:xmloption`
+        // (v1, #2010). A build that required them must not be read as this
+        // one's coverage, nor this one's evidence as theirs.
+        "pg-reported-scope-v2",
         "pg-reported-scope-v1",
         // An identifier no build writes yet is not read on the chance that it
         // is a superset.
-        "pg-reported-scope-v3",
+        "pg-reported-scope-v4",
         // The removed measured profiles' rule: its evidence compared
         // executables the one resolver never observes (#1636).
         "pg-analysis-scope-v1",
         // The other engine's rule is not this adapter's.
         "mssql-reported-scope-v1",
-        "mssql-reported-scope-v2",
+        "mssql-reported-scope-v3",
     ] {
         let error = validate_evidence(&sealed_under(refused)).unwrap_err();
         assert_eq!(error, EvidenceError::Rule(refused.into()), "{refused}");
@@ -135,10 +137,10 @@ fn evidence_sealed_under_another_qualification_rule_is_refused_by_name() {
 
 #[test]
 fn evidence_requires_the_schema_acl_mode_authorization_rule() {
-    assert_eq!(authorization::RULE, "pg-auth-v2");
+    assert_eq!(authorization::RULE, "pg-auth-v3");
     let current = evidence();
     validate_evidence(&current).unwrap();
-    for rule in ["pg-auth-v1", "pg-auth-v3"] {
+    for rule in ["pg-auth-v1", "pg-auth-v2", "pg-auth-v4"] {
         let mut json = serde_json::to_value(&current).unwrap();
         *json.pointer_mut("/authorization/rule").unwrap() = serde_json::json!(rule);
         let old: ResolverEvidence = serde_json::from_value(json).unwrap();

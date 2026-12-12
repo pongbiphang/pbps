@@ -288,9 +288,10 @@ fn read(error: pbps_db::DbError) -> Error {
 }
 
 /// A keyed fingerprint of what the engine reports about its build: product
-/// version, level and update level. The rule compares the same facts
-/// (`mssql-reported-scope-v2`); nothing reads an executable. An RTM build has
-/// no update level, and that known absence is part of the fingerprint.
+/// version, level and update level. It tells the scratch's own build apart
+/// across reconnects; against the target the rule compares the major only and
+/// names the rest (DEC-3437.1), and nothing reads an executable. An RTM build
+/// has no update level, and that known absence is part of the fingerprint.
 pub(super) fn reported_build(
     key: &pbps_db::fingerprint::EnvironmentFingerprintKey,
     catalog: &CatalogFacts,
@@ -1566,7 +1567,7 @@ mod tests {
         );
     }
 
-    /// The build is what the rule compares: version, level and update level.
+    /// The build a reconnect is held to: version, level and update level.
     /// An RTM build's absent update level is a known absence; an unreadable
     /// one is no fingerprint at all.
     #[cfg(unix)]

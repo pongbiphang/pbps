@@ -316,48 +316,25 @@ mod scope610 {
         // the session-set setting keeps the scope from verifying.
         let same = compare_reported(&seen_by_deployer.clone(), &seen_by_deployer);
         assert_eq!(same.facts["visibility:a"], FactStatus::Match);
-        // A least-privilege login cannot see the superuser-only settings at
-        // all (pg_settings hides the rows), and the refusal names the grant.
-        assert_eq!(
-            same.verdict(),
-            Verdict::Unknown(vec![
-                "setting:default_text_search_config".into(),
-                "setting:dynamic_library_path".into(),
-                "setting:session_preload_libraries".into(),
-                "setting:shared_preload_libraries".into(),
-            ])
-        );
-        match &same.facts["setting:shared_preload_libraries"] {
-            FactStatus::Unknown { reason, .. } => {
-                assert!(reason.contains("pg_read_all_settings"), "{reason}")
-            }
-            FactStatus::Match | FactStatus::Mismatch { .. } => panic!("{same:?}"),
-        }
-        // The remedy is a read-only role, not superuser: granted, the settings
-        // are reported, and only the session-set search configuration keeps
-        // the scope from verifying; reset, it verifies.
-        admin
-            .execute(&format!("GRANT pg_read_all_settings TO {deployer}"))
+        // A least-privilege login cannot see three of the preload settings
+        // (pg_settings hides the rows). The rule compares none of them, so it
+        // is not refused for them, and the report says what was left out
+        // (DEC-3437.1).
+        let visible = planning
+            .query(
+                "SELECT count(*)::text AS n FROM pg_catalog.pg_settings \
+                 WHERE name IN ('shared_preload_libraries', 'session_preload_libraries', 'dynamic_library_path')",
+            )
             .await
             .unwrap();
-        drop(planning);
-        let mut planning = connect(&format!(
-            "{deployer_url} dbname={database} user={deployer} password=pbps-dep-610"
-        ))
-        .await;
-        planning
-            .execute("SET default_text_search_config = 'pg_catalog.simple'")
-            .await
-            .unwrap();
-        let granted = read(&mut planning, &scope).await.unwrap();
-        assert_eq!(
-            granted.settings["shared_preload_libraries"].context,
-            "postmaster"
-        );
-        let same = compare_reported(&granted.clone(), &granted);
+        assert_eq!(visible[0].try_get::<&str>("n").unwrap(), Some("0"));
         assert_eq!(
             same.verdict(),
             Verdict::Unknown(vec!["setting:default_text_search_config".into()])
+        );
+        assert!(
+            same.limitations["not-compared:preload"].contains("shared_preload_libraries"),
+            "{same:?}"
         );
         planning
             .execute("RESET default_text_search_config")
@@ -427,12 +404,26 @@ mod scope610 {
             Some("en-US")
         );
 
+        // Another major is refused before anything else is compared.
+        let report = compare_reported(&target_facts.clone(), &resolver_facts.clone());
+        assert_eq!(
+            report.verdict(),
+            Verdict::Mismatch(vec!["server_major".into()])
+        );
+        assert_eq!(report.facts.len(), 1, "{report:?}");
+
+        // Given the target's version number, the old server's real locale
+        // facts are what differ.
+        let mut resolver_facts = resolver_facts;
+        resolver_facts.observations.insert(
+            "server_version_num".into(),
+            target_facts.observations["server_version_num"].clone(),
+        );
         let report = compare_reported(&target_facts.clone(), &resolver_facts.clone());
         let Verdict::Mismatch(keys) = report.verdict() else {
             panic!("18/ICU against 16/libc must mismatch: {report:?}");
         };
         for expected in [
-            "server_version_num",
             "database_locale_provider",
             "database_locale",
             "collation:default",
@@ -952,7 +943,8 @@ mod recon610 {
                  GRANT pg_read_all_settings TO {dep}; \
                  ALTER ROLE {dep} SET search_path = \"$user\", public, \"odd name\"; \
                  ALTER ROLE {dep} SET default_text_search_config = 'pg_catalog.simple'; \
-                 ALTER ROLE {dep} SET session_preload_libraries FROM CURRENT; \
+                 ALTER ROLE {dep} SET restrict_nonsystem_relation_kind FROM CURRENT; \
+                 ALTER ROLE {dep} SET session_preload_libraries = 'auto_explain'; \
                  CREATE ROLE {run_login} LOGIN PASSWORD 'r'"
             ))
             .await
@@ -1080,9 +1072,18 @@ mod recon610 {
         assert_eq!(
             target
                 .settings
-                .get("role:session_preload_libraries")
+                .get("role:restrict_nonsystem_relation_kind")
                 .map(String::as_str),
             Some(""),
+            "{:?}",
+            target.settings
+        );
+        // A preload default is not compared, so it is not part of the
+        // context and no reproduction replays it (DEC-3437.1).
+        assert!(
+            !target
+                .settings
+                .contains_key("role:session_preload_libraries"),
             "{:?}",
             target.settings
         );

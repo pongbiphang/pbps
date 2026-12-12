@@ -368,6 +368,11 @@ and its private forwarder have been removed.*
      the identifiers it lists. Its PostgreSQL identifier is now
      `pg-reported-scope-v2`.*
 
+     *Amended (#3437) by [DEC-3437.1](#dec-3437-1): versions are compared by
+     major alone, and the provider's actual collation version and the preload
+     settings are named limitations, not compared facts. Its PostgreSQL
+     identifier is now `pg-reported-scope-v3`.*
+
 *Superseded in part by [DEC-1528.1](#dec-1528-1) and
 [DEC-1636.1](#dec-1636-1): compatibility still compares reported catalog
 facts and the deployment context, but executable and library identity and
@@ -2048,6 +2053,10 @@ the target connection must reach the cluster the plan was read from.*
 Recorded in SPEC §9.3.2 and ADR-0016's amendment. Pinned by the `vouched_`
 live tests in `resolver::server::vouched`.
 
+*Amended by [DEC-3437.1](#dec-3437-1): of the version number only the major is
+compared, so a patch release apart is accepted like another packaging, and the
+rule is `pg-reported-scope-v3`.*
+
 <a id="dec-1685-1"></a>
 
 **DEC-1685.1. The resolver binds the target by its cluster identity, read at
@@ -2534,6 +2543,8 @@ profile.
 - **SQL Server's compatibility rule** keeps its catalog comparison and drops
   the executable step. It is renamed `mssql-reported-scope-v1`, because a
   rule's coverage is part of its name. No evidence seals it yet (#620).
+  *Amended by [DEC-3437.1](#dec-3437-1): within a major the build, and the
+  host platform, are named limitations (`mssql-reported-scope-v3`).*
 - **Every platform.** The resolver reaches its scratch with SQL alone, and a
   Docker scratch with whatever `docker` command the runner has, so nothing
   in it is gated to Linux.
@@ -2863,6 +2874,8 @@ and `a_history_entry_over_the_same_names_is_accepted_only_for_a_declared_revisio
 (`pbps-pg` and `pbps-mssql`), and
 `a_plan_sealed_under_the_previous_qualification_rule_is_refused_naming_it`
 (`explain_resolver`).
+
+*Amended by [DEC-3437.1](#dec-3437-1): both rules are now at `v3`.*
 
 *Superseded in part by [DEC-3406.5](#dec-3406-5) (#3406): the guard no
 longer keeps a history of retired identifiers. `RULE_HISTORY`, `refuse_history`
@@ -7704,3 +7717,79 @@ error, never "no resolver selected".
 and in `pbps-pg` and `pbps-mssql` by
 `evidence_sealed_under_another_qualification_rule_is_refused_by_name` and
 `the_compared_facts_move_with_the_rule_identifier`.
+
+<a id="dec-3437-1"></a>
+
+**DEC-3437.1. A resolver's scratch is compared with its target by major version
+only, and what a stock container cannot match is named, not compared
+(#3437).** The maintainer's decision of 2026-12-10, so that a local container
+can serve a managed or OS-packaged server.
+
+The rules required equality on facts such a server never shares with a stock
+image: the patch level or cumulative update, the glibc or ICU version under
+the default collation, the provider's preload list, the host platform. A
+least-privileged deployer was refused as well, for not being able to read the
+preload settings. The comparisons came from the measured design DEC-1636.1
+removed, whose aim was to prove two executables equivalent. The operator
+vouches for that now (DEC-1672.1).
+
+**What is compared.**
+- **The major**: `server_version_num / 10000`, and the first component of
+  `ProductVersion`. The fact is `server_major` or `product_major`, so
+  `explain` says what was compared. A different major is refused before
+  anything else is read. The measured majors (PostgreSQL 16 to 18, SQL Server
+  17) and the refusal of SQL Server's hosted families stay.
+- **Everything a container can be configured to match**, which changes what a
+  statement means: encoding, collation and locale names, the locale provider,
+  ICU rules, extensions, the remaining settings and visibility on PostgreSQL;
+  the server and database collations, compatibility level, containment, ANSI
+  options, session settings and visibility on SQL Server.
+- The domain code vet's check before its first compile follows the major too.
+
+**What is named as a limitation of the evidence.**
+
+| Limitation | When it is recorded |
+|---|---|
+| `build:server_version` | the build strings differ (DEC-1672.1) |
+| `not-compared:preload` | on every comparison: a login outside `pg_read_all_settings` cannot read three of the four preload settings, so whether they differ is unknown |
+| `collation:default:actual-version` | the two versions are not known to be equal: different, reported on one side, or unreadable |
+| `build:product_version` | version, level, update level or update reference are not known to be equal |
+| `host_platform` | the platforms are not known to be the same |
+
+**The preload settings are not replayed either.** They leave the authorization
+context with the compared list, which moves it to `pg-auth-v3`. A role default
+naming a library the scratch lacks would stop the run's own login from logging
+in (measured on 16 and 18), so replaying it would refuse the setups this
+decision accepts.
+
+**The identifiers move** to `pg-reported-scope-v3` and
+`mssql-reported-scope-v3` (DEC-2012.1). Where an earlier entry names a v2 rule
+as the one a reader accepts, it is the v3 rule now. Evidence sealed under v2,
+or under `pg-auth-v2`, is refused. The evidence version does not move: facts
+and limitations are maps, so no shape changed.
+
+**Accepted risks.**
+- A preloaded hook that changes name binding on the target and not on the
+  scratch is visible only as the limitation.
+- A statement one host platform takes and the other refuses fails in the
+  rehearsal or at apply.
+
+**Why not the alternatives.**
+- **Keep the old fact names with a major-only meaning.** `explain` would show
+  `server_version_num` matching across two numbers that differ.
+- **Keep the preload settings in the context through a list of their own.**
+  The scratch login would then fail to start on the very setups to be
+  accepted.
+
+**Pinned by** `versions_are_compared_by_major_alone`,
+`the_preload_settings_are_named_and_not_compared`,
+`a_different_actual_collation_version_is_a_named_limitation` and
+`an_encoding_or_locale_name_still_refuses_across_a_patch_release` (`pbps-pg`);
+`a_different_build_of_one_major_is_a_named_limitation`,
+`another_or_unreadable_host_platform_is_a_named_limitation` and
+`another_or_unmeasured_major_is_refused_before_anything_else_is_compared`
+(`pbps-mssql`); `the_vet_goes_on_across_a_patch_release_and_stops_across_a_major`
+and, live,
+`resolver_accepts_a_scratch_without_the_targets_preloaded_libraries` and
+`resolver_plans_for_a_deployer_whose_preload_default_names_a_library_the_scratch_lacks`
+(`pbps-cli`).

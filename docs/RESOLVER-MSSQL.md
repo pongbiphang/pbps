@@ -249,7 +249,7 @@ for a moment keeps that type.
   the declaration and is a read failure, not a verdict.
 - **Fingerprints.** A module's fingerprint carries `uses_ansi_nulls`,
   `uses_quoted_identifier` and `is_schema_bound`. The database collation and
-  compatibility level are compared as reported facts (`mssql-reported-scope-v2`).
+  compatibility level are compared as reported facts (`mssql-reported-scope-v3`).
 - **Teardown and rebuild order.** A schema-bound reference blocks the
   following:
   - altering a column it reads (errors 5074 and 4922);
@@ -881,17 +881,19 @@ staged comparisons still apply. Another instance uses the ordinary gates;
 The shared runtime seals `same_instance: refused | allowed`; explain shows
 both values in human and JSON output. Legacy PostgreSQL omission reads as
 `NotApplicable` and reserializes unchanged. The first SQL Server evidence
-reader (#2143) must require an applicable value and accept only
-`mssql-reported-scope-v2`: missing provenance is never consent (DEC-2270.1).
+reader (#2143) must require an applicable value and accept only the current
+rule, `mssql-reported-scope-v3`: missing provenance is never consent
+(DEC-2270.1).
 
 ## 9. Compatibility on reported facts
 
-`mssql-reported-scope-v2` retains #611 and #1636's non-assembly facts:
+`mssql-reported-scope-v3` compares:
 
-- product version, level and family;
+- the product major, and the product family;
 - server and database collation, compatibility level, containment and the
   ANSI settings;
-- an edition difference is a recorded limitation;
+- an edition difference, the build within the major (version, level, update)
+  and the host platform are recorded limitations (DEC-3437.1);
 - a hosted family refuses by name.
 
 The rule stops comparing user CLR assemblies ([DEC-619.4](decisions/resolver.md#dec-619-4)).

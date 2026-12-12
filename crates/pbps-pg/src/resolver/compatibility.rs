@@ -11,7 +11,13 @@ use pbps_db::resolver::Observation;
 use pbps_db::resolver::environment::{CatalogFacts, FactStatus, RuleVersion, ScopeReport, Side};
 use std::collections::BTreeMap;
 
-/// Rule `pg-reported-scope-v2`, measured on PostgreSQL 16 and 18.
+/// Rule `pg-reported-scope-v3`, measured on PostgreSQL 16 and 18.
+///
+/// A scratch is compared with its target by major version, so that a stock
+/// container can stand in for a managed or OS-packaged server. What such a
+/// container cannot match (the patch level, the provider's actual collation
+/// version, the preload settings) is named in the report's limitations and
+/// not compared (DEC-3437.1).
 ///
 /// The identifier moves whenever the set of facts the rule compares does:
 /// `OBSERVATIONS`, `OPTIONAL_OBSERVATIONS`, `SETTINGS`, `OPTIONAL_SETTINGS` or
@@ -20,7 +26,7 @@ use std::collections::BTreeMap;
 /// unchanged identifier is read by that build as the coverage it required
 /// (`xmloption` left the set under `pg-reported-scope-v1`, #2012, DEC-2012.1). `the_compared_facts_move_with_the_rule_identifier` fails when they
 /// part, naming what to change.
-pub const REPORTED_RULE: &str = "pg-reported-scope-v2";
+pub const REPORTED_RULE: &str = "pg-reported-scope-v3";
 
 /// The identifiers `validate_evidence` reads: the current one only. An earlier
 /// identifier compared another set of facts, so evidence sealed under it is
@@ -38,7 +44,6 @@ const MEASURED_MAJORS: std::ops::RangeInclusive<u32> = 16..=18;
 /// Version, encoding and locale observations every database reports; a NULL
 /// here is unreadable, not absent.
 const OBSERVATIONS: &[&str] = &[
-    "server_version_num",
     "database_encoding",
     "database_collate",
     "database_ctype",
@@ -52,15 +57,18 @@ const OBSERVATIONS: &[&str] = &[
 const OPTIONAL_OBSERVATIONS: &[&str] = &["database_locale", "database_icu_rules"];
 
 /// Effective settings the rule compares: the ambient settings that change
-/// binding or loaded code and that no pin covers. Every setting the dialect
-/// pins before a deployment statement (`session_pins` in `lib.rs`, DECISIONS
-/// 458) is absent from it: a deployment statement never runs under a server's
-/// own default for `TimeZone` or `DateStyle`, so two servers whose defaults
-/// differ deploy identically, and comparing those defaults refused scopes
-/// whose deployments were the same (finding on #688; DECISIONS 520 compares
-/// what the dialect does not pin). The list is not a count to keep in step
-/// with the pins: `no_setting_the_dialect_or_the_capture_pins_is_compared`
-/// derives the pins from the dialect and refuses an overlap.
+/// binding and that no pin covers. The preload lists and
+/// `dynamic_library_path` are not among them: a managed target names its
+/// provider's own libraries, which no stock image holds (DEC-3437.1). Every
+/// setting the dialect pins before a deployment statement (`session_pins` in
+/// `lib.rs`, DECISIONS 458) is absent too: a deployment statement never runs
+/// under a server's own default for `TimeZone` or `DateStyle`, so two servers
+/// whose defaults differ deploy identically, and comparing those defaults
+/// refused scopes whose deployments were the same (finding on #688; DECISIONS
+/// 520 compares what the dialect does not pin). The list is not a count to keep
+/// in step with the pins:
+/// `no_setting_the_dialect_or_the_capture_pins_is_compared` derives the pins
+/// from the dialect and refuses an overlap.
 ///
 /// `xmloption` left this list when DEC-1634.1 pinned it (#1997), and for two
 /// reasons, both measured on 16 and 18 with a target whose value was
@@ -82,38 +90,21 @@ pub(crate) const SETTINGS: &[&str] = &[
     "array_nulls",
     "default_text_search_config",
     "row_security",
-    "shared_preload_libraries",
-    "session_preload_libraries",
-    "local_preload_libraries",
-    "dynamic_library_path",
 ];
 
 /// A setting that exists only on some measured versions. Absent on both
 /// sides is a known absence; present on one side only is a difference.
 pub(crate) const OPTIONAL_SETTINGS: &[&str] = &["restrict_nonsystem_relation_kind"];
 
-/// Settings `pg_settings` hides from a login that is neither a superuser nor
-/// a member of `pg_read_all_settings` (measured on 16 and 18: the rows are
-/// simply absent). A least-privilege deployer therefore cannot report them,
-/// and the refusal has to say what grant makes them readable rather than
-/// "not reported".
-const SUPERUSER_ONLY_SETTINGS: &[&str] = &[
-    "shared_preload_libraries",
-    "session_preload_libraries",
-    "dynamic_library_path",
-];
+/// The limitation every report carries for the settings the rule leaves out.
+/// It states no values: a login outside `pg_read_all_settings` cannot read
+/// three of the four (measured on 16 and 18), so whether two sides differ is
+/// not something the rule can say.
+const PRELOAD_NOT_COMPARED: &str = "shared_preload_libraries, session_preload_libraries, \
+     local_preload_libraries and dynamic_library_path are not compared, and not reproduced on the \
+     scratch";
 
-fn missing_reason(name: &str) -> String {
-    if SUPERUSER_ONLY_SETTINGS.contains(&name) {
-        format!(
-            "{name} is not visible to this login; it is superuser-only until the login is a member of pg_read_all_settings"
-        )
-    } else {
-        "not reported".into()
-    }
-}
-
-/// Rule `pg-reported-scope-v2`: the catalog facts both engines report, and
+/// Rule `pg-reported-scope-v3`: the catalog facts both engines report, and
 /// no executables. The resolver observes no process and so reads no
 /// executable; the operator vouches for the build, and what each engine
 /// reports about itself is all that is compared (DEC-1528.1, #1672).
@@ -128,11 +119,11 @@ pub fn compare_reported(target: &CatalogFacts, resolver: &CatalogFacts) -> Scope
 /// The build string under the reported rule: recorded, never a refusal by
 /// itself. It names the packaging as much as the build, so a managed or
 /// distribution-packaged target and a container scratch of one version
-/// report two strings, which is the common pairing. The version number,
-/// extensions, collations and settings, which do decide binding, are compared
-/// above; a packaging that patched name resolution apart within one version
-/// is what the operator vouches for (maintainer's decision on #1678). An
-/// unreadable string is still unknown, never a match.
+/// report two strings, which is the common pairing, and so do two patch
+/// releases. The major version, extensions, collations and settings are
+/// compared above; a patch release or a packaging that resolved names
+/// differently is what the operator vouches for (maintainer's decisions on
+/// #1678 and #3437). An unreadable string is still unknown, never a match.
 fn build_string(target: &CatalogFacts, resolver: &CatalogFacts, report: &mut ScopeReport) {
     let read = |facts: &CatalogFacts| {
         facts
@@ -145,7 +136,7 @@ fn build_string(target: &CatalogFacts, resolver: &CatalogFacts, report: &mut Sco
         (Some(t), Some(r)) if t != r => {
             report.limitations.insert(
                 "build:server_version".into(),
-                format!("the target reports {t} and the scratch {r}; the version number matched"),
+                format!("the target reports {t} and the scratch {r}; the major version matched"),
             );
         }
         _ => {
@@ -169,9 +160,15 @@ fn catalog(
     report: &mut ScopeReport,
 ) -> bool {
     if let Some(gate) = version_gate(rule, target, resolver) {
-        report.facts.insert("server_version_num".into(), gate);
+        report.facts.insert("server_major".into(), gate);
         return false;
     }
+    report
+        .facts
+        .insert("server_major".into(), FactStatus::Match);
+    report
+        .limitations
+        .insert("not-compared:preload".into(), PRELOAD_NOT_COMPARED.into());
     for key in OBSERVATIONS {
         report.facts.insert(
             (*key).into(),
@@ -197,40 +194,40 @@ fn catalog(
     true
 }
 
-/// Both sides must report a version inside the measured range, or the rule
-/// has nothing to say. An unparseable version is unknown, not zero.
+/// The major a side reports, `server_version_num / 10000`. An unparseable
+/// version is unknown, not zero.
+pub fn server_major(facts: &CatalogFacts) -> Option<u32> {
+    facts
+        .observations
+        .get("server_version_num")?
+        .value()?
+        .parse::<u32>()
+        .ok()
+        .map(|num| num / 10_000)
+}
+
+/// Both sides must report a major inside the measured range, or the rule has
+/// nothing to say; and the two must be one major. A patch apart is not
+/// compared (DEC-3437.1).
 fn version_gate(rule: &str, target: &CatalogFacts, resolver: &CatalogFacts) -> Option<FactStatus> {
-    let major = |facts: &CatalogFacts| -> Option<u32> {
-        facts
-            .observations
-            .get("server_version_num")?
-            .value()?
-            .parse::<u32>()
-            .ok()
-            .map(|num| num / 10_000)
+    let measured = |side, facts| {
+        let reason = match server_major(facts) {
+            Some(major) if MEASURED_MAJORS.contains(&major) => return Ok(major),
+            Some(major) => format!("{rule} was not measured on PostgreSQL {major}"),
+            None => "server_version_num not reported".into(),
+        };
+        Err(FactStatus::Unknown { side, reason })
     };
-    let sides = [
-        (Side::Target, major(target)),
-        (Side::Resolver, major(resolver)),
-    ];
-    for (side, major) in sides {
-        match major {
-            None => {
-                return Some(FactStatus::Unknown {
-                    side,
-                    reason: "server_version_num not reported".into(),
-                });
-            }
-            Some(major) if !MEASURED_MAJORS.contains(&major) => {
-                return Some(FactStatus::Unknown {
-                    side,
-                    reason: format!("{rule} was not measured on PostgreSQL {major}"),
-                });
-            }
-            Some(_) => {}
-        }
+    match (
+        measured(Side::Target, target),
+        measured(Side::Resolver, resolver),
+    ) {
+        (Err(unknown), _) | (_, Err(unknown)) => Some(unknown),
+        (Ok(target), Ok(resolver)) => (target != resolver).then(|| FactStatus::Mismatch {
+            target: target.to_string(),
+            resolver: resolver.to_string(),
+        }),
     }
-    None
 }
 
 fn observation(target: Option<&Observation>, resolver: Option<&Observation>) -> FactStatus {
@@ -337,10 +334,10 @@ fn extensions(target: &CatalogFacts, resolver: &CatalogFacts, report: &mut Scope
     }
 }
 
-/// Provider, locale, rules and the provider's *actual* version must agree.
-/// A target whose recorded version no longer matches its actual one is in
-/// PostgreSQL's own collation-warning state; that is recorded as a named
-/// limitation, not a resolver mismatch.
+/// Provider, locale and rules must agree. The provider's *actual* version
+/// follows the glibc or ICU build of the host, so a difference in it is a
+/// named limitation (DEC-3437.1). So is a target whose recorded version no
+/// longer matches its actual one, PostgreSQL's own collation-warning state.
 fn collations(target: &CatalogFacts, resolver: &CatalogFacts, report: &mut ScopeReport) {
     let by_key: BTreeMap<_, _> = resolver
         .collations
@@ -379,6 +376,11 @@ fn collations(target: &CatalogFacts, resolver: &CatalogFacts, report: &mut Scope
                 format!("the target recorded {recorded} but its provider now reports {actual}"),
             );
         }
+        if let Some(difference) = not_compared(&collation.actual_version, &other.actual_version) {
+            report
+                .limitations
+                .insert(format!("{key}:actual-version"), difference);
+        }
         let status = if collation.provider != other.provider {
             FactStatus::Mismatch {
                 target: collation.provider.clone(),
@@ -388,7 +390,6 @@ fn collations(target: &CatalogFacts, resolver: &CatalogFacts, report: &mut Scope
             [
                 (&collation.locale, &other.locale),
                 (&collation.rules, &other.rules),
-                (&collation.actual_version, &other.actual_version),
             ]
             .into_iter()
             .map(|(t, r)| optional_observation(Some(t), Some(r)))
@@ -397,6 +398,28 @@ fn collations(target: &CatalogFacts, resolver: &CatalogFacts, report: &mut Scope
         };
         report.facts.insert(key, status);
     }
+}
+
+/// What the limitation for an actual collation version says, or `None` when
+/// both sides are known to hold the same thing. Two unreadable values are not
+/// known to be equal, and neither is read as an absent one.
+fn not_compared(target: &Observation, resolver: &Observation) -> Option<String> {
+    let stated = |observation: &Observation| match observation {
+        Observation::Observed { value } => value.clone(),
+        Observation::NotReported => "none".into(),
+        Observation::Unknown { reason } => format!("unreadable ({reason})"),
+    };
+    let equal = matches!(
+        (target, resolver),
+        (Observation::NotReported, Observation::NotReported)
+    ) || target.value().is_some() && target.value() == resolver.value();
+    (!equal).then(|| {
+        format!(
+            "the target's provider reports {} and the scratch's {}; the version is not compared",
+            stated(target),
+            stated(resolver)
+        )
+    })
 }
 
 /// A setting the planning session set on itself is not a deployment
@@ -410,7 +433,7 @@ fn settings(target: &CatalogFacts, resolver: &CatalogFacts, report: &mut ScopeRe
             (None, None) if optional => return None,
             (None, None) => FactStatus::Unknown {
                 side: Side::Both,
-                reason: missing_reason(name),
+                reason: "not reported".into(),
             },
             (None, Some(_)) if optional => FactStatus::Mismatch {
                 target: "absent".into(),
@@ -422,11 +445,11 @@ fn settings(target: &CatalogFacts, resolver: &CatalogFacts, report: &mut ScopeRe
             },
             (None, Some(_)) => FactStatus::Unknown {
                 side: Side::Target,
-                reason: missing_reason(name),
+                reason: "not reported".into(),
             },
             (Some(_), None) => FactStatus::Unknown {
                 side: Side::Resolver,
-                reason: missing_reason(name),
+                reason: "not reported".into(),
             },
             (Some(t), Some(_)) if t.source == "session" => FactStatus::Unknown {
                 side: Side::Target,
@@ -555,8 +578,8 @@ mod tests {
             Verdict::Mismatch(vec!["setting:lc_numeric".into()])
         );
         assert_eq!(
-            compare_reported(&side("180006"), &side("180005")).verdict(),
-            Verdict::Mismatch(vec!["server_version_num".into()])
+            compare_reported(&side("180006"), &side("170006")).verdict(),
+            Verdict::Mismatch(vec!["server_major".into()])
         );
         // Another packaging of the same version is recorded, not refused.
         let mut repackaged = side("180006");
@@ -577,7 +600,7 @@ mod tests {
         ));
         let gated = compare_reported(&side("150013"), &side("150013"));
         assert!(matches!(
-            &gated.facts["server_version_num"],
+            &gated.facts["server_major"],
             FactStatus::Unknown { reason, .. } if reason.contains(REPORTED_RULE)
         ));
     }
@@ -587,17 +610,18 @@ mod tests {
         for version in ["150013", "190000"] {
             let report = compare_reported(&side(version), &side(version));
             assert!(matches!(
-                report.facts["server_version_num"],
+                report.facts["server_major"],
                 FactStatus::Unknown { .. }
             ));
             assert_eq!(report.facts.len(), 1, "nothing else is compared");
+            assert!(report.limitations.is_empty(), "{report:?}");
         }
         let mut garbage = side("180006");
         garbage
             .observations
             .insert("server_version_num".into(), observed("eighteen"));
         assert!(matches!(
-            compare_reported(&garbage, &side("180006")).facts["server_version_num"],
+            compare_reported(&garbage, &side("180006")).facts["server_major"],
             FactStatus::Unknown {
                 side: Side::Target,
                 ..
@@ -605,16 +629,92 @@ mod tests {
         ));
     }
 
+    /// A patch release apart is accepted, with the two build strings named;
+    /// another major is refused before anything else is compared (DEC-3437.1).
     #[test]
-    fn a_different_patch_level_is_a_mismatch() {
-        let report = compare_reported(&side("180006"), &side("180005"));
+    fn versions_are_compared_by_major_alone() {
+        let mut patched = side("180007");
+        patched
+            .observations
+            .insert("server_version".into(), observed("18.7 (Debian 18.7-1)"));
+        let report = compare_reported(&side("180006"), &patched);
+        assert_eq!(report.verdict(), Verdict::Verified, "{report:?}");
+        assert_eq!(report.facts["server_major"], FactStatus::Match);
+        let named = &report.limitations["build:server_version"];
+        assert!(
+            named.contains("18.6 (Debian 18.6-1.pgdg13+2)")
+                && named.contains("18.7 (Debian 18.7-1)")
+                && named.contains("major version matched"),
+            "{named}"
+        );
+        let report = compare_reported(&side("170006"), &side("180006"));
         assert_eq!(
-            report.facts["server_version_num"],
+            report.facts["server_major"],
             FactStatus::Mismatch {
-                target: "180006".into(),
-                resolver: "180005".into()
+                target: "17".into(),
+                resolver: "18".into()
             }
         );
+        assert_eq!(report.facts.len(), 1, "nothing else is compared");
+        assert!(report.limitations.is_empty(), "{report:?}");
+    }
+
+    /// The settings the rule leaves out are neither facts nor a reason to
+    /// refuse, whether a side reports them, differs in them or cannot read
+    /// them; every report that compared anything says so.
+    #[test]
+    fn the_preload_settings_are_named_and_not_compared() {
+        let preload = |value: &str| SettingFact {
+            value: value.into(),
+            source: "configuration file".into(),
+            context: "postmaster".into(),
+        };
+        let mut target = side("180006");
+        for name in [
+            "shared_preload_libraries",
+            "session_preload_libraries",
+            "local_preload_libraries",
+            "dynamic_library_path",
+        ] {
+            assert!(!SETTINGS.contains(&name), "{name}");
+            target.settings.insert(name.into(), preload("provider_lib"));
+        }
+        for report in [
+            compare_reported(&target, &side("180006")),
+            compare_reported(&side("180006"), &target),
+            compare_reported(&side("180006"), &side("180006")),
+        ] {
+            assert_eq!(report.verdict(), Verdict::Verified, "{report:?}");
+            let named = &report.limitations["not-compared:preload"];
+            assert!(
+                named.contains("shared_preload_libraries")
+                    && named.contains("session_preload_libraries")
+                    && named.contains("local_preload_libraries")
+                    && named.contains("dynamic_library_path")
+                    && !named.contains("provider_lib"),
+                "{named}"
+            );
+            assert!(!report.facts.keys().any(|key| key.contains("preload")));
+        }
+    }
+
+    /// What a container can be configured to match still refuses, whatever
+    /// patch release it is.
+    #[test]
+    fn an_encoding_or_locale_name_still_refuses_across_a_patch_release() {
+        for (key, other) in [
+            ("database_encoding", "LATIN1"),
+            ("database_collate", "C"),
+            ("database_ctype", "C"),
+        ] {
+            let mut resolver = side("180007");
+            resolver.observations.insert(key.into(), observed(other));
+            assert_eq!(
+                compare_reported(&side("180006"), &resolver).verdict(),
+                Verdict::Mismatch(vec![key.into()]),
+                "{key}"
+            );
+        }
     }
 
     #[test]
@@ -636,19 +736,63 @@ mod tests {
     }
 
     #[test]
-    fn collation_provider_locale_and_actual_version_must_agree() {
-        let mut resolver = side("180006");
-        resolver.collations[0].actual_version = observed("2.39");
-        assert_eq!(
-            compare_reported(&side("180006"), &resolver).verdict(),
-            Verdict::Mismatch(vec!["collation:default".into()])
-        );
+    fn collation_provider_locale_and_rules_must_agree() {
+        for change in [
+            (|collation: &mut CollationFact| collation.locale = observed("de_DE.utf8"))
+                as fn(&mut CollationFact),
+            |collation| collation.rules = observed("&V << w <<< W"),
+        ] {
+            let mut resolver = side("180006");
+            change(&mut resolver.collations[0]);
+            assert_eq!(
+                compare_reported(&side("180006"), &resolver).verdict(),
+                Verdict::Mismatch(vec!["collation:default".into()])
+            );
+        }
         let mut icu = side("180006");
         icu.collations[0].provider = "i".into();
         assert_eq!(
             compare_reported(&side("180006"), &icu).verdict(),
             Verdict::Mismatch(vec!["collation:default".into()])
         );
+    }
+
+    /// The provider's version follows the host's glibc or ICU, so it is named
+    /// and not compared; absent and unreadable are not taken for equal.
+    #[test]
+    fn a_different_actual_collation_version_is_a_named_limitation() {
+        let key = "collation:default:actual-version";
+        let report = compare_reported(&side("180006"), &side("180006"));
+        assert!(!report.limitations.contains_key(key), "{report:?}");
+        let unreadable = Observation::Unknown {
+            reason: "pg_collation_actual_version failed".into(),
+        };
+        for (other, stated) in [
+            (observed("2.36"), "the scratch's 2.36"),
+            (Observation::NotReported, "the scratch's none"),
+            (
+                unreadable.clone(),
+                "the scratch's unreadable (pg_collation_actual_version failed)",
+            ),
+        ] {
+            let mut resolver = side("180006");
+            resolver.collations[0].actual_version = other;
+            let report = compare_reported(&side("180006"), &resolver);
+            assert_eq!(report.verdict(), Verdict::Verified, "{report:?}");
+            let named = &report.limitations[key];
+            assert!(
+                named.contains("the target's provider reports 2.41") && named.contains(stated),
+                "{named}"
+            );
+        }
+        // Neither side read it: not known to be equal, so still named.
+        let mut both = side("180006");
+        both.collations[0].actual_version = unreadable;
+        assert!(compare_reported(&both, &both).limitations.contains_key(key));
+        // Neither provider has a version (the `C` collation): equal.
+        both.collations[0].actual_version = Observation::NotReported;
+        both.collations[0].recorded_version = Observation::NotReported;
+        assert!(!compare_reported(&both, &both).limitations.contains_key(key));
     }
 
     #[test]
@@ -703,7 +847,7 @@ mod tests {
     /// (`ACCEPTED_RULES`, DEC-2012.1), so retired identifiers are not kept
     /// (#3406).
     const PINNED_RULE: (&str, &[&str]) = (
-        "pg-reported-scope-v2",
+        "pg-reported-scope-v3",
         &[
             "collation:default",
             "database_collate",
@@ -713,21 +857,17 @@ mod tests {
             "database_locale",
             "database_locale_provider",
             "extension:hstore",
+            "server_major",
             "server_version",
-            "server_version_num",
             "setting:array_nulls",
             "setting:client_encoding",
             "setting:default_text_search_config",
-            "setting:dynamic_library_path",
             "setting:lc_monetary",
             "setting:lc_numeric",
             "setting:lc_time",
-            "setting:local_preload_libraries",
             "setting:restrict_nonsystem_relation_kind",
             "setting:row_security",
             "setting:server_encoding",
-            "setting:session_preload_libraries",
-            "setting:shared_preload_libraries",
             "visibility:app",
         ],
     );
@@ -863,8 +1003,8 @@ mod tests {
             }
         ));
         let mut unread_collation = side("180006");
-        unread_collation.collations[0].actual_version = Observation::Unknown {
-            reason: "pg_collation_actual_version failed".into(),
+        unread_collation.collations[0].locale = Observation::Unknown {
+            reason: "catalog column unreadable".into(),
         };
         assert!(matches!(
             compare_reported(&unread_collation, &side("180006")).facts["collation:default"],
@@ -913,29 +1053,21 @@ mod tests {
     }
 
     #[test]
-    fn a_setting_hidden_from_the_deployer_names_the_grant_that_would_reveal_it() {
-        let mut target = side("180006");
-        target.settings.remove("session_preload_libraries");
-        let report = compare_reported(&target, &side("180006"));
-        match &report.facts["setting:session_preload_libraries"] {
-            FactStatus::Unknown { side, reason } => {
-                assert_eq!(*side, Side::Target);
-                assert!(reason.contains("pg_read_all_settings"), "{reason}");
-            }
-            other @ (FactStatus::Match | FactStatus::Mismatch { .. }) => {
-                panic!("expected unknown, got {other:?}")
-            }
+    fn a_compared_setting_one_side_does_not_report_is_unknown() {
+        let mut hidden = side("180006");
+        hidden.settings.remove("lc_numeric");
+        for (target, resolver, side) in [
+            (&hidden, &side("180006"), Side::Target),
+            (&side("180006"), &hidden, Side::Resolver),
+        ] {
+            assert_eq!(
+                compare_reported(target, resolver).facts["setting:lc_numeric"],
+                FactStatus::Unknown {
+                    side,
+                    reason: "not reported".into()
+                }
+            );
         }
-        // A setting that is not superuser-only is simply unreported.
-        let mut plain = side("180006");
-        plain.settings.remove("lc_numeric");
-        assert_eq!(
-            compare_reported(&plain, &side("180006")).facts["setting:lc_numeric"],
-            FactStatus::Unknown {
-                side: Side::Target,
-                reason: "not reported".into()
-            }
-        );
     }
 
     #[test]

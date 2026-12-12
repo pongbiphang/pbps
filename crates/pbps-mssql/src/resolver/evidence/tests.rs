@@ -86,7 +86,7 @@ fn an_unsupported_adapter_major_or_authorization_rule_is_refused() {
         ("/before/engine_major", serde_json::json!(16)),
         ("/before/engine_major", serde_json::json!(18)),
         ("/after/engine_major", serde_json::json!(18)),
-        ("/authorization/rule", serde_json::json!("pg-auth-v2")),
+        ("/authorization/rule", serde_json::json!("pg-auth-v3")),
     ] {
         assert_eq!(
             validate_evidence(&changed(pointer, value.clone())),
@@ -98,12 +98,14 @@ fn an_unsupported_adapter_major_or_authorization_rule_is_refused() {
 
 #[test]
 fn evidence_sealed_under_another_qualification_rule_is_refused_by_name() {
-    assert_eq!(compatibility::REPORTED_RULE, "mssql-reported-scope-v2");
+    assert_eq!(compatibility::REPORTED_RULE, "mssql-reported-scope-v3");
     for refused in [
         "mssql-reported-scope-v1",
-        "mssql-reported-scope-v3",
+        // Compared the whole build and the host platform (#3437).
+        "mssql-reported-scope-v2",
+        "mssql-reported-scope-v4",
         // The other engine's rule is not this adapter's.
-        "pg-reported-scope-v2",
+        "pg-reported-scope-v3",
     ] {
         let error = validate_evidence(&changed("/qualification/rule", serde_json::json!(refused)))
             .unwrap_err();

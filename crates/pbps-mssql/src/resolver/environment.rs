@@ -79,7 +79,7 @@ pub(crate) const DATABASE_FIELDS: &[&str] = &[
 /// refusal leaves the rest of the read standing as an `Unknown` fact instead
 /// of failing it. Measured on 17.0: any login reads this view, even one
 /// denied both `VIEW SERVER STATE` and `VIEW SERVER PERFORMANCE STATE`, so
-/// the refusal is for a server that answers differently, reported with the
+/// the unknown is for a server that answers differently, reported with the
 /// engine's own words rather than a guess at the missing grant.
 const HOST: &str =
     "SELECT CONVERT(nvarchar(128), host_platform) AS host_platform FROM sys.dm_os_host_info;";
@@ -137,7 +137,7 @@ pub async fn read(
         );
     }
     // Unreadable is not absent: a login the view refuses leaves the platform
-    // unknown, and the rule refuses on it by name.
+    // unknown, and the rule's limitation says it was not read.
     let host = match conn.query(HOST).await {
         Ok(rows) => match rows.as_slice() {
             [row] => Observation::reported(row.try_get::<&str>("host_platform")?),
