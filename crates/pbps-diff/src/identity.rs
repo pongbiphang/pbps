@@ -196,6 +196,12 @@ pub enum Blocker {
         /// A catalog omission is not evidence that the type is gone.
         unrepresentable: Option<String>,
     },
+    /// A recorded table exists in the database and was left out of the pull: hidden, not
+    /// absent, so no drop is asked for and nothing is published (DEC-3498.2).
+    MissingTable {
+        name: pbps_model::TableName,
+        unrepresentable: String,
+    },
 }
 
 /// The half of a rename that two intents fought over.
@@ -263,6 +269,14 @@ pub fn resolve(
     resolve_with_provenance(declared, ids, intents, 0, None, ctx).map_err(|blocked| blocked.0)
 }
 
+/// What a pull left out although the database has it, with the reason: the objects a
+/// recorded identity must not be retired for (DEC-3498.2).
+#[derive(Debug, Default, Clone)]
+pub struct LeftOut {
+    pub types: BTreeMap<pbps_model::TypeRef, String>,
+    pub tables: BTreeMap<pbps_model::TableName, String>,
+}
+
 /// Resolves a pulled schema without publishing an orphaned type identity.
 /// File-based planning keeps its retained-identity lifecycle check in the
 /// differ; pull must refuse before replacing any declarations (DEC-1635.2).
@@ -270,18 +284,31 @@ pub fn resolve(
 pub fn resolve_pulled(
     declared: &Schema,
     ids: &IdsFile,
-    unrepresentable: &BTreeMap<pbps_model::TypeRef, String>,
+    left_out: &LeftOut,
     ctx: &Context,
 ) -> Result<Resolution, Vec<Blocker>> {
-    let blockers: Vec<_> = ids
+    let mut blockers: Vec<_> = ids
         .types
         .values()
         .filter(|name| !declared.types.contains_key(*name))
         .map(|name| Blocker::MissingType {
             name: name.clone(),
-            unrepresentable: unrepresentable.get(name).cloned(),
+            unrepresentable: left_out.types.get(name).cloned(),
         })
         .collect();
+    // Only a table with a reason is hidden; one that is simply gone is a drop to be
+    // decided (`resolve` below), as before.
+    blockers.extend(
+        ids.tables
+            .values()
+            .filter(|name| !declared.tables.contains_key(*name))
+            .filter_map(|name| {
+                Some(Blocker::MissingTable {
+                    name: name.clone(),
+                    unrepresentable: left_out.tables.get(name)?.clone(),
+                })
+            }),
+    );
     if !blockers.is_empty() {
         return Err(blockers);
     }
@@ -821,6 +848,7 @@ fn resolve_with_provenance(
                 | Blocker::RenameTargetExists { .. }
                 | Blocker::UnrepresentableName { .. }
                 | Blocker::MissingType { .. }
+                | Blocker::MissingTable { .. }
                 | Blocker::MoveNotBesideDefault { .. } => None,
             };
             if let Some(table) = table
@@ -2289,6 +2317,34 @@ mod tests {
         }
     }
 
+    /// A recorded table the pull left out exists: with a reason it is a `MissingTable`, never
+    /// a drop to be decided; without one it is gone and goes the drop way as before; a
+    /// fresh adoption (nothing recorded) has nothing to retire (DEC-3498.2).
+    #[test]
+    fn a_recorded_table_left_out_is_hidden_and_one_that_is_gone_is_dropped() {
+        let name: pbps_model::TableName = "app.t".parse().unwrap();
+        let mut ids = IdsFile::default();
+        ids.tables.insert("t_000001".parse().unwrap(), name.clone());
+        let declared = Schema::default();
+        let left_out = LeftOut {
+            tables: [(name.clone(), "a column of a refused type".to_owned())].into(),
+            ..Default::default()
+        };
+        assert_eq!(
+            resolve_pulled(&declared, &ids, &left_out, &ctx()).unwrap_err(),
+            vec![Blocker::MissingTable {
+                name: name.clone(),
+                unrepresentable: "a column of a refused type".into(),
+            }]
+        );
+        let gone = resolve_pulled(&declared, &ids, &Default::default(), &ctx()).unwrap_err();
+        assert!(
+            matches!(&gone[..], [Blocker::DropTableNeedsReason { .. }]),
+            "{gone:?}"
+        );
+        assert!(resolve_pulled(&declared, &IdsFile::default(), &left_out, &ctx()).is_ok());
+    }
+
     #[test]
     fn a_pulled_type_identity_requires_a_readable_definition() {
         use pbps_model::ManagedType;
@@ -2298,14 +2354,17 @@ mod tests {
         ids.types.insert(uid.clone(), name.clone());
         let mut declared = Schema::default();
         assert_eq!(
-            resolve_pulled(&declared, &ids, &BTreeMap::new(), &ctx()).unwrap_err(),
+            resolve_pulled(&declared, &ids, &Default::default(), &ctx()).unwrap_err(),
             vec![Blocker::MissingType {
                 name: name.clone(),
                 unrepresentable: None,
             }]
         );
         let why = "domain base app._mood cannot be represented";
-        let limitations = [(name.clone(), why.to_owned())].into();
+        let limitations = LeftOut {
+            types: [(name.clone(), why.to_owned())].into(),
+            ..Default::default()
+        };
         assert!(resolve_pulled(&declared, &IdsFile::default(), &limitations, &ctx()).is_ok());
         assert_eq!(
             resolve_pulled(&declared, &ids, &limitations, &ctx()).unwrap_err(),
@@ -2326,11 +2385,11 @@ mod tests {
                 values: vec!["ok".into()],
             },
         );
-        let resolved = resolve_pulled(&declared, &ids, &BTreeMap::new(), &ctx()).unwrap();
+        let resolved = resolve_pulled(&declared, &ids, &Default::default(), &ctx()).unwrap();
         assert_eq!(resolved.ids, ids);
         assert_eq!(resolved.ids.type_uid(&name), Some(&uid));
         let fresh =
-            resolve_pulled(&declared, &IdsFile::default(), &BTreeMap::new(), &ctx()).unwrap();
+            resolve_pulled(&declared, &IdsFile::default(), &Default::default(), &ctx()).unwrap();
         assert!(fresh.ids.type_uid(&name).is_some());
     }
 
@@ -2342,7 +2401,7 @@ mod tests {
         ids.tables.insert("t_000001".parse().unwrap(), table);
         ids.roles.insert("r_000001".parse().unwrap(), role);
         let schema = Schema::default();
-        let blockers = resolve_pulled(&schema, &ids, &BTreeMap::new(), &ctx()).unwrap_err();
+        let blockers = resolve_pulled(&schema, &ids, &Default::default(), &ctx()).unwrap_err();
         assert_eq!(blockers, resolve(&schema, &ids, &[], &ctx()).unwrap_err());
         assert!(
             blockers
