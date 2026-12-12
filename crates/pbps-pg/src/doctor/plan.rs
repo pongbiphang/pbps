@@ -49,14 +49,11 @@ pub async fn plan_rights(conn: &mut Conn, asked: &[Asked]) -> Result<PlanRights,
     ) in asked.iter().enumerate()
     {
         // A rename the statement skips where the name is already the new one
-        // asks nothing (DEC-3443.5).
+        // is a demand that does not exist: no answer, so no group and no
+        // spender (DEC-3443.5).
         if let Some(renaming) = &demand.renaming {
             match already_named(conn, renaming).await? {
-                Some(true) => {
-                    let (right, on) = (reported(&demand.right), spell(&demand.on));
-                    rights.answers.push(answer(i, right, on, Holding::Held));
-                    continue;
-                }
+                Some(true) => continue,
                 Some(false) => {}
                 None => {
                     unsure.insert(i);
@@ -121,7 +118,7 @@ pub async fn plan_rights(conn: &mut Conn, asked: &[Asked]) -> Result<PlanRights,
     // one the apply meets.
     for answer in &mut rights.answers {
         if unsure.contains(&answer.asked) && answer.holding == Holding::Missing {
-            answer.holding = Holding::Unverified;
+            answer.holding = Holding::Unread;
         }
     }
     unverified(conn, asked, &mut rights.answers).await?;
@@ -130,10 +127,21 @@ pub async fn plan_rights(conn: &mut Conn, asked: &[Asked]) -> Result<PlanRights,
 
 /// Whether the object a guarded rename names already carries the new name,
 /// found as the emitter's own statement finds it (`detach_partition` by the
-/// parent's index on the partition, `numbering` by `pg_get_serial_sequence`).
+/// parent's index on the partition, `numbering` by the column's owned sequence).
 /// `None` where the catalog cannot say: the object is not there, as when the
 /// plan creates it, or is not found once.
 async fn already_named(conn: &mut Conn, renaming: &Renaming) -> Result<Option<bool>, DbError> {
+    let sequence_question = format!(
+        "SELECT s.relname OPERATOR(pg_catalog.=) $4::text AS already
+           FROM pg_catalog.pg_class t
+           JOIN pg_catalog.pg_namespace n ON n.oid = t.relnamespace
+           JOIN pg_catalog.pg_attribute a
+             ON a.attrelid = t.oid AND a.attname = $3 AND a.attnum > 0 AND NOT a.attisdropped
+           JOIN LATERAL ({}) own ON true
+           JOIN pg_catalog.pg_class s ON s.oid = own.oid AND s.relnamespace = t.relnamespace
+          WHERE n.nspname = $1 AND t.relname = $2",
+        super::grants::OWNED_SEQUENCE
+    );
     let (sql, params): (&str, Vec<&str>) = match renaming {
         Renaming::IndexClone {
             partition,
@@ -162,44 +170,20 @@ async fn already_named(conn: &mut Conn, renaming: &Renaming) -> Result<Option<bo
                 to,
             ],
         ),
-        Renaming::Sequence { column, to } => {
-            // The function raises on a table or column that is not there, and
-            // the planner may call it before a join filters those out, so
-            // the column is looked for first.
-            let found = conn
-                .query_with(
-                    "SELECT 1 AS found
-                       FROM pg_catalog.pg_class c
-                       JOIN pg_catalog.pg_namespace n ON n.oid = c.relnamespace
-                       JOIN pg_catalog.pg_attribute a ON a.attrelid = c.oid
-                      WHERE n.nspname = $1 AND c.relname = $2 AND a.attname = $3
-                        AND a.attnum > 0 AND NOT a.attisdropped",
-                    &[
-                        Param::Str(&column.table.schema),
-                        Param::Str(&column.table.name),
-                        Param::Str(column.name.raw()),
-                    ],
-                )
-                .await?;
-            if found.is_empty() {
-                return Ok(None);
-            }
-            // The sequence the column owns, as the retune's own `IF` reads it.
-            (
-                "SELECT pg_catalog.parse_ident(s) OPERATOR(pg_catalog.=) ARRAY[$1::text, $4::text]
-                        AS already
-                   FROM (SELECT pg_catalog.pg_get_serial_sequence(
-                                    pg_catalog.format('%I.%I', $1::text, $2::text), $3::text)
-                                AS s) q
-                  WHERE s IS NOT NULL",
-                vec![
-                    &column.table.schema,
-                    &column.table.name,
-                    column.name.raw(),
-                    to,
-                ],
-            )
-        }
+        Renaming::Sequence { column, to } => (
+            // The sequence the column owns, found by OID as every question
+            // of one is (`OWNED_SEQUENCE`): by name it would raise without
+            // `USAGE` on the schema and lose every answer of the plan.
+            // Owned, it lies in the table's schema, which the retune's own
+            // `IF` compares too.
+            &sequence_question,
+            vec![
+                &column.table.schema,
+                &column.table.name,
+                column.name.raw(),
+                to,
+            ],
+        ),
     };
     let params: Vec<Param<'_>> = params.into_iter().map(Param::Str).collect();
     let rows = conn.query_with(sql, &params).await?;
@@ -739,6 +723,7 @@ fn catalog_question(count: usize) -> String {
         })
         .collect::<Vec<_>>()
         .join(", ");
+    let owned = super::grants::OWNED_SEQUENCE;
     format!(
         "WITH wanted(i, kind, schema_name, object_name, detail, right_word) AS (VALUES {values})
 SELECT w.i, o.oid IS NOT NULL AS present, o.trusted,
@@ -795,10 +780,8 @@ SELECT w.i, o.oid IS NOT NULL AS present, o.trusted,
       FROM pg_catalog.pg_class t
       JOIN pg_catalog.pg_attribute a ON a.attrelid = t.oid AND a.attname = w.detail
        AND a.attnum > 0 AND NOT a.attisdropped
-      JOIN pg_catalog.pg_depend dep ON dep.refclassid = 'pg_catalog.pg_class'::pg_catalog.regclass
-       AND dep.refobjid = t.oid AND dep.refobjsubid = a.attnum AND dep.deptype IN ('a', 'i')
-       AND dep.classid = 'pg_catalog.pg_class'::pg_catalog.regclass
-      JOIN pg_catalog.pg_class s ON s.oid = dep.objid AND s.relkind = 'S'
+      JOIN LATERAL ({owned}) own ON true
+      JOIN pg_catalog.pg_class s ON s.oid = own.oid
      WHERE w.kind = 'sequence' AND t.relnamespace = n.oid AND t.relname = w.object_name
     UNION ALL SELECT t.oid, t.typowner, t.typnamespace, NULL, NULL FROM pg_catalog.pg_type t
      WHERE w.kind = 'type' AND t.typnamespace = n.oid AND t.typname = w.object_name

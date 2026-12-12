@@ -754,16 +754,16 @@ fn findings_counting(
         // The worst answer stands: absent, then missing, then held.
         entry.0 = entry.0.max(a.holding);
         entry.1 &= asked.demand.advised;
-        if !entry.2.contains(&a.asked) {
-            entry.2.push(a.asked);
-        }
+        entry.2.push(a.asked);
         entry.3 = entry.3.or(a.remedy.as_ref());
     }
     let mut out = Vec::new();
-    for ((right, on), (holding, advised, demands, remedy)) in grouped {
+    for ((right, on), (holding, advised, mut demands, remedy)) in grouped {
         if holding == Holding::Held {
             continue;
         }
+        demands.sort_unstable();
+        demands.dedup();
         let (first, more) = spenders.first_and_more(&plan.walk, &demands);
         let why = spender(plan, first, more);
         // Names out of the plan are shown escaped, as a refusal shows them.
@@ -775,6 +775,14 @@ fn findings_counting(
                 format!(
                     "{label}: whether the {subject} holds {right} on {on} depends on an earlier \
                      GRANT or REVOKE in this plan to a role it inherits from, so it was not checked \
+                     — {why}"
+                ),
+            ),
+            (Holding::Unread, _) => Finding::note(
+                "permission.unverified",
+                format!(
+                    "{label}: whether the {subject} holds {right} on {on} was not checked: \
+                     whether the rename that spends it runs could not be read from the catalog \
                      — {why}"
                 ),
             ),

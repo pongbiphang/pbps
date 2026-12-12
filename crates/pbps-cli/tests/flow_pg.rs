@@ -176,6 +176,8 @@ on_both_servers! {
         |pg| doctor_plan3443::a_group_the_login_does_not_inherit_hides_no_gap(&pg.url()),
     doctor_plan_an_unreadable_sequence_schema_loses_no_answer =>
         |pg| doctor_plan3443::an_unreadable_sequence_schema_loses_no_answer(&pg.url()),
+    doctor_plan_a_guarded_sequence_rename_loses_no_answer_without_schema_usage =>
+        |pg| doctor_plan3443::a_guarded_sequence_rename_loses_no_answer_without_schema_usage(&pg.url()),
 }
 
 #[path = "support/domain_check_rebuild2563.rs"]

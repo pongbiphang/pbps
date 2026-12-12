@@ -1662,18 +1662,22 @@ fn a_guarded_rename_is_asked_under_the_names_the_catalog_has() {
         detach,
         retune,
     ]);
+    let clone = Renaming::IndexClone {
+        partition: t("app.c"),
+        parent: t("app.p"),
+        index: "p_ix".into(),
+        to: "c_ix".into(),
+    };
     let renamings: Vec<&Renaming> = (walk.asked.iter())
         .filter_map(|a| a.demand.renaming.as_ref())
         .collect();
     assert_eq!(
         renamings,
         [
-            &Renaming::IndexClone {
-                partition: t("app.c"),
-                parent: t("app.p"),
-                index: "p_ix".into(),
-                to: "c_ix".into(),
-            },
+            // The partition's ownership and the schema's `CREATE`, both
+            // spent by the one rename.
+            &clone,
+            &clone,
             &Renaming::Sequence {
                 column: t("app.s").column("id"),
                 to: "b".into(),
@@ -1781,4 +1785,96 @@ fn a_clean_answer_collects_no_spenders_and_a_finding_reads_each_demand_once() {
         })
         .sum();
     assert_eq!(spent.collected, behind);
+}
+
+/// Many guarded answers in one schema group, on a clean plan, are grouped in
+/// time proportional to their number: the demand ids are appended and only a
+/// group that is a finding is sorted and deduplicated, not searched for each
+/// answer.
+#[test]
+fn many_guarded_answers_in_one_schema_group_are_grouped_in_linear_time() {
+    use pbps_db::doctor::Renaming;
+    let n = 60_000;
+    let mut walk = Walk::default();
+    for i in 0..n {
+        let demand = Demand::new(Right::Privilege("CREATE"), Securable::Schema("g".into()))
+            .while_renaming(Renaming::IndexClone {
+                partition: t(&format!("g.c{i}")),
+                parent: t("g.p"),
+                index: "p_ix".into(),
+                to: "c_ix".into(),
+            });
+        walk.asked.push(Asked {
+            demand,
+            created: false,
+            regranted: Default::default(),
+        });
+        walk.spent_by.push(vec![Some(i)]);
+    }
+    let plan = Plan {
+        heads: (0..n).map(|i| format!("DETACH {i}")).collect(),
+        walk,
+    };
+    let answers: Vec<Answer> = (0..n)
+        .map(|asked| Answer {
+            asked,
+            right: "CREATE".into(),
+            on: "SCHEMA \"g\"".into(),
+            holding: Holding::Held,
+            remedy: None,
+        })
+        .collect();
+    let started = std::time::Instant::now();
+    let mut spent = Spent::default();
+    let clean = findings_counting(&plan, &answers, "dev", "role", &repair(), &mut spent);
+    assert!(clean.is_empty() && spent.collected == 0, "{clean:?}");
+    // Quadratic membership tests over 60,000 ids take far longer than this
+    // even in a release build.
+    assert!(started.elapsed().as_secs() < 3, "{:?}", started.elapsed());
+    // Negative: one missing answer among them is one finding naming the
+    // first statement and the others, each id read once.
+    let mut missing = answers;
+    missing[n / 2].holding = Holding::Missing;
+    let found = findings_counting(&plan, &missing, "dev", "role", &repair(), &mut spent);
+    assert_eq!(found.len(), 1, "{found:?}");
+    assert!(
+        found[0].message.contains(&format!("(and {} more)", n - 1))
+            || found[0].message.contains("DETACH"),
+        "{}",
+        found[0].message
+    );
+}
+
+/// A right whose rename could not be read says so, and not that an earlier
+/// GRANT or REVOKE is the reason: the reason travels as the holding.
+#[test]
+fn an_unread_rename_is_reported_with_its_own_reason() {
+    let walk = walked(&[create("app.n"), set_default("app.n")]);
+    let plan = Plan {
+        heads: vec!["CREATE".into(), "ALTER".into()],
+        walk,
+    };
+    let answer = |holding| Answer {
+        asked: 0,
+        right: "CREATE".into(),
+        on: "SCHEMA \"app\"".into(),
+        holding,
+        remedy: None,
+    };
+    let said = |holding| {
+        let findings = findings_of(&plan, &[answer(holding)], "dev", "role", &repair());
+        assert_eq!(findings.len(), 1, "{findings:?}");
+        (findings[0].id.clone(), findings[0].message.clone())
+    };
+    let (id, unread) = said(Holding::Unread);
+    assert_eq!(id, "permission.unverified");
+    assert!(
+        unread.contains("rename that spends it runs could not be read from the catalog"),
+        "{unread}"
+    );
+    assert!(!unread.contains("GRANT or REVOKE"), "{unread}");
+    // Negative: the inherited-role reason stays its own.
+    let (_, inherited) = said(Holding::Unverified);
+    assert!(inherited.contains("GRANT or REVOKE"), "{inherited}");
+    assert!(!inherited.contains("could not be read"), "{inherited}");
 }

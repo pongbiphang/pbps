@@ -2307,6 +2307,19 @@ pub(crate) fn detach_renames(names: &[pbps_model::DetachedName]) -> bool {
     })
 }
 
+/// Whether a detach renames a constraint clone (a key, unique, foreign-key,
+/// exclusion or check one): what no `doctor --plan` check resolves, and that
+/// takes ownership of the partition whenever it is declared.
+pub(crate) fn detach_renames_constraint(names: &[pbps_model::DetachedName]) -> bool {
+    detach_renames(
+        &names
+            .iter()
+            .filter(|n| n.kind != pbps_model::DetachedKind::Index)
+            .cloned()
+            .collect::<Vec<_>>(),
+    )
+}
+
 /// The index clones a detach renames (`ALTER INDEX ... RENAME`, which checks
 /// `CREATE` on the schema, unlike a constraint's rename), where the clone
 /// does not already carry the name.

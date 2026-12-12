@@ -583,3 +583,55 @@ pub(super) fn an_unreadable_sequence_schema_loses_no_answer(server: &str) {
     drop(own);
     drop(roles);
 }
+
+/// A retune that renames an owned sequence is guarded by the sequence's name
+/// as the catalog holds it, found by OID: a login without `USAGE` on the
+/// table's schema still gets every answer, the missing `USAGE` among them,
+/// and the exit is 2, not the 1 of a failed question (round 9 F3, #3443).
+pub(super) fn a_guarded_sequence_rename_loses_no_answer_without_schema_usage(server: &str) {
+    let roles = roles(server, "dg3443");
+    let [dep, other] = [&roles.1[0], &roles.1[2]];
+    let own = OwnDatabase::new(server, "doctor-guard3443");
+    let connection = own.connection();
+    on_server(connection, "CREATE SCHEMA app");
+    let d = Demo::new("doctor-guard3443");
+    let table = |name: &str| {
+        format!(
+            "table: app.t\ncolumns:\n  id: {{type: serial, sequence: {{name: {name}}}}}\n\
+             primary_key: {{name: t_pkey, columns: [id]}}\n"
+        )
+    };
+    d.table(&table("s"));
+    succeeds(d.run(&["plan"]));
+    d.commit();
+    succeeds(d.run(&["baseline", "--db", connection, "--reason", "empty database"]));
+    let plan = d.dir.join("plan.json");
+    succeeds(d.run(&["plan", "--db", connection, "--out", plan.to_str().unwrap()]));
+    succeeds(approved_apply(&d, connection, &plan, &[]));
+    // The declaration now names another sequence: a retune that renames it.
+    d.table(&table("s2"));
+    succeeds(d.run(&["plan"]));
+    d.commit();
+    succeeds(d.run(&["plan", "--db", connection, "--out", plan.to_str().unwrap()]));
+    on_server(
+        connection,
+        &format!(
+            "CREATE ROLE {dep} LOGIN PASSWORD '{PASSWORD}'; CREATE ROLE {other}; \
+             ALTER SCHEMA app OWNER TO {other}; ALTER TABLE app.t OWNER TO {other}; \
+             GRANT CREATE ON SCHEMA public TO {dep}"
+        ),
+    );
+    let login = as_login(connection, dep);
+    let usage = "lacks USAGE on SCHEMA \"app\"";
+    let (exit, missing, json) = doctor_plan(&d, &login, &plan);
+    assert_eq!(exit, 2, "{json}");
+    assert!(!json.contains("permission.unknown"), "{json}");
+    // By name, the sequence's lookup raises without `USAGE` on its schema
+    // and discards every answer; by OID the missing `USAGE` is reported.
+    assert!(count(&missing, usage) > 0, "{json}");
+    on_server(connection, &format!("GRANT USAGE ON SCHEMA app TO {dep}"));
+    let (_, missing, json) = doctor_plan(&d, &login, &plan);
+    assert_eq!(count(&missing, usage), 0, "{json}");
+    drop(own);
+    drop(roles);
+}

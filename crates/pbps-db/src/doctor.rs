@@ -900,6 +900,11 @@ pub enum Holding {
     /// a role the account inherits from, so the answer now is not the one apply
     /// meets.
     Unverified,
+    /// Not known: the right is asked only while a rename the plan may not
+    /// need still runs, and the catalog could not say whether it does
+    /// (DEC-3443.5). Kept apart from [`Holding::Unverified`], whose reason is
+    /// an inherited role, so the report never gives one's reason for the other.
+    Unread,
     Missing,
     /// The securable is not there, so nothing can be held on it.
     Absent,

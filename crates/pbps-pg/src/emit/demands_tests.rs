@@ -1474,15 +1474,35 @@ fn a_sequence_and_an_index_clone_renamed_by_a_change_ask_create_on_their_schema(
     let index = detach(pbps_model::DetachedKind::Index, Some("c_ix"));
     assert!(create(&index, "other"), "{index:?}");
     // Asked only while the clone of the parent's index has another name.
-    assert_eq!(
-        renamings(&index),
-        [&pbps_db::doctor::Renaming::IndexClone {
-            partition: t("other.c"),
-            parent: t("app.p"),
-            index: "p_ix".into(),
-            to: "c_ix".into(),
-        }]
+    // The partition's ownership is spent by the same rename, so it carries
+    // the same guard; the parent's lock does not.
+    let clone = pbps_db::doctor::Renaming::IndexClone {
+        partition: t("other.c"),
+        parent: t("app.p"),
+        index: "p_ix".into(),
+        to: "c_ix".into(),
+    };
+    assert_eq!(renamings(&index), [&clone, &clone]);
+    let guarded: Vec<(&Right, bool)> = (index.needs.iter())
+        .map(|n| (&n.right, n.renaming.is_some()))
+        .collect();
+    assert!(guarded.contains(&(&Right::Ownership, true)), "{index:?}");
+    assert!(
+        index
+            .needs
+            .iter()
+            .any(|n| n.right == Right::Privilege(LOCKS) && n.renaming.is_none()),
+        "{index:?}"
     );
+    // A constraint clone's rename is not resolved, so its ownership stays
+    // unguarded; and an index clone that keeps its name asks nothing.
+    let key = detach(pbps_model::DetachedKind::Unique, Some("c_key"));
+    let owns = |d: &Demands| {
+        (d.needs.iter())
+            .any(|n| n.right == Right::Ownership && n.on == Securable::Relation(t("other.c")))
+    };
+    assert!(owns(&key) && renamings(&key).is_empty(), "{key:?}");
+    assert!(!owns(&detach(pbps_model::DetachedKind::Index, None)));
     for other in [
         detach(pbps_model::DetachedKind::Unique, Some("c_key")),
         detach(pbps_model::DetachedKind::Index, None),

@@ -1791,10 +1791,12 @@ async fn each_demand_shape_is_necessary_and_sufficient_on_16_and_18() {
 }
 
 /// A detach renames an index clone, and a retune an owned sequence, only
-/// where it does not already carry the new name (`IF c <> to`): `CREATE` on
-/// the schema is asked of the catalog as the statement reads it, held without
-/// it where the name already matches, missing where it differs, and not known
-/// where the object cannot be found (DEC-3443.5).
+/// where it does not already carry the new name (`IF c <> to`). What that
+/// rename spends is asked of the catalog as the statement reads it: no answer
+/// at all where the name already matches (a demand that does not exist),
+/// missing where it differs, and not read where the object cannot be found
+/// (DEC-3443.5). The sequence is found by OID, so a login without `USAGE` on
+/// its schema still gets every answer.
 async fn a_guarded_rename_asks_only_while_the_name_differs(base: &str, names: &Names, major: &str) {
     superuser(
         base,
@@ -1804,6 +1806,7 @@ async fn a_guarded_rename_asks_only_while_the_name_differs(base: &str, names: &N
              CREATE TABLE g.p (id int) PARTITION BY RANGE (id); \
              CREATE TABLE g.p1 PARTITION OF g.p FOR VALUES FROM (0) TO (10); \
              CREATE INDEX p_id ON g.p (id); \
+             ALTER TABLE g.p OWNER TO {o}; ALTER TABLE g.p1 OWNER TO {o}; \
              CREATE TABLE g.s (id serial);",
             "g",
             names,
@@ -1822,33 +1825,36 @@ async fn a_guarded_rename_asks_only_while_the_name_differs(base: &str, names: &N
         to: to.into(),
     };
     let create = || Demand::new(Right::Privilege("CREATE"), Securable::Schema("g".into()));
+    let own = |name: &str| Demand::new(Right::Ownership, Securable::Relation(table(name)));
     let cases = [
-        (
-            create().while_renaming(clone("p1", "p1_id_idx")),
-            Holding::Held,
-        ),
+        // 0-2: the clone already named, to be renamed, and not found.
+        (create().while_renaming(clone("p1", "p1_id_idx")), vec![]),
         (
             create().while_renaming(clone("p1", "p1_ix")),
-            Holding::Missing,
+            vec![Holding::Missing],
         ),
         (
             create().while_renaming(clone("gone", "p1_ix")),
-            Holding::Unverified,
+            vec![Holding::Unread],
         ),
-        (
-            create().while_renaming(sequence("id", "s_id_seq")),
-            Holding::Held,
-        ),
+        // 3-5: the same of the owned sequence.
+        (create().while_renaming(sequence("id", "s_id_seq")), vec![]),
         (
             create().while_renaming(sequence("id", "s_other")),
-            Holding::Missing,
+            vec![Holding::Missing],
         ),
         (
             create().while_renaming(sequence("gone", "s_other")),
-            Holding::Unverified,
+            vec![Holding::Unread],
         ),
-        // Not a guarded rename: asked outright.
-        (create(), Holding::Missing),
+        // 6: not a guarded rename: asked outright.
+        (create(), vec![Holding::Missing]),
+        // 7, 8: the partition's ownership goes with the rename that spends it.
+        (own("p1").while_renaming(clone("p1", "p1_id_idx")), vec![]),
+        (
+            own("p1").while_renaming(clone("p1", "p1_ix")),
+            vec![Holding::Missing],
+        ),
     ];
     let asked: Vec<Asked> = cases
         .iter()
@@ -1864,20 +1870,39 @@ async fn a_guarded_rename_asks_only_while_the_name_differs(base: &str, names: &N
     )
     .await
     .expect("connect as the login");
+    let check = |rights: &pbps_db::doctor::PlanRights, which: &str| {
+        for (i, (demand, expected)) in cases.iter().enumerate() {
+            let said: Vec<Holding> = (rights.answers.iter())
+                .filter(|a| a.asked == i)
+                .map(|a| a.holding)
+                .collect();
+            assert_eq!(
+                &said, expected,
+                "PostgreSQL {major}, {which}, {:?} on {:?}: {:?}",
+                demand.renaming, demand.on, rights.answers
+            );
+        }
+    };
     let rights = pbps_pg::doctor::plan_rights(&mut conn, &asked)
         .await
         .expect("every question is readable as the narrow login");
-    for (i, (demand, expected)) in cases.iter().enumerate() {
-        let said: Vec<Holding> = (rights.answers.iter())
-            .filter(|a| a.asked == i)
-            .map(|a| a.holding)
-            .collect();
-        assert_eq!(
-            said,
-            vec![*expected],
-            "PostgreSQL {major}, {:?}: {:?}",
-            demand.renaming,
-            rights.answers
-        );
-    }
+    check(&rights, "with USAGE");
+    // Without `USAGE` on the schema, finding the sequence by name would
+    // raise and lose every answer; by OID the answers are the same.
+    superuser(
+        base,
+        &names.db,
+        &fill("REVOKE USAGE ON SCHEMA g FROM {a};", "g", names),
+    )
+    .await;
+    let mut conn = Conn::connect(
+        Driver::Postgres,
+        &connection(base, &names.db, Some(&names.login)),
+    )
+    .await
+    .expect("connect as the login");
+    let rights = pbps_pg::doctor::plan_rights(&mut conn, &asked)
+        .await
+        .expect("a schema the login cannot use loses no answer");
+    check(&rights, "without USAGE");
 }

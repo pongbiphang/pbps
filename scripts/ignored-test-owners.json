@@ -4006,7 +4006,9 @@
         "doctor_plan_a_group_the_login_does_not_inherit_hides_no_gap::pg16",
         "doctor_plan_a_group_the_login_does_not_inherit_hides_no_gap::pg18",
         "doctor_plan_an_unreadable_sequence_schema_loses_no_answer::pg16",
-        "doctor_plan_an_unreadable_sequence_schema_loses_no_answer::pg18"
+        "doctor_plan_an_unreadable_sequence_schema_loses_no_answer::pg18",
+        "doctor_plan_a_guarded_sequence_rename_loses_no_answer_without_schema_usage::pg16",
+        "doctor_plan_a_guarded_sequence_rename_loses_no_answer_without_schema_usage::pg18"
       ]
     },
     {

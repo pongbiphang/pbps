@@ -127,24 +127,32 @@ pub(crate) fn demands(change: &Change, statements: &[pbps_dialect::Statement]) -
                 // either way, the partition needs its schema's `USAGE`.
                 d.own(parent);
                 d.privilege("USAGE", Securable::Schema(table.schema.clone()));
+                // The batch locks the parent whenever it renames anything.
                 if crate::emit::detach_renames(names) {
-                    d.own(table);
                     d.privilege(LOCKS, rel(parent));
                 }
-                // An index clone is renamed with `ALTER INDEX`, which checks
-                // `CREATE` on its schema; a constraint's rename does not.
+                // What a rename spends is asked only where it runs. An index
+                // clone is renamed `IF c <> new name`: ownership of the
+                // partition and `CREATE` on its schema (`ALTER INDEX` checks
+                // it; a constraint's rename does not), each guarded by that
+                // rename. A constraint clone's rename is also guarded in the
+                // SQL, but not resolvable here, so its ownership stays.
+                if crate::emit::detach_renames_constraint(names) {
+                    d.own(table);
+                }
                 for n in crate::emit::detach_renamed_indexes(names) {
-                    d.create_in_while(
-                        &table.schema,
-                        Renaming::IndexClone {
-                            partition: table.clone(),
-                            parent: parent.clone(),
-                            index: n.parent.raw().to_owned(),
-                            to: n
-                                .name
-                                .as_ref()
-                                .map_or_else(String::new, |to| to.raw().to_owned()),
-                        },
+                    let to = n.name.as_ref().map_or("", |to| to.raw());
+                    let renaming = Renaming::IndexClone {
+                        partition: table.clone(),
+                        parent: parent.clone(),
+                        index: n.parent.raw().to_owned(),
+                        to: to.to_owned(),
+                    };
+                    d.need_while(Right::Ownership, rel(table), renaming.clone());
+                    d.need_while(
+                        Right::Privilege("CREATE"),
+                        Securable::Schema(table.schema.clone()),
+                        renaming,
                     );
                 }
             }
@@ -518,14 +526,17 @@ impl Spend {
         self.privilege("CREATE", Securable::Schema(schema.to_owned()));
     }
 
-    /// `CREATE` on a schema, for a rename the statement runs only while the
-    /// object does not already carry the new name.
+    /// A right spent only by a rename the statement runs where the object
+    /// does not already carry the new name.
+    fn need_while(&mut self, right: Right, on: Securable, renaming: Renaming) {
+        self.0
+            .needs
+            .push(Demand::new(right, on).while_renaming(renaming));
+    }
+
     fn create_in_while(&mut self, schema: &str, renaming: Renaming) {
-        let demand = Demand::new(
-            Right::Privilege("CREATE"),
-            Securable::Schema(schema.to_owned()),
-        );
-        self.0.needs.push(demand.while_renaming(renaming));
+        let on = Securable::Schema(schema.to_owned());
+        self.need_while(Right::Privilege("CREATE"), on, renaming);
     }
 
     /// A move to another schema needs `CREATE` there.

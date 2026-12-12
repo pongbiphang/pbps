@@ -1967,6 +1967,27 @@ not renamed by any other change, so no earlier step moves them. A rename of a
 clone by an earlier change of the plan would be #3489's class, a change whose
 effect on a later demand is not tracked.
 
+A rename the statement skips is a demand that does not exist: the
+PostgreSQL answer returns nothing for it, so it adds no spender and no group
+member and appears in no finding. Where the catalog cannot say whether the
+rename runs, a missing right is `Holding::Unread`, which the report words as
+"whether the rename that spends it runs could not be read from the catalog",
+not as the inherited-role reason of `Holding::Unverified`. The owned sequence
+is found by OID (`grants::OWNED_SEQUENCE`, shared with the grant question and
+the catalog question of a column's own sequence), as `pg_get_serial_sequence`
+resolves a qualified name and raises without `USAGE` on its schema, which
+would discard every answer of the plan (DEC-3443.1).
+
+What the two guarded sites add, and which of it is guarded. A detach that
+renames anything locks the parent (unguarded: the batch takes the lock before
+any `IF`), and asks `USAGE` on the partition's schema and ownership of the
+parent (unguarded: the detach itself). Per index clone renamed `IF c <> new
+name` it asks ownership of the partition and `CREATE` on its schema, both
+guarded by that rename. A constraint clone's rename asks ownership of the
+partition, unguarded, since the clone is not resolved here. A retune that
+renames the owned sequence asks `CREATE` on the table's schema, guarded; its
+other demands are the retune's own.
+
 Other conditional statements the emitters write were swept. The refusals
 (`IF ... THEN RAISE`: a serial's absence, a row back after a delete, a count of
 rows, a sequence's bounds, a copy's `max_rows`, a data trigger's guards) run no
