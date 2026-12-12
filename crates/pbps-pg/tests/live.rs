@@ -35740,7 +35740,7 @@ async fn a_malformed_timeline_row_is_refused_alone_and_the_rest_are_read() {
 /// `int16`, so 65,535 is the largest count representable at all — unlike SQL
 /// Server's `sp_executesql`, there is no wrapper spending parameters of its
 /// own on overhead, so this ceiling is not adjusted down the way
-/// `pbps_mssql::doctor::MAX_PARAMETERS` is. A synthetic `VALUES (...)` table
+/// `pbps_mssql::state::MAX_PARAMETERS` is. A synthetic `VALUES (...)` table
 /// answered every probe with "error serializing parameter 0" regardless of
 /// count — no column exists yet for the driver to infer a type against, so
 /// it never reached the count check at all — which is why this binds against

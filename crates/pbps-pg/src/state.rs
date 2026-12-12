@@ -287,7 +287,7 @@ fn select_timeline_unmigrated() -> String {
 /// The most parameters one bound statement may carry on this engine.
 ///
 /// **Measured**, against the pinned image, not copied across from the other
-/// dialect's `pbps_mssql::doctor::MAX_PARAMETERS`: a different protocol, a
+/// dialect's `pbps_mssql::state::MAX_PARAMETERS`: a different protocol, a
 /// different ceiling. PostgreSQL's extended protocol writes the Bind
 /// message's parameter count as an `int16`, so 65,535 bound parameters are
 /// accepted and 65,536 are refused (the live test
@@ -480,10 +480,9 @@ async fn ledger_present(conn: &mut Conn) -> Result<i64, DbError> {
 /// on their schema gets `42501: permission denied for schema public` from
 /// `CREATE TABLE IF NOT EXISTS public.__pbps_state` — the engine checks the
 /// schema privilege before it notices the relation is already there. That is
-/// exactly the least-privilege configuration SPEC §8.1 asks for and
-/// [`crate::doctor`] reports as ready, and every `record` and every `lock` runs
-/// this, so the whole deployment failed on a grant `doctor` had correctly said
-/// was spent.
+/// exactly the least-privilege configuration SPEC §8.1 asks for, and every
+/// `record` and every `lock` runs this, so the whole deployment failed on a
+/// grant that had been spent.
 ///
 /// One batch, which on this engine is one transaction: PostgreSQL's DDL is
 /// transactional, so the pair arrives whole or not at all. The other engine

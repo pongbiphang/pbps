@@ -4596,17 +4596,18 @@ outlives any API).
 one run. It is the only connected command whose target is optional: with none it
 surveys every configured environment, which is what makes it worth running
 before a deployment rather than during one.
-Before it existed, connection, engine edition, permissions, paths and ledger
-readiness each failed later, at a different command — a user adopting their first
-database learned about them in the order the commands happened to need them,
-often across five runs and two days.
+Before it existed, connection, engine edition, paths and ledger readiness each
+failed later, at a different command — a user adopting their first database
+learned about them in the order the commands happened to need them, often across
+five runs and two days.
 
 It checks the project (which `pbps.yml` is in force, where the declarations and
 the identity file are, whether this is a git checkout and whether it has any
 commits) and then each environment: reachability, server version, edition and
-therefore whether `strategy: online` can be honoured here, the database-scoped
-permissions the account is missing *and what each is for*, and whether the
-environment is uninitialized, locked or mid-deployment on a staged checkpoint.
+therefore whether `strategy: online` can be honoured here, the account the
+connection runs as, the declared schemas the database does not have, and whether
+the environment is uninitialized, locked or mid-deployment on a staged
+checkpoint.
 Without connecting, it also reads each environment's fingerprint key
 (§9.3.2):
 - a key that loads is reported by its identifier;
@@ -4623,14 +4624,19 @@ Two rules hold it in place:
   looked.
 - **It writes nothing.** This is the command someone runs when they are not yet
   sure what they are pointed at, which is quite possibly production — so the
-  permissions are *asked for* (`sys.fn_my_permissions`, `HAS_PERMS_BY_NAME`)
-  rather than tried, and the ledger is read rather than created. It cannot leave
-  a project or a database changed.
+  server is only asked, and the ledger is read rather than created. It cannot
+  leave a project or a database changed.
 
-Permissions are named individually rather than as "make it `db_owner`". An
-organization that grants the deployment account exactly what it needs should be
-able to see the list; "make it an owner" is the advice that makes that
-organization say no to the tool.
+**It does not predict what the account may do** (DEC-3443.1). It shows the
+account and reports no permission finding. To know which rights the next plan
+needs is to run the differ and then reproduce, outside the engine, how that
+engine resolves ownership, grants, row policies and the reads of pbps's own
+checks, and the engine already decides all of it when the statement runs.
+`apply` reports the refusal: which statement of how many, the engine's own
+sentence and its code. A transactional plan rolls back whole, and a staged one
+keeps its checkpoint. A lock that cannot be read is `state.lock-unknown`, with
+the engine's error and, as its remedy, what reading the lock takes. A schema
+question the server refuses is `environment.unreadable`.
 
 **A RANGE-partitioned table's series running out, and rows waiting in its
 DEFAULT partition, are warnings** (DEC-1789.2), asked of each PostgreSQL parent
@@ -4660,143 +4666,55 @@ parent alone, and no policy may filter what it reads: row-level security that ap
 the account makes both questions `…-unknown` (DEC-1925.1). Nothing is read of a row but
 whether one is there.
 
-**Each is asked for at the securable where it is actually needed**, and the
-report names that securable. The four `CREATE` permissions cannot be granted
-below the database, so they are asked for there; `ALTER` and `VIEW DEFINITION`
-are asked for on each **managed** schema. What depends on what is read through
-`sys.dm_sql_referencing_entities` and `sys.dm_sql_referenced_entities`, which
-answer under that schema grant. `SELECT` on each one the server's reads ask
-is asked of the function itself, held by `public` in `master` and missing only
-where a `DENY` there takes it away (DEC-1704.1): required on
-`sys.dm_sql_referenced_entities`, which every pull, plan and verify reads, and
-advised on `sys.dm_sql_referencing_entities`, which only an apply that renames
-reads and which refuses that apply by name without it (DEC-1717.1). Only the proof that no hidden computed column
-or module refers to what a connected plan alters or drops reads
-`sys.sql_expression_dependencies`, which returns no row at all without
-database `VIEW DEFINITION`, and whose `SELECT` the engine gives only to
-`db_owner` (#1359). Those two are **advised**, a warning that leaves the
-account ready, not asked for: without them that one kind of plan is refused by
-name, and so is a rename on SQL Server 2008 to 2012, whose referrers are read
-from the view there; every other command works (DEC-1644.1). The probes' `SELECT` is asked for on
-each **managed table**, accepting an object grant or grants on every catalog
-column. Its schema is the fallback only while the table does not exist yet.
-Declared tables are resolved to their current names in each environment, and
-recorded tables remain managed until their removal is applied. `INSERT`,
-`DELETE` and the ledger's own `SELECT` on the ledger and lock **objects**
-themselves, falling back to their schema only while those tables do not exist
-yet — plus `ALTER` on that schema while the ledger has still to be created,
-because `CREATE TABLE` at the database does not by itself authorize creating a
-table in a given schema. `SELECT` appears twice more because it is needed in
-two more places for two more reasons:
-the probes count rows in managed tables, and reading the recorded state is a
-read of two tables in `dbo`. `INSERT`, `UPDATE` and `DELETE` are asked for on
-each **table** that declares rows, and on no other: `ALTER ON SCHEMA` confers
-no DML, and a `data:` block makes the emitter write all three against the
-managed tables — so an account granted the rest of this list passed readiness
-and then died on the first row, under `--staged` after earlier checkpoints had
-committed. On the table rather than its schema because that is where the engine
-authorizes the statement: a grant on the one table that carries declared rows
-answers 0 at schema scope, and a `DENY` on that table answers 1 there while the
-statement fails. Falling back to the schema only while the table does not exist
-yet, like the ledger's writes. What each table asks for is what its declaration
-can emit, the three asked independently: `DELETE` only under `mode: exact` —
-`ensure` never emits one (ADR-0004), and demanding it would ask for row-removal
-rights on the table that mode was chosen to keep pbps out of — `INSERT` only
-where a row is declared, since an `ensure` block with none manages no row at
-all, and `UPDATE` only where a declared row could differ in some cell, since a
-table whose only column is its key can never produce one.
-The ledger's schema is not treated as a managed one
-— a project that declares nothing in `dbo` never touches a `dbo` table and must
-not be asked for `ALTER` there. Asking for all of
-them at database scope — which is what `sys.fn_my_permissions(NULL, 'DATABASE')`
-alone answers — reports gaps a correctly granted least-privilege account does
-not have, and the remedy an operator then reaches for is the database-wide grant
-this list exists to avoid. A declared schema that does not exist yet is left
-unasked rather than reported: that is every first deployment, and the
-create-time `ALTER` on the ledger's schema is required only while the ledger
-tables are still missing — per table, since `ensure_tables` recreates whichever
-one is gone.
-
-`SELECT` is also asked for on each table that **declares rows**, over the
-columns that declaration names rather than the catalog's: `apply` reads the
-managed rows back before it records and commits, and a plan that adds a column
-reads that column back in the same run that creates it. A grant on each column
-that exists today answers 1 for all of them and 0 for the new one, so only an
-object-level grant establishes readiness for the read that closes the apply
-(DECISIONS 510).
-
-Under `mode: exact`, the count that precedes a row's removal reads **every table
-the catalog says has an enabled foreign key into it**, so `SELECT` is asked for
-on each of those too. They are found the way the probe finds them, in the
-catalog and not in the declarations — a foreign key someone added by hand is
-exactly the one that will refuse the delete — so a child need not be declared,
-recorded, or even in a managed schema. A disabled constraint is skipped, as it
-is by the probe, and a project that removes no row is asked for none of this. A
-child that is itself a managed table is not asked about twice — unless this plan
-moves it to another schema, in which case its destination is asked about, because
-the guard inside the delete's transaction reads it after the transfer. That
-destination is asked about only while the key **survives the plan**: a key the
-catalog holds and the declarations no longer name is one the same plan drops,
-and the drop runs before the delete, so the guard finds no child to read
-(DECISIONS 513).
-The demand is the child's **foreign-key columns**, not its whole catalog: the
-count reads the child only through the key tuple, so an object grant covers it
-and so does a grant on those columns alone (DECISIONS 511).
-
-For foreign-key targets **the declarations do not hold**, SQL Server asks for
-`REFERENCES` for the key and `SELECT` for its preflight probe on the **union of
-columns named by the declared keys**. An object-level grant covers that demand;
-otherwise every named column must grant the permission. Unrelated target
-columns do not require grants, and an empty subset or an unknown column cannot
-establish column-level readiness (DECISIONS 466). Membership is of the managed
-*tables*, not of their schemas: an undeclared parent sharing a schema with the
-declarations is still somebody else's table, and once the probes' `SELECT`
-narrowed from the schema to the tables nothing else covered the read it needs
-(DECISIONS 509). PostgreSQL asks the same question in its own vocabulary, over
-the same list.
-
-A declared table **that declares rows** and whose recorded identity lives in
-another schema is asked about twice: at the object it currently is, which the
-probes read before anything runs, and at the destination schema, because
-`ALTER SCHEMA ... TRANSFER` drops every permission on the object it moves and
-the destination object does not exist yet for a grant to sit on. That second
-question covers every demand the rows carry — the DML as well as the read —
-because the transfer drops all of them, and asking only for the read would
-report a remedy that leaves the first row failing. A moving table with no rows
-is asked only at its source: the probes are spent before the transfer, and
-nothing reads it afterwards (DECISIONS 512).
-
-An existing `__pbps_state` that still needs the timeline columns also requires
-`ALTER` on that object (SQL Server), or ownership/equivalent (PostgreSQL).
-Readiness uses the same read-only shape probe as the ledger migration. Once
-the columns exist, this migration right is no longer required; `__pbps_lock`
-does not need it.
-
-**One permission is deliberately absent, and the gap is recorded rather than
-covered.** A rename that moves a table between schemas is emitted as
-`ALTER SCHEMA ... TRANSFER`, which the engine authorizes with `CONTROL` on the
-transferred table. `doctor` never sees a plan, so demanding it would mean
-requiring `CONTROL` — close to ownership — on every managed schema of every
-project, always, to cover a statement most deployments never emit. That is the
-"make it db_owner" pressure this list exists to refuse. The claim is narrowed
-instead: `ALTER` covers *most* table changes, not every one. Catching the real
-case belongs in the plan-aware pre-flight, which does see the statements.
-
-For declared role grants on a SQL Server table or module **proven not yet
-created**, `doctor` asks for `CONTROL` on that target's creation schema
-(DEC-1806.1). A new object inherits the schema owner; creation rights alone
-do not authorize its grants. This exception requires visible schema metadata,
-no metadata denial hiding the target, and no recorded identity, module or role
-grant claiming it. Existing, hidden, recorded and unresolvable targets retain
-their object-scope check. The exception does not demand schema CONTROL from
-projects that grant on no future object.
-
 **A declared schema the database does not have is a readiness error**, not a
-permission one and not a silence. Nothing in pbps emits `CREATE SCHEMA`, so a
-project declaring `app.customer` against a database with no `app` fails on its
-first statement; `doctor` names the schema and gives the `CREATE SCHEMA` as the
-remedy. This is distinct from leaving that schema *unasked* for permissions,
-which remains right — there is no securable to ask about.
+silence. Nothing in pbps emits `CREATE SCHEMA`, so a project declaring
+`app.customer` against a database with no `app` fails on its first statement;
+`doctor` names the schema and gives the `CREATE SCHEMA` as the remedy. The
+schemas asked about are those of declared tables, their history tables and
+modules, and those a declared role grant names.
+
+**The deployment account.** What to grant the account `apply` runs as, written
+once. It is a description, not a check: nothing in pbps verifies it, and a plan
+needs only the part its statements touch. Grant these rather than making the
+account a database owner.
+
+On PostgreSQL:
+
+- **Ownership of what pbps manages**, directly or through membership of the
+  owning role. `ALTER` and `DROP` are authorized by ownership and by no
+  privilege. An owner can still have lost an ordinary privilege, `SELECT` among
+  them.
+- `USAGE` and `CREATE` on each managed schema.
+- `SELECT` on the managed tables, `INSERT`, `UPDATE` and `DELETE` on the tables
+  whose declarations carry rows, and `REFERENCES` and `SELECT` on a
+  foreign-key target it does not own.
+- For declared role grants, ownership of the granted object or the privilege
+  `WITH GRANT OPTION`.
+- The ledger and the lock, in `public` (8.1): `USAGE` on the schema, and
+  `SELECT`, `INSERT` and `DELETE` on `public.__pbps_state` and
+  `public.__pbps_lock`. Creating them the first time takes `CREATE` on
+  `public`; migrating a ledger made by an earlier release takes ownership of
+  `__pbps_state`. #3449 (open) is to move them to a schema the account owns.
+
+On SQL Server:
+
+- `ALTER` and `VIEW DEFINITION` on each managed schema, and `CREATE TABLE`,
+  `CREATE VIEW`, `CREATE PROCEDURE` and `CREATE FUNCTION` on the database.
+- `SELECT` on the managed tables, `INSERT`, `UPDATE` and `DELETE` on the tables
+  whose declarations carry rows, and `REFERENCES` and `SELECT` on a
+  foreign-key target outside the declarations.
+- `CONTROL` on a table a plan moves to another schema, and on the schema of an
+  object a plan creates and then grants on.
+- Database `VIEW DEFINITION` for a plan that removes declared rows. For a plan
+  that alters or drops what a hidden computed column or module could refer to,
+  also `SELECT` on `sys.sql_expression_dependencies` (DEC-1644.1).
+- The ledger and the lock, in `dbo` (8.1): `SELECT`, `INSERT` and `DELETE` on
+  `dbo.__pbps_state` and `dbo.__pbps_lock`. Creating them the first time takes
+  `CREATE TABLE` and `ALTER` on `dbo`; migrating a ledger made by an earlier
+  release takes `ALTER` on `dbo.__pbps_state`.
+
+On SQLite there are no accounts: the process needs to write the database file
+and its directory.
 
 ### 9.6 Explaining a plan
 
@@ -5073,11 +4991,11 @@ rather than a gate (9.4), so its JSON carries findings at warning severity and
 the per-environment truth stays in `state`.
 
 `doctor` splits its own findings across 1 and 2, and the split is the same one:
-an unreachable environment, an unconfigured one, or one whose permissions could
-not even be read is a question it *could not answer*, so that is 1 — an empty
-`missing_permissions` must never be mistaken for "none missing" when the query
-behind it failed. Everything it found by looking — invalid declarations, a
-missing permission, an environment mid-deployment — is 2. A pipeline running
+an unreachable environment, an unconfigured one, or one whose lock or schemas
+could not even be read is a question it *could not answer*, so that is 1 — an
+empty list of absent schemas must never be mistaken for "none absent" when the
+query behind it failed. Everything it found by looking — invalid declarations, a
+schema the database lacks, an environment mid-deployment — is 2. A pipeline running
 `doctor --env prod` must route a firewall or a missing credential to whoever
 runs CI, not to the author of the schema change.
 
@@ -5810,7 +5728,7 @@ around the typed plan and its checksum.
 | User job | Current friction | Proposed capability | Priority |
 |---|---|---|---|
 | Start a project from an existing database | The user must create `pbps.yml`, choose paths, discover the `pull` workflow and work out when to snapshot | `pbps init` detects an empty or new project, asks at most for dialect and environment, previews every file, then writes config + declarations + ids atomically; `--from <env>` chains `pull` and prints the exact next commands | **P0** |
-| Find out why setup fails | Connection, engine version, permissions, paths and ledger readiness each fail later, at a different command | `pbps doctor [--env <name>]` checks what only a connection can answer: reachability, dialect and edition, the minimum permissions, ledger and lock access, whether the environment is mid-deployment, and optionally Docker for 9.3. It runs `validate` rather than reimplementing it. Every failure carries a copy-pastable remedy and connection strings stay redacted | **P0** |
+| Find out why setup fails | Connection, engine version, permissions, paths and ledger readiness each fail later, at a different command | `pbps doctor [--env <name>]` checks what only a connection can answer: reachability, dialect and edition, the declared schemas, ledger and lock access, whether the environment is mid-deployment, and optionally Docker for 9.3. It runs `validate` rather than reimplementing it. Every failure carries a copy-pastable remedy and connection strings stay redacted | **P0** |
 | Understand a plan without reading SQL | The typed plan exists, but the first human-facing artifact is effectively plan.sql | Every `plan` prints a stable summary grouped by table and risk; `pbps explain --plan plan.json` answers **what**, **why**, the risk classes, the probes that will run and the checks that cannot run before the plan, the execution mode (transactional or staged, see ADR-0003) and whether the target is mid-deployment — all without a connection, because the reviewer at the deployment gate may not have one | **P0** |
 | Diagnose CI in the code-review UI | Span diagnostics are good locally, while CI users must open raw logs; and only `verify` currently separates a finding (exit 2) from a tool failure (exit 1), so `plan --check`, `fmt --check` and `validate` report both the same way | Every read-only command supports the same `--format human\|json` and emits the *same typed findings*, with file and line spans. Exit codes are standardized as success / finding / tool failure. **Vendor-native annotations are produced by a converter in `scripts/`, never by the binary** — see 14.3 | **P0** |
 | Discover the declaration format while typing | Users move between YAML and this document, and a misspelled key is found only by running `validate` | Ship versioned JSON Schemas for `pbps.yml` and the declarations, **generated from the loader's own types** so the two cannot drift, plus a `pbps schema` exporter for air-gapped editors, shell completions and generated man pages | **P0** |
