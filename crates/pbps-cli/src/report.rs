@@ -1416,9 +1416,8 @@ pub fn plan_for(
     names: &PlanNames<'_>,
     dialect: &(impl pbps_dialect::Dialect + ?Sized),
 ) -> String {
-    listed(cs, names, &|at| {
-        dialect.rebuild_head_of(&cs.changes, at).is_some()
-    })
+    let heads = dialect.rebuild_heads(&cs.changes);
+    listed(cs, names, &|at| heads[at].is_some())
 }
 
 fn listed(cs: &ChangeSet, names: &PlanNames<'_>, part: &dyn Fn(usize) -> bool) -> String {
@@ -1471,6 +1470,13 @@ fn listed(cs: &ChangeSet, names: &PlanNames<'_>, part: &dyn Fn(usize) -> bool) -
 /// here are the literals; none comes from a value.
 pub fn changes(cs: &ChangeSet) -> String {
     changes_with_remedy(cs, None, &|_| false)
+}
+
+/// [`changes`] of a plan made for `dialect`, which says which changes a table
+/// rebuild performs, as [`plan_for`] does.
+pub fn changes_for(cs: &ChangeSet, dialect: &(impl pbps_dialect::Dialect + ?Sized)) -> String {
+    let heads = dialect.rebuild_heads(&cs.changes);
+    changes_with_remedy(cs, None, &|at| heads[at].is_some())
 }
 
 pub fn required_rows(guard: &pbps_model::DropGuard) -> Vec<String> {
@@ -2964,7 +2970,7 @@ mod tests {
             uid: "c_bbbbbb".parse().unwrap(),
             column: TableName::new("main", "u").column("z"),
         }));
-        // The engine's answer is `Dialect::rebuild_head_of`, tested where the
+        // The engine's answer is `Dialect::rebuild_heads`, tested where the
         // engine is; here the list says what it is told: a column change after
         // a table change is its part.
         let marked = |cs: &ChangeSet| {
@@ -2996,10 +3002,27 @@ mod tests {
         assert!(!alone.contains("done by the rebuild"), "{alone}");
         // Asked of no engine, the same plan lists no part: which changes a
         // rebuild performs is the dialect's to say.
-        let unasked = super::changes(&ChangeSet {
+        let plan = ChangeSet {
             changes: vec![head, retype("c_cccccc")],
-        });
+        };
+        let unasked = super::changes(&plan);
         assert!(!unasked.contains("done by the rebuild"), "{unasked}");
+        // Asked of the plan's dialect, the list `explain --plan` prints of a
+        // saved plan marks the same lines as the one `plan --db` prints.
+        let sqlite = crate::dialect_for(pbps_config::DialectName::Sqlite);
+        let explained = super::changes_for(&plan, sqlite.as_ref());
+        assert!(
+            explained.contains("(done by the rebuild above)"),
+            "{explained}"
+        );
+        let mut ids = pbps_model::IdsFile::default();
+        ids.tables
+            .insert("t_aaaaaa".parse().unwrap(), table.clone());
+        ids.columns
+            .insert("c_cccccc".parse().unwrap(), table.column("a"));
+        let names = super::PlanNames::of(&plan.changes, &ids).unwrap();
+        let connected = super::plan_for(&plan, &names, sqlite.as_ref());
+        assert!(connected.contains(&explained), "{connected}");
     }
 
     /// The put-back line says what the step does, from its strategy, and

@@ -190,12 +190,8 @@ impl Dialect for Sqlite {
         crate::emit::need::reason(change).is_some()
     }
 
-    fn rebuild_head_of(
-        &self,
-        changes: &[pbps_model::PlannedChange],
-        position: usize,
-    ) -> Option<usize> {
-        crate::emit::table_rebuild::head_of(changes, position)
+    fn rebuild_heads(&self, changes: &[pbps_model::PlannedChange]) -> Vec<Option<usize>> {
+        crate::emit::table_rebuild::heads(changes)
     }
 
     fn table_rebuild_refusal(

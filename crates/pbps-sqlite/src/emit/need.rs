@@ -12,6 +12,7 @@
 //! 2026-12-03 experiments E4, E6, E7, E13, E15, E17 and the probes of #2950
 //! item 8's third pull request); the facts sit beside the arm.
 
+use pbps_model::escape::Escaped;
 use pbps_model::{
     Change, Column, ColumnChange, ColumnName, ConstraintChange, PlannedChange, TableChange,
     TableName, ValueSource,
@@ -167,6 +168,7 @@ fn add_column(table: &TableName, name: &ColumnName, column: &Column) -> Option<S
     };
     let constant = default.as_deref().map(validate::default_constant);
     if let (Some(text), Some(None)) = (&default, &constant) {
+        let text = Escaped(text);
         return Some(format!(
             "adding the column `{shown}` with the default `{text}`: ADD COLUMN refuses CURRENT_TIME, CURRENT_DATE, CURRENT_TIMESTAMP and every expression as a default"
         ));

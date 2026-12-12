@@ -18,7 +18,7 @@
 //! found. The proof, comparing what the rebuild would write with the stored
 //! text, belongs with the code that writes it.
 
-use std::collections::BTreeMap;
+use std::collections::{BTreeMap, HashMap};
 
 use pbps_db::DbError;
 use pbps_db::sqlite::{Connection, Value};
@@ -31,7 +31,7 @@ use pbps_model::{
 use crate::catalog::facts::Facts;
 use crate::catalog::inventory::{self, ForeignKeyEntry};
 use crate::catalog::text::{self, Kind, Marker, Place, TableText, Target};
-use crate::catalog::{assemble_with_left_out, joined, read_raw};
+use crate::catalog::{Assembled, RawCatalog, RawTable, assemble_with_left_out, joined, read_raw};
 use crate::emit::table::action;
 use crate::layout::matched;
 use crate::pragma::{self, foreign_key_list, index_list, table_list, table_xinfo};
@@ -119,7 +119,20 @@ pub enum Reason {
 /// answer asks inside its transaction.
 pub fn unrestatable(c: &Connection, table: &str) -> Result<Option<Vec<Unrestatable>>, DbError> {
     let raw = read_raw(c)?;
+    let assembled = assemble_with_left_out(&raw);
     let stored = raw.tables.iter().find(|t| ident::same(&t.name, table));
+    unrestatable_in(c, &raw, &assembled, stored, table)
+}
+
+/// [`unrestatable`] from a catalog that is already read, `stored` being the
+/// table it holds under that name.
+fn unrestatable_in(
+    c: &Connection,
+    raw: &RawCatalog,
+    assembled: &Assembled,
+    stored: Option<&RawTable>,
+    table: &str,
+) -> Result<Option<Vec<Unrestatable>>, DbError> {
     let Some(name) = stored.map(|t| t.name.as_str()).or_else(|| {
         raw.virtuals
             .iter()
@@ -129,8 +142,6 @@ pub fn unrestatable(c: &Connection, table: &str) -> Result<Option<Vec<Unrestatab
     }) else {
         return unread(c, table);
     };
-    let assembled = assemble_with_left_out(&raw);
-    let (pulled, left_out) = (assembled.pulled, assembled.left_out);
     let mut found = Vec::new();
     // A table whose text cannot be tokenised is one the reader refused, and
     // says so below.
@@ -140,13 +151,15 @@ pub fn unrestatable(c: &Connection, table: &str) -> Result<Option<Vec<Unrestatab
         marked(name, &text, &mut found);
     }
     found.extend(
-        left_out
-            .into_iter()
+        assembled
+            .left_out
+            .iter()
             .filter(|(of, _)| ident::same(of, name))
-            .map(|(_, lost)| lost),
+            .map(|(_, lost)| lost.clone()),
     );
     if let Some(stored) = stored
-        && let Some(read) = pulled
+        && let Some(read) = assembled
+            .pulled
             .schema
             .tables
             .get(&TableName::new("main", &stored.name))
@@ -195,56 +208,173 @@ pub fn baselines(
     c: &Connection,
     asked: &[(&str, &str)],
 ) -> Result<Vec<Option<RebuildBaseline>>, DbError> {
-    let raw = read_raw(c)?;
-    let assembled = assemble_with_left_out(&raw);
-    let made = c.query(
-        "SELECT name FROM main.sqlite_schema WHERE type = 'table' ORDER BY rowid",
-        &[],
-    )?;
-    let made = made
-        .iter()
-        .map(|row| row.text(0))
-        .collect::<Result<Vec<_>, _>>()?;
+    let snapshot = Snapshot::read(c)?;
     asked
         .iter()
-        .map(|(table, runs_as)| {
-            let Some((name, layout)) = layout_in(c, &raw, &assembled, table)? else {
-                return Ok(None);
-            };
-            // The table is one of `made`: it was read as a table of `main`.
-            let age = made
-                .iter()
-                .position(|other| ident::same(other, &name))
-                .ok_or_else(|| {
-                    DbError::Refused(format!(
-                        "the age of `{}` cannot be read: `sqlite_schema` does not list it",
-                        Escaped(&name)
-                    ))
-                })?;
-            Ok(Some(RebuildBaseline {
-                layout,
-                statistics: has_statistics(c, runs_as)?,
-                age: age as u64,
-            }))
-        })
+        .map(|(table, runs_as)| snapshot.baseline(c, table, runs_as))
         .collect()
+}
+
+/// One reading of the catalog, which every question a plan asks of the tables it
+/// rebuilds is answered from: N tables cost one reading, and only what is asked
+/// of one table's rows and indexes is read again for it.
+///
+/// The catalog is read in several statements, so the caller holds a read
+/// transaction from [`Snapshot::read`] to its last question.
+pub struct Snapshot {
+    raw: RawCatalog,
+    assembled: Assembled,
+    /// A table's name, ASCII case folded as SQLite compares it, to its place in
+    /// `raw.tables`.
+    tables: HashMap<String, usize>,
+    /// The same, to how many tables were made before it.
+    ages: HashMap<String, u64>,
+}
+
+impl Snapshot {
+    pub fn read(c: &Connection) -> Result<Self, DbError> {
+        let raw = read_raw(c)?;
+        let assembled = assemble_with_left_out(&raw);
+        let tables = raw
+            .tables
+            .iter()
+            .enumerate()
+            .map(|(at, table)| (table.name.to_ascii_lowercase(), at))
+            .collect();
+        let made = c.query(
+            "SELECT name FROM main.sqlite_schema WHERE type = 'table' ORDER BY rowid",
+            &[],
+        )?;
+        let ages = made
+            .iter()
+            .zip(0..)
+            .map(|(row, age)| Ok((row.text(0)?.to_ascii_lowercase(), age)))
+            .collect::<Result<_, DbError>>()?;
+        Ok(Self {
+            raw,
+            assembled,
+            tables,
+            ages,
+        })
+    }
+
+    fn stored(&self, table: &str) -> Option<&RawTable> {
+        let at = self.tables.get(&table.to_ascii_lowercase())?;
+        self.raw.tables.get(*at)
+    }
+
+    /// [`baseline`] of one table.
+    pub fn baseline(
+        &self,
+        c: &Connection,
+        table: &str,
+        runs_as: &str,
+    ) -> Result<Option<RebuildBaseline>, DbError> {
+        let stored = self.stored(table);
+        let Some((name, layout)) = layout_in(c, &self.raw, &self.assembled, stored, table)? else {
+            return Ok(None);
+        };
+        // The table was read as a table of `main`, so `sqlite_schema` listed it.
+        let age = self.ages.get(&name.to_ascii_lowercase()).ok_or_else(|| {
+            DbError::Refused(format!(
+                "the age of `{}` cannot be read: `sqlite_schema` does not list it",
+                Escaped(&name)
+            ))
+        })?;
+        Ok(Some(RebuildBaseline {
+            layout,
+            statistics: has_statistics(c, runs_as)?,
+            age: *age,
+        }))
+    }
+
+    /// What stops a table being rebuilt, asked when the plan is made, with the
+    /// facts it is made from (`layout`, from [`Snapshot::baseline`]). The run
+    /// asks again: it is the same functions [`precheck`] asks, and one more, the
+    /// foreign keys of the database that name the table. A table the database
+    /// does not hold or holds in a way no rebuild writes back, an index no
+    /// declaration holds, a trigger the plan does not drop first, a foreign key
+    /// that names it, and more rows than `max_rows`.
+    ///
+    /// The words are the precheck's, without its prefix.
+    pub fn refusal_to_plan(
+        &self,
+        c: &Connection,
+        table: &TableName,
+        layout: &StoredLayout,
+        max_rows: u64,
+    ) -> Result<Option<String>, DbError> {
+        let name = &table.name;
+        let stored = self.stored(name);
+        let Some(lost) = unrestatable_in(c, &self.raw, &self.assembled, stored, name)? else {
+            return Ok(Some("the database has no such table".to_owned()));
+        };
+        if let Some(why) = lost_in_text(&lost) {
+            return Ok(Some(why));
+        }
+        if let Some(why) = undeclared_index(c, name, layout)? {
+            return Ok(Some(why));
+        }
+        let held = self.raw.triggers.iter();
+        if let Some(why) = trigger_on(
+            held.map(|trigger| (trigger.name.as_str(), trigger.table.as_str())),
+            name,
+        ) {
+            return Ok(Some(why));
+        }
+        if let Some(why) = self.named_by_a_key(c, name)? {
+            return Ok(Some(why));
+        }
+        over_row_cap(c, table, max_rows)
+    }
+
+    /// A foreign key of the database that names `table`, whatever the model
+    /// holds of it: the reader leaves a `DEFERRABLE` one out, and the check of
+    /// the declarations ([`foreign_key_refusal`]) cannot see it. Read from the
+    /// database, so a key that cannot be read is an error, never no key.
+    fn named_by_a_key(&self, c: &Connection, table: &str) -> Result<Option<String>, DbError> {
+        let refusal = |child: &str, column: &str| {
+            format!(
+                "the table `{}` has a foreign key to it, on its column `{}`, and a rebuild of a \
+                 table a foreign key names is not built yet",
+                Escaped(child),
+                Escaped(column)
+            )
+        };
+        for child in &self.raw.tables {
+            let mut keys = child.facts.foreign.iter();
+            if let Some(key) = keys.find(|key| ident::same(&key.table, table)) {
+                return Ok(Some(refusal(&child.name, &key.from)));
+            }
+        }
+        // Tables under a name the reader does not read hold keys all the same.
+        for child in &self.raw.intermediates {
+            for key in pragma::foreign_keys(c, child)? {
+                if ident::same(key.text(foreign_key_list::TABLE)?, table) {
+                    return Ok(Some(refusal(child, key.text(foreign_key_list::FROM)?)));
+                }
+            }
+        }
+        Ok(None)
+    }
 }
 
 /// The table's name as stored, and the order of the parts the reader holds.
 fn stored_layout(c: &Connection, table: &str) -> Result<Option<(String, StoredLayout)>, DbError> {
     let raw = read_raw(c)?;
     let assembled = assemble_with_left_out(&raw);
-    layout_in(c, &raw, &assembled, table)
+    let stored = raw.tables.iter().find(|t| ident::same(&t.name, table));
+    layout_in(c, &raw, &assembled, stored, table)
 }
 
 /// [`stored_layout`] from a catalog that is already read.
 fn layout_in(
     c: &Connection,
-    raw: &crate::catalog::RawCatalog,
-    assembled: &crate::catalog::Assembled,
+    raw: &RawCatalog,
+    assembled: &Assembled,
+    stored: Option<&RawTable>,
     table: &str,
 ) -> Result<Option<(String, StoredLayout)>, DbError> {
-    let stored = raw.tables.iter().find(|t| ident::same(&t.name, table));
     let read = stored.and_then(|stored| {
         let name = TableName::new("main", &stored.name);
         Some((
@@ -443,91 +573,48 @@ fn triggers(c: &Connection) -> Result<Vec<pbps_db::sqlite::Record>, DbError> {
     )
 }
 
-/// The first of `triggers` that is on `table`, which `DROP TABLE` would take.
-fn trigger_on(
-    triggers: &[pbps_db::sqlite::Record],
+/// The first of `triggers`, each a name and its table, that is on `table`,
+/// which `DROP TABLE` would take.
+fn trigger_on<'a>(
+    triggers: impl IntoIterator<Item = (&'a str, &'a str)>,
     table: &str,
-) -> Result<Option<String>, DbError> {
-    for trigger in triggers {
-        if ident::same(trigger.text(1)?, table) {
-            return Ok(Some(format!(
-                "the table has the trigger `{}`, which a rebuild does not restore yet",
-                Escaped(trigger.text(0)?)
-            )));
-        }
-    }
-    Ok(None)
-}
-
-/// What stops a table being rebuilt, for the planning that is to ask it with the
-/// facts the plan is made from (`layout`, from [`baselines`]) before the run
-/// asks again: it is the same functions [`precheck`] asks. A table the database
-/// does not hold or holds in a way no rebuild writes back, an index no
-/// declaration holds, a trigger, and more rows than `max_rows`. A plan is then
-/// not made that the run would refuse for one of these.
-///
-/// The words are the precheck's, without its prefix.
-pub fn refusal_to_plan(
-    c: &Connection,
-    table: &pbps_model::TableName,
-    layout: &StoredLayout,
-    max_rows: u64,
-) -> Result<Option<String>, DbError> {
-    let name = &table.name;
-    let Some(lost) = unrestatable(c, name)? else {
-        return Ok(Some("the database has no such table".to_owned()));
-    };
-    if let Some(why) = lost_in_text(&lost) {
-        return Ok(Some(why));
-    }
-    if let Some(why) = undeclared_index(c, name, layout)? {
-        return Ok(Some(why));
-    }
-    if let Some(why) = trigger_on(&triggers(c)?, name)? {
-        return Ok(Some(why));
-    }
-    over_row_cap(c, table, max_rows)
+) -> Option<String> {
+    let (name, _) = triggers
+        .into_iter()
+        .find(|(_, on)| ident::same(on, table))?;
+    Some(format!(
+        "the table has the trigger `{}`, which a rebuild does not restore yet",
+        Escaped(name)
+    ))
 }
 
 /// What a rebuild is refused for a table that holds more rows than its cap, or
 /// `None` (DEC-2950.30). One function for the precheck, which asks it where the
-/// plan runs, and for [`refusal_to_plan`], which asks it when the plan is made.
+/// plan runs, and for [`Snapshot::refusal_to_plan`], which asks it when the plan
+/// is made.
 ///
-/// The decision reads at most `max_rows + 1` rows, so a table far over the cap
-/// costs no more to refuse than one just over it. The exact count is read only
-/// to say it, once, in the refusal.
+/// One plain `count(*)`, which decides and says the number. SQLite answers it
+/// by counting the entries of the smallest b-tree, without reading a row:
+/// measured on the bundled library, it is quicker than a count bounded at the
+/// cap plus one, over a million rows and over four million (DEC-2950.32).
 pub fn over_row_cap(
     c: &Connection,
-    table: &pbps_model::TableName,
+    table: &TableName,
     max_rows: u64,
 ) -> Result<Option<String>, DbError> {
-    // SQLite counts in 64 bits: a cap it cannot reach cannot be exceeded.
-    let Some(probe) = i64::try_from(max_rows)
-        .ok()
-        .and_then(|cap| cap.checked_add(1))
-    else {
-        return Ok(None);
-    };
-    let from = ["main.", &quoted(&table.name)?].concat();
-    let sql = [
-        "SELECT count(*) FROM (SELECT 1 FROM ",
-        &from,
-        " LIMIT ",
-        &probe.to_string(),
-        ")",
-    ]
-    .concat();
+    let sql = ["SELECT count(*) FROM main.", &quoted(&table.name)?].concat();
     let held = c.query(&sql, &[])?;
-    let reached = held.first().map(|row| row.integer(0)).transpose()?;
-    if reached != Some(probe) {
+    let Some(row) = held.first() else {
+        return Err(DbError::Refused(format!(
+            "the rows of `{}` could not be counted",
+            Escaped(&table.name)
+        )));
+    };
+    let all = row.integer(0)?;
+    // A count is never negative.
+    if u64::try_from(all).is_ok_and(|all| all <= max_rows) {
         return Ok(None);
     }
-    let all = c.query(&["SELECT count(*) FROM ", &from].concat(), &[])?;
-    let all = all
-        .first()
-        .map(|row| row.integer(0))
-        .transpose()?
-        .unwrap_or(probe);
     let rows = if all == 1 { "row" } else { "rows" };
     Ok(Some(format!(
         "the table holds {all} {rows} and a rebuild copies at most {max_rows}; it writes every \
@@ -583,7 +670,11 @@ pub fn precheck(c: &Connection, check: &RebuildCheck) -> Result<(), DbError> {
         return refuse(why);
     }
     let triggers = triggers(c)?;
-    if let Some(why) = trigger_on(&triggers, table)? {
+    let stored_triggers = triggers
+        .iter()
+        .map(|trigger| Ok((trigger.text(0)?, trigger.text(1)?)))
+        .collect::<Result<Vec<_>, DbError>>()?;
+    if let Some(why) = trigger_on(stored_triggers.iter().copied(), table) {
         return refuse(why);
     }
 
@@ -636,11 +727,8 @@ pub fn precheck(c: &Connection, check: &RebuildCheck) -> Result<(), DbError> {
     }
 
     if let Some(sequence) = &check.sequence {
-        let stored = triggers
-            .iter()
-            .map(|trigger| Ok((trigger.text(0)?, trigger.text(1)?)))
-            .collect::<Result<Vec<_>, DbError>>()?;
-        if let Some(why) = reordered(c, sequence, &triggered_after(&stored, sequence))? {
+        let after = triggered_after(&stored_triggers, sequence);
+        if let Some(why) = reordered(c, sequence, &after)? {
             return refuse(why);
         }
     }
