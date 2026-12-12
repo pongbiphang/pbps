@@ -68,7 +68,7 @@ impl Dialect for Rebuilds {
         clones_to_partitions, implicit_relation_fallbacks, bare_name_rank, rebound_modules,
         schema_bound_teardown, stale_names, ungates_a_restated_trigger, manages_roles,
         changes_numbering, refuses_dropping_last_column, rebuilds_modules, alters_modules_in_place,
-        rebuilds_tables, table_rebuild_refusal, has_extensions, manages_row_security,
+        rebuilds_tables, table_rebuild_refusals, has_extensions, manages_row_security,
         puts_checks_back_unvalidated, has_cross_database_dependencies, names_relations_in_literals,
         filter_binds_expression, engine_effects, expression_reads, symbolic_effects,
         symbolic_facts, creates_public_executable_routines, validate_role, validate_partition,

@@ -202,14 +202,13 @@ impl Dialect for Sqlite {
         crate::emit::table_rebuild::heads(changes)
     }
 
-    fn table_rebuild_refusal(
+    fn table_rebuild_refusals(
         &self,
         base: &pbps_model::Schema,
-        from: &TableName,
         declared: &pbps_model::Schema,
-        to: &TableName,
-    ) -> Option<String> {
-        crate::rebuild::foreign_key_refusal(base, from, declared, to)
+        asked: &[(&TableName, &TableName)],
+    ) -> Vec<Option<String>> {
+        crate::rebuild::foreign_key_refusals(base, declared, asked)
     }
 
     fn validate_table(&self, name: &TableName, table: &Table) -> Vec<DialectError> {

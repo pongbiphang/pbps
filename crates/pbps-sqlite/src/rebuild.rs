@@ -18,14 +18,16 @@
 //! found. The proof, comparing what the rebuild would write with the stored
 //! text, belongs with the code that writes it.
 
-use std::collections::{BTreeMap, HashMap};
+use std::cell::OnceCell;
+use std::collections::{BTreeMap, HashMap, HashSet};
 
 use pbps_db::DbError;
 use pbps_db::sqlite::{Connection, Value};
 use pbps_dialect::{NewKey, RebuildCheck, RebuildSequence};
 use pbps_model::escape::Escaped;
 use pbps_model::{
-    ColumnName, ForeignKey, ReferentialAction, StoredKey, StoredLayout, Table, TableName,
+    ColumnName, ForeignKey, ObjectLocalName, ReferentialAction, StoredKey, StoredLayout, Table,
+    TableName,
 };
 
 use crate::catalog::facts::Facts;
@@ -121,15 +123,24 @@ pub fn unrestatable(c: &Connection, table: &str) -> Result<Option<Vec<Unrestatab
     let raw = read_raw(c)?;
     let assembled = assemble_with_left_out(&raw);
     let stored = raw.tables.iter().find(|t| ident::same(&t.name, table));
-    unrestatable_in(c, &raw, &assembled, stored, table)
+    unrestatable_in(
+        c,
+        &raw,
+        &assembled,
+        assembled.left_out.iter(),
+        stored,
+        table,
+    )
 }
 
 /// [`unrestatable`] from a catalog that is already read, `stored` being the
-/// table it holds under that name.
-fn unrestatable_in(
+/// table it holds under that name and `left_out` what the model does not hold,
+/// of this table at least.
+fn unrestatable_in<'a>(
     c: &Connection,
     raw: &RawCatalog,
     assembled: &Assembled,
+    left_out: impl Iterator<Item = &'a (String, Unrestatable)>,
     stored: Option<&RawTable>,
     table: &str,
 ) -> Result<Option<Vec<Unrestatable>>, DbError> {
@@ -151,9 +162,7 @@ fn unrestatable_in(
         marked(name, &text, &mut found);
     }
     found.extend(
-        assembled
-            .left_out
-            .iter()
+        left_out
             .filter(|(of, _)| ident::same(of, name))
             .map(|(_, lost)| lost.clone()),
     );
@@ -229,6 +238,18 @@ pub struct Snapshot {
     tables: HashMap<String, usize>,
     /// The same, to how many tables were made before it.
     ages: HashMap<String, u64>,
+    /// The same, to the places in `assembled.left_out` of what the model does
+    /// not hold of the table.
+    left_out: HashMap<String, Vec<usize>>,
+    /// The same, to the places in `raw.triggers` of the triggers on the table
+    /// that a rebuild would find.
+    triggers: HashMap<String, Vec<usize>>,
+    /// The first foreign key of the database that names each table, by the
+    /// folded name: the table that has it and its column. Read when first asked.
+    named: OnceCell<HashMap<String, (String, String)>>,
+    /// The names `sqlite_stat1` holds rows under, as written. Read when first
+    /// asked: it has no index to ask one name of.
+    statistics: OnceCell<HashSet<String>>,
 }
 
 impl Snapshot {
@@ -250,12 +271,33 @@ impl Snapshot {
             .zip(0..)
             .map(|(row, age)| Ok((row.text(0)?.to_ascii_lowercase(), age)))
             .collect::<Result<_, DbError>>()?;
+        let left_out = places(assembled.left_out.iter().map(|(of, _)| of.as_str()));
+        let triggers = places(raw.triggers.iter().map(|trigger| trigger.table.as_str()));
         Ok(Self {
             raw,
             assembled,
             tables,
             ages,
+            left_out,
+            triggers,
+            named: OnceCell::new(),
+            statistics: OnceCell::new(),
         })
+    }
+
+    /// Forgets the triggers the plan drops: each is gone before a rebuild's
+    /// statements run, as the precheck finds it.
+    pub fn without_triggers(mut self, dropped: &[&str]) -> Self {
+        let dropped: HashSet<String> = dropped.iter().map(|n| n.to_ascii_lowercase()).collect();
+        for on in self.triggers.values_mut() {
+            on.retain(|at| {
+                self.raw
+                    .triggers
+                    .get(*at)
+                    .is_some_and(|t| !dropped.contains(&t.name.to_ascii_lowercase()))
+            });
+        }
+        self
     }
 
     fn stored(&self, table: &str) -> Option<&RawTable> {
@@ -283,9 +325,26 @@ impl Snapshot {
         })?;
         Ok(Some(RebuildBaseline {
             layout,
-            statistics: has_statistics(c, runs_as)?,
+            statistics: self.statistics(c)?.contains(runs_as),
             age: *age,
         }))
+    }
+
+    fn statistics(&self, c: &Connection) -> Result<&HashSet<String>, DbError> {
+        if let Some(read) = self.statistics.get() {
+            return Ok(read);
+        }
+        let mut read = HashSet::new();
+        if !pragma::table(c, "sqlite_stat1")?.is_empty() {
+            let rows = c.query(
+                "SELECT DISTINCT tbl FROM main.sqlite_stat1 WHERE typeof(tbl) = 'text'",
+                &[],
+            )?;
+            for row in &rows {
+                read.insert(row.text(0)?.to_owned());
+            }
+        }
+        Ok(self.statistics.get_or_init(|| read))
     }
 
     /// What stops a table being rebuilt, asked when the plan is made, with the
@@ -293,8 +352,9 @@ impl Snapshot {
     /// asks again: it is the same functions [`precheck`] asks, and one more, the
     /// foreign keys of the database that name the table. A table the database
     /// does not hold or holds in a way no rebuild writes back, an index no
-    /// declaration holds, a trigger the plan does not drop first, a foreign key
-    /// that names it, and more rows than `max_rows`.
+    /// declaration holds, a trigger the plan does not drop first
+    /// ([`Snapshot::without_triggers`]), a foreign key that names it, and more
+    /// rows than `max_rows`.
     ///
     /// The words are the precheck's, without its prefix.
     pub fn refusal_to_plan(
@@ -303,11 +363,16 @@ impl Snapshot {
         table: &TableName,
         layout: &StoredLayout,
         max_rows: u64,
-        dropped: &[&str],
     ) -> Result<Option<String>, DbError> {
         let name = &table.name;
         let stored = self.stored(name);
-        let Some(lost) = unrestatable_in(c, &self.raw, &self.assembled, stored, name)? else {
+        let held = self.left_out.get(&name.to_ascii_lowercase());
+        let left_out = held
+            .into_iter()
+            .flatten()
+            .filter_map(|at| self.assembled.left_out.get(*at));
+        let Some(lost) = unrestatable_in(c, &self.raw, &self.assembled, left_out, stored, name)?
+        else {
             return Ok(Some("the database has no such table".to_owned()));
         };
         if let Some(why) = lost_in_text(&lost) {
@@ -316,13 +381,12 @@ impl Snapshot {
         if let Some(why) = undeclared_index(c, name, layout)? {
             return Ok(Some(why));
         }
-        // A trigger the plan drops is gone before the rebuild's statements
-        // run, as the precheck finds it.
         let held = self
-            .raw
             .triggers
-            .iter()
-            .filter(|trigger| !dropped.iter().any(|name| ident::same(name, &trigger.name)));
+            .get(&name.to_ascii_lowercase())
+            .into_iter()
+            .flatten()
+            .filter_map(|at| self.raw.triggers.get(*at));
         if let Some(why) = trigger_on(
             held.map(|trigger| (trigger.name.as_str(), trigger.table.as_str())),
             name,
@@ -337,33 +401,60 @@ impl Snapshot {
 
     /// A foreign key of the database that names `table`, whatever the model
     /// holds of it: the reader leaves a `DEFERRABLE` one out, and the check of
-    /// the declarations ([`foreign_key_refusal`]) cannot see it. Read from the
+    /// the declarations ([`foreign_key_refusals`]) cannot see it. Read from the
     /// database, so a key that cannot be read is an error, never no key.
     fn named_by_a_key(&self, c: &Connection, table: &str) -> Result<Option<String>, DbError> {
-        let refusal = |child: &str, column: &str| {
-            format!(
-                "the table `{}` has a foreign key to it, on its column `{}`, and a rebuild of a \
-                 table a foreign key names is not built yet",
-                Escaped(child),
-                Escaped(column)
-            )
+        let named = match self.named.get() {
+            Some(read) => read,
+            None => {
+                let read = self.keys_named(c)?;
+                self.named.get_or_init(|| read)
+            }
         };
+        Ok(named
+            .get(&table.to_ascii_lowercase())
+            .map(|(child, column)| {
+                format!(
+                    "the table `{}` has a foreign key to it, on its column `{}`, and a rebuild of \
+                     a table a foreign key names is not built yet",
+                    Escaped(child),
+                    Escaped(column)
+                )
+            }))
+    }
+
+    /// For each table a foreign key of the database names, the first such key.
+    fn keys_named(&self, c: &Connection) -> Result<HashMap<String, (String, String)>, DbError> {
+        let mut named = HashMap::new();
         for child in &self.raw.tables {
-            let mut keys = child.facts.foreign.iter();
-            if let Some(key) = keys.find(|key| ident::same(&key.table, table)) {
-                return Ok(Some(refusal(&child.name, &key.from)));
+            for key in &child.facts.foreign {
+                named
+                    .entry(key.table.to_ascii_lowercase())
+                    .or_insert_with(|| (child.name.clone(), key.from.clone()));
             }
         }
         // Tables under a name the reader does not read hold keys all the same.
         for child in &self.raw.intermediates {
             for key in pragma::foreign_keys(c, child)? {
-                if ident::same(key.text(foreign_key_list::TABLE)?, table) {
-                    return Ok(Some(refusal(child, key.text(foreign_key_list::FROM)?)));
-                }
+                let table = key.text(foreign_key_list::TABLE)?.to_ascii_lowercase();
+                let from = key.text(foreign_key_list::FROM)?.to_owned();
+                named.entry(table).or_insert_with(|| (child.clone(), from));
             }
         }
-        Ok(None)
+        Ok(named)
     }
+}
+
+/// Where each table's entries stand in a list of the catalog, by its folded name.
+fn places<'a>(tables: impl Iterator<Item = &'a str>) -> HashMap<String, Vec<usize>> {
+    let mut places: HashMap<String, Vec<usize>> = HashMap::new();
+    for (at, table) in tables.enumerate() {
+        places
+            .entry(table.to_ascii_lowercase())
+            .or_default()
+            .push(at);
+    }
+    places
 }
 
 /// The table's name as stored, and the order of the parts the reader holds.
@@ -480,59 +571,81 @@ fn moved(planned: &StoredLayout, held: &StoredLayout) -> Option<String> {
     ))
 }
 
-/// Why a table with a foreign key to or from it is not rebuilt yet, from the
-/// two schemas alone: `from` in `base` is `to` in `declared`.
+/// Why each table with a foreign key to or from it is not rebuilt yet, from the
+/// two schemas alone: each pair of `asked` is a table of `base` and the same one
+/// of `declared`. Each schema is read once, however many tables are asked.
 ///
 /// What a key in or out brings (the order of two keys to one parent, the key
 /// that moves with a parent's, a child's checks: DEC-2950.27, DEC-3291.3) is the
 /// next part of item 8 of #2950. Until then the plan refuses by name, and a
 /// table with no key either way is rebuilt.
-pub fn foreign_key_refusal(
+pub fn foreign_key_refusals(
     base: &pbps_model::Schema,
-    from: &pbps_model::TableName,
     declared: &pbps_model::Schema,
-    to: &pbps_model::TableName,
-) -> Option<String> {
-    // One comparison for both sides: to SQLite two names are one table whatever
-    // their case, and a map keyed by `TableName` does not know that, so the
-    // table's own keys are found by the same scan that finds the keys to it.
-    let same = |a: &pbps_model::TableName, b: &pbps_model::TableName| {
-        ident::same(&a.schema, &b.schema) && ident::same(&a.name, &b.name)
-    };
-    for (schema, table) in [(base, from), (declared, to)] {
-        let mut into = None;
+    asked: &[(&TableName, &TableName)],
+) -> Vec<Option<String>> {
+    let base = Referencing::of(base);
+    let declared = Referencing::of(declared);
+    asked
+        .iter()
+        .map(|(from, to)| base.refusal(from).or_else(|| declared.refusal(to)))
+        .collect()
+}
+
+/// A table's two names, ASCII case folded: to SQLite two names are one table
+/// whatever their case, and a map keyed by `TableName` does not know that.
+fn folded(table: &TableName) -> (String, String) {
+    (
+        table.schema.to_ascii_lowercase(),
+        table.name.to_ascii_lowercase(),
+    )
+}
+
+/// What one schema's foreign keys say of each table, the first of each in the
+/// schema's order.
+struct Referencing<'s> {
+    /// A table's first key of its own, and the table it references.
+    own: HashMap<(String, String), (&'s ObjectLocalName, &'s TableName)>,
+    /// The first key that references a table, and the table that has it.
+    into: HashMap<(String, String), (&'s TableName, &'s ObjectLocalName)>,
+}
+
+impl<'s> Referencing<'s> {
+    fn of(schema: &'s pbps_model::Schema) -> Self {
+        let mut own = HashMap::new();
+        let mut into = HashMap::new();
         for (owner, held) in &schema.tables {
-            if same(owner, table)
-                && let Some((name, key)) = held.foreign_keys.iter().next()
-            {
-                return Some(format!(
-                    "the table has the foreign key `{}` to `{}`, and a rebuild of a table with a \
-                     foreign key is not built yet",
-                    name.shown(),
-                    key.references_table.shown()
-                ));
-            }
-            if into.is_none()
-                && let Some((name, _)) = held
-                    .foreign_keys
-                    .iter()
-                    .find(|(_, key)| same(&key.references_table, table))
-            {
-                into = Some(format!(
-                    "the table `{}` has the foreign key `{}` to it, and a rebuild of a table a \
-                     foreign key names is not built yet",
-                    owner.shown(),
-                    name.shown()
-                ));
+            for (name, key) in &held.foreign_keys {
+                own.entry(folded(owner))
+                    .or_insert((name, &key.references_table));
+                into.entry(folded(&key.references_table))
+                    .or_insert((owner, name));
             }
         }
-        // The table's own keys are named first, as the table is asked about
-        // what it holds before what holds it.
-        if into.is_some() {
-            return into;
-        }
+        Self { own, into }
     }
-    None
+
+    /// The table's own keys are named first, as the table is asked about what it
+    /// holds before what holds it.
+    fn refusal(&self, table: &TableName) -> Option<String> {
+        let table = folded(table);
+        if let Some((name, references)) = self.own.get(&table) {
+            return Some(format!(
+                "the table has the foreign key `{}` to `{}`, and a rebuild of a table with a \
+                 foreign key is not built yet",
+                name.shown(),
+                references.shown()
+            ));
+        }
+        self.into.get(&table).map(|(owner, name)| {
+            format!(
+                "the table `{}` has the foreign key `{}` to it, and a rebuild of a table a \
+                 foreign key names is not built yet",
+                owner.shown(),
+                name.shown()
+            )
+        })
+    }
 }
 
 /// Why the rebuild cannot write back what the table's own text holds, or `None`

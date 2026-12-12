@@ -68,7 +68,15 @@ fn refuse_rebuilds(
             ..
         }) = &planned.change
         {
-            rebuilds.push((uid, name, layout, *max_rows));
+            // The planning read is of the table as it stands, under its old
+            // name.
+            let from = frame.base.ids.tables.get(uid).with_context(|| {
+                format!(
+                    "the rebuild of `{}`: the recorded state has no such table",
+                    name.shown()
+                )
+            })?;
+            rebuilds.push((from, name, layout, *max_rows));
         } else if let Change::Module(ModuleChange::DropModule {
             id: pbps_model::ModuleId::Trigger { name, .. },
             ..
@@ -80,23 +88,22 @@ fn refuse_rebuilds(
     if rebuilds.is_empty() {
         return Ok(());
     }
-    let snapshot = pbps_sqlite::rebuild::Snapshot::read(c)?;
-    for (uid, name, layout, max_rows) in rebuilds {
-        // The planning read is of the table as it stands, under its old name.
-        let from = frame.base.ids.tables.get(uid).with_context(|| {
-            format!(
-                "the rebuild of `{}`: the recorded state has no such table",
-                name.shown()
-            )
-        })?;
-        let why = match dialect.table_rebuild_refusal(
-            frame.base.schema,
-            from,
-            frame.declared.schema,
-            name,
-        ) {
+    let asked: Vec<_> = rebuilds
+        .iter()
+        .map(|(from, name, ..)| (*from, *name))
+        .collect();
+    let mut keys = dialect
+        .table_rebuild_refusals(frame.base.schema, frame.declared.schema, &asked)
+        .into_iter();
+    let snapshot = pbps_sqlite::rebuild::Snapshot::read(c)?.without_triggers(&dropped_triggers);
+    for (from, name, layout, max_rows) in rebuilds {
+        // A table with no answer is not one that nothing stops.
+        let key = keys
+            .next()
+            .context("the foreign keys of a rebuilt table were not judged")?;
+        let why = match key {
             Some(why) => Some(why),
-            None => snapshot.refusal_to_plan(c, from, layout, max_rows, &dropped_triggers)?,
+            None => snapshot.refusal_to_plan(c, from, layout, max_rows)?,
         };
         if let Some(why) = why {
             anyhow::bail!(

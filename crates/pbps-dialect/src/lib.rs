@@ -3840,18 +3840,19 @@ pub trait Dialect {
         vec![None; changes.len()]
     }
 
-    /// Why a table that needs a rebuild cannot have one yet, judged from the two
-    /// schemas alone: `from` in `base` is `to` in `declared`. `None`, the
-    /// default, where nothing stops it. The differ refuses the plan with the
-    /// answer instead of planning what the engine could not carry out.
-    fn table_rebuild_refusal(
+    /// Why each table that needs a rebuild cannot have one yet, judged from the
+    /// two schemas alone: each pair of `asked` is a table of `base` and the same
+    /// one of `declared`. `None`, the default, where nothing stops it. One
+    /// answer for each pair, asked together so that each schema is read once.
+    /// The plan is refused with the answer instead of planning what the engine
+    /// could not carry out.
+    fn table_rebuild_refusals(
         &self,
         _base: &pbps_model::Schema,
-        _from: &TableName,
         _declared: &pbps_model::Schema,
-        _to: &TableName,
-    ) -> Option<String> {
-        None
+        asked: &[(&TableName, &TableName)],
+    ) -> Vec<Option<String>> {
+        vec![None; asked.len()]
     }
 
     /// Whether this engine has installable extension packages that a
@@ -6878,7 +6879,7 @@ mod tests {
             bare_name_rank, rebound_modules, schema_bound_teardown, stale_names,
             ungates_a_restated_trigger, manages_roles, changes_numbering,
             refuses_dropping_last_column, rebuilds_modules, alters_modules_in_place,
-            rebuilds_tables, needs_table_rebuild, rebuild_performs, rebuild_heads, table_rebuild_refusal,
+            rebuilds_tables, needs_table_rebuild, rebuild_performs, rebuild_heads, table_rebuild_refusals,
             has_extensions, manages_row_security, puts_checks_back_unvalidated,
             has_cross_database_dependencies, names_relations_in_literals, filter_binds_expression,
             compares_names_exactly, engine_effects, expression_reads, symbolic_effects,
@@ -8208,7 +8209,7 @@ impl Dialect for DescribingDialect {
         rebound_modules, schema_bound_teardown, stale_names, ungates_a_restated_trigger,
         manages_roles, changes_numbering, refuses_dropping_last_column, rebuilds_modules,
         alters_modules_in_place, rebuilds_tables, needs_table_rebuild, rebuild_performs, rebuild_heads,
-        table_rebuild_refusal, has_extensions, manages_row_security, puts_checks_back_unvalidated,
+        table_rebuild_refusals, has_extensions, manages_row_security, puts_checks_back_unvalidated,
         has_cross_database_dependencies, names_relations_in_literals, filter_binds_expression,
         compares_names_exactly, engine_effects, expression_reads, symbolic_effects, symbolic_facts,
         creates_public_executable_routines, validate_role, validate_partition, intermediate_types,

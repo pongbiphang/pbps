@@ -3422,7 +3422,7 @@ helpers, what stops a table being rebuilt: a table that is not there, what the
 table's own text holds that no rebuild writes back, an index no declaration
 holds, a trigger on the table, and more rows than the cap (DEC-2950.30). A table
 with a foreign key to or from it is refused by name for now
-(`Dialect::table_rebuild_refusal`, from the two schemas alone), because the order
+(`Dialect::table_rebuild_refusals`, from the two schemas alone), because the order
 of keys across tables is the next part of the same item. A plan listing asks the
 dialect (`Dialect::rebuild_heads`) which changes a rebuild performs, to say
 that they write nothing of their own.
@@ -3502,7 +3502,7 @@ emitter refuses it too.
 
 **DEC-2950.34. A plan refuses the rebuilds it cannot carry out, after the diff (#2950, #3476).**
 In the planning transaction, for the tables the plan really rebuilds: a foreign
-key in or out by the two schemas (`Dialect::table_rebuild_refusal`), then, from
+key in or out by the two schemas (`Dialect::table_rebuild_refusals`), then, from
 one `rebuild::Snapshot` of the catalog for all of them, what the table holds
 that a rebuild would lose, a trigger the plan does not drop, a foreign key to it
 that the model leaves out (a `DEFERRABLE` one), and the row cap. A plan so reads

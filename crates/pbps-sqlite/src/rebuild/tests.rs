@@ -7,11 +7,21 @@ use pbps_model::{
 };
 
 use super::{
-    Object, Reason, Snapshot, Unrestatable, baseline, baselines, foreign_key_refusal, over_row_cap,
-    precheck, unrestatable,
+    Object, Reason, Snapshot, Unrestatable, baseline, baselines, foreign_key_refusals,
+    over_row_cap, precheck, unrestatable,
 };
 use crate::catalog::text::qualifies;
 use crate::tests::{Fresh, refusal};
+
+/// [`foreign_key_refusals`] of one table.
+fn foreign_key_refusal(
+    base: &pbps_model::Schema,
+    from: &TableName,
+    declared: &pbps_model::Schema,
+    to: &TableName,
+) -> Option<String> {
+    foreign_key_refusals(base, declared, &[(from, to)]).remove(0)
+}
 
 /// [`Snapshot::refusal_to_plan`] of a catalog read for this one question.
 fn refusal_to_plan(
@@ -20,7 +30,7 @@ fn refusal_to_plan(
     layout: &StoredLayout,
     max_rows: u64,
 ) -> Result<Option<String>, pbps_db::DbError> {
-    Snapshot::read(c)?.refusal_to_plan(c, table, layout, max_rows, &[])
+    Snapshot::read(c)?.refusal_to_plan(c, table, layout, max_rows)
 }
 
 fn database(sql: &str) -> Fresh {
@@ -1553,7 +1563,7 @@ fn a_key_to_the_table_that_the_model_does_not_hold_refuses_its_rebuild() {
             .layout
     };
     let why = snapshot
-        .refusal_to_plan(c, &name("t"), &layout("t"), 10, &[])
+        .refusal_to_plan(c, &name("t"), &layout("t"), 10)
         .expect("reads")
         .expect("a key names it");
     assert!(
@@ -1562,7 +1572,7 @@ fn a_key_to_the_table_that_the_model_does_not_hold_refuses_its_rebuild() {
     );
     assert_eq!(
         snapshot
-            .refusal_to_plan(c, &name("free"), &layout("free"), 10, &[])
+            .refusal_to_plan(c, &name("free"), &layout("free"), 10)
             .expect("reads"),
         None
     );
@@ -1599,6 +1609,55 @@ fn a_catalog_that_cannot_be_read_is_an_error_when_planning() {
     assert!(Snapshot::read(db.connection()).is_err());
 }
 
+/// One reading answers each table with what is its own, found under its name in
+/// any case: its statistics, a trigger unless the plan drops it, and a key that
+/// names it. Negative: nothing of a neighbour's is answered for a free table.
+#[test]
+fn one_reading_answers_each_table_with_what_is_its_own() {
+    let mut db = database(
+        "CREATE TABLE Triggered(x); CREATE TABLE named(k integer PRIMARY KEY); \
+         CREATE TABLE counted(x); CREATE TABLE free(x); \
+         CREATE TABLE child(p integer REFERENCES NAMED(k) DEFERRABLE INITIALLY DEFERRED); \
+         CREATE TRIGGER Kept AFTER INSERT ON TRIGGERED BEGIN SELECT 1; END; \
+         CREATE INDEX counted_x ON counted(x); INSERT INTO counted VALUES (1); ANALYZE counted",
+    );
+    let c = db.connection();
+    let tables = ["triggered", "named", "counted", "free"];
+    let why = |snapshot: &Snapshot, c: &Connection, table: &str| {
+        let layout = snapshot
+            .baseline(c, table, table)
+            .expect("reads")
+            .expect("there")
+            .layout;
+        snapshot
+            .refusal_to_plan(c, &name(table), &layout, 10)
+            .expect("reads")
+    };
+    let snapshot = Snapshot::read(c).expect("reads");
+    let statistics = tables.map(|table| {
+        snapshot
+            .baseline(c, table, table)
+            .expect("reads")
+            .expect("there")
+            .statistics
+    });
+    assert_eq!(statistics, [false, false, true, false]);
+    let held = tables.map(|table| why(&snapshot, c, table));
+    assert!(
+        held[0].as_ref().is_some_and(|w| w.contains("`Kept`")),
+        "{held:?}"
+    );
+    assert!(
+        held[1].as_ref().is_some_and(|w| w.contains("`child`")),
+        "{held:?}"
+    );
+    assert_eq!(held[3], None, "{held:?}");
+
+    let dropped = snapshot.without_triggers(&["KEPT"]);
+    assert_eq!(why(&dropped, c, "triggered"), None);
+    assert!(why(&dropped, c, "named").is_some(), "only the trigger went");
+}
+
 /// Every question a plan asks of its candidates is answered from the one
 /// reading: what appears after it is not seen, and the answers for many tables
 /// are the answers for each alone.
@@ -1613,7 +1672,7 @@ fn several_tables_are_answered_from_one_reading_of_the_catalog() {
     let asked = |snapshot: &Snapshot, c: &Connection, table: &str| {
         let found = snapshot.baseline(c, table, table).expect("reads");
         let why = snapshot
-            .refusal_to_plan(c, &name(table), &StoredLayout::default(), 10, &[])
+            .refusal_to_plan(c, &name(table), &StoredLayout::default(), 10)
             .expect("reads");
         (found, why)
     };
