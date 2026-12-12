@@ -5701,24 +5701,6 @@ fn cmd_plan(
         dialect(project),
     )?;
     pbps_cli::with_plan_dialect!(dialect, |dialect| {
-        // Dependencies live outside Schema, so the differ cannot reject their
-        // dialect or types before this preview writes identities and artifacts.
-        let mut problems = dependencies::problems(&loaded.dependencies, dialect.as_ref());
-        problems.extend(revalidate_skip_problems(&loaded.hints, dialect.as_ref()));
-        if !problems.is_empty() {
-            let report = output::Report::plain(
-                "plan",
-                problems
-                    .into_iter()
-                    .map(|(id, problem)| output::Finding::error(id, problem))
-                    .collect(),
-            );
-            if json {
-                return report.emit_json();
-            }
-            eprint!("{}", output::human(&report.findings));
-            return report.outcome();
-        }
         // The declarations were loaded before the dialect was known, so the
         // routine-identity pass `load` runs comes here instead — on this side now,
         // and on the baseline inside `baseline::load`. Skipped on either side, a
@@ -5750,6 +5732,26 @@ fn cmd_plan(
                 }
             }
             bail!("the declarations have {} problem(s)", collisions.len());
+        }
+        // Dependencies live outside Schema, so the differ cannot reject their
+        // dialect or types before this preview writes identities and artifacts.
+        // Asked after the routine-identity pass, as `validate` asks them, so a
+        // routine is named in the dialect's spelling here too (#3397).
+        let mut problems = dependencies::problems(&loaded.dependencies, dialect.as_ref());
+        problems.extend(revalidate_skip_problems(&loaded.hints, dialect.as_ref()));
+        if !problems.is_empty() {
+            let report = output::Report::plain(
+                "plan",
+                problems
+                    .into_iter()
+                    .map(|(id, problem)| output::Finding::error(id, problem))
+                    .collect(),
+            );
+            if json {
+                return report.emit_json();
+            }
+            eprint!("{}", output::human(&report.findings));
+            return report.outcome();
         }
 
         let mut findings: Vec<output::Finding> = Vec::new();

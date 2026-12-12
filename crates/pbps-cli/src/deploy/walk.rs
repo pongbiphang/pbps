@@ -670,7 +670,7 @@ impl<'f> Walk<'f> {
                         "{}, which a later change frees: `{}` {}",
                         t.line,
                         pbps_model::escape::Escaped(&change.subject()),
-                        crate::report::describe(change)
+                        crate::report::describe_planned(&changes[at])
                     )
                 }
                 _ => t.line.clone(),

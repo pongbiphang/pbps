@@ -1934,6 +1934,10 @@ fn changed_parts(before: &pbps_model::SearchObject, after: &pbps_model::SearchOb
     format!("{word}: {}", parts.join(", "))
 }
 
+/// A bare change as a validated step, for the tests of its wording. Outside
+/// them every caller describes a planned step, whose strategy decides what a
+/// put-back check reads (#3397), so this cannot be called by mistake there.
+#[cfg(test)]
 pub fn describe(c: &Change) -> String {
     describe_step(c, pbps_model::Revalidate::Rows)
 }

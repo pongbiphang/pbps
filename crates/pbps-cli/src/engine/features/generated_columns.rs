@@ -570,7 +570,7 @@ fn order_after_releases<S: Clone>(
                             format!(
                                 "`{}` {}",
                                 pbps_model::escape::Escaped(&change.subject()),
-                                crate::report::describe(change)
+                                crate::report::describe_planned(&changes.changes[h])
                             )
                         })
                         .collect();

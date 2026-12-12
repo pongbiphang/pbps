@@ -273,7 +273,7 @@ pub(crate) fn order_column_renames<S: Clone>(
             Err(pbps_diff::order::Refusal::Cycle { waiting, .. }) => {
                 let waiting: Vec<String> = waiting
                     .iter()
-                    .map(|&r| crate::report::describe(&cs.changes[renames[r].0].change))
+                    .map(|&r| crate::report::describe_planned(&cs.changes[renames[r].0]))
                     .collect();
                 anyhow::bail!(
                     "`{label}` reads names these column renames of `{table}` use as one, under \
