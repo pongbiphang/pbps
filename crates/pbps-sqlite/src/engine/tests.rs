@@ -9,9 +9,7 @@ use std::future::Future;
 
 use futures_util::FutureExt;
 use pbps_db::catalog::RowsError;
-use pbps_db::doctor::{
-    Ask, Capabilities, DataTables, DeclaredKeys, GrantTargets, ReferencedColumns, RunwayAsk,
-};
+use pbps_db::doctor::{Capabilities, RunwayAsk};
 use pbps_db::engine::{Engine, Read};
 use pbps_db::{Conn, DbError, Driver, LedgerError};
 use pbps_model::{IdsFile, RowScope, Schema, StateKind, StateSnapshot, TableName};
@@ -246,7 +244,7 @@ fn an_engine_without_partitions_reports_none_and_does_not_say_unknown() {
 }
 
 #[test]
-fn capabilities_and_permissions_answer_through_the_engine_trait() {
+fn capabilities_schemas_and_account_answer_through_the_engine_trait() {
     let fresh = Fresh::file();
     let mut conn = connect(&fresh);
     let version = now(ENGINE.server_version(&mut conn)).expect("version");
@@ -259,27 +257,12 @@ fn capabilities_and_permissions_answer_through_the_engine_trait() {
             supports_create_or_alter: None,
         }
     );
-    let referenced_columns = ReferencedColumns::new();
-    let granted = GrantTargets::default();
-    let data = DataTables::new();
-    let declared_keys = DeclaredKeys::new();
-    let ask = Ask {
-        managed_schemas: &[],
-        managed_tables: &[],
-        referenced: &[],
-        referenced_columns: &referenced_columns,
-        granted: &granted,
-        data: &data,
-        declared_keys: &declared_keys,
-    };
-    let held = now(ENGINE.permissions(&mut conn, &IdsFile::default(), &ask)).expect("permissions");
-    assert!(held.gaps.is_empty(), "{held:?}");
-    assert!(held.advised.is_empty(), "{held:?}");
-    assert!(held.absent_schemas.is_empty(), "{held:?}");
-    // Negative: the engine's answer is the file's, not an empty default. A
-    // connection that cannot write reports the gap.
-    now(conn.execute("PRAGMA query_only = ON")).expect("query_only");
-    let held = now(ENGINE.permissions(&mut conn, &IdsFile::default(), &ask)).expect("permissions");
-    assert_eq!(held.gaps.len(), 1, "{held:?}");
-    assert_eq!(held.gaps[0].permission, "WRITE");
+    // A file has the one schema `main`, which the loader holds declarations
+    // to, so none is absent; and it has no accounts to show.
+    assert!(
+        now(ENGINE.absent_schemas(&mut conn, &["main".to_owned()]))
+            .expect("schemas")
+            .is_empty()
+    );
+    assert_eq!(now(ENGINE.account(&mut conn)).expect("account"), None);
 }

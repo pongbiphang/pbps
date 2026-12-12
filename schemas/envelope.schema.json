@@ -2756,7 +2756,7 @@
           "type": "string"
         },
         "state": {
-          "description": "`ready`, `mid-deployment`, `uninitialized`, `locked`, `lock-unknown`,\n`unreachable`, `unreadable` (connected, but the ledger could not be\nread) or `unconfigured`.",
+          "description": "`ready`, `mid-deployment`, `uninitialized`, `locked`, `lock-unknown`,\n`unreachable`, `unreadable` (connected, but the ledger could not be\nread), `catalog-unreadable` (the ledger read, but the database's\nschemas did not) or `unconfigured`.",
           "type": "string"
         },
         "server_version": {
@@ -2766,6 +2766,13 @@
           ]
         },
         "edition": {
+          "type": [
+            "string",
+            "null"
+          ]
+        },
+        "account": {
+          "description": "The account the connection runs as, shown and not checked (DEC-3443.1).\nAbsent where the engine has no accounts, or the question failed.",
           "type": [
             "string",
             "null"
@@ -2802,19 +2809,8 @@
             "null"
           ]
         },
-        "missing_permissions": {
-          "description": "The permissions pbps needs and this account does not hold.",
-          "type": "array",
-          "items": {
-            "type": "string"
-          }
-        },
-        "permissions_unknown": {
-          "description": "Set when the permission query itself failed, so an empty\n`missing_permissions` means \"not determined\" rather than \"none\".\n\n`default` beside `skip_serializing_if`, on a type that is only ever\nserialized: it is what tells `schemars` the field is optional. Without\nit the published schema *required* a field the good news omits, so the\nenvelope a healthy `doctor` prints failed its own contract\n(DECISIONS 223).",
-          "type": "boolean"
-        },
         "absent_schemas": {
-          "description": "Declared schemas this database does not have.\n\nA readiness problem rather than a permission one: nothing in the tool\nemits `CREATE SCHEMA`, so a plan declaring `app.customer` against a\ndatabase with no `app` fails on its first statement.\n\n`default` for the reason above.",
+          "description": "Declared schemas this database does not have.\n\nNothing in the tool emits `CREATE SCHEMA`, so a plan declaring\n`app.customer` against a database with no `app` fails on its first\nstatement. Empty also where the question failed, which `state` and an\n`environment.unreadable` finding then say.\n\n`default` beside `skip_serializing_if`, on a type that is only ever\nserialized: it is what tells `schemars` the field is optional. Without\nit the published schema *required* a field the good news omits, so the\nenvelope a healthy `doctor` prints failed its own contract\n(DECISIONS 223).",
           "type": "array",
           "items": {
             "type": "string"
@@ -2836,8 +2832,7 @@
       },
       "required": [
         "environment",
-        "state",
-        "missing_permissions"
+        "state"
       ]
     },
     "Discovery": {

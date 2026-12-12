@@ -57,7 +57,7 @@ hard way, [STATUS.md](STATUS.md) for where the product currently stands,
 | [data/row-writes](decisions/data/row-writes.md) | How a row insert, update or delete is guarded and held to what the plan recorded. |
 | [data/pre-delete](decisions/data/pre-delete.md) | Counting the rows a delete would orphan or cascade into, before it runs. |
 | [roles](decisions/roles.md) | Managed roles, what they are granted, and how permissions are compared and changed. |
-| [doctor](decisions/doctor.md) | Which permissions `doctor` asks for, and on which securables. |
+| [doctor](decisions/doctor.md) | What `doctor` reports and what it leaves to the engine. |
 | [policies](decisions/policies.md) | The policy rules, their settings and suppressions, and what a refusal writes. |
 | [cli](decisions/cli.md) | Exit codes, the findings envelope, published schemas, flags, and how messages address the operator. |
 | [pull](decisions/pull.md) | Reading a database into declarations: what is read, what is omitted, and how omissions are reported. |

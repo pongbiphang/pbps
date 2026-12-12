@@ -608,8 +608,7 @@ pub async fn rename_impact(
 
 /// Refuses by name a login that may not `SELECT` from a dependency function
 /// the functions' read asks (#1717, DEC-1717.1). `public` holds both in
-/// `master`, so this is a `DENY` there, which `doctor` reports as advice for
-/// the referencing one: only an apply that renames reads it. Without this the
+/// `master`, so this is a `DENY` there. Without this the
 /// read failed with the engine's Msg 229, which says what was denied and not
 /// why pbps asked or where the `DENY` lives. Asked of each function from this
 /// database, which sees a `DENY` in `master` to this login's user or to
@@ -641,6 +640,11 @@ async fn require_dependency_functions(conn: &mut Conn, functions: &[&str]) -> Re
     )))
 }
 
+/// The per-object dependency functions the catalog reads ask (DEC-1644.1),
+/// each a securable of its own in `master`.
+const DEPENDENCY_FUNCTIONS: [&str; 2] =
+    ["dm_sql_referenced_entities", "dm_sql_referencing_entities"];
+
 /// The dependency functions the functions' read asks for this target:
 /// [`DEPENDENCIES_TABLE`] asks only who refers to the object, and
 /// [`DEPENDENCIES_COLUMN`] also what each referrer reads. Checking both for a
@@ -648,7 +652,7 @@ async fn require_dependency_functions(conn: &mut Conn, functions: &[&str]) -> Re
 fn functions_read_for(target: &RenameTarget) -> &'static [&'static str] {
     match target {
         RenameTarget::Table(_) | RenameTarget::Module(_) => &["dm_sql_referencing_entities"],
-        RenameTarget::Column(_) => &crate::doctor::DEPENDENCY_FUNCTIONS,
+        RenameTarget::Column(_) => &DEPENDENCY_FUNCTIONS,
     }
 }
 
@@ -673,8 +677,8 @@ pub async fn rename_impact_reading(
     // the character a test reaches for first, and a test built on it passes
     // with this fix reverted.
     //
-    // `preflight` and `doctor` already pass the quoted form (the latter builds
-    // it server-side with `QUOTENAME`); this was the one place that did not.
+    // `preflight` already passes the quoted form; this was the one place that
+    // did not.
     //
     // `@P2` is deliberately *not* quoted: `COLUMNPROPERTY` takes a column name
     // as a plain string, not as a name to parse, and bracketing it there would

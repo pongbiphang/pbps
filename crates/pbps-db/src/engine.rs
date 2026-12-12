@@ -46,7 +46,7 @@ use pbps_dialect::Statement;
 use pbps_model::{IdsFile, ObservedRows, RowScope, Schema, StateSnapshot, TableName};
 
 use crate::catalog::{Pulled, RowsError};
-use crate::doctor::{Ask, Capabilities, LockReadGap, Permissions, RunwayAsk, RunwayReport};
+use crate::doctor::{Capabilities, RunwayAsk, RunwayReport};
 use crate::ledger::{StateRevision, StoredEntry};
 use crate::query::AssertionResult;
 use crate::resolver::{Candidate, Discovery};
@@ -326,16 +326,25 @@ pub trait Engine: Send + Sync {
         Box::pin(async move { Err(not_answered("the ledger diagnostics", self.name())) })
     }
 
-    /// What the connected account holds, with each gap's securable spelled the
-    /// way this engine's `GRANT` names it. Required knowledge; default: not
-    /// answered, never `Permissions::default()`.
-    fn permissions<'a>(
+    /// Which of `schemas` the connected database does not have, compared the
+    /// way the engine compares names. Required knowledge; default: not
+    /// answered, never an empty list that reads "none absent".
+    fn absent_schemas<'a>(
         &'a self,
         _conn: &'a mut Conn,
-        _project_ids: &'a IdsFile,
-        _ask: &'a Ask<'a>,
-    ) -> EngineFuture<'a, Result<Permissions, DbError>> {
-        Box::pin(async move { Err(not_answered("the account's permissions", self.name())) })
+        _schemas: &'a [String],
+    ) -> EngineFuture<'a, Result<Vec<String>, DbError>> {
+        Box::pin(async move { Err(not_answered("the database's schemas", self.name())) })
+    }
+
+    /// The account the connection runs as, for a report to show; nothing is
+    /// decided from it (DEC-3443.1). `None` for an engine with no accounts.
+    /// Default: not answered.
+    fn account<'a>(
+        &'a self,
+        _conn: &'a mut Conn,
+    ) -> EngineFuture<'a, Result<Option<String>, DbError>> {
+        Box::pin(async move { Err(not_answered("the connected account", self.name())) })
     }
 
     /// Whether each partitioned parent's partitions reach far enough past its
@@ -347,16 +356,6 @@ pub trait Engine: Send + Sync {
         _project_ids: &'a IdsFile,
     ) -> EngineFuture<'a, Result<RunwayReport, DbError>> {
         Box::pin(async move { Err(partition_runway_not_available(self.name())) })
-    }
-
-    /// Why a fresh session of the same identity could not read the lock, to
-    /// choose the remedy (#822). Default: unexplained, the observation that
-    /// never invents a grant.
-    fn lock_read_gap<'a>(
-        &'a self,
-        _conn: &'a mut Conn,
-    ) -> EngineFuture<'a, Result<LockReadGap, DbError>> {
-        Box::pin(async { Ok(LockReadGap::Unexplained) })
     }
 
     // -- Plan target assertions (provided) ---------------------------------
@@ -555,7 +554,8 @@ mod tests {
             "the server version",
             "the server capabilities",
             "the ledger diagnostics",
-            "the account's permissions",
+            "the database's schemas",
+            "the connected account",
         ] {
             let DbError::Refused(text) = not_answered(operation, "Stub") else {
                 panic!("{operation} must be refused when unanswered");

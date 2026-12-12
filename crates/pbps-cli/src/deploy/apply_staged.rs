@@ -543,21 +543,31 @@ pub(super) async fn apply_staged_under_lock<D: crate::engine::ApplySession>(
             // whatever `e` already carries (a `DbError::Driver`, most often)
             // as the source, so `crate::engine::ledger_safe_reason` can find
             // and redact just that frame later (DECISIONS 455).
-            let recovery = if !stmt.transactional && i == 0 && entry.snapshot.staged.is_none() {
-                "There is no staged checkpoint: the first non-transactional statement failed. \
-                 Fix the cause, then start this plan again with `pbps apply --staged` without `--resume`."
-            } else if is_scan_check(stmt, pbps_dialect::ScanCheckStep::Validate) && !checkpointed {
+            // What `--resume` needs is a checkpoint, not a statement that
+            // could not run in a transaction: a transactional first statement
+            // leaves none either (DECISIONS 463).
+            let recovery = if checkpointed {
+                "The ledger records everything that did complete. Fix the cause, then continue \
+                 with `pbps apply --staged --resume`."
+            } else if is_scan_check(stmt, pbps_dialect::ScanCheckStep::Validate) {
                 // The `ADD` before it took no checkpoint, and the failed
                 // `VALIDATE` took its check out again (#1638).
                 "There is no staged checkpoint: the attach's temporary CHECK did not validate. \
                  Fix the rows it names, then start this plan again with `pbps apply --staged` \
                  without `--resume`."
             } else {
-                "The ledger records everything that did complete. Fix the cause, then continue \
-                 with `pbps apply --staged --resume`."
+                "There is no staged checkpoint: the first statement failed. Fix the cause, then \
+                 start this plan again with `pbps apply --staged` without `--resume`."
             };
+            let code = e
+                .chain()
+                .find_map(|frame| frame.downcast_ref::<pbps_db::DbError>())
+                .and_then(pbps_db::DbError::server_error_code);
+            let code = crate::engine::server_code_to_name(conn.driver(), code)
+                .map(|code| format!(" (server code {code})"))
+                .unwrap_or_default();
             return Err(e.context(format!(
-                "the database rejected statement {} of {total}; earlier committed statements were not rolled back:\n{}\n\n\
+                "the database rejected statement {} of {total}; earlier committed statements were not rolled back{code}:\n{}\n\n\
                  {recovery}",
                 i + 1,
                 stmt.sql

@@ -266,10 +266,7 @@ fn select_timeline() -> String {
 /// issue #103 does not have.
 ///
 /// `state list` is a read and must never require ownership of the table to
-/// run (that is [`crate::doctor::Needed::LedgerCreation`]'s territory, and
-/// widening a read into a migration would collide with the gap tracked
-/// beside this change), so it cannot call [`ensure_tables`] to make the
-/// columns appear. An unmigrated ledger is a known shape instead — "absent,
+/// run, so it cannot call [`ensure_tables`] to make the columns appear. An unmigrated ledger is a known shape instead — "absent,
 /// empty and unreadable are three different things," and this is a fourth
 /// [`timeline`] already knows how to serve: every row on it is legacy, by
 /// construction, so [`timeline`] sends this query rather than
@@ -290,7 +287,7 @@ fn select_timeline_unmigrated() -> String {
 /// The most parameters one bound statement may carry on this engine.
 ///
 /// **Measured**, against the pinned image, not copied across from the other
-/// dialect's `pbps_mssql::doctor::MAX_PARAMETERS`: a different protocol, a
+/// dialect's `pbps_mssql::state::MAX_PARAMETERS`: a different protocol, a
 /// different ceiling. PostgreSQL's extended protocol writes the Bind
 /// message's parameter count as an `int16`, so 65,535 bound parameters are
 /// accepted and 65,536 are refused (the live test
@@ -298,7 +295,7 @@ fn select_timeline_unmigrated() -> String {
 /// — unlike SQL Server's `sp_executesql` wrapper, nothing here spends
 /// parameters of its own first, so this number is not adjusted down the way
 /// the other dialect's is.
-const MAX_PARAMETERS: usize = 65535;
+pub(crate) const MAX_PARAMETERS: usize = 65535;
 
 /// `state_json` for exactly the rows [`timeline`] could not answer from the
 /// projected columns. Never sent when there are none, so the common case
@@ -483,10 +480,9 @@ async fn ledger_present(conn: &mut Conn) -> Result<i64, DbError> {
 /// on their schema gets `42501: permission denied for schema public` from
 /// `CREATE TABLE IF NOT EXISTS public.__pbps_state` — the engine checks the
 /// schema privilege before it notices the relation is already there. That is
-/// exactly the least-privilege configuration SPEC §8.1 asks for and
-/// [`crate::doctor`] reports as ready, and every `record` and every `lock` runs
-/// this, so the whole deployment failed on a grant `doctor` had correctly said
-/// was spent.
+/// exactly the least-privilege configuration SPEC §8.1 asks for, and every
+/// `record` and every `lock` runs this, so the whole deployment failed on a
+/// grant that had been spent.
 ///
 /// One batch, which on this engine is one transaction: PostgreSQL's DDL is
 /// transactional, so the pair arrives whole or not at all. The other engine
@@ -1265,9 +1261,8 @@ fn migration_error(e: DbError, ownership_missing: bool) -> DbError {
     let guidance = if code.as_deref() == Some(INSUFFICIENT_PRIVILEGE) && ownership_missing {
         "This is a one-time migration that needs ownership of \
          public.__pbps_state -- PostgreSQL authorizes ALTER TABLE by ownership, \
-         not by a grantable privilege. Run `pbps doctor` with the same `--db` or \
-         `--env` target as the failed command and obtain the \
-         ownership right it reports before retrying."
+         not by a grantable privilege. Connect as the table's owner, or as a \
+         role that inherits its privileges, before retrying."
     } else {
         "The timeline-column migration failed. Investigate the original database \
          or connection error in the error chain before retrying."
@@ -1538,14 +1533,12 @@ mod tests {
                     original
                 );
                 assert_eq!(
-                    message
-                        .contains("with the same `--db` or `--env` target as the failed command"),
+                    message.contains("as a role that inherits its privileges"),
                     code == Some("42501") && ownership_missing
                 );
-                assert_eq!(
-                    message.contains("right it reports"),
-                    code == Some("42501") && ownership_missing
-                );
+                // It names the right and sends nobody to `doctor`, which
+                // checks none (DEC-3443.1).
+                assert!(!message.contains("pbps doctor"), "{message}");
                 assert_eq!(
                     message.contains("Investigate the original"),
                     code != Some("42501") || !ownership_missing

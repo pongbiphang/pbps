@@ -65,8 +65,8 @@ tokio      = { version = "1", features = ["net", "rt", "time", "process"] }
 tokio-util = { version = "0.7", features = ["compat"] }
 futures-util = { version = "0.3", default-features = false, features = ["std"] }
 
-# `fs` for every Unix user: pbps-db opens key files and checks SQLite file
-# access through `rustix::fs` and asks for no feature of its own, and
+# `fs` for every Unix user: pbps-db opens key files through `rustix::fs` and
+# asks for no feature of its own, and
 # pbps-cli's publication code relies on it too.
 rustix = { version = "1", features = ["fs"] }
 

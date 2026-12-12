@@ -406,8 +406,16 @@ async fn execute_statement_with_session<D: crate::engine::ApplySession>(
         // the server's sentence still reaches the operator through the
         // top-level context here plus `{:#}` at the CLI's own top level
         // (DECISIONS 455).
+        // Which statement of how many, and the server's code: what is left to
+        // say of a refusal nothing predicted (DEC-3443.1).
+        let code = crate::engine::server_code_to_name(conn.driver(), e.server_error_code())
+            .map(|code| format!(", server code {code}"))
+            .unwrap_or_default();
         return Err(anyhow::Error::new(e).context(format!(
-            "the database rejected this statement, and the whole plan was rolled back:\n{}",
+            "the database rejected this statement, and the whole plan was rolled back \
+             (statement {} of {}{code}):\n{}",
+            position + 1,
+            statements.len(),
             stmt.sql
         )));
     }

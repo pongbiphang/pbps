@@ -26,18 +26,31 @@ use crate::catalog::get;
 /// The schema this engine's ledger lives in (SPEC §8.1).
 ///
 /// `dbo` is the schema every SQL Server database has and the one the spec
-/// names. It is deliberately *not* treated as a managed schema — see
-/// [`crate::doctor::Needed::LedgerCreation`] — and it is qualified into every
-/// statement below rather than left to the login's own default schema, which
+/// names. It is qualified into every statement below rather than left to the login's own default schema, which
 /// is a per-login setting and would put the ledger somewhere else.
 pub const LEDGER_SCHEMA: &str = "dbo";
+
+/// The most parameters one bound statement may carry.
+///
+/// SQL Server refuses an RPC with more than 2,100 parameters, and a bound
+/// statement travels as `sp_executesql`, which spends two of those on its
+/// own `@stmt` and `@params`: 2,098 user parameters are accepted and 2,099
+/// are refused, measured on the pinned image (the live test
+/// `a_query_may_bind_two_fewer_parameters_than_the_server_names`). Named
+/// here rather than read off the driver, which documents the server's
+/// number, because the limit is the server's and the driver is not this
+/// crate's to name (constraint 9).
+///
+/// `pub(crate)`: the absent-schema question `doctor` asks binds one parameter
+/// per name with the same overhead and shares this ceiling.
+pub(crate) const MAX_PARAMETERS: usize = 2098;
 
 /// The two tables, as this engine spells them.
 ///
 /// The names are `pbps_db::ledger`'s, which is where the *meaning* of a ledger
 /// row lives; the schema in front of them is this dialect's. Whoever has to
-/// name these tables from outside — the pull's exclusion filter, `doctor`'s
-/// permission questions — asks here rather than repeating the spelling.
+/// name these tables from outside, the pull's exclusion filter among them,
+/// asks here rather than repeating the spelling.
 pub const STATE_TABLE: &str = "dbo.__pbps_state";
 pub const LOCK_TABLE: &str = "dbo.__pbps_lock";
 
@@ -191,11 +204,8 @@ fn select_legacy_state_json(count: usize) -> String {
 /// [`SELECT_TIMELINE`] without the five columns a `__pbps_state` from before
 /// issue #103 does not have.
 ///
-/// `state list` is a read and must never require `ALTER` or ownership to run
-/// (that is [`crate::doctor::Needed::LedgerCreation`]'s territory, and
-/// widening a read into a migration would collide with the gap tracked beside
-/// this change), so it cannot call [`ensure_tables`] to make the columns
-/// appear. An unmigrated ledger is a known shape instead — "absent, empty and
+/// `state list` is a read and must never require `ALTER` or ownership to run,
+/// so it cannot call [`ensure_tables`] to make the columns appear. An unmigrated ledger is a known shape instead — "absent, empty and
 /// unreadable are three different things," and this is a fourth `timeline`
 /// already knows how to serve: every row on it is legacy, by construction, so
 /// [`timeline`] sends this query rather than [`SELECT_TIMELINE`] and then asks
@@ -386,8 +396,7 @@ pub async fn ensure_tables(conn: &mut Conn) -> Result<(), DbError> {
 ///
 /// The driver's own message for a denied `ALTER` — measured, Msg 1088,
 /// "Cannot find the object ... because it does not exist or you do not have
-/// permissions" — names neither. `doctor` asks for this right before migration,
-/// but callers that deploy without running it still need an actionable error.
+/// permissions" — names neither.
 async fn migrate_timeline_columns(conn: &mut Conn) -> Result<(), DbError> {
     // The same check-then-act as the creates: two pipelines reaching a
     // pre-#103 ledger at once would both add the columns.
@@ -402,8 +411,7 @@ fn migration_error(e: DbError) -> DbError {
     // A transport failure says nothing about the login's rights.
     let guidance = if code.as_deref() == Some("1088") {
         "This is a one-time migration that needs ALTER on dbo.__pbps_state. \
-             Run `pbps doctor` with the same `--db` or `--env` target as the failed \
-             command and obtain the ALTER right it reports before retrying."
+             Connect as a login that holds it before retrying."
     } else {
         "The timeline-column migration failed. Investigate the original database \
              or connection error in the error chain before retrying."
@@ -453,7 +461,7 @@ static LEDGER: LedgerSpec = LedgerSpec {
     delete_lock: Cow::Borrowed(DELETE_LOCK),
     session_application_name: Cow::Borrowed(SESSION_APPLICATION_NAME),
     row_limit: ROW_LIMIT,
-    max_parameters: crate::doctor::MAX_PARAMETERS,
+    max_parameters: MAX_PARAMETERS,
     operator_clip: (ClipUnit::Utf16Units, pbps_db::OPERATOR_CHARS),
     // A plain `INSERT` of the one row: a held lock is the primary key's
     // refusal, and the transaction outlives it, so the holder can be read
@@ -687,11 +695,13 @@ mod tests {
                 std::error::Error::source(&error).unwrap().to_string(),
                 original
             );
-            assert_eq!(message.contains("right it reports"), code == Some("1088"));
             assert_eq!(
-                message.contains("with the same `--db` or `--env` target as the failed command"),
+                message.contains("Connect as a login that holds it"),
                 code == Some("1088")
             );
+            // It names the right and sends nobody to `doctor`, which checks
+            // none (DEC-3443.1).
+            assert!(!message.contains("pbps doctor"), "{message}");
             assert_eq!(
                 message.contains("Investigate the original"),
                 code != Some("1088")
@@ -805,7 +815,7 @@ mod tests {
         assert_eq!(LEDGER.missing_table, "208");
         assert_eq!(LEDGER.select_denied, "230");
         assert_eq!(LEDGER.row_limit, RowLimit::SaturatingI32);
-        assert_eq!(LEDGER.max_parameters, crate::doctor::MAX_PARAMETERS);
+        assert_eq!(LEDGER.max_parameters, MAX_PARAMETERS);
         assert_eq!(LEDGER.operator_clip, (ClipUnit::Utf16Units, 128));
         assert!(
             LEDGER.savepoint.is_none(),

@@ -2933,6 +2933,9 @@ and `partitions_are_added_and_dropped_through_the_cli` (a granted partition
 dropped). Also by the units `a_partition_needs_its_parent_and_its_key`'s
 grant case and `a_grant_on_a_relation_kind_this_model_does_not_declare_is_reported`.
 
+*Superseded in part by [DEC-3443.1](doctor.md#dec-3443-1): `doctor` no
+longer runs the differ or asks for what it would write.*
+
 <a id="dec-1580-1"></a>
 
 **DEC-1580.1. A partition's persistence and storage parameters are its own,

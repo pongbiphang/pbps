@@ -1,6 +1,6 @@
 //! Read-only environment discovery (ADR-0016 decision 4), not plan evidence.
 //!
-//! These are connected report shapes, like `doctor::Ask`. Engine crates own
+//! These are connected report shapes, like `doctor`'s. Engine crates own
 //! the queries and candidate rules. Discovery cannot construct a qualified
 //! resolver or authorize compilation, publication or apply.
 
