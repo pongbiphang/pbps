@@ -27,7 +27,9 @@ use pbps_db::{DbError, Row};
 use std::collections::{BTreeMap, BTreeSet};
 
 /// The versioned name of this authorization rule, measured on 16 and 18.
-pub const RULE: &str = "pg-auth-v2";
+/// `pg-auth-v3`: the context no longer carries the preload settings
+/// (DEC-3437.1).
+pub const RULE: &str = "pg-auth-v3";
 
 /// The privileges the context measures for each kind of object. Enough to
 /// bind a creation against existing objects; not an audit of every grant.
@@ -39,6 +41,9 @@ const SCHEMA_PRIVILEGES: &[&str] = &["USAGE", "CREATE"];
 /// carry — a role default for `default_text_search_config`, say — kept the
 /// image's value on scratch and refused a reproducible scope; the list is
 /// the compatibility module's own, not a shorter copy (finding on #688).
+/// The preload settings are not compared, so a default for one is not
+/// replayed: naming a library the scratch lacks, it would stop the run login
+/// from logging in (measured on 16 and 18, DEC-3437.1).
 fn is_context_setting(name: &str) -> bool {
     name == "search_path"
         || super::compatibility::SETTINGS.contains(&name)
@@ -586,7 +591,7 @@ pub struct PlannedGrant {
     pub revoke: bool,
 }
 
-fn quote_ident(name: &str) -> String {
+pub(super) fn quote_ident(name: &str) -> String {
     format!("\"{}\"", name.replace('"', "\"\""))
 }
 
@@ -1327,6 +1332,14 @@ mod tests {
             assert!(is_context_setting(name), "{name}");
         }
         assert!(!is_context_setting("work_mem"));
+        for name in [
+            "shared_preload_libraries",
+            "session_preload_libraries",
+            "local_preload_libraries",
+            "dynamic_library_path",
+        ] {
+            assert!(!is_context_setting(name), "{name}");
+        }
         assert!(
             !is_context_setting("datestyle"),
             "the stored spelling is the canonical one"

@@ -151,7 +151,7 @@ mod scope610 {
     use pbps_db::resolver::Observation;
     use pbps_db::resolver::environment::{FactStatus, Side, Verdict};
     use pbps_pg::resolver::compatibility::compare_reported;
-    use pbps_pg::resolver::environment::{Scope, read};
+    use pbps_pg::resolver::environment::{Framing, Scope, read};
 
     async fn connect(server: &str) -> Conn {
         Conn::connect(Driver::Postgres, server).await.unwrap()
@@ -218,7 +218,9 @@ mod scope610 {
             .unwrap()
             .unwrap()
             .to_owned();
-        let seen_by_deployer = read(&mut planning, &scope).await.unwrap();
+        let seen_by_deployer = read(&mut planning, &scope, Framing::Autocommit)
+            .await
+            .unwrap();
         let after = planning
             .query("SELECT current_setting('search_path') AS p")
             .await
@@ -294,7 +296,7 @@ mod scope610 {
         // would bind `t` differently, and the rule says so. The session-set
         // search configuration is unknown on the deployer's side, never a
         // match.
-        let seen_by_admin = read(&mut setup, &scope).await.unwrap();
+        let seen_by_admin = read(&mut setup, &scope, Framing::Autocommit).await.unwrap();
         let report = compare_reported(&seen_by_deployer.clone(), &seen_by_admin);
         assert_eq!(
             report.facts["visibility:a"],
@@ -316,54 +318,33 @@ mod scope610 {
         // the session-set setting keeps the scope from verifying.
         let same = compare_reported(&seen_by_deployer.clone(), &seen_by_deployer);
         assert_eq!(same.facts["visibility:a"], FactStatus::Match);
-        // A least-privilege login cannot see the superuser-only settings at
-        // all (pg_settings hides the rows), and the refusal names the grant.
-        assert_eq!(
-            same.verdict(),
-            Verdict::Unknown(vec![
-                "setting:default_text_search_config".into(),
-                "setting:dynamic_library_path".into(),
-                "setting:session_preload_libraries".into(),
-                "setting:shared_preload_libraries".into(),
-            ])
-        );
-        match &same.facts["setting:shared_preload_libraries"] {
-            FactStatus::Unknown { reason, .. } => {
-                assert!(reason.contains("pg_read_all_settings"), "{reason}")
-            }
-            FactStatus::Match | FactStatus::Mismatch { .. } => panic!("{same:?}"),
-        }
-        // The remedy is a read-only role, not superuser: granted, the settings
-        // are reported, and only the session-set search configuration keeps
-        // the scope from verifying; reset, it verifies.
-        admin
-            .execute(&format!("GRANT pg_read_all_settings TO {deployer}"))
+        // A least-privilege login cannot see three of the preload settings
+        // (pg_settings hides the rows). The rule compares none of them, so it
+        // is not refused for them, and the report says what was left out
+        // (DEC-3437.1).
+        let visible = planning
+            .query(
+                "SELECT count(*)::text AS n FROM pg_catalog.pg_settings \
+                 WHERE name IN ('shared_preload_libraries', 'session_preload_libraries', 'dynamic_library_path')",
+            )
             .await
             .unwrap();
-        drop(planning);
-        let mut planning = connect(&format!(
-            "{deployer_url} dbname={database} user={deployer} password=pbps-dep-610"
-        ))
-        .await;
-        planning
-            .execute("SET default_text_search_config = 'pg_catalog.simple'")
-            .await
-            .unwrap();
-        let granted = read(&mut planning, &scope).await.unwrap();
-        assert_eq!(
-            granted.settings["shared_preload_libraries"].context,
-            "postmaster"
-        );
-        let same = compare_reported(&granted.clone(), &granted);
+        assert_eq!(visible[0].try_get::<&str>("n").unwrap(), Some("0"));
         assert_eq!(
             same.verdict(),
             Verdict::Unknown(vec!["setting:default_text_search_config".into()])
+        );
+        assert!(
+            same.limitations["not-compared:preload"].contains("shared_preload_libraries"),
+            "{same:?}"
         );
         planning
             .execute("RESET default_text_search_config")
             .await
             .unwrap();
-        let reset = read(&mut planning, &scope).await.unwrap();
+        let reset = read(&mut planning, &scope, Framing::Autocommit)
+            .await
+            .unwrap();
         let same = compare_reported(&reset.clone(), &reset);
         assert_eq!(same.verdict(), Verdict::Verified, "{same:?}");
 
@@ -377,6 +358,239 @@ mod scope610 {
             .execute(&format!("DROP ROLE {deployer}"))
             .await
             .unwrap();
+    }
+
+    /// A server may revoke EXECUTE on the two version functions from PUBLIC,
+    /// and the engine then refuses every statement that names one, rows or
+    /// none. The version is optional: it is unknown, and every required fact
+    /// is still read, outside a transaction, in the read's own snapshot and
+    /// in a caller's transaction.
+    #[tokio::test]
+    #[ignore = "needs PostgreSQL 18 and 16; set PBPS_TEST_PG_DB and PBPS_TEST_PG_OLD_DB"]
+    async fn a_collation_version_the_login_may_not_ask_for_is_unknown_and_nothing_else_is() {
+        for variable in ["PBPS_TEST_PG_DB", "PBPS_TEST_PG_OLD_DB"] {
+            let server = std::env::var(variable).unwrap();
+            let pid = std::process::id();
+            let database = format!("pbps_version3437_{pid}");
+            let login = format!("pbps_version3437_{pid}");
+            let mut admin = connect(&server).await;
+            admin
+                .execute(&format!(
+                    "CREATE DATABASE {database} TEMPLATE template0 LC_COLLATE 'en_US.utf8' LC_CTYPE 'en_US.utf8'"
+                ))
+                .await
+                .unwrap();
+            admin
+                .execute(&format!(
+                    "CREATE ROLE {login} LOGIN PASSWORD 'pbps-3437' NOSUPERUSER"
+                ))
+                .await
+                .unwrap();
+            let mut setup = connect(&format!("{server} dbname={database}")).await;
+            // `pg_proc` is per database, so the revoke ends with this one.
+            setup
+                .execute(
+                    "CREATE COLLATION public.c3437 (provider = icu, locale = 'de-DE'); \
+                     REVOKE EXECUTE ON FUNCTION pg_catalog.pg_database_collation_actual_version(oid), \
+                     pg_catalog.pg_collation_actual_version(oid) FROM PUBLIC",
+                )
+                .await
+                .unwrap();
+            let url = server
+                .split_whitespace()
+                .filter(|part| !part.starts_with("user=") && !part.starts_with("password="))
+                .collect::<Vec<_>>()
+                .join(" ");
+            let mut denied = connect(&format!(
+                "{url} dbname={database} user={login} password=pbps-3437"
+            ))
+            .await;
+            let scope = Scope {
+                schemas: &[],
+                write_path_extras: &[],
+            };
+            let allowed = read(&mut setup, &scope, Framing::Autocommit).await.unwrap();
+            let unframed = read(&mut denied, &scope, Framing::Autocommit)
+                .await
+                .unwrap();
+            let (snapshot, _) = pbps_pg::resolver::scope_facts(&mut denied, &scope, &[])
+                .await
+                .unwrap();
+            denied.execute("BEGIN").await.unwrap();
+            let (framed, _) =
+                pbps_pg::resolver::scope_facts_in_transaction(&mut denied, &scope, &[])
+                    .await
+                    .unwrap();
+            // The transaction is still usable.
+            denied.query("SELECT 1 AS one").await.unwrap();
+            denied.execute("COMMIT").await.unwrap();
+
+            for facts in [unframed, snapshot, framed] {
+                assert_eq!(facts.collations.len(), 2, "{variable}: {facts:?}");
+                for collation in &facts.collations {
+                    assert!(
+                        matches!(
+                            &collation.actual_version,
+                            Observation::Unknown { reason } if reason.contains("permission denied")
+                        ),
+                        "{variable}: {collation:?}"
+                    );
+                    assert!(
+                        collation.recorded_version.value().is_some(),
+                        "{variable}: {collation:?}"
+                    );
+                }
+                let report = compare_reported(&facts, &allowed);
+                assert_eq!(
+                    report.verdict(),
+                    Verdict::Verified,
+                    "{variable}: {report:?}"
+                );
+                // The rule compares the database's default collation alone.
+                assert!(
+                    report.limitations["collation:default:actual-version"].contains("unreadable"),
+                    "{variable}: {report:?}"
+                );
+            }
+            assert!(
+                allowed
+                    .collations
+                    .iter()
+                    .all(|c| c.actual_version.value().is_some()),
+                "{variable}: {allowed:?}"
+            );
+
+            drop(denied);
+            drop(setup);
+            admin
+                .execute(&format!("DROP DATABASE {database} WITH (FORCE)"))
+                .await
+                .unwrap();
+            admin.execute(&format!("DROP ROLE {login}")).await.unwrap();
+        }
+    }
+
+    /// `"a.b".c` and `a."b.c"` share their dotted name. Each keeps the version
+    /// its own provider reports, under a key of its own.
+    #[tokio::test]
+    #[ignore = "needs PostgreSQL 18 and 16; set PBPS_TEST_PG_DB and PBPS_TEST_PG_OLD_DB"]
+    async fn two_collations_that_share_a_dotted_name_keep_their_own_versions() {
+        for variable in ["PBPS_TEST_PG_DB", "PBPS_TEST_PG_OLD_DB"] {
+            let server = std::env::var(variable).unwrap();
+            let database = format!("pbps_dotted3437_{}", std::process::id());
+            let mut admin = connect(&server).await;
+            admin
+                .execute(&format!("CREATE DATABASE {database} TEMPLATE template0"))
+                .await
+                .unwrap();
+            let mut conn = connect(&format!("{server} dbname={database}")).await;
+            // Two providers, so that a swapped version is another value.
+            conn.execute(
+                "CREATE SCHEMA a; CREATE SCHEMA \"a.b\"; \
+                 CREATE COLLATION \"a.b\".c (provider = icu, locale = 'de-DE'); \
+                 CREATE COLLATION a.\"b.c\" (provider = libc, locale = 'en_US.utf8')",
+            )
+            .await
+            .unwrap();
+            let mut versions = Vec::new();
+            for name in ["\"a.b\".c", "a.\"b.c\""] {
+                let rows = conn
+                    .query(&format!(
+                        "SELECT pg_catalog.pg_collation_actual_version('{name}'::pg_catalog.regcollation) AS v"
+                    ))
+                    .await
+                    .unwrap();
+                versions.push(rows[0].try_get::<&str>("v").unwrap().unwrap().to_owned());
+            }
+            assert_ne!(versions[0], versions[1], "{variable}");
+            let scope = Scope {
+                schemas: &[],
+                write_path_extras: &[],
+            };
+            let unframed = read(&mut conn, &scope, Framing::Autocommit).await.unwrap();
+            let (snapshot, _) = pbps_pg::resolver::scope_facts(&mut conn, &scope, &[])
+                .await
+                .unwrap();
+            for facts in [unframed, snapshot] {
+                let recorded: std::collections::BTreeMap<_, _> = facts
+                    .collations
+                    .iter()
+                    .filter(|c| c.key != "default")
+                    .map(|c| {
+                        (
+                            c.key.as_str(),
+                            (c.provider.as_str(), c.actual_version.value()),
+                        )
+                    })
+                    .collect();
+                assert_eq!(
+                    recorded,
+                    std::collections::BTreeMap::from([
+                        ("\"a.b\".\"c\"", ("i", Some(versions[0].as_str()))),
+                        ("\"a\".\"b.c\"", ("c", Some(versions[1].as_str()))),
+                    ]),
+                    "{variable}"
+                );
+            }
+            drop(conn);
+            admin
+                .execute(&format!("DROP DATABASE {database} WITH (FORCE)"))
+                .await
+                .unwrap();
+        }
+    }
+
+    /// Outside a transaction there is nothing for a savepoint to protect, and
+    /// the server refuses one. A failed statement there is a rollback in the
+    /// database's counters (measured on 16 and 18).
+    #[tokio::test]
+    #[ignore = "needs PostgreSQL 18 and 16; set PBPS_TEST_PG_DB and PBPS_TEST_PG_OLD_DB"]
+    async fn an_unframed_read_sends_no_statement_the_server_refuses() {
+        for variable in ["PBPS_TEST_PG_DB", "PBPS_TEST_PG_OLD_DB"] {
+            let server = std::env::var(variable).unwrap();
+            let database = format!("pbps_unframed3437_{}", std::process::id());
+            let mut admin = connect(&server).await;
+            admin
+                .execute(&format!("CREATE DATABASE {database} TEMPLATE template0"))
+                .await
+                .unwrap();
+            let mut conn = connect(&format!("{server} dbname={database}")).await;
+            // A user collation, so that both optional versions are asked for.
+            conn.execute("CREATE COLLATION public.c3437 (provider = icu, locale = 'de-DE')")
+                .await
+                .unwrap();
+            let scope = Scope {
+                schemas: &[],
+                write_path_extras: &[],
+            };
+            read(&mut conn, &scope, Framing::Autocommit).await.unwrap();
+            drop(conn);
+            // The counters arrive as the sessions above end.
+            let mut counted = None;
+            for _ in 0..100 {
+                let rows = admin
+                    .query(&format!(
+                        "SELECT pg_catalog.pg_sleep(0.1), d.xact_rollback::text AS rollbacks, \
+                                (d.xact_commit > 0 AND NOT EXISTS (SELECT 1 FROM pg_catalog.pg_stat_activity a \
+                                  WHERE a.datname = d.datname))::text AS settled \
+                         FROM pg_catalog.pg_stat_database d WHERE d.datname = '{database}'"
+                    ))
+                    .await
+                    .unwrap();
+                if rows[0].try_get::<&str>("settled").unwrap() == Some("true") {
+                    counted = rows[0]
+                        .try_get::<&str>("rollbacks")
+                        .unwrap()
+                        .map(str::to_owned);
+                    break;
+                }
+            }
+            assert_eq!(counted.as_deref(), Some("0"), "{variable}");
+            admin
+                .execute(&format!("DROP DATABASE {database} WITH (FORCE)"))
+                .await
+                .unwrap();
+        }
     }
 
     #[tokio::test]
@@ -416,8 +630,12 @@ mod scope610 {
             .unwrap();
         let mut resolver = connect(&format!("{old} dbname={name}")).await;
 
-        let target_facts = read(&mut target, &scope).await.unwrap();
-        let resolver_facts = read(&mut resolver, &scope).await.unwrap();
+        let target_facts = read(&mut target, &scope, Framing::Autocommit)
+            .await
+            .unwrap();
+        let resolver_facts = read(&mut resolver, &scope, Framing::Autocommit)
+            .await
+            .unwrap();
         assert_eq!(
             target_facts.observations["database_locale_provider"].value(),
             Some("i")
@@ -427,12 +645,26 @@ mod scope610 {
             Some("en-US")
         );
 
+        // Another major is refused before anything else is compared.
+        let report = compare_reported(&target_facts.clone(), &resolver_facts.clone());
+        assert_eq!(
+            report.verdict(),
+            Verdict::Mismatch(vec!["server_major".into()])
+        );
+        assert_eq!(report.facts.len(), 1, "{report:?}");
+
+        // Given the target's version number, the old server's real locale
+        // facts are what differ.
+        let mut resolver_facts = resolver_facts;
+        resolver_facts.observations.insert(
+            "server_version_num".into(),
+            target_facts.observations["server_version_num"].clone(),
+        );
         let report = compare_reported(&target_facts.clone(), &resolver_facts.clone());
         let Verdict::Mismatch(keys) = report.verdict() else {
             panic!("18/ICU against 16/libc must mismatch: {report:?}");
         };
         for expected in [
-            "server_version_num",
             "database_locale_provider",
             "database_locale",
             "collation:default",
@@ -502,6 +734,7 @@ mod scope610 {
                 schemas: &schemas,
                 write_path_extras: &extras,
             },
+            Framing::Autocommit,
         )
         .await
         .unwrap();
@@ -952,7 +1185,8 @@ mod recon610 {
                  GRANT pg_read_all_settings TO {dep}; \
                  ALTER ROLE {dep} SET search_path = \"$user\", public, \"odd name\"; \
                  ALTER ROLE {dep} SET default_text_search_config = 'pg_catalog.simple'; \
-                 ALTER ROLE {dep} SET session_preload_libraries FROM CURRENT; \
+                 ALTER ROLE {dep} SET restrict_nonsystem_relation_kind FROM CURRENT; \
+                 ALTER ROLE {dep} SET session_preload_libraries = 'auto_explain'; \
                  CREATE ROLE {run_login} LOGIN PASSWORD 'r'"
             ))
             .await
@@ -1080,9 +1314,18 @@ mod recon610 {
         assert_eq!(
             target
                 .settings
-                .get("role:session_preload_libraries")
+                .get("role:restrict_nonsystem_relation_kind")
                 .map(String::as_str),
             Some(""),
+            "{:?}",
+            target.settings
+        );
+        // A preload default is not compared, so it is not part of the
+        // context and no reproduction replays it (DEC-3437.1).
+        assert!(
+            !target
+                .settings
+                .contains_key("role:session_preload_libraries"),
             "{:?}",
             target.settings
         );

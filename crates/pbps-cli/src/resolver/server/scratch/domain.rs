@@ -5,11 +5,12 @@ use super::super::{
 };
 use super::{Provenance, Standard, Tokens};
 use crate::resolver::contract::{PreparedView, ResolverEngine};
-use pbps_db::resolver::environment::Verdict;
+use pbps_db::resolver::environment::{CatalogFacts, Verdict};
 use pbps_db::{Conn, Driver};
 use pbps_dialect::Dialect;
 use pbps_diff::order::finish;
 use pbps_model::{Hints, IdsFile, ModuleKind, PlanMode, Schema};
+use pbps_pg::resolver::compatibility::server_major;
 
 /// The code vet is a PostgreSQL operation by design.
 type Postgres = <pbps_pg::Postgres as PlanningDialect>::Resolver;
@@ -202,11 +203,10 @@ pub(super) async fn run(
         .map_err(run)?;
         let report = Postgres::compare_reported(&catalog, prepared.catalog())
             .map_err(|why| run(Error::Scope(why)))?;
-        // A different engine version cannot give a verdict about these trees.
+        // A different major version cannot give a verdict about these trees.
         // Missing extension types still reach CREATE, which names the absent type.
-        let version = "server_version_num";
-        if catalog.observations.get(version) != prepared.catalog().observations.get(version) {
-            return Err(run(Error::Incompatible(vec![version.into()])));
+        if another_major(&catalog, prepared.catalog()) {
+            return Err(run(Error::Incompatible(vec!["server_major".into()])));
         }
         let zone = target.session_zone().cloned().ok_or_else(|| {
             run(Error::Scope(
@@ -293,6 +293,12 @@ pub(super) async fn run(
     }
 }
 
+/// The rule's own comparison of versions, ahead of the first compile: a patch
+/// apart goes on (DEC-3437.1).
+fn another_major(target: &CatalogFacts, scratch: &CatalogFacts) -> bool {
+    server_major(target) != server_major(scratch)
+}
+
 fn expression_parts(statement: &pbps_dialect::DeclaredTypeStatement) -> String {
     let mut parts = Vec::new();
     if let Some(pbps_model::ManagedType::Domain {
@@ -318,6 +324,31 @@ fn unavailable(why: impl std::fmt::Display) -> Refused {
 #[cfg(test)]
 mod final_order_tests {
     use super::*;
+
+    /// The vet's own version check follows the rule: the major decides, and
+    /// a side that reports none is not another side's major.
+    #[test]
+    fn the_vet_goes_on_across_a_patch_release_and_stops_across_a_major() {
+        let at = |version: Option<&str>| CatalogFacts {
+            observations: version
+                .map(|version| {
+                    (
+                        "server_version_num".to_owned(),
+                        pbps_db::resolver::Observation::reported(Some(version)),
+                    )
+                })
+                .into_iter()
+                .collect(),
+            extensions: Vec::new(),
+            available_extensions: Default::default(),
+            collations: Vec::new(),
+            settings: Default::default(),
+            visibility: Default::default(),
+        };
+        assert!(!another_major(&at(Some("180006")), &at(Some("180007"))));
+        assert!(another_major(&at(Some("170006")), &at(Some("180006"))));
+        assert!(another_major(&at(Some("180006")), &at(None)));
+    }
 
     #[test]
     fn domain_scratch_final_order_is_a_named_binding_refusal() {

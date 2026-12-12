@@ -3842,17 +3842,22 @@ DEC-1674.1).**
       `pg_catalog` function, is not: that is part of what the operator
       vouches for.
   - The shared compatibility qualification (#610, #611) still runs, as for
-    every resolver environment, under rule `pg-reported-scope-v2`. Its
-    identifier changes whenever the set of facts it compares does, and
-    evidence sealed under another identifier is refused by name
-    (DEC-2012.1). It compares the facts both engines report: version
-    number, extensions and their versions, encoding, collation and the
-    deployment context. An incompatible or unreadable fact refuses. The
-    build string (`server_version`) names the packaging too, so a difference
-    in it is recorded as a limitation, not refused (DEC-1672.1). A supplied
-    database in another encoding refuses here, because the encoding decides
-    how a name is cut to the identifier limit, so such a scratch would
-    answer for another database.
+    every resolver environment, under rule `pg-reported-scope-v3`
+    (`mssql-reported-scope-v3` on SQL Server). The identifier changes whenever
+    the set of facts it compares does, and evidence sealed under another
+    identifier is refused by name (DEC-2012.1). An incompatible or unreadable
+    compared fact refuses (DEC-3437.1):
+
+    | | PostgreSQL | SQL Server |
+    |---|---|---|
+    | Version | the major; 16 to 18 are measured | the product major; 17 is measured, and hosted families are refused |
+    | Compared | encoding, collation and locale names, locale provider, ICU rules, extensions and their versions, effective settings no pin covers, visibility | server and database collation, compatibility level, containment, ANSI options, session settings, visibility |
+    | Named as a limitation, not compared | the build string, the default collation's actual version, the preload settings and `dynamic_library_path` | the build within the major (version, level, update), the host platform, an edition difference |
+
+    An unmeasured major is unknown and refuses. The preload settings are not
+    reproduced on the scratch either. A supplied database in another encoding
+    refuses here, because the encoding decides how a name is cut to the
+    identifier limit, so such a scratch would answer for another database.
   - Executable identity is not measured, because no process is observed.
     Two builds that report the same facts are taken to bind alike, and
     that is part of what the operator vouches for (#1657).

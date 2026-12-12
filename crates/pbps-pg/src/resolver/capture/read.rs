@@ -391,7 +391,8 @@ async fn within(
     let baseline = super::baseline::read(conn, &raw).await?;
     // Only the selected rows are read again, to render them; every other row
     // is the first pass's, in the same snapshot (#1538).
-    let (selection, held) = batch(conn, major, Some(&selected)).await?;
+    let providers = providers(conn).await?;
+    let (selection, held) = batch(conn, major, Some((&selected, providers))).await?;
     for (class, values) in &held {
         if !values.is_subset(&witnesses[class]) {
             return Err(Failure::Changed);
@@ -416,12 +417,31 @@ async fn within(
     ))
 }
 
+async fn providers(conn: &mut impl QueryConnection) -> Result<queries::Providers, Failure> {
+    let rows = conn
+        .query(queries::PROVIDERS)
+        .await
+        .map_err(|_| Failure::Read)?;
+    let [row] = rows.as_slice() else {
+        return Err(Failure::Incomplete);
+    };
+    let may_ask = |name| match text(row, name)? {
+        Some("true") => Ok(true),
+        Some("false") => Ok(false),
+        Some(_) | None => Err(Failure::Incomplete),
+    };
+    Ok(queries::Providers {
+        collation: may_ask("collations")?,
+        database: may_ask("database_default")?,
+    })
+}
+
 async fn batch(
     conn: &mut impl QueryConnection,
     major: u32,
-    selection: Option<&Selection>,
+    rendering: Option<(&Selection, queries::Providers)>,
 ) -> Result<(BTreeMap<String, Vec<Row>>, Witnesses), Failure> {
-    let sql = queries::batch(major, selection).map_err(|_| Failure::Incomplete)?;
+    let sql = queries::batch(major, rendering).map_err(|_| Failure::Incomplete)?;
     let mut catalogs: BTreeMap<String, Vec<Row>> = properties::CLASSES
         .iter()
         .map(|class| ((*class).into(), Vec::new()))

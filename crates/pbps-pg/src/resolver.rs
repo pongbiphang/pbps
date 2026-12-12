@@ -171,7 +171,7 @@ async fn collect_scope_facts(
         .await?;
     let outcome = async {
         let authorization = authorization::read(conn, authorization_schemas).await?;
-        let catalog = environment::read(conn, scope).await?;
+        let catalog = environment::read(conn, scope, environment::Framing::Transaction).await?;
         let witness = if witnessed {
             Some(scope_witness::read(conn, authorization_schemas, &catalog, &authorization).await?)
         } else {
@@ -225,7 +225,7 @@ pub async fn scope_facts_in_transaction(
     let outcome = async {
         conn.query("SET LOCAL transaction_read_only = on").await?;
         let authorization = authorization::read(conn, authorization_schemas).await?;
-        let catalog = environment::read(conn, scope).await?;
+        let catalog = environment::read(conn, scope, environment::Framing::Transaction).await?;
         Ok::<_, DbError>((catalog, authorization))
     }
     .await;

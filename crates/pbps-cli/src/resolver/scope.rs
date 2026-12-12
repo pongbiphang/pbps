@@ -279,7 +279,7 @@ mod tests {
         let postgres = pg_fixture();
         assert_eq!(
             <Pg as crate::resolver::contract::ResolverEngine>::authorization_rule().unwrap(),
-            "pg-auth-v2"
+            "pg-auth-v3"
         );
         let key = fixed_key();
         let persisted = |changes: &pbps_model::ChangeSet| {
