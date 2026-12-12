@@ -413,6 +413,78 @@ fn note_left_out_table(limitations: &mut Vec<Limitation>, name: &TableName, why:
     });
 }
 
+/// What the pull left out of a name that has a recorded identity, each with its reason:
+/// hidden, not absent (DEC-3498.2). The names are indexed once, so the cost of a limitation
+/// does not grow with the recorded names.
+pub(crate) fn left_out_of_recorded(
+    pulled: &Pulled,
+    ids: &pbps_model::ids::IdsFile,
+) -> pbps_diff::LeftOut {
+    let recorded_types: BTreeMap<(&str, &str), &pbps_model::TypeRef> = ids
+        .types
+        .values()
+        .map(|name| ((name.schema(), name.name()), name))
+        .collect();
+    let recorded_tables: BTreeSet<&TableName> = ids.tables.values().collect();
+    let modules = module_names(pulled);
+    let mut left_out = pbps_diff::LeftOut::default();
+    for limitation in &pulled.limitations {
+        let (why, detail) = match &limitation.target {
+            LimitationTarget::Type(target) => {
+                let Some(name) =
+                    recorded_types.get(&(target.schema.as_str(), target.name.as_str()))
+                else {
+                    continue;
+                };
+                (
+                    left_out.types.entry((*name).clone()).or_default(),
+                    &limitation.detail,
+                )
+            }
+            LimitationTarget::Relation(table)
+                if recorded_tables.contains(table) && !modules.contains(table) =>
+            {
+                (
+                    left_out.tables.entry(table.clone()).or_default(),
+                    &limitation.detail,
+                )
+            }
+            LimitationTarget::Relation(_)
+            | LimitationTarget::Search(_)
+            | LimitationTarget::SharedModule(_)
+            | LimitationTarget::Module(_)
+            | LimitationTarget::UnnameableModule(_) => continue,
+        };
+        if !why.is_empty() {
+            why.push_str("; ");
+        }
+        why.push_str(detail);
+    }
+    left_out
+}
+
+/// Relations share one namespace, so a `Relation` limitation speaks of a left-out TABLE
+/// exactly when no module of that name is known to the pull: held (`schema.modules`, as
+/// `Named`: a routine or trigger is in no relation namespace) or unmanaged
+/// (`unmanaged_modules`). A view, which a recorded table's name may have been handed to, is
+/// then never taken for the table it replaced (DEC-3498.2). Built once per pull.
+fn module_names(pulled: &Pulled) -> BTreeSet<TableName> {
+    let held = pulled.schema.modules.keys().filter_map(|id| match id {
+        ModuleId::Named(name) => Some(name.clone()),
+        ModuleId::Routine(_) | ModuleId::Trigger { .. } => None,
+    });
+    let unmanaged = pulled
+        .unmanaged_modules
+        .iter()
+        .filter_map(|m| match &m.target {
+            LimitationTarget::Relation(name) | LimitationTarget::SharedModule(name) => {
+                Some(name.clone())
+            }
+            _ => None,
+        });
+    held.chain(unmanaged).collect()
+}
+
 /// Leaves out a type the dialect refuses, and what cannot stand without it: a domain
 /// over it, a table with a column of it, and what those carry in turn (#3498). Named
 /// with the type each one needed (DEC-3498.1).
@@ -1866,6 +1938,72 @@ mod tests {
             61,
             "each type is recorded once"
         );
+    }
+
+    /// Relations share one namespace: a `Relation` limitation is a left-out TABLE's only where
+    /// no module of that name is known to the pull (DEC-3498.2). A recorded table replaced by
+    /// an unsupported view (an unmanaged module, mirrored) or by a view the pull holds (with a
+    /// limitation of its own) is dropped, not hidden. **Negative**: the same limitation on a
+    /// name no module has is the table's, and a routine of that name is in no relation
+    /// namespace, so it hides nothing.
+    #[test]
+    fn a_relation_limitation_is_a_tables_only_where_no_module_has_the_name() {
+        use pbps_model::{ModuleKind, ids::IdsFile};
+        let mut ids = IdsFile::default();
+        for (k, name) in ["app.gone_view", "app.held_view", "app.cut", "app.f"]
+            .iter()
+            .enumerate()
+        {
+            ids.tables.insert(
+                format!("t_00000{k}").parse().unwrap(),
+                name.parse().unwrap(),
+            );
+        }
+        let relation = |name: &str| LimitationTarget::Relation(name.parse().unwrap());
+        let mut pulled = Pulled::default();
+        // A view the model does not hold: the unmanaged inventory and the limitation together.
+        pulled.unmanaged_modules.push(UnmanagedModule {
+            kind: "materialized view",
+            target: relation("app.gone_view"),
+            why: "not held".into(),
+        });
+        for name in ["app.gone_view", "app.held_view", "app.cut", "app.f"] {
+            pulled.limitations.push(Limitation {
+                target: relation(name),
+                detail: format!("about {name}"),
+            });
+        }
+        // A view the pull holds, with a limitation of its own and no unmanaged entry.
+        pulled.schema.modules.insert(
+            ModuleId::Named("app.held_view".parse().unwrap()),
+            Module {
+                kind: ModuleKind::View,
+                description: None,
+                options: Default::default(),
+                definition: "SELECT 1".into(),
+            },
+        );
+        // A routine named like a recorded table: another namespace.
+        pulled.schema.modules.insert(
+            ModuleId::Routine(pbps_model::RoutineId::new(
+                "app.f".parse().unwrap(),
+                Vec::new(),
+            )),
+            Module {
+                kind: ModuleKind::Function,
+                description: None,
+                options: Default::default(),
+                definition: "()".into(),
+            },
+        );
+        let left_out = left_out_of_recorded(&pulled, &ids);
+        let hidden: Vec<_> = left_out
+            .tables
+            .keys()
+            .map(|t| t.shown().to_string())
+            .collect();
+        assert_eq!(hidden, ["app.cut", "app.f"]);
+        assert_eq!(left_out.tables.values().next().unwrap(), "about app.cut");
     }
 
     /// A type `validate` refuses is left out and named, with a domain over it, a table
