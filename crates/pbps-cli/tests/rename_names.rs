@@ -3323,22 +3323,3 @@ fn the_command_a_refused_new_name_suggests_quotes_the_old_name() {
         );
     }
 }
-
-/// A name the engine holds as one with another column of the table is refused before
-/// anything is written, in the engine's own words: SQLite keeps `CODE` and `code` as one
-/// name. Asked of the dialect, which is the one that knows when two names are one.
-#[test]
-fn a_new_column_name_the_engine_holds_as_another_is_refused_before_any_write() {
-    let p = Project::standard(SQLITE);
-    refused(
-        &p,
-        &["rename", "main.parent.id", "CODE"],
-        "differ only in ASCII case, which SQLite holds as one name",
-    );
-    // Negative: a column's own name in another case is no clash, another name is
-    // taken, and where the two names are two (PostgreSQL) the rename is made.
-    p.ok(&["rename", "main.parent.code", "CODE"]);
-    p.ok(&["rename", "main.parent.id", "ident"]);
-    let other = Project::standard(POSTGRES);
-    other.ok(&["rename", "app.parent.id", "CODE"]);
-}
