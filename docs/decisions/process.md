@@ -2832,8 +2832,10 @@ stays, as a second line behind it.
   recorder that isolates writes 3 and `gate_rerun.py` refuses any other version
   with the message above.
 
-*Cost.* Each proof builds cold in a directory of its own, which the shared
-sccache softens. The `pbps-proof/<tree>` directories are left in place and the
-operator removes them. *Limit.* Cargo's `--target-dir`, `--config` and
+*Cost.* A tree builds cold the first time it is proved under a base, which the
+shared sccache softens. Later proofs of the same tree reuse its directory. The
+guarantee is separation from other trees, not from earlier runs of the same
+tree, which build the same binary. The `pbps-proof/<tree>` directories are left
+in place and the operator removes them. *Limit.* Cargo's `--target-dir`, `--config` and
 `--manifest-path` stay refused, since they would build outside what is recorded;
 a proof edited by hand is not defended against, as before.

@@ -35,12 +35,17 @@ pass and a head pass of different trees that name a directory in common.
   its own below it.
 - Your `CARGO_BUILD_BUILD_DIR` is part of the inputs digest, so its text must
   match the gate's. The per-tree directories `proof` sets are not.
-- The cost is a cold build for each proof, which the shared sccache softens. The
-  `pbps-proof/` directories stay where they are: remove them when the evidence is
-  no longer needed.
-- A directory the gate or a discarded proof built into cannot be a proof's
-  directory, since no other run names it. Do not point the build at one by hand
-  (`--target-dir`, `--config` and `--manifest-path` are refused).
+- The cost is a cold build the first time a tree is proved under a base, which
+  the shared sccache softens. Later proofs of the same tree under the same base
+  reuse that directory and its build. The `pbps-proof/` directories stay where
+  they are: remove them when the evidence is no longer needed.
+- The guarantee is separation from *other trees*, not from earlier runs of the
+  same tree. No other tree's build, including the gate's or a discarded proof's
+  of another tree, can be in a proof's directory. An earlier proof of the same
+  tree can be, and is the same binary. For a cold rebuild, remove
+  `pbps-proof/<tree>` or give a fresh base. Do not point the build at a
+  directory by hand (`--target-dir`, `--config` and `--manifest-path` are
+  refused).
 
 For isolated live tests, `proof` supplies the three scratch/dev image defaults
 from the clean worktree's runner scripts only to the child, refuses an unreadable
