@@ -2357,8 +2357,8 @@ runs (module, history, index and generated-name, constraint names), and `validat
 it. A diagnostic that needs no second holder is not in it: the routine-shape check of
 `check_module_names` (a PostgreSQL function declared without an argument list) is split
 out as `check_module_name_collisions`, so an unrelated rename carries and lists it
-(DEC-3325.4) instead of refusing as `rename.new-exists`, while `validate` keeps both in
-the same order and words. The other three passes were swept for the same shape: the
+(DEC-3325.4) instead of refusing as `rename.new-exists`, while `validate` asks the list and
+then `check_module_shapes`: its set and wording are unchanged, and its order is not a promise. The other three passes were swept for the same shape: the
 history, index and generated-name, and constraint passes each report only a name two
 things hold. If it is not empty the rename is refused whole under `rename.new-exists`: "With this
 rename the declarations hold a name `validate` refuses:" and `validate`'s own sentences,

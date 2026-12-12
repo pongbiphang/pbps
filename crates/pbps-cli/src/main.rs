@@ -4016,7 +4016,10 @@ fn declaration_problems_with_sources(
     // history table (#1176), an index, a key, a sequence or a generated name
     // (issue #176), and on SQL Server a constraint (issue #496). One list, so a
     // command that must not hand a table such a name asks exactly this.
-    for problem in pbps_dialect::name_problems(schema, dialect, conflicts, true) {
+    for problem in pbps_dialect::name_collisions(schema, dialect, conflicts)
+        .into_iter()
+        .chain(pbps_dialect::check_module_shapes(schema, dialect))
+    {
         out.push(("schema.name-collision", problem));
     }
     // And a foreign key to a history, which has no key to reference (#1513).
