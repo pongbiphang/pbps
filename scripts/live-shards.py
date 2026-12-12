@@ -1385,21 +1385,32 @@ def per_tree_cargo_environment(env, tree):
     have been built into by another tree, so no pair has to be compared. What the
     caller's environment and configuration say becomes the base, not the directory.
     `CARGO_BUILD_BUILD_DIR` is what Cargo reads for `build.build-dir`; it
-    overrides a configured value, a template included. The inputs digest is taken
+    overrides a configured value, a template included, so it is set only for a
+    build directory that does not follow the target. The inputs digest is taken
     from the caller's environment before this, so a gate's digest still matches.
     """
     target, build = cargo_reported(env)
     child = dict(env, CARGO_TARGET_DIR=str(Path(target) / RERUN.PROOF_DIRECTORY / tree))
-    if build is not None:
+    # Cargo reads `CARGO_TARGET_DIR` as a literal path but `CARGO_BUILD_BUILD_DIR`
+    # as a template, so exporting a target path with braces as the build directory
+    # fails. A build directory that follows the target follows the new one without
+    # it; an inherited value would keep it at the old directory (Cargo 1.100).
+    child.pop("CARGO_BUILD_BUILD_DIR", None)
+    if build is not None and build != target:
         child["CARGO_BUILD_BUILD_DIR"] = str(Path(build) / RERUN.PROOF_DIRECTORY / tree)
     # Before any child runs: the evidence check after the build cannot undo a
-    # build that went into another tree's directory through a symlink.
-    for name in ("CARGO_TARGET_DIR", "CARGO_BUILD_BUILD_DIR"):
-        if name in child:
-            # `resolve` follows what exists and appends what does not yet.
-            canonical = Path(child[name]).resolve()
-            require(canonical.parts[-2:] == (RERUN.PROOF_DIRECTORY, tree),
-                    f"{name} {child[name]} resolves to {canonical}, which is not "
+    # build that went into another tree's directory through a symlink. Ask Cargo
+    # under the child's environment, so what it will use is what is checked.
+    reported = cargo_reported(child)
+    if build is not None and build == target and reported[1] != reported[0]:
+        # Configured to the same path as the target, it does not follow the new
+        # one (Cargo 1.100), so it is set. A braced target then fails as a template.
+        child["CARGO_BUILD_BUILD_DIR"] = child["CARGO_TARGET_DIR"]
+        reported = cargo_reported(child)
+    for name, canonical in zip(("CARGO_TARGET_DIR", "CARGO_BUILD_BUILD_DIR"), reported):
+        if canonical is not None:
+            require(Path(canonical).parts[-2:] == (RERUN.PROOF_DIRECTORY, tree),
+                    f"{name} {child.get(name, 'unset')} resolves to {canonical}, which is not "
                     f"{RERUN.PROOF_DIRECTORY}/{tree}, this tree's own directory; "
                     "remove the redirecting link and prove again")
     return child

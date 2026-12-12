@@ -2791,7 +2791,8 @@ leaves the master proof in the formerly shared one (#3164).
 
 `proof` now sets `CARGO_TARGET_DIR` for its child to
 `<target directory Cargo reports>/pbps-proof/<tree>`, and, where Cargo reports a
-build directory (1.91 and later), `CARGO_BUILD_BUILD_DIR` to
+build directory (1.91 and later) that does not follow the target,
+`CARGO_BUILD_BUILD_DIR` to
 `<build directory Cargo reports>/pbps-proof/<tree>`. `<tree>` is the tree id that
 `tree_identity` has already checked to be hexadecimal, so it needs no escaping.
 The reported directories are asked of Cargo under the caller's environment, so
@@ -2816,7 +2817,12 @@ stays, as a second line behind it.
 - *Which variable.* Measured on Cargo 1.100: `CARGO_BUILD_BUILD_DIR` moves the
   reported `build_directory`, and it overrides `build.build-dir` of the
   configuration, a template included. Without a reported build directory only
-  the target directory is set.
+  the target directory is set. The build directory is set only when it does
+  not follow the target, because Cargo reads `CARGO_TARGET_DIR` as a literal path
+  but `CARGO_BUILD_BUILD_DIR` as a template, so a target with braces exported as
+  the build directory fails, and one that follows the target needs no variable;
+  any inherited value is removed, and `cargo metadata` under the child's
+  environment must report both directories under `pbps-proof/<tree>`.
 - *The inputs digest.* It is taken from the caller's environment before the
   directories are set, as `CARGO_TARGET_DIR` already was left out of it. A
   caller's own `CARGO_BUILD_BUILD_DIR` is still an input, as DEC-3106.1 says.

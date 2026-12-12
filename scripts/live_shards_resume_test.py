@@ -53,6 +53,10 @@ if args[:1] == ["metadata"]:
     if "FAKE_METADATA" in os.environ:
         sys.stdout.write(os.environ["FAKE_METADATA"])
         sys.exit(int(os.environ.get("FAKE_METADATA_CODE", "0")))
+    # Cargo reads the build directory as a template, where a brace opens a variable.
+    if "{{" in os.environ.get("CARGO_BUILD_BUILD_DIR", ""):
+        sys.stderr.write("error: unexpected variable in build.build-dir path\\n")
+        sys.exit(101)
     target = os.environ.get("CARGO_TARGET_DIR") or os.path.join(os.getcwd(), "target")
     report = {{"target_directory": target}}
     # Cargo reads `build.build-dir` from the variable first, then the configuration
@@ -1213,6 +1217,75 @@ class IndependentFailures(Harness):
         self.assertEqual(json.loads(seen.read_text()),
                          {"CARGO_TARGET_DIR": str(self.proof_directory(unbuilt, tree)), "CARGO_BUILD_BUILD_DIR": None})
 
+    def test_a_target_with_braces_is_not_exported_as_a_build_directory_template(self):
+        # Cargo reads `CARGO_TARGET_DIR` literally and `CARGO_BUILD_BUILD_DIR` as a
+        # template: a build directory that follows the target is left to follow it.
+        tree = git(self.repo, "rev-parse", "HEAD^{tree}")
+        braced = self.own_directory("{literal}")
+        for check_args in (None, ["--python", "scripts/check_demo.py"]):
+            for stale in (False, True):
+                with self.subTest(check_args=check_args, inherited_build_directory=stale):
+                    seen = self.runs / f"braced-env-{self.counter}"
+                    env = {"CARGO_TARGET_DIR": str(braced), "FAKE_CARGO_ENV": str(seen)}
+                    if stale:
+                        # An inherited value equal to the target would keep the old directory.
+                        env["CARGO_BUILD_BUILD_DIR"] = str(self.own_directory("plain"))
+                        env["CARGO_TARGET_DIR"] = env["CARGO_BUILD_BUILD_DIR"]
+                    result, path = self.image_proof(env=env, check_args=check_args)
+                    self.assertEqual(result.returncode, 0, result.stdout + result.stderr)
+                    own = str(self.proof_directory(env["CARGO_TARGET_DIR"], tree))
+                    self.assertEqual(json.loads(path.read_text())["cargo_directories"], [own])
+                    self.assertEqual(json.loads(seen.read_text().splitlines()[0]),
+                                     {"CARGO_TARGET_DIR": own, "CARGO_BUILD_BUILD_DIR": None})
+        # Negative: a build directory configured on its own is still moved per tree and
+        # recorded, whatever the target's name.
+        build = self.own_directory("own-build")
+        seen = self.runs / f"braced-own-build-{self.counter}"
+        result, path = self.image_proof(env={"CARGO_TARGET_DIR": str(braced), "FAKE_BUILD_DIR": str(build),
+                                             "FAKE_CARGO_ENV": str(seen)})
+        self.assertEqual(result.returncode, 0, result.stdout + result.stderr)
+        own_target, own_build = str(self.proof_directory(braced, tree)), str(self.proof_directory(build, tree))
+        self.assertEqual(json.loads(path.read_text())["cargo_directories"], sorted([own_target, own_build]))
+        self.assertEqual(json.loads(seen.read_text().splitlines()[0]),
+                         {"CARGO_TARGET_DIR": own_target, "CARGO_BUILD_BUILD_DIR": own_build})
+
+    def test_a_build_directory_variable_a_cargo_without_one_ignores_is_not_checked(self):
+        # Before 1.91 Cargo reports no build directory: an inherited variable moves
+        # nothing, so it is removed and not held to the per-tree name.
+        tree = git(self.repo, "rev-parse", "HEAD^{tree}")
+        base = self.own_directory("old-cargo")
+        seen = self.runs / f"old-cargo-env-{self.counter}"
+        result, path = self.image_proof(env={"FAKE_NO_BUILD_DIR": "1", "CARGO_TARGET_DIR": str(base),
+                                             "CARGO_BUILD_BUILD_DIR": str(self.own_directory("ignored")),
+                                             "FAKE_CARGO_ENV": str(seen)})
+        self.assertEqual(result.returncode, 0, result.stdout + result.stderr)
+        own = str(self.proof_directory(base, tree))
+        self.assertEqual(json.loads(path.read_text())["cargo_directories"], [own])
+        self.assertEqual(json.loads(seen.read_text()), {"CARGO_TARGET_DIR": own, "CARGO_BUILD_BUILD_DIR": None})
+
+    def test_a_build_directory_configured_to_the_target_path_is_set_and_a_braced_one_refused(self):
+        # Configured to equal the target, it does not follow the new target, so it is
+        # set; as a template a braced path then fails, before any child runs.
+        tree = git(self.repo, "rev-parse", "HEAD^{tree}")
+        base = self.own_directory("configured-equal")
+        seen = self.runs / f"configured-equal-env-{self.counter}"
+        result, path = self.image_proof(env={"CARGO_TARGET_DIR": str(base), "FAKE_BUILD_DIR": str(base),
+                                             "FAKE_CARGO_ENV": str(seen)})
+        self.assertEqual(result.returncode, 0, result.stdout + result.stderr)
+        own = str(self.proof_directory(base, tree))
+        self.assertEqual(json.loads(path.read_text())["cargo_directories"], [own])
+        self.assertEqual(json.loads(seen.read_text().splitlines()[0]),
+                         {"CARGO_TARGET_DIR": own, "CARGO_BUILD_BUILD_DIR": own})
+        braced = self.own_directory("{configured-equal}")
+        seen = self.runs / f"configured-braced-env-{self.counter}"
+        result, path = self.image_proof(env={"CARGO_TARGET_DIR": str(braced), "FAKE_BUILD_DIR": str(braced),
+                                             "FAKE_CARGO_ENV": str(seen)})
+        self.assertNotEqual(result.returncode, 0)
+        self.assertIn("cargo metadata failed", result.stderr)
+        self.assertNotIn("Traceback", result.stderr)
+        self.assertFalse(path.exists())
+        self.assertFalse(seen.exists(), "the child must not have run")
+
     def test_a_redirected_per_tree_directory_is_refused_before_any_child_runs(self):
         # `pbps-proof/<A>` linked to `pbps-proof/<B>` would build A into B's directory,
         # which the evidence check after the build cannot undo.
@@ -2034,7 +2107,7 @@ class WholeCargoChecks(Harness):
         own = str(base.resolve() / "pbps-proof" / proof["tree"])
         self.assertEqual(proof["cargo_directories"], [own])
         self.assertEqual(json.loads(seen.read_text()),
-                         {"CARGO_TARGET_DIR": own, "CARGO_BUILD_BUILD_DIR": own})
+                         {"CARGO_TARGET_DIR": own, "CARGO_BUILD_BUILD_DIR": None})
 
     def test_a_cargo_proof_refuses_a_redirected_per_tree_directory_before_it_builds(self):
         tree = git(self.repo, "rev-parse", "HEAD^{tree}")
