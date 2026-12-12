@@ -238,12 +238,19 @@ fn a_recorded_table_or_type_that_is_left_out_is_refused_whole_and_not_read_as_ab
         assert_eq!(snapshot(&d), before, "nothing is published: {text}");
         (own, d)
     };
-    refused(
+    let (own, d) = refused(
         "pull-type3498-hidden-a",
         table,
         "ALTER TABLE app.t ADD COLUMN b bit(3)",
-        &["table `app.t` exists in the database and was left out of the pull"],
+        &[
+            "table `app.t` exists in the database and was left out of the pull",
+            "Pull reads the database, not the declarations, so editing them does not help: remove that condition in the database, then pull again",
+        ],
     );
+    // The sentence is true: with the condition gone from the database the same pull succeeds.
+    on_server(own.connection(), "ALTER TABLE app.t DROP COLUMN b");
+    let out = d.run(&["pull", "--force", "--db", own.connection()]);
+    assert_eq!(code(&out), 0, "{}", said(&out));
     let (own, _) = refused(
         "pull-type3498-hidden-b",
         table,
