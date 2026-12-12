@@ -30,6 +30,12 @@ names it. Cargo reads a build directory as a template, so no spelling of the
 per-tree path is safe to give it, and the maintainer chose to refuse the class
 (DEC-3164.1). CI and the local gates configure none.
 
+Remove it **before the gate** you want to resume. The inputs digest includes
+`CARGO_BUILD_BUILD_DIR`, and `--rerun-unregistered` requires each proof's
+digest to equal the gate's. A proof recorded with the variable unset therefore
+cannot resume a gate that ran with it set. If the failed gate's receipts pin the
+variable, start a fresh gate without it.
+
 `--rerun-unregistered` refuses a proof of which any recorded directory has no
 `pbps-proof/<its own tree>` component, so a proof from before this rule, or one
 recorded into a directory another tree may have built into, is refused: record it

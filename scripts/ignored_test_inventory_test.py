@@ -715,6 +715,8 @@ class CargoSelectors(unittest.TestCase):
             # per-tree build directory, and a configured `build.build-dir` (here the
             # fixture's own config, as a user's `$CARGO_HOME` one would be) would
             # otherwise share another run's binaries with it (#3164).
+            # The override is relative too (Cargo runs with `cwd=root`): a build
+            # directory is a template, and a temporary path may hold a brace.
             # Relative, so no native path is written into a TOML string: a Windows
             # path's backslashes would read as escapes. Cargo resolves it against
             # the directory that holds `.cargo`.
@@ -723,7 +725,7 @@ class CargoSelectors(unittest.TestCase):
             (root / ".cargo/config.toml").write_text(
                 '[build]\nbuild-dir = "shared-build"\n', encoding="utf-8")
             environment = dict(os.environ, CARGO_TARGET_DIR=str(root / "target"),
-                               CARGO_BUILD_BUILD_DIR=str(root / "build"))
+                               CARGO_BUILD_BUILD_DIR="build")
             cases = [
                 (["missing"], ["--ignored"], set()),
                 (["owned"], ["--ignored"], {"owned"}),
