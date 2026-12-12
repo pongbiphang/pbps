@@ -308,3 +308,48 @@ recorded it as unchanged.
   apply could judge as `plan --db` did. It is a plan format change for a window
   the next read closes, and a plan would carry names of objects it does not
   change.
+
+<a id="dec-3280-1"></a>
+
+**DEC-3280.1. `snapshot` compares the recorded state with the database as `verify` does: a comment is no difference for either.**
+Issue #3280. `StateSnapshot::matches` compared the whole schema, comments
+included, while `verify` leaves every comment out (DEC-2729.1). A comment written
+by hand on a held table, column or index therefore read as "no drift" from
+`verify` and was refused by `snapshot` (`differs from the state recorded`),
+whose message points at `verify`. The user followed the pointer to nothing.
+Measured on 16.15 and 18.6.
+
+- **One rule, one function.** `matches` clears the comments of both sides with
+  `Schema::clear_descriptions`, the call `verify`'s `without_comments` makes.
+  Which comments a drift comparison reads is decided there only; a comment kind
+  added later is covered by both commands at once. Everything else `matches`
+  compared (the name-only kinds kept where the record names them, DEC-2855.1)
+  is unchanged.
+- **Declared comments are not read either.** Measured first: today `verify`
+  does not count a comment the project declares, because the record cannot tell
+  a declared comment from another one (DEC-2729.1: the plan compares the declared
+  text itself). So the rule is the same for every comment, and `snapshot` no
+  longer refuses over a declared one edited by hand; `plan --db` plans the
+  `SetComment` that puts it back. Rejected: the issue's second option, making
+  `verify` name the comment difference, which reverses DEC-2729.1 and makes
+  every undeclared comment drift.
+- **`snapshot` still records the comment.** Only the comparison leaves comments
+  out; what is recorded is what the database holds, as before.
+- **Other comparisons of a recorded state with the live one, left as they are.**
+  `status`, `verify`, `plan --db`, `apply` and a staged apply's pre-check
+  already compare through `drift_checksum`, which is comment-free, so no change
+  was needed. A resumed staged apply compares a checkpoint with
+  `state_checksum`, comments kept, on purpose: no statement of the plan ran
+  between the two reads, so nothing may differ, not even a comment (DEC-3377.1).
+  `state diff` compares two ledger entries, never the live database, and
+  `diff` compares the declarations by name; a comment the declarations hold is
+  theirs to compare (DEC-3028.1).
+- **SQL Server is not affected.** It holds no descriptions
+  (`Dialect::holds_descriptions` is false) and its read has no extended
+  properties, so both sides carry none and the comparison was already the same.
+- **Pinned by** `a_snapshot_matches_a_database_that_differs_only_in_comments`
+  (unit) and, live on 16 and 18,
+  `snapshot_agrees_with_verify_about_a_table_or_column_comment_written_by_hand`
+  and `snapshot_agrees_with_verify_about_an_index_comment_written_by_hand`,
+  each with the negative that a structural drift is still refused by
+  `snapshot` and named by `verify`.
