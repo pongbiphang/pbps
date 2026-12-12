@@ -585,6 +585,10 @@ impl StateSnapshot {
     /// the declarations is no difference here, so `snapshot` never refuses over what
     /// `verify` calls no drift (DEC-3280.1).
     pub fn matches(&self, actual: &Schema) -> bool {
+        // The usual case is an unchanged database: it needs no copy.
+        if self.schema.recorded_matches(actual) {
+            return true;
+        }
         let mut recorded = self.schema.clone();
         let mut live = actual.clone();
         recorded.clear_descriptions();
