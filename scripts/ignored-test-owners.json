@@ -2828,6 +2828,7 @@
         "doctor_data_column_acl_follows_recorded_identity_not_a_reused_name",
         "doctor_data_future_tables_use_current_role_global_and_schema_defaults",
         "doctor_data_grant_targets_resolve_the_same_pending_table_identity",
+        "demands3443::each_demand_shape_is_necessary_and_sufficient_on_16_and_18",
         "doctor_data_insert_demands_only_the_union_of_explicit_cells",
         "doctor_data_table_acl_follows_recorded_identity_and_retains_missing_objects",
         "doctor_grant_authority_preserves_overloads_and_inherited_rights",
@@ -3994,7 +3995,13 @@
         "consumer_effective_columns::partition_membership_attachment_keeps_the_reader_bound_to_its_effective_column",
         "consumer_effective_columns::partition_membership_detachment_keeps_domain_nullability_visible_to_readers",
         "a_mention_the_engine_did_not_bind_is_not_rebuilt::pg16",
-        "a_mention_the_engine_did_not_bind_is_not_rebuilt::pg18"
+        "a_mention_the_engine_did_not_bind_is_not_rebuilt::pg18",
+        "doctor_plan_names_what_apply_spends_and_apply_agrees::pg16",
+        "doctor_plan_names_what_apply_spends_and_apply_agrees::pg18",
+        "doctor_plan_asks_nothing_the_plan_does_not_spend::pg16",
+        "doctor_plan_asks_nothing_the_plan_does_not_spend::pg18",
+        "doctor_plan_explains_apply_s_own_probes::pg16",
+        "doctor_plan_explains_apply_s_own_probes::pg18"
       ]
     },
     {
