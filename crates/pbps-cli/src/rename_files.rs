@@ -222,6 +222,52 @@ pub(crate) fn plan_rewrite(
     // A rename the command makes: the declaration's own key changes first, in the
     // files and in the declared schema the walk asks, and the walk and the writer
     // then see what they see when the user edited the key (DEC-3325.6).
+    // A contract spells the table as it was, whatever the batch calls it now.
+    let table_renames: BTreeMap<TableName, TableName> = intents
+        .iter()
+        .filter_map(|intent| {
+            let Intent::RenameTable { from, to } = intent else {
+                return None;
+            };
+            Some((from.clone(), to.clone()))
+        })
+        .collect();
+    // What the dialect's own rules say of each table the batch touches, as it stands
+    // and under the name it will have: what it says of the result that it does not say
+    // here is the rename's doing (two columns the engine holds as one name).
+    let touched: BTreeMap<&TableName, &TableName> = intents
+        .iter()
+        .filter_map(|intent| match intent {
+            Intent::RenameColumn { table, .. } => Some(table),
+            Intent::RenameTable { from, .. } => Some(from),
+            Intent::RenameType { .. }
+            | Intent::RenameSearch { .. }
+            | Intent::RenameRole { .. }
+            | Intent::DropType { .. }
+            | Intent::DropTable { .. }
+            | Intent::DropColumn { .. }
+            | Intent::DropRole { .. }
+            | Intent::DropExtension { .. }
+            | Intent::DropSearch { .. }
+            | Intent::DropExclusion { .. }
+            | Intent::MoveRows { .. } => None,
+        })
+        .map(|named| {
+            let was = table_renames
+                .iter()
+                .find_map(|(from, to)| (to == named).then_some(from))
+                .unwrap_or(named);
+            (table_renames.get(was).unwrap_or(was), was)
+        })
+        .collect();
+    let said_before: BTreeMap<&TableName, BTreeSet<String>> = touched
+        .iter()
+        .filter_map(|(now, was)| {
+            let table = before.schema.tables.get(*was)?;
+            let said = dialect.validate_table(now, table);
+            Some((*now, said.iter().map(ToString::to_string).collect()))
+        })
+        .collect();
     rename_state::apply(&decided.changes, &mut walked, &mut before.schema);
     let mut rule = Dangling::new(&before.schema, intents);
     let trigger_text = dialect.trigger_table_is_in_text();
@@ -304,16 +350,6 @@ pub(crate) fn plan_rewrite(
                 .insert(slot);
         }
     }
-    // A contract spells the table as it was, whatever the batch calls it now.
-    let table_renames: BTreeMap<TableName, TableName> = intents
-        .iter()
-        .filter_map(|intent| {
-            let Intent::RenameTable { from, to } = intent else {
-                return None;
-            };
-            Some((from.clone(), to.clone()))
-        })
-        .collect();
     let mut changes = Vec::new();
     let mut old_names = BTreeSet::new();
     for (at, (intent, renamed)) in intents.iter().zip(renamed).enumerate() {
@@ -399,6 +435,31 @@ pub(crate) fn plan_rewrite(
             );
             let refused = vec![output::Finding::error("rename.new-exists", message)];
             return Ok((after, Rewrite::halted(refused, false)));
+        }
+    }
+    // And what the engine's rules for a table refuse in the result alone. Not a stop:
+    // the identity resolver is still asked, and its refusal of the batch (a key given
+    // two names) is said first and beside this one; nothing is written either way.
+    if refused.is_empty() {
+        let new: Vec<String> = said_before
+            .iter()
+            .filter_map(|(name, was)| Some((after.schema.tables.get(*name)?, name, was)))
+            .flat_map(|(table, name, was)| {
+                let said = dialect.validate_table(name, table);
+                said.into_iter()
+                    .map(|problem| problem.to_string())
+                    .filter(|problem| !was.contains(problem))
+                    .collect::<Vec<_>>()
+            })
+            .collect();
+        if !new.is_empty() {
+            refused.push(output::Finding::error(
+                "rename.new-exists",
+                format!(
+                    "With this rename the declarations hold a name `validate` refuses:\n  {}",
+                    new.join("\n  ")
+                ),
+            ));
         }
     }
 
