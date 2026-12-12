@@ -1055,36 +1055,54 @@ pub(super) fn staged_pinned_movement<'a>(
         label,
     )
     .map_err(|e| {
-        match read {
-            StagedRead::Checkpoint { completed, total } => anyhow::anyhow!(
-                "{e:#}\n\n\
+        let (completed, total) = match read {
+            StagedRead::Checkpoint { completed, total } => (completed, total),
+            StagedRead::Closing { total } => (total, total),
+        };
+        guard::StoredAsParent::told(
+            e,
+            guard::StoredAsParentCaller::Staged { completed, total },
+            |e| staged_movement_tail(e, read, environment),
+        )
+    })
+}
+
+/// What a staged apply says of a state that moved: at a checkpoint it is in
+/// the checkpoint, at the closing read it landed after the last one.
+fn staged_movement_tail(
+    e: anyhow::Error,
+    read: StagedRead,
+    environment: Option<&str>,
+) -> anyhow::Error {
+    match read {
+        StagedRead::Checkpoint { completed, total } => anyhow::anyhow!(
+            "{e:#}\n\n\
                  {completed} of {total} statement(s) completed and the ledger records them; a \
                  staged apply runs outside a transaction, so nothing was rolled back. The \
                  checkpoint holds the database as it stands, this change included — resuming \
                  accepts it. The list above is the record of what moved: the checkpoint \
                  already holds it, so `pbps verify` reads clean, and this refusal is recorded \
                  as the failed entry's reason{}.",
-                // Named only to a caller who can run it. `status` takes no
-                // target and reports on the environments `pbps.yml` configures
-                // (SPEC 9.2), so for a `--db` run it answers about other
-                // databases or says none are configured — a pointer that cannot
-                // be followed, in a message whose whole job is to say where the
-                // record is. Without one the sentence is already complete: the
-                // list above is that record (DECISIONS 196).
-                match environment {
-                    Some(_) => ", which `pbps status` shows",
-                    None => "",
-                }
-            ),
-            StagedRead::Closing { total } => anyhow::anyhow!(
-                "{e:#}\n\n\
+            // Named only to a caller who can run it. `status` takes no
+            // target and reports on the environments `pbps.yml` configures
+            // (SPEC 9.2), so for a `--db` run it answers about other
+            // databases or says none are configured — a pointer that cannot
+            // be followed, in a message whose whole job is to say where the
+            // record is. Without one the sentence is already complete: the
+            // list above is that record (DECISIONS 196).
+            match environment {
+                Some(_) => ", which `pbps status` shows",
+                None => "",
+            }
+        ),
+        StagedRead::Closing { total } => anyhow::anyhow!(
+            "{e:#}\n\n\
                  All {total} statement(s) completed and the ledger records them; a staged \
                  apply runs outside a transaction, so nothing was rolled back. This change \
                  landed after the last checkpoint was written, so no checkpoint holds it, and \
                  `--resume` will refuse the database as having moved since that checkpoint. \
                  `pbps verify` shows what it is: undo it and resume, or take the database as \
                  it stands with `pbps baseline --reason ...` and plan from there."
-            ),
-        }
-    })
+        ),
+    }
 }

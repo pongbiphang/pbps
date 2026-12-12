@@ -33252,6 +33252,89 @@ fn bootstrap_refuses_a_partition_default_stored_as_its_parents() {
     }
 }
 
+/// A staged apply that reaches the refusal for a default the engine stores as
+/// its parent's (#3441, DEC-3441.1) says what is true: the statements committed
+/// and a resume is refused the same way, never that resuming accepts it, that
+/// the database moved after the checkpoint, or that applying again helps. The
+/// way out the text gives works: correct the declaration, take the database as
+/// it stands with `baseline`, and `plan --db` finds nothing left and `verify`
+/// reads clean. On 16 and 18.
+#[test]
+#[ignore = "needs both live PostgreSQL versions; see scripts/live-tests-pg.sh"]
+fn a_staged_apply_refused_for_a_default_stored_as_its_parents_says_what_works() {
+    let old = std::env::var("PBPS_TEST_PG_OLD_DB").expect("PBPS_TEST_PG_OLD_DB");
+    for (version, server) in [("18", server()), ("16", old)] {
+        let slug = format!("staged-3441-{version}");
+        let own = OwnDatabase::new(&server, &slug);
+        let conn = own.connection().to_owned();
+        let declared = |own_default: &str| {
+            let columns = if own_default.is_empty() {
+                String::new()
+            } else {
+                format!("    columns:\n      v: {{default: \"{own_default}\"}}\n")
+            };
+            format!(
+                "table: app.ev\ncolumns:\n  k: {{type: integer}}\n  v: {{type: integer, default: '1'}}\n\
+                 partition_by: [k]\npartitions:\n  ev_a:\n    from: [0]\n    to: [10]\n{columns}"
+            )
+        };
+        let d = bootstrapped_demo(&conn, &slug, &declared(""));
+        d.table(&declared("(1)"));
+        let plan = connected_artifact(&d, &conn, true);
+
+        let o = approved_apply(&d, &conn, &plan, &["--staged"]);
+        assert_eq!(code(&o), 1, "{version}: {}{}", stdout(&o), stderr(&o));
+        let err = stderr(&o);
+        let told = |err: &str| {
+            for part in [
+                "partition app.ev_a column `v`: its own default \"(1)\" is stored by the engine as \"1\"",
+                "statement(s) completed and the ledger records them",
+                "nothing was rolled back",
+                "`--resume` reads the same database and is refused the same way",
+                "`pbps baseline --reason ...`",
+            ] {
+                assert!(err.contains(part), "{version}: {part}: {err}");
+            }
+            for wrong in ["accepts", "moved after", "moved since", "apply again"] {
+                assert!(!err.contains(wrong), "{version}: {wrong}: {err}");
+            }
+        };
+        told(&err);
+        assert!(
+            latest_snapshot(&conn).staged.is_some(),
+            "{version}: the run is left mid-deployment"
+        );
+
+        // What the text says: a resume reads the same database and is refused again.
+        let o = approved_apply(&d, &conn, &plan, &["--staged", "--resume"]);
+        assert_eq!(code(&o), 1, "{version}: {}{}", stdout(&o), stderr(&o));
+        told(&stderr(&o));
+
+        // The way out: the declaration corrected, the database taken as it stands.
+        d.table(&declared(""));
+        d.commit();
+        succeeds(d.run(&[
+            "baseline",
+            "--db",
+            &conn,
+            "--reason",
+            "default stored as the parent's",
+        ]));
+        let o = succeeds(d.run(&["plan", "--db", &conn]));
+        assert!(
+            stdout(&o).contains("No changes"),
+            "{version}: {}{}",
+            stdout(&o),
+            stderr(&o)
+        );
+        succeeds(d.run(&["verify", "--db", &conn]));
+        assert!(
+            latest_snapshot(&conn).staged.is_none(),
+            "{version}: the baseline left the environment mid-deployment"
+        );
+    }
+}
+
 /// Operators a user who may create in a schema could add, each raising when
 /// it is called. Every one has a built-in that pbps's own SQL reaches only
 /// through a cast or a polymorphic argument, and an operator whose argument

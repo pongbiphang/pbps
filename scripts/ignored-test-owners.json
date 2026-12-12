@@ -1848,6 +1848,7 @@
         "a_partitions_default_taken_back_resolves_under_its_parents_schema",
         "a_partitions_own_default_stored_as_its_parents_is_refused_at_apply_naming_both_texts",
         "a_warning_stays_in_the_envelope_beside_a_spelling_refusal",
+        "a_staged_apply_refused_for_a_default_stored_as_its_parents_says_what_works",
         "bootstrap_refuses_a_partition_default_stored_as_its_parents",
         "an_unlogged_partition_under_an_undeclared_permanent_key_is_refused",
         "an_ambiguous_date_or_time_literal_is_refused_with_both_readings",

@@ -9,6 +9,7 @@
 
 use std::collections::BTreeMap;
 
+use pbps_model::escape::Escaped;
 use pbps_model::plan_names::{At, PlanNames};
 use pbps_model::{
     Change, ChangeSet, ColumnChange, ColumnName, PartitionChange, Schema, TableChange, TableName,
@@ -22,6 +23,62 @@ use super::{created::final_column, parts::final_table};
 #[derive(Debug, thiserror::Error)]
 #[error("{0}")]
 pub(crate) struct StoredAsParent(String);
+
+/// Which command is telling the user about the refusal, which decides what its
+/// tail may truthfully say.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub(crate) enum Caller {
+    /// An apply in one transaction: rolled back whole.
+    Transaction,
+    /// A bootstrap's own transaction: rolled back, the build is not recorded.
+    Build,
+    /// A staged apply at a checkpoint or its closing read, with `completed` of
+    /// `total` statements committed. The statements are in the database and the
+    /// ledger, so nothing is rolled back and nothing a resume does changes the
+    /// read that was refused.
+    Staged { completed: usize, total: usize },
+}
+
+impl StoredAsParent {
+    /// The one place the recovery text of this refusal is decided, for every
+    /// caller (DEC-3441.1). Another error goes to `otherwise`, the caller's own
+    /// tail for what it can mean, so no caller formats a tail for this one.
+    ///
+    /// Nothing moved, and the same plan is refused the same way again, so none
+    /// of the tails says to apply or resume again, or that the database moved.
+    pub(crate) fn told(
+        e: anyhow::Error,
+        caller: Caller,
+        otherwise: impl FnOnce(anyhow::Error) -> anyhow::Error,
+    ) -> anyhow::Error {
+        if e.downcast_ref::<Self>().is_none() {
+            return otherwise(e);
+        }
+        let tail = match caller {
+            Caller::Transaction => {
+                "Nothing has been applied — the transaction was rolled back.".to_owned()
+            }
+            Caller::Build => {
+                "Nothing was built — the build's transaction was rolled back.".to_owned()
+            }
+            Caller::Staged { completed, total } => {
+                let done = if completed == total {
+                    format!("All {total} statement(s)")
+                } else {
+                    format!("{completed} of {total} statement(s)")
+                };
+                format!(
+                    "{done} completed and the ledger records them; a staged apply runs outside a \
+                     transaction, so nothing was rolled back. `--resume` reads the same database \
+                     and is refused the same way, so it cannot finish this plan. Correct the \
+                     declaration as above, then take the database as it stands with `pbps \
+                     baseline --reason ...`; `pbps plan --db` then shows what is left."
+                )
+            }
+        };
+        anyhow::anyhow!("{e:#}\n\n{tail}")
+    }
+}
 
 #[cfg(test)]
 impl StoredAsParent {
@@ -140,12 +197,20 @@ pub(crate) fn refuse_stored_as_parent(
             // column has no default text for an own one to equal: the engine
             // keeps the partition's, or refuses it (measured on 16 and 18).
             let held = match &parent.value_source {
-                ValueSource::Default(stored) => {
-                    format!("is stored by the engine as {stored:?}, which is its parent's")
-                }
+                ValueSource::Default(stored) => format!(
+                    "is stored by the engine as \"{}\", which is its parent's",
+                    Escaped(stored)
+                ),
+                // The call is executable SQL with the names quoted, which leaves
+                // a control character in a name as it is: shown inert, like
+                // every other text of the refusal that a declaration or the
+                // catalog supplies.
                 ValueSource::Sequence(sequence) => {
                     match dialect.owned_sequence_default(&of.parent, column.raw(), sequence) {
-                        Ok(call) => format!("is the call `{call}` of its parent's owned sequence"),
+                        Ok(call) => format!(
+                            "is the call `{}` of its parent's owned sequence",
+                            Escaped(&call)
+                        ),
                         Err(_) => "is the call of its parent's owned sequence".to_owned(),
                     }
                 }
@@ -154,10 +219,11 @@ pub(crate) fn refuse_stored_as_parent(
                 }
             };
             Some(format!(
-                "partition {} column `{}`: its own default {declared:?} {held}, so it reads \
+                "partition {} column `{}`: its own default \"{}\" {held}, so it reads \
                  back as no default of its own",
                 partition.shown(),
                 column.shown(),
+                Escaped(declared),
             ))
         })
         .collect();
@@ -389,6 +455,100 @@ mod tests {
         )
         .expect("the read-back holds the own default");
         refusal(Vec::new(), &serial_parent(None)).expect("nothing of the plan sets it");
+    }
+
+    #[test]
+    fn the_tail_of_each_caller_is_true_and_none_says_to_try_again() {
+        let told = |caller| {
+            let e: anyhow::Error = StoredAsParent::fixture("refused").into();
+            format!(
+                "{:#}",
+                StoredAsParent::told(e, caller, |_| unreachable!("this refusal is told here"))
+            )
+        };
+        let transaction = told(Caller::Transaction);
+        assert!(
+            transaction.ends_with("Nothing has been applied — the transaction was rolled back."),
+            "{transaction}"
+        );
+        let build = told(Caller::Build);
+        assert!(
+            build.ends_with("Nothing was built — the build's transaction was rolled back."),
+            "{build}"
+        );
+        let at_checkpoint = told(Caller::Staged {
+            completed: 1,
+            total: 3,
+        });
+        let at_close = told(Caller::Staged {
+            completed: 3,
+            total: 3,
+        });
+        assert!(
+            at_checkpoint.contains("1 of 3 statement(s) completed"),
+            "{at_checkpoint}"
+        );
+        assert!(
+            at_close.contains("All 3 statement(s) completed"),
+            "{at_close}"
+        );
+        for staged in [&at_checkpoint, &at_close] {
+            for part in [
+                "nothing was rolled back",
+                "`--resume` reads the same database and is refused the same way",
+                "`pbps baseline --reason ...`",
+            ] {
+                assert!(staged.contains(part), "{part}: {staged}");
+            }
+        }
+        for text in [&transaction, &build, &at_checkpoint, &at_close] {
+            assert!(text.starts_with("refused\n\n"), "{text}");
+            for wrong in ["apply again", "accepts", "moved after", "moved since"] {
+                assert!(!text.contains(wrong), "{wrong}: {text}");
+            }
+        }
+        // Negative: any other error is the caller's own.
+        let other = StoredAsParent::told(anyhow::anyhow!("moved"), Caller::Transaction, |e| {
+            anyhow::anyhow!("{e:#} (theirs)")
+        });
+        assert_eq!(format!("{other:#}"), "moved (theirs)");
+    }
+
+    #[test]
+    fn a_name_with_a_line_break_cannot_split_the_refusal() {
+        let table = TableName::new("app", "ev\nx");
+        let mut after = serial_parent(None);
+        let parent = after.tables.remove(&parent_name()).unwrap();
+        let mut sequence = pbps_model::OwnedSequence::serial();
+        sequence.name = Some("s\nplit".to_owned());
+        let mut parent = parent;
+        parent.columns.get_mut("v").unwrap().value_source = ValueSource::Sequence(sequence);
+        after.tables.insert(table.clone(), parent);
+        after
+            .tables
+            .get_mut(&partition_name())
+            .unwrap()
+            .partition_of
+            .as_mut()
+            .unwrap()
+            .parent = table.clone();
+        let declared = "nextval('s\nplit'::regclass)";
+        let mut change = set(Some(declared));
+        let Change::Partition(PartitionChange::SetPartitionDefault { parent, .. }) = &mut change
+        else {
+            unreachable!()
+        };
+        *parent = table;
+        let message = refusal(vec![change], &after).unwrap_err();
+        // The header line, one line per partition, and the remedy: no line a
+        // name or a text started.
+        assert_eq!(message.lines().count(), 3, "{message}");
+        for part in [
+            "\"app\".\"s\\nplit\"'::regclass)`",
+            "\"nextval('s\\nplit'::regclass)\"",
+        ] {
+            assert!(message.contains(part), "{part}: {message}");
+        }
     }
 
     #[test]

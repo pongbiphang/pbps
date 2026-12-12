@@ -1752,6 +1752,21 @@ refuses one beside a generated column, so neither is asked. Before this the pare
 read only as a plain default: `bootstrap --db` recorded the serial case as a success and an apply
 was refused with the generic "moved while this plan was running" text.
 
+**The tails.** What follows this refusal is decided in one place, `StoredAsParent::told`, which
+takes the caller and falls back to the caller's own tail for any other error (round 8, past seven
+rounds: by mechanism, not by case). A transactional apply says nothing has been applied and the
+transaction was rolled back; a bootstrap says nothing was built; neither says to apply again or
+that something moved. A staged apply, at its final checkpoint or its closing read, says the
+statements committed and the ledger records them, that `--resume` reads the same database and is
+refused the same way (a checkpoint does not hold what the engine will not store, so resuming
+accepts nothing and the closing read is not a movement after it), and gives the way out: correct
+the declaration, then `pbps baseline --reason ...` takes the database as it stands (the staged
+tails of DEC-190 name the same command), and `pbps plan --db` shows what is left. Pinned by
+`a_staged_apply_refused_for_a_default_stored_as_its_parents_says_what_works`, which follows the
+path to a clean `verify` on 16 and 18. Every text in the message that a declaration or the catalog
+supplies, the rendered serial call included, is shown through `Escaped`, so a name with a line
+break cannot split it.
+
 The check cannot tell the engine's storing the text as the parent's from
 another session clearing the partition's own default between the statement and
 the read: both read back as none beside a parent default. Either way nothing

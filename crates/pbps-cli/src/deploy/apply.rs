@@ -1330,20 +1330,17 @@ pub(super) fn dropped_referrer_names(changes: &pbps_model::ChangeSet) -> BTreeSe
         .collect()
 }
 
-/// What ends a guard refusal of a transactional apply. Nothing moved for
-/// [`guard::StoredAsParent`], and applying again is refused the same way, so
-/// the sentence about what moved would send the user in a circle.
+/// What ends a guard refusal of a transactional apply. A refusal for a default
+/// the engine stored as its parent's is told by the one function that decides
+/// that (DEC-3441.1); any other is a state that moved.
 fn rolled_back_after_movement(e: anyhow::Error) -> anyhow::Error {
-    if e.downcast_ref::<guard::StoredAsParent>().is_some() {
-        return anyhow::anyhow!(
-            "{e:#}\n\nNothing has been applied — the transaction was rolled back."
-        );
-    }
-    anyhow::anyhow!(
-        "{e:#}\n\n\
-         Nothing has been applied — the transaction was rolled back. `pbps verify` \
-         shows what moved; then apply again."
-    )
+    guard::StoredAsParent::told(e, guard::StoredAsParentCaller::Transaction, |e| {
+        anyhow::anyhow!(
+            "{e:#}\n\n\
+             Nothing has been applied — the transaction was rolled back. `pbps verify` \
+             shows what moved; then apply again."
+        )
+    })
 }
 
 #[cfg(test)]

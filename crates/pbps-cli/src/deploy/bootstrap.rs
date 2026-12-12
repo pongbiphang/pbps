@@ -780,8 +780,10 @@ pub(super) async fn bootstrap_async(
                 let names = pbps_model::plan_names::PlanNames::of(&cs.changes, &ids)?;
                 guard::refuse_stored_as_parent(dialect.as_ref(), cs, &names, &built.schema)
                     .map_err(|e| {
-                        anyhow::anyhow!(
-                            "{e:#}\n\nNothing was built — the build's transaction was rolled back."
+                        guard::StoredAsParent::told(
+                            e.into(),
+                            guard::StoredAsParentCaller::Build,
+                            std::convert::identity,
                         )
                     })?;
                 // And it can take one back. `ddl_command_end` fires on `GRANT`
