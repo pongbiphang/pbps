@@ -531,6 +531,7 @@ mod tests {
         alters_modules_in_place,
         rebuilds_tables,
         needs_table_rebuild,
+        rebuild_risks,
         rebuild_performs,
         rebuild_heads,
         table_rebuild_refusal,

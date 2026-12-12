@@ -1533,6 +1533,13 @@ fn a_trigger_refuses_a_rebuild_and_no_change_in_place() {
     let (rc, said, wrote) = plan_db(&p, "dropped.plan.json");
     assert_eq!(rc, 0, "{said}");
     assert!(wrote && said.contains("rebuild table main.items"), "{said}");
+    // The trigger goes with the table it is on, so its own drop has to run
+    // before the rebuild replaces that table.
+    applies_and_settles(
+        &p,
+        &p.dir.join("dropped.plan.json"),
+        "destructive,narrowing,table-rebuild",
+    );
 }
 
 /// A key to the table, one the model holds and one it does not, and a table

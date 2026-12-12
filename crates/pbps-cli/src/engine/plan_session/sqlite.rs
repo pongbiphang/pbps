@@ -5155,7 +5155,7 @@ mod tests {
             .expect("read")
             .schema;
         let mut ids = IdsFile::default();
-        for (name, _) in &read.tables {
+        for name in read.tables.keys() {
             ids.tables.insert(table_uid(&name.name), name.clone());
         }
         (tmp, conn, read, ids)
