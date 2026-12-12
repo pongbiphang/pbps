@@ -1858,3 +1858,51 @@ fn a_table_rename_lists_a_column_entry_of_the_table_by_its_own_text() {
     }
     assert!(!said.contains("still names `app.child`"), "{said}");
 }
+
+/// #3497: a declarations directory that cannot be looked at is not a missing one.
+/// `Path::is_dir()` said so for any metadata error; the real error (here a
+/// symlink loop, the same kind of thing as a parent the user cannot traverse) is
+/// what the user has to fix, and `validate`, `plan` and `rename` all give it.
+#[cfg(unix)]
+#[test]
+fn an_unreadable_declarations_directory_reports_its_error_not_a_missing_directory() {
+    let p = Project::new(POSTGRES);
+    let schema = p.dir.join("schema");
+    std::fs::remove_dir_all(&schema).unwrap();
+    std::os::unix::fs::symlink("schema", &schema).unwrap();
+    for args in [
+        &["validate"][..],
+        &["plan"],
+        &["rename", "a.b.c", "d"],
+        &["rename-table", "a.b", "a.c"],
+    ] {
+        let said = text(&p.run(args));
+        assert!(said.contains("pbps::load::io"), "{args:?}: {said}");
+        assert!(said.contains("symbolic links"), "{args:?}: {said}");
+        assert!(
+            !said.contains("no declarations directory"),
+            "{args:?}: {said}"
+        );
+    }
+}
+
+/// #3497's negatives: a missing `schema` and a `schema` that is a regular file are
+/// both a project with no declarations directory, as they always were.
+#[test]
+fn a_missing_or_regular_file_declarations_directory_is_still_no_declarations_directory() {
+    for regular in [false, true] {
+        let p = Project::new(POSTGRES);
+        let schema = p.dir.join("schema");
+        std::fs::remove_dir_all(&schema).unwrap();
+        if regular {
+            std::fs::write(&schema, "not a directory").unwrap();
+        }
+        for args in [&["validate"][..], &["plan"], &["rename", "a.b.c", "d"]] {
+            let said = text(&p.run(args));
+            assert!(
+                said.contains("no declarations directory"),
+                "regular={regular} {args:?}: {said}"
+            );
+        }
+    }
+}
