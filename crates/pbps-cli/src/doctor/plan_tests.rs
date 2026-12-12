@@ -1365,6 +1365,8 @@ fn securables_over_tables() -> Vec<Securable> {
             Securable::AnyColumn(table.clone()),
             Securable::Referrers(table.clone(), Default::default()),
             Securable::Grant(pbps_model::GrantTarget::Object(table.clone())),
+            Securable::Children(table.clone(), "old".into()),
+            Securable::Children(table.clone(), "c".into()),
             Securable::Reached(write(RowOperation::Delete)),
             Securable::Numbered(write(RowOperation::Insert {
                 columns: columns(&["old", "c"]),
@@ -1417,6 +1419,47 @@ fn renames_found_by_key_give_what_the_fold_over_every_rename_gave() {
     for on in securables_over_tables() {
         assert_eq!(Renames::default().before(on.clone()), on);
     }
+}
+
+/// A demand that names no column is moved by renames of its table alone: a
+/// table with many column renames costs it nothing, and the answer is still
+/// the one the fold over every rename gave.
+#[test]
+fn table_only_demands_do_not_visit_column_renames() {
+    let [t0, t1, ..] = <[ObjectName; 6]>::try_from(table_names()).unwrap();
+    let rel = |t: &ObjectName| Securable::Relation(t.clone());
+    let cols = |t: &ObjectName, c: &str| Securable::Columns(t.clone(), [c.into()].into());
+    let mut renames = vec![(rel(&t0), rel(&t1))];
+    for n in 0..30_000 {
+        renames.push((
+            cols(&t1, &format!("c{n}")),
+            cols(&t1, &format!("c{}", n + 1)),
+        ));
+    }
+    let mut indexed = Renames::default();
+    for rename in &renames {
+        indexed.push(rename.clone());
+    }
+    let table_only = [
+        rel(&t1),
+        Securable::AnyColumn(t1.clone()),
+        Securable::Referrers(t1.clone(), Default::default()),
+        Securable::Grant(pbps_model::GrantTarget::Object(t1.clone())),
+    ];
+    let start = std::time::Instant::now();
+    for _ in 0..750 {
+        for on in &table_only {
+            let back = indexed.before(on.clone());
+            assert_eq!(back, on.before_rename(&rel(&t0), &rel(&t1)));
+        }
+    }
+    assert!(start.elapsed().as_secs_f32() < 1.0, "{:?}", start.elapsed());
+    // Negative: a demand that names columns still meets them.
+    let named = Securable::Columns(t1.clone(), ["c30000".into()].into());
+    assert_eq!(
+        indexed.before(named),
+        Securable::Columns(t0.clone(), ["c0".into()].into())
+    );
 }
 
 /// Earlier grants are found by the securables that own a demand, and give the

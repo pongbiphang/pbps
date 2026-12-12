@@ -196,12 +196,32 @@ pub(crate) fn demands(change: &Change, statements: &[pbps_dialect::Statement]) -
                 };
                 d.rename(columns(from), columns(to));
             }
-            ColumnChange::AlterColumnType { column, to, .. } => {
+            ColumnChange::AlterColumnType {
+                column,
+                to,
+                from_nullable,
+                to_nullable,
+                through_external_partitions,
+                ..
+            } => {
                 d.own(&column.table);
                 d.uses(to);
+                if !from_nullable && *to_nullable && *through_external_partitions {
+                    d.clears_external_partitions(column);
+                }
             }
-            ColumnChange::AlterColumnNullability { column, .. }
-            | ColumnChange::AlterColumnExpression { column, .. } => d.own(&column.table),
+            ColumnChange::AlterColumnNullability {
+                column,
+                to_nullable,
+                through_external_partitions,
+                ..
+            } => {
+                d.own(&column.table);
+                if *to_nullable && *through_external_partitions {
+                    d.clears_external_partitions(column);
+                }
+            }
+            ColumnChange::AlterColumnExpression { column, .. } => d.own(&column.table),
             // The DEFAULT, and with a `serial`'s its sequence, are gone for
             // an insert after the change.
             ColumnChange::DropColumn { column, .. }
@@ -646,6 +666,16 @@ impl Spend {
         }
     }
 
+    /// A loosened `NOT NULL` on a parent with external partitions appends a
+    /// statement per partition that kept its own (`clear_external_partitions`):
+    /// `ALTER TABLE <partition> ALTER COLUMN ... DROP NOT NULL`, which needs
+    /// that partition's owner and `USAGE` on its schema (measured on 16 and
+    /// 18). The plan lists none of them, so the answer finds them.
+    fn clears_external_partitions(&mut self, column: &pbps_model::ColumnRef) {
+        let children = Securable::Children(column.table.clone(), column.name.clone());
+        self.need(Right::Ownership, children);
+    }
+
     fn rename(&mut self, from: Securable, to: Securable) {
         self.0.renames.push((from, to));
     }
@@ -707,6 +737,7 @@ impl Spend {
                 | Securable::Columns(..)
                 | Securable::AnyColumn(_)
                 | Securable::Referrers(..)
+                | Securable::Children(..)
                 | Securable::Reached(_)
                 | Securable::Numbered(_)
                 | Securable::Replaced(_)
@@ -718,15 +749,11 @@ impl Spend {
         // A rename's target is named only by its final spelling, which the
         // second statement of a move-and-rename never uses: that statement
         // names the object by its new schema and the old name. So a schema a
-        // rename moves into needs `USAGE` where any statement names an
-        // object qualified by it (measured on 16 and 18, DEC-3443.4); a
-        // move alone names it bare, as `CREATE` alone covers.
-        let into = self.0.renames.iter().filter_map(|(_, to)| {
-            let schema = schema_of(to)?;
-            let qualified = format!("{}.", quote(&schema).ok()?);
-            let named = statements.iter().any(|st| st.sql.contains(&qualified));
-            named.then_some(schema)
-        });
+        // rename moves into needs `USAGE` where the change both moves and
+        // renames (measured on 16 and 18, DEC-3443.4); a move alone names it
+        // bare, as `CREATE` alone covers. Read from the change, never from
+        // the SQL text, which a quoted schema name can imitate.
+        let into = self.0.renames.iter().filter_map(moved_and_renamed);
         let named = self.0.needs.iter().map(|demand| &demand.on);
         let created = self.0.creates.iter().filter(|on| named_again(on));
         let schemas: std::collections::BTreeSet<String> = named
@@ -741,6 +768,20 @@ impl Spend {
     }
 }
 
+/// The schema a rename moves an object into, where it also changes the
+/// object's name: the emitter then writes `SET SCHEMA` and a `RENAME`
+/// naming the object in that schema.
+fn moved_and_renamed((from, to): &(Securable, Securable)) -> Option<String> {
+    let (Securable::Relation(from) | Securable::Type(from) | Securable::Search(_, from)) = from
+    else {
+        return None;
+    };
+    let (Securable::Relation(to) | Securable::Type(to) | Securable::Search(_, to)) = to else {
+        return None;
+    };
+    (from.schema != to.schema && from.name != to.name).then(|| to.schema.clone())
+}
+
 /// The schema a statement names `on` in, qualified.
 fn schema_of(on: &Securable) -> Option<String> {
     match on {
@@ -753,6 +794,8 @@ fn schema_of(on: &Securable) -> Option<String> {
         // The sequences are named by OID in their DEFAULTs: no schema's
         // `USAGE` (measured on 16 and 18).
         Securable::Numbered(_) => None,
+        // Each child's own schema is asked with it, as the answer finds it.
+        Securable::Children(..) => None,
         // Read by the name `pg_get_serial_sequence` gives, in its schema.
         Securable::Replaced(c) => Some(c.table.schema.clone()),
         Securable::Reached(write) => Some(write.table.schema.clone()),

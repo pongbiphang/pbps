@@ -558,6 +558,11 @@ pub enum Securable {
     /// out of a DEFAULT read them inside their statements, and the plan does
     /// not name them. The keys the plan drops before are left out.
     Referrers(ObjectName, BTreeSet<(ObjectName, String)>),
+    /// Every table inheriting from this one that holds its own `NOT NULL` on
+    /// the column, found when the question is asked: the statements a
+    /// parent's loosening appends name each in a statement of their own
+    /// (`clear_external_partitions`), and the plan lists none of them.
+    Children(ObjectName, ColumnName),
     /// Every relation the data-trigger guard's closure locks beyond the table
     /// a write names (the tables its foreign-key actions write), found when
     /// the question is asked, as the guard finds them.
@@ -782,6 +787,7 @@ impl Securable {
             Self::Schema(_)
             | Self::Relation(_)
             | Self::Referrers(..)
+            | Self::Children(..)
             | Self::Reached(_)
             | Self::Numbered(_)
             | Self::Type(_)
@@ -810,6 +816,7 @@ impl Securable {
             | Self::Columns(t, _)
             | Self::AnyColumn(t)
             | Self::Referrers(t, _)
+            | Self::Children(t, _)
             | Self::Grant(GrantTarget::Object(t)) => Some(t),
             Self::Reached(w) | Self::Numbered(w) => Some(&w.table),
             Self::Grant(GrantTarget::Sequence(c)) | Self::Replaced(c) => Some(&c.table),
@@ -819,6 +826,33 @@ impl Securable {
             | Self::Extension(_)
             | Self::Search(..)
             | Self::Grant(GrantTarget::Routine(_) | GrantTarget::Schema(_)) => None,
+        }
+    }
+
+    /// Whether a rename of a column of its table can change how this
+    /// securable is named: exactly the shapes [`Self::before_rename`] reads a
+    /// column rename into. A securable that names no column is moved by a
+    /// rename of its table alone.
+    #[must_use]
+    pub fn names_columns(&self) -> bool {
+        match self {
+            Self::Columns(..)
+            | Self::Children(..)
+            | Self::Reached(_)
+            | Self::Numbered(_)
+            | Self::Replaced(_)
+            | Self::Grant(GrantTarget::Sequence(_)) => true,
+            Self::Schema(_)
+            | Self::Relation(_)
+            | Self::AnyColumn(_)
+            | Self::Referrers(..)
+            | Self::Type(_)
+            | Self::Routine(_)
+            | Self::Extension(_)
+            | Self::Search(..)
+            | Self::Grant(
+                GrantTarget::Object(_) | GrantTarget::Routine(_) | GrantTarget::Schema(_),
+            ) => false,
         }
     }
 
@@ -837,6 +871,7 @@ impl Securable {
                 | Self::Columns(t, _)
                 | Self::AnyColumn(t)
                 | Self::Referrers(t, _)
+                | Self::Children(t, _)
                 | Self::Grant(GrantTarget::Object(t)),
                 Self::Relation(was),
                 Self::Relation(now),
@@ -869,6 +904,13 @@ impl Securable {
                 Self::Relation(now),
             ) if &c.table == now => {
                 c.table = was.clone();
+            }
+            (Self::Children(t, c), Self::Columns(_, was), Self::Columns(table, now))
+                if t == table && now.len() == 1 && now.contains(c) =>
+            {
+                if let Some(was) = was.first() {
+                    *c = was.clone();
+                }
             }
             (Self::Columns(t, columns), Self::Columns(_, was), Self::Columns(table, now))
                 if t == table && now.len() == 1 && columns.is_superset(now) =>

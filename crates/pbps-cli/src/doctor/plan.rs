@@ -122,9 +122,13 @@ type Rename = (Securable, Securable);
 #[derive(Default)]
 struct Renames {
     all: Vec<Rename>,
-    /// Positions in `all`, ascending, by the target itself and by its table.
+    /// Positions in `all`, ascending, by the target itself, by the table a
+    /// rename of a relation moves, and by the table a rename of one of its
+    /// columns moves. Kept apart: a table-only demand is moved by the
+    /// first alone, so a table with many column renames costs it none.
     by_target: BTreeMap<Securable, Vec<usize>>,
     by_table: BTreeMap<ObjectName, Vec<usize>>,
+    by_column: BTreeMap<ObjectName, Vec<usize>>,
 }
 
 impl Renames {
@@ -132,7 +136,12 @@ impl Renames {
         let at = self.all.len();
         self.by_target.entry(rename.1.clone()).or_default().push(at);
         if let Some(table) = rename.1.table() {
-            self.by_table.entry(table.clone()).or_default().push(at);
+            let renames = if let Securable::Relation(_) = &rename.1 {
+                &mut self.by_table
+            } else {
+                &mut self.by_column
+            };
+            renames.entry(table.clone()).or_default().push(at);
         }
         self.all.push(rename);
     }
@@ -148,7 +157,11 @@ impl Renames {
                 below.checked_sub(1).map(|i| positions[i])
             };
             let by_table = on.table().and_then(|t| latest(self.by_table.get(t)));
-            let Some(at) = latest(self.by_target.get(&on)).max(by_table) else {
+            let by_column = on
+                .table()
+                .filter(|_| on.names_columns())
+                .and_then(|t| latest(self.by_column.get(t)));
+            let Some(at) = latest(self.by_target.get(&on)).max(by_table).max(by_column) else {
                 return on;
             };
             let (from, to) = &self.all[at];

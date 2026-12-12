@@ -1675,3 +1675,118 @@ fn every_schema_an_emitted_statement_names_an_object_in_is_asked_usage() {
         }
     }
 }
+
+/// The destination schema of a move is asked `USAGE` only where the change
+/// also renames, read from the change and not from the SQL text: a schema
+/// named `old"dst` holds `"dst".` inside its quoted spelling.
+#[test]
+fn a_destination_usage_follows_the_change_and_not_the_sql_text() {
+    let pg = crate::Postgres::new();
+    let asks = |d: &Demands| {
+        has(
+            d,
+            Right::Privilege("USAGE"),
+            Securable::Schema("dst".into()),
+        )
+    };
+    let ty = |schema: &str, name: &str| pbps_model::TypeRef::new(schema, name).unwrap();
+    let table = |name: &str| {
+        Change::Table(TableChange::RenameTable {
+            uid: Uid::generate(UidKind::Table),
+            from: ObjectName::new("old\"dst", "t"),
+            to: ObjectName::new("dst", name),
+            defaults: Vec::new(),
+        })
+    };
+    let r#type = |name: &str| {
+        Change::Type(pbps_model::TypeChange::RenameType {
+            uid: Uid::generate(UidKind::Type),
+            from: ty("old\"dst", "e"),
+            to: ty("dst", name),
+            definition: Box::new(pbps_model::ManagedType::Enum {
+                values: vec!["a".into()],
+            }),
+        })
+    };
+    let changes = [
+        ("table moved and renamed", true, table("u")),
+        ("table moved", false, table("t")),
+        ("type moved and renamed", true, r#type("f")),
+        ("type moved", false, r#type("e")),
+    ];
+    for (shape, renamed, change) in changes {
+        let statements = super::super::emit(&pg, &change, pbps_model::Strategy::default())
+            .unwrap_or_else(|e| panic!("{shape}: {e:?}"));
+        let d = super::demands(&change, &statements);
+        assert_eq!(asks(&d), renamed, "{shape}: {d:?}");
+        // The change alone says it, whatever the statements are.
+        assert_eq!(asks(&super::demands(&change, &[])), renamed, "{shape}");
+    }
+}
+
+/// A loosened `NOT NULL` on a parent with external partitions asks for the
+/// partitions the cleanup names; none of the other forms does.
+#[test]
+fn a_loosening_through_external_partitions_asks_for_the_partitions_it_clears() {
+    let children = Securable::Children(t("app.p"), "id".into());
+    let nullability = |to_nullable, through| {
+        demands(&Change::Column(ColumnChange::AlterColumnNullability {
+            uid: Uid::generate(UidKind::Column),
+            column: t("app.p").column("id"),
+            ty: "integer".parse().unwrap(),
+            to_nullable,
+            through_external_partitions: through,
+            collation: None,
+        }))
+    };
+    assert!(has(
+        &nullability(true, true),
+        Right::Ownership,
+        children.clone()
+    ));
+    // Negative: tightening, and a parent without external partitions.
+    assert!(!has(
+        &nullability(false, true),
+        Right::Ownership,
+        children.clone()
+    ));
+    assert!(!has(
+        &nullability(true, false),
+        Right::Ownership,
+        children.clone()
+    ));
+    let retype = |from_nullable, to_nullable, through| {
+        demands(&Change::Column(ColumnChange::AlterColumnType {
+            uid: Uid::generate(UidKind::Column),
+            column: t("app.p").column("id"),
+            from: "integer".parse().unwrap(),
+            to: "bigint".parse().unwrap(),
+            from_nullable,
+            to_nullable,
+            from_collation: None,
+            to_collation: None,
+            through_external_partitions: through,
+            using: None,
+        }))
+    };
+    assert!(has(
+        &retype(false, true, true),
+        Right::Ownership,
+        children.clone()
+    ));
+    assert!(!has(
+        &retype(true, true, true),
+        Right::Ownership,
+        children.clone()
+    ));
+    assert!(!has(
+        &retype(false, false, true),
+        Right::Ownership,
+        children.clone()
+    ));
+    assert!(!has(
+        &retype(false, true, false),
+        Right::Ownership,
+        children
+    ));
+}

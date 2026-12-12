@@ -194,6 +194,23 @@ const CASES: &[Case] = &[
               END IF; END $$;",
         expect: Expect::Demand,
     },
+    // The statement a loosened parent's cleanup appends for each external
+    // partition that kept its own NOT NULL (emit.rs `clear_external_partitions`),
+    // named qualified: the partition's owner and `USAGE` on its schema.
+    Case {
+        shape: "DROP NOT NULL on an external partition",
+        setup: "CREATE SCHEMA {s}_c AUTHORIZATION {o}; \
+                CREATE TABLE {s}.p (id int) PARTITION BY RANGE (id); \
+                CREATE TABLE {s}_c.k (id int NOT NULL); \
+                ALTER TABLE {s}.p ATTACH PARTITION {s}_c.k FOR VALUES FROM (0) TO (10); \
+                ALTER TABLE {s}.p OWNER TO {o}; ALTER TABLE {s}_c.k OWNER TO {o};",
+        parts: &[
+            "ALTER TABLE {s}_c.k OWNER TO {a};",
+            "GRANT USAGE ON SCHEMA {s}_c TO {a};",
+        ],
+        run: "ALTER TABLE {s}_c.k ALTER COLUMN id DROP NOT NULL;",
+        expect: Expect::Demand,
+    },
     // Negatives: these renames check ownership alone, so a demand for
     // `CREATE` on the schema would over-ask (a type, a column, a constraint,
     // an enum value, a trigger, a policy).
@@ -955,6 +972,8 @@ async fn measure(base: &str, major: &str) {
     a_fenced_read_runs_no_policy_function(base, &names).await;
     questions_as_the_login(base, &names, major).await;
     a_guarded_rename_asks_only_while_the_name_differs(base, &names, major).await;
+    the_cleanup_of_external_partitions_asks_each_child_that_kept_its_not_null(base, &names, major)
+        .await;
 
     superuser(
         base,
@@ -1905,4 +1924,96 @@ async fn a_guarded_rename_asks_only_while_the_name_differs(base: &str, names: &N
         .await
         .expect("a schema the login cannot use loses no answer");
     check(&rights, "without USAGE");
+}
+
+/// A parent's loosened `NOT NULL` clears the one each external partition kept,
+/// by a statement of its own per partition (`clear_external_partitions`). The
+/// plan names none of them, so the answer finds them as the cleanup does:
+/// each direct child holding `NOT NULL` on the column, asked its owner and
+/// `USAGE` on its schema, and none that does not hold it.
+async fn the_cleanup_of_external_partitions_asks_each_child_that_kept_its_not_null(
+    base: &str,
+    names: &Names,
+    major: &str,
+) {
+    superuser(
+        base,
+        &names.db,
+        &fill(
+            "CREATE SCHEMA h AUTHORIZATION {o}; GRANT USAGE ON SCHEMA h TO {a}; \
+             CREATE SCHEMA hc AUTHORIZATION {o}; \
+             CREATE TABLE h.p (id int, v int) PARTITION BY RANGE (id); \
+             CREATE TABLE h.k1 (id int NOT NULL, v int); \
+             CREATE TABLE hc.k2 (id int NOT NULL, v int); \
+             CREATE TABLE h.k3 (id int, v int NOT NULL); \
+             ALTER TABLE h.p ATTACH PARTITION h.k1 FOR VALUES FROM (0) TO (10); \
+             ALTER TABLE h.p ATTACH PARTITION hc.k2 FOR VALUES FROM (10) TO (20); \
+             ALTER TABLE h.p ATTACH PARTITION h.k3 FOR VALUES FROM (20) TO (30); \
+             ALTER TABLE h.k1 OWNER TO {a}; ALTER TABLE hc.k2 OWNER TO {o}; \
+             ALTER TABLE h.k3 OWNER TO {o};",
+            "h",
+            names,
+        ),
+    )
+    .await;
+    let parent = pbps_model::ObjectName::new("h", "p");
+    let asking = |table: &pbps_model::ObjectName, column: &str| Asked {
+        demand: Demand::new(
+            Right::Ownership,
+            Securable::Children(table.clone(), column.into()),
+        ),
+        created: false,
+        regranted: Default::default(),
+    };
+    let asked = vec![
+        asking(&parent, "id"),
+        asking(&parent, "gone"),
+        asking(&pbps_model::ObjectName::new("h", "absent"), "id"),
+    ];
+    let mut conn = Conn::connect(
+        Driver::Postgres,
+        &connection(base, &names.db, Some(&names.login)),
+    )
+    .await
+    .expect("connect as the login");
+    let rights = pbps_pg::doctor::plan_rights(&mut conn, &asked)
+        .await
+        .expect("every question is readable as the narrow login");
+    let said = |i: usize| -> Vec<(String, String, Holding)> {
+        (rights.answers.iter().filter(|a| a.asked == i))
+            .map(|a| (a.right.clone(), a.on.clone(), a.holding))
+            .collect()
+    };
+    // `h.k3` holds no NOT NULL on `id`, so the cleanup never names it.
+    assert_eq!(
+        said(0),
+        vec![
+            (
+                "OWNERSHIP".into(),
+                "TABLE \"h\".\"k1\"".into(),
+                Holding::Held
+            ),
+            ("USAGE".into(), "SCHEMA \"h\"".into(), Holding::Held),
+            (
+                "OWNERSHIP".into(),
+                "TABLE \"hc\".\"k2\"".into(),
+                Holding::Missing
+            ),
+            ("USAGE".into(), "SCHEMA \"hc\"".into(), Holding::Missing),
+        ],
+        "PostgreSQL {major}: {:?}",
+        rights.answers
+    );
+    // Negatives: a column no child holds, and a parent that is not there,
+    // ask nothing.
+    assert!(
+        said(1).is_empty(),
+        "PostgreSQL {major}: {:?}",
+        rights.answers
+    );
+    assert!(
+        said(2).is_empty(),
+        "PostgreSQL {major}: {:?}",
+        rights.answers
+    );
 }

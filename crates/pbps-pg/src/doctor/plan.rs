@@ -84,6 +84,10 @@ pub async fn plan_rights(conn: &mut Conn, asked: &[Asked]) -> Result<PlanRights,
         }
         match (&demand.on, &demand.right) {
             (On::Referrers(o, gone), Right::Privilege(word)) => referrers.push((i, o, gone, *word)),
+            (On::Children(parent, column), Right::Ownership) => {
+                let answers = children_answers(conn, i, parent, column.raw()).await?;
+                rights.answers.extend(answers);
+            }
             (On::Numbered(write), Right::Privilege(word)) => {
                 let answers = numbered_answers(conn, i, write, word).await?;
                 rights.answers.extend(answers);
@@ -326,12 +330,62 @@ fn created_kind(on: &On) -> Option<(&str, super::data::Created)> {
         }
         On::Schema(_)
         | On::Referrers(..)
+        | On::Children(..)
         | On::Reached(_)
         | On::Numbered(_)
         | On::Search(..)
         | On::Extension(_)
         | On::Grant(_) => None,
     }
+}
+
+/// The tables inheriting from `parent` that hold their own `NOT NULL` on
+/// `column`, found in the catalog as `clear_external_partitions` finds them
+/// (direct children by `pg_inherits`): each gets its own `ALTER TABLE`, which
+/// asks its owner and `USAGE` on its schema, as the apply login. None found
+/// asks nothing, as the statement then runs on nothing.
+async fn children_answers(
+    conn: &mut Conn,
+    i: usize,
+    parent: &ObjectName,
+    column: &str,
+) -> Result<Vec<Answer>, DbError> {
+    let rows = conn
+        .query_with(
+            "SELECT cn.nspname AS schema_name, c.relname AS table_name,
+                    pg_catalog.pg_has_role(current_user, c.relowner, 'USAGE') AS owns,
+                    pg_catalog.has_schema_privilege(cn.oid, 'USAGE') AS usage_ok
+               FROM pg_catalog.pg_class p
+               JOIN pg_catalog.pg_namespace pn ON pn.oid = p.relnamespace
+               JOIN pg_catalog.pg_inherits i ON i.inhparent = p.oid
+               JOIN pg_catalog.pg_attribute a
+                 ON a.attrelid = i.inhrelid AND a.attname = $3 AND a.attnotnull
+               JOIN pg_catalog.pg_class c ON c.oid = i.inhrelid
+               JOIN pg_catalog.pg_namespace cn ON cn.oid = c.relnamespace
+              WHERE pn.nspname = $1 AND p.relname = $2
+              ORDER BY cn.nspname, c.relname",
+            &[
+                Param::Str(&parent.schema),
+                Param::Str(&parent.name),
+                Param::Str(column),
+            ],
+        )
+        .await?;
+    let mut out = Vec::new();
+    for row in &rows {
+        let child = ObjectName::new(text(row, "schema_name")?, text(row, "table_name")?);
+        let (on, schema) = (
+            On::Relation(child.clone()),
+            On::Schema(child.schema.clone()),
+        );
+        let said = answer(i, OWNERSHIP, spell(&on), flag(row, "owns")?.into());
+        out.push(fixed(said, || {
+            super::remedy::remedy(&Right::Ownership, &on, None)
+        }));
+        let said = answer(i, "USAGE", spell(&schema), flag(row, "usage_ok")?.into());
+        out.push(fixed(said, || usage_of(&schema)));
+    }
+    Ok(out)
 }
 
 /// The sequences an insert calls `nextval` on: those the DEFAULT of each
@@ -560,6 +614,13 @@ pub(super) fn spell(on: &On) -> String {
     match on {
         On::Schema(s) => format!("SCHEMA {}", spelled(s)),
         On::Relation(o) | On::Referrers(o, _) => format!("TABLE {}", two(o)),
+        On::Children(o, c) => {
+            let column = spelled(c.raw());
+            format!(
+                "the partitions of TABLE {} that hold their own NOT NULL on {column}",
+                two(o)
+            )
+        }
         On::Reached(w) => format!(
             "the tables the foreign-key actions of a write to TABLE {} write",
             two(&w.table)
@@ -692,7 +753,9 @@ fn catalog_key(on: &On) -> (&'static str, String, String, String) {
             )
         }
         // Asked by their own questions above.
-        On::Referrers(o, _) | On::Grant(pbps_model::GrantTarget::Object(o)) => object("none", o),
+        On::Referrers(o, _)
+        | On::Children(o, _)
+        | On::Grant(pbps_model::GrantTarget::Object(o)) => object("none", o),
         On::Reached(w) | On::Numbered(w) => object("none", &w.table),
         On::Grant(_) => ("none", String::new(), String::new(), String::new()),
     }

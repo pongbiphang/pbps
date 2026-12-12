@@ -1995,3 +1995,38 @@ privileged statement. A primary key dropped `IF pk IS NOT NULL` asks table
 ownership; the plan drops a key its baseline holds, so the branch that
 drops it is the one taken, and the demand stays unconditional. A constraint clone
 renamed `IF c <> new name` needs ownership of the table alone.
+
+<a id="dec-3443-6"></a>
+
+**DEC-3443.6. A loosened NOT NULL asks the partitions its cleanup names, and a destination's USAGE is read from the change (#3443).**
+On PostgreSQL 18 a parent with external partitions that drops a column's
+`NOT NULL`, or retypes it nullable, appends one `ALTER TABLE <partition> ALTER
+COLUMN ... DROP NOT NULL` for each partition that kept its own
+(`clear_external_partitions`). The plan lists none of them, so the demand is
+`Securable::Children(parent, column)`, which the PostgreSQL answer resolves as
+the cleanup does (direct children by `pg_inherits` holding `attnotnull` on the
+column): ownership of each and `USAGE` on its schema, measured on 16 and 18 (the
+statement fails without either). No child found asks nothing, as the statement
+then runs on nothing. A child a plan itself attaches before the cleanup is not
+known when the plan is checked; external partitions are by definition not the
+plan's.
+
+Swept: every other statement the emitters write that names a table other than
+the change's own securable. Index and constraint clones of a detach (DEC-3443.5),
+the owned sequence of a retune and a `serial` (DEC-3443.2), referencing tables
+(`Referrers`), the tables a data trigger's foreign-key actions write (`Reached`)
+and the parent a drop or a detach names are asked. A parent's `ALTER TABLE` that
+recurses into its partitions (`ADD COLUMN`, `ALTER TYPE`, `SET DEFAULT`, `ADD
+CHECK`, `RENAME COLUMN`, nullability) needs ownership of every partition too
+(measured on 16 and 18), and no demand asks it: it names no table, so it is not
+this shape, and it is left for a decision of its own.
+
+The destination of a move that also renames is asked `USAGE` because the
+change moves and renames, not because the emitted text holds the destination's
+quoted spelling: a schema named `old"dst` holds `"dst".` inside its own.
+A move alone is bare and asks `CREATE` only (DEC-3443.4).
+
+Rename lookups by table are kept apart for relation renames and column renames:
+a demand consults a table's column renames only if it names columns
+(`Securable::names_columns`), so a table with many column renames costs a
+table-only demand nothing.
