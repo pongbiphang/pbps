@@ -2155,19 +2155,35 @@ pub fn in_place_default_edits(server: &str, drop_function: bool) {
             );
         }
     } else {
-        for (partition, to) in [(false, "2"), (true, "3")] {
-            let changes = edits(&saved, partition);
-            assert_eq!(
-                changes.len(),
-                1,
-                "an edit without a drop stays whole: {saved:?}"
-            );
-            assert_eq!(changes[0].1.as_deref(), Some("app.f(1)"));
-            assert_eq!(changes[0].2.as_deref(), Some(to));
-        }
-        if let PlanAnalysis::Resolved(evidence) = &saved.analysis {
-            evidence.ordering().validate(&saved.changes).unwrap();
-        }
+        // The plan rewrites defaults, so it is resolved (DEC-3206.1), and the
+        // resolved order releases each old binding before it sets the new
+        // value. The plan without a resolver, above, holds one edit each.
+        let PlanAnalysis::Resolved(evidence) = &saved.analysis else {
+            panic!("a rewritten default asks the resolver: {saved:?}");
+        };
+        evidence.ordering().validate(&saved.changes).unwrap();
+        let steps = |partition| {
+            edits(&saved, partition)
+                .into_iter()
+                .map(|(_, from, to)| (from, to))
+                .collect::<Vec<_>>()
+        };
+        let text = |value: &str| Some(value.to_owned());
+        assert_eq!(
+            steps(false),
+            [(text("app.f(1)"), None), (None, text("2"))],
+            "{saved:?}"
+        );
+        // The partition also keeps the declared edit ahead of the two halves.
+        assert_eq!(
+            steps(true),
+            [
+                (text("app.f(1)"), text("3")),
+                (text("app.f(1)"), None),
+                (None, text("3")),
+            ],
+            "{saved:?}"
+        );
     }
     successful(run(
         &d,

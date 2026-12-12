@@ -294,6 +294,8 @@ mod partition_own_keys2990;
 mod partition_trigger1811;
 #[path = "support/rehearsal1671.rs"]
 mod rehearsal1671;
+#[path = "support/resolved_add_only3206.rs"]
+mod resolved_add_only3206;
 #[path = "support/resolved_adds1671.rs"]
 mod resolved_adds1671;
 #[path = "support/resolved_attach3075.rs"]
@@ -1825,7 +1827,7 @@ fn resolver_publishes_in_place_default_edits_before_dropping_their_function() {
 
 #[test]
 #[ignore = "needs live PostgreSQL 16 and 18"]
-fn resolver_keeps_default_edits_whole_without_dropping_their_function() {
+fn resolver_publishes_in_place_default_edits_without_dropping_their_function() {
     resolver_publication::in_place_default_edits(&server(), false);
 }
 

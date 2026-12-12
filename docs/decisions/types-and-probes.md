@@ -4339,6 +4339,11 @@ The ledger stores the actual read-back and advances only the approved
 expression payload, so applying a saved plan needs no checkout or resolver.
 
 
+*Amended by [DEC-3206.1](resolver.md#dec-3206-1): with a resolver selected,
+the ordinary rebuild this entry keeps is published as a resolved plan, and an
+unavailable resolver refuses it. The ordinary plan is what is left offline or
+with no resolver selected.*
+
 <a id="dec-2354-2"></a>
 
 **DEC-2354.2. Retention compares logical column identities across physical attribute layouts.**
@@ -4421,6 +4426,11 @@ Plan 59 adds the column-default target. Schema set 84 archives the complete
 published set over PR 1's set 83. Existing archives remain unchanged. The state
 format stays unchanged because declared defaults already have their own
 expression and binding maps.
+
+*Amended by [DEC-3206.1](resolver.md#dec-3206-1): with a resolver selected,
+the ordinary `AlterColumnDefault` this entry keeps is published as a resolved plan, and an
+unavailable resolver refuses it. The ordinary plan is what is left offline or
+with no resolver selected.*
 
 <a id="dec-2447-1"></a>
 

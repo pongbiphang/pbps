@@ -149,7 +149,7 @@ pub struct ResolverAssessment {
     /// be able to tell from a proof. Known from the engine's dependency
     /// facts, so zero where none were read.
     pub body_not_checked: usize,
-    /// Kept surfaces the plan recreates from their declarations anyway.
+    /// Surfaces the plan creates from their declarations, new or again.
     pub rebuilt: usize,
     /// The identity actually used by the successful resolver run.
     #[serde(skip_serializing_if = "Option::is_none")]
@@ -212,19 +212,19 @@ impl ResolverAssessment {
     /// Why no resolver ran, for the plan's text report. A plan that moves a
     /// name and was answered from the catalog must not be described as one
     /// that moves none: the reader would take a proof for an absence.
+    ///
+    /// No count of created or recreated surfaces: a plan with one needs the
+    /// resolver (DEC-3206.1).
     pub fn not_needed_reason(&self) -> String {
-        let rebuilt = self.rebuilt;
         if self.proven_by_dependency == 0 {
             format!(
-                "this plan moves no name a kept binding could reach ({} unaffected, {rebuilt} \
-                 rebuilt from their declarations)",
+                "this plan moves no name a kept binding could reach ({} unaffected)",
                 self.unaffected
             )
         } else {
             format!(
                 "the dependencies the engine recorded show that no kept binding reads what \
-                 this plan moves ({} unaffected, {} of them proven by dependency; {rebuilt} \
-                 rebuilt from their declarations)",
+                 this plan moves ({} unaffected, {} of them proven by dependency)",
                 self.unaffected, self.proven_by_dependency
             )
         }
@@ -259,7 +259,7 @@ pub enum Refused {
 
 /// The surfaces only the engine can answer, as a report names them.
 pub fn named(assessment: &Assessment) -> String {
-    let names: Vec<String> = assessment.unresolved().map(describe).collect();
+    let names: Vec<String> = assessment.asked().map(describe).collect();
     names.join(", ")
 }
 
@@ -1344,8 +1344,9 @@ mod tests {
         );
     }
 
-    /// A kept view, a second one and a procedural function, beside a routine
-    /// that arrives under a name none of them could reach.
+    /// A kept view, a second one and a procedural function, beside a table
+    /// that arrives under a name none of them could reach. A table creates no
+    /// surface that binds, so the plan's answer rests on the kept ones alone.
     fn arrival_beside_three_kept_surfaces() -> (Schema, Schema) {
         let (mut base, _) = arrival();
         let module = |kind, definition: &str| Module {
@@ -1366,10 +1367,10 @@ mod tests {
             ),
         );
         let mut desired = base.clone();
-        desired.modules.insert(
-            "app.late()".parse().unwrap(),
-            module(ModuleKind::Function, "RETURNS int LANGUAGE sql RETURN 1"),
-        );
+        let mut late = Table::default();
+        late.columns
+            .insert("id".into(), Column::new("int".parse().unwrap()));
+        desired.tables.insert("app.late".parse().unwrap(), late);
         (base, desired)
     }
 
@@ -1399,7 +1400,7 @@ mod tests {
             pbps_diff::diff(base_side, desired_side, &dialect, &Hints::default()).unwrap();
         let needed =
             pbps_diff::resolver::needed_facts(base_side, desired_side, &ordinary, &dialect)
-                .expect("a routine arrives beside kept surfaces");
+                .expect("a table arrives beside kept surfaces");
         let procedural = Surface::Module("app.p()".parse().unwrap());
         let reads_table = Surface::Module("app.v".parse().unwrap());
         let facts = DependencyFacts {
@@ -1555,7 +1556,9 @@ mod tests {
         let Case::Required { assessment, .. } = decide(Some(&selected), &base, &desired) else {
             panic!("an arriving routine is a binding question");
         };
-        assert_eq!(named(&assessment), "app.v");
+        // The routine that arrives binds at creation too, so it is asked beside
+        // the view (DEC-3206.1).
+        assert_eq!(named(&assessment), "app.v, app.t()");
     }
 
     #[test]
@@ -1603,7 +1606,7 @@ mod tests {
         ) else {
             panic!("fallback with no facts must keep plan-level Required");
         };
-        assert_eq!(named(&assessment), "app.v");
+        assert_eq!(named(&assessment), "app.v, app.t()");
 
         // Positive: Ok(Some(facts)) emits no note and narrows unrelated views to NotNeeded.
         let good_facts = pbps_model::resolver::DependencyFacts {
@@ -1621,17 +1624,26 @@ mod tests {
         };
         let (ok_facts, no_note) = unwrap_dependency_facts(Ok(Some(good_facts)));
         assert!(no_note.is_none());
-        assert!(matches!(
-            case_with_facts(
-                Some(&selected),
-                base_side,
-                desired_side,
-                &ordinary,
-                &pg,
-                ok_facts.as_ref(),
-            ),
-            Case::NotNeeded { .. }
-        ));
+        // The view is proven unaffected, but the routine the plan creates is a
+        // question of its own, so the plan still needs the resolver
+        // (DEC-3206.1).
+        let Case::Required { assessment, .. } = case_with_facts(
+            Some(&selected),
+            base_side,
+            desired_side,
+            &ordinary,
+            &pg,
+            ok_facts.as_ref(),
+        ) else {
+            panic!("a created routine is a binding question");
+        };
+        assert_eq!(
+            assessment.unaffected_reason(&pbps_model::resolver::Surface::Module(
+                "app.v".parse().unwrap()
+            )),
+            Some(UnaffectedReason::ByDependency)
+        );
+        assert_eq!(named(&assessment), "app.t()");
     }
 }
 

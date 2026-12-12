@@ -22,8 +22,10 @@ use std::collections::{BTreeMap, BTreeSet};
 pub enum Answer {
     /// Nothing in the plan can move what this surface binds.
     Unaffected,
-    /// The plan already recreates this surface from its declaration, so its
-    /// creation binds afresh whatever the answer would have been.
+    /// The plan creates this surface from its declaration, new or again, so
+    /// its creation binds afresh whatever the answer would have been. That
+    /// binding is read against the target's routines, so the plan needs the
+    /// resolver all the same (DEC-3206.1).
     Rebuild,
     /// Only an engine can say whether a fresh creation binds differently.
     Resolve,
@@ -44,8 +46,8 @@ pub enum UnaffectedReason {
     Unparsed,
 }
 
-/// Every surface the target holds that the plan keeps, by its declared
-/// spelling, with its answer.
+/// Every surface the target holds that the plan keeps, and every surface the
+/// plan creates, by its declared spelling, with its answer.
 #[derive(Debug, Clone, Default, PartialEq, Eq)]
 pub struct Assessment {
     pub questions: BTreeMap<Surface, Answer>,
@@ -54,9 +56,12 @@ pub struct Assessment {
 }
 
 impl Assessment {
+    /// Whether the plan needs a selected resolver: some surface it creates, or
+    /// creates again, binds names against the target, or some kept one may
+    /// bind differently (DEC-3206.1).
     #[must_use]
     pub fn requires_resolution(&self) -> bool {
-        self.questions.values().any(|a| *a == Answer::Resolve)
+        self.questions.values().any(|a| *a != Answer::Unaffected)
     }
 
     #[must_use]
@@ -88,11 +93,12 @@ impl Assessment {
         self.unbound_bodies.len()
     }
 
-    /// The surfaces only an engine can answer, in order.
-    pub fn unresolved(&self) -> impl Iterator<Item = &Surface> {
+    /// The surfaces only an engine can answer, in order: the kept ones it must
+    /// settle and the ones the plan creates, which bind against the target.
+    pub fn asked(&self) -> impl Iterator<Item = &Surface> {
         self.questions
             .iter()
-            .filter(|(_, a)| **a == Answer::Resolve)
+            .filter(|(_, a)| **a != Answer::Unaffected)
             .map(|(s, _)| s)
     }
 }
@@ -353,6 +359,8 @@ struct Classified {
     effects: PlanEffects,
     /// `(base_surface, kept_surface, rebuilt)` for every kept surface.
     kept: Vec<(Surface, Surface, bool)>,
+    /// Surfaces the plan brings that no base surface becomes (DEC-3206.1).
+    added: BTreeSet<Surface>,
 }
 
 fn classify(
@@ -377,11 +385,13 @@ fn classify(
     let steps = step_owners(ordinary, base.ids, desired.ids).ok();
     let mut kept_list = Vec::new();
     let mut carried = BTreeSet::new();
+    let mut matched = BTreeSet::new();
     for surface in surfaces(base.schema, engine.filter_binds) {
         let kept = forward(&surface, &base_names, desired.ids);
         if !after.contains(&kept) {
             continue;
         }
+        matched.insert(kept.clone());
         let table = table_of(&surface).and_then(|t| base_names.table_uid(t));
         let gone = replaced(&surface, &kept, &base_names, &desired_names);
         let rebuilt = gone
@@ -412,7 +422,18 @@ fn classify(
         .filter(|(_, kept, _, gone)| !(*gone && carried.contains(kept)))
         .map(|(surface, kept, rebuilt, _)| (surface, kept, rebuilt))
         .collect();
-    Classified { effects, kept }
+    // The target's own routines are what a surface created now binds, so an
+    // added one is a question whether or not the plan moves a name
+    // (DEC-3206.1). No fact about it exists to narrow the answer.
+    let added = after
+        .into_iter()
+        .filter(|surface| !matched.contains(surface))
+        .collect();
+    Classified {
+        effects,
+        kept,
+        added,
+    }
 }
 
 fn assessed_with_facts(
@@ -428,6 +449,12 @@ fn assessed_with_facts(
     let mut questions = BTreeMap::new();
     let mut unaffected_reasons = BTreeMap::new();
     let mut unbound_bodies = BTreeSet::new();
+    questions.extend(
+        classified
+            .added
+            .into_iter()
+            .map(|surface| (surface, Answer::Rebuild)),
+    );
     for (surface, kept, rebuilt) in classified.kept {
         // Read from the facts and not from the answer below: the narrowing
         // may be refused for the whole plan, or this header may be touched,
@@ -1545,6 +1572,189 @@ mod tests {
         assert!(found.questions.is_empty(), "{found:?}");
     }
 
+    /// A surface the plan creates, or creates again, binds against what the
+    /// target holds whether or not anything the target keeps is a question, so
+    /// the plan needs the resolver (DEC-3206.1): an index, an exclusion, a
+    /// check, a default and a module the plan adds, and an index it rebuilds.
+    /// A plan that creates nothing that binds, such as a plain index or a
+    /// column, stays ordinary.
+    #[test]
+    fn a_surface_the_plan_creates_or_rebuilds_asks_the_resolver() {
+        let table_name: pbps_model::TableName = "app.t".parse().unwrap();
+        let surface = |name: &str| Surface::Index {
+            table: table_name.clone(),
+            name: name.into(),
+        };
+        let index = |column: serde_json::Value| -> pbps_model::Index {
+            serde_json::from_value(serde_json::json!({"columns": [column], "unique": false}))
+                .unwrap()
+        };
+        let called = || index(serde_json::json!({"expression": "app.f(id)", "descending": false}));
+        let plain = || index(serde_json::json!({"name": "id", "descending": false}));
+        let exclusion: pbps_model::ExclusionConstraint =
+            serde_json::from_value(serde_json::json!({
+                "method": "btree",
+                "keys": [{"key": {"expression": "app.f(id)", "descending": false}, "operator": "="}]
+            }))
+            .unwrap();
+        let held = |indexes: &[(&str, pbps_model::Index)], exclusions: &[&str]| {
+            let mut table = Table::default();
+            table
+                .columns
+                .insert("id".into(), Column::new("int".parse().unwrap()));
+            for (name, held) in indexes {
+                table.indexes.insert((*name).into(), held.clone());
+            }
+            for name in exclusions {
+                table.exclude.insert((*name).into(), exclusion.clone());
+            }
+            let mut schema = Schema::default();
+            schema.tables.insert(table_name.clone(), table);
+            schema
+        };
+        let asked = |base: &Schema, desired: &Schema, changes: Vec<Change>| {
+            let base_ids = ids(base, &IdsFile::default());
+            let desired_ids = ids(desired, &base_ids);
+            let ordinary = ChangeSet {
+                changes: changes.into_iter().map(PlannedChange::new).collect(),
+            };
+            assessed_with(
+                crate::Side {
+                    schema: base,
+                    ids: &base_ids,
+                },
+                crate::Side {
+                    schema: desired,
+                    ids: &desired_ids,
+                },
+                &ordinary,
+                &engine(true),
+            )
+        };
+        let add_index = |name: &str, held: &pbps_model::Index| {
+            Change::Index(IndexChange::AddIndex {
+                table: table_name.clone(),
+                name: name.into(),
+                index: Box::new(held.clone()),
+                clustered: false,
+                rehearsal: None,
+            })
+        };
+        let empty = held(&[], &[]);
+        // Added: an index and an exclusion that call a routine.
+        let found = asked(
+            &empty,
+            &held(&[("x", called())], &[]),
+            vec![add_index("x", &called())],
+        );
+        assert!(found.requires_resolution(), "{found:?}");
+        assert_eq!(
+            found.questions,
+            BTreeMap::from([(surface("x"), Answer::Rebuild)])
+        );
+        let found = asked(
+            &empty,
+            &held(&[], &["x"]),
+            vec![Change::Constraint(ConstraintChange::SetExclusion {
+                table: table_name.clone(),
+                name: "x".into(),
+                from: None,
+                to: Some(Box::new(exclusion.clone())),
+                rehearsal: None,
+            })],
+        );
+        assert!(found.requires_resolution(), "{found:?}");
+        assert_eq!(
+            found.questions,
+            BTreeMap::from([(surface("x"), Answer::Rebuild)])
+        );
+        // Rebuilt: a standing index whose text the plan changes.
+        let (before, after) = (
+            held(&[("x", called())], &[]),
+            held(
+                &[(
+                    "x",
+                    index(serde_json::json!({"expression": "app.f(id + 1)", "descending": false})),
+                )],
+                &[],
+            ),
+        );
+        let found = asked(
+            &before,
+            &after,
+            vec![
+                Change::Index(IndexChange::DropIndex {
+                    table: table_name.clone(),
+                    name: "x".into(),
+                }),
+                add_index("x", &after.tables[&table_name].indexes["x"]),
+            ],
+        );
+        assert!(found.requires_resolution(), "{found:?}");
+        assert_eq!(
+            found.questions,
+            BTreeMap::from([(surface("x"), Answer::Rebuild)])
+        );
+        // Added: a check, a default and a module, through the differ.
+        let base = bound();
+        let mut checked = base.clone();
+        let table = checked.tables.get_mut(&table_name).unwrap();
+        table.checks.insert(
+            "ck_new".into(),
+            CheckConstraint {
+                expression: "id > 0".into(),
+            },
+        );
+        let mut defaulted = base.clone();
+        let mut column = Column::new("int".parse().unwrap());
+        column.value_source = pbps_model::ValueSource::Default("1".into());
+        defaulted
+            .tables
+            .get_mut(&table_name)
+            .unwrap()
+            .columns
+            .insert("d".into(), column);
+        let mut viewed = base.clone();
+        viewed
+            .modules
+            .insert("app.w".parse().unwrap(), view("SELECT id FROM app.t"));
+        for (desired, created) in [
+            (
+                checked,
+                Surface::Check {
+                    table: table_name.clone(),
+                    name: "ck_new".into(),
+                },
+            ),
+            (defaulted, Surface::Default(table_name.column("d"))),
+            (viewed, Surface::Module("app.w".parse().unwrap())),
+        ] {
+            let found = assessed(&base, &desired);
+            assert!(found.requires_resolution(), "{created:?}: {found:?}");
+            assert_eq!(found.questions[&created], Answer::Rebuild, "{found:?}");
+        }
+        // Nothing that binds: a plain index, and a column with no default.
+        let found = asked(
+            &empty,
+            &held(&[("x", plain())], &[]),
+            vec![add_index("x", &plain())],
+        );
+        assert!(!found.requires_resolution(), "{found:?}");
+        assert!(found.questions.is_empty(), "{found:?}");
+        let mut widened = base.clone();
+        widened
+            .tables
+            .get_mut(&table_name)
+            .unwrap()
+            .columns
+            .insert("c".into(), Column::new("int".parse().unwrap()));
+        let found = assessed(&base, &widened);
+        assert!(
+            found.questions.values().all(|a| *a != Answer::Rebuild),
+            "{found:?}"
+        );
+    }
+
     #[test]
     fn a_plan_that_moves_no_name_answers_every_question_without_an_engine() {
         let base = bound();
@@ -1714,12 +1924,11 @@ mod tests {
         assert_eq!(found.questions[&surface("view")], Answer::Rebuild);
         assert_eq!(found.questions[&surface("check")], Answer::Resolve);
         assert_eq!(found.questions[&surface("default")], Answer::Resolve);
-        // The routine the plan creates binds at creation like any new object;
-        // only what the target already holds is a question.
-        assert!(
-            !found
-                .questions
-                .contains_key(&Surface::Module("app.f()".parse().unwrap()))
+        // The routine the plan creates binds at creation, against what the
+        // target holds, like any new object: it is asked, not kept (DEC-3206.1).
+        assert_eq!(
+            found.questions[&Surface::Module("app.f()".parse().unwrap())],
+            Answer::Rebuild
         );
     }
 
@@ -1867,8 +2076,14 @@ mod tests {
             "{found:?}"
         );
         assert!(found.requires_resolution());
+        // Nothing the target keeps binds, so only the view the plan creates is
+        // asked (DEC-3206.1).
         let found = arrives(&tree(None));
-        assert!(found.questions.is_empty(), "{found:?}");
+        assert_eq!(
+            found.questions,
+            BTreeMap::from([(Surface::Module("app.v".parse().unwrap()), Answer::Rebuild)]),
+            "{found:?}"
+        );
         // Its default rewritten by the same plan is rebuilt, not asked
         // (#1607 review), while bindings still move.
         let mut desired = tree(Some("app.f(2)"));
@@ -1925,8 +2140,9 @@ mod tests {
 
     /// A table dropped and created again under its old name, with a new UID,
     /// takes its default and check with it: the new ones are created from the
-    /// declarations, so they are rebuilds and ask the engine nothing, even
-    /// though the drop and create move lookups elsewhere (#1526 review).
+    /// declarations, so they are rebuilds, not questions about a kept surface
+    /// (#1526 review). A rebuild binds against the target all the same, so
+    /// the plan still needs the resolver (DEC-3206.1).
     #[test]
     fn a_surface_on_a_replaced_table_is_a_rebuild_not_a_kept_question() {
         let base = bound();
@@ -1977,7 +2193,9 @@ mod tests {
             &ordinary,
             &engine(true),
         );
-        assert!(!assessment.requires_resolution(), "{assessment:?}");
+        assert!(assessment.requires_resolution(), "{assessment:?}");
+        assert_eq!(assessment.count(Answer::Rebuild), 2, "{assessment:?}");
+        assert_eq!(assessment.count(Answer::Resolve), 0, "{assessment:?}");
         // The same surfaces kept under their recorded UIDs are questions.
         let kept = assessed_with(
             crate::Side {

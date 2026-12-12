@@ -1810,7 +1810,7 @@
           "minimum": 0
         },
         "rebuilt": {
-          "description": "Kept surfaces the plan recreates from their declarations anyway.",
+          "description": "Surfaces the plan creates from their declarations, new or again.",
           "type": "integer",
           "format": "uint",
           "minimum": 0
