@@ -4460,7 +4460,9 @@ pub fn collision_a_table_rename_makes(
     let (old, new) = (from.shown().to_string(), to.shown().to_string());
     let had: BTreeSet<String> = name_collisions(schema, dialect, &Default::default())
         .into_iter()
-        .map(|problem| problem.replace(&old, &new))
+        // Both spellings: a problem that names the table follows the rename, and
+        // one that only holds the old name inside a longer one stays as it was.
+        .flat_map(|problem| [problem.replace(&old, &new), problem])
         .collect();
     let mut renamed = schema.clone();
     renamed.tables.remove(from);
