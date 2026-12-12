@@ -2829,6 +2829,7 @@
         "doctor_data_future_tables_use_current_role_global_and_schema_defaults",
         "doctor_data_grant_targets_resolve_the_same_pending_table_identity",
         "demands3443::each_demand_shape_is_necessary_and_sufficient_on_16_and_18",
+        "remedies3443::every_statement_form_runs_and_names_its_object_on_16_and_18",
         "doctor_data_insert_demands_only_the_union_of_explicit_cells",
         "doctor_data_table_acl_follows_recorded_identity_and_retains_missing_objects",
         "doctor_grant_authority_preserves_overloads_and_inherited_rights",

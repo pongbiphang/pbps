@@ -193,12 +193,20 @@ pub(super) fn names_what_apply_spends_and_apply_agrees(server: &str) {
             "ALTER TABLE \"app\".\"old\" OWNER TO \"<database role>\";",
             "GRANT SELECT (\"code\") ON TABLE \"app\".\"child\" TO \"<database role>\";",
             "GRANT SELECT ON TABLE \"app\".\"g\" TO \"<database role>\" WITH GRANT OPTION;",
-            "GRANT UPDATE (\"<column>\") ON TABLE \"app\".\"ref\" TO \"<database role>\";",
+            // No column is named, so no statement is: an instruction.
+            "have the owner of TABLE \"app\".\"ref\" (any one column), or a role that may grant it, \
+             grant the account UPDATE on it",
         ],
         "{json}"
     );
-    assert!(
-        missing.iter().all(|m| m.contains("quotes included")),
+    // A statement's message says how to fill the account in; an instruction
+    // names no account to fill in.
+    assert_eq!(
+        missing
+            .iter()
+            .filter(|m| m.contains("quotes included"))
+            .count(),
+        3,
         "{json}"
     );
     // The delete's probe finds the child in the catalog when it runs, which
@@ -244,7 +252,10 @@ pub(super) fn names_what_apply_spends_and_apply_agrees(server: &str) {
     // found its schema grants), and `apply` refuses a column grant or a
     // grant option on a declared role; so the privileges are granted to a
     // role it inherits, and ownership to the login.
-    for remedy in &remedies {
+    // The instruction is read, not run: the operator grants `UPDATE` on the
+    // table, which is what it says.
+    on_server(connection, &format!("GRANT UPDATE ON app.ref TO {helper}"));
+    for remedy in remedies.iter().filter(|r| !r.starts_with("have ")) {
         let account = if remedy.starts_with("ALTER") {
             dep
         } else {

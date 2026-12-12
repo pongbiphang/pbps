@@ -109,6 +109,8 @@ mod index_gist2448;
 mod index_policy2448;
 #[path = "support/last_column2963.rs"]
 mod last_column2963;
+#[path = "support/remedies3443.rs"]
+mod remedies3443;
 #[path = "support/sequences2721.rs"]
 mod sequences2721;
 #[path = "support/text_search2728.rs"]

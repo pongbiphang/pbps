@@ -52,11 +52,8 @@ fn walked(changes: &[Change]) -> Walk {
     walk(changes, &steps, std::iter::empty(), pg).unwrap()
 }
 
-fn repair() -> Repair<'static> {
-    Repair::of(
-        crate::engine::of(pbps_db::Driver::Postgres),
-        pbps_db::Driver::Postgres,
-    )
+fn repair() -> Repair {
+    Repair::of(pbps_db::Driver::Postgres)
 }
 
 fn asks(walk: &Walk, right: Right, on: Securable) -> bool {
@@ -207,12 +204,14 @@ fn a_right_spent_by_several_statements_is_one_finding_naming_the_first() {
             right: "OWNERSHIP".into(),
             on: "TABLE t".into(),
             holding: Holding::Missing,
+            remedy: None,
         },
         Answer {
             asked: ownership("app.u"),
             right: "OWNERSHIP".into(),
             on: "TABLE u".into(),
             holding: Holding::Held,
+            remedy: None,
         },
     ];
     let findings = findings_of(&plan, &answers, "dev", "role", &repair());
@@ -613,6 +612,7 @@ fn a_right_spent_after_an_earlier_grant_or_revoke_carries_its_grantee() {
         right: "SELECT".into(),
         on: "TABLE \"app\".\"t\"".into(),
         holding: Holding::Unverified,
+        remedy: None,
     }];
     let findings = findings_of(&plan, &answers, "dev", "role", &repair());
     assert_eq!(findings.len(), 1, "{findings:?}");
@@ -1121,55 +1121,68 @@ fn many_demands_and_their_repeats_deduplicate_in_first_met_order() {
     assert!(apart.asked.iter().any(|a| a.regranted == regranted));
 }
 
-/// A missing right carries the engine's remedy beside the sentence naming it,
-/// a grantable one a `GRANT` and one no grant gives its own statement; a
-/// held right is no finding at all.
+/// A missing right carries the remedy the engine wrote beside the sentence
+/// naming it: a statement for one it can write, an instruction for any other;
+/// a held right is no finding at all. The names in it are the raw ones, so a
+/// backslash names the table that has it, and a newline is quoted so that it
+/// prints on one line.
 #[test]
-fn a_missing_right_carries_the_remedy_the_engine_spells() {
-    let walk = walked(&[
-        set_default("app.t"),
-        set_default("app.u"),
-        set_default("app.v"),
-    ]);
+fn a_missing_right_carries_the_remedy_the_engine_writes() {
+    let tables = ["t", "back\\slash", "new\nline", "held"];
+    let walk = walked(&tables.map(|n| set_default(&format!("app.{n}"))));
     let plan = Plan {
-        heads: vec!["ALTER TABLE a".into(); 3],
+        heads: vec!["ALTER TABLE a".into(); 4],
         walk,
     };
-    let ownership = |on: &str| {
+    let owned = |n: &str| Securable::Relation(t(&format!("app.{n}")));
+    let at = |n: &str| {
         (plan.walk.asked.iter())
-            .position(|a| {
-                a.demand.right == Right::Ownership && a.demand.on == Securable::Relation(t(on))
-            })
+            .position(|a| a.demand.right == Right::Ownership && a.demand.on == owned(n))
             .unwrap()
     };
-    let answer = |asked, right: &str, on: &str, holding| Answer {
-        asked,
-        right: right.into(),
-        on: on.into(),
-        holding,
+    let missing = |n: &str, holding| {
+        let remedy = pbps_pg::doctor::remedy(&Right::Ownership, &owned(n), None);
+        Answer {
+            asked: at(n),
+            right: "OWNERSHIP".into(),
+            on: format!("TABLE \"app\".\"{n}\""),
+            holding,
+            remedy: (holding == Holding::Missing).then_some(remedy),
+        }
     };
-    let table = |name: &str| format!("TABLE \"app\".\"{name}\"");
-    let [at_t, at_u, at_v] = ["app.t", "app.u", "app.v"].map(ownership);
     let answers = vec![
-        answer(at_t, "OWNERSHIP", &table("t"), Holding::Missing),
-        answer(at_u, "SELECT", &table("u"), Holding::Missing),
-        answer(at_v, "OWNERSHIP", &table("v"), Holding::Held),
+        missing("t", Holding::Missing),
+        missing("back\\slash", Holding::Missing),
+        missing("new\nline", Holding::Missing),
+        missing("held", Holding::Held),
     ];
     let findings = findings_of(&plan, &answers, "dev", "role", &repair());
-    let remedy = |on: &str| {
-        let found = findings.iter().find(|f| f.message.contains(on)).unwrap();
-        (found.id.clone(), found.remedy.clone().unwrap_or_default())
+    let remedy = |n: &str| {
+        let shown = format!("\"{}\"", Escaped(n));
+        let found = findings
+            .iter()
+            .find(|f| f.message.contains(&shown))
+            .unwrap();
+        found.remedy.clone().unwrap_or_default()
     };
-    let (id, owner) = remedy("\"t\"");
-    assert_eq!(id, "permission.missing");
     assert_eq!(
-        owner,
+        remedy("t"),
         "ALTER TABLE \"app\".\"t\" OWNER TO \"<database role>\";"
     );
+    // The statement names the table that has the backslash, once; the
+    // message shows it as every name from a plan is shown.
     assert_eq!(
-        remedy("\"u\"").1,
-        "GRANT SELECT ON TABLE \"app\".\"u\" TO \"<database role>\";"
+        remedy("back\\slash"),
+        "ALTER TABLE \"app\".\"back\\slash\" OWNER TO \"<database role>\";"
     );
+    // A newline never reaches the line as one: the same table, named by
+    // its code points.
+    let newline = remedy("new\nline");
+    assert!(
+        newline.starts_with("ALTER TABLE \"app\".U&\"new\\000Aline\" OWNER TO "),
+        "{newline}"
+    );
+    assert!(!newline.contains('\n'), "{newline}");
     // The statement names a placeholder, and the finding says how to fill it.
     let said = &findings[0].message;
     assert!(said.contains("quotes included"), "{said}");
@@ -1177,17 +1190,13 @@ fn a_missing_right_carries_the_remedy_the_engine_spells() {
         &findings[0].remedy.clone().unwrap()
     ));
     // Negative: a held right is no finding, so no remedy either.
-    assert!(
-        !findings.iter().any(|f| f.message.contains("\"v\"")),
-        "{findings:?}"
+    assert_eq!(findings.len(), 3, "{findings:?}");
+    // An instruction is a sentence, with nothing to fill in.
+    let sentence = Remedy::Instruction("apply as a role that owns it".into());
+    let finding = repair().attach(Finding::error("permission.missing", "m"), &sentence);
+    assert_eq!(
+        finding.remedy.as_deref(),
+        Some("apply as a role that owns it")
     );
-    // Advice takes one too, and a note or an absent securable none.
-    let mut plan = plan;
-    plan.walk.asked[at_t].demand.advised = true;
-    let findings = findings_of(&plan, &answers[..1], "dev", "role", &repair());
-    assert_eq!(findings[0].id, "permission.advised");
-    assert!(findings[0].remedy.is_some(), "{findings:?}");
-    let unverified = vec![answer(at_t, "OWNERSHIP", &table("t"), Holding::Unverified)];
-    let findings = findings_of(&plan, &unverified, "dev", "role", &repair());
-    assert_eq!(findings[0].remedy, None, "{findings:?}");
+    assert_eq!(finding.message, "m");
 }

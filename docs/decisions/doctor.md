@@ -1776,21 +1776,37 @@ with each part withheld and once with all of them, by
   rare. A table found when the question is asked (referrers, a closure) is
   not matched. The grantees are bound as one JSON array: a role's name may
   hold the comma a list would be split on.
-- A missing or advised right carries a remedy (round 10), as SPEC §14.1
-  promises every doctor failure. The engine writes it from the answer's own
-  words (`Engine::remedy`), since a derived answer (a referrer's columns, a
-  schema's `USAGE`) has no demand of its own: a privilege gets the narrowest
-  `GRANT ... TO <account>` (a column list stays the grant's; "any one column"
-  names a placeholder column), ownership the `ALTER ... OWNER TO`, the
-  authority to give a new object to its owner the two `GRANT`s that make it,
-  and the authority to revoke another's entry an instruction, since no
-  statement of the account's own gives it. The account is the quoted
-  placeholder the lock's remedy prints, filled in by the operator, who runs
-  the statement as a role allowed to. A name that needs escaping to be shown,
-  or a securable no statement names, gets no statement rather than a broken
-  one. The plan-free `doctor`'s `permission.missing` has none yet: the lock
-  and the absent schema are its only remedies, and sharing this path with it
-  is a follow-up.
+- A missing right carries a remedy, as SPEC §14.1 promises every doctor
+  failure (rounds 10–11): either a **statement** or an **instruction**, never
+  a guess at a statement. The engine writes it where the answer is made
+  (`Remedy`, `pbps-pg/src/doctor/remedy.rs`), while the right and the
+  securable are still structured; the CLI only renders it. Round 10 parsed the
+  answer's display text back into a statement, and each of its findings was
+  one case of that: a name shown with its backslash doubled, a `GRANT` on an
+  object the plan has not created, an "UPDATE, DELETE or TRUNCATE" list
+  printed as one privilege, an `ALTER EXTENSION ... OWNER TO` that PostgreSQL
+  does not have, an install that had already been resolved to another right.
+  - A statement is written only from the raw names, quoted by the dialect
+    (a control character by its code point, so it stays one line), in a form
+    a live test runs on 16 and 18 (`remedies3443`): `GRANT <word> ON TABLE`,
+    its column form, `GRANT USAGE|CREATE ON SCHEMA`, the `WITH GRANT OPTION`
+    forms of both, and `ALTER TABLE|SCHEMA ... OWNER TO`. A privilege list
+    is repaired by its first word, taken from the structured list.
+  - Everything else is an instruction naming what to do and who can: a type,
+    routine, search object or extension owner (no `ALTER EXTENSION ... OWNER
+    TO` exists; the others are not measured), the authority to give a new
+    object to its owner or to revoke another's entry, an install (a trusted
+    version needs `CREATE` on the database, an untrusted one a superuser), a
+    privilege on a sequence, a derived securable or an "any one column"
+    demand, and every right an answer reached through the account's own
+    default privileges (`ALTER DEFAULT PRIVILEGES`, since the object does not
+    exist to be granted on).
+  - Names in an instruction are shown through `Escaped`, as in every message.
+  - The account is the quoted placeholder the lock's remedy prints, filled in
+    by the operator, who runs the statement as a role allowed to. The gaps of
+    every apply (the ledger and the lock) use the same writer. The plan-free
+    `doctor`'s `permission.missing` has no remedy yet; sharing this path with
+    it is a follow-up.
 - A numbering source put on a column (an identity or an owned sequence, by
   `AlterColumnNumbering` or with `AddColumn`): ownership and `CREATE` on the
   table's schema, which the sequence goes into, an identity's too; and

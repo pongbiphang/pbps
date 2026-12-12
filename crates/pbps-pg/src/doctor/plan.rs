@@ -6,7 +6,7 @@
 
 use std::collections::{BTreeMap, BTreeSet};
 
-use pbps_db::doctor::{Answer, Asked, Holding, PlanRights, Right, Securable as On};
+use pbps_db::doctor::{Answer, Asked, Holding, PlanRights, Remedy, Right, Securable as On};
 use pbps_db::{Conn, DbError, Param};
 use pbps_model::{ObjectName, Permission};
 
@@ -60,7 +60,10 @@ pub async fn plan_rights(conn: &mut Conn, asked: &[Asked]) -> Result<PlanRights,
             let held = defaults[&key];
             let on = spell(&demand.on);
             let right = reported(&demand.right);
-            rights.answers.push(answer(i, right, on, held.into()));
+            let (schema, kind, words) = key;
+            let said = answer(i, right, on, held.into());
+            let said = fixed(said, || super::remedy::by_default(schema, kind, words));
+            rights.answers.push(said);
             continue;
         }
         match (&demand.on, &demand.right) {
@@ -192,10 +195,14 @@ async fn reached_answers(
             .await?;
         let right = reported(&Right::Privilege(word));
         for row in &rows {
-            let on = spell(&On::Relation(table.clone()));
-            out.push(answer(i, right.clone(), on, flag(row, "held")?.into()));
-            let schema = spell(&On::Schema(table.schema.clone()));
-            out.push(answer(i, "USAGE", schema, flag(row, "usage_ok")?.into()));
+            let (on, schema) = (
+                On::Relation(table.clone()),
+                On::Schema(table.schema.clone()),
+            );
+            let said = answer(i, right.clone(), spell(&on), flag(row, "held")?.into());
+            out.push(fixed(said, || privilege_on(word, &on)));
+            let said = answer(i, "USAGE", spell(&schema), flag(row, "usage_ok")?.into());
+            out.push(fixed(said, || usage_of(&schema)));
         }
     }
     Ok(out)
@@ -278,12 +285,13 @@ async fn numbered_answers(
             spelled(&text(row, "schema_name")?),
             spelled(&text(row, "sequence_name")?)
         );
-        out.push(answer(
+        let said = answer(
             i,
             right.clone(),
-            sequence,
+            sequence.clone(),
             flag(row, "held")?.into(),
-        ));
+        );
+        out.push(fixed(said, || super::remedy::by_name(&right, &sequence)));
     }
     Ok(out)
 }
@@ -317,8 +325,9 @@ async fn serial_schemas(
         .await?;
     let mut out = Vec::new();
     for row in &rows {
-        let schema = spell(&On::Schema(text(row, "schema_name")?));
-        out.push(answer(i, "USAGE", schema, flag(row, "usage_ok")?.into()));
+        let on = On::Schema(text(row, "schema_name")?);
+        let said = answer(i, "USAGE", spell(&on), flag(row, "usage_ok")?.into());
+        out.push(fixed(said, || usage_of(&on)));
     }
     Ok(out)
 }
@@ -330,7 +339,26 @@ fn answer(asked: usize, right: impl Into<String>, on: String, holding: Holding) 
         right,
         on,
         holding,
+        remedy: None,
     }
+}
+
+/// The answer with what repairs it, written only where it is missing.
+fn fixed(mut answer: Answer, remedy: impl FnOnce() -> Remedy) -> Answer {
+    if answer.holding == Holding::Missing {
+        answer.remedy = Some(remedy());
+    }
+    answer
+}
+
+/// What repairs a missing `USAGE` on a schema.
+fn usage_of(schema: &On) -> Remedy {
+    super::remedy::remedy(&Right::Privilege("USAGE"), schema, None)
+}
+
+/// What repairs a missing privilege a plan's derived answer names.
+fn privilege_on(word: &'static str, on: &On) -> Remedy {
+    super::remedy::remedy(&Right::Privilege(word), on, None)
 }
 
 /// The ledger and the lock, through the plan-free `doctor`'s own questions
@@ -350,13 +378,25 @@ async fn ledger_gaps(conn: &mut Conn) -> Result<LedgerGaps, DbError> {
         .collect();
     held.ledger_migration_needed = held.ledger_objects.contains_key(&ledger[0])
         && !crate::state::timeline_columns_present(conn).await?;
-    let gaps = super::missing(&held)
-        .into_iter()
-        .map(|g| pbps_db::doctor::PermissionGap {
+    let gaps = super::missing(&held).into_iter().map(|g| {
+        let right = match g.permission {
+            OWNERSHIP => Right::Ownership,
+            word => Right::Privilege(word),
+        };
+        let remedy = match &g.securable {
+            Securable::Schema(s) => super::remedy::remedy(&right, &On::Schema(s.clone()), None),
+            Securable::Object(o) => super::remedy::remedy(&right, &On::Relation(o.clone()), None),
+            other @ (Securable::Sequence(_) | Securable::Routine(..)) => {
+                super::remedy::by_name(g.permission, &other.to_string())
+            }
+        };
+        let gap = pbps_db::doctor::PermissionGap {
             permission: g.permission,
             securable: g.securable(),
             why: g.why,
-        });
+        };
+        (gap, remedy)
+    });
     let absent = match held.ledger_schema {
         Some(_) => Vec::new(),
         None => vec![(
@@ -367,7 +407,10 @@ async fn ledger_gaps(conn: &mut Conn) -> Result<LedgerGaps, DbError> {
     Ok((gaps.collect(), absent))
 }
 
-type LedgerGaps = (Vec<pbps_db::doctor::PermissionGap>, Vec<(String, String)>);
+type LedgerGaps = (
+    Vec<(pbps_db::doctor::PermissionGap, Remedy)>,
+    Vec<(String, String)>,
+);
 
 /// A demand as the answers spell it, for one never asked: a right an
 /// earlier creation in the plan meets (`permission.held-by-creation`).
@@ -378,7 +421,7 @@ pub fn spell_demand(demand: &pbps_db::doctor::Demand) -> (String, String) {
 /// A right as the findings name it. Ownership is no privilege, and no
 /// `GRANT` gives it; an install's right depends on trust, which only an
 /// asked install learns.
-fn reported(right: &Right) -> String {
+pub(super) fn reported(right: &Right) -> String {
     match right {
         // A list is "any of", as `has_table_privilege` reads it.
         Right::Privilege(word) => match word.rsplit_once(", ") {
@@ -399,7 +442,7 @@ fn reported(right: &Right) -> String {
 
 /// The word a `GRANT` of `p` spends: the sequences of `serial-sequences`
 /// are granted `USAGE`.
-fn grant_word(p: Permission) -> &'static str {
+pub(super) fn grant_word(p: Permission) -> &'static str {
     if p == Permission::SerialSequences {
         return "USAGE";
     }
@@ -407,7 +450,7 @@ fn grant_word(p: Permission) -> &'static str {
 }
 
 /// The securable as this engine's `GRANT` names it.
-fn spell(on: &On) -> String {
+pub(super) fn spell(on: &On) -> String {
     let two = |o: &ObjectName| format!("{}.{}", spelled(&o.schema), spelled(&o.name));
     match on {
         On::Schema(s) => format!("SCHEMA {}", spelled(s)),
@@ -507,7 +550,10 @@ async fn catalog_answers(
             _ => (reported, on),
         };
         let holding = if present { ok.into() } else { Holding::Absent };
-        out.push(answer(*i, right, on, holding));
+        let said = answer(*i, right, on, holding);
+        out.push(fixed(said, || {
+            super::remedy::remedy(&demand.right, &demand.on, trusted)
+        }));
     }
     Ok(out)
 }
@@ -661,7 +707,7 @@ type Referrers<'a> = (
     usize,
     &'a ObjectName,
     &'a BTreeSet<(ObjectName, String)>,
-    &'a str,
+    &'static str,
 );
 
 /// The tables whose foreign key references a table, or one above it, found
@@ -713,9 +759,11 @@ async fn referrer_answers(
             let columns: Vec<String> =
                 serde_json::from_str(&text(row, "columns")?).unwrap_or_default();
             let on = On::Columns(child.clone(), columns.into_iter().map(Into::into).collect());
-            out.push(answer(*i, *word, spell(&on), flag(row, "held")?.into()));
-            let schema = spell(&On::Schema(child.schema.clone()));
-            out.push(answer(*i, "USAGE", schema, flag(row, "usage_ok")?.into()));
+            let said = answer(*i, *word, spell(&on), flag(row, "held")?.into());
+            out.push(fixed(said, || privilege_on(word, &on)));
+            let schema = On::Schema(child.schema.clone());
+            let said = answer(*i, "USAGE", spell(&schema), flag(row, "usage_ok")?.into());
+            out.push(fixed(said, || usage_of(&schema)));
         }
     }
     Ok(out)
@@ -754,7 +802,9 @@ async fn grant_option(
             continue;
         }
         // `USAGE` on the target's schema is its own demand (decision 294).
-        out.push(answer(i, &*with, on.clone(), flag(row, "held")?.into()));
+        let said = answer(i, &*with, on.clone(), flag(row, "held")?.into());
+        let (right, at) = (Right::GrantOption(p), On::Grant(target.clone()));
+        out.push(fixed(said, || super::remedy::remedy(&right, &at, None)));
     }
     Ok(out)
 }
@@ -807,7 +857,8 @@ async fn unsupported(
         return Ok(None);
     }
     let right = format!("{with} (PostgreSQL 17 or later)");
-    Ok(Some(answer(i, right, on.to_string(), Holding::Missing)))
+    let said = answer(i, right, on.to_string(), Holding::Missing);
+    Ok(Some(fixed(said, super::remedy::maintain)))
 }
 
 /// The original grantor's authority over each adopted ACL entry a `REVOKE`
@@ -868,14 +919,13 @@ async fn revoke_answers(
             if !revoked(&securable) || text(row, "privilege")? != word {
                 continue;
             }
-            let (grantor, role) = (spelled(&text(row, "grantor")?), spelled(role.raw()));
-            let right = format!("the authority of grantor {grantor} to revoke {word} from {role}");
-            out.push(answer(
-                *i,
-                right,
-                securable.to_string(),
-                flag(row, "held")?.into(),
-            ));
+            let (grantor, named) = (spelled(&text(row, "grantor")?), spelled(role.raw()));
+            let right = format!("the authority of grantor {grantor} to revoke {word} from {named}");
+            let said = answer(*i, right, securable.to_string(), flag(row, "held")?.into());
+            let revoke = Right::Revoke((*role).clone(), *p);
+            out.push(fixed(said, || {
+                super::remedy::remedy(&revoke, &On::Grant((*target).clone()), None)
+            }));
         }
     }
     Ok(out)

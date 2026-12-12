@@ -808,6 +808,22 @@ pub struct Answer {
     pub right: String,
     pub on: String,
     pub holding: Holding,
+    /// What repairs it, written by the engine where the answer was made and
+    /// its structure was still known; set only on a missing right.
+    pub remedy: Option<Remedy>,
+}
+
+/// What repairs a missing right: a statement the engine accepts, or a
+/// sentence naming what to do and who can. Never a guess at a statement.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub enum Remedy {
+    /// `before`, the account, `after`: the account is a placeholder the
+    /// operator fills in, since its name is not known here.
+    Statement {
+        before: String,
+        after: String,
+    },
+    Instruction(String),
 }
 
 /// One demand to ask, and whether an earlier statement of the plan creates
@@ -827,7 +843,7 @@ pub struct PlanRights {
     pub answers: Vec<Answer>,
     /// What every apply spends whatever the plan: the ledger and the lock,
     /// asked as the plan-free `doctor` asks them.
-    pub every_apply: Vec<PermissionGap>,
+    pub every_apply: Vec<(PermissionGap, Remedy)>,
     /// What every apply needs that the database does not hold, as the
     /// engine's `GRANT` names it, with why: absent, never a missing right.
     pub every_apply_absent: Vec<(String, String)>,

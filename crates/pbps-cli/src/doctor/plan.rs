@@ -6,7 +6,7 @@ use std::collections::BTreeMap;
 use std::path::Path;
 
 use pbps_config::Project;
-use pbps_db::doctor::{Asked, Demand, Demands, Holding, Right, Securable};
+use pbps_db::doctor::{Asked, Demand, Demands, Holding, Remedy, Right, Securable};
 use pbps_dialect::Statement;
 use pbps_model::escape::Escaped;
 use pbps_model::{Change, ObjectName};
@@ -405,16 +405,12 @@ pub fn cmd_doctor_plan(
         Err((id, message)) => return refuse(id, message),
     };
     let subject = crate::engine::permission_subject(driver);
-    let repair = Repair::of(engine, driver);
+    let repair = Repair::of(driver);
     let mut findings: Vec<Finding> = (rights.every_apply.iter())
-        .map(|g| {
+        .map(|(g, remedy)| {
             let (right, on, why) = (g.permission, Escaped(&g.securable), &g.why);
             let message = format!("{label}: the {subject} lacks {right} on {on} — {why}");
-            repair.attach(
-                Finding::error("permission.missing", message),
-                right,
-                &g.securable,
-            )
+            repair.attach(Finding::error("permission.missing", message), remedy)
         })
         .collect();
     findings.extend(rights.every_apply_absent.iter().map(|(on, why)| {
@@ -549,9 +545,10 @@ fn findings_of(
     answers: &[pbps_db::doctor::Answer],
     label: &str,
     subject: &str,
-    repair: &Repair<'_>,
+    repair: &Repair,
 ) -> Vec<Finding> {
-    let mut grouped: BTreeMap<(&str, &str), (Holding, bool, Vec<Spender>)> = BTreeMap::new();
+    type Group<'a> = (Holding, bool, Vec<Spender>, Option<&'a Remedy>);
+    let mut grouped: BTreeMap<(&str, &str), Group<'_>> = BTreeMap::new();
     for a in answers {
         let Some(asked) = plan.walk.asked.get(a.asked) else {
             continue;
@@ -559,14 +556,15 @@ fn findings_of(
         let key = (a.right.as_str(), a.on.as_str());
         let entry = grouped
             .entry(key)
-            .or_insert((Holding::Held, true, Vec::new()));
+            .or_insert((Holding::Held, true, Vec::new(), None));
         // The worst answer stands: absent, then missing, then held.
         entry.0 = entry.0.max(a.holding);
         entry.1 &= asked.demand.advised;
         entry.2.extend(&plan.walk.spent_by[a.asked]);
+        entry.3 = entry.3.or(a.remedy.as_ref());
     }
     let mut out = Vec::new();
-    for ((right, on), (holding, advised, mut spent)) in grouped {
+    for ((right, on), (holding, advised, mut spent, remedy)) in grouped {
         spent.sort_by_key(|s| s.unwrap_or(usize::MAX));
         spent.dedup();
         let why = spender(plan, spent[0], spent.len() - 1);
@@ -602,47 +600,41 @@ fn findings_of(
             finding.id.as_str(),
             "permission.missing" | "permission.advised"
         );
-        out.push(match missing {
-            true => repair.attach(finding, &right.to_string(), &on.to_string()),
-            false => finding,
+        out.push(match (missing, remedy) {
+            (true, Some(remedy)) => repair.attach(finding, remedy),
+            _ => finding,
         });
     }
     out
 }
 
-/// What repairs a missing right, spelled by the engine for the account
-/// every remedy writes as a placeholder, as the lock's remedy does.
-struct Repair<'a> {
-    engine: &'a dyn pbps_db::engine::Engine,
+/// How a remedy reaches a finding: the account is the quoted placeholder
+/// every remedy prints, as the lock's remedy does.
+struct Repair {
     principal: String,
     /// How to fill the placeholder in and run the statement.
     how: String,
 }
 
-impl<'a> Repair<'a> {
-    fn of(engine: &'a dyn pbps_db::engine::Engine, driver: pbps_db::Driver) -> Self {
+impl Repair {
+    fn of(driver: pbps_db::Driver) -> Self {
         let (principal, replaced) = crate::engine::remedy_principal(driver);
         let how = format!(
             "run the remedy as a role allowed to run it, {replaced}, then rerun doctor --plan"
         );
-        Self {
-            engine,
-            principal,
-            how,
-        }
+        Self { principal, how }
     }
 
-    /// The finding with the engine's remedy for the right it names. A
-    /// remedy that names the account says how to fill it in.
-    fn attach(&self, finding: Finding, right: &str, on: &str) -> Finding {
-        let Some(remedy) = self.engine.remedy(right, on, &self.principal) else {
-            return finding;
-        };
-        let how = remedy
-            .contains(&self.principal)
-            .then(|| format!("; {}", self.how));
-        let message = format!("{}{}", finding.message, how.unwrap_or_default());
-        Finding { message, ..finding }.remedy(remedy)
+    /// The finding with its remedy. A statement names the account, and the
+    /// message says how to fill it in.
+    fn attach(&self, finding: Finding, remedy: &Remedy) -> Finding {
+        match remedy {
+            Remedy::Instruction(text) => finding.remedy(text),
+            Remedy::Statement { before, after } => {
+                let message = format!("{}; {}", finding.message, self.how);
+                Finding { message, ..finding }.remedy(format!("{before}{}{after}", self.principal))
+            }
+        }
     }
 }
 

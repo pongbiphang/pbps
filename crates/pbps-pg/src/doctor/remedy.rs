@@ -1,295 +1,412 @@
-//! What repairs a right `doctor --plan` found missing (DEC-3443.1), in this
-//! engine's statements. The answers already spell the right and the
-//! securable as a `GRANT` names them, so the remedy is written from those
-//! words and never from the demand: the derived answers (a referrer's
-//! columns, a schema's `USAGE`) have no demand of their own.
+//! What repairs a right `doctor --plan` found missing (DEC-3443.1): a
+//! statement the engine accepts, or a sentence. Never a guess.
 //!
-//! A privilege has a `GRANT`. What no `GRANT` gives (ownership, the grant
-//! option, the authority to revoke another's entry) is repaired by
-//! another statement or by an instruction, whichever is true of it. Where the
-//! words cannot be written as a statement that is certain to parse (a name
-//! that needs escaping to be shown, a securable no statement names), there is
-//! no statement: a broken one is worse than none.
+//! It is written where the answer's structure is still known: the right as
+//! the demand states it and the securable as raw name parts, so no statement
+//! is built from display text. A name is quoted by [`crate::quote_shown`],
+//! which names the same object under any setting and prints on one line; it
+//! is shown in a sentence through `Escaped`.
+//!
+//! A statement is offered only in one of the forms below, each of which a
+//! live test runs on PostgreSQL 16 and 18 (`remedies3443`); anything else is
+//! an instruction naming what to do and who can.
+//!
+//! - `GRANT <word> ON TABLE <name> TO <account>;`
+//! - `GRANT <word> (<columns>) ON TABLE <name> TO <account>;`
+//! - `GRANT <word> ON SCHEMA <name> TO <account>;`
+//! - the first two and the third with `WITH GRANT OPTION`
+//! - `ALTER TABLE <name> OWNER TO <account>;`
+//! - `ALTER SCHEMA <name> OWNER TO <account>;`
 
+use pbps_db::doctor::{Remedy, Right, Securable as On};
+use pbps_model::GrantTarget;
 use pbps_model::escape::Escaped;
 
-use super::{GIVE_TO_OWNER, INSTALL, OWNERSHIP};
+use super::data::Created;
+use super::plan::{grant_word, reported, spell};
 
-/// What repairs `right` on `on`, for the account written `principal`
-/// (already a quoted placeholder, since the account's name is not known
-/// here). `None` where nothing is certain.
-pub fn remedy(right: &str, on: &str, principal: &str) -> Option<String> {
-    // A name the plan carries is shown as it is only when nothing in it
-    // needs escaping; the backslash is the escape's own and is a legal
-    // character of an identifier.
-    let plain = |s: &str| {
-        let visible = s.replace('\\', "");
-        Escaped(&visible).to_string() == visible && !s.contains("<unquotable")
-    };
-    if !plain(right) || !plain(on) {
-        return None;
-    }
-    if right == GIVE_TO_OWNER {
-        return give_to_owner(on, principal);
-    }
-    if right == INSTALL {
-        return Some(format!(
-            "GRANT CREATE ON DATABASE \"<database>\" TO {principal};"
-        ));
-    }
-    if right.starts_with("the authority of grantor ") {
-        return Some(
-            "run the plan's REVOKE as the grantor this finding names, or as a superuser".to_owned(),
-        );
-    }
-    if right.ends_with("(PostgreSQL 17 or later)") {
-        return Some(
-            "use a PostgreSQL 17 or later server, or drop `maintain` from the declarations"
-                .to_owned(),
-        );
-    }
-    if right == OWNERSHIP || right.starts_with(&format!("{OWNERSHIP} (")) {
-        let target = Target::of(on)?;
-        return Some(format!(
-            "ALTER {} OWNER TO {principal};",
-            target.alterable()
-        ));
-    }
-    let (words, option) = match right.strip_suffix(" WITH GRANT OPTION") {
-        Some(words) => (words, " WITH GRANT OPTION"),
-        None => (right, ""),
-    };
-    // A list is "any of": the first is the narrowest.
-    let word = words.split(" or ").next()?;
-    if !word.chars().all(|c| c.is_ascii_uppercase() || c == ' ') {
-        return None;
-    }
-    let granted = Target::of(on).and_then(|t| t.grant(word));
-    Some(match granted {
-        Some((columns, object)) => {
-            format!("GRANT {word}{columns} ON {object} TO {principal}{option};")
-        }
-        // The securable no statement of its own names: a sequence a column
-        // owns, or what a table's `serial-sequences` reach.
-        None => format!("grant {word}{option} on {on} to {principal}, then rerun `doctor --plan`"),
-    })
+/// What a table takes. `MAINTAIN` is no word before PostgreSQL 17, and the
+/// writer does not know the server.
+const TABLE: [&str; 7] = [
+    "SELECT",
+    "INSERT",
+    "UPDATE",
+    "DELETE",
+    "TRUNCATE",
+    "REFERENCES",
+    "TRIGGER",
+];
+const COLUMN: [&str; 4] = ["SELECT", "INSERT", "UPDATE", "REFERENCES"];
+const SCHEMA: [&str; 2] = ["USAGE", "CREATE"];
+
+/// What repairs `right` on `on`. `trusted` is what the catalog said of an
+/// extension version, where it was asked.
+pub fn remedy(right: &Right, on: &On, trusted: Option<bool>) -> Remedy {
+    statement(right, on).unwrap_or_else(|| Remedy::Instruction(instruction(right, on, trusted)))
 }
 
-/// The new owner of what a table's `serial` adds: the table's owner role,
-/// which the login must be able to `SET ROLE` to (a member before 16) and
-/// which needs `CREATE` where the object goes.
-fn give_to_owner(on: &str, principal: &str) -> Option<String> {
-    let target = Target::of(on)?;
-    Some(format!(
-        "GRANT \"<owner role>\" TO {principal}; GRANT CREATE ON SCHEMA {} TO \"<owner role>\";",
-        target.schema
+/// What repairs a right the account's own default privileges do not give on
+/// what the plan creates: nothing exists yet to grant on.
+pub(super) fn by_default(schema: &str, kind: Created, words: &str) -> Remedy {
+    let objects = match kind {
+        Created::Table => "TABLES",
+        Created::Sequence => "SEQUENCES",
+        Created::Function => "FUNCTIONS",
+        Created::Type => "TYPES",
+    };
+    let (word, schema) = (first(words), Escaped(&super::spelled(schema)).to_string());
+    Remedy::Instruction(format!(
+        "the account's own default privileges in schema {schema} leave it without {word} on what \
+         this plan creates there: as the account, run ALTER DEFAULT PRIVILEGES IN SCHEMA \
+         {schema} GRANT {word} ON {objects} TO the account"
     ))
 }
 
-/// A securable as the answers spell it: `TABLE "s"."t" ("a", "b")`.
-struct Target<'a> {
-    kind: &'a str,
-    /// The name, each part quoted, as the statement writes it.
-    name: &'a str,
-    /// The schema's quoted name: the first part, or the whole of a schema's.
-    schema: &'a str,
-    /// What follows the name: a column list or a routine's arguments.
-    tail: &'a str,
+/// A grant by whoever may make it, for a securable no statement here names.
+pub(super) fn by_name(right: &str, on: &str) -> Remedy {
+    Remedy::Instruction(format!(
+        "have the owner of {}, or a role that may grant it, grant the account {} on it",
+        Escaped(on),
+        Escaped(right)
+    ))
 }
 
-/// The kinds of securable the answers spell, as they begin.
-const KINDS: [&str; 8] = [
-    "SCHEMA",
-    "TABLE",
-    "TYPE",
-    "ROUTINE",
-    "EXTENSION",
-    "SEQUENCE",
-    "TEXT SEARCH CONFIGURATION",
-    "TEXT SEARCH DICTIONARY",
-];
+/// `MAINTAIN` before PostgreSQL 17.
+pub(super) fn maintain() -> Remedy {
+    Remedy::Instruction(
+        "use a PostgreSQL 17 or later server, or drop `maintain` from the declarations".to_owned(),
+    )
+}
 
-impl<'a> Target<'a> {
-    fn of(on: &'a str) -> Option<Self> {
-        let kind = KINDS
-            .iter()
-            .find(|k| on.strip_prefix(**k).is_some_and(|r| r.starts_with(' ')))?;
-        let rest = &on[kind.len() + 1..];
-        let (first, mut after) = quoted(rest)?;
-        let mut len = first.len();
-        // Every kind but a schema and an extension is named by two parts.
-        if !matches!(*kind, "SCHEMA" | "EXTENSION") {
-            after = after.strip_prefix('.')?;
-            let (second, after_second) = quoted(after)?;
-            len += 1 + second.len();
-            after = after_second;
+/// The first of the privileges a right accepts: any of them is enough, and
+/// the first is the narrowest the engine's lists are written in.
+fn first(words: &str) -> &str {
+    words.split(", ").next().unwrap_or(words)
+}
+
+fn statement(right: &Right, on: &On) -> Option<Remedy> {
+    let quoted = |part: &str| crate::quote_shown(part).ok();
+    let name =
+        |o: &pbps_model::ObjectName| Some(format!("{}.{}", quoted(&o.schema)?, quoted(&o.name)?));
+    let grant = |word: &str, columns: &str, target: String, option: &str| Remedy::Statement {
+        before: format!("GRANT {word}{columns} ON {target} TO "),
+        after: format!("{option};"),
+    };
+    let alter = |target: String| Remedy::Statement {
+        before: format!("ALTER {target} OWNER TO "),
+        after: ";".to_owned(),
+    };
+    match (right, on) {
+        (Right::Privilege(words), On::Relation(o)) if TABLE.contains(&first(words)) => {
+            Some(grant(first(words), "", format!("TABLE {}", name(o)?), ""))
         }
-        Some(Self {
-            kind,
-            name: &rest[..len],
-            schema: first,
-            tail: after,
-        })
-    }
-
-    /// The words an `ALTER` of it takes.
-    fn alterable(&self) -> String {
-        format!("{} {}{}", self.kind, self.name, self.tail)
-    }
-
-    /// `GRANT word[(columns)] ON object` of it, where the engine has one.
-    fn grant(&self, word: &str) -> Option<(String, String)> {
-        let table = [
-            "SELECT",
-            "INSERT",
-            "UPDATE",
-            "DELETE",
-            "TRUNCATE",
-            "REFERENCES",
-            "TRIGGER",
-            "MAINTAIN",
-        ];
-        let column = ["SELECT", "INSERT", "UPDATE", "REFERENCES"];
-        let columns = self
-            .tail
-            .trim()
-            .strip_prefix('(')
-            .and_then(|t| t.strip_suffix(')'));
-        match (self.kind, word) {
-            ("TABLE", w) if table.contains(&w) => match (self.tail.is_empty(), columns) {
-                (true, _) => Some((String::new(), format!("TABLE {}", self.name))),
-                (false, Some(list)) if column.contains(&w) => {
-                    let list = if list == "any one column" {
-                        "\"<column>\""
-                    } else {
-                        list
-                    };
-                    Some((format!(" ({list})"), format!("TABLE {}", self.name)))
-                }
-                (false, _) => Some((String::new(), format!("TABLE {}", self.name))),
-            },
-            ("SCHEMA", "USAGE" | "CREATE")
-            | ("TYPE", "USAGE")
-            | ("SEQUENCE", "USAGE" | "SELECT" | "UPDATE") => {
-                Some((String::new(), format!("{} {}", self.kind, self.name)))
-            }
-            ("ROUTINE", "EXECUTE") => {
-                Some((String::new(), format!("ROUTINE {}{}", self.name, self.tail)))
-            }
-            _ => None,
+        (Right::Privilege(words), On::Columns(o, columns)) if COLUMN.contains(&first(words)) => {
+            let list: Option<Vec<String>> = columns.iter().map(|c| quoted(c.raw())).collect();
+            let columns = format!(" ({})", list?.join(", "));
+            Some(grant(
+                first(words),
+                &columns,
+                format!("TABLE {}", name(o)?),
+                "",
+            ))
         }
+        (Right::Privilege(words), On::Schema(s)) if SCHEMA.contains(&first(words)) => Some(grant(
+            first(words),
+            "",
+            format!("SCHEMA {}", quoted(s)?),
+            "",
+        )),
+        (Right::GrantOption(p), On::Grant(GrantTarget::Object(o)))
+            if TABLE.contains(&grant_word(*p)) =>
+        {
+            Some(grant(
+                grant_word(*p),
+                "",
+                format!("TABLE {}", name(o)?),
+                " WITH GRANT OPTION",
+            ))
+        }
+        (Right::GrantOption(p), On::Grant(GrantTarget::Schema(s)))
+            if SCHEMA.contains(&grant_word(*p)) =>
+        {
+            Some(grant(
+                grant_word(*p),
+                "",
+                format!("SCHEMA {}", quoted(s)?),
+                " WITH GRANT OPTION",
+            ))
+        }
+        (Right::Ownership | Right::Drop, On::Relation(o)) => {
+            Some(alter(format!("TABLE {}", name(o)?)))
+        }
+        (Right::Ownership | Right::Drop, On::Schema(s)) => {
+            Some(alter(format!("SCHEMA {}", quoted(s)?)))
+        }
+        _ => None,
     }
 }
 
-/// One quoted identifier at the start of `s`, and what follows it. A quote
-/// inside is doubled.
-fn quoted(s: &str) -> Option<(&str, &str)> {
-    let rest = s.strip_prefix('"')?;
-    let bytes = rest.as_bytes();
-    let mut i = 0;
-    while i < bytes.len() {
-        if bytes[i] == b'"' {
-            if bytes.get(i + 1) == Some(&b'"') {
-                i += 2;
-                continue;
-            }
-            return Some((&s[..i + 2], &rest[i + 1..]));
+fn instruction(right: &Right, on: &On, trusted: Option<bool>) -> String {
+    let at = spell(on);
+    match right {
+        Right::Ownership | Right::Drop => format!(
+            "apply as a role that owns {}, or is a member of its owner",
+            Escaped(&at)
+        ),
+        Right::GiveToOwner => format!(
+            "make the account able to set its role to the owner of {} (a member before \
+             PostgreSQL 16), and give that role CREATE on the schema",
+            Escaped(&at)
+        ),
+        Right::Revoke(..) => {
+            "run the REVOKE as the grantor of the entry the finding names, or as a superuser"
+                .to_owned()
         }
-        i += 1;
+        Right::Install(_) if trusted == Some(true) => {
+            "have a role that may grant it give the account CREATE on the database, or apply as \
+             a superuser"
+                .to_owned()
+        }
+        Right::Install(_) => "apply as a superuser: this version is not trusted".to_owned(),
+        Right::Privilege(_) | Right::GrantOption(_) => match by_name(&reported(right), &at) {
+            Remedy::Instruction(text) => text,
+            Remedy::Statement { .. } => String::new(),
+        },
     }
-    None
 }
 
 #[cfg(test)]
 mod tests {
     use super::*;
+    use crate::lock::Mode;
+    use pbps_model::{ObjectName, Permission};
 
-    const P: &str = "\"<database role>\"";
-
-    #[test]
-    fn a_privilege_is_repaired_by_the_narrowest_grant_that_names_it() {
-        let grant = |right, on| remedy(right, on, P);
-        assert_eq!(
-            grant("SELECT", "TABLE \"app\".\"t\""),
-            Some("GRANT SELECT ON TABLE \"app\".\"t\" TO \"<database role>\";".to_owned())
-        );
-        // The columns stay the grant's own; an any-of list takes its first.
-        assert_eq!(
-            grant("UPDATE", "TABLE \"app\".\"t\" (\"a\", \"b c\")").as_deref(),
-            Some("GRANT UPDATE (\"a\", \"b c\") ON TABLE \"app\".\"t\" TO \"<database role>\";")
-        );
-        assert_eq!(
-            grant("SELECT or UPDATE", "TABLE \"app\".\"t\" (any one column)").as_deref(),
-            Some("GRANT SELECT (\"<column>\") ON TABLE \"app\".\"t\" TO \"<database role>\";")
-        );
-        assert_eq!(
-            grant("USAGE", "SCHEMA \"app\"").as_deref(),
-            Some("GRANT USAGE ON SCHEMA \"app\" TO \"<database role>\";")
-        );
-        assert_eq!(
-            grant("EXECUTE", "ROUTINE \"app\".\"f\"(integer, text)").as_deref(),
-            Some("GRANT EXECUTE ON ROUTINE \"app\".\"f\"(integer, text) TO \"<database role>\";")
-        );
-        // Quotes inside a name are doubled, and a dot inside one is no
-        // separator.
-        assert_eq!(
-            grant("SELECT", "TABLE \"a\"\"b\".\"c.d\"").as_deref(),
-            Some("GRANT SELECT ON TABLE \"a\"\"b\".\"c.d\" TO \"<database role>\";")
-        );
-        assert_eq!(
-            grant("SELECT WITH GRANT OPTION", "TABLE \"app\".\"g\"").as_deref(),
-            Some("GRANT SELECT ON TABLE \"app\".\"g\" TO \"<database role>\" WITH GRANT OPTION;")
-        );
+    fn table(name: &str) -> On {
+        On::Relation(ObjectName::new("app", name))
     }
 
+    /// The statement's text, with the account filled in as the placeholder.
+    fn statement(remedy: &Remedy) -> Option<String> {
+        match remedy {
+            Remedy::Statement { before, after } => Some(format!("{before}\"<account>\"{after}")),
+            Remedy::Instruction(_) => None,
+        }
+    }
+
+    fn instruction_of(remedy: &Remedy) -> &str {
+        match remedy {
+            Remedy::Instruction(text) => text,
+            Remedy::Statement { .. } => panic!("a statement: {remedy:?}"),
+        }
+    }
+
+    /// F1: a statement is built from the raw names, never from the text a
+    /// finding shows them in.
     #[test]
-    fn what_no_grant_gives_is_repaired_as_it_is_given() {
-        let table = "TABLE \"app\".\"t\"";
+    fn a_statement_names_the_raw_table_and_a_control_character_is_quoted_by_its_code() {
+        let select = Right::Privilege("SELECT");
+        let said = |name| statement(&remedy(&select, &table(name), None));
+        // A backslash is the name's own, not the display's escape.
         assert_eq!(
-            remedy("OWNERSHIP", table, P).as_deref(),
-            Some("ALTER TABLE \"app\".\"t\" OWNER TO \"<database role>\";")
+            said("back\\slash").as_deref(),
+            Some("GRANT SELECT ON TABLE \"app\".\"back\\slash\" TO \"<account>\";")
         );
         assert_eq!(
-            remedy("OWNERSHIP (of it or of its schema)", "SCHEMA \"app\"", P).as_deref(),
-            Some("ALTER SCHEMA \"app\" OWNER TO \"<database role>\";")
+            said("dot.and\"quote").as_deref(),
+            Some("GRANT SELECT ON TABLE \"app\".\"dot.and\"\"quote\" TO \"<account>\";")
         );
-        // The owner is not named in the answer: the statements say so, and
-        // the schema is the table's.
+        // A newline never reaches the line: the same name, by its code point.
+        let newline = said("new\nline").unwrap();
         assert_eq!(
-            remedy(GIVE_TO_OWNER, table, P).as_deref(),
-            Some(
-                "GRANT \"<owner role>\" TO \"<database role>\"; \
-                 GRANT CREATE ON SCHEMA \"app\" TO \"<owner role>\";"
-            )
+            newline,
+            "GRANT SELECT ON TABLE \"app\".U&\"new\\000Aline\" TO \"<account>\";"
+        );
+        // Negative: a name no statement carries is an instruction.
+        let nul = remedy(&select, &table("a\0b"), None);
+        assert!(statement(&nul).is_none(), "{nul:?}");
+    }
+
+    /// F2: what the plan creates has no object to grant on.
+    #[test]
+    fn a_right_missing_on_what_the_plan_creates_is_an_instruction_about_default_privileges() {
+        for kind in [
+            Created::Table,
+            Created::Sequence,
+            Created::Function,
+            Created::Type,
+        ] {
+            let said = by_default("app", kind, "SELECT, INSERT");
+            let said = instruction_of(&said);
+            assert!(
+                said.contains("ALTER DEFAULT PRIVILEGES IN SCHEMA \"app\""),
+                "{said}"
+            );
+            assert!(said.contains("GRANT SELECT ON"), "{said}");
+            assert!(
+                !said.contains("INSERT"),
+                "the first of the list only: {said}"
+            );
+        }
+    }
+
+    /// F3: the first privilege of the structured list, for every lock mode.
+    #[test]
+    fn a_lock_right_with_several_alternatives_is_repaired_by_its_first() {
+        let first = |mode: Mode| {
+            let said = remedy(&Right::Privilege(mode.right()), &table("t"), None);
+            statement(&said).unwrap()
+        };
+        assert_eq!(
+            first(Mode::AccessShare),
+            "GRANT SELECT ON TABLE \"app\".\"t\" TO \"<account>\";"
+        );
+        for mode in [
+            Mode::RowExclusive,
+            Mode::ShareUpdateExclusive,
+            Mode::Share,
+            Mode::ShareRowExclusive,
+            Mode::AccessExclusive,
+        ] {
+            let said = first(mode);
+            let word = said.split(' ').nth(1).unwrap();
+            assert!(
+                mode.right().split(", ").next() == Some(word),
+                "{mode:?}: {said}"
+            );
+            assert!(
+                !said.contains(" or ") && !said.contains(','),
+                "{mode:?}: {said}"
+            );
+        }
+    }
+
+    /// F4: only the kinds `ALTER ... OWNER TO` exists for are written so.
+    #[test]
+    fn ownership_is_a_statement_only_where_the_engine_has_one() {
+        let owner = |on: &On| remedy(&Right::Ownership, on, None);
+        assert_eq!(
+            statement(&owner(&table("t"))).as_deref(),
+            Some("ALTER TABLE \"app\".\"t\" OWNER TO \"<account>\";")
         );
         assert_eq!(
-            remedy(INSTALL, "EXTENSION \"hstore\"", P).as_deref(),
-            Some("GRANT CREATE ON DATABASE \"<database>\" TO \"<database role>\";")
+            statement(&owner(&On::Schema("app".into()))).as_deref(),
+            Some("ALTER SCHEMA \"app\" OWNER TO \"<account>\";")
         );
-        let revoke = "the authority of grantor \"o\" to revoke SELECT from \"r\"";
-        let said = remedy(revoke, table, P).unwrap();
+        // Negative: PostgreSQL has no `ALTER EXTENSION ... OWNER TO`.
+        let extension = owner(&On::Extension("hstore".into()));
         assert!(
-            said.contains("as the grantor") && !said.contains("GRANT"),
-            "{said}"
+            !instruction_of(&extension).contains("ALTER"),
+            "{extension:?}"
         );
+        for on in [
+            On::Type(ObjectName::new("app", "e")),
+            On::Routine("app.f(integer)".parse().unwrap()),
+        ] {
+            assert!(statement(&owner(&on)).is_none(), "{on:?}");
+        }
     }
 
+    /// F5: an install, as `catalog_answers` has resolved it.
     #[test]
-    fn a_remedy_that_could_not_be_pasted_is_not_offered() {
-        // A name that needs escaping to be shown is not pasted as it is.
-        assert_eq!(remedy("SELECT", "TABLE \"app\".\"a\nb\"", P), None);
-        assert_eq!(
-            remedy("SELECT", "TABLE \"app\".\"<unquotable: x>\"", P),
-            None
+    fn a_resolved_install_is_an_instruction_by_whether_the_version_is_trusted() {
+        let install = Right::Install("1.3".into());
+        let on = On::Extension("pgcrypto".into());
+        let trusted = remedy(&install, &on, Some(true));
+        assert!(
+            instruction_of(&trusted).contains("CREATE on the database"),
+            "{trusted:?}"
         );
-        // A privilege the kind does not have is an instruction, not a
-        // statement the server refuses.
-        let said = remedy("USAGE WITH GRANT OPTION", "TABLE \"app\".\"t\"", P).unwrap();
-        assert!(!said.starts_with("GRANT"), "{said}");
-        let said = remedy("USAGE", "SEQUENCE owned by app.t.id", P).unwrap();
-        assert!(!said.starts_with("GRANT"), "{said}");
-        // Words no right is spelled in.
-        assert_eq!(remedy("whatever it is", "TABLE \"app\".\"t\"", P), None);
-        assert_eq!(remedy("OWNERSHIP", "the tables a write reaches", P), None);
+        let untrusted = remedy(&install, &on, Some(false));
+        assert!(
+            instruction_of(&untrusted).contains("superuser"),
+            "{untrusted:?}"
+        );
+        // Negative: never the placeholder database of the guess it replaces.
+        assert!(!instruction_of(&trusted).contains("<database>"));
+    }
+
+    /// Every right over every kind of securable is a statement of a form a
+    /// live test runs (`remedies3443`), or an instruction: never another.
+    #[test]
+    fn no_right_over_any_securable_is_written_in_a_form_nothing_runs() {
+        let o = || ObjectName::new("app", "t");
+        let write = pbps_dialect::RowWrite {
+            table: o(),
+            operation: pbps_dialect::RowOperation::Delete,
+        };
+        let column = o().column("id");
+        let securables = [
+            On::Schema("app".into()),
+            On::Relation(o()),
+            On::Referrers(o(), Default::default()),
+            On::Reached(write.clone()),
+            On::Numbered(write),
+            On::Columns(o(), ["a".into(), "b".into()].into()),
+            On::AnyColumn(o()),
+            On::Type(o()),
+            On::Routine("app.f(integer)".parse().unwrap()),
+            On::Extension("hstore".into()),
+            On::Search(pbps_model::SearchKind::Config, o()),
+            On::Grant(GrantTarget::Object(o())),
+            On::Grant(GrantTarget::Routine("app.f(integer)".parse().unwrap())),
+            On::Grant(GrantTarget::Schema("app".into())),
+            On::Grant(GrantTarget::Sequence(column.clone())),
+            On::Replaced(column),
+        ];
+        let mut rights = vec![
+            Right::Ownership,
+            Right::Drop,
+            Right::GiveToOwner,
+            Right::Revoke("r".into(), Permission::Select),
+            Right::Install("1.0".into()),
+        ];
+        for word in [
+            "SELECT",
+            "UPDATE",
+            "USAGE",
+            "CREATE",
+            "EXECUTE",
+            "MAINTAIN",
+            "SELECT, UPDATE",
+        ] {
+            rights.push(Right::Privilege(word));
+        }
+        for p in [
+            Permission::Select,
+            Permission::Usage,
+            Permission::Execute,
+            Permission::Maintain,
+            Permission::SerialSequences,
+        ] {
+            rights.push(Right::GrantOption(p));
+        }
+        let forms = ["GRANT ", "ALTER TABLE ", "ALTER SCHEMA "];
+        let mut statements = 0;
+        for right in &rights {
+            for on in &securables {
+                let said = remedy(right, on, None);
+                match &said {
+                    Remedy::Instruction(text) => assert!(!text.is_empty(), "{right:?} {on:?}"),
+                    Remedy::Statement { before, after } => {
+                        statements += 1;
+                        assert!(
+                            forms.iter().any(|f| before.starts_with(f)),
+                            "{right:?} {on:?}: {before}"
+                        );
+                        assert!(before.ends_with(" TO "), "{before}");
+                        assert!(after == ";" || after == " WITH GRANT OPTION;", "{after}");
+                        // The words of the statement are ones the kind takes.
+                        let ok = TABLE
+                            .iter()
+                            .chain(&COLUMN)
+                            .chain(&SCHEMA)
+                            .any(|w| before.contains(w))
+                            || before.starts_with("ALTER ");
+                        assert!(ok, "{right:?} {on:?}: {before}");
+                    }
+                }
+            }
+        }
+        assert!(statements > 0);
     }
 }

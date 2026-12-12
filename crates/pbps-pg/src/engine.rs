@@ -236,10 +236,6 @@ impl Engine for PostgresEngine {
         Some(crate::doctor::spell_demand(demand))
     }
 
-    fn remedy(&self, right: &str, on: &str, principal: &str) -> Option<String> {
-        crate::doctor::remedy(right, on, principal)
-    }
-
     fn plan_rights<'a>(
         &'a self,
         conn: &'a mut Conn,
