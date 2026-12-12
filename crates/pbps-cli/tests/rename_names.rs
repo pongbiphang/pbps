@@ -1691,8 +1691,12 @@ fn renames_identity_cannot_read_write_nothing() {
     }
 }
 
+/// Two triggers of one name on two tables meet once the rename is done: SQL Server keeps
+/// them in one namespace, so `validate` refuses the result and the rename is refused
+/// whole, with every file and identity as it was. (They used to be left as written and
+/// listed; a name collision is no longer written, DEC-3325.7.)
 #[test]
-fn two_triggers_in_two_files_that_would_meet_are_both_left() {
+fn two_triggers_of_one_name_that_would_meet_refuse_the_rename_whole() {
     let p = Project::new(MSSQL);
     let trigger = |on: &str, n: u8| {
         format!("trigger: dbo.audit\non: dbo.{on}\ndefinition: |-\n  AFTER INSERT AS SELECT {n}\n")
@@ -1710,20 +1714,11 @@ fn two_triggers_in_two_files_that_would_meet_are_both_left() {
     p.edit("p.yml", "table: dbo.old\n", "table: dbo.new\n");
     p.write("b.yml", &trigger("new", 2));
     p.ok(&["fmt"]);
-    let before = (p.read("a.yml"), p.read("b.yml"), p.read("v.yml"));
-    let said = p.ok(&["rename-table", "dbo.old", "dbo.new"]);
-    assert_eq!((p.read("a.yml"), p.read("b.yml"), p.read("v.yml")), before);
-    assert!(
-        said.contains("`dbo.old` in `on` is left as written"),
-        "{said}"
+    refused(
+        &p,
+        &["rename-table", "dbo.old", "dbo.new"],
+        "`dbo.new.audit` and `dbo.old.audit` are both declared as `dbo.audit`",
     );
-    assert!(
-        said.contains("`depends_on` names trigger `dbo.old.audit`"),
-        "{said}"
-    );
-    // Its text names no table here, so that advice would be wrong.
-    assert!(!said.contains("`ON` clause"), "{said}");
-    assert!(said.contains("`validate` still reports:"), "{said}");
 }
 
 /// A type rename carries nothing, so it neither walks nor asks `validate`.
@@ -2852,38 +2847,86 @@ fn a_name_a_constraint_holds_is_refused_only_where_constraints_share_the_tables_
     }
 }
 
-/// A collision the project already had is not charged to the rename: an index of the
-/// table that shares a view's name is `validate`'s to report, before and after, and a
-/// rename that does not change it goes through. (The text of that collision names the
-/// table, and the table has a new name after the rename.)
+/// The rename is judged by the declarations as the whole batch leaves them: any name
+/// `validate` refuses there refuses the rename, with nothing written. A project that
+/// already holds such a collision is refused too (no plan can be made of it), and the
+/// same rename goes through once the collision is removed.
 #[test]
-fn a_collision_the_project_already_had_does_not_refuse_a_rename_that_did_not_make_it() {
+fn a_project_that_already_holds_a_collision_is_refused_and_the_rename_goes_through_once_it_is_gone()
+{
     let engine = POSTGRES;
     let s = engine.schema;
     let p = Project::standard(engine);
-    p.edit(
-        "parent.yml",
-        "indexes:\n  ix_parent:",
-        "indexes:\n  v:\n    columns: [code]\n  ix_parent:",
+    let with = "indexes:\n  v:\n    columns: [code]\n  ix_parent:";
+    p.edit("parent.yml", "indexes:\n  ix_parent:", with);
+    p.ok(&["fmt"]);
+    let args = ["rename-table", &format!("{s}.parent"), &format!("{s}.free")];
+    refused(
+        &p,
+        &args,
+        "With this rename the declarations hold a name `validate` refuses:",
+    );
+    // Removed, the same rename goes through.
+    p.edit("parent.yml", "  v:\n    columns: [code]\n", "");
+    p.ok(&args);
+}
+
+/// A table and a view of one name, and another view: renaming the table onto the other
+/// view is refused, though the project's old diagnostic and the new one read alike.
+#[test]
+fn a_table_beside_a_view_of_its_name_cannot_be_renamed_onto_another_view() {
+    let engine = POSTGRES;
+    let s = engine.schema;
+    let p = Project::standard(engine);
+    p.write(
+        "va.yml",
+        &format!("view: {s}.parent\ndefinition: |-\n  SELECT 1 AS one\n"),
     );
     p.ok(&["fmt"]);
-    let said = p.ok(&["rename-table", &format!("{s}.parent"), &format!("{s}.free")]);
-    assert!(said.contains("`validate` still reports"), "{said}");
-    // Negative: the same project, renamed onto a name that adds one, is refused.
-    let q = Project::standard(engine);
-    q.edit(
-        "parent.yml",
-        "indexes:\n  ix_parent:",
-        "indexes:\n  v:\n    columns: [code]\n  ix_parent:",
-    );
-    q.ok(&["fmt"]);
     refused(
-        &q,
-        &[
-            "rename-table",
-            &format!("{s}.parent"),
-            &format!("{s}.child_pkey"),
-        ],
-        "are both named `app.child_pkey`",
+        &p,
+        &["rename-table", &format!("{s}.parent"), &format!("{s}.v")],
+        &format!("`{s}.v` is declared both as a table and as a view"),
     );
+}
+
+/// Each rename of a batch is judged against the batch's result, not one by one: `a` onto
+/// `orders` and `b` onto the name `orders`' own unnamed key would make are each fine
+/// alone and collide together. Nothing is written; a clean batch of two renames goes
+/// through.
+#[test]
+fn a_batch_whose_renames_meet_each_other_is_refused_whole_and_a_clean_one_goes_through() {
+    let engine = POSTGRES;
+    let s = engine.schema;
+    let batch = |first: &str, second: &str| {
+        let (first, second) = (format!("{s}.{first}"), format!("{s}.{second}"));
+        vec![
+            "intent".to_owned(),
+            "--rename-table".to_owned(),
+            format!("{s}.parent"),
+            first,
+            "--rename-table".to_owned(),
+            format!("{s}.child"),
+            second,
+        ]
+    };
+    let (first, second) = ("orders", "orders_pkey");
+    // Each alone is allowed.
+    Project::standard(engine).ok(&[
+        "rename-table",
+        &format!("{s}.parent"),
+        &format!("{s}.{first}"),
+    ]);
+    Project::standard(engine).ok(&[
+        "rename-table",
+        &format!("{s}.child"),
+        &format!("{s}.{second}"),
+    ]);
+    let p = Project::standard(engine);
+    let args = batch(first, second);
+    let args: Vec<&str> = args.iter().map(String::as_str).collect();
+    refused(&p, &args, "are both named `app.orders_pkey`");
+    let p = Project::standard(engine);
+    let args = batch("orders", "line_items");
+    p.ok(&args.iter().map(String::as_str).collect::<Vec<_>>());
 }

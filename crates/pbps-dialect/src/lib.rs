@@ -4445,33 +4445,6 @@ pub fn name_collisions(
     problems
 }
 
-/// The refusal [`name_collisions`] would make of `schema` once the table `from` is
-/// named `to`, and made of nothing that was already refused: a collision the project
-/// had before is compared by its text with `from` read as `to`, so one the rename did
-/// not make is not charged to it. It sees the names the renamed table itself implies
-/// (the index behind its unnamed key, a serial's sequence) as well as the name it takes.
-pub fn collision_a_table_rename_makes(
-    schema: &Schema,
-    dialect: &(impl Dialect + ?Sized),
-    from: &TableName,
-    to: &TableName,
-) -> Option<String> {
-    let table = schema.tables.get(from)?;
-    let (old, new) = (from.shown().to_string(), to.shown().to_string());
-    let had: BTreeSet<String> = name_collisions(schema, dialect, &Default::default())
-        .into_iter()
-        // Both spellings: a problem that names the table follows the rename, and
-        // one that only holds the old name inside a longer one stays as it was.
-        .flat_map(|problem| [problem.replace(&old, &new), problem])
-        .collect();
-    let mut renamed = schema.clone();
-    renamed.tables.remove(from);
-    renamed.tables.insert(to.clone(), table.clone());
-    name_collisions(&renamed, dialect, &Default::default())
-        .into_iter()
-        .find(|problem| !had.contains(problem))
-}
-
 /// Renders emitted statements as one script, honouring [`Statement::own_batch`].
 ///
 /// This lives here rather than in the CLI because "what a runnable script looks

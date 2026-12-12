@@ -2339,24 +2339,31 @@ that cannot be planned (two declarations that map to one identity path) is a ref
 with its own text, then the commands of 6.4, not an error that leaves `plan`: nothing
 is written at that point.
 
-A table's new name is asked of every refusal `validate` makes about two things holding
-one name where tables keep theirs, not of a list the rename keeps itself. Three rounds of
-review each found one more kind the rename did not ask (a SQL Server trigger, an index or a
-standalone sequence, a serial column's named sequence), so the class is closed rather
-than the arm added: `pbps_dialect::name_collisions` is the one list of those passes
-(module names, history names, index and relation names with the names the engine
-generates, constraint names), `validate` calls it, and `collision_a_table_rename_makes`
-runs it on the schema as it will stand and refuses a collision the project did not
-already have (its text compared with the old name read as the new one, so a collision
-the rename did not make is not charged to it). It sees both directions: what holds the
-name the table takes, and what the table's own derived names (the index behind an
-unnamed key, a serial's sequence) would then meet. The refusal is `validate`'s own
-sentence, so it names both holders. A new pass is added to that one list or it is in
-neither place. Not in it, and so not refused by the rename: a name `validate` refuses
-for what it is rather than for what holds it (a SQLite ledger name, a reserved prefix), a
-partition series that would name a partition so (PostgreSQL), and a PostgreSQL enum or
-domain named like the table, which `validate` itself does not know; the rename writes and
-lists those as DEC-3325.4 decides.
+The check of names is one rule, not a prediction. Four rounds of review each found one
+more kind the rename did not ask (a SQL Server trigger, an index or a standalone sequence,
+a serial column's named sequence, then two renames of one batch meeting each other, then a
+collision the project already had read as a new one by its rewritten text). So the rename
+no longer predicts what `validate` would refuse, and no longer compares with the schema
+before it: after `rename_state::apply` has made every change of the batch (the schema
+the walk reads), `pbps_dialect::name_collisions` is asked of it once, before the walk and
+before anything is written. It is the one list of the collision passes `validate` itself
+runs (module, history, index and generated-name, constraint names), and `validate` calls
+it. If it is not empty the rename is refused whole under `rename.new-exists`: "With this
+rename the declarations hold a name `validate` refuses:" and `validate`'s own sentences,
+each once. The lead is true whether the rename made the collision or the project already
+had it, which is deliberately not computed: a project that holds one is one `validate`
+refuses and no plan can be made of, so the rename is refused until it is removed. This
+applies to every form (the command, a batch, the edited-first form, whose schema already
+holds the new name, and the prompt's carry, which calls the same function), and it is asked
+always, not only for a table rename, because it is one pass over a schema already in memory.
+The edited-first form, which asked nothing before, is refused when a collision stands, and
+before this decision wrote the rename and listed `validate`'s complaint afterwards. Two
+triggers of one name on two tables that the rename makes meet (DEC-3325.4 listed it as
+"left as written") are now refused too. Not in the list, and so not refused: a name `validate`
+refuses for what it is rather than for what holds it (a SQLite ledger name, a reserved
+prefix), a partition series that would name a partition so (PostgreSQL), and a PostgreSQL
+enum or domain named like the table, which `validate` itself does not know; the rename
+writes and lists those as DEC-3325.4 decides.
 
 Under `--format json` the plan that carried an answered rename prints nothing and
 restarts. What the carry left for the user to edit (a consumer contract that still names

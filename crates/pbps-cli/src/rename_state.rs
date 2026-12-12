@@ -14,7 +14,6 @@
 use std::collections::BTreeMap;
 use std::path::PathBuf;
 
-use pbps_dialect::Dialect;
 use pbps_load::LoadedFile;
 use pbps_model::{ColumnName, IdsFile, Intent, RoleName, Schema, Table, TableName};
 
@@ -127,8 +126,6 @@ struct Subject<'a> {
     other_file: Option<String>,
     /// The old name is a computed column, which has no identity.
     computed: bool,
-    /// The collision `validate` would refuse after a table is renamed.
-    collision: Option<String>,
 }
 
 fn finding(why: Why, s: &Subject<'_>) -> output::Finding {
@@ -160,13 +157,6 @@ fn finding(why: Why, s: &Subject<'_>) -> output::Finding {
                  rename could not be planned."
             ),
         },
-        Why::NewExists if s.collision.is_some() => format!(
-            "`{new}` cannot be this table's name, and `validate` would refuse it: {}.",
-            s.collision
-                .as_deref()
-                .unwrap_or_default()
-                .trim_end_matches('.')
-        ),
         Why::NewExists => match scope {
             Some(scope) => format!("`{scope}` already has a column `{new}`."),
             None => format!("a {kind} `{new}` already exists."),
@@ -436,20 +426,6 @@ impl<'a> Held<'a> {
     }
 }
 
-/// What `validate` would refuse once a table is given its new name, if anything:
-/// whatever holds the name, or one the table's own derived names would then meet. The
-/// question `validate` asks of the same names, from the same code.
-fn collision_after(
-    change: &Change,
-    schema: &pbps_model::Schema,
-    dialect: &dyn Dialect,
-) -> Option<String> {
-    let Change::Table { from, to } = change else {
-        return None;
-    };
-    pbps_dialect::collision_a_table_rename_makes(schema, dialect, from, to)
-}
-
 /// Decides every rename of a column, table or role, from the files as read,
 /// whatever its kind. Reads only; nothing is cloned but names.
 pub(crate) fn decide_all(
@@ -457,8 +433,6 @@ pub(crate) fn decide_all(
     ids: &IdsFile,
     renamed: &[Option<Renamed>],
     pending: &[Intent],
-    schema: &pbps_model::Schema,
-    dialect: &dyn Dialect,
     shown: impl Fn(&std::path::Path) -> String,
 ) -> Decided {
     let held = Held::new(staged, ids, renamed, pending);
@@ -473,7 +447,7 @@ pub(crate) fn decide_all(
         };
         let looked = held.look(&renamed.change);
         let path = looked.file.map(|index| staged[index].path.clone());
-        let mut subject = Subject {
+        let subject = Subject {
             renamed,
             file: path.as_deref().map(&shown),
             other_file: looked
@@ -482,15 +456,9 @@ pub(crate) fn decide_all(
                 .map(|index| shown(&staged[index].path)),
             path,
             computed: looked.computed,
-            collision: None,
         };
         match decide(looked.facts) {
             Ok(Form::Command) => {
-                if let Some(problem) = collision_after(&looked.change, schema, dialect) {
-                    subject.collision = Some(problem);
-                    out.refused.push(finding(Why::NewExists, &subject));
-                    continue;
-                }
                 out.forms[at] = Form::Command;
                 out.changes.push((at, looked.change));
             }
@@ -682,7 +650,6 @@ mod tests {
                 file: None,
                 other_file: None,
                 computed: false,
-                collision: None,
             };
             finding(Why::Partition, &subject).message
         };

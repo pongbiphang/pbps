@@ -204,15 +204,9 @@ pub(crate) fn plan_rewrite(
     }
     // What each rename is, from the files already read. A refusal writes nothing.
     let renamed: Vec<Option<Renamed>> = intents.iter().map(Renamed::of).collect();
-    let decided = rename_state::decide_all(
-        &staged,
-        ids,
-        &renamed,
-        &before.intents,
-        &before.schema,
-        dialect,
-        |path| shown_in(project, path),
-    );
+    let decided = rename_state::decide_all(&staged, ids, &renamed, &before.intents, |path| {
+        shown_in(project, path)
+    });
     if !decided.refused.is_empty() {
         return Ok((before, Rewrite::halted(decided.refused, false)));
     }
@@ -221,6 +215,27 @@ pub(crate) fn plan_rewrite(
     // files and in the declared schema the walk asks, and the walk and the writer
     // then see what they see when the user edited the key (DEC-3325.6).
     rename_state::apply(&decided.changes, &mut walked, &mut before.schema);
+    // Asked once, of the declared schema as the whole batch leaves it, before the walk
+    // and before anything is written: a name `validate` refuses then (a table on a
+    // name a view, index, sequence or constraint holds, a name the batch's own
+    // derived names meet, two renames that meet each other) is refused with
+    // `validate`'s own sentences. Nothing is compared with the schema before: a
+    // project that already holds such a collision is one no plan can be made of, so
+    // the lead sentence is true whichever the case.
+    let mut said: Vec<String> = Vec::new();
+    for problem in pbps_dialect::name_collisions(&before.schema, dialect, &Default::default()) {
+        if !said.contains(&problem) {
+            said.push(problem);
+        }
+    }
+    if !said.is_empty() {
+        let message = format!(
+            "With this rename the declarations hold a name `validate` refuses:\n  {}",
+            said.join("\n  ")
+        );
+        let refused = vec![output::Finding::error("rename.new-exists", message)];
+        return Ok((before, Rewrite::halted(refused, false)));
+    }
     let mut rule = Dangling::new(&before.schema, intents);
     let trigger_text = dialect.trigger_table_is_in_text();
     let (moved, holders) = walk(&mut walked, !trigger_text, &mut rule);

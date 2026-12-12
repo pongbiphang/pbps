@@ -2071,10 +2071,9 @@ written, with the identity files, the intent files and every declaration as they
 were, exit 2, and one id and wording for each state (DEC-3325.6). The state is
 decided from whether the old and the new name are declared and whether they are
 recorded: `rename.new-exists` (the new name is taken, by a column, a table or role,
-or by anything else `validate` would refuse the new name for: a view, routine,
-trigger, index, key, sequence or constraint where the engine gives them one
-namespace, or a name the table's own keys and serials would then meet; the refusal
-is `validate`'s sentence naming both holders),
+or, for any rename, a name `validate` refuses in the declarations as the whole batch
+leaves them: the refusal prints `validate`'s own sentences and holds for a project that
+already had such a collision, which no plan can be made of),
 `rename.both-declared` (the files declare both), `rename.neither-declared`,
 `rename.not-recorded` (the old name was never recorded, or is a computed column,
 which has no identity: change its key, no command is needed),
