@@ -1829,6 +1829,108 @@ fn a_column_replaced_under_its_own_definition_is_rebuilt() {
     );
 }
 
+/// A project whose table `old` is older than `young`, both of one `text` column,
+/// with the indexes each is given, deployed.
+fn two_tables(tag: &str, old: &[&str], young: &[&str]) -> SqliteProject {
+    let p = SqliteProject::new(tag);
+    p.write_schema("main.old.yml", &indexed("old", "text", old));
+    assert_eq!(code(&p.pbps(&["plan"])), 0);
+    let boot = p.pbps(&["bootstrap", "--db", p.db_str(), "--create"]);
+    assert_eq!(code(&boot), 0, "{}", stderr(&boot));
+    p.write_schema("main.young.yml", &indexed("young", "text", young));
+    assert_eq!(code(&p.pbps(&["plan"])), 0);
+    let (plan, _) = planned(&p, "young.plan.json", &[]);
+    applies_and_settles(&p, &plan, "");
+    p
+}
+
+fn indexed(table: &str, ty: &str, indexes: &[&str]) -> String {
+    let mut text = format!(
+        "table: main.{table}\ncolumns:\n  id: {{type: integer, nullable: false}}\n  \
+         v: {{type: {ty}}}\nprimary_key: [id]\n"
+    );
+    if !indexes.is_empty() {
+        text.push_str("indexes:\n");
+        for index in indexes {
+            text.push_str(&format!("  {index}: {{columns: [v]}}\n"));
+        }
+    }
+    text
+}
+
+/// Rebuilds run oldest table first, except where one takes an index name another
+/// still holds: then the one that frees it goes first, whole, in one deployment.
+#[test]
+fn a_rebuild_that_takes_an_index_name_runs_after_the_one_that_frees_it() {
+    for (tag, was, now, first) in [
+        (
+            "younger-to-older",
+            (&[][..], &["ix"][..]),
+            (&["ix"][..], &[][..]),
+            "young",
+        ),
+        (
+            "older-to-younger",
+            (&["ix"][..], &[][..]),
+            (&[][..], &["ix"][..]),
+            "old",
+        ),
+        (
+            "no-handover",
+            (&["a"][..], &["b"][..]),
+            (&["a"][..], &["b"][..]),
+            "old",
+        ),
+    ] {
+        let p = two_tables(&format!("handover-{tag}"), was.0, was.1);
+        p.write_schema("main.old.yml", &indexed("old", "integer", now.0));
+        p.write_schema("main.young.yml", &indexed("young", "integer", now.1));
+        assert_eq!(code(&p.pbps(&["plan"])), 0);
+        let (plan, said) = planned(&p, "handover.plan.json", &[]);
+        let at = |table: &str| {
+            said.find(&format!("rebuild table main.{table} "))
+                .unwrap_or_else(|| panic!("{tag}: {said}"))
+        };
+        assert_eq!(at("old") < at("young"), first == "old", "{tag}: {said}");
+        applies_and_settles(&p, &plan, "table-rebuild,destructive,narrowing");
+    }
+}
+
+/// The same for a name a table the plan drops holds: its drop goes first.
+#[test]
+fn a_rebuild_that_takes_an_index_name_of_a_dropped_table_runs_after_the_drop() {
+    let p = two_tables("handover-dropped", &[], &["ix"]);
+    p.write_schema("main.old.yml", &indexed("old", "integer", &["ix"]));
+    p.remove_schema("main.young.yml");
+    let out = p.pbps(&["drop-table", "main.young", "--reason", "gone"]);
+    assert_eq!(code(&out), 0, "{}", stderr(&out));
+    assert_eq!(code(&p.pbps(&["plan"])), 0);
+    let (plan, said) = planned(&p, "dropped.plan.json", &[]);
+    applies_and_settles(&p, &plan, "table-rebuild,destructive,narrowing");
+    assert!(said.contains("rebuild table main.old "), "{said}");
+}
+
+/// Two tables that swap names have no order: each waits for the other, and the
+/// plan is refused by both their names.
+#[test]
+fn rebuilds_that_swap_index_names_are_refused_by_name() {
+    let p = two_tables("handover-swap", &["a"], &["b"]);
+    p.write_schema("main.old.yml", &indexed("old", "integer", &["b"]));
+    p.write_schema("main.young.yml", &indexed("young", "integer", &["a"]));
+    assert_eq!(code(&p.pbps(&["plan"])), 0);
+    let file = p.dir.join("swap.plan.json");
+    let out = p.pbps(&["plan", "--db", p.db_str(), "--out", file.to_str().unwrap()]);
+    let said = format!("{}\n{}", stdout(&out), stderr(&out));
+    assert_eq!(code(&out), 1, "{said}");
+    assert!(
+        said.contains("no order runs this plan's table rebuilds")
+            && said.contains("`main.old`")
+            && said.contains("`main.young`"),
+        "{said}"
+    );
+    assert!(!file.exists(), "{said}");
+}
+
 const CHILD_OF_ITEMS: &str = "\
 table: main.child
 columns:

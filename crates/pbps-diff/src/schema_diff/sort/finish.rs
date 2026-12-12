@@ -25,6 +25,14 @@ pub(in super::super) fn finish_sort(
             block,
         });
     }
+    // Only a plan nothing has refused: a refused one may hold names no order can
+    // be read from, and its own reason is the one to say.
+    if errs.is_empty() {
+        let (placed, unordered) =
+            super::super::rebuild_fold::place(planned, base, declared, dialect);
+        planned = placed;
+        errs.extend(unordered);
+    }
     let mut changes = ChangeSet { changes: planned };
     if let Err(reason) = crate::drop_requirements::assign(&mut changes, base.ids, declared.ids)
         .and_then(|()| crate::drop_requirements::validate(&changes, base.ids, declared.ids))

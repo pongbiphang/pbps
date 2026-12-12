@@ -321,3 +321,81 @@ fn a_change_the_order_set_apart_from_its_rebuild_is_refused() {
         }]
     );
 }
+
+/// Placing the rebuilds reads the plan's names, which also show two tables
+/// swapping theirs. That is no rebuild's business and is refused as the swap it
+/// is, once.
+#[test]
+fn a_table_name_swap_beside_a_rebuild_is_not_called_a_rebuild_order() {
+    let base = side(&[
+        ("a", &[("x", "int", "x")]),
+        ("b", &[("y", "int", "y")]),
+        ("u", &[("v", "int", "v")]),
+    ]);
+    let mut declared = side(&[
+        ("a", &[("y", "int", "y")]),
+        ("b", &[("x", "int", "x")]),
+        ("u", &[("v", "bigint", "v")]),
+    ]);
+    // The identities are the base's, under the other table's name.
+    declared.1 = base.1.clone();
+    for held in declared.1.tables.values_mut() {
+        *held = swapped(held);
+    }
+    for held in declared.1.columns.values_mut() {
+        held.table = swapped(&held.table);
+    }
+    let diffed = plan(&base, &declared, &facts(&[("u", 1)]));
+    assert!(
+        matches!(diffed.errors[..], [DiffError::TableRenameCycle { .. }]),
+        "{:?}",
+        diffed.errors
+    );
+}
+
+fn swapped(table: &TableName) -> TableName {
+    match table.name.as_str() {
+        "a" => name("b"),
+        "b" => name("a"),
+        _ => table.clone(),
+    }
+}
+
+/// The rebuilds are placed once the renames are in their order: a chain of table
+/// renames beside a rebuild is no name the rebuild waits for.
+#[test]
+fn a_table_rename_chain_beside_a_rebuild_is_planned() {
+    let base = side(&[
+        ("a", &[("x", "int", "x")]),
+        ("b", &[("y", "int", "y")]),
+        ("u", &[("v", "int", "v")]),
+    ]);
+    let mut declared = side(&[
+        ("b", &[("x", "int", "x")]),
+        ("c", &[("y", "int", "y")]),
+        ("u", &[("v", "bigint", "v")]),
+    ]);
+    // The identities are the base's, each table under its next name.
+    let next = |table: &TableName| match table.name.as_str() {
+        "a" => name("b"),
+        "b" => name("c"),
+        _ => table.clone(),
+    };
+    declared.1 = base.1.clone();
+    for held in declared.1.tables.values_mut() {
+        *held = next(held);
+    }
+    for held in declared.1.columns.values_mut() {
+        held.table = next(&held.table);
+    }
+    let diffed = plan(&base, &declared, &facts(&[("u", 1)]));
+    assert_eq!(
+        steps(&diffed),
+        [
+            "rename table b",
+            "rename table a",
+            "rebuild table u",
+            "alter column type u"
+        ]
+    );
+}

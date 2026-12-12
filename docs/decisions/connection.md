@@ -3564,3 +3564,24 @@ swapped in the file, in a plan that also renames a column, would not be seen.
 
 Computing the names SQLite will give was rejected: only SQLite knows how it
 rewrites an expression.
+
+<a id="dec-2950-37"></a>
+
+**DEC-2950.37. Rebuild blocks are ordered by the names they hand on, oldest first otherwise (#2950).**
+Index names are one namespace for a SQLite database, and a rebuild writes its
+table's indexes inside its block. An index name moving from a younger table to
+an older one, or from a table the plan drops, was claimed before it was freed.
+The blocks are gathered oldest first. Once the renames are in their order, and
+only where nothing has refused the plan, it is settled once more with each block
+as one step and each other change as its own, over the edges of the name
+handovers (`order::slots::handovers`); the order given breaks ties. Before the
+rename order it cannot be asked: the names are read from the plan as it runs,
+and a chain of renames out of order holds two tables under one name. A block is
+never split: its parts are written only inside it.
+A table renamed onto an index name that a rebuild frees is still refused: the
+rename order, decided after this, puts the rename among the block's parts.
+
+Names swapped between two rebuilt tables leave no order, and the plan is refused
+by the tables' names. Dropping the parts out of their blocks into statements of
+their own was rejected: the emitter writes a rebuilt table from its declaration,
+indexes and all.

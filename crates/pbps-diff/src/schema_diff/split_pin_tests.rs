@@ -1229,6 +1229,9 @@ fn every_refusal() -> Vec<DiffError> {
             table: t(),
             change: "add check".into(),
         },
+        DiffError::RebuildOrder {
+            why: "reason".into(),
+        },
     ]
 }
 
@@ -1438,6 +1441,10 @@ fn pinned(error: &DiffError) -> (usize, &'static str) {
             52,
             r#"the add check on `app.t` does not stand with that table's rebuild in the plan's order. Make that change in a plan of its own (DEC-2950.33)"#,
         ),
+        DiffError::RebuildOrder { .. } => (
+            53,
+            r#"no order runs this plan's table rebuilds: reason (DEC-2950.37)"#,
+        ),
         DiffError::IndexRefused { .. } => (
             48,
             r#"index `ix` on `app.t`: reason (DEC-2990.1, DEC-3272.1)"#,
@@ -1451,7 +1458,7 @@ fn pinned(error: &DiffError) -> (usize, &'static str) {
 }
 
 /// The count of variants of [`DiffError`]: the arms of [`pinned`] number them from zero.
-const REFUSALS: usize = 53;
+const REFUSALS: usize = 54;
 
 #[test]
 fn every_refusal_says_exactly_what_it_said_and_every_variant_is_built() {

@@ -400,6 +400,11 @@ pub enum DiffError {
     )]
     RebuildSplit { table: TableName, change: String },
 
+    /// A plan's table rebuilds that no order runs: each step that could go first
+    /// waits for a name (DEC-2950.37).
+    #[error("no order runs this plan's table rebuilds: {why} (DEC-2950.37)")]
+    RebuildOrder { why: String },
+
     #[error("the rebuild intent for {uid} has no source parent identity")]
     RebuildIdentity { uid: Uid },
 

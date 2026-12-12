@@ -189,7 +189,7 @@ fn head(change: &Change) -> Option<(&Uid, &TableName)> {
 /// Moves each rebuild's parts right behind its head, in the order the sort gave
 /// them, which is the order they apply in; and puts the rebuilds oldest table
 /// first, so that rebuilding leaves the order the tables were made in as it was
-/// (DEC-3291.3).
+/// (DEC-3291.3); [`place`] moves one later where a name has to be freed first.
 pub(super) fn gather(
     planned: Vec<PlannedChange>,
     dialect: &(impl Dialect + ?Sized),
@@ -233,6 +233,66 @@ pub(super) fn gather(
     }
     rest.extend(after);
     rest
+}
+
+/// Moves a rebuild behind the change that frees a name it takes: an index name
+/// handed from one rebuilt table to another, or from a table the plan drops
+/// (DEC-2950.37). The order given breaks ties, so oldest first stands where no
+/// name says otherwise. A block moves whole, since its parts are written only
+/// inside it.
+///
+/// Asked once the renames are in their order: names are read from a plan as it
+/// runs, and one out of order holds two things under one name.
+pub(super) fn place(
+    planned: Vec<PlannedChange>,
+    base: Side<'_>,
+    declared: Side<'_>,
+    dialect: &(impl Dialect + ?Sized),
+) -> (Vec<PlannedChange>, Option<DiffError>) {
+    if !planned.iter().any(|p| head(&p.change).is_some()) {
+        return (planned, None);
+    }
+    let names = match crate::order::slots::handovers(
+        &planned,
+        base,
+        declared,
+        dialect,
+        &Default::default(),
+    ) {
+        Ok(names) => names,
+        Err(why) => return (planned, Some(DiffError::RebuildOrder { why })),
+    };
+    // A block is ordered as its head: every edge of a part is the head's.
+    let heads = dialect.rebuild_heads(&planned);
+    let of = |at: usize| heads[at].unwrap_or(at);
+    let mut order = crate::order::Schedule::new(planned.len());
+    for edge in names.constraints() {
+        if of(edge.before) != of(edge.after) {
+            order.edge(of(edge.before), of(edge.after), edge.source, edge.reason);
+        }
+    }
+    let sequence = match order.sequence() {
+        Ok(sequence) => sequence,
+        Err(refusal) => {
+            let why = format!(
+                "{}. Drop one of the names they hand on in a plan of its own, and give it to its \
+                 new holder in the next",
+                refusal.describe(&ChangeSet {
+                    changes: planned.clone()
+                })
+            );
+            return (planned, Some(DiffError::RebuildOrder { why }));
+        }
+    };
+    let mut blocks = vec![Vec::new(); planned.len()];
+    for (at, change) in planned.into_iter().enumerate() {
+        blocks[of(at)].push(change);
+    }
+    let placed = sequence
+        .into_iter()
+        .flat_map(|at| std::mem::take(&mut blocks[at]))
+        .collect();
+    (placed, None)
 }
 
 /// Refuses a plan in which a change a rebuild performs does not stand in that
