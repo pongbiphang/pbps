@@ -130,7 +130,9 @@ pub(crate) fn leave_out_unmanaged_providers(
 ) {
     // Per table, each distinct provider with the first column that needs it: the retry has to
     // manage every one of them, so all are collected, not the first found.
-    let mut left: Vec<(TableName, Vec<(String, String, String)>)> = Vec::new();
+    // Each table with its (column, type, extension) triples.
+    type Found = Vec<(String, String, String)>;
+    let mut left: Vec<(TableName, Found)> = Vec::new();
     // No type an extension provides: no column walk to learn it.
     let tables = pulled.schema.tables.iter();
     for (name, table) in tables.filter(|_| !pulled.provided_types.is_empty()) {
@@ -505,8 +507,12 @@ pub(crate) fn left_out_of_recorded(
     ids: &pbps_model::ids::IdsFile,
     remedies: &Remedies,
 ) -> pbps_diff::LeftOut {
-    if ids.types.is_empty() && ids.tables.is_empty() {
-        return pbps_diff::LeftOut::default(); // a fresh adoption: nothing recorded to refuse
+    // Nothing recorded to refuse (a fresh adoption), or nothing left out to refuse it for
+    // (the ordinary repeat pull): no index is built for either.
+    if (ids.types.is_empty() && ids.tables.is_empty())
+        || (pulled.limitations.is_empty() && remedies.gone.is_empty())
+    {
+        return pbps_diff::LeftOut::default();
     }
     let recorded_types: BTreeMap<(&str, &str), &pbps_model::TypeRef> = ids
         .types
@@ -584,7 +590,10 @@ fn module_names(pulled: &Pulled) -> BTreeSet<TableName> {
             LimitationTarget::Relation(name) | LimitationTarget::SharedModule(name) => {
                 Some(name.clone())
             }
-            _ => None,
+            LimitationTarget::Type(_)
+            | LimitationTarget::Search(_)
+            | LimitationTarget::Module(_)
+            | LimitationTarget::UnnameableModule(_) => None,
         });
     held.chain(unmanaged).collect()
 }
