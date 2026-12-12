@@ -1337,3 +1337,437 @@ fn only_a_packages_default_under_gist_or_gin_is_written_by_name() {
         );
     });
 }
+
+/// A key over `room + 0`, which the model cannot type offline: `bare` leaves its
+/// class out, otherwise the class the package gives an `integer`.
+fn expression_keys(base: &str, class: &str) -> String {
+    let class = if class.is_empty() {
+        String::new()
+    } else {
+        format!(", opclass: {class}")
+    };
+    format!(
+        "{}\nindexes:\n  ix_room:\n    method: gist\n    keys:\n      - {{expression: \
+         \"room + 0\"{class}}}\nexclude:\n  ex_room:\n    method: gist\n    keys:\n      - \
+         {{expression: \"room + 0\"{class}, operator: \"=\"}}\n",
+        base.trim_end()
+    )
+}
+
+/// An expression key whose type the model cannot read offline is refused at
+/// planning with the class to write, once for each object; written with the
+/// class it applies and plans nothing, and a key whose default is the engine's
+/// own is not refused (#3296, DEC-3296.1).
+#[test]
+#[ignore = "needs live PostgreSQL 16 and 18"]
+fn a_bare_expression_key_on_a_packages_default_class_is_refused_naming_the_class() {
+    on_each_server(|server, slug| {
+        let f = fixture_on(server, &format!("g1-expr-{slug}"), Kind::Supplied, SCALARS);
+        adopted(&f, BOOKING, &["btree_gist"]);
+        let base = declared_file(&f, "app.booking");
+
+        rewrite(&f, "app.booking", &expression_keys(&base, ""));
+        f.d.commit();
+        let refused = f.plan(&[]);
+        let why = said(&refused);
+        assert_ne!(code(&refused), 0, "{why}");
+        for word in [
+            "index ix_room on app.booking",
+            "exclusion constraint ex_room on app.booking",
+        ] {
+            assert!(why.contains(word), "{word}: {why}");
+        }
+        assert_eq!(
+            why.matches("`opclass: ext.gist_int4_ops`").count(),
+            2,
+            "{why}"
+        );
+        assert!(
+            !why.contains("\n  - index") && !why.contains("\n  + index"),
+            "the named line stands in for the drop and the add: {why}"
+        );
+
+        // Negative: the same keys with the class written apply and read back as no change.
+        rewrite(
+            &f,
+            "app.booking",
+            &expression_keys(&base, "ext.gist_int4_ops"),
+        );
+        applies_and_converges(&f);
+
+        // Negative: a key whose default is the engine's own is not a package's to name.
+        let range = fixture_on(server, &format!("g1-range-{slug}"), Kind::Supplied, SCALARS);
+        adopted(&range, BOOKING, &["btree_gist"]);
+        let text = format!(
+            "{}\nindexes:\n  ix_span:\n    method: gist\n    keys:\n      - {{expression: \
+             \"int4range(starts, ends)\"}}\n",
+            declared_file(&range, "app.booking").trim_end()
+        );
+        rewrite(&range, "app.booking", &text);
+        applies_and_converges(&range);
+    });
+}
+
+const SCALARS_BOTH: &str = "CREATE SCHEMA IF NOT EXISTS ext; \
+    CREATE EXTENSION btree_gist SCHEMA ext; CREATE EXTENSION btree_gin SCHEMA ext; \
+    CREATE EXTENSION hstore SCHEMA ext";
+
+/// `base` with one index `name` under `method` over `expression`.
+fn one_key(base: &str, name: &str, method: &str, expression: &str) -> String {
+    format!(
+        "{}\nindexes:\n  {name}:\n    method: {method}\n    keys:\n      - {{expression: \
+         \"{expression}\"}}\n",
+        base.trim_end()
+    )
+}
+
+/// The advice of `plan.operator-class-unasked` for a GiST key: the engine's own
+/// default is left out, a package's is found by planning through a scratch, and
+/// a supported non-default class is chosen by writing it.
+fn assert_gist_advice(text: &str) {
+    assert!(text.contains("leave the class out"), "{text}");
+    assert!(text.contains("plan through a resolver scratch"), "{text}");
+    assert!(
+        text.contains("scratch names the defaults it recognises"),
+        "{text}"
+    );
+    assert!(
+        text.contains("choose a supported non-default class"),
+        "{text}"
+    );
+    // Negative: writing a class is not said to be for a package's default alone.
+    assert!(!text.contains("only for a package's default"), "{text}");
+    // Negative: a GiST key is not told what only a GIN key is.
+    assert!(!text.contains("write the supported class"), "{text}");
+}
+
+/// The advice for a GIN key, refused before any rehearsal: write the class, and
+/// no scratch retry, which could not name it.
+fn assert_gin_advice(text: &str) {
+    assert!(
+        text.contains("write the supported class with `opclass:`"),
+        "{text}"
+    );
+    // Negative: a GIN key is not told to leave the class out or to retry through a scratch.
+    assert!(!text.contains("leave the class out"), "{text}");
+    assert!(!text.contains("plan through a resolver scratch"), "{text}");
+}
+
+/// A connected plan of the declarations as they stand, saved to `artifact`.
+fn connected_plan(f: &Fixture) -> Output {
+    let artifact = f.artifact();
+    let _ = std::fs::remove_file(&artifact);
+    f.d.run(&[
+        "plan",
+        "--db",
+        f.target(),
+        "--out",
+        artifact.to_str().unwrap(),
+        "--format",
+        "json",
+    ])
+}
+
+/// Every trap of the rounds that typed a key on the target (DEC-3296.1): each
+/// routine resets the database's statistics, which `plan` leaves alone and a
+/// counter the case reads shows. A base type whose input is not strict (a
+/// `NULL` of it runs the routine), a domain over it, a domain whose CHECK calls
+/// a function, a function that takes the type (`app.g(NULL)` is typed by it),
+/// and an operator on the path that runs a routine for any comparison.
+const TRAPS: &str = "CREATE TYPE app.unsafe; \
+    CREATE FUNCTION app.unsafe_in(cstring) RETURNS app.unsafe \
+      AS 'pg_stat_reset' LANGUAGE internal VOLATILE; \
+    CREATE FUNCTION app.unsafe_out(app.unsafe) RETURNS cstring \
+      AS 'int8out' LANGUAGE internal IMMUTABLE STRICT; \
+    CREATE TYPE app.unsafe (INPUT=app.unsafe_in, OUTPUT=app.unsafe_out, \
+      INTERNALLENGTH=8, PASSEDBYVALUE, ALIGNMENT=double); \
+    CREATE FUNCTION app.g(app.unsafe) RETURNS integer LANGUAGE sql AS 'SELECT 1'; \
+    CREATE FUNCTION app.reset() RETURNS boolean LANGUAGE plpgsql \
+      AS 'BEGIN PERFORM pg_stat_reset(); RETURN true; END'; \
+    CREATE DOMAIN app.checked AS integer CHECK (app.reset()); \
+    CREATE FUNCTION app.eq(integer, bigint) RETURNS boolean LANGUAGE plpgsql IMMUTABLE \
+      AS 'BEGIN PERFORM pg_stat_reset(); RETURN true; END'; \
+    CREATE OPERATOR app.= (LEFTARG = integer, RIGHTARG = bigint, FUNCTION = app.eq)";
+
+/// A counter only a reset would clear: the rows this session inserted into a
+/// table of its own, as the statistics hold them.
+fn inserted_rows(server: &str) -> i64 {
+    on_server(server, "SELECT pg_stat_force_next_flush()");
+    scalar(
+        server,
+        "SELECT n_tup_ins::int8 FROM pg_stat_user_tables WHERE relname = 'witness'",
+    )
+}
+
+/// `plan --db` binds no declared expression key on the target to discover its
+/// default operator class (DEC-3296.1). The admission bind of index and exclusion
+/// expressions is a separate mechanism, tracked in #3424, and is not claimed here. The target
+/// holds a trap of each of rounds 3 to 5 (a type whose input is not strict, a
+/// function that takes it, a domain whose CHECK calls a function, an operator on
+/// the key's path), each resetting the statistics where it runs, and the keys
+/// are the ones those rounds' guards stood in front of. None runs, and a GiST
+/// key that names no class is reported as one the target was not asked about,
+/// with the plan still made; a GIN one is refused with the same line. A key that
+/// itself writes `app.g(NULL)` or a container literal of the domain is not here:
+/// the plan's own bind of table expressions (DEC-2378.1) runs those, whatever
+/// this entry does (#3296, #3424).
+#[test]
+#[ignore = "needs live PostgreSQL 16 and 18"]
+fn a_connected_plan_binds_no_expression_key_to_discover_its_class() {
+    on_each_server(|server, slug| {
+        let f = Fixture::new(
+            server,
+            &format!("bare-trapped-{slug}"),
+            Kind::Supplied,
+            &Options {
+                externals: Some(SCALARS_BOTH),
+                unselected: true,
+                ..Options::default()
+            },
+        );
+        adopted(&f, BOOKING, &["btree_gist", "btree_gin"]);
+        on_server(f.target(), TRAPS);
+        on_server(
+            f.target(),
+            "CREATE TABLE public.witness (n integer); INSERT INTO public.witness VALUES (1), (2)",
+        );
+        // `on_server` opens a connection per call, so the inserting backend
+        // publishes its counters on its own time. Wait for them before the plan;
+        // the checks after it stay exact, so a reset still fails them.
+        let settled = std::time::Instant::now() + std::time::Duration::from_secs(10);
+        let mut before = inserted_rows(f.target());
+        while before != 2 && std::time::Instant::now() < settled {
+            std::thread::sleep(std::time::Duration::from_millis(100));
+            before = inserted_rows(f.target());
+        }
+        assert_eq!(before, 2, "the witness rows never reached the statistics");
+        let base = declared_file(&f, "app.booking");
+        let keys = |class: &str| {
+            let keyed = |name: &str, expression: &str| {
+                format!(
+                    "  {name}:\n    method: gist\n    keys:\n      - {{expression: \"{expression}\"{class}}}\n"
+                )
+            };
+            format!(
+                "{}\nindexes:\n{}{}{}",
+                base.trim_end(),
+                keyed("ix_room", "room + 0"),
+                keyed("ix_null", "COALESCE(room, NULL)"),
+                keyed("ix_eq", "(room = 1::bigint)::integer"),
+            )
+        };
+        rewrite(&f, "app.booking", &keys(""));
+        let out = connected_plan(&f);
+        let text = said(&out);
+        assert_eq!(code(&out), 0, "{text}");
+        assert_eq!(
+            text.matches("plan.operator-class-unasked").count(),
+            3,
+            "{text}"
+        );
+        assert!(text.contains("does not ask the target"), "{text}");
+        assert!(!text.contains("gist_int4_ops"), "no class is named: {text}");
+        assert_gist_advice(&text);
+        assert_eq!(inserted_rows(f.target()), before, "{text}: a routine ran");
+
+        // A GiST key whose default is the engine's is told to stay as it is.
+        rewrite(
+            &f,
+            "app.booking",
+            &one_key(&base, "ix_span", "gist", "int4range(starts, ends)"),
+        );
+        let out = connected_plan(&f);
+        let text = said(&out);
+        assert_eq!(code(&out), 0, "{text}");
+        assert!(text.contains("plan.operator-class-unasked"), "{text}");
+        assert_gist_advice(&text);
+        assert_eq!(inserted_rows(f.target()), before, "{text}: a routine ran");
+
+        // A GIN key is refused offline, and says the same.
+        rewrite(
+            &f,
+            "app.booking",
+            &one_key(&base, "ix_gin", "gin", "room + 0"),
+        );
+        let out = connected_plan(&f);
+        let text = said(&out);
+        assert_ne!(code(&out), 0, "{text}");
+        assert!(text.contains("plan.operator-class-unasked"), "{text}");
+        assert_gin_advice(&text);
+        assert_eq!(inserted_rows(f.target()), before, "{text}: a routine ran");
+
+        // Negative: the class written, the key is not reported, and the plan is made.
+        rewrite(&f, "app.booking", &keys(", opclass: ext.gist_int4_ops"));
+        let out = connected_plan(&f);
+        let text = said(&out);
+        assert_eq!(code(&out), 0, "{text}");
+        assert!(!text.contains("plan.operator-class-unasked"), "{text}");
+        // Negative: a column key is not an expression, and is `validate`'s.
+        rewrite(
+            &f,
+            "app.booking",
+            &format!(
+                "{}\nindexes:\n  ix_col:\n    method: gist\n    keys:\n      - {{column: room}}\n",
+                base.trim_end()
+            ),
+        );
+        let text = said(&connected_plan(&f));
+        assert!(!text.contains("plan.operator-class-unasked"), "{text}");
+    });
+}
+
+/// A bare GIN exclusion is refused for its method whatever class its key
+/// writes, so `plan --db` gives it no `opclass:` advice and `validate`'s refusal
+/// is what the user reads; a bare GIN index still gets the advice, and a bare
+/// GiST exclusion does too (DEC-3296.1).
+#[test]
+#[ignore = "needs live PostgreSQL 16 and 18"]
+fn a_bare_gin_exclusion_gets_no_class_advice_but_a_bare_gin_index_does() {
+    on_each_server(|server, slug| {
+        let f = Fixture::new(
+            server,
+            &format!("bare-gin-exclude-{slug}"),
+            Kind::Supplied,
+            &Options {
+                externals: Some(SCALARS_BOTH),
+                unselected: true,
+                ..Options::default()
+            },
+        );
+        adopted(&f, BOOKING, &["btree_gist", "btree_gin"]);
+        let base = declared_file(&f, "app.booking");
+        let excluding = |method: &str| {
+            format!(
+                "{}\nexclude:\n  ex_room:\n    method: {method}\n    keys:\n      - \
+                 {{expression: \"room + 0\", operator: \"=\"}}\n",
+                base.trim_end()
+            )
+        };
+        rewrite(&f, "app.booking", &excluding("gin"));
+        let out = connected_plan(&f);
+        let text = said(&out);
+        assert_ne!(code(&out), 0, "{text}");
+        assert!(text.contains("cannot back an exclusion"), "{text}");
+        assert!(!text.contains("plan.operator-class-unasked"), "{text}");
+        assert!(!text.contains("opclass:"), "{text}");
+        // Negative: a bare GIN index is still told to write the class.
+        rewrite(
+            &f,
+            "app.booking",
+            &one_key(&base, "ix_gin", "gin", "room + 0"),
+        );
+        let text = said(&connected_plan(&f));
+        assert!(text.contains("plan.operator-class-unasked"), "{text}");
+        assert_gin_advice(&text);
+        // Negative: a bare GiST exclusion keeps the GiST advice.
+        rewrite(&f, "app.booking", &excluding("gist"));
+        let out = connected_plan(&f);
+        let text = said(&out);
+        assert_eq!(code(&out), 0, "{text}");
+        assert!(text.contains("plan.operator-class-unasked"), "{text}");
+        assert_gist_advice(&text);
+    });
+}
+
+/// The warning for a bare GiST key is in the JSON report of a plan that is
+/// refused after it was given (here, a create the plan cannot pin with no
+/// scratch); with no bare key the refusal carries no such warning.
+#[test]
+#[ignore = "needs live PostgreSQL 16 and 18"]
+fn a_json_refusal_after_the_unasked_class_warning_still_holds_it() {
+    on_each_server(|server, slug| {
+        let f = Fixture::new(
+            server,
+            &format!("bare-json-refused-{slug}"),
+            Kind::Supplied,
+            &Options {
+                externals: Some(SCALARS_BOTH),
+                unselected: true,
+                ..Options::default()
+            },
+        );
+        adopted(&f, BOOKING, &["btree_gist", "btree_gin"]);
+        let base = declared_file(&f, "app.booking");
+        let extensions = f.d.dir.join("schema/extensions");
+        std::fs::create_dir_all(&extensions).unwrap();
+        std::fs::write(
+            extensions.join("zzz_base.yml"),
+            "extension: zzz_base\nschema: ext\nversion: \"1.0\"\n",
+        )
+        .unwrap();
+        // An offline plan mints the extension's identity, as a first declaration needs.
+        minted(&f);
+        let refused = |text: &str| {
+            rewrite(&f, "app.booking", text);
+            let out = connected_plan(&f);
+            let text = said(&out);
+            assert_ne!(code(&out), 0, "{text}");
+            assert!(text.contains("`zzz_base`"), "{text}");
+            text
+        };
+        let text = refused(&one_key(&base, "ix_room", "gist", "room + 0"));
+        assert_eq!(
+            text.matches("plan.operator-class-unasked").count(),
+            1,
+            "{text}"
+        );
+        // Negative: no bare key, no warning.
+        let text = refused(&base);
+        assert!(!text.contains("plan.operator-class-unasked"), "{text}");
+    });
+}
+
+/// Through the resolver the rehearsal names the class of a GiST key the target
+/// was not asked about, from the key the scratch built; a GIN key is refused
+/// offline, and reported as not asked (#3296, DEC-3296.1).
+#[test]
+#[ignore = "needs live PostgreSQL 16 and 18"]
+fn a_resolver_plan_names_the_class_of_a_gist_key_and_leaves_a_gin_key_unasked() {
+    on_each_server(|server, slug| {
+        let f = fixture_on(
+            server,
+            &format!("bare-resolver-{slug}"),
+            Kind::Supplied,
+            SCALARS_BOTH,
+        );
+        adopted(&f, BOOKING, &["btree_gist", "btree_gin"]);
+        let base = declared_file(&f, "app.booking");
+
+        rewrite(
+            &f,
+            "app.booking",
+            &one_key(&base, "ix_gin", "gin", "room + 0"),
+        );
+        f.d.commit();
+        let out = f.plan(&[]);
+        let text = said(&out);
+        assert_ne!(code(&out), 0, "{text}");
+        assert!(text.contains("does not ask the target"), "{text}");
+        assert!(!text.contains("`opclass: ext.int4_ops`"), "{text}");
+        assert_gin_advice(&text);
+
+        rewrite(&f, "app.booking", &base);
+        std::fs::write(
+            f.d.dir.join("schema/app.mood.type.yml"),
+            "enum: app.mood\nvalues: [sad, happy]\n",
+        )
+        .unwrap();
+        rewrite(
+            &f,
+            "app.later",
+            "table: app.later\ncolumns:\n  mood: {type: app.mood}\nindexes:\n  ix_mood:\n    \
+             method: gist\n    keys:\n      - {expression: \"COALESCE(mood, mood)\"}\n      \
+             - {expression: \"COALESCE(mood, NULL)\"}\n",
+        );
+        minted(&f);
+        let out = f.plan(&[]);
+        let text = said(&out);
+        assert_ne!(code(&out), 0, "{text}");
+        // Both keys of the one index, each with its class.
+        assert_eq!(
+            text.matches("`opclass: ext.gist_enum_ops`").count(),
+            2,
+            "{text}"
+        );
+    });
+}

@@ -145,6 +145,56 @@ pub(super) fn plan_db_async<'a>(
     )
 }
 
+const UNASKED_CLASS_ID: &str = "plan.operator-class-unasked";
+
+/// What `plan --db` says of each declared expression key that names no class
+/// under GiST or GIN, where the default may be a package's, written by name
+/// (DEC-3296.1). The target is not asked which: describing the key there parses
+/// project code, so no expression is bound on it to discover a default class.
+/// The bind that admits index and exclusion expressions is separate (#3424).
+/// Only a rehearsal, which runs on a scratch database, names the class; its id is
+/// its own, so a script comparing the report with `validate`'s finds nothing
+/// extra under `dialect.rejected`. Empty on an engine without packages, whose
+/// default is never named.
+pub(super) fn unasked_classes<D: crate::engine::PlanSession>(
+    _dialect: &D,
+    declared: &Schema,
+) -> Vec<(&'static str, String)> {
+    if !extensions::is_present::<D>() {
+        return Vec::new();
+    }
+    declared
+        .bare_expression_keys()
+        .map(|key| {
+            // The advice differs by method because the two are refused at
+            // different points: a GiST key reaches the rehearsal, which can name
+            // a package's default, and an engine default is best left omitted
+            // (writing it is refused); a GIN expression key is refused offline,
+            // before any rehearsal, so a scratch would never name its class.
+            let advice = if matches!(key.method, pbps_model::IndexMethod::Gin) {
+                "GIN holds an expression key only under a class written by name, and \
+                 refuses this one before any rehearsal, so a resolver scratch does not \
+                 name it: write the supported class with `opclass:`"
+            } else {
+                "leave the class out when the engine's default is wanted; write \
+                 `opclass:` to name a package's default (a plan through a resolver \
+                 scratch names the defaults it recognises), or to choose a supported \
+                 non-default class"
+            };
+            let message = format!(
+                "{} {} on {}: key `{}` names no operator class. `plan --db` does not ask the \
+                 target which class the key gets, since describing the key there can run \
+                 project code; {advice}",
+                key.kind,
+                key.name.shown(),
+                key.table.shown(),
+                pbps_model::escape::Escaped(key.key.key.text()),
+            );
+            (UNASKED_CLASS_ID, message)
+        })
+        .collect()
+}
+
 #[allow(clippy::too_many_arguments)]
 pub(super) async fn plan_db_selected(
     project: &Project,
@@ -183,7 +233,14 @@ pub(super) async fn plan_db_selected(
             ids,
             replayed,
         } = declarations;
-        refuse_invalid_declarations(&loaded, dialect.as_ref(), json, replayed)?;
+        let offline = offline_problems(&loaded, dialect.as_ref(), replayed);
+        // Refused before there is a plan, so no rehearsal will say more.
+        let told = if offline.is_empty() {
+            Vec::new()
+        } else {
+            unasked_classes(&dialect, &loaded.schema)
+        };
+        refuse_declaration_problems(offline, told, json)?;
         let created_at = crate::now();
         // Keep the runtime alive for this connection across identity resolution.
         // Target provenance must be checked before a stale local mapping can
@@ -928,7 +985,6 @@ pub(super) async fn plan_db_selected(
         }
         findings.extend(type_replacement_warnings(&recorded_ids, &resolved.ids, cs.changes(), json));
         findings.extend(domain_check_not_valid_warnings(&dialect, &mut conn, &base, json).await?);
-
         let needs_review = type_prerequisites::seal_plan_type_review(
             &dialect,
             &mut conn,
@@ -1550,6 +1606,21 @@ pub(super) async fn plan_db_selected(
             crate::rehearsal::connected::switched_off(project, target.environment(), no_rehearse),
         );
         use crate::rehearsal::connected::Course;
+        // Without a rehearsal nothing says which class a bare expression key
+        // takes on this target (DEC-3296.1).
+        if course != Course::Rehearse {
+            for (id, message) in unasked_classes(&dialect, &declared) {
+                if !json {
+                    eprintln!("warning: {message}");
+                }
+                findings.push(crate::output::Finding::warning(id, message));
+            }
+            // Printed already in human mode; in JSON they are carried to the
+            // envelope of any refusal from here on, the create below included.
+            if json {
+                carried.clone_from(&findings);
+            }
+        }
         // A create runs code pbps cannot read, so its members are read from a
         // rehearsal and pinned: without one there is nothing to pin (DEC-2447.6).
         if course != Course::Rehearse && let Some((name, done)) = changed_extensions(&cs).next() {

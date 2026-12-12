@@ -11841,3 +11841,124 @@ Pinned by `every_holder_is_dropped_before_its_members_across_multiple_branches`,
 `sibling_restorations_follow_the_parent_in_their_base_order`,
 `a_declared_edge_between_free_steps_of_a_window_is_followed` and the negative
 `a_cycle_between_free_steps_of_a_window_is_still_refused_by_name`.
+
+<a id="dec-3296-1"></a>
+
+**DEC-3296.1. A bare expression key's package default class is named by the rehearsal alone; `plan --db` binds no expression on the target to discover a default operator class (#3296).**
+
+DEC-2448.10 left one gap: `validate` cannot type an expression offline, so a GiST key such as
+`((room + 0))` with `btree_gist`, declared with no class, was refused only as "does not converge"
+(with a resolver) or rolled back at the apply as a target that moved (without one). Neither named the
+class. Measured on 16.15 and 18.6 through the tool, before this entry.
+
+| Declaration | Before | Now |
+|---|---|---|
+| `plan` through the resolver, a bare GiST index or exclusion key | `error: the plan does not converge`, listing `- index`, `+ index`, `- exclusion constraint`, `+ exclusion constraint` | the rehearsal names the class, once for each object |
+| `plan --db` with no resolver selected (a connected plan that is not rehearsed), a bare GiST key | a plan, with no finding | a plan, with a warning `plan.operator-class-unasked` for each such key |
+| `apply` of that plan, where the class is a package's default | `moved while this plan was running, and not because of it`, rolled back | unchanged |
+| a bare GIN expression key (with `btree_gin`) | refused offline by `validate` already: GIN holds an expression key only under a class a package provides | the same refusal, with `plan.operator-class-unasked` listed after `validate`'s findings |
+
+**Rule.**
+
+- **The rehearsal names the class; the target is never asked.** The engine types an expression only
+  by parsing it, and parsing runs project code. Over rounds 3 to 5 a describe of a bare key on the
+  planning connection, guarded as every bind of DEC-2378.1 is, was found to run it through, each time
+  by another road, and each fix named the next: a `NULL` in the key, or in the stand-in table that
+  gave it its columns, calls the input routine of the type it takes unless that is strict; a `NULL`
+  takes its type from a cast, a function's signature (`app.g(NULL)` types as `app.unsafe`, and the key
+  writes no type name) or an operator's, so no reading of the key's text can vet it; an operator on
+  the path, such as `=(oid, integer)` in a project schema, wins over the coercion the built-in
+  needs; a literal of a container of a domain runs the domain's CHECK, which can call any function
+  (DEC-1663.1); and a routine in `pg_catalog` is not built in because it is there (a superuser can
+  install one), so the guard's own sets were wrong by their schema test. Each of these is a read that
+  a read-only transaction and a rolled-back savepoint do not undo: the routine has already run. So
+  `plan --db` prepares or describes no expression of the declarations on the target connection **to
+  discover its default operator class**, and reads no catalog set for that. The cost: where nothing
+  rehearses the plan, a bare expression key gets no class named.
+- **What this does not say.** It is not a promise that `plan --db` never binds a declared expression on
+  the target. `review_plan_sites` still binds index and exclusion expressions there for admission
+  (DEC-2378.1), and that bind can run project code on the inputs the live test excludes. It is a
+  separate mechanism with its own design issue (#3424), and this entry does not change it.
+- **Rejected: the guarded describe.** Describing the key over a stand-in of the table's declared
+  columns, behind guards that vet every input path first, was built and measured on 16.15 and 18.6
+  (a stand-in of `NULL::<type> AS <column>`; a set of the types whose input routine is not built in and
+  not strict, read once and revalidated against the server's snapshot at each commit; a lookup of the
+  column types pinned to built-in operators; the dropped and updated extensions' members read to
+  withhold keys). It is rejected as a class: a guard has to know everything the parser may call before
+  it parses, and the parser calls what the text names and what its types infer. A judgement by the
+  names a key writes was rejected on the way, because a `NULL`'s type is inferred from signatures.
+- **What `plan --db` says instead.** Every declared GiST or GIN index expression key, and every GiST
+  exclusion expression key, that names no class is reported as a key the target was not asked about
+  (`Schema::bare_expression_keys`), on an engine with packages. A GIN exclusion is not: `validate`
+  refuses its method whatever class a key writes, so a class would not help and its refusal is the
+  only advice. The finding is a warning where the plan is made without a rehearsal and an expression key is
+  the only thing unknown: a GiST key whose default is the engine's own (`int4range(a, b)`) is a valid
+  plan, so nothing is refused for want of an answer. Where the declarations are refused anyway, as a GIN
+  key is by `validate`, or because an unrelated declaration is invalid, the line is listed after
+  `validate`'s findings and apart from them: in JSON its id is `plan.operator-class-unasked`, its severity
+  stays a warning (only `validate`'s findings are errors, so a valid bare key needs no edit; in JSON a
+  later refusal of the plan reports it too), and
+  `dialect.rejected` stays `validate`'s; in text it is labelled as the planner's advice, not as a word of
+  the target, which was not asked. The advice follows the
+  key's method, because the two are refused at different points: a **GiST** key reaches the rehearsal, so
+  the line says to leave the class out where the default is the engine's (writing it is refused) and to
+  write `opclass:` to name a package's default (a plan through a resolver scratch names the defaults it
+  recognises), or to choose a supported non-default class (`ext.gist_trgm_ops` for `lower(body)`); a **GIN**
+  index expression key is refused before any rehearsal, so a scratch never names its class, and the line says to
+  write the supported class with `opclass:` and offers no scratch retry. No connection is made for it, and
+  none on an engine with no packages.
+- **A plain column key** stays `validate`'s, offline (DEC-2448.10); the pull reads what the catalog holds.
+  Nothing is prepared for it.
+*The rehearsal* (`rehearsal.rs`, `Dialect::unnamed_default_class`):
+
+- The rehearsal names the class where it compares what the plan built with the declarations. An index or
+  an exclusion constraint that remains different, where the declared key gives no class and the engine
+  read back a schema's own class that the default-class table in `index_policy.rs` lists as the package's
+  default under that method, gets a line for each such key with the class to write
+  (`opclass: ext.gist_int4_ops`). The drop and the add that make it up give no line of their own.
+  This holds only where those classes are all that differs: taken off what the engine holds, it is
+  the declared definition again, by the differ's own equality. Anything else that differs keeps the
+  drop and the add, since advice about a class would hide it. An expression's text is read as the
+  declared one by then (DEC-1169.2), so a respelling is no difference here.
+- The class is the one the engine read back, so it is exact for the expression's type; the table only
+  says the class is a package's default and which package. Any other difference between the two keys, a
+  class the table does not list, or a drop with no add stays the generic finding.
+- A plain column key stays `validate`'s, offline (DEC-2448.10).
+- The rehearsal core names no engine (`structure_tests.rs`), so the question is the dialect's:
+  `Dialect::unnamed_default_class`, default empty, which PostgreSQL answers from the table in
+  `index_policy.rs`. It returns the reason and the class the engine read back, and the rehearsal writes
+  the class as `fmt` and the pull do (`pbps_load::fmt`, over the class's canonical spelling), so a
+  schema such as `Ext`, `a.b` or `a"b` is quoted and reads back as the stored class. The line is read
+  by a person before it is pasted, so a character that draws nothing or moves the text around it
+  (`escape::hides_or_moves`: a bidi override, a zero-width or tag character) is written as a YAML
+  `\uXXXX` escape: `fmt::shown_scalar`, the same writer with that one addition. `fmt::scalar`, which
+  writes the declarations, is not changed: the name compatibility fixtures pin its bytes.
+
+**Limits.** The rehearsal names a GiST key only where the default-class table lists the class; for
+one it does not list (`gist_inet_ops`, say) it reports that the plan does not converge, as it did
+before. Without a resolver, a GiST key is planned, and where its class is a package's default, which the
+engine reads back by name, the apply rolls it back as a target that moved (`deploy/guard/parts.rs` is
+dialect-neutral); a key whose default is the engine's own (`int4range(starts, ends)`) reads back
+without a class and converges. A GIN key has only `validate`'s refusal, since it is
+refused before there is a plan to rehearse. A plan that is not rehearsed because the rehearsal is off
+(`--no-rehearse`) or there is no scratch gets the warning like one with no resolver. The offline
+`validate` and `plan` have no engine and are unchanged.
+
+Formats: none. Both findings are text.
+
+Pinned by `a_bare_key_on_a_packages_default_class_is_named_once`,
+`the_class_a_finding_names_reads_back_as_the_class_the_engine_holds`,
+`a_shown_scalar_escapes_invisible_characters_and_reads_back` (pbps-load),
+`a_difference_that_is_not_an_unnamed_default_stays_structural` and
+`a_class_is_advised_only_where_it_is_all_that_differs` in `rehearsal.rs`,
+`a_bare_key_the_engine_built_on_a_packages_default_is_named` and
+`only_a_packages_default_under_its_own_method_is_named` in `index_policy.rs`,
+`a_refusal_keeps_what_the_plan_adds_apart_from_what_validate_reports` and
+`a_bare_expression_key_is_reported_as_not_asked_and_only_it` in `deploy/tests.rs`, the keys reported by
+`only_a_bare_gist_or_gin_expression_key_is_reported_as_not_asked` (pbps-model) and
+`only_an_engine_with_packages_reports_a_bare_keys_class_as_not_asked`, and on 16 and 18 by
+`a_bare_expression_key_on_a_packages_default_class_is_refused_naming_the_class`,
+`a_resolver_plan_names_the_class_of_a_gist_key_and_leaves_a_gin_key_unasked` and
+`a_connected_plan_binds_no_expression_key_to_discover_its_class`, whose target holds a trap of each of rounds
+3 to 5 (a non-strict input type, a domain whose CHECK calls a function, `app.g(NULL)`, an operator on
+the path) and in which none runs.

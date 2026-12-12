@@ -194,6 +194,15 @@ fn by_hand(statement: &str) -> String {
     }
 }
 
+/// The class a key's declaration should name, and why (DEC-3296.1).
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct UnnamedDefaultClass {
+    /// What is wrong with the key, ending where the class to write begins.
+    pub reason: String,
+    /// The class the engine chooses: the one to write.
+    pub class: pbps_model::OpClassRef,
+}
+
 /// How safe a type change is.
 ///
 /// The criterion is **whether this kind of change can fail or change stored
@@ -3528,6 +3537,22 @@ pub trait Dialect {
     /// namespace. `None` on engines where no name is chosen there.
     fn unnamed_primary_key_name(&self, _table: &TableName) -> Option<String> {
         None
+    }
+
+    /// For each key of an index or an exclusion constraint that the declaration
+    /// gives no operator class and the engine, having built it, read back on a
+    /// class that must be named (DEC-3296.1): why, and the class. The caller
+    /// writes the class as the declaration spells it, which is the format's to
+    /// quote, not the engine's. `declared` and `stored` are the keys of one
+    /// object, in order. Empty on an engine whose default class is never named,
+    /// and for the pairs this engine does not recognise.
+    fn unnamed_default_class(
+        &self,
+        _method: pbps_model::IndexMethod,
+        _declared: &[&pbps_model::IndexColumn],
+        _stored: &[&pbps_model::IndexColumn],
+    ) -> Vec<UnnamedDefaultClass> {
+        Vec::new()
     }
 
     /// First-choice catalog name this engine generates for an identity column's

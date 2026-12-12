@@ -13,7 +13,6 @@ use crate::engine::ExtensionSeals;
 use crate::rehearsal::connected::Manifests;
 
 /// Whether engine `E` has packages to read and seal.
-#[cfg_attr(not(test), allow(dead_code))]
 pub(crate) const fn is_present<E: Features>() -> bool {
     <E::Extensions as Feature<E>>::PRESENT
 }

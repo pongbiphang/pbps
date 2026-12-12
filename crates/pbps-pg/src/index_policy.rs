@@ -298,6 +298,55 @@ pub(crate) fn package_default<'a>(
     })
 }
 
+/// The refusal of each key, read back from an engine that built it, that names a
+/// class where the declaration names none, when the class is a package's default
+/// (DEC-3296.1). `validate` cannot say this of an expression, whose type it
+/// cannot read offline; where the engine built the key, its type is known and so
+/// is the class, and the class is the one thing to write.
+///
+/// `declared` and `stored` are the keys of one index or exclusion, in order. A
+/// pair counts only when the declaration gives no class and the engine's is a
+/// schema's own and a default in [`PACKAGE_DEFAULTS`] under `method`: any other
+/// difference between the two is not this one's to name, so it stays what it was.
+pub(crate) fn unnamed_package_default_class<'a>(
+    method: IndexMethod,
+    declared: impl IntoIterator<Item = &'a pbps_model::IndexColumn>,
+    stored: impl IntoIterator<Item = &'a pbps_model::IndexColumn>,
+) -> Vec<pbps_dialect::UnnamedDefaultClass> {
+    declared
+        .into_iter()
+        .zip(stored)
+        .filter_map(|(declared, stored)| {
+            let class = stored
+                .opclass
+                .as_ref()
+                .filter(|_| declared.opclass.is_none())?;
+            class.schema()?;
+            let &(_, _, package, name) = PACKAGE_DEFAULTS
+                .iter()
+                .find(|(m, _, _, name)| *m == method && *name == class.name())?;
+            Some(pbps_dialect::UnnamedDefaultClass {
+                reason: unnamed_reason(method, declared.key.text(), name, package),
+                class: class.clone(),
+            })
+        })
+        .collect()
+}
+
+/// Why a key that names no class is refused where its default is a package's:
+/// one sentence for the key the engine built and for the key it only typed
+/// (DEC-3296.1), ending where the class to write begins.
+pub(crate) fn unnamed_reason(method: IndexMethod, key: &str, class: &str, package: &str) -> String {
+    format!(
+        "key `{}` names no operator class, and under {} its default is `{}` of the extension \
+         `{}`, which is written by name",
+        pbps_model::escape::Escaped(key),
+        method.as_str().to_ascii_uppercase(),
+        pbps_model::escape::Escaped(class),
+        pbps_model::escape::Escaped(package),
+    )
+}
+
 #[cfg(test)]
 mod tests {
     use super::*;
@@ -477,5 +526,108 @@ mod tests {
             "`jsonb` or `tsvector` columns"
         );
         assert_eq!(key_scope(IndexMethod::Btree.policy()), "columns");
+    }
+    fn expression(text: &str, class: Option<&str>) -> pbps_model::IndexColumn {
+        pbps_model::IndexColumn {
+            key: pbps_model::IndexKey::Expression(text.to_owned()),
+            descending: false,
+            opclass: class.map(class_ref),
+            collation: None,
+            opclass_parameters: Default::default(),
+        }
+    }
+
+    fn class_ref(text: &str) -> OpClassRef {
+        text.parse().unwrap()
+    }
+
+    /// A key the declaration leaves without a class, which the engine built on
+    /// a package's default, is named with the class to write (DEC-3296.1).
+    #[test]
+    fn a_bare_key_the_engine_built_on_a_packages_default_is_named() {
+        let said = unnamed_package_default_class(
+            IndexMethod::Gist,
+            &[expression("room + 0", None)],
+            &[expression("room + 0", Some("ext.gist_int4_ops"))],
+        )
+        .remove(0);
+        assert_eq!(said.class, class("ext.gist_int4_ops"));
+        assert!(
+            said.reason.contains("`btree_gist`") && said.reason.contains("GIST"),
+            "{said:?}"
+        );
+        // The key that is out of line is the one named, not the first.
+        let mut said = unnamed_package_default_class(
+            IndexMethod::Gin,
+            &[
+                expression("a", Some("pg_catalog.jsonb_ops")),
+                expression("b + 0", None),
+            ],
+            &[
+                expression("a", Some("pg_catalog.jsonb_ops")),
+                expression("b + 0", Some("ext.int4_ops")),
+            ],
+        );
+        assert_eq!(said.len(), 1, "{said:?}");
+        let said = said.remove(0);
+        assert!(said.reason.contains("`b + 0`"), "{said:?}");
+        assert_eq!(said.class, class("ext.int4_ops"));
+        // Every key that is out of line, in the order of the keys.
+        let classes: Vec<_> = unnamed_package_default_class(
+            IndexMethod::Gist,
+            &[expression("a + 0", None), expression("b || ''", None)],
+            &[
+                expression("a + 0", Some("ext.gist_int4_ops")),
+                expression("b || ''", Some("ext.gist_text_ops")),
+            ],
+        )
+        .into_iter()
+        .map(|said| said.class)
+        .collect();
+        assert_eq!(
+            classes,
+            [class("ext.gist_int4_ops"), class("ext.gist_text_ops")]
+        );
+    }
+
+    /// Negatives: a class written by the declaration, a key the engine left on
+    /// its own default, a class no package default is, another method's default
+    /// and keys that do not pair up are none of this refusal's to name.
+    #[test]
+    fn only_a_packages_default_under_its_own_method_is_named() {
+        let bare = [expression("room + 0", None)];
+        let named = |class: &str| [expression("room + 0", Some(class))];
+        let said =
+            |method, declared: &[pbps_model::IndexColumn], stored: &[pbps_model::IndexColumn]| {
+                unnamed_package_default_class(method, declared, stored)
+            };
+        // The declaration names the class: nothing is unnamed.
+        assert_eq!(
+            said(
+                IndexMethod::Gist,
+                &named("ext.gist_int4_ops"),
+                &named("ext.gist_int4_ops")
+            ),
+            []
+        );
+        // The engine's own default reads back as no class.
+        assert_eq!(said(IndexMethod::Gist, &bare, &bare), []);
+        assert_eq!(said(IndexMethod::Gist, &bare, &named("range_ops")), []);
+        // A schema's class that is no default in the table (`pg_trgm`'s).
+        assert_eq!(
+            said(IndexMethod::Gist, &bare, &named("ext.gist_trgm_ops")),
+            []
+        );
+        // The class is another method's default.
+        assert_eq!(
+            said(IndexMethod::Gin, &bare, &named("ext.gist_int4_ops")),
+            []
+        );
+        // Nothing to pair.
+        assert_eq!(said(IndexMethod::Gist, &bare, &[]), []);
+        assert_eq!(
+            said(IndexMethod::Gist, &[], &named("ext.gist_int4_ops")),
+            []
+        );
     }
 }

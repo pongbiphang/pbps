@@ -36,33 +36,82 @@ pub(super) fn refuse_invalid_declarations(
     json: bool,
     replayed: bool,
 ) -> anyhow::Result<()> {
-    let problems = if replayed {
+    refuse_declaration_problems(
+        offline_problems(loaded, dialect, replayed),
+        Vec::new(),
+        json,
+    )
+}
+
+/// What `validate` finds in the declarations, or, for `plan test`'s replayed
+/// ones, what is still checked after assembly held them to the rules.
+pub(super) fn offline_problems(
+    loaded: &pbps_load::Loaded,
+    dialect: &dyn Dialect,
+    replayed: bool,
+) -> Vec<(&'static str, String)> {
+    if replayed {
         crate::replayable_declaration_problems(loaded, dialect)
     } else {
         crate::declaration_problems(loaded, dialect)
-    };
-    if problems.is_empty() {
+    }
+}
+
+/// The findings of a refusal in JSON: `validate`'s own are errors and keep their
+/// ids. What only the planner advises has ids of its own
+/// (`plan.operator-class-unasked`) and stays a warning: it is no reason for the
+/// refusal and needs no edit, so a script comparing the two reports tells them
+/// apart as the text does (DEC-3296.1).
+pub(super) fn declaration_findings(
+    offline: Vec<(&'static str, String)>,
+    told: Vec<(&'static str, String)>,
+) -> Vec<crate::output::Finding> {
+    offline
+        .into_iter()
+        .map(|(id, problem)| crate::output::Finding::error(id, problem))
+        .chain(
+            told.into_iter()
+                .map(|(id, advice)| crate::output::Finding::warning(id, advice)),
+        )
+        .collect()
+}
+
+/// Refuses declarations `validate` finds problems in. `told` is what only the
+/// planner advises of the same declarations, kept apart so that `validate` is
+/// promised for its own findings alone (DEC-3296.1). It is advice, not a
+/// problem, and not something the target said: `plan --db` asked it nothing.
+pub(super) fn refuse_declaration_problems(
+    offline: Vec<(&'static str, String)>,
+    told: Vec<(&'static str, String)>,
+    json: bool,
+) -> anyhow::Result<()> {
+    if offline.is_empty() {
         return Ok(());
     }
     if json {
-        return crate::output::Report::plain(
-            "plan",
-            problems
-                .into_iter()
-                .map(|(id, problem)| crate::output::Finding::error(id, problem))
-                .collect(),
-        )
-        .emit_json();
+        return crate::output::Report::plain("plan", declaration_findings(offline, told))
+            .emit_json();
     }
-    bail!(
-        "the declarations have {} problem(s) that would reach the database:\n  {}\n\
-         `pbps validate` reports these with their source lines.",
-        problems.len(),
+    let listed = |problems: &[(&str, String)]| {
         problems
             .iter()
             .map(|(_, problem)| problem.as_str())
             .collect::<Vec<_>>()
             .join("\n  ")
+    };
+    let also = if told.is_empty() {
+        String::new()
+    } else {
+        format!(
+            "\nAdvice from the planner, not an error and not asked of the target:\n  {}",
+            listed(&told)
+        )
+    };
+    bail!(
+        "the declarations have {} problem(s) that would reach the database:\n  {}\n\
+         `pbps validate` reports these with their source lines.{also}",
+        offline.len(),
+        listed(&offline)
     );
 }
 

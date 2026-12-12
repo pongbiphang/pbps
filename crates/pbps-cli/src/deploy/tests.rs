@@ -202,6 +202,126 @@ fn bootstrap_requires_each_declared_type_identity() {
     refuse_unidentified_bootstrap_objects(&Schema::default(), &IdsFile::default()).unwrap();
 }
 
+/// What the target is said not to have been asked stands apart from what is
+/// found offline, so `validate` is promised for its own findings alone
+/// (DEC-3296.1).
+#[test]
+fn a_refusal_keeps_what_the_plan_adds_apart_from_what_validate_reports() {
+    let offline = || vec![("dialect.rejected", "a GIN problem".to_string())];
+    let said = |offline, told| {
+        super::refuse_declaration_problems(offline, told, false).map_err(|e| e.to_string())
+    };
+    assert_eq!(said(Vec::new(), Vec::new()), Ok(()));
+    let alone = said(offline(), Vec::new()).unwrap_err();
+    assert!(
+        alone.ends_with("`pbps validate` reports these with their source lines."),
+        "{alone}"
+    );
+    let told = vec![("plan.operator-class-unasked", "not asked".to_string())];
+    let both = said(offline(), told).unwrap_err();
+    let pointer = both.find("`pbps validate` reports these").unwrap();
+    assert!(both.find("a GIN problem").unwrap() < pointer, "{both}");
+    assert!(both.find("not asked").unwrap() > pointer, "{both}");
+    assert!(both.contains("have 1 problem(s)"), "{both}");
+    // The advice is labelled as the planner's, not as something the target said.
+    assert!(both.contains("Advice from the planner"), "{both}");
+    assert!(!both.contains("target of this plan also says"), "{both}");
+    assert!(!alone.contains("Advice from the planner"), "{alone}");
+}
+
+/// A bare GiST or GIN expression key is reported as one the target was not asked
+/// about, under an id of its own, on an engine with packages: with its
+/// expression escaped, and both ways out named. A column key, a written class,
+/// another method and an engine without packages say nothing (#3296,
+/// DEC-3296.1).
+#[test]
+fn a_bare_expression_key_is_reported_as_not_asked_and_only_it() {
+    let table: pbps_model::Table = serde_json::from_str(
+        r#"{"columns": {},
+            "indexes": {
+              "a_gist": {"method": "gist", "columns": [
+                {"name": "c", "descending": false},
+                {"expression": "c + '\u001b[31m'", "descending": false},
+                {"expression": "c + 2", "descending": false, "opclass": "ext.gist_int4_ops"}]},
+              "b_gin": {"method": "gin", "columns": [
+                {"expression": "c + 3", "descending": false}]},
+              "c_btree": {"columns": [{"expression": "c + 4", "descending": false}]}
+            }}"#,
+    )
+    .unwrap();
+    let mut declared = Schema::default();
+    declared
+        .tables
+        .insert(pbps_model::TableName::new("app", "t"), table);
+    let told = super::unasked_classes(&pbps_pg::Postgres::new(), &declared);
+    assert_eq!(told.len(), 2, "{told:?}");
+    for (id, said) in &told {
+        assert_eq!(*id, "plan.operator-class-unasked");
+        assert!(!said.contains('\u{1b}'), "{said:?}");
+    }
+    // Each method is told what applies to it, and not the other's advice.
+    let (gist, gin) = (&told[0].1, &told[1].1);
+    assert!(gist.contains("leave the class out"), "{gist}");
+    assert!(gist.contains("plan through a resolver scratch"), "{gist}");
+    // The scratch names only the defaults it recognises, so the advice must not promise more.
+    assert!(
+        gist.contains("scratch names the defaults it recognises"),
+        "{gist}"
+    );
+    assert!(
+        gist.contains("choose a supported non-default class"),
+        "{gist}"
+    );
+    assert!(!gist.contains("only for a package's default"), "{gist}");
+    assert!(!gist.contains("write the supported class"), "{gist}");
+    assert!(
+        gin.contains("write the supported class with `opclass:`"),
+        "{gin}"
+    );
+    assert!(!gin.contains("leave the class out"), "{gin}");
+    assert!(!gin.contains("plan through a resolver scratch"), "{gin}");
+    assert!(told[0].1.starts_with("index a_gist on app.t"), "{told:?}");
+    assert!(told[1].1.starts_with("index b_gin on app.t"), "{told:?}");
+    let ids: Vec<_> = super::declaration_findings(Vec::new(), told.clone())
+        .into_iter()
+        .map(|finding| finding.id)
+        .collect();
+    assert_eq!(ids, ["plan.operator-class-unasked"; 2]);
+    // The advice stays a warning beside an invalid unrelated declaration, and
+    // only that declaration is an error (the key needs no edit).
+    let both = super::declaration_findings(
+        vec![("dialect.rejected", "grant on a table".to_string())],
+        told.clone(),
+    );
+    let severities: Vec<_> = both.iter().map(|f| (f.id.as_str(), f.severity)).collect();
+    assert_eq!(
+        severities,
+        [
+            ("dialect.rejected", crate::output::Severity::Error),
+            (
+                "plan.operator-class-unasked",
+                crate::output::Severity::Warning
+            ),
+            (
+                "plan.operator-class-unasked",
+                crate::output::Severity::Warning
+            ),
+        ]
+    );
+    // Negative: the advice alone is still a warning.
+    let alone = super::declaration_findings(Vec::new(), told.clone());
+    assert!(
+        alone
+            .iter()
+            .all(|f| f.severity == crate::output::Severity::Warning),
+        "{alone:?}"
+    );
+    // Negatives: an engine without packages has no class to name, and
+    // declarations with no bare key have nothing to report.
+    assert!(super::unasked_classes(&pbps_mssql::Mssql, &declared).is_empty());
+    assert!(super::unasked_classes(&pbps_pg::Postgres::new(), &Schema::default()).is_empty());
+}
+
 #[test]
 fn bootstrap_records_an_annotation_that_is_not_module_to_module() {
     let built = || {

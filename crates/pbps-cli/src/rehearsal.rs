@@ -585,16 +585,16 @@ pub async fn rehearse_in<D: pbps_cli::resolver::server::PlanningDialect>(
         // what the report prints (DEC-2379.2).
         let declared_forms = pbps_model::Declared::from_schema(&declared_here).overlay(&engine);
         let left = compare(&declared_forms)?;
-        let structural = classify(&left, &declared_forms).0;
+        let structural = classify(&left, &declared_forms, dialect).0;
         let mut spelling = remaining
             .as_ref()
-            .map(|remaining| respelt(remaining, &engine))
+            .map(|remaining| respelt(remaining, &engine, dialect))
             .unwrap_or_default();
         spelling.extend(domain_respellings(&declared_here, &engine));
         (structural, spelling)
     } else {
         let remaining = compare(&engine)?;
-        classify(&remaining, &engine)
+        classify(&remaining, &engine, dialect)
     };
     Ok(Findings {
         built: build.len(),
@@ -908,8 +908,8 @@ fn domain_respellings(declared: &Schema, engine: &Schema) -> Vec<String> {
 /// what they store reach this; an object that is not there is not a respelling
 /// and is [`classify`]'s to report.
 #[allow(clippy::wildcard_enum_match_arm)]
-fn respelt(remaining: &ChangeSet, engine: &Schema) -> Vec<String> {
-    let mut lines = classify(remaining, engine).1;
+fn respelt(remaining: &ChangeSet, engine: &Schema, dialect: &dyn Dialect) -> Vec<String> {
+    let mut lines = classify(remaining, engine, dialect).1;
     for planned in &remaining.changes {
         match &planned.change {
             Change::Module(ModuleChange::AlterModule { id, module, .. }) => {
@@ -944,14 +944,161 @@ fn respelt(remaining: &ChangeSet, engine: &Schema) -> Vec<String> {
     lines
 }
 
+/// For each index or exclusion constraint the plan built with keys the
+/// declaration gave no class and the engine read back on a package's: the lines
+/// that say which classes to write. Keyed by what the drop half and the add half
+/// of the remaining change share, so both can be recognised.
+type Unnamed =
+    std::collections::BTreeMap<(pbps_model::TableName, pbps_model::ObjectLocalName), Vec<String>>;
+
+/// What a refusal says of a key whose class is to be written (DEC-3296.1).
+fn unnamed_default_sentence(
+    kind: &str,
+    name: &pbps_model::ObjectLocalName,
+    table: &pbps_model::TableName,
+    named: &pbps_dialect::UnnamedDefaultClass,
+) -> String {
+    // The declaration's own spelling of the class, as `fmt` and the pull write
+    // it, so the line can be pasted and read back as this class.
+    let value = pbps_load::fmt::shown_scalar(&named.class.raw().to_string());
+    format!(
+        "{kind} {} on {}: {}: write `opclass: {value}`",
+        name.shown(),
+        table.shown(),
+        named.reason
+    )
+}
+
+/// [`Unnamed`] for the changes that remain after the plan (DEC-3296.1). PostgreSQL
+/// reads a package's default class back by name (DEC-2448.10), so a declaration
+/// that left it out differs from what the engine built, and where the plan is
+/// rehearsed the engine's answer is what names the class `validate` cannot.
+#[allow(clippy::wildcard_enum_match_arm)] // only these kinds carry a key's class
+fn unnamed_default_classes(
+    remaining: &ChangeSet,
+    engine: &Schema,
+    dialect: &dyn Dialect,
+) -> Unnamed {
+    let mut unnamed = Unnamed::new();
+    for p in &remaining.changes {
+        let (table, name, kind, named, only_the_class) = match &p.change {
+            Change::Index(IndexChange::AddIndex {
+                table, name, index, ..
+            }) => {
+                let Some(stored) = engine.tables.get(table).and_then(|t| t.indexes.get(name))
+                else {
+                    continue;
+                };
+                let named = dialect.unnamed_default_class(
+                    index.method,
+                    &index.columns.iter().collect::<Vec<_>>(),
+                    &stored.columns.iter().collect::<Vec<_>>(),
+                );
+                // Most rehearsed differences name no class (a respelt
+                // expression, say): copy the stored index only for one that does.
+                if named.is_empty() {
+                    continue;
+                }
+                let mut without = stored.clone();
+                take_off(&named, index.columns.iter(), without.columns.iter_mut());
+                (table, name, "index", named, without == **index)
+            }
+            Change::Constraint(ConstraintChange::SetExclusion {
+                table,
+                name,
+                to: Some(to),
+                ..
+            }) => {
+                let Some(stored) = engine.tables.get(table).and_then(|t| t.exclude.get(name))
+                else {
+                    continue;
+                };
+                let named = dialect.unnamed_default_class(
+                    to.method,
+                    &to.keys.iter().map(|k| &k.key).collect::<Vec<_>>(),
+                    &stored.keys.iter().map(|k| &k.key).collect::<Vec<_>>(),
+                );
+                if named.is_empty() {
+                    continue;
+                }
+                let mut without = stored.clone();
+                take_off(
+                    &named,
+                    to.keys.iter().map(|k| &k.key),
+                    without.keys.iter_mut().map(|k| &mut k.key),
+                );
+                (table, name, "exclusion constraint", named, without == **to)
+            }
+            _ => continue,
+        };
+        // Advice about a class stands in for the finding only where the class
+        // is all that differs: it would hide any other difference.
+        if only_the_class {
+            let lines = named
+                .iter()
+                .map(|named| unnamed_default_sentence(kind, name, table, named))
+                .collect();
+            unnamed.insert((table.clone(), name.clone()), lines);
+        }
+    }
+    unnamed
+}
+
+/// Takes the classes `named` off the keys read back, where the declared key
+/// names none, so that what is left can be compared with the declaration.
+fn take_off<'d, 's>(
+    named: &[pbps_dialect::UnnamedDefaultClass],
+    declared: impl Iterator<Item = &'d pbps_model::IndexColumn>,
+    stored: impl Iterator<Item = &'s mut pbps_model::IndexColumn>,
+) {
+    for (declared, stored) in declared.zip(stored) {
+        if declared.opclass.is_none()
+            && stored
+                .opclass
+                .as_ref()
+                .is_some_and(|class| named.iter().any(|n| n.class == *class))
+        {
+            stored.opclass = None;
+        }
+    }
+}
+
+/// The lines for `change` where it is one half of a named difference: the add
+/// carries the sentences, and the drop it comes with carries none.
+#[allow(clippy::wildcard_enum_match_arm)] // only these kinds carry a key's class
+fn unnamed_default_lines(change: &Change, unnamed: &Unnamed) -> Option<Vec<String>> {
+    let (table, name, adds) = match change {
+        Change::Index(IndexChange::AddIndex { table, name, .. }) => (table, name, true),
+        Change::Index(IndexChange::DropIndex { table, name }) => (table, name, false),
+        Change::Constraint(ConstraintChange::SetExclusion {
+            table, name, to, ..
+        }) => (table, name, to.is_some()),
+        _ => return None,
+    };
+    let lines = unnamed.get(&(table.clone(), name.clone()))?;
+    Some(if adds { lines.clone() } else { Vec::new() })
+}
+
 /// Splits what is left over into "the plan is wrong" and "the engine spells it
 /// differently", and describes each in the terms that make it actionable.
 #[allow(clippy::wildcard_enum_match_arm)]
-fn classify(remaining: &ChangeSet, engine: &Schema) -> (Vec<String>, Vec<String>) {
+fn classify(
+    remaining: &ChangeSet,
+    engine: &Schema,
+    dialect: &dyn Dialect,
+) -> (Vec<String>, Vec<String>) {
     let mut structural = Vec::new();
     let mut spelling = Vec::new();
+    let unnamed = unnamed_default_classes(remaining, engine, dialect);
 
     for p in &remaining.changes {
+        // An index or exclusion whose key the engine gave a class the declaration
+        // did not name says so, with each class to write, in place of the drop
+        // and the add that follow from it (DEC-3296.1).
+        if let Some(lines) = unnamed_default_lines(&p.change, &unnamed) {
+            structural.extend(lines);
+            continue;
+        }
         // Exhaustiveness would be the wrong instrument here: a change kind
         // added later is structural until somebody shows it is a spelling, and
         // the safe default is the one that fails the rehearsal loudly.
@@ -1420,7 +1567,7 @@ mod tests {
                 module: Box::new(view("SELECT 2 AS two")),
             }))],
         };
-        let (structural, spelling) = classify(&remaining, &engine);
+        let (structural, spelling) = classify(&remaining, &engine, &pbps_pg::Postgres::new());
         assert!(spelling.is_empty(), "{spelling:?}");
         assert_eq!(structural.len(), 1, "{structural:?}");
         // Both sides have to be in the message, or the reader cannot tell which
@@ -1455,7 +1602,12 @@ mod tests {
                 },
             ));
             p.strategy.revalidate = revalidate;
-            classify(&ChangeSet { changes: vec![p] }, &Schema::default()).0
+            classify(
+                &ChangeSet { changes: vec![p] },
+                &Schema::default(),
+                &pbps_pg::Postgres::new(),
+            )
+            .0
         };
         let skipped = left(pbps_model::Revalidate::Skip);
         assert_eq!(skipped.len(), 1, "{skipped:?}");
@@ -1467,6 +1619,260 @@ mod tests {
             validated[0].contains("validated over every existing row"),
             "{validated:?}"
         );
+    }
+
+    fn key(class: Option<&str>) -> pbps_model::IndexColumn {
+        pbps_model::IndexColumn {
+            key: pbps_model::IndexKey::Expression("room + 0".into()),
+            descending: false,
+            opclass: class.map(|c| c.parse().unwrap()),
+            collation: None,
+            opclass_parameters: Default::default(),
+        }
+    }
+
+    fn gist_index(class: Option<&str>) -> pbps_model::Index {
+        pbps_model::Index {
+            columns: vec![key(class)],
+            include: Vec::new(),
+            unique: false,
+            filter: None,
+            method: pbps_model::IndexMethod::Gist,
+            storage_parameters: Default::default(),
+            filegroup: None,
+        }
+    }
+
+    fn gist_exclusion(class: Option<&str>) -> pbps_model::ExclusionConstraint {
+        pbps_model::ExclusionConstraint {
+            method: pbps_model::IndexMethod::Gist,
+            keys: vec![pbps_model::ExclusionKey {
+                key: key(class),
+                operator: "=".parse().unwrap(),
+            }],
+            include: Vec::new(),
+            filter: None,
+            storage_parameters: Default::default(),
+            timing: Default::default(),
+        }
+    }
+
+    /// What the differ leaves of a rebuilt index: the add of the declared one and
+    /// the drop of the engine's, and for an exclusion the same two as a set.
+    fn rebuilt(engine_class: &str) -> (pbps_model::TableName, ChangeSet, Schema) {
+        let table: pbps_model::TableName = "app.booking".parse().unwrap();
+        let name = pbps_model::ObjectLocalName::new("ix_room");
+        let ex = pbps_model::ObjectLocalName::new("ex_room");
+        let mut engine = Schema::default();
+        let held = engine.tables.entry(table.clone()).or_default();
+        held.indexes
+            .insert(name.clone(), gist_index(Some(engine_class)));
+        held.exclude
+            .insert(ex.clone(), gist_exclusion(Some(engine_class)));
+        let remaining = ChangeSet {
+            changes: vec![
+                planned(Change::Index(IndexChange::DropIndex {
+                    table: table.clone(),
+                    name: name.clone(),
+                })),
+                planned(Change::Index(IndexChange::AddIndex {
+                    table: table.clone(),
+                    name,
+                    index: Box::new(gist_index(None)),
+                    clustered: false,
+                    rehearsal: None,
+                })),
+                planned(Change::Constraint(ConstraintChange::SetExclusion {
+                    table: table.clone(),
+                    name: ex.clone(),
+                    from: Some(Box::new(gist_exclusion(Some(engine_class)))),
+                    to: None,
+                    rehearsal: None,
+                })),
+                planned(Change::Constraint(ConstraintChange::SetExclusion {
+                    table: table.clone(),
+                    name: ex,
+                    from: None,
+                    to: Some(Box::new(gist_exclusion(None))),
+                    rehearsal: None,
+                })),
+            ],
+        };
+        (table, remaining, engine)
+    }
+
+    /// A declaration without a class that the engine built on a package's default
+    /// is named once, with the class to write, for the index and for the
+    /// exclusion constraint; the drop and the add that follow from it add no line
+    /// of their own (DEC-3296.1).
+    #[test]
+    fn a_bare_key_on_a_packages_default_class_is_named_once() {
+        let (_, remaining, engine) = rebuilt("ext.gist_int4_ops");
+        let (structural, spelling) = classify(&remaining, &engine, &pbps_pg::Postgres::new());
+        assert!(spelling.is_empty(), "{spelling:?}");
+        assert_eq!(structural.len(), 2, "{structural:?}");
+        assert!(
+            structural[0].starts_with("index ix_room on app.booking"),
+            "{structural:?}"
+        );
+        assert!(
+            structural[1].starts_with("exclusion constraint ex_room on app.booking"),
+            "{structural:?}"
+        );
+        for line in &structural {
+            assert!(line.contains("`opclass: ext.gist_int4_ops`"), "{line}");
+        }
+    }
+
+    /// The class a finding says to write is what the loader reads back as the
+    /// class the engine holds: a schema that folds when bare, holds a dot or a
+    /// quote is quoted as the declaration needs, in the spelling `fmt` writes
+    /// (DEC-3296.1). The plain case stays unquoted.
+    #[test]
+    fn the_class_a_finding_names_reads_back_as_the_class_the_engine_holds() {
+        let table: pbps_model::TableName = "app.booking".parse().unwrap();
+        let name = pbps_model::ObjectLocalName::new("ix_room");
+        for schema in [
+            "ext",
+            "Ext",
+            "a.b",
+            "a\"b",
+            "a\u{202e}b\u{200b}",
+            "a\u{e0041}b",
+        ] {
+            let class = pbps_model::OpClassRef::in_schema(schema, "gist_int4_ops");
+            let mut engine = Schema::default();
+            let mut stored = gist_index(None);
+            stored.columns[0].opclass = Some(class.clone());
+            engine
+                .tables
+                .entry(table.clone())
+                .or_default()
+                .indexes
+                .insert(name.clone(), stored);
+            let remaining = ChangeSet {
+                changes: vec![planned(Change::Index(IndexChange::AddIndex {
+                    table: table.clone(),
+                    name: name.clone(),
+                    index: Box::new(gist_index(None)),
+                    clustered: false,
+                    rehearsal: None,
+                }))],
+            };
+            let (structural, _) = classify(&remaining, &engine, &pbps_pg::Postgres::new());
+            assert_eq!(structural.len(), 1, "{schema}: {structural:?}");
+            let line = &structural[0];
+            // Nothing in the line draws nothing or moves the text around it.
+            assert!(
+                !line.chars().any(pbps_model::escape::hides_or_moves),
+                "{schema:?}: {line:?}"
+            );
+            let (_, value) = line.split_once("write `opclass: ").unwrap();
+            let value = value.strip_suffix('`').unwrap();
+            // Read back through the loader, as a declaration holding it is.
+            let yaml = format!(
+                "table: app.booking\ncolumns:\n  room: {{type: integer}}\nindexes:\n  ix_room:\n    \
+                 method: gist\n    keys:\n      - {{expression: \"room + 0\", opclass: {value}}}\n"
+            );
+            let loaded = pbps_load::load_table_str(std::path::Path::new("t.yml"), &yaml)
+                .unwrap_or_else(|e| panic!("{schema}: {value}: {e:?}"));
+            assert_eq!(
+                loaded.table.indexes[&name].columns[0].opclass,
+                Some(class),
+                "{schema}: {value}"
+            );
+            // The plain case is written as it always was, and nothing else is.
+            assert_eq!(value == "ext.gist_int4_ops", schema == "ext", "{value}");
+        }
+    }
+
+    /// Negatives: a class that is no package's default, and an add the engine
+    /// holds no counterpart of, stay what they were: each change its own
+    /// structural line, and nothing is named.
+    #[test]
+    fn a_difference_that_is_not_an_unnamed_default_stays_structural() {
+        let (_, remaining, engine) = rebuilt("ext.gist_trgm_ops");
+        let (structural, _) = classify(&remaining, &engine, &pbps_pg::Postgres::new());
+        assert_eq!(structural.len(), 4, "{structural:?}");
+        assert!(
+            structural.iter().all(|l| !l.contains("opclass:")),
+            "{structural:?}"
+        );
+
+        let (_, remaining, _) = rebuilt("ext.gist_int4_ops");
+        let (structural, _) = classify(&remaining, &Schema::default(), &pbps_pg::Postgres::new());
+        assert_eq!(structural.len(), 4, "{structural:?}");
+        assert!(
+            structural.iter().all(|l| !l.contains("opclass:")),
+            "{structural:?}"
+        );
+
+        // A drop alone, with nothing built in its place, is still a finding.
+        let (_, remaining, engine) = rebuilt("ext.gist_int4_ops");
+        let drop_only = ChangeSet {
+            changes: remaining.changes[..1].to_vec(),
+        };
+        let (structural, _) = classify(&drop_only, &engine, &pbps_pg::Postgres::new());
+        assert_eq!(structural.len(), 1, "{structural:?}");
+
+        // An engine that never names a default class names none, on the same input.
+        let (_, remaining, engine) = rebuilt("ext.gist_int4_ops");
+        let (structural, _) = classify(
+            &remaining,
+            &engine,
+            &pbps_sqlite::dialect::Sqlite::default(),
+        );
+        assert_eq!(structural.len(), 4, "{structural:?}");
+    }
+
+    /// Advice about a class stands in for the finding only where the class is
+    /// the whole difference: another expression, another number of keys or
+    /// anything else that differs keeps the rebuild (#3296, DEC-3296.1).
+    #[test]
+    fn a_class_is_advised_only_where_it_is_all_that_differs() {
+        let classes =
+            |change: &dyn Fn(&mut pbps_model::Index, &mut pbps_model::ExclusionConstraint)| {
+                let (table, remaining, mut engine) = rebuilt("ext.gist_int4_ops");
+                let held = engine.tables.get_mut(&table).unwrap();
+                let index = held.indexes.values_mut().next().unwrap();
+                let exclusion = held.exclude.values_mut().next().unwrap();
+                change(index, exclusion);
+                let (structural, _) = classify(&remaining, &engine, &pbps_pg::Postgres::new());
+                let advised = structural.iter().filter(|l| l.contains("opclass:")).count();
+                (advised, structural)
+            };
+        let (advised, structural) = classes(&|_, _| {});
+        assert_eq!((advised, structural.len()), (2, 2), "{structural:?}");
+
+        type Alter = fn(&mut pbps_model::Index, &mut pbps_model::ExclusionConstraint);
+        let differences: [(&str, Alter); 4] = [
+            ("another expression", |index, exclusion| {
+                let other = pbps_model::IndexKey::Expression("name || ''".into());
+                index.columns[0].key = other.clone();
+                exclusion.keys[0].key.key = other;
+            }),
+            ("a key more", |index, exclusion| {
+                index.columns.push(key(None));
+                exclusion.keys.push(exclusion.keys[0].clone());
+            }),
+            ("a key less", |index, exclusion| {
+                index.columns.clear();
+                exclusion.keys.clear();
+            }),
+            ("a predicate", |index, exclusion| {
+                index.filter = Some("room > 0".into());
+                exclusion.filter = Some("room > 0".into());
+            }),
+        ];
+        for (what, alter) in differences {
+            let (advised, structural) = classes(&alter);
+            // The drop and the add of each, as the differ left them.
+            assert_eq!(
+                (advised, structural.len()),
+                (0, 4),
+                "{what}: {structural:?}"
+            );
+        }
     }
 
     /// Deprecation is a fact about the declarations; the emitter writes nothing
@@ -1482,7 +1888,8 @@ mod tests {
                 reason: Some("superseded by email".into()),
             }))],
         };
-        let (structural, spelling) = classify(&remaining, &Schema::default());
+        let (structural, spelling) =
+            classify(&remaining, &Schema::default(), &pbps_pg::Postgres::new());
         assert!(structural.is_empty(), "{structural:?}");
         assert!(spelling.is_empty(), "{spelling:?}");
     }
@@ -1505,7 +1912,8 @@ mod tests {
         };
 
         // Nothing in the engine: the plan failed to create it.
-        let (structural, spelling) = classify(&remaining, &Schema::default());
+        let (structural, spelling) =
+            classify(&remaining, &Schema::default(), &pbps_pg::Postgres::new());
         assert_eq!(structural.len(), 1, "{structural:?}");
         assert!(spelling.is_empty(), "{spelling:?}");
 
@@ -1519,7 +1927,7 @@ mod tests {
             },
         );
         engine.tables.insert(table, t);
-        let (structural, spelling) = classify(&remaining, &engine);
+        let (structural, spelling) = classify(&remaining, &engine, &pbps_pg::Postgres::new());
         assert!(structural.is_empty(), "{structural:?}");
         assert_eq!(spelling.len(), 1, "{spelling:?}");
     }
@@ -1534,7 +1942,8 @@ mod tests {
                 column: "dbo.t.gone".parse().unwrap(),
             }))],
         };
-        let (structural, spelling) = classify(&remaining, &Schema::default());
+        let (structural, spelling) =
+            classify(&remaining, &Schema::default(), &pbps_pg::Postgres::new());
         assert_eq!(structural.len(), 1, "{structural:?}");
         assert!(spelling.is_empty(), "{spelling:?}");
     }
@@ -1578,16 +1987,24 @@ mod tests {
     #[test]
     fn a_respelling_needs_the_object_to_be_there_and_the_text_to_differ() {
         let remaining = adding_index(Some("note IS NOT NULL"));
-        let lines = respelt(&remaining, &engine_with_index(Some("(note IS NOT NULL)")));
+        let lines = respelt(
+            &remaining,
+            &engine_with_index(Some("(note IS NOT NULL)")),
+            &pbps_pg::Postgres::new(),
+        );
         assert_eq!(lines.len(), 1, "{lines:?}");
         assert!(
             lines[0].contains("the engine stores `(note IS NOT NULL)`"),
             "{lines:?}"
         );
         // Negative: the engine holds no such index, so nothing was respelt.
-        assert!(respelt(&remaining, &Schema::default()).is_empty());
+        assert!(respelt(&remaining, &Schema::default(), &pbps_pg::Postgres::new()).is_empty());
         // Negative: the same predicate is not a difference to report.
-        let same = respelt(&remaining, &engine_with_index(Some("note IS NOT NULL")));
+        let same = respelt(
+            &remaining,
+            &engine_with_index(Some("note IS NOT NULL")),
+            &pbps_pg::Postgres::new(),
+        );
         assert!(same.is_empty(), "{same:?}");
         // Negative: a module the engine lacks is the plan's failure, and
         // `classify` reports it.
@@ -1597,12 +2014,15 @@ mod tests {
                 module: Box::new(view("SELECT 1 AS one")),
             }))],
         };
-        assert!(respelt(&module, &Schema::default()).is_empty());
+        assert!(respelt(&module, &Schema::default(), &pbps_pg::Postgres::new()).is_empty());
         let mut engine = Schema::default();
         engine
             .modules
             .insert("app.v".parse().unwrap(), view("SELECT 1 AS one;"));
-        assert_eq!(respelt(&module, &engine).len(), 1);
+        assert_eq!(
+            respelt(&module, &engine, &pbps_pg::Postgres::new()).len(),
+            1
+        );
     }
 
     /// The scratch is shared, so what a rehearsal may not create is exactly

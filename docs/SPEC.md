@@ -628,6 +628,18 @@ depends_on:
   of the plan; a retype that keeps the stored bytes and the operator class
   leaves the exclusion alone, and a retype rebuilds an index silently, as for a
   managed one (DEC-3286.1).
+  Where an expression key leaves its class out, only a rehearsal on a scratch
+  database can say which one the engine picks and name it; `plan --db` binds
+  no expression of the declarations on the target to discover that class, and
+  says the key was not asked about, advising per method: a GiST key keeps an
+  engine default omitted, and writes `opclass:` to name a package's default
+  (a resolver scratch names the defaults it recognises), or to choose a supported non-default class,
+  and a GIN index key is refused before any rehearsal and
+  takes the supported class by `opclass:`; a GIN exclusion has no class advice,
+  its method being refused whatever class its keys write (DEC-3296.1). The advice is a
+  warning, labelled as the planner's, and stays one beside an unrelated
+  declaration that `validate` rejects. The bind that admits
+  index and exclusion expressions is separate and unchanged (#3424).
   What each method may do and what
   changing one of its parameters costs is one table per method, not a rule per
   dialect (DEC-2448.1). `method: gist` is held over `tsvector`/`tsquery`
