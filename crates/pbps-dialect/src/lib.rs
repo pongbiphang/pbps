@@ -3910,6 +3910,35 @@ pub trait Dialect {
         true
     }
 
+    /// Whether a name an object in schema `from` calls without a schema can
+    /// resolve to an object in schema `to`: its own schema, and on an engine
+    /// with a configured write path the schemas that path searches. The
+    /// resolver takes routines of one name that such a call reaches for
+    /// candidates of each other (DEC-3222.1).
+    fn name_reaches(&self, from: &str, to: &str) -> bool {
+        from == to
+    }
+
+    /// Whether a name the engine bound to a target of catalog class `bound`
+    /// could bind a same-named object of class `other` instead: on
+    /// PostgreSQL, `t(x)` casts to a type `t` until a routine `t` fits it.
+    /// The resolver takes a departing routine for a candidate of such a
+    /// target (DEC-3222.1). Every other engine answers for its own class.
+    fn may_bind_instead(&self, bound: &str, other: &str) -> bool {
+        bound == other
+    }
+
+    /// Whether a binding the engine recorded, by the tag of the node that
+    /// holds the reference and the path to the field, was chosen by looking
+    /// a name up. On PostgreSQL a function call's result type is recorded
+    /// too, though no lookup chose it, and a same-named routine cannot
+    /// displace it. The resolver reads only such bindings as calls of a
+    /// departing routine's overloads (DEC-3222.1). Every other engine takes
+    /// each binding for a lookup.
+    fn resolved_by_name(&self, _node: &str, _path: &[String]) -> bool {
+        true
+    }
+
     /// Whether this engine compares two names it holds by their exact
     /// spelling, so that two different spellings are never one name (#1964,
     /// DEC-1964.1). PostgreSQL's identifiers are compared byte for byte once

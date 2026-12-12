@@ -302,6 +302,8 @@ mod resolved_attach3075;
 mod resolved_excl_binding3154;
 #[path = "support/resolved_flat_excl3127.rs"]
 mod resolved_flat_excl3127;
+#[path = "support/resolved_new_after_drop3222.rs"]
+mod resolved_new_after_drop3222;
 #[path = "support/resolved_parent_add3079.rs"]
 mod resolved_parent_add3079;
 #[path = "support/resolved_part_excl3126.rs"]

@@ -1429,6 +1429,24 @@ impl Dialect for Postgres {
         generated::may_read(text, column.raw())
     }
 
+    /// The configured path the resolver's capture scope falls back to.
+    fn name_reaches(&self, from: &str, to: &str) -> bool {
+        resolver::capture::configured_path(from, &self.write_path_extras)
+            .iter()
+            .any(|schema| schema == to)
+    }
+
+    /// The candidate classes the resolver's capture scope derives.
+    fn may_bind_instead(&self, bound: &str, other: &str) -> bool {
+        resolver::capture::may_bind_instead(bound, other)
+    }
+
+    /// The capture's own rule for which references a same-named object
+    /// could displace.
+    fn resolved_by_name(&self, node: &str, path: &[String]) -> bool {
+        resolver::capture::resolved_by_name(node, path)
+    }
+
     fn generation_may_call(&self, text: &str, name: &str) -> bool {
         generated::may_call(text, name)
     }
@@ -3224,6 +3242,43 @@ pub(crate) fn array_type_name(name: &str) -> String {
 
 #[cfg(test)]
 mod tests {
+    /// An unqualified name reaches the object's own schema and the
+    /// configured extras, and no other schema (DEC-3222.1).
+    #[test]
+    fn a_name_reaches_its_own_schema_and_the_write_path() {
+        use pbps_dialect::Dialect;
+        let pg = super::Postgres::with_write_path_extras(vec!["util".into()]);
+        assert!(pg.name_reaches("app", "app"));
+        assert!(pg.name_reaches("app", "util"));
+        assert!(!pg.name_reaches("app", "other"));
+        assert!(!super::Postgres::new().name_reaches("app", "util"));
+    }
+
+    /// A type binding may be a call a same-named routine takes, and a
+    /// routine binding a cast a same-named type takes; a relation binding is
+    /// neither (DEC-3222.1).
+    #[test]
+    fn a_type_and_a_routine_of_one_name_may_bind_instead_of_each_other() {
+        use pbps_dialect::Dialect;
+        let pg = super::Postgres::new();
+        assert!(pg.may_bind_instead("pg_type", "pg_proc"));
+        assert!(pg.may_bind_instead("pg_proc", "pg_type"));
+        assert!(pg.may_bind_instead("pg_proc", "pg_proc"));
+        assert!(!pg.may_bind_instead("pg_class", "pg_proc"));
+        assert!(!pg.may_bind_instead("pg_operator", "pg_proc"));
+    }
+
+    /// A call's result type is recorded but not looked up by name; the
+    /// routine of the call is (DEC-3222.1).
+    #[test]
+    fn a_calls_result_type_is_not_resolved_by_name_but_its_routine_is() {
+        use pbps_dialect::Dialect;
+        let pg = super::Postgres::new();
+        let path = |steps: &[&str]| steps.iter().map(|s| (*s).to_owned()).collect::<Vec<_>>();
+        assert!(!pg.resolved_by_name("FUNCEXPR", &path(&["indexprs", "0", "funcresulttype"])));
+        assert!(pg.resolved_by_name("FUNCEXPR", &path(&["indexprs", "0", "funcid"])));
+    }
+
     #[test]
     fn a_shown_identifier_runs_as_printed_and_prints_inertly() {
         assert_eq!(

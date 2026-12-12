@@ -245,6 +245,7 @@ fn the_prepared_graph_projects_the_split_steps_not_the_ordinary_positions() {
             old,
             wanted,
             true,
+            graph::Names::EXACT,
         )
     });
     assert_eq!(projections, prepared.changes.changes.len());

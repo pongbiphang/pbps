@@ -311,13 +311,58 @@ impl Paths {
         if let Some(path) = self.effective.get(schema) {
             return path.clone();
         }
-        let mut path = vec!["pg_catalog".to_owned(), schema.to_owned()];
-        for extra in &self.extras {
-            if extra != "pg_temp" && !path.contains(extra) {
-                path.push(extra.clone());
-            }
+        configured_path(schema, &self.extras)
+    }
+}
+
+/// Where an unqualified name in an object of `schema` is looked up under the
+/// configured write path: `pg_catalog`, the object's own schema, then each
+/// extra in the order the emitter writes them. A measured effective path can
+/// only leave some of these out.
+pub fn configured_path(schema: &str, extras: &[String]) -> Vec<String> {
+    let mut path = vec!["pg_catalog".to_owned(), schema.to_owned()];
+    for extra in extras {
+        if extra != "pg_temp" && !path.contains(extra) {
+            path.push(extra.clone());
         }
-        path
+    }
+    path
+}
+
+/// The classes a name bound to a target of `class` could bind instead, its
+/// own among them. `t(x)` is either: a call when a routine fits exactly, a
+/// cast to type `t` when one of that name exists and no exact match does, a
+/// call to the best-matching routine otherwise. So a type binding may be a
+/// call a same-named routine would now take, and a routine binding one a
+/// same-named type would now take (measured on 16 and 18: `foo('x')` calls
+/// foo(text) until a type `foo` exists). A cast takes exactly one argument,
+/// so only a routine a one-argument call can reach (`one_argument`: its
+/// declared count, less defaults, variadic) can be displaced by a type.
+fn rivals(class: CandidateClass, one_argument: impl FnOnce() -> bool) -> &'static [CandidateClass] {
+    match class {
+        CandidateClass::Type => &[CandidateClass::Type, CandidateClass::Routine],
+        CandidateClass::Routine if one_argument() => {
+            &[CandidateClass::Type, CandidateClass::Routine]
+        }
+        CandidateClass::Routine => &[CandidateClass::Routine],
+        CandidateClass::Relation => &[CandidateClass::Relation],
+        CandidateClass::Operator => &[CandidateClass::Operator],
+        CandidateClass::Collation => &[CandidateClass::Collation],
+        CandidateClass::OperatorClass => &[CandidateClass::OperatorClass],
+        CandidateClass::OperatorFamily => &[CandidateClass::OperatorFamily],
+        CandidateClass::Cast => &[CandidateClass::Cast],
+        CandidateClass::Extension => &[CandidateClass::Extension],
+    }
+}
+
+/// Whether a name bound to a target of catalog class `bound` could bind a
+/// same-named object of class `other` instead, by [`rivals`]. The call's
+/// arguments are not known here, so a routine is taken to be callable with
+/// one: the answer can only widen (DEC-3222.1).
+pub fn may_bind_instead(bound: &str, other: &str) -> bool {
+    match (candidate_class(bound), candidate_class(other)) {
+        (Some(bound), Some(other)) => rivals(bound, || true).contains(&other),
+        _ => bound == other,
     }
 }
 
@@ -390,7 +435,7 @@ fn derived(
         matches!(
             binding.target.class.as_str(),
             "pg_proc" | "pg_operator" | "pg_type"
-        ) && resolved_by_name(binding)
+        ) && resolved_by_name(&binding.node, &binding.path)
     }) {
         sets.insert(
             CandidateSet {
@@ -407,7 +452,7 @@ fn derived(
     for binding in input
         .bindings
         .iter()
-        .filter(|binding| resolved_by_name(binding))
+        .filter(|binding| resolved_by_name(&binding.node, &binding.path))
     {
         let target = &binding.target;
         let (Some(class), [namespace, name]) =
@@ -415,29 +460,7 @@ fn derived(
         else {
             continue;
         };
-        // `t(x)` is either: a call when a routine fits exactly, a cast to
-        // type `t` when one of that name exists and no exact match does, a
-        // call to the best-matching routine otherwise. So a type binding may
-        // be a call a same-named routine would now take, and a routine
-        // binding one a same-named type would now take (measured on 16 and
-        // 18: `foo('x')` calls foo(text) until a type `foo` exists). A cast
-        // takes exactly one argument, so only a routine a one-argument call
-        // can reach — its declared count, less defaults, variadic — can be
-        // displaced by a type.
-        let classes: &[CandidateClass] = match class {
-            CandidateClass::Type => &[CandidateClass::Type, CandidateClass::Routine],
-            CandidateClass::Routine if callable_with_one(routines, target) => {
-                &[CandidateClass::Type, CandidateClass::Routine]
-            }
-            CandidateClass::Routine => &[CandidateClass::Routine],
-            CandidateClass::Relation
-            | CandidateClass::Operator
-            | CandidateClass::Collation
-            | CandidateClass::OperatorClass
-            | CandidateClass::OperatorFamily
-            | CandidateClass::Cast
-            | CandidateClass::Extension => std::slice::from_ref(&class),
-        };
+        let classes = rivals(class, || callable_with_one(routines, target));
         for space in paths.of(schema).into_iter().chain([namespace.clone()]) {
             for &member_class in classes {
                 let one_argument =
@@ -841,9 +864,8 @@ const DETERMINED: &[(&str, &str)] = &[
 /// Whether a binding's object was selected by name resolution, so that a
 /// same-named object could have been selected instead. The field is the
 /// binding path's last named step; a trailing number is a list position.
-fn resolved_by_name(binding: &super::bindings::Binding) -> bool {
-    let mut named = binding
-        .path
+pub fn resolved_by_name(node: &str, path: &[String]) -> bool {
+    let mut named = path
         .iter()
         .rev()
         .filter(|step| step.parse::<usize>().is_err());
@@ -853,14 +875,14 @@ fn resolved_by_name(binding: &super::bindings::Binding) -> bool {
     // An ordering operator comes from the type's default operator class,
     // except under an ORDER BY, a window's included, where `USING <` can
     // name it and it is stored no differently.
-    if binding.node == "SORTGROUPCLAUSE" && field == "sortop" {
+    if node == "SORTGROUPCLAUSE" && field == "sortop" {
         return named.any(|step| step == "sortClause" || step == "orderClause");
     }
     let collation = field.ends_with("collid") || field == "collation";
     !collation
         && !DETERMINED
             .iter()
-            .any(|(node, determined)| *node == binding.node && determined == field)
+            .any(|(determined_node, determined)| *determined_node == node && determined == field)
 }
 
 /// Whether a call with exactly one argument can reach `routine`: its
@@ -926,7 +948,7 @@ fn compiled_early(
     input
         .bindings
         .iter()
-        .filter(|binding| resolved_by_name(binding))
+        .filter(|binding| resolved_by_name(&binding.node, &binding.path))
         .any(|binding| {
             let [bound_schema, bound] = binding.target.name.as_slice() else {
                 return false;
