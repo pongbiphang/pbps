@@ -17523,10 +17523,9 @@ fn ledger_migration_guidance_keeps_the_explicit_or_configured_target() {
     }
 }
 
-/// #820. Once a project has recorded identities, `doctor`'s permission read
-/// starts by reading the last recorded state, so a deploying role that may not
-/// `SELECT` from `public.__pbps_state` gets `permission.unknown` even though
-/// the catalogs it was sent to are readable. The remedy has to name the ledger.
+/// #820: a deploying role that may not `SELECT` from `public.__pbps_state` is
+/// told the recorded state could not be read, in the engine's words, and gets
+/// no permission finding beside it (DEC-3443.1).
 ///
 /// One project, one restricted login, three fresh observations: the read
 /// works, the table's `SELECT` alone is taken away, and it is given back. Each
