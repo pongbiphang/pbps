@@ -576,3 +576,84 @@ fn a_foreign_key_to_a_table_that_is_left_out_is_kept_and_named() {
         );
     }
 }
+
+/// The retry a left-out table's remedy names must be ONE retry (round 8 of #3511). An UNFORCED
+/// `pull` on a project with recorded identities reaches the identity refusal before the overwrite
+/// refusal, so a remedy that says "run the same pull again" or "add the flag to the same
+/// command" leaves the user at the overwrite refusal on the next run. The remedy of a pull that
+/// would overwrite therefore names `--force`, for both remedies (the extension to manage, and a
+/// fact of the database to change); the command, followed literally, succeeds. **Negative**: a
+/// pull that already has `--force` is not told to add it.
+#[test]
+#[ignore = "needs a live PostgreSQL; set PBPS_TEST_PG_DB (see scripts/live-tests-pg.sh)"]
+fn an_unforced_pull_refused_for_a_left_out_table_names_force_in_its_remedy() {
+    let server = server();
+    // A recorded project that holds a recorded TYPE, as an unforced pull then reaches the
+    // identity refusal first; then `change` makes the table's trouble.
+    let refused = |label: &str, change: &str, force: bool| {
+        let own = OwnDatabase::new(&server, label);
+        let connection = own.connection().to_owned();
+        on_server(
+            &connection,
+            "CREATE SCHEMA app; CREATE TYPE app.mood AS ENUM ('a', 'b'); \
+             CREATE TABLE app.base (id integer); CREATE TABLE app.t (id integer PRIMARY KEY)",
+        );
+        let d = managed(label, &connection);
+        on_server(&connection, change);
+        let before = snapshot(&d);
+        let mut args = vec!["pull", "--db", &connection];
+        if force {
+            args.push("--force");
+        }
+        let out = d.run(&args);
+        let text = said(&out);
+        assert_eq!(code(&out), 1, "{label}: {text}");
+        assert!(
+            text.contains("pull could not mint identities"),
+            "{label}: {text}"
+        );
+        assert_eq!(
+            snapshot(&d),
+            before,
+            "{label}: nothing is published: {text}"
+        );
+        (own, d, connection, text)
+    };
+    // The extension to manage.
+    let citext = "CREATE EXTENSION citext SCHEMA public; ALTER TABLE app.t ADD c public.citext";
+    let (_own, d, connection, text) = refused("pull-type3498-force-ext", citext, false);
+    assert!(
+        text.contains("Add --force --extension citext to the same pull command"),
+        "{text}"
+    );
+    // Followed literally: the same command plus those flags, one retry.
+    let out = d.run(&[
+        "pull",
+        "--db",
+        &connection,
+        "--force",
+        "--extension",
+        "citext",
+    ]);
+    assert_eq!(code(&out), 0, "{}", said(&out));
+    // A fact of the database to change.
+    let inherit = "ALTER TABLE app.t INHERIT app.base";
+    let (_own, d, connection, text) = refused("pull-type3498-force-db", inherit, false);
+    assert!(
+        text.contains("then run the same pull again with --force"),
+        "{text}"
+    );
+    on_server(&connection, "ALTER TABLE app.t NO INHERIT app.base");
+    let out = d.run(&["pull", "--db", &connection, "--force"]);
+    assert_eq!(code(&out), 0, "{}", said(&out));
+    // Negative: a forced pull is not told to add what it has.
+    let (_own, _d, _connection, text) = refused("pull-type3498-force-neg-ext", citext, true);
+    assert!(
+        text.contains("Add --extension citext to the same pull command"),
+        "{text}"
+    );
+    assert!(!text.contains("--force"), "{text}");
+    let (_own, _d, _connection, text) = refused("pull-type3498-force-neg-db", inherit, true);
+    assert!(text.contains("then run the same pull again"), "{text}");
+    assert!(!text.contains("--force"), "{text}");
+}

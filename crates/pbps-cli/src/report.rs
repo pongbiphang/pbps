@@ -130,6 +130,18 @@ pub fn blockers(list: &[Blocker]) -> String {
 }
 
 pub fn blockers_with_intents(list: &[Blocker], supplied: &[Intent]) -> String {
+    blockers_in(list, supplied, false)
+}
+
+/// The blockers of a `pull`, which knows one thing no other command does: whether the pull
+/// that ran is still short of `--force` (it would overwrite declarations). The identity
+/// refusal comes first, deliberately, so a remedy that says "run the pull again" must say
+/// that too, or the retry stops at the overwrite refusal (round 8 of #3511).
+pub fn pull_blockers(list: &[Blocker], needs_force: bool) -> String {
+    blockers_in(list, &[], needs_force)
+}
+
+fn blockers_in(list: &[Blocker], supplied: &[Intent], needs_force: bool) -> String {
     let mut out = String::new();
     out.push_str(&format!(
         "{} change(s) could not be decided automatically\n",
@@ -137,7 +149,7 @@ pub fn blockers_with_intents(list: &[Blocker], supplied: &[Intent]) -> String {
     ));
     for b in list {
         out.push('\n');
-        out.push_str(&one_blocker(b));
+        out.push_str(&one_blocker_in(b, needs_force));
     }
     if let Some(batch) = batch_remedy(list, supplied) {
         out.push('\n');
@@ -919,23 +931,34 @@ pub fn blocker_finding(b: &Blocker) -> crate::output::Finding {
 /// since a bare `pbps pull --extension x` is refused where identities are recorded (it
 /// needs `--force` and the target), and it is not promised to succeed, since a second reason
 /// can still leave the table out once its providers are managed.
-fn left_out_text(kind: &str, name: &str, why: &str, remedy: &pbps_diff::LeftOutRemedy) -> String {
+fn left_out_text(
+    kind: &str,
+    name: &str,
+    why: &str,
+    remedy: &pbps_diff::LeftOutRemedy,
+    needs_force: bool,
+) -> String {
+    // A pull that would overwrite declarations is refused for that too, after this: the
+    // retry needs `--force` as well, or it stops at the second refusal.
     let remedy = match remedy {
         pbps_diff::LeftOutRemedy::ChangeDatabase => {
-            "Pull reads the database, not the declarations, so editing them does not help: \
-             remove what is named above in the database, then run the same pull again"
-                .to_owned()
+            format!(
+                "Pull reads the database, not the declarations, so editing them does not help: \
+                 remove what is named above in the database, then run the same pull again{}",
+                if needs_force { " with --force" } else { "" }
+            )
         }
         pbps_diff::LeftOutRemedy::ManageExtensions(extensions) => {
-            let flags = extensions
-                .iter()
-                .map(|extension| {
-                    let argument =
-                        shell_arg(extension).unwrap_or_else(|| placeholder("extension name"));
-                    format!("--extension {argument}")
-                })
-                .collect::<Vec<_>>()
-                .join(" ");
+            let mut flags: Vec<String> = Vec::new();
+            if needs_force {
+                flags.push("--force".to_owned());
+            }
+            for extension in extensions {
+                let argument =
+                    shell_arg(extension).unwrap_or_else(|| placeholder("extension name"));
+                flags.push(format!("--extension {argument}"));
+            }
+            let flags = flags.join(" ");
             format!(
                 "Add {flags} to the same pull command, or declare the extension in the \
                  project: that needs no change to the database, and takes the table back \
@@ -950,6 +973,10 @@ fn left_out_text(kind: &str, name: &str, why: &str, remedy: &pbps_diff::LeftOutR
 }
 
 fn one_blocker(b: &Blocker) -> String {
+    one_blocker_in(b, false)
+}
+
+fn one_blocker_in(b: &Blocker, needs_force: bool) -> String {
     let why = "\"\"";
     match b {
         Blocker::AmbiguousTypes {
@@ -992,6 +1019,7 @@ fn one_blocker(b: &Blocker) -> String {
                 &name.shown().to_string(),
                 detail,
                 &Default::default(),
+                needs_force,
             ),
             None => format!(
                 "  type `{name}` is absent from the pulled schema; its identity remains \
@@ -1003,10 +1031,16 @@ fn one_blocker(b: &Blocker) -> String {
             name,
             unrepresentable,
             remedy,
-        } => left_out_text("table", &name.shown().to_string(), unrepresentable, remedy),
+        } => left_out_text(
+            "table",
+            &name.shown().to_string(),
+            unrepresentable,
+            remedy,
+            needs_force,
+        ),
         Blocker::ProvisionalTableIdentity { from, to, blocker } => format!(
             "  if {from} -> {to} is what you meant (provisional table identity):\n{}",
-            one_blocker(blocker),
+            one_blocker_in(blocker, needs_force),
             from = from.shown(),
             to = to.shown()
         ),
@@ -4425,6 +4459,48 @@ mod tests {
     const DATABASE_REMEDY: &str = "Pull reads the database, not the declarations, so editing \
          them does not help: remove what is named above in the database, then run the same pull \
          again";
+
+    /// A pull that would overwrite declarations is refused for that after the identity refusal,
+    /// so each remedy that says to run it again names `--force` too, or the retry stops at the
+    /// second refusal (round 8 of #3511); a pull that already has it is not told to add it.
+    #[test]
+    fn a_pull_that_still_needs_force_says_so_in_both_remedies() {
+        use pbps_diff::LeftOutRemedy;
+        let said = |remedy: LeftOutRemedy, needs_force: bool| {
+            pull_blockers(
+                &[Blocker::MissingTable {
+                    name: "app.t".parse().unwrap(),
+                    unrepresentable: "column `c` is of the type `public.citext`".into(),
+                    remedy,
+                }],
+                needs_force,
+            )
+        };
+        let opt_in = LeftOutRemedy::ManageExtensions(vec!["citext".into(), "hstore".into()]);
+        let forced = said(opt_in.clone(), true);
+        assert!(
+            forced.contains("Add --force --extension citext --extension hstore to the same pull"),
+            "{forced}"
+        );
+        let database = said(LeftOutRemedy::ChangeDatabase, true);
+        assert!(
+            database.contains("then run the same pull again with --force"),
+            "{database}"
+        );
+        // Negative: a pull that has `--force` says nothing of it, and the other commands'
+        // renderings (no pull) are unchanged.
+        for text in [
+            said(opt_in, false),
+            said(LeftOutRemedy::ChangeDatabase, false),
+            blockers(&[Blocker::MissingTable {
+                name: "app.t".parse().unwrap(),
+                unrepresentable: "x".into(),
+                remedy: LeftOutRemedy::ChangeDatabase,
+            }]),
+        ] {
+            assert!(!text.contains("--force"), "{text}");
+        }
+    }
 
     /// The remedy belongs to the reason: a table left out because its provider is not managed
     /// is told to manage it, with the command the leave-out warning names, and not to change

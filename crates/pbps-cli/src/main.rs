@@ -2266,7 +2266,7 @@ fn cmd_pull(
         }) {
             bail!(
                 "pull could not mint identities:\n{}",
-                report::blockers(blockers)
+                report::pull_blockers(blockers, would_overwrite)
             );
         }
     }

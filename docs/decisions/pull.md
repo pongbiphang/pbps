@@ -2373,6 +2373,17 @@ was not this PR's alone.
     again and a later pass can still leave it out (a refused type, say), whose refusal then says
     so with its own remedy. Measured: the flag and a declared extension each take a table back
     with no change to the database.
+  - **One retry (round 8).** The identity refusal comes before the overwrite refusal,
+    deliberately (an unforced `pull` on a project with a recorded type reaches it; one without
+    is refused for the overwrite before it connects). A pull that would overwrite is
+    therefore short of `--force` after either remedy: `pull_blockers(list, needs_force)`
+    renders "Add --force --extension a ..." and "then run the same pull again with --force"
+    when the pull that ran had no `--force`, and neither when it had. Measured on PostgreSQL
+    18: before, the same command plus the flag stopped at "pull would overwrite them", and
+    so did the same pull after the database fix. The other commands' blockers say nothing of
+    it. The pull's other sentences that name a bare `pbps pull --extension x` (the leave-out
+    warning and the closing "To manage one" line) are the base's text for a first pull and
+    are not changed here.
   | where the reason is recorded | answer |
   |---|---|
   | `leave_out_unmanaged_providers`, a column of an unmanaged package's type | `ManageExtensions` (measured) |
