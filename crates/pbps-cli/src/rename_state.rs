@@ -18,6 +18,7 @@ use pbps_dialect::Dialect;
 use pbps_load::LoadedFile;
 use pbps_model::{ColumnName, IdsFile, Intent, RoleName, Schema, Table, TableName};
 
+use crate::rename_files::Renamed;
 use crate::{FmtInput, output};
 
 /// What a rename given by command turns out to be.
@@ -112,32 +113,31 @@ pub(crate) fn decide(facts: Facts) -> Result<Form, Why> {
     }
 }
 
-/// What a refusal names.
-struct Subject {
-    kind: &'static str,
-    /// The table a column is in, as the user spells it.
-    scope: Option<String>,
-    old: String,
-    new: String,
+/// What a refusal names: the rename itself, and what was found of it in the files.
+struct Subject<'a> {
+    renamed: &'a Renamed,
     /// The declaration file, where one is known.
-    file: Option<String>,
     path: Option<PathBuf>,
+    file: Option<String>,
     /// The old name is a computed column, which has no identity.
     computed: bool,
     /// The new name is taken by a view or routine in the tables' namespace.
     by_module: bool,
 }
 
-fn finding(why: Why, s: &Subject) -> output::Finding {
-    let (kind, old, new) = (s.kind, &s.old, &s.new);
-    let full = |name: &String| match &s.scope {
+fn finding(why: Why, s: &Subject<'_>) -> output::Finding {
+    let r = s.renamed;
+    // A column's names are told beside its table, the others' whole.
+    let (kind, scope) = (r.kind, &r.scope);
+    let (old, new) = (if scope.is_some() { &r.leaf } else { &r.old }, &r.new);
+    let full = |name: &String| match scope {
         Some(scope) => format!("{scope}.{name}"),
         None => name.clone(),
     };
     let file = s.file.as_deref().unwrap_or("its declaration");
     let text = match why {
         Why::SameName => "the old and new names are the same.".to_owned(),
-        Why::NewName if s.scope.is_some() => format!(
+        Why::NewName if scope.is_some() => format!(
             "give the new column name alone, not blank and without a dot: \
              `pbps rename {} label`",
             full(old)
@@ -150,7 +150,7 @@ fn finding(why: Why, s: &Subject) -> output::Finding {
         Why::NewExists if s.by_module => format!(
             "`{new}` is already the name of a view or routine, and a table cannot share it."
         ),
-        Why::NewExists => match &s.scope {
+        Why::NewExists => match scope {
             Some(scope) => format!("`{scope}` already has a column `{new}`."),
             None => format!("a {kind} `{new}` already exists."),
         },
@@ -158,7 +158,7 @@ fn finding(why: Why, s: &Subject) -> output::Finding {
             "{file} declares both `{old}` and `{new}`. Delete `{new}` and run this again to \
              have pbps rename `{old}`, or delete `{old}` if you renamed it by hand."
         ),
-        Why::NeitherDeclared => match &s.scope {
+        Why::NeitherDeclared => match scope {
             Some(scope) => format!(
                 "`{scope}` declares neither `{old}` nor `{new}`. Put `{old}` back, or check the \
                  new name."
@@ -204,6 +204,7 @@ fn finding(why: Why, s: &Subject) -> output::Finding {
 }
 
 /// One change to a declaration's own name, made in memory before the walk runs.
+#[derive(Debug, Clone)]
 pub(crate) enum Change {
     Table {
         from: TableName,
@@ -224,8 +225,8 @@ pub(crate) enum Change {
 pub(crate) struct Decided {
     /// For each intent, in the order given.
     pub forms: Vec<Form>,
-    /// The keys to change: [`Form::Command`] renames, tables and roles before
-    /// columns, so that a column of a table renamed in the same batch is found.
+    /// The keys to change: each [`Form::Command`] rename, with a column's table
+    /// as the files hold it ([`apply`] renames columns before their table).
     pub changes: Vec<(usize, Change)>,
     /// Every refusal, so that the user learns of all of them in one run.
     pub refused: Vec<output::Finding>,
@@ -244,206 +245,202 @@ fn table_in<'a>(file: &'a LoadedFile, name: &TableName) -> Option<&'a Table> {
         .map(|(_, table)| table)
 }
 
-/// Decides every intent that renames a column, table or role, from the files as
-/// read. Reads only; nothing is cloned.
-pub(crate) fn decide_all(
-    staged: &[FmtInput],
-    ids: &IdsFile,
-    intents: &[Intent],
-    dialect: &dyn Dialect,
-    shown: impl Fn(&std::path::Path) -> String,
-) -> Decided {
-    let mut tables: BTreeMap<&TableName, (usize, bool)> = BTreeMap::new();
-    let mut roles: BTreeMap<&RoleName, usize> = BTreeMap::new();
-    for (index, input) in staged.iter().enumerate() {
-        match &input.loaded {
-            LoadedFile::Table(t) => {
-                tables.insert(&t.name, (index, false));
-                for (child, _) in &t.partitions {
-                    tables.insert(child, (index, true));
+/// What the files and the identity files hold, indexed once for a batch.
+struct Held<'a> {
+    staged: &'a [FmtInput],
+    ids: &'a IdsFile,
+    /// Each table the files declare, a partition too, with its file and whether it is one.
+    tables: BTreeMap<&'a TableName, (usize, bool)>,
+    roles: BTreeMap<&'a RoleName, usize>,
+    /// The table a batch renames away from, by the name it renames to: a column
+    /// intent in the batch names the new table, while the files still hold the old
+    /// one (the command's form) and the identity files always do.
+    table_was: BTreeMap<&'a TableName, &'a TableName>,
+}
+
+/// What was found of one rename.
+struct Looked {
+    facts: Facts,
+    /// The file that holds the object, by its place among the files read.
+    file: Option<usize>,
+    /// The change of key this would be, spelled as the files hold the names.
+    change: Change,
+    computed: bool,
+}
+
+impl<'a> Held<'a> {
+    fn new(staged: &'a [FmtInput], ids: &'a IdsFile, renamed: &'a [Option<Renamed>]) -> Self {
+        let mut held = Self {
+            staged,
+            ids,
+            tables: BTreeMap::new(),
+            roles: BTreeMap::new(),
+            table_was: BTreeMap::new(),
+        };
+        for (index, input) in staged.iter().enumerate() {
+            match &input.loaded {
+                LoadedFile::Table(t) => {
+                    held.tables.insert(&t.name, (index, false));
+                    for (child, _) in &t.partitions {
+                        held.tables.insert(child, (index, true));
+                    }
                 }
+                LoadedFile::Role(r) => {
+                    held.roles.insert(&r.name, index);
+                }
+                LoadedFile::Extension(_)
+                | LoadedFile::Dependency(_)
+                | LoadedFile::Type(_)
+                | LoadedFile::Search(_)
+                | LoadedFile::Sequence(_)
+                | LoadedFile::Module(_) => {}
             }
-            LoadedFile::Role(r) => {
-                roles.insert(&r.name, index);
+        }
+        for renamed in renamed.iter().flatten() {
+            if let Change::Table { from, to } = &renamed.change {
+                held.table_was.insert(to, from);
             }
-            LoadedFile::Extension(_)
-            | LoadedFile::Dependency(_)
-            | LoadedFile::Type(_)
-            | LoadedFile::Search(_)
-            | LoadedFile::Sequence(_)
-            | LoadedFile::Module(_) => {}
         }
-    }
-    // The table a batch renames away from, by the name it renames to: a column
-    // intent in the batch names the new table, while the files still hold the old
-    // one (the command's form) and the identity files always do.
-    let mut table_was: BTreeMap<&TableName, &TableName> = BTreeMap::new();
-    for intent in intents {
-        if let Intent::RenameTable { from, to } = intent {
-            table_was.insert(to, from);
-        }
+        held
     }
 
-    let mut out = Decided {
-        forms: vec![Form::Resolver; intents.len()],
-        changes: Vec::new(),
-        refused: Vec::new(),
-    };
-    let mut columns = Vec::new();
-    for (at, intent) in intents.iter().enumerate() {
-        let (facts, mut subject, file, change) = match intent {
-            Intent::RenameTable { from, to } => {
-                let old = tables.get(from).copied();
-                let facts = Facts {
-                    old_declared: old.is_some(),
-                    new_declared: tables.contains_key(to),
-                    old_recorded: ids.tables.values().any(|t| t == from),
-                    new_recorded: ids.tables.values().any(|t| t == to),
-                    same_name: from == to,
-                    new_name_ok: true,
-                    old_is_partition: old.is_some_and(|(_, child)| child),
-                };
-                let subject = Subject {
-                    kind: "table",
-                    scope: None,
-                    old: from.shown().to_string(),
-                    new: to.shown().to_string(),
-                    file: None,
-                    path: None,
+    /// The one place that knows how to ask, for each kind of name, whether it is
+    /// declared, whether it is recorded, whether it is a partition and whether the
+    /// new name is well formed.
+    fn look(&self, change: &Change) -> Looked {
+        match change {
+            Change::Table { from, to } => {
+                let old = self.tables.get(from).copied();
+                Looked {
+                    facts: Facts {
+                        old_declared: old.is_some(),
+                        new_declared: self.tables.contains_key(to),
+                        old_recorded: self.ids.tables.values().any(|t| t == from),
+                        new_recorded: self.ids.tables.values().any(|t| t == to),
+                        same_name: from == to,
+                        new_name_ok: true,
+                        old_is_partition: old.is_some_and(|(_, child)| child),
+                    },
+                    file: old.or(self.tables.get(to).copied()).map(|(index, _)| index),
+                    change: change.clone(),
                     computed: false,
-                    by_module: false,
-                };
-                let change = Change::Table {
-                    from: from.clone(),
-                    to: to.clone(),
-                };
-                (facts, subject, old.or(tables.get(to).copied()), change)
+                }
             }
-            Intent::RenameRole { from, to } => {
-                let facts = Facts {
-                    old_declared: roles.contains_key(from),
-                    new_declared: roles.contains_key(to),
-                    old_recorded: ids.roles.values().any(|r| r == from),
-                    new_recorded: ids.roles.values().any(|r| r == to),
+            Change::Role { from, to } => Looked {
+                facts: Facts {
+                    old_declared: self.roles.contains_key(from),
+                    new_declared: self.roles.contains_key(to),
+                    old_recorded: self.ids.roles.values().any(|r| r == from),
+                    new_recorded: self.ids.roles.values().any(|r| r == to),
                     same_name: from == to,
                     new_name_ok: !to.raw().is_empty(),
                     old_is_partition: false,
-                };
-                let subject = Subject {
-                    kind: "role",
-                    scope: None,
-                    old: from.shown().to_string(),
-                    new: to.shown().to_string(),
-                    file: None,
-                    path: None,
-                    computed: false,
-                    by_module: false,
-                };
-                let at_file = roles.get(from).or(roles.get(to)).map(|i| (*i, false));
-                let change = Change::Role {
-                    from: from.clone(),
-                    to: to.clone(),
-                };
-                (facts, subject, at_file, change)
-            }
-            Intent::RenameColumn { .. } => {
-                columns.push(at);
-                continue;
-            }
-            Intent::RenameType { .. }
-            | Intent::DropType { .. }
-            | Intent::DropTable { .. }
-            | Intent::DropColumn { .. }
-            | Intent::DropRole { .. }
-            | Intent::DropExtension { .. }
-            | Intent::DropSearch { .. }
-            | Intent::RenameSearch { .. }
-            | Intent::DropExclusion { .. }
-            | Intent::MoveRows { .. } => continue,
-        };
-        subject.path = file.map(|(index, _)| staged[index].path.clone());
-        subject.file = subject.path.as_deref().map(&shown);
-        match decide(facts) {
-            Ok(Form::Command) => {
-                // A name in a view's or routine's namespace is as taken as a table's.
-                let module = matches!(intent, Intent::RenameTable { to, .. }
-                if staged.iter().any(|input| {
-                    matches!(&input.loaded, LoadedFile::Module(m)
-                        if m.id.referenced_name().as_ref() == Some(to)
-                            && dialect.shares_namespace_with_tables(m.module.kind))
-                }));
-                if module {
-                    subject.by_module = true;
-                    out.refused.push(finding(Why::NewExists, &subject));
+                },
+                file: self.roles.get(from).or(self.roles.get(to)).copied(),
+                change: change.clone(),
+                computed: false,
+            },
+            Change::Column { table, from, to } => {
+                // Where the files hold the table: under the new name when the user
+                // already changed it, under the old one when this batch renames it
+                // by command.
+                let was = self.table_was.get(table).copied();
+                let file_table = if self.tables.contains_key(table) {
+                    table
                 } else {
-                    out.forms[at] = Form::Command;
-                    out.changes.push((at, change));
-                }
-            }
-            Ok(form) => out.forms[at] = form,
-            Err(why) => out.refused.push(finding(why, &subject)),
-        }
-    }
-
-    for at in columns {
-        let Intent::RenameColumn { table, from, to } = &intents[at] else {
-            continue;
-        };
-        // Where the files hold the table: under the new name when the user already
-        // changed it, under the old one when this batch renames it by command.
-        let was = table_was.get(table).copied();
-        let file_table = if tables.contains_key(table) {
-            table
-        } else {
-            was.unwrap_or(table)
-        };
-        let holder = tables.get(file_table).copied();
-        let found = holder.and_then(|(index, _)| table_in(&staged[index].loaded, file_table));
-        let stored = |name: &ColumnName| found.is_some_and(|t| t.columns.contains_key(name));
-        let computed = |name: &ColumnName| found.is_some_and(|t| t.computed.contains_key(name));
-        let recorded = |name: &ColumnName| {
-            ids.columns.values().any(|c| {
-                c.name == *name
-                    && (c.table == *table || c.table == *file_table || Some(&c.table) == was)
-            })
-        };
-        // A computed column has no identity, so a stored one that was recorded under
-        // its name and was renamed away has not been declared "again" by it (the
-        // walk lists what refers to the name). It counts as the old name only when
-        // nothing was recorded under it, to say why it cannot be renamed.
-        let old_declared = stored(from) || (computed(from) && !recorded(from));
-        let new_declared = stored(to) || computed(to);
-        let facts = Facts {
-            old_declared,
-            new_declared,
-            old_recorded: recorded(from),
-            new_recorded: recorded(to),
-            same_name: from == to,
-            new_name_ok: !to.raw().is_empty() && !to.raw().contains('.'),
-            old_is_partition: holder.is_some_and(|(_, child)| child),
-        };
-        let path = holder.map(|(index, _)| staged[index].path.clone());
-        let subject = Subject {
-            kind: "column",
-            scope: Some(table.shown().to_string()),
-            old: from.shown().to_string(),
-            new: to.shown().to_string(),
-            file: path.as_deref().map(&shown),
-            path,
-            computed: computed(from),
-            by_module: false,
-        };
-        match decide(facts) {
-            Ok(Form::Command) => {
-                out.forms[at] = Form::Command;
-                out.changes.push((
-                    at,
-                    Change::Column {
+                    was.unwrap_or(table)
+                };
+                let holder = self.tables.get(file_table).copied();
+                let found =
+                    holder.and_then(|(index, _)| table_in(&self.staged[index].loaded, file_table));
+                let stored =
+                    |name: &ColumnName| found.is_some_and(|t| t.columns.contains_key(name));
+                let computed =
+                    |name: &ColumnName| found.is_some_and(|t| t.computed.contains_key(name));
+                let recorded = |name: &ColumnName| {
+                    self.ids.columns.values().any(|c| {
+                        c.name == *name
+                            && (c.table == *table
+                                || c.table == *file_table
+                                || Some(&c.table) == was)
+                    })
+                };
+                // A computed column has no identity, so a stored one that was recorded
+                // under its name and was renamed away has not been declared "again" by
+                // it (the walk lists what refers to the name). It counts as the old name
+                // only when nothing was recorded under it, to say why it cannot be
+                // renamed.
+                Looked {
+                    facts: Facts {
+                        old_declared: stored(from) || (computed(from) && !recorded(from)),
+                        new_declared: stored(to) || computed(to),
+                        old_recorded: recorded(from),
+                        new_recorded: recorded(to),
+                        same_name: from == to,
+                        new_name_ok: !to.raw().is_empty() && !to.raw().contains('.'),
+                        old_is_partition: holder.is_some_and(|(_, child)| child),
+                    },
+                    file: holder.map(|(index, _)| index),
+                    change: Change::Column {
                         table: file_table.clone(),
                         from: from.clone(),
                         to: to.clone(),
                     },
-                ));
+                    computed: computed(from),
+                }
+            }
+        }
+    }
+
+    /// A name in a view's or routine's namespace is as taken as a table's.
+    fn taken_by_module(&self, change: &Change, dialect: &dyn Dialect) -> bool {
+        let Change::Table { to, .. } = change else {
+            return false;
+        };
+        self.staged.iter().any(|input| {
+            matches!(&input.loaded, LoadedFile::Module(m)
+                if m.id.referenced_name().as_ref() == Some(to)
+                    && dialect.shares_namespace_with_tables(m.module.kind))
+        })
+    }
+}
+
+/// Decides every rename of a column, table or role, from the files as read,
+/// whatever its kind. Reads only; nothing is cloned but names.
+pub(crate) fn decide_all(
+    staged: &[FmtInput],
+    ids: &IdsFile,
+    renamed: &[Option<Renamed>],
+    dialect: &dyn Dialect,
+    shown: impl Fn(&std::path::Path) -> String,
+) -> Decided {
+    let held = Held::new(staged, ids, renamed);
+    let mut out = Decided {
+        forms: vec![Form::Resolver; renamed.len()],
+        changes: Vec::new(),
+        refused: Vec::new(),
+    };
+    for (at, renamed) in renamed.iter().enumerate() {
+        let Some(renamed) = renamed else {
+            continue;
+        };
+        let looked = held.look(&renamed.change);
+        let path = looked.file.map(|index| staged[index].path.clone());
+        let mut subject = Subject {
+            renamed,
+            file: path.as_deref().map(&shown),
+            path,
+            computed: looked.computed,
+            by_module: false,
+        };
+        match decide(looked.facts) {
+            Ok(Form::Command) if held.taken_by_module(&looked.change, dialect) => {
+                subject.by_module = true;
+                out.refused.push(finding(Why::NewExists, &subject));
+            }
+            Ok(Form::Command) => {
+                out.forms[at] = Form::Command;
+                out.changes.push((at, looked.change));
             }
             Ok(form) => out.forms[at] = form,
             Err(why) => out.refused.push(finding(why, &subject)),

@@ -164,7 +164,8 @@ pub(crate) fn plan_rewrite(
     )?;
 
     // What each rename is, from the files already read. A refusal writes nothing.
-    let decided = rename_state::decide_all(&staged, ids, intents, dialect, |path| {
+    let renamed: Vec<Option<Renamed>> = intents.iter().map(Renamed::of).collect();
+    let decided = rename_state::decide_all(&staged, ids, &renamed, dialect, |path| {
         shown_in(project, path)
     });
     if !decided.refused.is_empty() {
@@ -282,8 +283,8 @@ pub(crate) fn plan_rewrite(
         .collect();
     let mut changes = Vec::new();
     let mut old_names = BTreeSet::new();
-    for (at, intent) in intents.iter().enumerate() {
-        let Some(renamed) = Renamed::of(intent) else {
+    for (at, (intent, renamed)) in intents.iter().zip(renamed).enumerate() {
+        let Some(renamed) = renamed else {
             continue;
         };
         // Only a name the user changed first was already in its file.
@@ -708,14 +709,19 @@ fn remainder(
     left
 }
 
-/// One rename, in the words the report uses.
-struct Renamed {
+/// One rename of a column, table or role: the one description of its kind, for the
+/// report and for deciding what the rename is (`rename_state`).
+pub(crate) struct Renamed {
     /// The kind of name, as the contract lines say it.
-    kind: &'static str,
-    old: String,
-    new: String,
+    pub(crate) kind: &'static str,
+    pub(crate) old: String,
+    pub(crate) new: String,
     /// The old name alone, as SQL text would most likely spell it.
-    leaf: String,
+    pub(crate) leaf: String,
+    /// The table a column is in, as the user spells it.
+    pub(crate) scope: Option<String>,
+    /// The change of the declaration's own key this rename is.
+    pub(crate) change: rename_state::Change,
     root: Root,
     declaration: Declaration,
 }
@@ -728,6 +734,12 @@ impl Renamed {
                 old: format!("{}.{}", table.shown(), from.shown()),
                 new: to.shown().to_string(),
                 leaf: from.shown().to_string(),
+                scope: Some(table.shown().to_string()),
+                change: rename_state::Change::Column {
+                    table: table.clone(),
+                    from: from.clone(),
+                    to: to.clone(),
+                },
                 root: Root::Column(ColumnRef::new(table.clone(), from)),
                 declaration: Declaration::Table(table.clone()),
             }),
@@ -736,6 +748,11 @@ impl Renamed {
                 old: from.shown().to_string(),
                 new: to.shown().to_string(),
                 leaf: pbps_model::escape::Escaped(&from.name).to_string(),
+                scope: None,
+                change: rename_state::Change::Table {
+                    from: from.clone(),
+                    to: to.clone(),
+                },
                 root: Root::Table(from.clone()),
                 declaration: Declaration::Table(to.clone()),
             }),
@@ -744,6 +761,11 @@ impl Renamed {
                 old: from.shown().to_string(),
                 new: to.shown().to_string(),
                 leaf: from.shown().to_string(),
+                scope: None,
+                change: rename_state::Change::Role {
+                    from: from.clone(),
+                    to: to.clone(),
+                },
                 root: Root::Role(from.clone()),
                 declaration: Declaration::Role(to.clone()),
             }),
