@@ -1406,7 +1406,7 @@ pub fn connected_checks(rows: &[crate::engine::ConnectedCheck]) -> String {
 }
 
 pub fn plan(cs: &ChangeSet, names: &PlanNames<'_>) -> String {
-    listed(cs, names, &|_| false)
+    listed(cs, names, &|_| None)
 }
 
 /// [`plan`] for a plan made for `dialect`, which says which changes a table
@@ -1416,11 +1416,48 @@ pub fn plan_for(
     names: &PlanNames<'_>,
     dialect: &(impl pbps_dialect::Dialect + ?Sized),
 ) -> String {
-    let heads = dialect.rebuild_heads(&cs.changes);
-    listed(cs, names, &|at| heads[at].is_some())
+    listed(cs, names, &performed(cs, dialect))
 }
 
-fn listed(cs: &ChangeSet, names: &PlanNames<'_>, part: &dyn Fn(usize) -> bool) -> String {
+/// What the line of a change a table rebuild performs says beside it, by its
+/// position. Such a change writes nothing of its own, which a reader of the
+/// list could not tell from a statement; and a retype's says what the copy does
+/// to the stored values, which no statement of the plan converts.
+fn performed<'a>(
+    cs: &'a ChangeSet,
+    dialect: &(impl pbps_dialect::Dialect + ?Sized),
+) -> impl Fn(usize) -> Option<&'static str> + 'a {
+    let notes: Vec<Option<&'static str>> = dialect
+        .rebuild_heads(&cs.changes)
+        .into_iter()
+        .zip(&cs.changes)
+        .map(|(head, p)| {
+            head?;
+            let Change::Column(ColumnChange::AlterColumnType { from, to, .. }) = &p.change else {
+                return Some("  (done by the rebuild above)");
+            };
+            Some(match dialect.type_change_risk(from, to) {
+                pbps_dialect::TypeChangeRisk::Safe if from.base == to.base => {
+                    "  (done by the rebuild above; no stored value changes: SQLite enforces no \
+                     length)"
+                }
+                pbps_dialect::TypeChangeRisk::Safe => "  (done by the rebuild above)",
+                pbps_dialect::TypeChangeRisk::Narrowing
+                | pbps_dialect::TypeChangeRisk::Incompatible => {
+                    "  (done by the rebuild above; the copy converts values by SQLite's type \
+                     affinity, unchecked)"
+                }
+            })
+        })
+        .collect();
+    move |at| notes[at]
+}
+
+fn listed(
+    cs: &ChangeSet,
+    names: &PlanNames<'_>,
+    part: &dyn Fn(usize) -> Option<&'static str>,
+) -> String {
     if cs.is_empty() {
         return "No changes.\n".to_owned();
     }
@@ -1469,14 +1506,13 @@ fn listed(cs: &ChangeSet, names: &PlanNames<'_>, part: &dyn Fn(usize) -> bool) -
 /// hand-made plan could otherwise put a line of its own in it. The line breaks
 /// here are the literals; none comes from a value.
 pub fn changes(cs: &ChangeSet) -> String {
-    changes_with_remedy(cs, None, &|_| false)
+    changes_with_remedy(cs, None, &|_| None)
 }
 
 /// [`changes`] of a plan made for `dialect`, which says which changes a table
 /// rebuild performs, as [`plan_for`] does.
 pub fn changes_for(cs: &ChangeSet, dialect: &(impl pbps_dialect::Dialect + ?Sized)) -> String {
-    let heads = dialect.rebuild_heads(&cs.changes);
-    changes_with_remedy(cs, None, &|at| heads[at].is_some())
+    changes_with_remedy(cs, None, &performed(cs, dialect))
 }
 
 pub fn required_rows(guard: &pbps_model::DropGuard) -> Vec<String> {
@@ -1488,7 +1524,7 @@ pub fn required_rows(guard: &pbps_model::DropGuard) -> Vec<String> {
 fn changes_with_remedy(
     cs: &ChangeSet,
     remedy: Option<&str>,
-    part: &dyn Fn(usize) -> bool,
+    part: &dyn Fn(usize) -> Option<&'static str>,
 ) -> String {
     let mut out = String::new();
     let mut current = None;
@@ -1521,13 +1557,7 @@ fn changes_with_remedy(
         // Why the loose rule drops an own index, on its step's line
         // (DEC-1671.3).
         let loose: String = p.remarks.iter().filter_map(loose_clause).collect();
-        // A change a table rebuild performs writes nothing of its own, which a
-        // reader of the list could not tell from a statement.
-        let performed = if rebuilds && part(at) {
-            "  (done by the rebuild above)"
-        } else {
-            ""
-        };
+        let performed = part(at).filter(|_| rebuilds).unwrap_or_default();
         out.push_str(&format!(
             "    {}{performed}{loose}{}\n",
             describe_planned(p),
@@ -1791,7 +1821,7 @@ pub fn drift(r: &DriftReport) -> String {
         // The plan's own vocabulary, indented, minus its `--allow` advice: a
         // reader who has read one plan can read this without learning a second
         // vocabulary, but nothing here is waiting to be approved.
-        for line in changes_with_remedy(&r.changes, Some(DRIFT_REMEDY), &|_| false).lines() {
+        for line in changes_with_remedy(&r.changes, Some(DRIFT_REMEDY), &|_| None).lines() {
             if line.trim().is_empty() {
                 out.push('\n');
             } else {
@@ -2975,10 +3005,11 @@ mod tests {
         // a table change is its part.
         let marked = |cs: &ChangeSet| {
             super::changes_with_remedy(cs, None, &|at| {
-                at > 0
+                (at > 0
                     && matches!(cs.changes[0].change, Change::Table(_))
                     && matches!(cs.changes[at].change, Change::Column(_))
-                    && cs.changes[at].change.table() == cs.changes[0].change.table()
+                    && cs.changes[at].change.table() == cs.changes[0].change.table())
+                .then_some("  (done by the rebuild above)")
             })
         };
         let text = marked(&ChangeSet {
@@ -3012,8 +3043,34 @@ mod tests {
         let sqlite = crate::dialect_for(pbps_config::DialectName::Sqlite);
         let explained = super::changes_for(&plan, sqlite.as_ref());
         assert!(
-            explained.contains("(done by the rebuild above)"),
+            explained.contains(
+                "(done by the rebuild above; the copy converts values by SQLite's type affinity, \
+                 unchecked)"
+            ),
             "{explained}"
+        );
+        // A change of length alone is said to move no value.
+        let widened = PlannedChange::new(Change::Column(ColumnChange::AlterColumnType {
+            uid: "c_cccccc".parse().unwrap(),
+            column: table.column("a"),
+            from: "varchar(10)".parse().unwrap(),
+            to: "varchar(20)".parse().unwrap(),
+            from_nullable: true,
+            to_nullable: true,
+            from_collation: None,
+            to_collation: None,
+            through_external_partitions: false,
+            using: None,
+        }));
+        let text = super::changes_for(
+            &ChangeSet {
+                changes: vec![plan.changes[0].clone(), widened],
+            },
+            sqlite.as_ref(),
+        );
+        assert!(
+            text.contains("no stored value changes: SQLite enforces no length"),
+            "{text}"
         );
         let mut ids = pbps_model::IdsFile::default();
         ids.tables
