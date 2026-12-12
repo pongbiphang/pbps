@@ -1261,8 +1261,8 @@ fn migration_error(e: DbError, ownership_missing: bool) -> DbError {
     let guidance = if code.as_deref() == Some(INSUFFICIENT_PRIVILEGE) && ownership_missing {
         "This is a one-time migration that needs ownership of \
          public.__pbps_state -- PostgreSQL authorizes ALTER TABLE by ownership, \
-         not by a grantable privilege. Connect as the table's owner or a member \
-         of that role before retrying."
+         not by a grantable privilege. Connect as the table's owner, or as a \
+         role that inherits its privileges, before retrying."
     } else {
         "The timeline-column migration failed. Investigate the original database \
          or connection error in the error chain before retrying."
@@ -1533,7 +1533,7 @@ mod tests {
                     original
                 );
                 assert_eq!(
-                    message.contains("Connect as the table's owner or a member of that role"),
+                    message.contains("as a role that inherits its privileges"),
                     code == Some("42501") && ownership_missing
                 );
                 // It names the right and sends nobody to `doctor`, which

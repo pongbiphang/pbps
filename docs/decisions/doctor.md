@@ -1561,7 +1561,8 @@ Why:
   the entries marked superseded above, and seventeen review rounds of the
   closed PR #3487, which tried to make it follow a plan.
 - **The engine already decides it**, exactly and at the statement, and says
-  which right is missing.
+  which right is missing. A partial PostgreSQL `GRANT` only warns, and `apply`
+  refuses it at the read-back instead (SPEC 9.5).
 - **A wrong answer costs more than none.** A false "ready" ends at the same
   refusal, and a false gap asks an operator for a grant no plan needs.
 - **A transactional apply rolls back whole**, so the refusal leaves the database

@@ -11,7 +11,8 @@
 //! ```
 //!
 //! So the question is `pg_has_role(current_user, relowner, 'USAGE')`: is this
-//! role the owner, or a member of the role that owns it.
+//! role the owner, or one that inherits the owner's privileges. Membership
+//! granted `WITH INHERIT FALSE` is not enough.
 
 use std::collections::BTreeSet;
 
@@ -21,7 +22,7 @@ use pbps_model::ObjectName;
 /// What the query answers about one table.
 #[derive(Debug, Default, Clone, PartialEq, Eq)]
 struct TableRights {
-    /// Whether this role owns the table, or is a member of the role that does.
+    /// Whether this role owns the table, or inherits its owner's privileges.
     ///
     /// The question `pg_has_role(current_user, relowner, 'USAGE')` asks, which
     /// is the same one the engine asks before it accepts an `ALTER TABLE`.
@@ -35,8 +36,8 @@ struct TableRights {
 ///
 /// `pg_has_role(current_user, c.relowner, 'USAGE')` is the ownership question,
 /// asked the way the engine asks it: `USAGE` on a role means holding that
-/// role's privileges without `SET ROLE`, which is what makes a member of the
-/// owning role able to `ALTER` the table.
+/// role's privileges without `SET ROLE`, which is what makes a role that
+/// inherits from the owner able to `ALTER` the table.
 ///
 /// The kinds are the caller's, because the two lists ask about different things.
 ///

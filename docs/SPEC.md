@@ -4707,8 +4707,12 @@ what it owns, the account needs:
   move the PostgreSQL ones to a schema the account owns.
 
 The list is not exhaustive and nothing checks it: where the account lacks a
-right, the engine refuses the statement at `apply` and names what it refused,
-and a transactional apply rolls back (DEC-3443.1).
+right, the engine refuses the statement at `apply` and names what it refused.
+One case the engine does not refuse: a PostgreSQL `GRANT` by an account that
+holds some privilege on the object, but not the grant option for everything the
+statement grants, only warns and grants what it may, which can be nothing.
+`apply` then reads the grants back, finds the difference and refuses the plan. A
+transactional apply rolls back in both (DEC-3443.1).
 
 On SQLite there are no accounts: the process needs to write the database file
 and its directory.

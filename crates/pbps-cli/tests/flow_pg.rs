@@ -17512,7 +17512,9 @@ fn ledger_migration_guidance_keeps_the_explicit_or_configured_target() {
             "{message}"
         );
         assert!(
-            message.contains("Connect as the table's owner or a member of that role"),
+            message.contains(
+                "Connect as the table's owner, or as a role that inherits its privileges"
+            ),
             "{message}"
         );
         assert!(!message.contains("pbps doctor"), "{message}");

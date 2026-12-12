@@ -35398,7 +35398,7 @@ async fn a_role_without_ownership_is_refused_by_name_on_a_pre_migration_ledger()
         "the error must name the right needed: {message}"
     );
     assert!(
-        message.contains("Connect as the table's owner or a member of that role"),
+        message.contains("Connect as the table's owner, or as a role that inherits its privileges"),
         "the error must recommend the current readiness check: {message}"
     );
     assert!(
