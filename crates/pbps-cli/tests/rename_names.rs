@@ -3065,6 +3065,25 @@ fn two_renames_to_one_new_name_are_refused_by_name_before_any_file_changes() {
                  `{s}.parent.label`, and one name holds one column"
             ),
         );
+        // One table under two spellings: the batch renames the table, names one of its
+        // columns under the old name and another under the new one. Both are columns of one
+        // file, so they meet, and the batch says so before a file is rekeyed.
+        refused(
+            &p,
+            &[
+                "intent",
+                "--rename-table",
+                &format!("{s}.parent"),
+                &format!("{s}.u"),
+                "--rename",
+                &format!("{s}.parent.code"),
+                "label",
+                "--rename",
+                &format!("{s}.u.id"),
+                "label",
+            ],
+            "and one name holds one column",
+        );
         // The same new name in two tables is two columns, not one: nothing meets.
         p.ok(&[
             "intent",

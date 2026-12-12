@@ -487,23 +487,26 @@ impl<'a> Held<'a> {
 }
 
 /// The name a [`Change`] moves a key to, with what must be unique about it: the kind, and for
-/// a column its table as the files hold it.
+/// a column its table as the files hold it. Always made of the change [`Held::look`]
+/// resolved, never of the command's spelling: a batch that renames a table may name one of
+/// its columns under the old name and another under the new one, and both are columns of
+/// one file. Owned, since the resolved change moves on to [`Decided::changes`].
 #[derive(PartialEq, Eq, PartialOrd, Ord)]
-enum Destination<'a> {
-    Table(&'a TableName),
-    Role(&'a RoleName),
-    Column(&'a TableName, &'a ColumnName),
+enum Destination {
+    Table(TableName),
+    Role(RoleName),
+    Column(TableName, ColumnName),
 }
 
-impl<'a> Destination<'a> {
+impl Destination {
     /// The new name when `moved_to` is true, the old one otherwise: the same shape, so one
     /// type says both what is taken and what is already moving.
-    fn of(change: &'a Change, moved_to: bool) -> Self {
+    fn of(change: &Change, moved_to: bool) -> Self {
         match change {
-            Change::Table { from, to } => Self::Table(if moved_to { to } else { from }),
-            Change::Role { from, to } => Self::Role(if moved_to { to } else { from }),
+            Change::Table { from, to } => Self::Table(if moved_to { to } else { from }.clone()),
+            Change::Role { from, to } => Self::Role(if moved_to { to } else { from }.clone()),
             Change::Column { table, from, to } => {
-                Self::Column(table, if moved_to { to } else { from })
+                Self::Column(table.clone(), if moved_to { to } else { from }.clone())
             }
         }
     }
@@ -531,11 +534,12 @@ pub(crate) fn decide_all(
         changes: Vec::new(),
         refused: Vec::new(),
     };
-    // Each destination the commands take, with the rename that took it first.
-    let mut taken: BTreeMap<Destination<'_>, usize> = BTreeMap::new();
+    // Each destination the commands take, with the rename that took it first and the key
+    // that rename moves.
+    let mut taken: BTreeMap<Destination, (usize, Destination)> = BTreeMap::new();
     // Each key a change moves: the first rename of a key is the one made, as the
     // sequential edit it replaces made it; a later one finds nothing to rename.
-    let mut moving: BTreeSet<Destination<'_>> = BTreeSet::new();
+    let mut moving: BTreeSet<Destination> = BTreeSet::new();
     for (at, renamed_one) in renamed.iter().enumerate() {
         let Some(renamed_one) = renamed_one else {
             continue;
@@ -559,22 +563,23 @@ pub(crate) fn decide_all(
                 let file = looked
                     .file
                     .expect("a rename the command makes found its old name declared");
-                match taken.entry(Destination::of(&renamed_one.change, true)) {
+                let source = Destination::of(&looked.change, false);
+                match taken.entry(Destination::of(&looked.change, true)) {
                     std::collections::btree_map::Entry::Vacant(slot) => {
-                        slot.insert(at);
+                        slot.insert((at, Destination::of(&looked.change, false)));
                     }
                     // The same rename twice is one rename; another from the same new name
                     // is a rename that would meet it.
                     std::collections::btree_map::Entry::Occupied(first) => {
-                        let first = renamed[*first.get()].as_ref().expect("taken by a rename");
-                        if !same_key_change(&first.change, &renamed_one.change) {
-                            subject.rival = Some(first);
+                        let (first, first_source) = first.get();
+                        if *first_source != source {
+                            subject.rival = renamed[*first].as_ref();
                             out.refused.push(finding(Why::Meets, &subject));
                             continue;
                         }
                     }
                 }
-                if moving.insert(Destination::of(&renamed_one.change, false)) {
+                if moving.insert(source) {
                     out.changes.push((file, looked.change));
                 }
             }
@@ -583,31 +588,6 @@ pub(crate) fn decide_all(
         }
     }
     out
-}
-
-/// Whether two changes move the same key to the same name, as the files hold them.
-fn same_key_change(a: &Change, b: &Change) -> bool {
-    match (a, b) {
-        (Change::Table { from: f1, to: t1 }, Change::Table { from: f2, to: t2 }) => {
-            f1 == f2 && t1 == t2
-        }
-        (Change::Role { from: f1, to: t1 }, Change::Role { from: f2, to: t2 }) => {
-            f1 == f2 && t1 == t2
-        }
-        (
-            Change::Column {
-                table: a1,
-                from: f1,
-                to: t1,
-            },
-            Change::Column {
-                table: a2,
-                from: f2,
-                to: t2,
-            },
-        ) => a1 == a2 && f1 == f2 && t1 == t2,
-        _ => false,
-    }
 }
 
 /// Renames the declaration's own key, in the file that holds it and in the
