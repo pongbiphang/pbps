@@ -4687,7 +4687,8 @@ simplest one owns what pbps manages:
   also read `sys.sql_expression_dependencies` and need `SELECT` on it, which
   only `db_owner` holds by default (DEC-1644.1): one that alters or drops a
   function, drops a module along with another module or a table, drops a
-  computed column, or changes a column of a table that has computed columns.
+  computed column, or changes a column of a table that has computed columns;
+  on SQL Server 2008 to 2012 (before version 12, not Azure), a rename too.
 
 An owner holds by default the data rights declared rows use: `INSERT` and
 `UPDATE` under `ensure`, and `DELETE` too under `exact` (ADR-0004). On
@@ -4695,9 +4696,10 @@ PostgreSQL an owner can revoke these, and `SELECT`, from itself and stay the
 owner; a revoked one must be granted back before a plan that uses it. Beyond
 what it owns, the account needs:
 
-- for a foreign-key target in another schema, `REFERENCES` and `SELECT` on it;
-- for a function in another schema, `EXECUTE`, and on SQL Server `REFERENCES`;
-- on PostgreSQL, `USAGE` on the schema of either;
+- for a foreign-key target it does not own, in any schema, `REFERENCES` and
+  `SELECT` on it, or on the referenced columns;
+- for a function it does not own, `EXECUTE`, and on SQL Server `REFERENCES`;
+- on PostgreSQL, `USAGE` on the schema of either, where it does not own it;
 - for role changes on SQL Server (ADR-0005), `CREATE ROLE`, and
   `ALTER ANY ROLE` to rename or drop one. On PostgreSQL pbps creates no role
   (ADR-0010);
