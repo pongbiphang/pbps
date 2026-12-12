@@ -6004,6 +6004,9 @@ the engine: the scratch bootstrap creates the declared modules in an order the
 lexical match chose, before any capture exists, and it fails the same on a tree
 without this change. That ordering is c3b of #2143.
 
+*Superseded by [DEC-3406.6](diff.md#dec-3406-6) (#3406): the frozen `dependents::schedule` oracle is deleted; every test-build schedule runs the production route alone.*
+
+
 <a id="dec-2674-1"></a>
 
 **DEC-2674.1. Recovery waits out a stop the runtime is finishing, and judges a stopped process as dead.**

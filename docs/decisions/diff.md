@@ -7247,6 +7247,8 @@ and single-role plans, and varied role uids pin the same output. The live
 `roles_holding_each_other_are_dropped_parent_first_through_a_connected_plan`
 also compares the connected artifact with the old order before applying it.
 
+*Superseded by [DEC-3406.6](#dec-3406-6) (#3406): the frozen pre-S7 depth walk and sort is deleted, and so are the depth-layer barrier and the same-depth peer chain. Only the holder edges order role drops: a member sinks to after its own holder rather than after a whole layer, and drops that wait for nothing keep the differ's order. The role and connected-schedule pins assert their own orders, and the live flow test no longer compares its artifact with the old order.*
+
 
 <a id="dec-2192-1"></a>
 
@@ -7834,6 +7836,9 @@ Pinned by `split_parts_match_the_frozen_plan_sql_and_checksum_for_32_uid_seeds`,
 whole-only and final-obligation driver negatives, and the live
 `expanded_table_checks_indexes_and_defaults_execute_on_both_servers`.
 
+*Superseded by [DEC-3406.6](#dec-3406-6) (#3406): the frozen pre-conversion split and expansion driver are deleted. The split and driver tests assert their own counts, parts and refusals; nothing compares bytes, SQL or checksums with an old pass.*
+
+
 <a id="dec-1959-3"></a>
 
 **DEC-1959.3. The retained function holds and scratch phase order are
@@ -7890,6 +7895,8 @@ on the pinned PostgreSQL 16 and 18 fixtures.
 *Amended by [DEC-2389.1](#dec-2389-1): PostgreSQL's scratch route has no
 phases and no retained hold. Its parts are ordered by constraints alone.*
 
+*Superseded by [DEC-3406.6](#dec-3406-6) (#3406): the frozen function hold and its free-chain graph-contract check are deleted, and so is the free chain: free steps keep their base order through Sink, and a declared edge between two of them is followed instead of refused as a cycle. A cycle among free steps alone is named as the schedule names it. The hold tests assert their own positions and refusals.*
+
 
 <a id="dec-1959-4"></a>
 
@@ -7942,6 +7949,8 @@ the existing split and woven partition-default pins, and the live
 `a_function_rebuilt_under_partition_defaults_keeps_each_partitions_own` and
 `a_partitions_default_taken_back_resolves_under_its_parents_schema` on the
 pinned PostgreSQL 16 and 18 fixtures.
+
+*Superseded by [DEC-3406.6](#dec-3406-6) (#3406): the frozen dd84f894 restoration pass and the Lexical compatibility chain over restored peers are deleted. Each restoration follows the parent's final SET, and restorations of two partitions keep their base order: `[Ra, Rb, P]` becomes `[P, Ra, Rb]`. The restoration tests assert their own counts, orders and refusals.*
 
 
 <a id="dec-2101-1"></a>
@@ -8241,6 +8250,9 @@ stays before the execution connection and lock, while rendering still waits
 for the target zone; the guard, session pins and DDL keep their existing bytes. Per-statement
 bootstrap prerequisite checks select a position from the certified collection,
 never an arbitrary statement slice (DEC-2181.1, DEC-2181.2).
+
+*Superseded by [DEC-3406.6](#dec-3406-6) (#3406): the frozen CLI schedule and pass references, the frozen RLS settlement, the frozen script renderer and the old saved-plan validator are deleted; test builds call the production functions and no fixture compares with an old copy. No compatibility chain remains: DEC-1959.1's layers, DEC-1959.3's free chain and DEC-1959.4's restoration chain are gone.*
+
 
 <a id="dec-2126-1"></a>
 
@@ -11756,3 +11768,76 @@ and by `pbps-pg`'s `live.rs`: `a_partitions_copies_take_the_names_the_dialect_an
 
 Formats: none. The plan already carries an `AddIndex` on a created table's
 partition, and the declaration document already holds a partition's `exclude:`.
+
+<a id="dec-3406-6"></a>
+
+**DEC-3406.6. Ordering keeps no frozen copy of an old pass and no chain that
+only reproduces an old order; a test pins a plan by its own expectations, and
+the verifier and the final check of `finish` guard every order (#3406).**
+
+**Context.** #1959 converted the ordering passes to constraints settled by
+`Schedule` and kept the passes it replaced as frozen `cfg(test)` copies:
+every test build compared the new result with the old one, byte for byte
+(DEC-1959.1 to DEC-1959.5). pbps is unreleased and no plan was ever saved
+outside the test suites (#3406), so there are no old bytes to stay equal to.
+
+**Removed.** The frozen copies and what only they used: the CLI's test-build
+copies of the deployment passes and their comparing wrappers (the
+`cfg(not(test))` re-export that swapped them in is now unconditional), the
+frozen CLI schedule, the RLS settlement, the role depth walk and sort, the
+expansion driver, the table split, the parent-default restoration, the
+function hold with its free-chain check, the schedule adapter of master
+0582bcb4, the saved-plan validator, and the script renderer of a7352b65 and
+its three mounts. A test that compared with a frozen copy keeps every
+assertion about the plan itself; one that had no other subject is deleted.
+
+**What still guards an order.** The verifier (`order::shadow`) runs on the
+canonical route in every debug and test build, the final check of `finish`
+in every build, and the commutation suite on both engines. Each pass's tests
+state the order they expect. The engine checks named `success_oracle`,
+`failure_oracle`, `pbps_oracle_cap`, `spelling_oracle` and
+`a_corrupted_cut_order_is_rejected_by_the_same_oracle` are not frozen copies
+and stay.
+
+**The byte-identity chains go too.** Three production chains existed only to
+reproduce an old order. Without them only an edge orders two steps.
+`Schedule`'s Sink tie-break emits, of the steps that are ready, the one
+earliest in the base order: steps that wait for nothing keep their base
+order, and a step that waits sinks to right after what it waits for, so it
+can end after a later step that nothing orders it against (in the role test
+below, `leaf` ends after `unrelated`). Sink is therefore not a substitute for
+an edge, and the order each pass must keep is still one:
+
+- Role drops: the depth-layer barrier and the same-depth peer chain of
+  DEC-1959.1. A holder still precedes each member it holds (DECISIONS 127);
+  a member now follows its own holder instead of every role of the layer
+  above it. `member_depth` stays the differ's class-sort rank.
+- Function windows: the free chain of DEC-1959.3. Free steps wait for
+  nothing, so Sink keeps their order and no plan changes. A declared edge
+  that points back between two free steps, which the chain turned into a
+  cycle refusal, is followed; the differ already orders modules by
+  `depends_on` and refuses a cycle of them, so no `plan` reaches the pass
+  with one. A cycle among free steps alone is named as the schedule names
+  it, not explained as a column waiting for a function.
+- Parent defaults: the Lexical chain that reversed restored peers
+  (DEC-1959.4). Each restoration still follows the parent's final SET
+  (DEC-1581.1); two partitions' restorations keep their base order, so
+  `[Ra, Rb, P]` becomes `[P, Ra, Rb]`.
+
+Measured: no golden file changed, and no existing expectation besides the
+multi-branch role test, whose layered order is now `unrelated, first_root,
+leaf, second_root, branch, shared`, and the two tests that pinned the
+chains themselves. The live
+`a_function_rebuilt_under_partition_defaults_keeps_each_partitions_own`
+renders the same script with or without the parent-default chain.
+DEC-1959.2's expansion moves no step and kept no chain. The holder edges,
+the new-table expression chain and the slot projection of role drops stay;
+they keep orders a plan needs.
+
+Formats: none. Saved-plan fields, versions and fingerprints are unchanged.
+
+Pinned by `every_holder_is_dropped_before_its_members_across_multiple_branches`,
+`a_member_cannot_be_dropped_before_its_holder`,
+`sibling_restorations_follow_the_parent_in_their_base_order`,
+`a_declared_edge_between_free_steps_of_a_window_is_followed` and the negative
+`a_cycle_between_free_steps_of_a_window_is_still_refused_by_name`.

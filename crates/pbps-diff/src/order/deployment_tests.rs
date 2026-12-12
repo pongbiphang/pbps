@@ -282,6 +282,62 @@ fn missing_source_and_unaccounted_descriptions_are_shown_once() {
     assert!(weave.dependent(&root, 1).is_err());
 }
 
+/// DEC-1981.1: the dependents of a saved plan are checked against one
+/// classification of its steps. The count is of the classifier's real calls,
+/// so a lookup that classified inside the loop over dependents would be
+/// counted once per dependent.
+#[test]
+fn checking_a_saved_plan_classifies_each_step_once_whatever_the_dependents() {
+    let declared = Schema::default();
+    let ids = IdsFile::default();
+    let sources = Sources {
+        before: crate::Side {
+            schema: &declared,
+            ids: &ids,
+        },
+        after: &ids,
+    };
+    let drop_view = |name: String| {
+        PlannedChange::new(Change::Module(ModuleChange::DropModule {
+            id: name.parse().unwrap(),
+            kind: ModuleKind::View,
+        }))
+    };
+    let mut changes = ChangeSet {
+        changes: (0..32).map(|i| drop_view(format!("app.root{i}"))).collect(),
+    };
+    let found = BTreeMap::from([(
+        "app.root0".parse::<ModuleId>().unwrap(),
+        (0..32)
+            .map(|i| Dependent {
+                described: format!("view app.dependent{i}"),
+                holds: Holds::Module(format!("app.dependent{i}").parse().unwrap()),
+            })
+            .collect(),
+    )]);
+    // Negative, second pass: a dependent the plan removes first is accounted
+    // for, and the one more step is one more classification.
+    for removed in [false, true] {
+        if removed {
+            changes
+                .changes
+                .insert(0, drop_view("app.dependent0".into()));
+        }
+        let view = sources.project(&changes.changes).unwrap();
+        let (refused, classified) = crate::resolver::measured(|| {
+            unaccounted(&changes, &found, &Partitions::default(), &view)
+        });
+        assert_eq!(refused.len(), if removed { 31 } else { 32 });
+        assert_eq!(
+            refused
+                .iter()
+                .any(|r| r.starts_with("view app.dependent0 ")),
+            !removed
+        );
+        assert_eq!(classified, changes.changes.len(), "32 dependents");
+    }
+}
+
 #[test]
 fn stored_columns_are_carried_only_when_someone_read_them() {
     use pbps_model::operation::{MembershipCatalog, StoredColumn};
@@ -1140,4 +1196,20 @@ fn a_woven_holder_step_states_how_the_plan_changes_its_module() {
             "constraint ck on table app.t depends on `app.f`, which this plan rebuilds",
         ],
     );
+}
+
+#[test]
+fn a_raw_qualified_row_type_matches_its_new_table_name() {
+    let part = "a\nb\\c\u{200b}";
+    let name = pbps_model::TableName::new("app", part);
+    let mut table = pbps_model::Table::default();
+    table.columns.insert(
+        "value".into(),
+        pbps_model::Column::new(pbps_model::ColumnType::simple(format!("app.{part}"))),
+    );
+    let dialect = pbps_dialect::MinimalDialect;
+    assert!(super::names_new_table(&table, &name, &dialect));
+    // A literal escape is a different type name from the raw character.
+    table.columns["value"].ty = pbps_model::ColumnType::simple(r"app.a\nb\c\u{200b}");
+    assert!(!super::names_new_table(&table, &name, &dialect));
 }

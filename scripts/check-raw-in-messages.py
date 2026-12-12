@@ -328,11 +328,11 @@ ALLOWED = {
     ),
     "crates/pbps-cli/src/dependents.rs": (
         6,
-        "Frozen test ordering labels preserve raw role and local-name identities.",
+        "Test ordering labels preserve raw role and local-name identities.",
     ),
-    "crates/pbps-cli/src/dependents/split_oracle.rs": (
+    "crates/pbps-cli/src/dependents/split_tests.rs": (
         1,
-        "builds raw index-name suffix keys in the frozen split fixture; identity remains raw",
+        "builds raw index-name suffix keys in the split fixture; identity remains raw",
     ),
     "crates/pbps-cli/src/dependents/schedule.rs": (
         1,

@@ -1,121 +1,10 @@
 #![cfg(test)]
-//! Frozen dd84f894 parent-default restoration, before S7 PR3 (DEC-1959.4).
+//! A partition's own default is set again after its parent's (DEC-1959.4).
 use super::*;
 use pbps_model::ColumnChange;
 use pbps_model::PartitionChange;
 use pbps_model::RoleChange;
 use pbps_model::TableChange;
-
-#[allow(clippy::wildcard_enum_match_arm)]
-pub(super) fn after_their_parents_defaults(
-    cs: &mut ChangeSet,
-    declared: &Schema,
-    ids: &[&IdsFile],
-    dialect: &dyn crate::certified_fixture::FixtureEmission,
-) -> Result<usize, String> {
-    let mut added = 0;
-    let mut i = 0;
-    while i < cs.changes.len() {
-        let Change::Column(ColumnChange::AlterColumnDefault {
-            column,
-            to: Some(_),
-            ..
-        }) = &cs.changes[i].change
-        else {
-            i += 1;
-            continue;
-        };
-        let column = column.clone();
-        let own: Vec<(TableName, String)> = declared
-            .tables
-            .iter()
-            .filter_map(|(name, t)| {
-                let of = t
-                    .partition_of
-                    .as_ref()
-                    .filter(|of| of.parent == column.table)?;
-                let default = of.columns.get(&column.name)?.default.clone()?;
-                Some((name.clone(), default))
-            })
-            .collect();
-        for (partition, default) in own {
-            let sets = |c: &Change| {
-                matches!(c, Change::Partition(PartitionChange::SetPartitionDefault { table, column: c, to: Some(_), .. })
-                    if *table == partition && *c == column.name)
-            };
-            let later = cs.changes[i + 1..].iter().any(|p| {
-                sets(&p.change)
-                    || matches!(&p.change, Change::Table(TableChange::CreateTable { name, .. }) if *name == partition)
-            });
-            if later {
-                continue;
-            }
-            if let Some(k) = (0..i).rev().find(|&k| sets(&cs.changes[k].change)) {
-                let moved = cs.changes.remove(k);
-                i -= 1;
-                cs.changes.insert(i + 1, moved);
-            } else {
-                let uid = ids
-                    .iter()
-                    .find_map(|ids| ids.table_uid(&partition))
-                    .cloned()
-                    .ok_or_else(|| {
-                        format!(
-                            "no identity names the partition `{partition}`",
-                            partition = partition.shown()
-                        )
-                    })?;
-                let fallback = parent_default(declared, &partition, column.name.raw());
-                cs.changes.insert(
-                    i + 1,
-                    planned(
-                        Change::Partition(PartitionChange::SetPartitionDefault {
-                            uid,
-                            table: partition,
-                            parent: column.table.clone(),
-                            column: column.name.clone(),
-                            from: None,
-                            to: Some(default),
-                            fallback,
-                        }),
-                        dialect,
-                    ),
-                );
-                added += 1;
-            }
-        }
-        i += 1;
-    }
-    Ok(added)
-}
-
-pub(super) fn same_plan(
-    actual: &ChangeSet,
-    expected: &ChangeSet,
-    dialect: &dyn crate::certified_fixture::FixtureEmission,
-) {
-    let mut comparable = actual.clone();
-    for (now, old) in comparable.changes.iter_mut().zip(&expected.changes) {
-        if let Some(origin) = &now.provenance
-            && origin.rule == "partition-parent-defaults"
-            && old.provenance.as_ref() != Some(origin)
-        {
-            assert_eq!(origin.role, pbps_model::AddedRole::Restoration);
-            assert!(old.provenance.is_none(), "an existing origin must survive");
-            let Change::Partition(PartitionChange::SetPartitionDefault { parent, column, .. }) =
-                &now.change
-            else {
-                panic!("only an added partition restoration has this origin");
-            };
-            assert!(actual.changes.iter().any(|p| {
-                matches!(&p.change, Change::Column(ColumnChange::AlterColumnDefault { column: c, to: Some(_), .. })
-                    if c.table == *parent && c.name == *column && p.change.subject() == origin.source)
-            }), "a restoration serves a real parent SET");
-            now.provenance = None;
-        }
-    }
-    super::split_oracle::same_plan(&comparable, expected, dialect);
-}
 
 use pbps_model::{Column, PartitionBound, PartitionColumn, PartitionOf, Table, Uid, UidKind};
 
@@ -252,13 +141,17 @@ fn plan(
     ChangeSet {
         changes: changes
             .into_iter()
-            .map(|change| super::planned(change, dialect))
+            .map(|change| {
+                let mut p = PlannedChange::new(change);
+                p.risks = dialect.change_risks(&p.change);
+                p
+            })
             .collect(),
     }
 }
 
 #[test]
-fn parent_default_restorations_match_old_bytes_for_32_uid_seeds() {
+fn parent_default_restorations_are_added_once_for_32_uid_seeds() {
     for salt in 0..32 {
         let (schema, ids) = fixture(salt);
         for version in [None, Some(160_000), Some(170_000), Some(180_000)] {
@@ -341,7 +234,7 @@ fn parent_default_restorations_match_old_bytes_for_32_uid_seeds() {
                             ),
                             Ok(0)
                         );
-                        super::split_oracle::same_plan(&cs, &once, &pg);
+                        assert_eq!(cs, once);
                     }
                 }
             }
@@ -349,44 +242,42 @@ fn parent_default_restorations_match_old_bytes_for_32_uid_seeds() {
     }
 }
 
+/// Two partitions' own defaults the parent's SET overwrites both follow it,
+/// in their base order: nothing orders two partitions' defaults against each
+/// other, and the order keeps no compatibility chain to reverse them (#3406).
+/// One restoration sinks from before the parent and one is added after it.
 #[test]
-fn restoration_compatibility_is_an_explicit_constraint_consumed_by_settle() {
+// Every change but a restoration is shown by its subject.
+#[allow(clippy::wildcard_enum_match_arm)]
+fn sibling_restorations_follow_the_parent_in_their_base_order() {
     let (schema, ids) = fixture(0);
     let pg = pbps_pg::Postgres::new();
-    let cs = plan(
-        vec![
-            restore(&ids, 0),
-            restore(&ids, 1),
-            parent(&ids, "v", Some("app.f(1)")),
-        ],
-        &pg,
-    );
-    let rule = pbps_diff::order::parent_defaults::ParentDefaults {
-        initial: &cs.changes,
-        declared: &schema,
-        ids: &[&ids],
-        dialect: &pg,
+    let partitions = |cs: &ChangeSet| -> Vec<String> {
+        cs.changes
+            .iter()
+            .map(|p| match &p.change {
+                Change::Partition(PartitionChange::SetPartitionDefault { table, .. }) => {
+                    table.raw().to_string()
+                }
+                other => other.subject(),
+            })
+            .collect()
     };
-    let edges = rule.order(&cs.changes).unwrap();
-    let mut schedule = Schedule::new(cs.changes.len());
-    for edge in edges {
-        let (expand::Step::Plan(before), expand::Step::Plan(after)) = (edge.before, edge.after)
-        else {
-            panic!("final constraints name existing steps");
-        };
-        schedule.edge(before, after, edge.source, edge.reason);
+    for (given, added) in [
+        (vec![restore(&ids, 0), restore(&ids, 1)], 0),
+        (vec![restore(&ids, 0)], 1),
+    ] {
+        let mut changes = given;
+        changes.push(parent(&ids, "v", Some("app.f(1)")));
+        let mut cs = plan(changes, &pg);
+        assert_eq!(
+            super::test_adapters::after_their_parents_defaults(&mut cs, &schema, &[&ids], &pg),
+            Ok(added)
+        );
+        let order = partitions(&cs);
+        assert_eq!(order[1..], ["app.pa", "arch.pb"], "{order:?}");
+        assert!(order[0] != "app.pa" && order[0] != "arch.pb", "{order:?}");
     }
-    assert!(schedule.constraints().iter().any(|e| e.before == 1
-        && e.after == 0
-        && e.source == Source::Lexical
-        && e.reason == OrderReason::Restoration));
-    assert_eq!(
-        schedule
-            .settle(pbps_diff::order::propose(cs))
-            .unwrap()
-            .sequence,
-        [2, 1, 0]
-    );
 }
 
 #[test]
@@ -409,7 +300,7 @@ fn parent_default_negatives_add_nothing_and_missing_identity_is_refused_by_name(
             super::test_adapters::after_their_parents_defaults(&mut cs, &schema, &[&ids], &pg),
             Ok(0)
         );
-        super::split_oracle::same_plan(&cs, &original, &pg);
+        assert_eq!(cs, original);
     }
     for inherited in [false, true] {
         let mut declarations = schema.clone();
@@ -441,7 +332,7 @@ fn parent_default_negatives_add_nothing_and_missing_identity_is_refused_by_name(
             ),
             Ok(0)
         );
-        super::split_oracle::same_plan(&cs, &original, &pg);
+        assert_eq!(cs, original);
     }
     let mut no_identity = ids.clone();
     no_identity.tables.retain(|_, name| name != &partition(0));

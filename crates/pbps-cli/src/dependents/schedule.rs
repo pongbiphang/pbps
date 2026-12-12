@@ -11,14 +11,10 @@
 //!
 //! This module adapts CLI facts to `pbps_diff::order::deployment::schedule`,
 //! which owns the pure passes and completed-plan authority (DEC-1959.5).
-//! The former CLI implementation remains only as a frozen test oracle.
 //!
 //! This changes which call sites order a plan, not how a plan is ordered: the
 //! passes run in `plan --db`'s order, and a caller that supplies the same
 //! facts gets the order it always got.
-
-#[cfg(test)]
-use crate::certified_fixture::FixtureEmission as _;
 
 use pbps_diff::order::PlanningPlan;
 use std::collections::BTreeMap;
@@ -29,27 +25,11 @@ use std::fmt;
 #[cfg(test)]
 use pbps_dialect::Dialect;
 #[cfg(test)]
-use pbps_model::ConstraintChange;
-#[cfg(test)]
-use pbps_model::ModuleChange;
-#[cfg(test)]
-use pbps_model::PartitionChange;
-#[cfg(test)]
-use pbps_model::RoleChange;
-#[cfg(test)]
-use pbps_model::TableChange;
-#[cfg(test)]
 use pbps_model::{Change, ChangeSet};
 use pbps_model::{ModuleDeps, ModuleId, Schema};
 use pbps_pg::modules::Dependent;
 
 use super::Sources;
-#[cfg(test)]
-use super::{
-    after_the_rebuilds, after_the_rows_that_leave, after_their_parents_defaults,
-    before_its_partitions_indexes, dropped_modules, released, settle_public_execution,
-    split_moving_defaults, split_new_tables, standing_partitions, take_public_execution, weave,
-};
 
 /// What the declarations and the baseline say. None of it needs a database, so
 /// every caller has it, the offline preview included.
@@ -150,46 +130,9 @@ impl<'a> Facts<'a> {
     }
 }
 
-#[cfg(test)]
-use pbps_diff::order::deployment::schedule::Skipped;
-
-/// The plan in its final order, and what it took to get there.
-#[cfg(test)]
-#[derive(Debug)]
-struct OracleScheduled {
-    pub changes: PlanningPlan,
-    /// Changes the passes added: a dependent put back around a module, a
-    /// partition's own default set again.
-    pub added: usize,
-    /// Parts split out of a table the plan creates.
-    pub split: usize,
-    /// Additions moved after the function they call.
-    pub moved: usize,
-    /// Passes that needed a fact the caller did not have.
-    pub skipped: Vec<Skipped>,
-}
-
 /// Why no order performs the plan, or why it could not be formed.
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub(crate) struct Refusal(String);
-
-impl Refusal {
-    /// A refusal of the PostgreSQL module passes, worded as `plan --db` always
-    /// worded it.
-    #[cfg(test)]
-    fn module_passes(why: impl fmt::Display) -> Self {
-        Self(format!("module_dependents (PostgreSQL): {why}"))
-    }
-
-    #[cfg(test)]
-    fn module_passes_for(dialect: &dyn Dialect, why: impl fmt::Display) -> Self {
-        if dialect.name() == "sqlite" {
-            Self(format!("module_dependents (SQLite): {why}"))
-        } else {
-            Self::module_passes(why)
-        }
-    }
-}
 
 impl fmt::Display for Refusal {
     fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
@@ -228,45 +171,8 @@ pub(crate) fn schedule<S: pbps_diff::order::RouteState<D>, D: crate::emission::E
         annotations: declared.annotations,
     };
     let read = facts.owned();
-    // The frozen oracle predates captured bindings and orders by the lexical
-    // guess alone, so it is compared only where no capture applies.
-    #[cfg(test)]
-    let expected = (!cs.has_captured()).then(|| {
-        oracle_schedule(
-            pbps_diff::order::propose(cs.changes().clone()),
-            declared,
-            facts,
-            dialect,
-        )
-    });
-    let actual = owned::schedule::schedule(cs, &declarations, &read, dialect)
-        .map_err(|why| Refusal(why.to_string()));
-    #[cfg(test)]
-    match (&actual, expected.as_ref()) {
-        (_, None) => {}
-        (Ok(actual), Some(Ok(expected))) => {
-            assert_eq!(actual.changes.changes(), expected.changes.changes());
-            assert_eq!(
-                (actual.added, actual.split, actual.moved),
-                (expected.added, expected.split, expected.moved)
-            );
-            assert_eq!(
-                actual
-                    .skipped
-                    .iter()
-                    .map(ToString::to_string)
-                    .collect::<Vec<_>>(),
-                expected
-                    .skipped
-                    .iter()
-                    .map(ToString::to_string)
-                    .collect::<Vec<_>>()
-            );
-        }
-        (Err(actual), Some(Err(expected))) => assert_eq!(actual, expected),
-        _ => panic!("canonical route and frozen schedule disagree: {actual:?} / {expected:?}"),
-    }
-    actual
+    owned::schedule::schedule(cs, &declarations, &read, dialect)
+        .map_err(|why| Refusal(why.to_string()))
 }
 
 #[cfg(test)]
@@ -286,362 +192,15 @@ pub(crate) fn schedule_fixture<S: pbps_diff::order::RouteState<dyn Dialect>>(
         annotations: declared.annotations,
     };
     let read = facts.owned();
-    #[cfg(test)]
-    let expected = oracle_schedule(
-        pbps_diff::order::propose(cs.changes().clone()),
-        declared,
-        facts,
-        dialect,
-    );
-    let actual = owned::schedule::schedule_semantic(cs, &declarations, &read, dialect)
-        .map_err(|why| Refusal(why.to_string()));
-    #[cfg(test)]
-    match (&actual, &expected) {
-        (Ok(actual), Ok(expected)) => {
-            assert_eq!(actual.changes.changes(), expected.changes.changes());
-            assert_eq!(
-                (actual.added, actual.split, actual.moved),
-                (expected.added, expected.split, expected.moved)
-            );
-            assert_eq!(
-                actual
-                    .skipped
-                    .iter()
-                    .map(ToString::to_string)
-                    .collect::<Vec<_>>(),
-                expected
-                    .skipped
-                    .iter()
-                    .map(ToString::to_string)
-                    .collect::<Vec<_>>()
-            );
-        }
-        (Err(actual), Err(expected)) => assert_eq!(actual, expected),
-        _ => panic!("canonical route and frozen schedule disagree: {actual:?} / {expected:?}"),
-    }
-    actual
+    owned::schedule::schedule_semantic(cs, &declarations, &read, dialect)
+        .map_err(|why| Refusal(why.to_string()))
 }
-
-#[cfg(test)]
-fn oracle_schedule(
-    mut cs: PlanningPlan,
-    declared: &Declarations<'_>,
-    facts: &Facts<'_>,
-    dialect: &dyn crate::certified_fixture::FixtureEmission,
-) -> Result<OracleScheduled, Refusal> {
-    let (mut added, mut split, mut moved) = (0, 0, 0);
-    let mut skipped = Vec::new();
-    // The route of an engine whose module edit is a drop and a create: the
-    // passes below place each rebuilt module among what holds it. An engine
-    // that edits a module in place takes the other branch.
-    if dialect.rebuilds_modules() {
-        // Out of the way of the reordering passes, and back beside each
-        // routine's final `CREATE` once they are done (#687).
-        let decisions = take_public_execution(&mut cs);
-        match facts.module_dependents {
-            Some(found) => {
-                added += weave(&mut cs, found, declared.schema, declared.sources, dialect)
-                    .map_err(Refusal::module_passes)?;
-            }
-            // Nothing to weave without a module drop; with one, its
-            // dependents are the catalog's to name.
-            None if !dropped_modules(&cs).is_empty() => skipped.push(Skipped::Weave),
-            None => {}
-        }
-        let ids = [declared.sources.after, declared.sources.before.ids];
-        split += split_new_tables(&mut cs, &ids, &declared.module_deps(), dialect)
-            .map_err(Refusal::module_passes)?;
-        let releases = match facts.module_dependents {
-            Some(found) => {
-                let partitions = standing_partitions(declared.schema, &cs);
-                let view = declared.sources.project(&cs.changes).map_err(Refusal)?;
-                released(&cs, found, &partitions, &view)
-            }
-            // `weave` did not run, so no module drop was placed after the
-            // change that releases a column: none is released.
-            None => BTreeSet::new(),
-        };
-        // A create that moves rows out of a DEFAULT is not held with the rest
-        // (#1763 review).
-        split_moving_defaults(&mut cs, declared.schema, dialect);
-        let mut handovers = pbps_diff::order::Schedule::new(cs.changes.len());
-        if declared
-            .sources
-            .before
-            .schema
-            .modules
-            .values()
-            .any(|m| dialect.declares_a_constraint(m))
-        {
-            let slots = pbps_diff::order::slots::handovers(
-                &cs.changes,
-                declared.sources.before,
-                pbps_diff::Side {
-                    schema: declared.schema,
-                    ids: declared.sources.after,
-                },
-                dialect,
-                &Default::default(),
-            )
-            .map_err(Refusal)?;
-            // Only the new constraint-trigger handovers join this existing
-            // settle. Every other slot keeps its current ordering route;
-            // without a handover the old pass is byte-identical (DEC-2100.1).
-            for edge in slots.constraints() {
-                if matches!(
-                    &cs.changes[edge.before].change,
-                    Change::Module(ModuleChange::AlterModule {
-                        id: ModuleId::Trigger { .. },
-                        ..
-                    }) | Change::Module(ModuleChange::DropModule {
-                        id: ModuleId::Trigger { .. },
-                        ..
-                    })
-                ) && matches!(
-                    &cs.changes[edge.after].change,
-                    Change::Constraint(ConstraintChange::AddCheck { .. })
-                        | Change::Constraint(ConstraintChange::AddForeignKey { .. })
-                        | Change::Constraint(ConstraintChange::AddUnique { .. })
-                        | Change::Constraint(ConstraintChange::SetPrimaryKey { to: Some(_), .. })
-                        | Change::Table(TableChange::CreateTable { .. })
-                        | Change::Partition(PartitionChange::AttachPartition { .. })
-                ) {
-                    handovers.edge(edge.before, edge.after, edge.source, edge.reason);
-                }
-            }
-            keep_handover_dependents(&cs, declared, dialect, &mut handovers)?;
-        }
-        moved += after_the_rebuilds(
-            &mut cs,
-            &releases,
-            &declared.module_deps(),
-            declared.schema,
-            handovers,
-            dialect,
-        )
-        .map_err(Refusal::module_passes)?;
-        // A partition's own default after its parent's, wherever the passes
-        // above left that (#1588).
-        added += after_their_parents_defaults(&mut cs, declared.schema, &ids, dialect)
-            .map_err(Refusal::module_passes)?;
-        // And a parent's new index ahead of the partition indexes it could
-        // take (#1745 review).
-        before_its_partitions_indexes(&mut cs, declared.schema, dialect)
-            .map_err(Refusal::module_passes)?;
-        // And a partition's drop after the rows that stop referencing it
-        // (#1553).
-        after_the_rows_that_leave(&mut cs, declared.schema).map_err(Refusal::module_passes)?;
-        settle_public_execution(&mut cs, decisions);
-    } else if let Some(found) = facts.module_dependents {
-        // Explicit SQL Server routine drops and SQLite view edits/drops weave
-        // their catalog dependents through the shared pass.
-        added += weave(&mut cs, found, declared.schema, declared.sources, dialect)
-            .map_err(|why| Refusal::module_passes_for(dialect, why))?;
-    }
-    // The differ sorted the role drops before it could know who holds whom;
-    // once the members are in, a role holding another dropped role goes
-    // first, or its `DROP MEMBER` names a principal already gone (DECISIONS
-    // 127, 139). This pass moves only the drops, among their own places, so
-    // it commutes with the rest.
-    if cs
-        .changes
-        .iter()
-        .any(|p| matches!(p.change, Change::Role(RoleChange::DropRole { .. })))
-    {
-        match facts.role_members {
-            Some(members) => {
-                pbps_diff::order::writebacks::role_members(&mut cs, members);
-                cs = pbps_diff::order::role_drops(cs).map_err(Refusal)?;
-            }
-            None => skipped.push(Skipped::RoleDrops),
-        }
-    }
-    cs = pbps_diff::order::before_rewrites(
-        cs,
-        declared.sources.before,
-        pbps_diff::Side {
-            schema: declared.schema,
-            ids: declared.sources.after,
-        },
-        dialect,
-        &declared.module_deps(),
-        facts.membership_catalog,
-    )
-    .map_err(Refusal)?;
-    let edges = pbps_diff::order::row_security::edges(cs.changes.iter().map(|p| &p.change));
-    let releases = if dialect.manages_row_security() {
-        match facts.policy_dependents {
-            Some(found) => crate::row_security::policy_releases(&cs, declared.sources.after, found)
-                .map_err(Refusal::module_passes)?,
-            None => {
-                if cs
-                    .changes
-                    .iter()
-                    .any(|p| crate::row_security::policy_target_uid(&p.change).is_some())
-                {
-                    skipped.push(Skipped::PolicyDependents);
-                }
-                Vec::new()
-            }
-        }
-    } else {
-        Vec::new()
-    };
-    if !edges.is_empty() || !releases.is_empty() {
-        #[cfg(test)]
-        let old = rls_oracle::settle(cs.changes().clone(), declared, facts, dialect);
-        let done = (|| {
-            let schedule = if releases.is_empty() {
-                pbps_diff::order::Schedule::new(cs.changes.len())
-            } else {
-                // Preserve the existing combined graph and its refusal priority.
-                policy_release_schedule(&cs, declared, facts, dialect)?
-            };
-            pbps_diff::order::row_security::settle(cs.clone(), schedule, &releases).map_err(Refusal)
-        })();
-        #[cfg(test)]
-        rls_oracle::same(&done, &old, dialect);
-        cs = done?;
-    }
-    // The complete typed plan proves which additions finish a newly
-    // generated table, even if an older lowering added them separately.
-    pbps_diff::order::writebacks::creation_risks(&mut cs, declared.sources.after, dialect);
-    // The verifier runs on the order this entry point settles, in tests and
-    // debug builds (#1954, DEC-1954.6). On a connected SQL Server plan the
-    // computed-column pass still follows, so that pair is recorded and not
-    // failed here; `deploy` checks the order that runs.
-    // Debug assertions alone, not `cfg(test)`: `pbps-diff` is compiled
-    // without its own `cfg(test)` here, so a release test build has no
-    // observer to call.
-    #[cfg(debug_assertions)]
-    pbps_diff::order::shadow::observe_scheduled(
-        declared.sources.before,
-        pbps_diff::Side {
-            schema: declared.schema,
-            ids: declared.sources.after,
-        },
-        dialect,
-        &declared.module_deps(),
-        &cs,
-        pbps_diff::order::shadow::Stage::Differ,
-        None,
-        &Default::default(),
-    )
-    .map_err(|e| Refusal(e.to_string()))?;
-    Ok(OracleScheduled {
-        changes: cs,
-        added,
-        split,
-        moved,
-        skipped,
-    })
-}
-
-/// A sinking claimer must take its dependents with it. Read those edges from
-/// the effects rather than listing FK/key pairs: the same requirement can
-/// belong to another operation, or itself have readers (DEC-2100.3).
-#[cfg(test)]
-fn keep_handover_dependents(
-    cs: &ChangeSet,
-    declared: &Declarations<'_>,
-    dialect: &dyn crate::certified_fixture::FixtureEmission,
-    handovers: &mut pbps_diff::order::Schedule,
-) -> Result<(), Refusal> {
-    use pbps_diff::order::{Schedule, edges, shadow};
-    use pbps_model::operation::{ModuleEdits, Operations, PlanOwners, Snapshot};
-
-    let mut pending: BTreeSet<_> = handovers
-        .constraints()
-        .iter()
-        .filter(|edge| edge.after < edge.before)
-        .map(|edge| edge.after)
-        .collect();
-    if pending.is_empty() {
-        return Ok(());
-    }
-    let operations = Operations::of_plan(&cs.changes, ModuleEdits::Rebuilt);
-    let names = pbps_model::plan_names::PlanNames::of(&cs.changes, declared.sources.after)
-        .map_err(|error| Refusal(error.to_string()))?;
-    let owners = PlanOwners::new(names, declared.sources.before.ids, declared.sources.after);
-    let before = Snapshot {
-        schema: declared.sources.before.schema,
-        ids: declared.sources.before.ids,
-    };
-    let after = Snapshot {
-        schema: declared.schema,
-        ids: declared.sources.after,
-    };
-    let effects = shadow::analyse_with_catalog(&operations, &owners, before, after, dialect, None)
-        .map_err(|e| Refusal(e.to_string()))?;
-    let step_effects = effects
-        .effects()
-        .map_err(|unread| Refusal(unread.error.to_string()))?;
-    let graph = edges::graph(
-        operations.as_slice(),
-        step_effects,
-        &edges::Baseline::of(before, &owners).map_err(|e| Refusal(e.to_string()))?,
-        &declared.module_deps(),
-        edges::Checks::ALL,
-    );
-    let dependencies = Schedule::of_graph(&graph, operations.as_slice());
-    let mut seen = BTreeSet::new();
-    while let Some(before) = pending.pop_first() {
-        if !seen.insert(before) {
-            continue;
-        }
-        for edge in dependencies
-            .constraints()
-            .iter()
-            .filter(|e| e.before == before)
-        {
-            handovers.edge(edge.before, edge.after, edge.source, edge.reason);
-            pending.insert(edge.after);
-        }
-    }
-    Ok(())
-}
-
-#[cfg(test)]
-#[path = "../../../pbps-diff/tests/support/role_order.rs"]
-mod role_order_oracle;
-
-/// Existing structural constraints remain true when catalog policy releases
-/// require a different teardown order. This graph is used only for that case.
-#[cfg(test)]
-fn policy_release_schedule(
-    cs: &PlanningPlan,
-    declared: &Declarations<'_>,
-    facts: &Facts<'_>,
-    dialect: &dyn crate::certified_fixture::FixtureEmission,
-) -> Result<pbps_diff::order::Schedule, Refusal> {
-    let mut schedule = pbps_diff::order::row_security::release_schedule(
-        cs,
-        declared.sources.before,
-        pbps_diff::Side {
-            schema: declared.schema,
-            ids: declared.sources.after,
-        },
-        &declared.module_deps(),
-        dialect,
-    )
-    .map_err(Refusal)?;
-    if let Some(found) = facts.module_dependents {
-        let edges = super::module_order(cs, found, declared.schema, declared.sources, dialect)
-            .map_err(Refusal::module_passes)?;
-        pbps_diff::order::row_security::module_constraints(&mut schedule, edges)
-            .map_err(Refusal)?;
-    }
-    Ok(schedule)
-}
-
-#[cfg(test)]
-#[path = "rls_oracle.rs"]
-mod rls_oracle;
 
 #[cfg(test)]
 mod tests {
     use super::schedule_fixture as schedule;
     use super::*;
+    use pbps_diff::order::deployment::schedule::Skipped;
     use pbps_model::ColumnChange;
     use pbps_model::ConstraintChange;
     use pbps_model::GrantChange;
@@ -1425,10 +984,15 @@ mod tests {
     /// plan and not how a plan is ordered.
     mod before_the_schedule {
         use super::*;
-        use crate::dependents::{
-            after_their_parents_defaults, before_its_partitions_indexes, settle_public_execution,
-            split_moving_defaults, split_new_tables, take_public_execution,
+        use pbps_diff::order::deployment::{
+            after_their_parents_defaults, before_its_partitions_indexes, split_new_tables,
         };
+        use pbps_diff::order::{settle_public_execution, take_public_execution};
+
+        fn split_moving_defaults(cs: &mut PlanningPlan, schema: &Schema, dialect: &dyn Dialect) {
+            let functions = crate::dependents::test_adapters::function_creates(cs.changes());
+            pbps_diff::order::split_moving_defaults(cs, schema, dialect, &functions);
+        }
 
         fn after_the_rebuilds(
             cs: &mut PlanningPlan,
@@ -1438,7 +1002,9 @@ mod tests {
             dialect: &dyn crate::certified_fixture::FixtureEmission,
         ) -> Result<usize, String> {
             let order = pbps_diff::order::Schedule::new(cs.changes.len());
-            crate::dependents::after_the_rebuilds(cs, released, deps, schema, order, dialect)
+            pbps_diff::order::deployment::after_the_rebuilds(
+                cs, released, deps, schema, order, dialect,
+            )
         }
 
         pub(super) fn bootstrap(mut cs: PlanningPlan, schema: &Schema, ids: &IdsFile) -> ChangeSet {
@@ -1654,33 +1220,6 @@ mod tests {
             &p.change,
             Change::Role(RoleChange::DropRole { name, members, .. }) if name.raw() == "holder" && members == &[pbps_model::RoleName::from("member")]
         )));
-        let mut expected = plan();
-        for p in &mut expected.changes {
-            if let Change::Role(RoleChange::DropRole {
-                name, members: of, ..
-            }) = &mut p.change
-            {
-                *of = members.get(name).cloned().unwrap_or_default();
-            }
-        }
-        super::role_order_oracle::legacy_order(&mut expected);
-        assert_eq!(connected.changes, expected);
-        assert_eq!(
-            serde_json::to_vec(&connected.changes.changes()).unwrap(),
-            serde_json::to_vec(&expected).unwrap()
-        );
-        assert_eq!(
-            super::role_order_oracle::checksum(&connected.changes),
-            super::role_order_oracle::checksum(&expected)
-        );
-        let sql = |plan: &ChangeSet| {
-            plan.changes
-                .iter()
-                .flat_map(|p| sql_server.fixture_emit(&p.change, p.strategy).unwrap())
-                .map(|s| s.sql)
-                .collect::<Vec<_>>()
-        };
-        assert_eq!(sql(&connected.changes), sql(&expected));
 
         // Read and empty: a role the read does not name holds nobody.
         let none = RoleMembers::new();
@@ -1719,67 +1258,6 @@ mod tests {
         .unwrap();
         assert_eq!(unread.changes, supplied);
         assert_eq!(unread.skipped, [Skipped::RoleDrops]);
-    }
-
-    #[test]
-    fn role_drop_scripts_and_checksums_match_the_legacy_sort_for_interleaved_branches() {
-        for salt in 0..32 {
-            let drop = |name: &str, members: &[&str]| {
-                PlannedChange::new(Change::Role(RoleChange::DropRole {
-                    uid: Uid::derived(UidKind::Role, name, salt),
-                    name: name.into(),
-                    members: members.iter().map(|m| (*m).into()).collect(),
-                }))
-            };
-            let other = |name: &str| {
-                PlannedChange::new(Change::Table(TableChange::DropTable {
-                    uid: Uid::derived(UidKind::Table, name, salt),
-                    name: TableName::new("dbo", name),
-                    detach_from: None,
-                }))
-            };
-            for reverse in [false, true] {
-                let mut input = ChangeSet {
-                    changes: vec![
-                        drop("leaf", &["some_user"]),
-                        other("first_table"),
-                        drop("branch", &["leaf"]),
-                        drop("other_root", &[]),
-                        other("second_table"),
-                        drop("root", &["branch"]),
-                    ],
-                };
-                if reverse {
-                    input.changes.reverse();
-                }
-                let mut expected = input.clone();
-                super::role_order_oracle::legacy_order(&mut expected);
-                let actual =
-                    pbps_diff::order::role_drops(pbps_diff::order::propose(input)).unwrap();
-                assert_eq!(actual, expected);
-                assert_eq!(
-                    serde_json::to_vec(&actual.changes()).unwrap(),
-                    serde_json::to_vec(&expected).unwrap()
-                );
-                assert_eq!(
-                    super::role_order_oracle::checksum(&actual),
-                    super::role_order_oracle::checksum(&expected)
-                );
-                let sql = |changes: &ChangeSet| {
-                    changes
-                        .changes
-                        .iter()
-                        .flat_map(|p| {
-                            pbps_mssql::Mssql
-                                .fixture_emit(&p.change, p.strategy)
-                                .unwrap()
-                        })
-                        .map(|s| s.sql)
-                        .collect::<Vec<_>>()
-                };
-                assert_eq!(sql(&actual), sql(&expected));
-            }
-        }
     }
 
     /// The passes that reorder a PostgreSQL plan are not SQL Server's: a plan

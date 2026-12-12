@@ -5322,16 +5322,94 @@ mod tests {
         assert!(pbps_dialect::check_index_names(&s, &pg).is_empty());
     }
 
+    /// A plan with nothing to do renders as an empty script: no `SET` of the
+    /// session pins is written around zero statements, since running such a
+    /// script by hand would change the session and do nothing else. The empty
+    /// plan comes through the production differ, schedule and lowering, and
+    /// the script through the export renderer.
     #[test]
     fn an_empty_postgres_script_does_not_change_session_settings() {
-        assert!(
-            script_oracle::render(
-                &[],
-                &super::Postgres::new(),
-                &pbps_model::SessionZone::utc()
-            )
-            .is_empty()
+        use pbps_diff::order::PlanView;
+        use pbps_diff::order::deployment::{
+            Sources,
+            schedule::{Declarations, Facts, schedule},
+        };
+        use pbps_model::{IdsFile, PlanMode, Schema};
+
+        let pg = super::Postgres::new();
+        let (schema, ids) = (Schema::default(), IdsFile::default());
+        let side = pbps_diff::Side {
+            schema: &schema,
+            ids: &ids,
+        };
+        let diff = pbps_diff::diff(side, side, &pg, &Default::default()).unwrap();
+        let declarations = Declarations {
+            schema: &schema,
+            sources: Sources {
+                before: side,
+                after: &ids,
+            },
+            annotations: &Default::default(),
+        };
+        let canonical = schedule(diff, &declarations, &Facts::default(), &pg)
+            .unwrap()
+            .changes;
+        let zone = pbps_model::SessionZone::utc();
+        for mode in [PlanMode::Transactional, PlanMode::Staged] {
+            let ordered =
+                pbps_diff::order::finish::finish_fixture(canonical.clone()).ordered(mode, &pg);
+            let lowered =
+                pbps_dialect::lower::lower_all(&ordered as &dyn PlanView<super::Postgres>, &pg)
+                    .unwrap();
+            assert!(lowered.statements().is_empty());
+            let script = pbps_dialect::render_script(&lowered, &pg, &zone).unwrap();
+            assert_eq!(script, "", "{mode:?}");
+        }
+        // Negative: one table to create is enough for the pins to be written.
+        let pins = pbps_dialect::Dialect::session_pins(&pg, &zone).expect("this dialect pins");
+        let mut after = Schema::default();
+        let name = pbps_model::TableName::new("app", "thing");
+        let mut table = pbps_model::Table::default();
+        table.columns.insert(
+            "n".into(),
+            pbps_model::Column::new("integer".parse().unwrap()),
         );
+        after.tables.insert(name.clone(), table);
+        let mut after_ids = IdsFile::default();
+        after_ids
+            .tables
+            .insert("t_aaaaaa".parse().unwrap(), name.clone());
+        after_ids
+            .columns
+            .insert("c_aaaaaa".parse().unwrap(), name.column("n"));
+        let declarations = Declarations {
+            schema: &after,
+            sources: Sources {
+                before: side,
+                after: &after_ids,
+            },
+            annotations: &Default::default(),
+        };
+        let diff = pbps_diff::diff(
+            side,
+            pbps_diff::Side {
+                schema: &after,
+                ids: &after_ids,
+            },
+            &pg,
+            &Default::default(),
+        )
+        .unwrap();
+        let canonical = schedule(diff, &declarations, &Facts::default(), &pg)
+            .unwrap()
+            .changes;
+        let ordered = pbps_diff::order::finish::finish_fixture(canonical)
+            .ordered(PlanMode::Transactional, &pg);
+        let lowered =
+            pbps_dialect::lower::lower_all(&ordered as &dyn PlanView<super::Postgres>, &pg)
+                .unwrap();
+        let script = pbps_dialect::render_script(&lowered, &pg, &zone).unwrap();
+        assert!(script.contains(&pins), "{script}");
     }
 
     /// An `xml` literal is read as `content` wherever a write runs
@@ -8872,15 +8950,6 @@ mod certified_emission_tests {
                     ),
                     (0, 0)
                 );
-                assert_eq!(
-                    pbps_dialect::render_script(&lowered, dialect, &pbps_model::SessionZone::utc())
-                        .unwrap(),
-                    script_oracle::render(
-                        reference.as_ref().unwrap(),
-                        dialect,
-                        &pbps_model::SessionZone::utc()
-                    )
-                );
             }
         }
         assert_eq!(
@@ -8915,12 +8984,6 @@ mod certified_emission_tests {
             before.wire_fingerprint(),
             pbps_diff::order::ArtifactView::checksum(&after)
         );
-        if let (Ok(actual), Ok(expected)) = (&actual, &expected) {
-            assert_eq!(
-                script_oracle::render(actual, dialect, &pbps_model::SessionZone::utc()),
-                script_oracle::render(expected, dialect, &pbps_model::SessionZone::utc())
-            );
-        }
         actual
     }
 
@@ -9116,14 +9179,6 @@ impl Postgres {
             emit::emit(self, change, strategy),
         )
     }
-}
-
-#[cfg(test)]
-mod script_oracle {
-    include!(concat!(
-        env!("CARGO_MANIFEST_DIR"),
-        "/../pbps-dialect/tests/support/script_oracle.rs"
-    ));
 }
 
 #[cfg(test)]

@@ -1,5 +1,8 @@
 #![cfg(test)]
+//! The deployment passes over a fixture's raw change list, each run as the
+//! planner runs it.
 use super::*;
+use pbps_diff::order::deployment;
 use pbps_model::GrantChange;
 
 pub(super) fn weave(
@@ -9,9 +12,23 @@ pub(super) fn weave(
     sources: Sources<'_>,
     dialect: &dyn crate::certified_fixture::FixtureEmission,
 ) -> Result<usize, String> {
-    crate::test_planning(cs, |plan| {
-        super::weave(plan, found, declared, sources, dialect)
-    })
+    let woven = crate::test_planning(cs, |plan| {
+        deployment::weave(plan, found, declared, sources, dialect, &Default::default())
+    });
+    // The `rebuilt` seal (DEC-2563.13) only marks how a step is validated,
+    // and only a check added after the routine it calls may carry it.
+    for p in &cs.changes {
+        if p.strategy.revalidate == pbps_model::Revalidate::Rebuilt {
+            assert!(
+                matches!(
+                    p.change,
+                    Change::Constraint(ConstraintChange::AddCheck { .. })
+                ),
+                "{p:?}"
+            );
+        }
+    }
+    woven
 }
 pub(super) fn split_new_tables(
     cs: &mut ChangeSet,
@@ -19,7 +36,9 @@ pub(super) fn split_new_tables(
     deps: &ModuleDeps,
     dialect: &dyn crate::certified_fixture::FixtureEmission,
 ) -> Result<usize, String> {
-    crate::test_planning(cs, |plan| super::split_new_tables(plan, ids, deps, dialect))
+    crate::test_planning(cs, |plan| {
+        deployment::split_new_tables(plan, ids, deps, dialect)
+    })
 }
 pub(super) fn before_its_partitions_indexes(
     cs: &mut ChangeSet,
@@ -27,14 +46,16 @@ pub(super) fn before_its_partitions_indexes(
     dialect: &dyn crate::certified_fixture::FixtureEmission,
 ) -> Result<(), String> {
     crate::test_planning(cs, |plan| {
-        super::before_its_partitions_indexes(plan, declared, dialect)
+        deployment::before_its_partitions_indexes(plan, declared, dialect)
     })
 }
 pub(super) fn after_the_rows_that_leave(
     cs: &mut ChangeSet,
     declared: &Schema,
 ) -> Result<(), String> {
-    crate::test_planning(cs, |plan| super::after_the_rows_that_leave(plan, declared))
+    crate::test_planning(cs, |plan| {
+        deployment::after_the_rows_that_leave(plan, declared)
+    })
 }
 pub(super) fn after_their_parents_defaults(
     cs: &mut ChangeSet,
@@ -43,7 +64,7 @@ pub(super) fn after_their_parents_defaults(
     dialect: &dyn crate::certified_fixture::FixtureEmission,
 ) -> Result<usize, String> {
     crate::test_planning(cs, |plan| {
-        super::after_their_parents_defaults(plan, declared, ids, dialect)
+        deployment::after_their_parents_defaults(plan, declared, ids, dialect)
     })
 }
 pub(super) fn after_the_rebuilds(
@@ -55,7 +76,7 @@ pub(super) fn after_the_rebuilds(
     dialect: &dyn crate::certified_fixture::FixtureEmission,
 ) -> Result<usize, String> {
     crate::test_planning(cs, |plan| {
-        super::after_the_rebuilds(plan, released, deps, declared, schedule, dialect)
+        deployment::after_the_rebuilds(plan, released, deps, declared, schedule, dialect)
     })
 }
 pub(super) fn split_moving_defaults(
@@ -63,8 +84,9 @@ pub(super) fn split_moving_defaults(
     declared: &Schema,
     dialect: &dyn crate::certified_fixture::FixtureEmission,
 ) {
+    let functions = function_creates(cs);
     crate::test_planning(cs, |plan| {
-        super::split_moving_defaults(plan, declared, dialect)
+        pbps_diff::order::split_moving_defaults(plan, declared, dialect, &functions)
     })
 }
 pub(super) fn after_their_functions(
@@ -73,8 +95,28 @@ pub(super) fn after_their_functions(
     partitions: &Partitions,
 ) -> Result<usize, String> {
     crate::test_planning(cs, |plan| {
-        super::after_their_functions(plan, deps, partitions)
+        deployment::after_their_functions(plan, deps, partitions, &pbps_pg::Postgres::new())
     })
+}
+
+/// Every function the fixture creates or rebuilds, by the bare name a call
+/// spells, with the position of its create: the input the planner computes
+/// for `split_moving_defaults` before it calls it.
+#[allow(clippy::wildcard_enum_match_arm)]
+pub(super) fn function_creates(cs: &ChangeSet) -> Vec<(String, usize)> {
+    cs.changes
+        .iter()
+        .enumerate()
+        .filter_map(|(i, p)| match &p.change {
+            Change::Module(ModuleChange::AlterModule { id, module })
+            | Change::Module(ModuleChange::CreateModule { id, module })
+                if module.kind == ModuleKind::Function =>
+            {
+                id.referenced_name().map(|n| (n.name, i))
+            }
+            _ => None,
+        })
+        .collect()
 }
 
 pub(super) fn take_public_execution(cs: &mut ChangeSet) -> Vec<PlannedChange> {
@@ -90,7 +132,7 @@ pub(super) fn take_public_execution(cs: &mut ChangeSet) -> Vec<PlannedChange> {
         .cloned()
         .collect();
     crate::test_planning(cs, |plan| {
-        super::take_public_execution(plan);
+        pbps_diff::order::take_public_execution(plan);
     });
     observed
 }
@@ -100,7 +142,7 @@ pub(super) fn settle_public_execution(cs: &mut ChangeSet, decisions: Vec<Planned
     let mut input = cs.clone();
     input.changes.extend(decisions);
     let mut plan = pbps_diff::order::propose(input);
-    let decisions = super::take_public_execution(&mut plan);
-    super::settle_public_execution(&mut plan, decisions);
+    let decisions = pbps_diff::order::take_public_execution(&mut plan);
+    pbps_diff::order::settle_public_execution(&mut plan, decisions);
     *cs = plan.changes().clone();
 }

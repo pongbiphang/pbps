@@ -6791,71 +6791,7 @@ pub(crate) fn validate_saved_plan(
     plan: &pbps_model::SavedPlan,
     dialect: &dyn Dialect,
 ) -> anyhow::Result<()> {
-    let result = pbps_diff::order::validate_saved_plan(plan, dialect).map_err(anyhow::Error::from);
-    #[cfg(test)]
-    {
-        let old = oracle_validate_saved_plan(plan, dialect);
-        assert_eq!(
-            result.as_ref().map_err(|e| format!("{e:#}")),
-            old.as_ref().map_err(|e| format!("{e:#}"))
-        );
-    }
-    result
-}
-
-#[cfg(test)]
-fn oracle_validate_saved_plan(
-    plan: &pbps_model::SavedPlan,
-    dialect: &dyn Dialect,
-) -> anyhow::Result<()> {
-    crate::engine::validate_plan_analysis(plan)?;
-    // A matching checksum approves these bytes, not a broader execution mode
-    // than the planner accepts. Count logical changes, since one rename may
-    // emit a schema transfer and a rename (ADR-0003, decision 2) — and the
-    // same count as the planner used, or an artifact the planner wrote would
-    // be refused by the command that reads it back.
-    let logical = logical_changes(&plan.changes);
-    if plan.mode.is_staged() && logical != 1 {
-        bail!(
-            "a staged plan must contain exactly one logical change; this artifact has {logical}.\n\
-             Regenerate it with `pbps plan --db --staged`, isolating the change in its own \
-             revision; use a transactional plan for multiple changes."
-        );
-    }
-    if plan.mode.is_staged() && pbps_diff::order::row_security::requires_transaction(&plan.changes)
-    {
-        bail!(
-            "row-security changes require a transactional plan; --staged is unsupported (DEC-1173.3)"
-        );
-    }
-    plan.ids
-        .validate()
-        .context("the plan's post-apply identity mapping is inconsistent")?;
-    public_execution_decisions_match_their_modules(&plan.changes, dialect)?;
-    crate::row_security::validate(&plan.changes, &plan.ids, dialect)?;
-
-    let risks = pbps_diff::order::generated::risks(&plan.changes, &plan.ids, dialect);
-    for (index, planned) in plan.changes.changes.iter().enumerate() {
-        let expected = &risks[index];
-        if &planned.risks != expected {
-            let names = |risks: &std::collections::BTreeSet<pbps_model::RiskClass>| {
-                risks
-                    .iter()
-                    .map(|risk| risk.as_str())
-                    .collect::<Vec<_>>()
-                    .join(",")
-            };
-            bail!(
-                "change {} in the plan carries inconsistent risks (file: [{}], derived: [{}]).\n\
-                 The artifact was edited or produced by a broken planner; regenerate it with \
-                 `pbps plan --db`.",
-                index + 1,
-                names(&planned.risks),
-                names(expected)
-            );
-        }
-    }
-    Ok(())
+    pbps_diff::order::validate_saved_plan(plan, dialect).map_err(anyhow::Error::from)
 }
 
 /// Validate only new explicit attribution; legacy local fallback stays intact.

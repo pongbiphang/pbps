@@ -15,9 +15,6 @@ use super::Source;
 use super::expand::{Added, Addition, Anchor, Expansion, Order, Rewrite, Step};
 
 pub struct ParentDefaults<'a, D: Dialect + ?Sized> {
-    /// Input to this expansion, so additions are recognized without making
-    /// unsealed diagnostic provenance an input to ordering.
-    pub initial: &'a [PlannedChange],
     pub declared: &'a Schema,
     pub ids: &'a [&'a IdsFile],
     pub dialect: &'a D,
@@ -203,7 +200,6 @@ impl<D: Dialect + ?Sized> Expansion for ParentDefaults<'_, D> {
         }
         let mut edges = Vec::new();
         for (column, at) in parents {
-            let mut restored = Vec::new();
             for (partition, _) in self.own(column) {
                 if created_later(plan, at, &partition) {
                     continue;
@@ -214,28 +210,10 @@ impl<D: Dialect + ?Sized> Expansion for ParentDefaults<'_, D> {
                 else {
                     continue;
                 };
+                // Only the parent's SET orders a restoration: two partitions'
+                // own defaults touch different tables, so Sink keeps them in
+                // their base order, an added one right after the parent.
                 edges.push(order(Step::Plan(at), Step::Plan(own), Source::Effect));
-                // New anchored restorations join the ones sunk from earlier
-                // positions. A later original SET keeps its original place.
-                if own < at
-                    || !self
-                        .initial
-                        .iter()
-                        .any(|p| sets(&p.change, &partition, column))
-                {
-                    restored.push(own);
-                }
-            }
-            // The old insertion after one parent reversed declaration order.
-            // This explicit compatibility chain exists only for identical
-            // bytes, as the same-depth chain does in DEC-1959.1. It is not a
-            // rank, a tie-break or a local permutation of operations.
-            for pair in restored.iter().rev().collect::<Vec<_>>().windows(2) {
-                edges.push(order(
-                    Step::Plan(*pair[0]),
-                    Step::Plan(*pair[1]),
-                    Source::Lexical,
-                ));
             }
         }
         Ok(edges)

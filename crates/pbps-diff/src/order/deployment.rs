@@ -51,17 +51,16 @@ impl Sources<'_> {
     }
 }
 
-// The regression counts actual classifier calls through the dependent walk.
-// A cache constructed but then ignored must not appear to save work.
-#[inline]
-fn part_effects(change: &Change) -> Vec<PartEffect<'_>> {
-    change.part_effects()
-}
-
 // A cache borrows the same immutable slice as the physical-source view.
 // Every splice releases both; the next view projects the new steps (DEC-1981.1).
+//
+// Through the resolver's counted classifier, so a test sees every real call:
+// one per step, whatever the number of dependents looked up in the result.
 fn projected_parts(changes: &[PlannedChange]) -> Vec<Vec<PartEffect<'_>>> {
-    changes.iter().map(|p| part_effects(&p.change)).collect()
+    changes
+        .iter()
+        .map(|p| crate::resolver::part_effects(&p.change))
+        .collect()
 }
 
 fn boundary(changes: &[PlannedChange], i: usize) -> At {
@@ -2444,7 +2443,7 @@ fn expand_new_tables(
 /// inherited constraint (measured on 18.7, DEC-2448.7). The differ's classes
 /// already put a drop ahead of an add; the edge keeps that when a pass before
 /// moved the add. An index has no such edge: its drop is a class-2 change as
-/// the exclusion's is, and the frozen oracle of this pass covers indexes only.
+/// the exclusion's is, and only the differ's class order puts it first.
 pub fn before_its_partitions_indexes(
     cs: &mut PlanningPlan,
     declared: &Schema,
@@ -2865,7 +2864,6 @@ pub fn after_their_parents_defaults(
 ) -> Result<usize, String> {
     let before = cs.changes.len();
     let rule = crate::order::parent_defaults::ParentDefaults {
-        initial: &cs.changes,
         declared,
         ids,
         dialect,
@@ -3321,7 +3319,6 @@ fn function_edges(
         .iter()
         .map(|change| TypedCreation::of(change))
         .collect();
-    let mut previous_free = None;
     for i in 0..n {
         let earlier: Vec<_> = if held.contains(&i) {
             (0..i).collect()
@@ -3345,14 +3342,6 @@ fn function_edges(
                 );
             }
         }
-        if !held.contains(&i) {
-            // Keep the free chain as edges. Keep is a refusal guard, not an
-            // ordering constraint, and would not preserve this base order.
-            if let Some(before) = previous_free {
-                schedule.edge(before, start + i, Source::Lexical, OrderReason::Structural);
-            }
-            previous_free = Some(start + i);
-        }
     }
     for (at, named) in &waits {
         for &create in named {
@@ -3360,14 +3349,20 @@ fn function_edges(
         }
     }
 
-    // All edges stay inside the old window. Sink emits the unchanged prefix
-    // first and the suffix last; only held steps can pass the free chain.
+    // Sink emits the steps that wait for nothing in their base order, so the
+    // free steps keep it without a chain; a held step follows what it waits for.
     let settled = schedule.settle(cs.clone()).map_err(|refusal| {
-        if let crate::order::Refusal::Cycle { waiting, .. } = &refusal {
-            let done: Vec<bool> = (start..=last).map(|at| !waiting.contains(&at)).collect();
-            cycle(cs, start, &waits, &done, &window, deps, partitions, dialect)
-        } else {
-            refusal.describe(cs)
+        match &refusal {
+            // A cycle through a waiting column is the one this pass explains.
+            // Without a chain through the free steps, a cycle of declared
+            // edges among them alone is named as the schedule names it.
+            crate::order::Refusal::Cycle {
+                members, waiting, ..
+            } if waits.keys().any(|at| members.contains(at)) => {
+                let done: Vec<bool> = (start..=last).map(|at| !waiting.contains(&at)).collect();
+                cycle(cs, start, &waits, &done, &window, deps, partitions, dialect)
+            }
+            _ => refusal.describe(cs),
         }
     })?;
     *cs = settled.changes;
