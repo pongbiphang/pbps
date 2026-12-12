@@ -163,7 +163,11 @@ fn finding(why: Why, s: &Subject<'_>) -> output::Finding {
             // spelling, which a space or a quote in a name would split or change.
             let argument = match &r.change {
                 Change::Column { table, from, .. } => {
-                    crate::report::shell_arg(&format!("{}.{}", table.raw(), from.raw()))
+                    // Joined by hand: the argument is for a shell, not a message's text.
+                    let mut name = table.raw().to_string();
+                    name.push('.');
+                    name.push_str(from.raw());
+                    crate::report::shell_arg(&name)
                 }
                 Change::Table { .. } | Change::Role { .. } => None,
             }

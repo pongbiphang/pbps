@@ -679,26 +679,7 @@ fn a_qualified_or_blank_new_name_is_refused() {
                 "give a role name that is not blank",
             );
         }
-        // The command it suggests is one to paste: a name with a space is one quoted
-        // argument, not the display spelling a shell would split in two.
-        let p = Project::standard(engine);
-        p.write(
-            "spaced.yml",
-            &format!(
-                "table: {s}.spaced\ncolumns:\n  id: {{type: {}}}\n  \"full name\": {{type: {}}}\n",
-                engine.int, engine.text
-            ),
-        );
-        p.record();
-        let o = p.run(&["rename", &format!("{s}.spaced.full name"), "a.b"]);
-        assert_eq!(code(&o), 2, "{}", text(&o));
-        assert!(
-            text(&o).contains(&format!("`pbps rename \"{s}.spaced.full name\" label`")),
-            "{}",
-            text(&o)
-        );
         // Negative: a plain name is taken.
-        let p = Project::standard(engine);
         p.ok(&["rename", &format!("{s}.parent.code"), "label"]);
     }
 }
@@ -3309,4 +3290,36 @@ fn a_wide_batch_renames_each_key_in_its_own_file_and_keeps_the_columns_in_place(
         assert!(at("a") == usize::MAX && at("b") == usize::MAX && at("c") == usize::MAX);
     }
     p.ok(&["validate"]);
+}
+
+/// The command `rename.new-name` suggests is one to paste: a name with a space is one
+/// quoted argument, not the display spelling a shell would split in two.
+#[test]
+fn the_command_a_refused_new_name_suggests_quotes_the_old_name() {
+    for engine in ENGINES {
+        let s = engine.schema;
+        let p = Project::standard(engine);
+        p.write(
+            "spaced.yml",
+            &format!(
+                "table: {s}.spaced\ncolumns:\n  id: {{type: {}}}\n  \"full name\": {{type: {}}}\n",
+                engine.int, engine.text
+            ),
+        );
+        p.record();
+        let o = p.run(&["rename", &format!("{s}.spaced.full name"), "a.b"]);
+        assert_eq!(code(&o), 2, "{}", text(&o));
+        assert!(
+            text(&o).contains(&format!("`pbps rename \"{s}.spaced.full name\" label`")),
+            "{}",
+            text(&o)
+        );
+        // Negative: a name with nothing to quote is given bare.
+        let o = p.run(&["rename", &format!("{s}.parent.code"), "a.b"]);
+        assert!(
+            text(&o).contains(&format!("`pbps rename {s}.parent.code label`")),
+            "{}",
+            text(&o)
+        );
+    }
 }
