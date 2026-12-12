@@ -133,6 +133,8 @@ mod gin_tsvector1984;
 mod managed_types;
 #[path = "support/sequences2721.rs"]
 mod sequences2721;
+#[path = "support/snapshot_comments3280.rs"]
+mod snapshot_comments3280;
 #[path = "support/text_search2728.rs"]
 mod text_search2728;
 #[path = "support/text_search2728_rename.rs"]

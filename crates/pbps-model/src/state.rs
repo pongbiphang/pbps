@@ -579,8 +579,21 @@ impl StateSnapshot {
     /// Compared as the record names it: an object of a kind held by name only that the
     /// record does not hold is not a difference, a recorded one that is gone or changed
     /// is (DEC-2855.1).
+    ///
+    /// Compared without comments, as `verify` does ([`Schema::clear_descriptions`], the
+    /// one rule for which comments a drift comparison reads): a comment written outside
+    /// the declarations is no difference here, so `snapshot` never refuses over what
+    /// `verify` calls no drift (DEC-3280.1).
     pub fn matches(&self, actual: &Schema) -> bool {
-        self.schema.recorded_matches(actual)
+        // The usual case is an unchanged database: it needs no copy.
+        if self.schema.recorded_matches(actual) {
+            return true;
+        }
+        let mut recorded = self.schema.clone();
+        let mut live = actual.clone();
+        recorded.clear_descriptions();
+        live.clear_descriptions();
+        recorded.recorded_matches(&live)
     }
 
     /// Refuses a snapshot this build cannot read faithfully.
@@ -2027,5 +2040,52 @@ mod tests {
             !why.contains('\n') && !why.contains('\u{1b}') && why.contains("postgres"),
             "{why:?}"
         );
+    }
+
+    /// `snapshot` compares as `verify` does (DEC-3280.1): a comment on a table, a column or
+    /// an index that the record does not hold, or holds differently, is no difference.
+    /// Negative: a column that changed still is, with or without a comment beside it.
+    #[test]
+    fn a_snapshot_matches_a_database_that_differs_only_in_comments() {
+        let name = TableName::new("app", "t");
+        let mut recorded = Schema::default();
+        let mut table = Table::default();
+        table
+            .columns
+            .insert("id".into(), Column::new("integer".parse().unwrap()));
+        recorded.tables.insert(name.clone(), table);
+        let snapshot = StateSnapshot::new(
+            StateKind::Apply,
+            "postgres",
+            recorded.clone(),
+            IdsFile::default(),
+            "leon",
+        );
+
+        let mut live = recorded.clone();
+        let held = live.tables.get_mut(&name).unwrap();
+        held.description = Some("ops note".into());
+        held.columns["id"].description = Some("also".into());
+        held.part_descriptions
+            .indexes
+            .insert("t_idx".into(), "by hand".into());
+        assert_ne!(recorded, live, "the comments are there to be ignored");
+        assert!(snapshot.matches(&live));
+
+        // The record's own comment, changed by hand, is no more a difference than a new one.
+        let mut commented = recorded.clone();
+        commented.tables.get_mut(&name).unwrap().description = Some("declared".into());
+        let commented = StateSnapshot::new(
+            StateKind::Apply,
+            "postgres",
+            commented,
+            IdsFile::default(),
+            "leon",
+        );
+        assert!(commented.matches(&live));
+
+        live.tables.get_mut(&name).unwrap().columns["id"].ty = "bigint".parse().unwrap();
+        assert!(!snapshot.matches(&live));
+        assert!(!commented.matches(&live));
     }
 }
