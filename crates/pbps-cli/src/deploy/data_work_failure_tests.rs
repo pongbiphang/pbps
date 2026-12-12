@@ -46,38 +46,29 @@ fn a_failed_apply_clears_the_previous_data_work_payload() {
     assert!(pbps_model::StateSnapshot::from_json(&serde_json::to_string(&failed).unwrap()).is_ok());
 }
 
-/// The newest state as the build before `object_deps` wrote it: an older
-/// version, edges as `module_deps`.
-fn newest_state_from_an_older_build() -> pbps_model::StateSnapshot {
-    let mut row = serde_json::to_value(pbps_model::StateSnapshot::new(
+/// The newest state as this build reads a row whose `dialect` was absent: the
+/// number and fingerprint are this build's, and edges are kept.
+fn newest_state_without_a_dialect() -> pbps_model::StateSnapshot {
+    let mut newest = pbps_model::StateSnapshot::new(
         pbps_model::StateKind::Apply,
         "postgres",
         pbps_model::Schema::default(),
         pbps_model::IdsFile::default(),
         "deployer",
-    ))
-    .unwrap();
-    let fields = row.as_object_mut().unwrap();
-    fields.shift_remove("object_deps");
-    // An older build recorded no fingerprint or dialect, so the row has neither to keep.
-    fields.shift_remove("format_fingerprint");
-    fields.shift_remove("dialect");
-    fields.insert(
-        "version".into(),
-        (pbps_model::state::OBJECT_DEPS_VERSION - 1).into(),
     );
-    fields.insert(
-        "module_deps".into(),
-        serde_json::json!({ "app.v": ["app.base"] }),
-    );
+    newest.object_deps =
+        pbps_model::object_ref::ObjectEdges::from_edges([pbps_model::object_ref::ObjectEdge {
+            owner: "module::app.v".parse().unwrap(),
+            target: "module::app.base".parse().unwrap(),
+        }]);
+    let mut row = serde_json::to_value(newest).unwrap();
+    row.as_object_mut().unwrap().shift_remove("dialect");
     pbps_model::StateSnapshot::from_json(&row.to_string()).unwrap()
 }
 
 #[test]
-fn a_failed_apply_after_an_older_row_writes_a_row_the_next_read_accepts() {
-    let current = newest_state_from_an_older_build();
-    let older = current.version;
-    assert!(older < pbps_model::state::CURRENT_VERSION);
+fn a_failed_apply_stamps_the_row_it_writes_and_keeps_the_edges() {
+    let current = newest_state_without_a_dialect();
     assert!(current.dialect.is_none());
     let edges = current.object_deps.clone();
     assert!(!edges.is_empty());
@@ -102,11 +93,11 @@ fn a_failed_apply_after_an_older_row_writes_a_row_the_next_read_accepts() {
         .expect("the failed row is the newest one, so every later command reads it");
     assert_eq!(read.object_deps, edges);
 
-    // The same row under the version it was read with is one no build may
-    // write: the reader refuses it.
+    // Negative: the same row under an older number is refused by that number
+    // (DEC-3406.1), not read.
     let mut stale = failed;
-    stale.version = older;
+    stale.version = pbps_model::state::CURRENT_VERSION - 1;
     let why = pbps_model::StateSnapshot::from_json(&serde_json::to_string(&stale).unwrap())
-        .expect_err("an older version cannot hold `object_deps`");
-    assert!(why.to_string().contains("object_deps"), "{why}");
+        .expect_err("an older number is refused");
+    assert!(why.contains("older pbps"), "{why}");
 }

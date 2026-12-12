@@ -315,9 +315,14 @@ fn column_collections_keep_master_bytes_checksums_sql_and_declarations() {
             serde_json::from_str::<SavedPlan>(&serde_json::to_string(&plan).unwrap()).unwrap(),
             plan
         );
+        // The pinned bytes are an older number's, which this build refuses by that
+        // number (DEC-3406.1); the same state as this build writes it reads back whole.
+        assert!(StateSnapshot::from_json(&historical_state(&state)).is_err());
+        let mut current = state.clone();
+        current.stamp("postgres");
         assert_eq!(
-            StateSnapshot::from_json(&historical_state(&state)).unwrap(),
-            state
+            StateSnapshot::from_json(&serde_json::to_string(&current).unwrap()).unwrap(),
+            current
         );
         let (_, mut other, _) = artifacts(SHOWN, dialect);
         other.version = plan.version;

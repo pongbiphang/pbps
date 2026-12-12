@@ -108,6 +108,32 @@ fn a_snapshot_that_cannot_be_read_back_is_refused_before_anything_is_written() {
         matches!(refused, LedgerError::BadEntry { id: 0, .. }),
         "{refused:?}"
     );
+    // A row at a number this build does not read, older or newer (DEC-3406.1).
+    for other in [
+        pbps_model::state::CURRENT_VERSION - 1,
+        pbps_model::state::CURRENT_VERSION + 1,
+    ] {
+        let mut foreign = snapshot(StateKind::Apply, "op");
+        foreign.version = other;
+        let refused = record(c, &foreign).expect_err("refused");
+        let LedgerError::BadEntry { id: 0, message } = &refused else {
+            panic!("{refused:?}")
+        };
+        assert!(
+            message.starts_with(&format!("this is a version {other} state")),
+            "{message}"
+        );
+    }
+    // A row at this number that holds another build's fingerprint, or none.
+    for fingerprint in [None, Some("ab".repeat(32))] {
+        let mut foreign = snapshot(StateKind::Apply, "op");
+        foreign.format_fingerprint = fingerprint;
+        let refused = record(c, &foreign).expect_err("refused");
+        let LedgerError::BadEntry { id: 0, message } = &refused else {
+            panic!("{refused:?}")
+        };
+        assert!(message.contains("different development build"), "{message}");
+    }
     assert_eq!(
         number(c, "SELECT count(*) FROM sqlite_schema"),
         0,

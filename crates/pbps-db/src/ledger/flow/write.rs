@@ -28,11 +28,8 @@ pub async fn record<S: LedgerSteps>(
     snapshot: &StateSnapshot,
 ) -> Result<i64, LedgerError> {
     snapshot
-        .validate_data_work()
-        .map_err(|e| LedgerError::BadEntry {
-            id: 0,
-            message: e.to_string(),
-        })?;
+        .check_recordable()
+        .map_err(|message| LedgerError::BadEntry { id: 0, message })?;
     S::ensure_tables(conn).await?;
     let (unit, width) = spec.operator_clip;
     let snapshot = &*bounded_operator(snapshot, unit, width);

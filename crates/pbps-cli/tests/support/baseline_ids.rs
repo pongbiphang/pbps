@@ -15,9 +15,10 @@ fn fixture(dialect: &str, name: &str) -> (Demo, Value, &'static str) {
     success(&d, &["plan", "--no-dev"]);
     let ids: Value = serde_json::to_value(crate::idtree::model(&d.dir)).unwrap();
     let mut snapshot = json!({
-        "version": pbps_model::state::OLDEST_READABLE_VERSION,
+        "version": pbps_model::state::CURRENT_VERSION,
+        "format_fingerprint": pbps_model::format::STATE.identity(),
         "kind": "baseline", "operator": "offline-test",
-        "schema": {"tables": {}, "roles": {"reader": {}}}, "ids": ids,
+        "schema": {"tables": {}, "roles": {"reader": {}}}, "ids": ids, "object_deps": [],
     });
     snapshot["schema"]["tables"][format!("{schema}.t")] = json!({"columns": {
         "id": {"type": "bigint", "nullable": false},
@@ -35,29 +36,19 @@ fn spare_uid(ids: &Value, section: &str, prefix: &str) -> String {
 }
 
 pub fn supported_files(dialect: &str) {
-    let (d, mut snapshot, schema) = fixture(dialect, "valid");
+    let (d, snapshot, schema) = fixture(dialect, "valid");
     std::fs::remove_dir_all(d.dir.join(".git")).unwrap();
     let base = d.dir.join("base.json");
     let path = base.to_str().unwrap();
-    for version in pbps_model::state::OLDEST_READABLE_VERSION..=pbps_model::state::CURRENT_VERSION {
-        snapshot["version"] = json!(version);
-        // A row of the current shape names its edges, empty or not (DEC-2469.7).
-        if version >= pbps_model::state::OBJECT_DEPS_VERSION {
-            snapshot["object_deps"] = json!([]);
-        }
-        // At this build's number the row names the build that wrote it
-        // (DEC-2412.2); an older row has no such field.
-        if version == pbps_model::state::CURRENT_VERSION {
-            snapshot["format_fingerprint"] = json!(pbps_model::format::STATE.identity());
-        }
-        std::fs::write(&base, snapshot.to_string()).unwrap();
-        let report: Value = serde_json::from_str(&success(
-            &d,
-            &["plan", "--base", path, "--check", "--format", "json"],
-        ))
-        .unwrap();
-        assert_eq!(report["data"]["changes"], 0, "version {version}: {report}");
-    }
+    // This build reads its own number only (DEC-3406.1); an older one is the
+    // `too-old` case of `corrupt_files`.
+    std::fs::write(&base, snapshot.to_string()).unwrap();
+    let report: Value = serde_json::from_str(&success(
+        &d,
+        &["plan", "--base", path, "--check", "--format", "json"],
+    ))
+    .unwrap();
+    assert_eq!(report["data"]["changes"], 0, "{report}");
     d.table(&format!("table: {schema}.t\ncolumns:\n  id: {{type: bigint, nullable: false}}\n  old: {{type: varchar(40)}}\n  extra: {{type: int}}\n"));
     let added = success(&d, &["plan", "--base", path, "--no-dev"]);
     assert!(added.contains("add column extra"), "{added}");
@@ -196,19 +187,27 @@ pub fn corrupt_files(dialect: &str) {
                 bad["version"] = json!(999);
                 "version 999".into()
             }
+            // The number just below this build's, as the build that wrote it
+            // wrote it: refused by that number, never read as no state.
             "too-old" => {
-                bad["version"] = json!(0);
-                "version 0".into()
+                let older = pbps_model::state::CURRENT_VERSION - 1;
+                bad["version"] = json!(older);
+                let fields = bad.as_object_mut().unwrap();
+                fields.remove("format_fingerprint");
+                fields.remove("object_deps");
+                format!(
+                    "this is a version {older} state and this build of pbps reads version {}",
+                    pbps_model::state::CURRENT_VERSION
+                )
             }
             // At this build's number, so only the build check can refuse them
             // (DEC-2412.2): the remedy names how to take the file again.
             "another-build" | "no-fingerprint" => {
-                bad["version"] = json!(pbps_model::state::CURRENT_VERSION);
-                bad["object_deps"] = json!([]);
                 if case == "another-build" {
                     bad["format_fingerprint"] = json!("ab".repeat(32));
                     "fingerprint abababababab; this build's fingerprint is".into()
                 } else {
+                    bad.as_object_mut().unwrap().remove("format_fingerprint");
                     "no fingerprint recorded".into()
                 }
             }

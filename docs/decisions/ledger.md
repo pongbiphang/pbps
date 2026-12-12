@@ -60,6 +60,8 @@ entry here.
     still refused, for the reasons 2 and 3 give, and anything newer for the
     reason the check exists.
 
+    Superseded by DEC-3406.1 (#3406): no older state version is read; every number but the current one is refused with the remedy.
+
 <a id="decision-203"></a>
 
 203. **The state snapshot's oldest readable version becomes its current one.**
@@ -96,6 +98,8 @@ entry here.
     meaning. The issue that scoped this said such a state would be refused;
     reading it is the better answer, and this entry is where the change of
     mind is written down.
+
+    Superseded by DEC-3406.1 (#3406): a version 6 state is no longer read; only the current number is.
 
 <a id="decision-218"></a>
 
@@ -1102,6 +1106,8 @@ a layout nobody reviewed. It is turned away as stale, and the remedy is a new
 (`crates/pbps-cli/tests/flow.rs`), whose last step removes the layout from the
 recorded state and expects drift.
 
+Superseded by DEC-3406.1 (#3406): versions 6 and 7 are no longer read.
+
 <a id="dec-1175-3"></a>
 
 **DEC-1175.3. State version 9 adds a column's collation and still reads 6 to
@@ -1113,6 +1119,8 @@ reads back as drift. A version 12 plan would restate every `ALTER COLUMN`
 without a collation, which this build's emitter reads as the default, moving
 a collated column to it. So it is refused as stale.
 
+Superseded by DEC-3406.1 (#3406): versions 6 to 8 are no longer read.
+
 <a id="dec-1444-2"></a>
 
 **DEC-1444.2. State version 14 adds a table's replica identity and still reads
@@ -1122,6 +1130,8 @@ identity was left out of the pull as a limitation, and no recorder accepts a
 managed table carrying one. A plan is read at its own version only, and an
 older build reading a version 18 plan would create a table without the
 identity it was reviewed with, so the version is what refuses it there.
+
+Superseded by DEC-3406.1 (#3406): versions 6 to 13 are no longer read.
 
 <a id="dec-1441-2"></a>
 
@@ -1137,6 +1147,8 @@ case the drift check already catches. A plan is read at its own version
 only, and an older build reading a version 19 plan would create a table
 without its parameters.
 
+Superseded by DEC-3406.1 (#3406): versions 6 to 14 are no longer read.
+
 <a id="dec-1442-2"></a>
 
 **DEC-1442.2. State version 16 adds index storage parameters and still reads
@@ -1144,6 +1156,8 @@ without its parameters.
 older reader did not read an index's `reloptions`, so an older state of a
 tuned index reads as drift that `verify` names, and `baseline` re-records it.
 An older build reading a version 20 plan would build the index without them.
+
+Superseded by DEC-3406.1 (#3406): versions 6 to 15 are no longer read.
 
 <a id="dec-1443-2"></a>
 
@@ -1154,6 +1168,8 @@ unlogged one out as a limitation, and no recorder accepts a managed table
 carrying one. An older build reading a version 21 plan would create the
 table permanent.
 
+Superseded by DEC-3406.1 (#3406): versions 6 to 16 are no longer read.
+
 <a id="dec-1176-2"></a>
 
 **DEC-1176.2. State version 18 adds a table's `system_time` and still reads 6
@@ -1163,6 +1179,8 @@ a table with a period or system versioning out as a limitation. An older build
 reading a version 23 plan would create an ordinary table, without its period
 or history.
 
+Superseded by DEC-3406.1 (#3406): versions 6 to 17 are no longer read.
+
 <a id="dec-1167-2"></a>
 
 **DEC-1167.2. State version 19 admits array column types and still reads 6 to
@@ -1170,6 +1188,8 @@ or history.
 array column out as a limitation, so no recorded column is an array, and an
 older state reads exactly as it did. An older build cannot parse `T[]`, so it
 refuses a version 24 plan or state rather than misreading one.
+
+Superseded by DEC-3406.1 (#3406): versions 6 to 18 are no longer read.
 
 <a id="dec-1170-2"></a>
 
@@ -1180,6 +1200,8 @@ limitation, so every table it recorded is neither, which is what the absent
 fields read as. An older build reading a version 25 plan would create an
 ordinary table where a partition tree was planned. The published schema set
 is 29.
+
+Superseded by DEC-3406.1 (#3406): versions 6 to 19 are no longer read.
 
 <a id="dec-1172-2"></a>
 
@@ -1195,6 +1217,8 @@ fixtures keep their original envelope versions. A new envelope advances its
 version deliberately; prior published schema archives are never rewritten.
 
 PR C advances state/plan/schema-set to 28/45/52 for authored policy predicates and created-table operations (oldest state stays 6); the generated schemas change only their publication stamp.
+
+Superseded by DEC-3406.1 (#3406): no oldest readable state is kept; only the current number is read.
 
 <a id="dec-1523-2"></a>
 
@@ -1244,6 +1268,7 @@ no reporting checkout can replace deployed-commit evidence (DEC-2397.1).
 Drift/verify and ordinary baseline reads still use the newest managed snapshot.
 A data-work outcome does not acquire failed-deployment or resume semantics.
 
+Superseded by DEC-3406.1 (#3406): versions 6 to 33 are no longer read, and appending copies the newest state of the current number.
 
 <a id="dec-964-1"></a>
 

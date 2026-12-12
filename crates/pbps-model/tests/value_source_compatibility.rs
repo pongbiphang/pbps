@@ -9,14 +9,22 @@ use pbps_model::{
     TableName, state_checksum,
 };
 
-/// The state row as a version 25 build wrote it. A snapshot always writes
-/// `object_deps` now, and a row this old may not hold it (DEC-2469.7); this
-/// fixture has no edges, so removing the empty list gives the old bytes.
+/// The state row as a version 25 build wrote it, for the byte pin only: this
+/// build refuses that number (DEC-3406.1). A snapshot always writes
+/// `object_deps` now, and that build had no such field; this fixture has no
+/// edges, so removing the empty list gives the old bytes.
 fn historical_state(state: &StateSnapshot) -> String {
     let mut row = serde_json::to_value(state).unwrap();
     let edges = row.as_object_mut().unwrap().shift_remove("object_deps");
     assert_eq!(edges, Some(serde_json::json!([])));
     serde_json::to_string(&row).unwrap()
+}
+
+/// The same state as this build writes it, which is what a reader is given.
+fn current(state: &StateSnapshot) -> StateSnapshot {
+    let mut current = state.clone();
+    current.stamp("postgres");
+    current
 }
 
 fn artifacts() -> (Schema, IdsFile, SavedPlan, StateSnapshot) {
@@ -147,18 +155,16 @@ fn every_value_source_keeps_approved_bytes_and_fingerprints() {
         .unwrap(),
         plan
     );
-    assert_eq!(
+    // The pinned row is an older number's, which this build refuses by that
+    // number (DEC-3406.1); the same state as this build writes it reads back.
+    assert!(
         StateSnapshot::from_json(&std::fs::read_to_string(root.join("state.json")).unwrap())
-            .unwrap(),
-        state
+            .is_err()
     );
-    // The state reader supports historical envelopes, whose omitted optional
-    // fields must not be confused with a new value-source tag.
-    let mut historical = state.clone();
-    historical.version = pbps_model::state::OLDEST_READABLE_VERSION;
+    let current = current(&state);
     assert_eq!(
-        StateSnapshot::from_json(&historical_state(&historical)).unwrap(),
-        historical
+        StateSnapshot::from_json(&serde_json::to_string(&current).unwrap()).unwrap(),
+        current
     );
 
     let mut changed = schema.clone();
@@ -218,7 +224,12 @@ fn free_text_keeps_the_bytes_a_string_had() {
             1,
         );
     assert_eq!(historical_state(&state), expected);
-    assert_eq!(StateSnapshot::from_json(&expected).unwrap(), state);
+    let current = current(&state);
+    assert_eq!(
+        StateSnapshot::from_json(&serde_json::to_string(&current).unwrap()).unwrap(),
+        current,
+        "the same text reads back as the same state"
+    );
 
     // Negative: a value that is not a string is still refused, as it was.
     let number = plan_before.replacen(
@@ -281,12 +292,15 @@ fn conflicting_or_repeated_sources_cannot_enter_a_saved_artifact() {
             1,
         );
         assert!(serde_json::from_str::<SavedPlan>(&plan).is_err());
-        let state = include_str!("fixtures/value-source/state.json").replacen(
-            r#""type":"integer","nullable":true"#,
-            &format!(r#""type":"integer","nullable":true,{selected}"#),
-            1,
-        );
-        assert!(StateSnapshot::from_json(&state).is_err());
+        let state = serde_json::to_string(&current(&artifacts().3))
+            .unwrap()
+            .replacen(
+                r#""type":"integer","nullable":true"#,
+                &format!(r#""type":"integer","nullable":true,{selected}"#),
+                1,
+            );
+        let error = StateSnapshot::from_json(&state).unwrap_err();
+        assert!(error.contains("only one of default"), "{error}");
     }
     for field in [
         "default",
