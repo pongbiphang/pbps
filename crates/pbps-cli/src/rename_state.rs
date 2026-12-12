@@ -75,8 +75,10 @@ pub(crate) struct Facts {
     pub new_recorded: bool,
     pub same_name: bool,
     pub new_name_ok: bool,
-    /// The old name is a partition's, which pbps can create and not change.
-    pub old_is_partition: bool,
+    /// The name the files declare, whichever side of the rename that is (the old one, or the
+    /// new one when the key was edited first), is a partition's, which pbps can create and
+    /// not change.
+    pub is_partition: bool,
 }
 
 /// The one place a state becomes an answer.
@@ -102,7 +104,9 @@ pub(crate) fn decide(facts: Facts) -> Result<Form, Why> {
         // (it knows the other owner), before anything is written; the test
         // `a_new_name_recorded_for_a_deleted_declaration_is_refused_before_any_write`
         // pins both.
-        (true, false, true, _) if facts.old_is_partition => Err(Why::Partition),
+        (true, false, true, _) | (false, true, true, false) if facts.is_partition => {
+            Err(Why::Partition)
+        }
         (true, false, true, _) => Ok(Form::Command),
         (false, true, true, false) => Ok(Form::EditedFirst),
         (true, true, true, true) => Err(Why::NewExists),
@@ -262,7 +266,8 @@ fn table_in<'a>(file: &'a LoadedFile, name: &TableName) -> Option<&'a Table> {
 /// What the files and the identity files hold, indexed once for a batch.
 struct Held<'a> {
     staged: &'a [FmtInput],
-    ids: &'a IdsFile,
+    /// What the identity files record, by name, built once for the batch.
+    ids: pbps_model::ids::IdsIndex<'a>,
     /// Each table the files declare, a partition too, with its file and whether it is one.
     tables: BTreeMap<&'a TableName, (usize, bool)>,
     roles: BTreeMap<&'a RoleName, usize>,
@@ -294,7 +299,7 @@ impl<'a> Held<'a> {
     ) -> Self {
         let mut held = Self {
             staged,
-            ids,
+            ids: ids.index(),
             tables: BTreeMap::new(),
             roles: BTreeMap::new(),
             table_was: BTreeMap::new(),
@@ -344,11 +349,13 @@ impl<'a> Held<'a> {
                     facts: Facts {
                         old_declared: old.is_some(),
                         new_declared: self.tables.contains_key(to),
-                        old_recorded: self.ids.tables.values().any(|t| t == from),
-                        new_recorded: self.ids.tables.values().any(|t| t == to),
+                        old_recorded: self.ids.table_uid(from).is_some(),
+                        new_recorded: self.ids.table_uid(to).is_some(),
                         same_name: from == to,
                         new_name_ok: !pbps_model::name::is_blank(&to.name),
-                        old_is_partition: old.is_some_and(|(_, child)| child),
+                        is_partition: old
+                            .or(self.tables.get(to).copied())
+                            .is_some_and(|(_, child)| child),
                     },
                     file: old.or(self.tables.get(to).copied()).map(|(index, _)| index),
                     new_file: self.tables.get(to).map(|(index, _)| *index),
@@ -360,11 +367,11 @@ impl<'a> Held<'a> {
                 facts: Facts {
                     old_declared: self.roles.contains_key(from),
                     new_declared: self.roles.contains_key(to),
-                    old_recorded: self.ids.roles.values().any(|r| r == from),
-                    new_recorded: self.ids.roles.values().any(|r| r == to),
+                    old_recorded: self.ids.role_uid(from).is_some(),
+                    new_recorded: self.ids.role_uid(to).is_some(),
                     same_name: from == to,
                     new_name_ok: !pbps_model::name::is_blank(to.raw()),
-                    old_is_partition: false,
+                    is_partition: false,
                 },
                 file: self.roles.get(from).or(self.roles.get(to)).copied(),
                 new_file: self.roles.get(to).copied(),
@@ -389,12 +396,10 @@ impl<'a> Held<'a> {
                 let computed =
                     |name: &ColumnName| found.is_some_and(|t| t.computed.contains_key(name));
                 let recorded = |name: &ColumnName| {
-                    self.ids.columns.values().any(|c| {
-                        c.name == *name
-                            && (c.table == *table
-                                || c.table == *file_table
-                                || Some(&c.table) == was)
-                    })
+                    [Some(table), Some(file_table), was]
+                        .into_iter()
+                        .flatten()
+                        .any(|held| self.ids.columns_of(held).any(|(_, c)| c.name == *name))
                 };
                 // A computed column has no identity, so a stored one that was recorded
                 // under its name and was renamed away has not been declared "again" by
@@ -410,7 +415,7 @@ impl<'a> Held<'a> {
                         same_name: from == to,
                         new_name_ok: !pbps_model::name::is_blank(to.raw())
                             && !to.raw().contains('.'),
-                        old_is_partition: holder.is_some_and(|(_, child)| child),
+                        is_partition: holder.is_some_and(|(_, child)| child),
                     },
                     file: holder.map(|(index, _)| index),
                     new_file: None,
@@ -583,7 +588,7 @@ mod tests {
             new_recorded,
             same_name: false,
             new_name_ok: true,
-            old_is_partition: false,
+            is_partition: false,
         }
     }
 
@@ -624,12 +629,12 @@ mod tests {
         bad.new_name_ok = false;
         assert_eq!(decide(bad), Err(Why::NewName));
         let mut partition = facts(true, false, true, false);
-        partition.old_is_partition = true;
+        partition.is_partition = true;
         assert_eq!(decide(partition), Err(Why::Partition));
-        // A partition whose key was edited first is the planner's to refuse, as before.
+        // And one whose key was edited first, asked of the name the files declare.
         let mut edited = facts(false, true, true, false);
-        edited.old_is_partition = true;
-        assert_eq!(decide(edited), Ok(Form::EditedFirst));
+        edited.is_partition = true;
+        assert_eq!(decide(edited), Err(Why::Partition));
     }
 
     /// A column of a partition names the table, not the column, as the partition.

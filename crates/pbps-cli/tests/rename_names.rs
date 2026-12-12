@@ -710,6 +710,50 @@ fn a_partition_rename_is_refused_before_any_file_changes() {
     p.ok(&["validate"]);
 }
 
+/// The partition fact is asked of the name the files declare: the user who changed the
+/// partition's key in the parent's `partitions:` map first and then ran the command is
+/// refused as the one who did not, with every file as it was (round 6).
+#[test]
+fn a_partition_whose_key_was_edited_first_is_refused_like_one_that_was_not() {
+    let p = Project::new(POSTGRES);
+    p.write(
+        "app.ev.yml",
+        "table: app.ev\ncolumns:\n  id: {type: integer, nullable: false}\n  ts: {type: date, \
+         nullable: false}\nprimary_key: [id, ts]\npartition_by: [ts]\npartitions:\n  \
+         ev_2026_11: {from: ['2026-11-01'], to: ['2026-12-01']}\n  ev_rest: default\n",
+    );
+    p.record();
+    p.edit("app.ev.yml", "  ev_2026_11:", "  ev_2026_p:");
+    refused(
+        &p,
+        &["rename-table", "app.ev_2026_11", "app.ev_2026_p"],
+        "`app.ev_2026_11` is a partition. pbps can create one but not change it yet",
+    );
+}
+
+/// The other shape fact of a rename, a computed column (which has no identity), is asked in
+/// both forms: refused by the command, and refused when the key was edited first.
+#[test]
+fn a_computed_column_is_refused_whether_or_not_its_key_was_edited_first() {
+    let p = Project::new(MSSQL);
+    p.write(
+        "t.yml",
+        "table: dbo.t\ncolumns:\n  id: {type: int, nullable: false}\ncomputed:\n  c: {expression: 'id + 1'}\n\nprimary_key: [id]\n",
+    );
+    p.record();
+    let args = ["rename", "dbo.t.c", "d"];
+    let before = p.snapshot();
+    let o = p.run(&args);
+    assert_eq!(code(&o), 2, "{}", text(&o));
+    assert_eq!(p.snapshot(), before);
+    p.edit("t.yml", "  c: {expression", "  d: {expression");
+    let before = p.snapshot();
+    let o = p.run(&args);
+    assert_eq!(code(&o), 2, "{}", text(&o));
+    assert!(!text(&o).contains("updated "), "{}", text(&o));
+    assert_eq!(p.snapshot(), before);
+}
+
 #[test]
 fn a_table_rename_keeps_the_file_and_its_identity_path_and_says_so() {
     for engine in ENGINES {

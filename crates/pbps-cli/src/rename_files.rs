@@ -175,14 +175,16 @@ impl Report {
 /// Reads every declaration once, carries the renames into the ones that still
 /// use an old name, and loads the project as those files would then say it.
 ///
-/// `asked_from` is the project an answer was given to, where an answer is what is
-/// carried: the files are read here, and if they no longer say what that read did,
-/// the answer is for other bytes and nothing is decided (the rewrite is stale).
+/// `asked_from` is the text of every declaration the question was asked from, where an
+/// answer is what is carried: the files are read here, and if their bytes are not those,
+/// the answer is for other bytes and nothing is decided (the rewrite is stale). Bytes,
+/// not meaning: the meaning of a project ignores what still decides it, a column's place
+/// in its table and every comment.
 pub(crate) fn plan_rewrite(
     project: &Project,
     ids: &IdsFile,
     intents: &[Intent],
-    asked_from: Option<&pbps_load::Loaded>,
+    asked_from: Option<&[(PathBuf, String)]>,
 ) -> anyhow::Result<(pbps_load::Loaded, Rewrite)> {
     let dialect = crate::dialect(project)?;
     let dialect = dialect.as_ref();
@@ -199,7 +201,13 @@ pub(crate) fn plan_rewrite(
             .map(|input| (input.path.as_path(), &input.loaded)),
     )?;
 
-    if asked_from.is_some_and(|asked| *asked != before) {
+    if asked_from.is_some_and(|asked| {
+        asked.len() != staged.len()
+            || asked
+                .iter()
+                .zip(&staged)
+                .any(|((path, text), input)| *path != input.path || *text != input.original)
+    }) {
         return Ok((before, Rewrite::halted(Vec::new(), true)));
     }
     // What each rename is, from the files already read. A refusal writes nothing.
@@ -448,12 +456,12 @@ pub(crate) fn apply_rewrite(rewrite: Rewrite) -> anyhow::Result<Report> {
 }
 
 /// Records the identity an answer that carries nothing resolved, if the declarations
-/// are still what the question was asked from: they are read once more for that, on
-/// the interactive path only (one `load`, the cost the carry's own second read
-/// already has). `false` means they changed, and nothing was recorded.
+/// are still the bytes the question was asked from: they are read once more for that, on
+/// the interactive path only (the cost the carry's own second read already has).
+/// `false` means they changed, and nothing was recorded.
 pub(crate) fn record_uncarried(
     project: &Project,
-    asked_from: &pbps_load::Loaded,
+    asked_from: &[(PathBuf, String)],
     resolved: &IdsFile,
     quiet: bool,
 ) -> anyhow::Result<bool> {
@@ -461,10 +469,10 @@ pub(crate) fn record_uncarried(
         "plan",
         quiet,
         "rename.unstageable",
-        crate::dialect(project).and_then(|dialect| crate::load(project, dialect.as_ref())),
+        crate::declaration_texts(project).map_err(crate::load_failed),
         Vec::new(),
     )?;
-    if now != *asked_from {
+    if now != asked_from {
         return Ok(false);
     }
     output::or_unanswerable(
@@ -505,7 +513,7 @@ pub(crate) enum Carry {
 pub(crate) fn carry_answers(
     project: &Project,
     ids: &IdsFile,
-    asked_from: &pbps_load::Loaded,
+    asked_from: &[(PathBuf, String)],
     answered: &[Intent],
     resolved: &IdsFile,
     quiet: bool,
@@ -528,6 +536,10 @@ pub(crate) fn carry_answers(
     }
     if rewrite.is_refused() {
         rewrite.show_refused();
+        // Beside the blockers of a JSON report, where the human reads it on stderr.
+        if quiet {
+            output::carry(rewrite.refused.clone());
+        }
         return Ok(Carry::Refused);
     }
     // Nothing is written yet, so a tree that cannot be planned (two declarations that
@@ -540,13 +552,11 @@ pub(crate) fn carry_answers(
     let tree = match planned {
         Ok(tree) => tree,
         Err(error) => {
-            eprint!(
-                "{}",
-                output::human(&[output::Finding::error(
-                    "rename.identity-tree",
-                    format!("{error:#}")
-                )])
-            );
+            let finding = output::Finding::error("rename.identity-tree", format!("{error:#}"));
+            eprint!("{}", output::human(std::slice::from_ref(&finding)));
+            if quiet {
+                output::carry(vec![finding]);
+            }
             return Ok(Carry::Refused);
         }
     };
@@ -1290,8 +1300,9 @@ mod tests {
     fn answered(
         project: &Project,
         typed: &str,
-    ) -> (pbps_load::Loaded, IdsFile, Vec<Intent>, IdsFile) {
+    ) -> (crate::DeclarationTexts, IdsFile, Vec<Intent>, IdsFile) {
         let (loaded, ids) = state(project);
+        let asked = crate::declaration_texts(project).unwrap();
         let ctx = crate::context(project.root()).unwrap();
         let count = loaded.intents.len();
         let blockers =
@@ -1303,7 +1314,7 @@ mod tests {
         let resolved =
             pbps_diff::resolve_with_annotations(&loaded.schema, &ids, &intents, count, &ctx)
                 .unwrap();
-        (loaded, ids, answers, resolved.ids)
+        (asked, ids, answers, resolved.ids)
     }
 
     fn tree(project: &Project) -> Vec<(PathBuf, Vec<u8>)> {
@@ -1491,47 +1502,39 @@ mod tests {
         assert_eq!(crate::read_ids(&project).unwrap(), resolved);
     }
 
-    /// `plan` spells routines by the dialect on the schema it holds but not on where
-    /// each declaration came from, so its project differs from a fresh `load` of the
-    /// same bytes whenever a routine is written in another spelling than the engine's.
-    /// Compared as it is, every answer would read as "changed" and the prompt would ask
-    /// forever; spelled as `load` spells it, unchanged bytes compare equal.
+    /// The answer is valid for the bytes, not for what they mean: a column moved within its
+    /// table and a comment added are the same project to the loader (equal as maps, and as
+    /// text the user did not read) and different files, and either changes what the plan
+    /// goes on from. Both stale checks compare bytes; the same bytes are not stale.
     #[test]
-    fn unchanged_bytes_compare_equal_to_what_plan_asked_from_even_with_a_routine() {
-        let dir = std::env::temp_dir().join(format!("pbps-carry-routine-{}", std::process::id()));
-        let _ = std::fs::remove_dir_all(&dir);
-        std::fs::create_dir_all(dir.join("schema")).unwrap();
-        std::fs::write(dir.join("pbps.yml"), "dialect: postgres\n").unwrap();
-        std::fs::write(
-            dir.join("schema/f.yml"),
-            "function: app.f(int)\ndefinition: |-\n  () RETURNS integer LANGUAGE sql AS $$ \
-             SELECT 1 $$\n",
-        )
-        .unwrap();
-        let project = Project::load(&dir.join("pbps.yml")).unwrap();
-        let dialect = crate::dialect(&project).unwrap();
-        // What `cmd_plan` holds: loaded quietly, the routine pass on the schema only.
-        let mut planned = crate::load_quiet(&project).unwrap();
-        let collisions = crate::routine_ids_as_the_dialect_spells_them(
-            &mut planned.schema,
-            &mut planned.hints,
-            dialect.as_ref(),
-        );
-        assert!(collisions.is_empty());
-        let fresh = crate::load(&project, dialect.as_ref()).unwrap();
-        assert_ne!(
-            planned, fresh,
-            "the sources still carry the file's spelling"
-        );
-        let asked = crate::spelled_by(planned, dialect.as_ref()).unwrap();
-        assert_eq!(asked, fresh);
-        // Negative: other bytes still differ.
-        std::fs::write(
-            dir.join("schema/f.yml"),
-            "function: app.f(int)\ndefinition: |-\n  () RETURNS integer LANGUAGE sql AS $$ \
-             SELECT 2 $$\n",
-        )
-        .unwrap();
-        assert_ne!(asked, crate::load(&project, dialect.as_ref()).unwrap());
+    fn a_reordered_column_or_a_comment_made_meanwhile_is_stale_for_both_answers() {
+        let project = recorded("bytes");
+        let file = project.schema_dir().join("parent.yml");
+        let text = std::fs::read_to_string(&file).unwrap();
+        std::fs::write(&file, text.replace("  code:", "  note:")).unwrap();
+        let (asked, ids, answers, resolved) = answered(&project, "1\n");
+        let asked_text = std::fs::read_to_string(&file).unwrap();
+        // A comment, which meaning ignores.
+        std::fs::write(&file, format!("# thought about it\n{asked_text}")).unwrap();
+        let carry = carry_answers(&project, &ids, &asked, &answers, &resolved, true).unwrap();
+        assert!(matches!(carry, Carry::Stale));
+        assert!(!record_uncarried(&project, &asked, &resolved, true).unwrap());
+        // The two columns swapped, which an ordered map's equality ignores.
+        let mut lines: Vec<&str> = asked_text.lines().collect();
+        let place = lines
+            .iter()
+            .position(|l| l.trim_start().starts_with("note:"))
+            .unwrap();
+        lines.swap(place, place - 1);
+        std::fs::write(&file, lines.join("\n") + "\n").unwrap();
+        assert!(!record_uncarried(&project, &asked, &resolved, true).unwrap());
+        assert!(matches!(
+            carry_answers(&project, &ids, &asked, &answers, &resolved, true).unwrap(),
+            Carry::Stale
+        ));
+        assert_eq!(crate::read_ids(&project).unwrap(), ids);
+        // Positive: the bytes it was asked of record it.
+        std::fs::write(&file, &asked_text).unwrap();
+        assert!(record_uncarried(&project, &asked, &resolved, true).unwrap());
     }
 }

@@ -4438,11 +4438,22 @@ pub fn name_collisions(
     dialect: &(impl Dialect + ?Sized),
     conflicts: &pbps_model::diagnostic::SourceConflicts,
 ) -> Vec<String> {
-    let mut problems = check_module_name_collisions(schema, dialect);
+    name_problems(schema, dialect, conflicts).0
+}
+
+/// [`name_collisions`] and, beside it, the routine shapes the same module pass found
+/// (a routine declared with or without the argument list its engine does not take),
+/// which need no second holder: what `validate` asks, from one pass over the modules.
+pub fn name_problems(
+    schema: &Schema,
+    dialect: &(impl Dialect + ?Sized),
+    conflicts: &pbps_model::diagnostic::SourceConflicts,
+) -> (Vec<String>, Vec<String>) {
+    let (mut problems, shapes) = module_name_problems(schema, dialect);
     problems.extend(check_history_names(schema, dialect));
     problems.extend(check_index_names_with_sources(schema, dialect, conflicts));
     problems.extend(check_constraint_names(schema, dialect));
-    problems
+    (problems, shapes)
 }
 
 /// Renders emitted statements as one script, honouring [`Statement::own_batch`].
@@ -4477,21 +4488,6 @@ pub fn check_module_names(schema: &Schema, dialect: &(impl Dialect + ?Sized)) ->
     let (mut problems, shapes) = module_name_problems(schema, dialect);
     problems.extend(shapes);
     problems
-}
-
-/// What two modules, or a module and a table, holding one name make: the part of
-/// [`check_module_names`] a rename is refused for.
-pub fn check_module_name_collisions(
-    schema: &Schema,
-    dialect: &(impl Dialect + ?Sized),
-) -> Vec<String> {
-    module_name_problems(schema, dialect).0
-}
-
-/// A routine declared with or without the argument list its engine does not take:
-/// a problem that needs no second holder.
-pub fn check_module_shapes(schema: &Schema, dialect: &(impl Dialect + ?Sized)) -> Vec<String> {
-    module_name_problems(schema, dialect).1
 }
 
 /// The collisions, and the routine shapes, of the declared modules.
@@ -7390,13 +7386,17 @@ mod tests {
         let all = check_module_names(&schema, &OverloadingDialect);
         assert_eq!(all.len(), 2, "{all:?}");
         assert!(all.iter().any(|p| p.contains("without an argument list")));
-        let collisions = check_module_name_collisions(&schema, &OverloadingDialect);
+        let collisions = module_name_problems(&schema, &OverloadingDialect).0;
         assert_eq!(collisions.len(), 1, "{collisions:?}");
         assert!(collisions[0].contains("one namespace"), "{collisions:?}");
         assert!(all.contains(&collisions[0]));
         // Negative: with no table of that name the one problem left is the shape.
         let alone = schema_with(&[("app.f", ModuleKind::Function)], &[]);
-        assert!(check_module_name_collisions(&alone, &OverloadingDialect).is_empty());
+        assert!(
+            module_name_problems(&alone, &OverloadingDialect)
+                .0
+                .is_empty()
+        );
         assert_eq!(check_module_names(&alone, &OverloadingDialect).len(), 1);
     }
 

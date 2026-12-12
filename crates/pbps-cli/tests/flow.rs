@@ -8053,6 +8053,47 @@ fn a_prompt_answer_that_cannot_be_staged_is_reported_under_json_and_records_noth
     assert_eq!(crate::idtree::text(&d.dir), ids, "nothing is recorded");
 }
 
+/// A prompt answer that cannot be carried (a declaration the rewrite would change is not in
+/// canonical form) is shown on stderr for a person; under `--format json` the same findings
+/// are in the report beside the blocker, with `pbps fmt` as the remedy, because the
+/// consumer reads no stderr. Nothing is recorded either way (round 6).
+#[cfg(target_os = "linux")]
+#[test]
+fn a_refused_carry_is_in_the_json_report_beside_the_blockers() {
+    let d = Demo::new("refused-carry-json");
+    std::fs::write(d.dir.join("pbps.yml"), "dialect: postgres\n").unwrap();
+    d.table(
+        "table: dbo.t\ncolumns:\n  customer_name: {type: text}\nunique:\n  uq: [customer_name]\n",
+    );
+    assert_eq!(code(&d.run(&["plan"])), 0);
+    d.commit();
+    // Not canonical (a comment `fmt` would keep, but the rewrite may not render), and still
+    // naming the old column.
+    d.table("# mine\ntable: dbo.t\ncolumns:\n  full_name: {type: text}\nunique:\n  uq: [customer_name]\n");
+    let ids = crate::idtree::text(&d.dir);
+    let out = pty::run(
+        &format!("{BIN} --project {} plan --format json", d.dir.display()),
+        b"1\n",
+    );
+    let text = stdout(&out);
+    let start = text.find('{').unwrap_or_else(|| panic!("no JSON: {text}"));
+    let v: serde_json::Value = serde_json::Deserializer::from_str(&text[start..])
+        .into_iter()
+        .next()
+        .unwrap()
+        .expect(&text);
+    let ids_found: Vec<&str> = v["findings"]
+        .as_array()
+        .unwrap()
+        .iter()
+        .filter_map(|f| f["id"].as_str())
+        .collect();
+    assert!(ids_found.contains(&"rename.not-canonical"), "{text}");
+    assert!(ids_found.contains(&"identity.ambiguous-columns"), "{text}");
+    assert!(v.to_string().contains(" fmt "), "{text}");
+    assert_eq!(crate::idtree::text(&d.dir), ids, "nothing is recorded");
+}
+
 /// The example is never what a blank answer means: stopping records nothing,
 /// and the person is given the command for the same question without a terminal.
 #[cfg(target_os = "linux")]

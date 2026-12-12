@@ -3541,6 +3541,42 @@ pub(crate) fn load_quiet(
     Ok(loaded)
 }
 
+/// The exact text of every declaration file, in the order the loader lists them: what a
+/// question asked of a person is asked from, so that an answer is valid for these bytes
+/// and no others (DEC-3325.7).
+pub(crate) type DeclarationTexts = Vec<(PathBuf, String)>;
+
+pub(crate) fn declaration_texts(
+    project: &Project,
+) -> Result<DeclarationTexts, Vec<pbps_load::LoadError>> {
+    let dir = declarations_dir(project)?;
+    let io = |path: PathBuf| move |source| vec![pbps_load::LoadError::Io { path, source }];
+    pbps_load::schema_files(&dir)
+        .map_err(io(dir))?
+        .into_iter()
+        .map(|path| match std::fs::read_to_string(&path) {
+            Ok(text) => Ok((path, text)),
+            Err(source) => Err(io(path)(source)),
+        })
+        .collect()
+}
+
+/// [`load_quiet`], and with `keep` the very texts it was made from: read once, and the
+/// project built from them, so that the question asked of a person has no second look
+/// with a window of its own. Only an interactive plan keeps them; the rest reads as before.
+fn load_quiet_from(
+    project: &Project,
+    keep: bool,
+) -> Result<(pbps_load::Loaded, Option<DeclarationTexts>), Vec<pbps_load::LoadError>> {
+    if !keep {
+        return load_quiet(project).map(|loaded| (loaded, None));
+    }
+    let texts = declaration_texts(project)?;
+    let mut loaded = pbps_load::load_schema_files(&texts)?;
+    dialect_for(project.config.dialect).implied_grants(&mut loaded.schema);
+    Ok((loaded, Some(texts)))
+}
+
 fn policy_module_id(id: &pbps_model::ModuleId, dialect: &dyn Dialect) -> pbps_model::ModuleId {
     match id {
         pbps_model::ModuleId::Routine(r) => {
@@ -4016,10 +4052,8 @@ fn declaration_problems_with_sources(
     // history table (#1176), an index, a key, a sequence or a generated name
     // (issue #176), and on SQL Server a constraint (issue #496). One list, so a
     // command that must not hand a table such a name asks exactly this.
-    for problem in pbps_dialect::name_collisions(schema, dialect, conflicts)
-        .into_iter()
-        .chain(pbps_dialect::check_module_shapes(schema, dialect))
-    {
+    let (collisions, shapes) = pbps_dialect::name_problems(schema, dialect, conflicts);
+    for problem in collisions.into_iter().chain(shapes) {
         out.push(("schema.name-collision", problem));
     }
     // And a foreign key to a history, which has no key to reference (#1513).
@@ -5389,6 +5423,7 @@ fn resolve_with_intent(
     baseline: pbps_diff::Side<'_>,
     may_prompt: bool,
     quiet: bool,
+    asked: Option<&[(PathBuf, String)]>,
 ) -> anyhow::Result<Resolved> {
     let mut intents = loaded.intents.clone();
     let annotation_count = loaded.intents.len();
@@ -5406,11 +5441,9 @@ fn resolve_with_intent(
     let mut blockers = original.clone();
 
     if may_prompt && prompt::interactive() {
-        // What the questions are asked from, spelled as `load` spells it, so that a
-        // later read of the same bytes compares equal: `plan` has run the routine
-        // pass over the schema but not over where each declaration came from.
-        // (Interactive path only: one clone.)
-        let asked = spelled_by(loaded.clone(), dialect(project)?.as_ref())?;
+        // What the questions are asked from: the texts `plan` read them from, which every
+        // answer is compared with, byte for byte, before it is written.
+        let asked = asked.unwrap_or_default();
         if prompt::offers_carrying_rename(&blockers) {
             eprintln!("{}", prompt::CARRY_NOTICE);
         }
@@ -5444,9 +5477,8 @@ fn resolve_with_intent(
                     // (a file that is not canonical) leaves nothing recorded, so the
                     // user is back where they started with the reason named.
                     let answered = &intents[annotation_count..];
-                    match rename_files::carry_answers(
-                        project, ids, &asked, answered, &r.ids, quiet,
-                    )? {
+                    match rename_files::carry_answers(project, ids, asked, answered, &r.ids, quiet)?
+                    {
                         rename_files::Carry::Stale => {
                             say_answers_are_stale(quiet);
                             return Ok(Resolved::Reload);
@@ -5485,7 +5517,7 @@ fn resolve_with_intent(
                     // Only for the declarations the question was asked from: the
                     // carry above compared them, and `record_uncarried` does for an
                     // answer that carries nothing (a drop, a type).
-                    if !rename_files::record_uncarried(project, &asked, &r.ids, quiet)? {
+                    if !rename_files::record_uncarried(project, asked, &r.ids, quiet)? {
                         say_answers_are_stale(quiet);
                         return Ok(Resolved::Reload);
                     }
@@ -5716,7 +5748,7 @@ fn cmd_plan(
     // typed `load.*` findings it was owed.
     let json = format == OutputFormat::Json;
 
-    let mut loaded = match load_quiet(project) {
+    let (mut loaded, asked) = match load_quiet_from(project, may_prompt && prompt::interactive()) {
         Ok(l) => l,
         Err(errs) => {
             let count = errs.len();
@@ -5846,6 +5878,7 @@ fn cmd_plan(
             },
             may_prompt,
             json,
+            asked.as_deref(),
         )? {
             Resolved::Done(r) => *r,
             Resolved::Reload => {

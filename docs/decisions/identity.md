@@ -2325,14 +2325,19 @@ carrying the answer reads them again; a file changed meanwhile (changed back by 
 editor, a pull) would have classified the answer against bytes the person never saw,
 possibly as the command's form, renaming a key they did not write, and recorded an
 identity resolved against the first read. The second read is therefore compared with
-the first, as parsed (`Loaded` equality, the same project the question was asked of):
-a difference writes nothing, records nothing, prints one line, and the plan starts
+the first, byte for byte (round 6 found that comparing the parsed project, `Loaded`
+equality, compares meaning, which ignores a column's place in its table and every
+comment, and the place decides the `CREATE TABLE`): an interactive `plan` reads every
+declaration file's text once and builds its project from those texts
+(`load_quiet_from`, which the non-interactive plan does not do: no extra read or hash
+there), so the question has no second look with a window of its own, and both checks
+compare the files' text with that read. A difference writes nothing, records nothing, prints one line, and the plan starts
 again from the files (`Resolved::Reload`). The whole-project read is the one the carry
 makes anyway; no third read is added, and the write-time check of DEC-3325.3 still
 guards the window after it. An answer that carries nothing (a drop, a type)
 recorded the identity resolved from the first read with no second read at all, so the
 same hole was there; it is closed by the same rule: before the write the declarations
-are loaded once more, on the interactive path only (one `load`, no more than the
+are read once more, on the interactive path only (the texts alone, no more than the
 carry's own second read), and a difference records nothing, prints the same line and
 asks again (`rename_files::record_uncarried`, `Resolved::Reload`). An identity tree
 that cannot be planned (two declarations that map to one identity path) is a refusal
