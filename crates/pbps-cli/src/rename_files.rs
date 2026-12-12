@@ -1179,12 +1179,7 @@ mod tests {
         let project = recorded("carries");
         let file = project.schema_dir().join("parent.yml");
         let text = std::fs::read_to_string(&file).unwrap();
-        std::fs::write(
-            &file,
-            text.replace("  code:", "  note:")
-                .replace("[code]", "[code]"),
-        )
-        .unwrap();
+        std::fs::write(&file, text.replace("  code:", "  note:")).unwrap();
         let (ids, answers, resolved) = answered(&project, "1\n");
         let Carry::Recorded(report) =
             carry_answers(&project, &ids, &answers, &resolved, true).unwrap()

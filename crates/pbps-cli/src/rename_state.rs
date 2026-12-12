@@ -266,7 +266,12 @@ pub(crate) fn decide_all(
             LoadedFile::Role(r) => {
                 roles.insert(&r.name, index);
             }
-            _ => {}
+            LoadedFile::Extension(_)
+            | LoadedFile::Dependency(_)
+            | LoadedFile::Type(_)
+            | LoadedFile::Search(_)
+            | LoadedFile::Sequence(_)
+            | LoadedFile::Module(_) => {}
         }
     }
     // The table a batch renames away from, by the name it renames to: a column
@@ -345,21 +350,28 @@ pub(crate) fn decide_all(
                 columns.push(at);
                 continue;
             }
-            _ => continue,
+            Intent::RenameType { .. }
+            | Intent::DropType { .. }
+            | Intent::DropTable { .. }
+            | Intent::DropColumn { .. }
+            | Intent::DropRole { .. }
+            | Intent::DropExtension { .. }
+            | Intent::DropSearch { .. }
+            | Intent::RenameSearch { .. }
+            | Intent::DropExclusion { .. }
+            | Intent::MoveRows { .. } => continue,
         };
         subject.path = file.map(|(index, _)| staged[index].path.clone());
         subject.file = subject.path.as_deref().map(&shown);
         match decide(facts) {
             Ok(Form::Command) => {
                 // A name in a view's or routine's namespace is as taken as a table's.
-                let module = match intent {
-                    Intent::RenameTable { to, .. } => staged.iter().any(|input| {
-                        matches!(&input.loaded, LoadedFile::Module(m)
-                            if m.id.referenced_name().as_ref() == Some(to)
-                                && dialect.shares_namespace_with_tables(m.module.kind))
-                    }),
-                    _ => false,
-                };
+                let module = matches!(intent, Intent::RenameTable { to, .. }
+                if staged.iter().any(|input| {
+                    matches!(&input.loaded, LoadedFile::Module(m)
+                        if m.id.referenced_name().as_ref() == Some(to)
+                            && dialect.shares_namespace_with_tables(m.module.kind))
+                }));
                 if module {
                     subject.by_module = true;
                     out.refused.push(finding(Why::NewExists, &subject));

@@ -5412,7 +5412,7 @@ fn resolve_with_intent(
         baseline,
         &context(project.root())?,
     ) {
-        Ok(r) => return Ok(Resolved::Done(r)),
+        Ok(r) => return Ok(Resolved::Done(Box::new(r))),
         Err(b) => b,
     };
     let mut blockers = original.clone();
@@ -5483,7 +5483,7 @@ fn resolve_with_intent(
                         "identity.unwritable",
                         write_ids(project, &r.ids),
                     )?;
-                    return Ok(Resolved::Done(r));
+                    return Ok(Resolved::Done(Box::new(r)));
                 }
                 Err(again) => blockers = again,
             }
@@ -5511,7 +5511,7 @@ fn resolve_with_intent(
 
 /// What came of resolving identity for a plan.
 enum Resolved {
-    Done(pbps_diff::Resolution),
+    Done(Box<pbps_diff::Resolution>),
     Blocked(Vec<pbps_diff::Blocker>),
     /// An answer rewrote declarations: the plan starts again from the files.
     Reload,
@@ -5828,7 +5828,7 @@ fn cmd_plan(
             may_prompt,
             json,
         )? {
-            Resolved::Done(r) => r,
+            Resolved::Done(r) => *r,
             Resolved::Reload => {
                 return cmd_plan(
                     project,
