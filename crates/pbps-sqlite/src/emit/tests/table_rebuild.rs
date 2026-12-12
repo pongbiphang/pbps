@@ -1,5 +1,6 @@
-//! The table rebuild's statements, on plans written by hand: nothing plans one
-//! yet (item 8 of #2950).
+//! The table rebuild's statements, on plans written by hand, which reach forms
+//! the differ does not plan yet (item 8 of #2950). `rebuild_plan` covers the
+//! planned ones.
 
 use pbps_dialect::lower::lower_all;
 use pbps_dialect::{Dialect as _, NewKey, PlanDialect as _, RebuildSequence};

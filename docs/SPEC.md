@@ -3501,6 +3501,32 @@ It is on by default. `rehearse: false` under an environment and
 rehearsed. With no entry selected the plan carries no record. `apply` only
 displays the record and never acquires a scratch.
 
+#### Changes that rebuild the table (SQLite, DEC-2950.33)
+
+SQLite has no statement for a column's type or default, for a key, or for some
+column additions and constraint drops. `plan --db` (or `--env`) writes them as
+one `rebuild table` step per table: every row is copied into the table as it is
+declared, and the changes the step performs are listed under it as its parts,
+each with its own risk classes, beside the step's `table-rebuild`. A column
+rename stays a statement of its own before it.
+
+The copy converts values by SQLite's type affinity and checks none, which the
+plan line says. A column that becomes the rowid under another type is gated as
+`narrowing`; a change of length alone moves no value, since SQLite enforces
+none.
+
+The plan is refused by name, and nothing is written:
+
+- offline: a rebuild is made of what only the database holds;
+- for a table with a foreign key in or out, one the model does not hold
+  included (not built yet);
+- for a table with a trigger the plan does not drop, an index no declaration
+  holds, or anything else in its stored text that a rebuild would not write
+  back;
+- for a table with more rows than the cap on the step, 1,000,000.
+
+A trigger on a table the plan only changes in place refuses nothing.
+
 #### The connected rehearsal (SQLite)
 
 On SQLite, `plan --db/--env` rehearses by default in process with no resolver

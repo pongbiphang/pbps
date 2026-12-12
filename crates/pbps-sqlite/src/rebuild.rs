@@ -1,5 +1,5 @@
-//! What the table rebuild asks of a database (item 8 of #2950). Nothing plans a
-//! rebuild yet.
+//! What the table rebuild asks of a database (item 8 of #2950), when the plan
+//! is made and again before it runs.
 //!
 //! [`precheck`] is what runs before a rebuild's first statement. [`baseline`]
 //! reads what a rebuild keeps that the model does not hold, the order of the

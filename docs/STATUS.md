@@ -82,8 +82,9 @@ opens (#2151, DEC-2151.1), and 15 is #2152. SQLite (`dialect: sqlite`) manages
 tables in `main` and views, opens existing files only unless `bootstrap --create`
 is passed, resolves relative paths against the current working directory through
 `--db` or `url_env:`, rehearses connected plans in process by default (DEC-2950.16,
-DEC-2950.20), and refuses server-only commands, table-rebuild changes and unbuilt
-object kinds by name; its compatibility floor is fixed at `3.35.0` (DEC-2950.4).
+DEC-2950.20), writes what `ALTER TABLE` cannot as a table rebuild (DEC-2950.33),
+and refuses server-only commands, a rebuild of a table with foreign keys and
+unbuilt object kinds by name; its compatibility floor is fixed at `3.35.0` (DEC-2950.4).
 The copy-pastable pipelines SPEC 14.1 lists as P1 are in [CI.md](CI.md).
 
 First-run: `init` (`--env` / `--from` / `--url-env`), with staged validation
@@ -773,10 +774,11 @@ is not read is left out with it.
   the trigger against the result, with or without a database (DEC-3093.6,
   DEC-3171.1); `--staged` with a trigger made again; and a column drop, or a view
   change, that an undeclared trigger stands in the way of.
-- **Deferred to table rebuild:** in-place changes SQLite's `ALTER TABLE` cannot
-  express (altering a column type, adding or changing a primary key, unique
-  constraint or foreign key on an existing table, changing an existing column's
-  default, or changing an unnamed constraint) are refused by name when planning.
+- **Written by a table rebuild**, planned against a database only (SPEC 9,
+  DEC-2950.33): changes SQLite's `ALTER TABLE` cannot express (a column's type or
+  default, a primary key or unique constraint, a column it cannot add, the drop
+  of an unnamed constraint). Refused by name for a table with a foreign key in or
+  out, until the cross-table slice of #2950.
 - **Named by pull as properties of held tables:** `STRICT`, `WITHOUT ROWID`,
   `AUTOINCREMENT`, column collations, generated columns; constraints or indexes
   with conflict clauses, key collations, key directions on constraints,

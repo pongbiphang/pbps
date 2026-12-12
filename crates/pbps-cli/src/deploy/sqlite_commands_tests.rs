@@ -954,7 +954,7 @@ indexes:
         panic!("expected plan to succeed");
     };
 
-    // The differ plans no rebuild: this one is put around its added column.
+    // An added column plans no rebuild: this one is put around it.
     let mut plan = planned.artifact.wire().clone();
     let [added] = &plan.changes.changes[..] else {
         panic!("one change: {:?}", plan.changes);
