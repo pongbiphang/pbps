@@ -296,11 +296,9 @@ ledger round-trip, the lock admitting one holder, a failed statement rolling the
 whole plan back, the rename-impact queries, the probes counting real rows, a
 staged checkpoint surviving `state_json`, a cross-schema rename stopping at the
 name its statement declared, the module round-trip through
-`sys.sql_modules`, `doctor` reading a real edition and permission set, and the
-readiness check against a **real least-privilege login** created and granted
-inside the test container — `sa` holds `CONTROL` and short-circuits the whole
-permission list, which is how three permission bugs survived the first live
-test — and the reference-data path: the DML, the row read-back, drift on rows,
+`sys.sql_modules`, `doctor` reading a real edition and account, `apply` refused
+for a **real least-privilege login** created and granted inside the test
+container — and the reference-data path: the DML, the row read-back, drift on rows,
 the pre-delete probe's dynamic SQL, and the binary end to end through
 `bootstrap`, `verify`, `plan --db`, `apply` and `pull --data`; and a plan
 that *creates* a table with a foreign key, applied through the real gate —
@@ -1087,10 +1085,10 @@ NOTHING`, because a failed statement here aborts the caller's whole transaction
 and the other dialect's "insert, then name the holder" would leave nothing to
 answer with. Times are defaulted from `clock_timestamp()` and rendered by
 `to_char`, so two entries of one transaction are not simultaneous and a session
-that renders dates its own way does not move the history. And `doctor` asks
-about **ownership**: measured, a role holding every privilege PostgreSQL has to
-give on a table cannot alter it, so the SQL Server list ported across would have
-called that environment ready. The staged apply's session pins land with it
+that renders dates its own way does not move the history. And DDL here is
+authorized by **ownership**: measured, a role holding every privilege PostgreSQL
+has to give on a table cannot alter it (SPEC 9.5, the deployment account). The
+staged apply's session pins land with it
 (`Dialect::session_pins`), which is what `transaction_framing` said step 8 owed
 it.
 
@@ -1393,9 +1391,10 @@ end to end against the real engine and is part of `scripts/live-tests-pg.sh`.
 The step 10 follow-ups are complete: CLI invariant coverage (#299), the ADR
 Limits revisit (#300), the two-engine documentation (#301), and historical
 spike retention (#302, DECISIONS 437). PostgreSQL pull now reports unmanaged
-modules (#303), `doctor` checks DML and grant rights (#304), connected module
+modules (#303), connected module
 checks and cost reporting are wired (#305), and connected commands enforce
-version-specific permissions (#321). The drop report is also available on
+version-specific permissions (#321). `doctor` no longer predicts what the
+deployment account may do (#3443, DEC-3443.1). The drop report is also available on
 PostgreSQL (#254). The ADR Limits sections and
 open `deferred-review` issues retain the remaining constraints and findings.
 The SQL Server rename-target mapping landed in DECISIONS 416. Review fixes now

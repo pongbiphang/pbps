@@ -605,11 +605,9 @@ pub(super) async fn managed_state_full(
 /// default collation is `database_collation` (#1175): a declared collation
 /// equal to it is a column with none, which is how the engine reads it back.
 ///
-/// One function because three diffs depend on it agreeing: `plan --db`, the
-/// `--dev` rehearsal, and `doctor`'s question of which keys survive the
-/// deletes. A normalization one of them skipped would rebuild a column the
-/// others leave alone, and in `doctor` that phantom rebuild withholds a demand
-/// the apply needs (#1511, DEC-1511.1).
+/// One function because two diffs depend on it agreeing: `plan --db` and the
+/// `--dev` rehearsal. A normalization one of them skipped would rebuild a
+/// column the other leaves alone (#1175).
 pub fn declarations_as_compared(declared: &Schema, database_collation: Option<&str>) -> Schema {
     match database_collation {
         Some(default) => declared.without_collation(default),

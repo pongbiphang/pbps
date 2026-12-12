@@ -101,9 +101,6 @@ mod removal_names_tests;
 #[path = "support/null_predelete.rs"]
 mod null_predelete_tests;
 
-#[path = "support/future_grants.rs"]
-mod future_grants_tests;
-
 #[tokio::test]
 #[ignore = "needs live SQL Server"]
 async fn an_authorized_migration_connection_failure_does_not_claim_missing_rights() {
@@ -2661,7 +2658,7 @@ async fn system_versioned_tables_round_trip_through_an_empty_database() {
     let bootstrap = plan(&Schema::default(), &IdsFile::default(), &schema, &ids);
     let mut target = TestDb::create("temporal1176_target").await;
     // pbps creates no schema: the history's is the operator's, like a
-    // table's, and `doctor` asks for it.
+    // table's.
     target
         .conn
         .execute("CREATE SCHEMA hist;")
@@ -2752,8 +2749,8 @@ async fn system_versioned_tables_round_trip_through_an_empty_database() {
 
 /// The rights a nullable column added to a system-versioned table needs
 /// (#1177, #1520 review): ALTER on the table's schema and on the history's,
-/// which a least-privilege deployer holds on its managed schemas and `doctor`
-/// asks for, the history's included (DEC-1176.1). Not CONTROL on either table:
+/// which a least-privilege deployer holds on its managed schemas, the
+/// history's included (DEC-1176.1). Not CONTROL on either table:
 /// the login below holds none, and the column reaches the history. Without
 /// ALTER on the history's schema the engine refuses it, and the plan rolls
 /// back.
@@ -7876,11 +7873,59 @@ async fn probes_over_a_column_this_plan_adds_run_and_count_what_the_engine_refus
     assert_eq!(by("orphaned", "parent"), 3, "{counts:?}");
 }
 
+/// The emitter never writes `CREATE SCHEMA`, so a declared schema that is not
+/// there fails the plan's first statement (DEC-3443.1). A schema the user may
+/// not see into is there all the same, and more names than one statement can
+/// bind are all asked about.
+#[tokio::test]
+#[ignore = "needs a live SQL Server; set PBPS_TEST_DB (see scripts/live-tests.sh)"]
+async fn an_absent_schema_is_reported_and_a_denied_one_is_not() {
+    use pbps_mssql::doctor;
+    let mut db = TestDb::create("absent_schema").await;
+    db.conn
+        .execute("EXEC(N'CREATE SCHEMA closed;'); EXEC(N'CREATE SCHEMA [a.b];');")
+        .await
+        .expect("create the schemas");
+    db.conn
+        .execute(
+            "CREATE USER blind WITHOUT LOGIN; \
+             DENY VIEW DEFINITION ON SCHEMA::closed TO blind;",
+        )
+        .await
+        .expect("a user with no grant and one denial");
+
+    // Under the database's collation, which is case-insensitive here.
+    let wanted: Vec<String> = ["not_here", "closed", "a.b", "DBO"]
+        .map(str::to_owned)
+        .to_vec();
+    db.conn
+        .execute("EXECUTE AS USER = 'blind';")
+        .await
+        .expect("act as that user");
+    let absent = doctor::absent_schemas(&mut db.conn, &wanted).await;
+    db.conn.execute("REVERT;").await.expect("revert");
+    assert_eq!(absent.expect("read the schemas"), ["not_here"]);
+
+    // Past one statement's parameters: every name is still asked about.
+    let many: Vec<String> = (0..2_100).map(|i| format!("s{i:04}")).collect();
+    let absent = doctor::absent_schemas(&mut db.conn, &many)
+        .await
+        .expect("read the schemas");
+    assert_eq!(absent, many);
+    assert!(
+        doctor::absent_schemas(&mut db.conn, &[])
+            .await
+            .expect("nothing asked")
+            .is_empty()
+    );
+    db.drop().await;
+}
+
 #[tokio::test]
 #[ignore = "needs live SQL Server"]
-async fn doctor_requires_alter_only_until_the_existing_ledger_is_migrated() {
-    use pbps_mssql::{doctor, state};
-    let mut db = TestDb::create("doctor_migration").await;
+async fn only_a_login_with_alter_migrates_an_existing_ledger() {
+    use pbps_mssql::state;
+    let mut db = TestDb::create("ledger_migration_alter").await;
     state::ensure_tables(&mut db.conn).await.unwrap();
     db.conn.execute("ALTER TABLE dbo.__pbps_state DROP COLUMN state_version, tables_count, modules_count, staged_completed, staged_total;
         CREATE USER migration_deployer WITHOUT LOGIN;
@@ -7888,33 +7933,6 @@ async fn doctor_requires_alter_only_until_the_existing_ledger_is_migrated() {
         GRANT SELECT ON sys.sql_expression_dependencies TO migration_deployer;
         GRANT SELECT, INSERT, DELETE ON dbo.__pbps_state TO migration_deployer;
         GRANT SELECT, INSERT, DELETE ON dbo.__pbps_lock TO migration_deployer;").await.unwrap();
-    db.conn.execute("REVOKE SELECT, INSERT, DELETE ON dbo.__pbps_state FROM migration_deployer; EXECUTE AS USER = 'migration_deployer';").await.unwrap();
-    let hidden = doctor::permissions(
-        &mut db.conn,
-        &[],
-        &[],
-        &Default::default(),
-        &doctor::GrantTargets::default(),
-        &doctor::DataTables::new(),
-        &Default::default(),
-        &IdsFile::default(),
-    )
-    .await
-    .unwrap();
-    assert!(
-        !hidden
-            .ledger_objects
-            .contains_key(&doctor::ledger_tables()[0])
-    );
-    assert!(
-        !hidden.ledger_migration_needed,
-        "hidden metadata must not be interpreted as missing columns"
-    );
-    assert!(!doctor::missing(&hidden).is_empty(), "hidden is not ready");
-    db.conn
-        .execute("REVERT; GRANT SELECT, INSERT, DELETE ON dbo.__pbps_state TO migration_deployer;")
-        .await
-        .unwrap();
     for (alter, migrated) in [(false, false), (true, false), (false, true)] {
         if alter {
             db.conn
@@ -7932,30 +7950,12 @@ async fn doctor_requires_alter_only_until_the_existing_ledger_is_migrated() {
             .execute("EXECUTE AS USER = 'migration_deployer';")
             .await
             .unwrap();
-        let held = doctor::permissions(
-            &mut db.conn,
-            &[],
-            &[],
-            &Default::default(),
-            &doctor::GrantTargets::default(),
-            &doctor::DataTables::new(),
-            &Default::default(),
-            &IdsFile::default(),
-        )
-        .await
-        .unwrap();
-        assert_eq!(held.ledger_migration_needed, !migrated);
-        let gaps = doctor::missing(&held);
         if !alter && !migrated {
-            assert_eq!(gaps.len(), 1, "{gaps:?}");
-            assert_eq!(gaps[0].permission, "ALTER");
-            assert_eq!(gaps[0].securable(), "OBJECT::[dbo].[__pbps_state]");
             assert!(state::ensure_tables(&mut db.conn).await.is_err());
         } else {
-            assert!(gaps.is_empty(), "{gaps:?}");
             state::ensure_tables(&mut db.conn)
                 .await
-                .expect("the reported right authorizes migration, and is spent afterwards");
+                .expect("ALTER authorizes the migration, and is spent afterwards");
         }
         db.conn.execute("REVERT;").await.unwrap();
     }
@@ -8255,18 +8255,16 @@ async fn a_reference_into_another_database_is_not_a_local_edge() {
     far.drop().await;
 }
 
-/// #1704: a `DENY SELECT` in `master` on the referenced-entities function is
-/// a readiness gap named at that function (DEC-1704.1). `public` holds the
-/// grant there, so the schema-scoped login is ready until the deny; with it,
-/// the pull fails rather than reading a schema, and `doctor` names the
-/// function. #1717: the same deny on the referencing-entities function, read
-/// only by an apply that renames, is advice, and that rename's impact read
-/// refuses by name, saying where the deny lives (DEC-1717.1). With the denies
-/// removed the login is ready again.
+/// #1704: the pull asks the referenced-entities function, and fails under a
+/// `DENY` in `master` on it rather than reading a schema without the edges.
+/// #1717: the same deny on the referencing-entities function is met only by a
+/// rename's impact read, which refuses by name and says where the deny lives
+/// (DEC-1717.1). `public` holds both grants there, so only a `DENY` takes one
+/// away. With the denies removed both reads work again.
 #[tokio::test]
 #[ignore = "needs a live SQL Server; set PBPS_TEST_DB (see scripts/live-tests.sh)"]
-async fn a_denied_dependency_function_is_a_readiness_gap() {
-    let mut db = TestDb::create("doctordepfn").await;
+async fn a_denied_dependency_function_refuses_the_read_that_asks_it() {
+    let mut db = TestDb::create("dependencyfn").await;
     let login = format!("pbps_df_{}", std::process::id());
     // Not a secret: this login exists for the length of one test inside a
     // throwaway container, and it is dropped below.
@@ -8281,8 +8279,8 @@ async fn a_denied_dependency_function_is_a_readiness_gap() {
         ))
         .await
         .expect("create login");
-    // What `a_schema_scoped_grant_satisfies_the_readiness_check` grants, and
-    // a view, so the pull has a module whose dependencies it asks.
+    // A login managing `dbo` only, and a view, so the pull has a module whose
+    // dependencies it asks.
     db.conn
         .execute(&format!(
             "USE [{0}]; \
@@ -8318,16 +8316,14 @@ async fn a_denied_dependency_function_is_a_readiness_gap() {
         db.name
     );
     let mut lp = connect_live(&as_login).await.expect("connect as the login");
-    assert_eq!(schema_scoped_report(&mut lp).await.0, Vec::<String>::new());
     pbps_mssql::catalog::introspect(&mut lp)
         .await
         .expect("the pull reads as the login");
 
     use pbps_mssql::impact::{RenameTarget, rename_impact};
     let rename = RenameTarget::Table("dbo.t".parse().unwrap());
-    let referencing = "SELECT on OBJECT::[sys].[dm_sql_referencing_entities]";
 
-    // The referenced-entities function: a gap, named at it.
+    // The referenced-entities function.
     db.conn
         .execute(&format!(
             "USE master; DENY SELECT ON sys.dm_sql_referenced_entities TO [{login}];"
@@ -8336,11 +8332,6 @@ async fn a_denied_dependency_function_is_a_readiness_gap() {
         .expect("deny");
     drop(lp);
     let mut lp = connect_live(&as_login).await.expect("reconnect");
-    let (gaps, _) = schema_scoped_report(&mut lp).await;
-    assert_eq!(
-        gaps,
-        ["SELECT on OBJECT::[sys].[dm_sql_referenced_entities]"]
-    );
     // A table's impact read asks only the referencing function, so it reads;
     // a column's asks this one too, and refuses naming it (#1717 review).
     rename_impact(&mut lp, &rename)
@@ -8365,12 +8356,10 @@ async fn a_denied_dependency_function_is_a_readiness_gap() {
         .await
         .expect("revoke the deny");
 
-    // The referencing-entities function, read only by an apply that renames:
-    // advice, and that rename's impact read refuses by name (#1717).
+    // The referencing-entities function, met only by an apply that renames:
+    // that rename's impact read refuses by name (#1717).
     drop(lp);
     let mut lp = connect_live(&as_login).await.expect("reconnect");
-    let (_, advice) = schema_scoped_report(&mut lp).await;
-    assert!(!advice.iter().any(|a| a == referencing), "{advice:?}");
     rename_impact(&mut lp, &rename)
         .await
         .expect("the rename's impact reads as the login");
@@ -8382,9 +8371,6 @@ async fn a_denied_dependency_function_is_a_readiness_gap() {
         .expect("deny");
     drop(lp);
     let mut lp = connect_live(&as_login).await.expect("reconnect");
-    let (gaps, advice) = schema_scoped_report(&mut lp).await;
-    assert_eq!(gaps, Vec::<String>::new());
-    assert!(advice.iter().any(|a| a == referencing), "{advice:?}");
     let refused = rename_impact(&mut lp, &rename)
         .await
         .expect_err("the rename's impact read refuses under the deny")
@@ -8424,10 +8410,15 @@ async fn a_denied_dependency_function_is_a_readiness_gap() {
         .await
         .expect("revoke the deny");
 
-    // Negative: with the denies gone, ready again.
+    // Negative: with the denies gone, both reads work again.
     drop(lp);
     let mut lp = connect_live(&as_login).await.expect("reconnect");
-    assert_eq!(schema_scoped_report(&mut lp).await.0, Vec::<String>::new());
+    pbps_mssql::catalog::introspect(&mut lp)
+        .await
+        .expect("the pull reads again");
+    rename_impact(&mut lp, &RenameTarget::Column("dbo.t.a".parse().unwrap()))
+        .await
+        .expect("and a column's impact read");
     drop(lp);
     db.drop().await;
     let mut admin = connect_live(&conn_str()).await.expect("connect");
@@ -8438,1330 +8429,6 @@ async fn a_denied_dependency_function_is_a_readiness_gap() {
         .await
         .expect("drop owned master user");
     drop_login(&login).await;
-}
-
-/// `doctor`'s gaps and advice for a login managing `dbo` only, each as
-/// `permission on securable`.
-async fn schema_scoped_report(lp: &mut pbps_db::Conn) -> (Vec<String>, Vec<String>) {
-    let held = pbps_mssql::doctor::permissions(
-        lp,
-        &[],
-        &["dbo".to_owned()],
-        &Default::default(),
-        &pbps_mssql::doctor::GrantTargets::default(),
-        &pbps_mssql::doctor::DataTables::new(),
-        &Default::default(),
-        &pbps_model::IdsFile::default(),
-    )
-    .await
-    .expect("read permissions");
-    let render = |gaps: Vec<pbps_mssql::doctor::Gap>| {
-        gaps.iter()
-            .map(|g| format!("{} on {}", g.permission, g.securable()))
-            .collect()
-    };
-    (
-        render(pbps_mssql::doctor::missing(&held)),
-        render(pbps_mssql::doctor::advised(&held)),
-    )
-}
-
-/// The permission check against a real least-privilege login.
-///
-/// This is the shape the check exists for and the shape no unit test can
-/// verify: `sa` holds `CONTROL`, which used to short-circuit the whole list —
-/// that is how three permission bugs survived the first live test, and the
-/// shortcut has since been removed for a fourth reason (see
-/// `a_deny_beats_control_and_the_readiness_check_sees_it`). It is also the only way
-/// to find out whether `HAS_PERMS_BY_NAME` really answers the question — that
-/// a grant on a *schema* satisfies a requirement the earlier version asked for
-/// on the database, and reported as missing.
-#[tokio::test]
-#[ignore = "needs a live SQL Server; set PBPS_TEST_DB (see scripts/live-tests.sh)"]
-async fn a_schema_scoped_grant_satisfies_the_readiness_check() {
-    let mut db = TestDb::create("doctorperm").await;
-    let login = format!("pbps_lp_{}", std::process::id());
-    // Not a secret: this login exists for the length of one test inside a
-    // throwaway container, and it is dropped below.
-    let password = "pbpsLeastPrivilege!1";
-
-    db.conn
-        .execute(&format!(
-            "USE master; \
-             IF SUSER_ID('{login}') IS NOT NULL DROP LOGIN [{login}]; \
-             CREATE LOGIN [{login}] WITH PASSWORD = '{password}', CHECK_POLICY = OFF;"
-        ))
-        .await
-        .expect("create login");
-    // Exactly what a careful DBA would grant, and nothing more: the schema-scoped
-    // permissions on the schema, the four CREATEs at the database (SQL Server
-    // will not grant them lower), and no database-wide ALTER or SELECT at all.
-    // Not `SELECT` on `sys.sql_expression_dependencies` either: only the
-    // hidden-referrer proof reads it since #1644, so it is advice.
-    db.conn
-        .execute(&format!(
-            "USE [{0}]; \
-             CREATE USER [{login}] FOR LOGIN [{login}]; \
-             GRANT VIEW DEFINITION, SELECT, INSERT, DELETE, ALTER, REFERENCES \
-             ON SCHEMA::dbo TO [{login}]; \
-             GRANT CREATE TABLE, CREATE VIEW, CREATE PROCEDURE, CREATE FUNCTION TO [{login}];",
-            db.name
-        ))
-        .await
-        .expect("grant");
-
-    let base = conn_str();
-    let as_login = base
-        .split(';')
-        .filter(|p| {
-            let k = p
-                .split('=')
-                .next()
-                .unwrap_or("")
-                .trim()
-                .to_ascii_lowercase();
-            !matches!(
-                k.as_str(),
-                "user id" | "uid" | "password" | "pwd" | "database"
-            )
-        })
-        .collect::<Vec<_>>()
-        .join(";");
-    let as_login = format!(
-        "{as_login};User Id={login};Password={password};Database={}",
-        db.name
-    );
-
-    let mut lp = connect_live(&as_login).await.expect("connect as the login");
-    let held = pbps_mssql::doctor::permissions(
-        &mut lp,
-        &[],
-        &["dbo".to_owned()],
-        &Default::default(),
-        &pbps_mssql::doctor::GrantTargets::default(),
-        &pbps_mssql::doctor::DataTables::new(),
-        &Default::default(),
-        &pbps_model::IdsFile::default(),
-    )
-    .await
-    .expect("read permissions");
-
-    // The point of the whole change: none of these are held on the *database*,
-    // which is what the first version of this check asked about.
-    assert!(
-        !held.database.contains("ALTER"),
-        "the test's own premise is wrong if this login has database-wide ALTER: {held:?}"
-    );
-    assert!(!held.database.contains("CONTROL"), "{held:?}");
-    let gaps = pbps_mssql::doctor::missing(&held);
-    assert!(
-        gaps.is_empty(),
-        "a correctly granted least-privilege login was reported as missing: {gaps:?}"
-    );
-    // Ready, and advised the two grants the hidden-referrer proof needs
-    // (#1644): database `VIEW DEFINITION` and `SELECT` on the view.
-    let advice: Vec<String> = pbps_mssql::doctor::advised(&held)
-        .iter()
-        .map(|g| format!("{} on {}", g.permission, g.securable()))
-        .collect();
-    assert_eq!(
-        advice,
-        [
-            "VIEW DEFINITION on the database",
-            "SELECT on OBJECT::[sys].[sql_expression_dependencies]"
-        ],
-        "{held:?}"
-    );
-    // Holding both, no advice.
-    db.conn
-        .execute(&format!(
-            "USE [{}]; GRANT VIEW DEFINITION TO [{login}]; \
-             GRANT SELECT ON sys.sql_expression_dependencies TO [{login}];",
-            db.name
-        ))
-        .await
-        .expect("grant the advised");
-    drop(lp);
-    let mut lp = connect_live(&as_login).await.expect("reconnect");
-    let held = pbps_mssql::doctor::permissions(
-        &mut lp,
-        &[],
-        &["dbo".to_owned()],
-        &Default::default(),
-        &pbps_mssql::doctor::GrantTargets::default(),
-        &pbps_mssql::doctor::DataTables::new(),
-        &Default::default(),
-        &pbps_model::IdsFile::default(),
-    )
-    .await
-    .expect("read permissions");
-    let advice = pbps_mssql::doctor::advised(&held);
-    assert!(advice.is_empty(), "{advice:?}");
-
-    // The negative case, and the dangerous one: it can take the deployment lock
-    // but not release it. `apply` would commit the schema change and only then
-    // fail, leaving a stale lock for the next pipeline.
-    db.conn
-        .execute(&format!(
-            "USE [{}]; REVOKE DELETE ON SCHEMA::dbo FROM [{login}];",
-            db.name
-        ))
-        .await
-        .expect("revoke");
-    drop(lp);
-    let mut lp = connect_live(&as_login).await.expect("reconnect");
-    let held = pbps_mssql::doctor::permissions(
-        &mut lp,
-        &[],
-        &["dbo".to_owned()],
-        &Default::default(),
-        &pbps_mssql::doctor::GrantTargets::default(),
-        &pbps_mssql::doctor::DataTables::new(),
-        &Default::default(),
-        &pbps_model::IdsFile::default(),
-    )
-    .await
-    .expect("read permissions");
-    let gaps = pbps_mssql::doctor::missing(&held);
-    assert_eq!(gaps.len(), 1, "{gaps:?}");
-    assert_eq!(gaps[0].permission, "DELETE");
-    assert_eq!(gaps[0].securable(), "SCHEMA::[dbo]");
-
-    // And the narrowest shape of all: the ledger tables exist, and INSERT and
-    // DELETE are granted on *those two objects* rather than on the schema. Only
-    // an object-scope question can see that grant; a schema-scope one reports
-    // it missing, which is the same over-demand at one level further down.
-    // Before the ledger exists, creating it needs ALTER on its schema on top of
-    // the database-level CREATE TABLE. This is the case a `doctor` that said
-    // "ready" would strand at the first `ensure_tables`, so it is checked
-    // against a real server rather than reasoned about.
-    db.conn
-        .execute(&format!(
-            "USE [{}]; REVOKE ALTER ON SCHEMA::dbo FROM [{login}];",
-            db.name
-        ))
-        .await
-        .expect("revoke alter");
-    drop(lp);
-    let mut lp = connect_live(&as_login).await.expect("reconnect");
-    // As a project that manages `app`, so the gap can only be the ledger's own
-    // creation requirement and not the ordinary managed-schema `ALTER`.
-    let held = pbps_mssql::doctor::permissions(
-        &mut lp,
-        &[],
-        &["app".to_owned()],
-        &Default::default(),
-        &pbps_mssql::doctor::GrantTargets::default(),
-        &pbps_mssql::doctor::DataTables::new(),
-        &Default::default(),
-        &pbps_model::IdsFile::default(),
-    )
-    .await
-    .expect("read permissions");
-    let gaps = pbps_mssql::doctor::missing(&held);
-    assert!(
-        gaps.iter()
-            .any(|g| g.permission == "ALTER" && g.securable() == "SCHEMA::[dbo]"),
-        "an account that cannot create the ledger must not pass readiness: {gaps:?}"
-    );
-    db.conn
-        .execute(&format!(
-            "USE [{}]; GRANT ALTER ON SCHEMA::dbo TO [{login}];",
-            db.name
-        ))
-        .await
-        .expect("restore alter");
-
-    pbps_mssql::state::ensure_tables(&mut db.conn)
-        .await
-        .expect("create the ledger");
-    db.conn
-        .execute(&format!(
-            "USE [{0}]; \
-             REVOKE INSERT, DELETE ON SCHEMA::dbo FROM [{login}]; \
-             GRANT INSERT, DELETE ON OBJECT::dbo.__pbps_state TO [{login}]; \
-             GRANT INSERT, DELETE ON OBJECT::dbo.__pbps_lock TO [{login}];",
-            db.name
-        ))
-        .await
-        .expect("grant on the ledger objects");
-    drop(lp);
-    let mut lp = connect_live(&as_login).await.expect("reconnect");
-    let held = pbps_mssql::doctor::permissions(
-        &mut lp,
-        &[],
-        &["dbo".to_owned()],
-        &Default::default(),
-        &pbps_mssql::doctor::GrantTargets::default(),
-        &pbps_mssql::doctor::DataTables::new(),
-        &Default::default(),
-        &pbps_model::IdsFile::default(),
-    )
-    .await
-    .expect("read permissions");
-    assert!(
-        !held.schemas["dbo"].contains("INSERT"),
-        "the premise is wrong if the schema grant survived the revoke: {held:?}"
-    );
-    let gaps = pbps_mssql::doctor::missing(&held);
-    assert!(
-        gaps.is_empty(),
-        "a grant on the ledger objects alone was reported as missing: {gaps:?}"
-    );
-
-    // Half a ledger: one table dropped by hand, the other still carrying its
-    // object grants. The scope has to be chosen per table — object where the
-    // table is, schema where it is not — because the grant that will cover the
-    // one `ensure_tables` is about to recreate can only be the schema's. Asking
-    // once for the pair let this account pass readiness and then be denied on
-    // the state read, so it is checked against a real server.
-    db.conn
-        .execute(&format!("USE [{0}]; DROP TABLE dbo.__pbps_state;", db.name))
-        .await
-        .expect("drop the state table");
-    drop(lp);
-    let mut lp = connect_live(&as_login).await.expect("reconnect");
-    let held = pbps_mssql::doctor::permissions(
-        &mut lp,
-        &[],
-        &["dbo".to_owned()],
-        &Default::default(),
-        &pbps_mssql::doctor::GrantTargets::default(),
-        &pbps_mssql::doctor::DataTables::new(),
-        &Default::default(),
-        &pbps_model::IdsFile::default(),
-    )
-    .await
-    .expect("read permissions");
-    assert_eq!(
-        held.ledger_objects.len(),
-        1,
-        "the premise: exactly one ledger table survives: {held:?}"
-    );
-    let gaps = pbps_mssql::doctor::missing(&held);
-    // INSERT and DELETE only: this login still holds `SELECT ON SCHEMA::dbo`
-    // from the top of the test, so the ledger read is genuinely satisfied and
-    // reporting it would be the over-demand, not the fix. The unit test covers
-    // all three by clearing the schema grants outright.
-    for permission in ["INSERT", "DELETE"] {
-        assert!(
-            gaps.iter()
-                .any(|g| g.permission == permission && g.securable() == "SCHEMA::[dbo]"),
-            "{permission} for the table still to be created was not asked for: {gaps:?}"
-        );
-    }
-    // The surviving table is still answered where its grant actually sits, or
-    // the account would be told to re-grant what it already holds.
-    assert!(
-        !gaps
-            .iter()
-            .any(|g| g.securable() == "OBJECT::[dbo].[__pbps_lock]"),
-        "{gaps:?}"
-    );
-
-    // Restored for the checks below: recreating the table also drops the object
-    // grants that were on the old one.
-    pbps_mssql::state::ensure_tables(&mut db.conn)
-        .await
-        .expect("recreate the ledger");
-    db.conn
-        .execute(&format!(
-            "USE [{0}]; GRANT INSERT, DELETE ON OBJECT::dbo.__pbps_state TO [{login}];",
-            db.name
-        ))
-        .await
-        .expect("re-grant on the recreated state table");
-
-    // And once the ledger exists, the creation permission is spent: writing rows
-    // needs INSERT and DELETE, not ALTER. Asked as a project that manages `app`
-    // rather than `dbo` — with `dbo` managed, ALTER there is required for the
-    // ordinary reason and this would say nothing.
-    db.conn
-        .execute(&format!(
-            "USE [{}]; REVOKE ALTER ON SCHEMA::dbo FROM [{login}];",
-            db.name
-        ))
-        .await
-        .expect("revoke alter again");
-    drop(lp);
-    let mut lp = connect_live(&as_login).await.expect("reconnect");
-    let held = pbps_mssql::doctor::permissions(
-        &mut lp,
-        &[],
-        &["app".to_owned()],
-        &Default::default(),
-        &pbps_mssql::doctor::GrantTargets::default(),
-        &pbps_mssql::doctor::DataTables::new(),
-        &Default::default(),
-        &pbps_model::IdsFile::default(),
-    )
-    .await
-    .expect("read permissions");
-    let gaps = pbps_mssql::doctor::missing(&held);
-    assert!(
-        !gaps.iter().any(|g| g.permission == "ALTER"),
-        "ALTER on the ledger schema must not be demanded once it exists: {gaps:?}"
-    );
-
-    // A declared schema spelled differently from the catalog. On a
-    // case-insensitive database `App` and `app` are the same schema, and the
-    // server says so — but the answer used to come back under the *catalog's*
-    // spelling, so the caller looked up the name it asked with and missed.
-    // `doctor` then called an existing schema absent and advised creating it.
-    // Its own batch: `CREATE SCHEMA` must be the first statement in one, so it
-    // cannot share a batch with the `USE`.
-    db.conn
-        .execute(&format!("USE [{}];", db.name))
-        .await
-        .expect("use");
-    db.conn
-        .execute("CREATE SCHEMA [app];")
-        .await
-        .expect("create app schema");
-    let held = pbps_mssql::doctor::permissions(
-        &mut lp,
-        &[],
-        &["App".to_owned()],
-        &Default::default(),
-        &pbps_mssql::doctor::GrantTargets::default(),
-        &pbps_mssql::doctor::DataTables::new(),
-        &Default::default(),
-        &pbps_model::IdsFile::default(),
-    )
-    .await
-    .expect("read permissions");
-    assert!(
-        held.absent_schemas.is_empty(),
-        "a schema that exists under another casing must not be reported absent: {held:?}"
-    );
-    assert!(
-        held.schemas.contains_key("App"),
-        "the answer must come back under the requested spelling: {held:?}"
-    );
-
-    // A declared schema the database does not have. Only a real `sys.schemas`
-    // can answer this, and it is the case `doctor` used to pass in silence:
-    // nothing in the tool emits `CREATE SCHEMA`, so the first
-    // `CREATE TABLE [nowhere].[...]` would have failed right after a clean
-    // readiness report.
-    let held = pbps_mssql::doctor::permissions(
-        &mut lp,
-        &[],
-        &["nowhere".to_owned()],
-        &Default::default(),
-        &pbps_mssql::doctor::GrantTargets::default(),
-        &pbps_mssql::doctor::DataTables::new(),
-        &Default::default(),
-        &pbps_model::IdsFile::default(),
-    )
-    .await
-    .expect("read permissions");
-    assert!(
-        held.absent_schemas.contains("nowhere"),
-        "a declared schema the database lacks must be reported: {held:?}"
-    );
-    assert!(
-        !held.absent_schemas.contains("dbo"),
-        "the ledger's schema is not a declaration problem: {held:?}"
-    );
-
-    drop(lp);
-    let name = db.name.clone();
-    db.drop().await;
-    drop_login(&login).await;
-    let _ = name;
-}
-
-/// A declared `exact` table with one row and one correctable column, which is
-/// what `app.t` below is: the demand travels through `DataDemand::of`, the one
-/// place a declaration is read, rather than being hand-made here.
-fn seeded_table() -> pbps_mssql::doctor::DataDemand {
-    seeded_table_with(&["label"])
-}
-
-/// The same, with the correctable columns named — the set an emitted `UPDATE`
-/// could reach, and therefore the set the permission has to cover.
-fn seeded_table_with(columns: &[&str]) -> pbps_mssql::doctor::DataDemand {
-    declared_table(pbps_model::DataMode::Exact, columns)
-}
-
-/// The same declaration under `mode: ensure`: its rows are inserted and
-/// corrected and never removed, so no emitted statement is a `DELETE` and
-/// nothing about it demands the count that precedes one.
-fn ensured_table() -> pbps_mssql::doctor::DataDemand {
-    declared_table(pbps_model::DataMode::Ensure, &["label"])
-}
-
-/// One declared table with one row, read through `DataDemand::of` — the one
-/// place a declaration is turned into the statements it could emit.
-fn declared_table(mode: pbps_model::DataMode, columns: &[&str]) -> pbps_mssql::doctor::DataDemand {
-    let ty: pbps_model::ColumnType = "varchar(20)".parse().unwrap();
-    let mut t = pbps_model::schema::Table {
-        primary_key: Some(pbps_model::schema::PrimaryKey {
-            name: None,
-            columns: vec!["code".into()],
-            storage_parameters: Default::default(),
-            filegroup: None,
-        }),
-        data: Some(pbps_model::TableData {
-            mode,
-            rows: [(
-                pbps_model::RowKey("a".to_owned()),
-                pbps_model::Row(Default::default()),
-            )]
-            .into_iter()
-            .collect(),
-        }),
-        ..Default::default()
-    };
-    t.columns
-        .insert("code".into(), pbps_model::Column::new(ty.clone()));
-    for column in columns {
-        t.columns
-            .insert((*column).into(), pbps_model::Column::new(ty.clone()));
-    }
-    pbps_mssql::doctor::DataDemand::of(&t).expect("a table with a declared row demands something")
-}
-
-/// The readiness question for one project's declared data tables, asked the
-/// way `doctor` asks it.
-async fn data_permissions(
-    conn: &mut Conn,
-    data: &pbps_mssql::doctor::DataTables,
-) -> pbps_mssql::doctor::Held {
-    pbps_mssql::doctor::permissions(
-        conn,
-        &[],
-        &["app".to_owned()],
-        &Default::default(),
-        &pbps_mssql::doctor::GrantTargets::default(),
-        data,
-        &Default::default(),
-        &pbps_model::IdsFile::default(),
-    )
-    .await
-    .expect("read permissions")
-}
-
-// Object-level controls need target identities but no column fallback.
-fn reference_names(objects: &[pbps_model::ObjectName]) -> pbps_db::doctor::ReferencedColumns {
-    objects
-        .iter()
-        .cloned()
-        .map(|object| (object, Default::default()))
-        .collect()
-}
-
-/// The readiness question for one project's foreign-key targets outside the
-/// managed schemas, asked the way `doctor` asks it.
-async fn referenced_permissions(
-    conn: &mut Conn,
-    referenced: &pbps_db::doctor::ReferencedColumns,
-) -> pbps_mssql::doctor::Held {
-    pbps_mssql::doctor::permissions(
-        conn,
-        &[],
-        &["app".to_owned()],
-        referenced,
-        &pbps_mssql::doctor::GrantTargets::default(),
-        &pbps_mssql::doctor::DataTables::new(),
-        &Default::default(),
-        &pbps_model::IdsFile::default(),
-    )
-    .await
-    .expect("read permissions")
-}
-
-/// The gaps as the report spells them, sorted so an assertion names the whole
-/// set rather than whichever one came first.
-fn named_gaps(held: &pbps_mssql::doctor::Held) -> Vec<String> {
-    let mut out: Vec<String> = pbps_mssql::doctor::missing(held)
-        .iter()
-        .map(|g| format!("{} on {}", g.permission, g.securable()))
-        .collect();
-    out.sort();
-    out
-}
-
-/// Reference data needs DML that `ALTER ON SCHEMA` does not confer, and it is
-/// authorized on the **table** — both measured on the engine rather than
-/// reasoned about.
-///
-/// This is the shape no unit test can settle. Three claims here are about SQL
-/// Server: that an account granted everything `doctor` asked of a project with
-/// no `data:` block still cannot write a declared row; that a grant on the
-/// table alone satisfies the object question and not the schema one; and that
-/// a `DENY` on the table refuses the statement while the schema grant still
-/// answers 1. The only way to know any of them is to hold the grants and try
-/// the statement.
-///
-/// The managed schema here is `app`, not `dbo`: the ledger's own `INSERT` and
-/// `DELETE` on `dbo` would otherwise cover the very gap this is about.
-#[tokio::test]
-#[ignore = "needs a live SQL Server; set PBPS_TEST_DB (see scripts/live-tests.sh)"]
-async fn declared_rows_need_dml_that_alter_on_the_schema_does_not_confer() {
-    let mut db = TestDb::create("doctordata").await;
-    let login = format!("pbps_dml_{}", std::process::id());
-    // Not a secret: this login exists for the length of one test inside a
-    // throwaway container, and it is dropped below.
-    let password = "pbpsLeastPrivilege!1";
-
-    db.conn
-        .execute(&format!(
-            "USE master; \
-             IF SUSER_ID('{login}') IS NOT NULL DROP LOGIN [{login}]; \
-             CREATE LOGIN [{login}] WITH PASSWORD = '{password}', CHECK_POLICY = OFF;"
-        ))
-        .await
-        .expect("create login");
-    // Exactly the list `doctor` printed before reference data was on it: the
-    // managed permissions on `app`, the ledger's own on `dbo` (the tables do
-    // not exist yet, so those fall back to the schema), the four database
-    // `CREATE`s, and the database-wide `VIEW DEFINITION` the count before a
-    // reference-data `DELETE` asks for (DECISIONS 505). No DML anywhere near
-    // `app`.
-    // `CREATE SCHEMA` has to be first in its batch, so it travels inside an
-    // `EXEC`, which gives it one of its own.
-    db.conn
-        .execute(&format!(
-            "USE [{0}]; \
-             EXEC(N'CREATE SCHEMA app;'); \
-             CREATE USER [{login}] FOR LOGIN [{login}]; \
-             GRANT VIEW DEFINITION, SELECT, ALTER, REFERENCES ON SCHEMA::app TO [{login}]; \
-             GRANT SELECT, INSERT, DELETE, ALTER ON SCHEMA::dbo TO [{login}]; \
-             GRANT CREATE TABLE, CREATE VIEW, CREATE PROCEDURE, CREATE FUNCTION TO [{login}]; \
-             GRANT SELECT ON sys.sql_expression_dependencies TO [{login}]; \
-             GRANT VIEW DEFINITION TO [{login}];",
-            db.name
-        ))
-        .await
-        .expect("grant");
-    // The table the declaration would carry rows for, created by the owner so
-    // that the login's failure below is about DML and not about the DDL.
-    db.conn
-        .execute(
-            "CREATE TABLE app.t (code varchar(20) NOT NULL PRIMARY KEY, \
-             label nvarchar(50) NOT NULL); INSERT INTO app.t VALUES ('a', N'A');",
-        )
-        .await
-        .expect("create the data table");
-
-    let base_no_credentials = conn_str()
-        .split(';')
-        .filter(|p| {
-            let k = p
-                .split('=')
-                .next()
-                .unwrap_or("")
-                .trim()
-                .to_ascii_lowercase();
-            !matches!(
-                k.as_str(),
-                "user id" | "uid" | "password" | "pwd" | "database"
-            )
-        })
-        .collect::<Vec<_>>()
-        .join(";");
-    let as_login = format!(
-        "{base_no_credentials};User Id={login};Password={password};Database={}",
-        db.name
-    );
-    let mut lp = connect_live(&as_login).await.expect("connect as the login");
-
-    // The premise, measured: `ALTER` on the schema lets this login change the
-    // table's shape and still refuses every row statement on it. Three
-    // separate refusals, because the three permissions are granted separately
-    // and a single one would not say which of them `ALTER` covers.
-    lp.execute("ALTER TABLE app.t ADD note nvarchar(10) NULL;")
-        .await
-        .expect("ALTER on the schema really does authorize the DDL");
-    for statement in [
-        "INSERT INTO app.t (code, label) VALUES ('b', N'B');",
-        "UPDATE app.t SET label = N'B' WHERE code = 'a';",
-        "DELETE FROM app.t WHERE code = 'a';",
-    ] {
-        let refused = lp.execute(statement).await;
-        assert!(
-            refused.is_err(),
-            "ALTER on the schema must not confer DML, but `{statement}` succeeded"
-        );
-    }
-
-    // With no `data:` block the account is ready, which is what makes every
-    // assertion below about reference data and not about a grant this test
-    // forgot.
-    let none = pbps_mssql::doctor::DataTables::new();
-    let held = data_permissions(&mut lp, &none).await;
-    let gaps = pbps_mssql::doctor::missing(&held);
-    assert!(
-        gaps.is_empty(),
-        "a project declaring no row was reported as missing: {gaps:?}"
-    );
-
-    // Declaring rows in `app.t`, the three refusals above become three gaps,
-    // on the table — the report the operator needed before `apply` took the
-    // lock.
-    let exact: pbps_mssql::doctor::DataTables = [("app.t".parse().unwrap(), seeded_table())]
-        .into_iter()
-        .collect();
-    let held = data_permissions(&mut lp, &exact).await;
-    assert_eq!(
-        named_gaps(&held),
-        [
-            "DELETE on OBJECT::[app].[t]",
-            "INSERT on OBJECT::[app].[t]",
-            "UPDATE on OBJECT::[app].[t]",
-        ],
-        "{held:?}"
-    );
-
-    // Granted on the **table** and nowhere wider — the shape a careful DBA
-    // reaches for, and the one a schema-scoped question calls a gap. The
-    // account is ready and the row statements run.
-    db.conn
-        .execute(&format!(
-            "USE [{0}]; GRANT INSERT, UPDATE, DELETE ON app.t TO [{login}];",
-            db.name
-        ))
-        .await
-        .expect("grant the DML on the table");
-    drop(lp);
-    let mut lp = connect_live(&as_login).await.expect("reconnect");
-    let held = data_permissions(&mut lp, &exact).await;
-    assert!(
-        !held.schemas["app"].contains("INSERT"),
-        "the premise: nothing is held on the schema: {held:?}"
-    );
-    let gaps = pbps_mssql::doctor::missing(&held);
-    assert!(gaps.is_empty(), "{gaps:?}");
-    for statement in [
-        "INSERT INTO app.t (code, label) VALUES ('b', N'B');",
-        "UPDATE app.t SET label = N'B' WHERE code = 'a';",
-        "DELETE FROM app.t WHERE code = 'a';",
-    ] {
-        lp.execute(statement)
-            .await
-            .unwrap_or_else(|e| panic!("`{statement}` was still refused: {e}"));
-    }
-
-    // The converse, and the worse direction: the whole schema granted with the
-    // one table denied. A schema-scoped question answers 1 and would report
-    // ready; the statement really fails. Only the object question sees it.
-    db.conn
-        .execute(&format!(
-            "USE [{0}]; \
-             REVOKE INSERT, UPDATE, DELETE ON app.t FROM [{login}]; \
-             GRANT INSERT, UPDATE, DELETE ON SCHEMA::app TO [{login}]; \
-             DENY INSERT ON app.t TO [{login}];",
-            db.name
-        ))
-        .await
-        .expect("grant the schema and deny the table");
-    drop(lp);
-    let mut lp = connect_live(&as_login).await.expect("reconnect");
-    let held = data_permissions(&mut lp, &exact).await;
-    assert!(
-        held.schemas["app"].contains("INSERT"),
-        "the premise: the schema grant stands: {held:?}"
-    );
-    assert!(
-        lp.execute("INSERT INTO app.t (code, label) VALUES ('c', N'C');")
-            .await
-            .is_err(),
-        "the premise: the DENY really refuses the statement"
-    );
-    assert_eq!(
-        named_gaps(&held),
-        ["INSERT on OBJECT::[app].[t]"],
-        "{held:?}"
-    );
-
-    // A table this deployment has still to create: no object to ask about, so
-    // the question falls back to its schema — every first deployment of a
-    // project that seeds rows. `app` carries the DML here, so it is ready.
-    let unbuilt: pbps_mssql::doctor::DataTables =
-        [("app.unbuilt".parse().unwrap(), seeded_table())]
-            .into_iter()
-            .collect();
-    let held = data_permissions(&mut lp, &unbuilt).await;
-    assert!(
-        held.data_objects.is_empty(),
-        "a table that is not there has no object row: {held:?}"
-    );
-    let gaps = pbps_mssql::doctor::missing(&held);
-    assert!(gaps.is_empty(), "the schema grant covers it: {gaps:?}");
-
-    // And with the schema's DML gone, that same fallback is what reports the
-    // gap — at the schema, the only place a grant can sit before the table
-    // exists.
-    db.conn
-        .execute(&format!(
-            "USE [{0}]; REVOKE INSERT, UPDATE, DELETE ON SCHEMA::app FROM [{login}];",
-            db.name
-        ))
-        .await
-        .expect("revoke the schema DML");
-    drop(lp);
-    let mut lp = connect_live(&as_login).await.expect("reconnect");
-    let held = data_permissions(&mut lp, &unbuilt).await;
-    assert_eq!(
-        named_gaps(&held),
-        [
-            "DELETE on SCHEMA::[app]",
-            "INSERT on SCHEMA::[app]",
-            "UPDATE on SCHEMA::[app]",
-        ],
-        "{held:?}"
-    );
-
-    drop(lp);
-    drop_login(&login).await;
-    db.drop().await;
-}
-
-/// Every object name `doctor` asks about is the *declared* one
-/// (`crates/pbps-cli/src/doctor.rs`), and a pending rename has not
-/// necessarily reached a given environment yet. `sp_rename` keeps a `GRANT`
-/// or a `DENY` with the object rather than with the name it was asked under
-/// (measured on the pinned image, issue #133) — so a question asked under the
-/// declared name finds nothing there and silently falls back to the schema: a
-/// careful DBA's object-level grant reads as a gap it does not have, and an
-/// object-level `DENY` that really blocks the deployment does not.
-///
-/// This environment holds `app.old_name`; the project's own ids file already
-/// calls the same uid `app.new_name` — the rename a `plan` would emit, not
-/// yet applied here. `doctor` reads the declared side and asks about
-/// `app.new_name`; the login's grant and deny below are on `app.old_name`, so
-/// only the resolution this test measures can connect the two.
-#[tokio::test]
-#[ignore = "needs a live SQL Server; set PBPS_TEST_DB (see scripts/live-tests.sh)"]
-async fn a_grant_on_a_renamed_objects_current_name_is_seen_under_the_declared_one() {
-    let mut db = TestDb::create("doctorrename").await;
-    let login = format!("pbps_rn_{}", std::process::id());
-    // Not a secret: this login exists for the length of one test inside a
-    // throwaway container, and it is dropped below.
-    let password = "pbpsLeastPrivilege!1";
-    let as_login = least_privilege_login(&mut db, &login, password).await;
-
-    // The physical table this environment actually has, still under its
-    // current name: the rename this test is about has not been applied here.
-    db.conn
-        .execute(
-            "CREATE TABLE app.old_name (code varchar(20) NOT NULL PRIMARY KEY, \
-             label nvarchar(50) NOT NULL);",
-        )
-        .await
-        .expect("create the table under its current name");
-
-    // The environment's own recorded ids say this uid is `app.old_name`
-    // here. The project's ids file already moved the same uid to
-    // `app.new_name` — a plan applied to some other environment, or simply
-    // staged and not yet run against this one.
-    let uid: Uid = "t_renam1".parse().expect("a well-formed table uid");
-    let mut recorded_ids = IdsFile::default();
-    recorded_ids
-        .tables
-        .insert(uid.clone(), "app.old_name".parse().unwrap());
-    let mut project_ids = IdsFile::default();
-    project_ids
-        .tables
-        .insert(uid, "app.new_name".parse().unwrap());
-    pbps_mssql::state::record(
-        &mut db.conn,
-        &snapshot(
-            pbps_model::StateKind::Apply,
-            &Schema::default(),
-            &recorded_ids,
-        ),
-    )
-    .await
-    .expect("record the environment's own state");
-
-    // Declared under the *new* name — the way `doctor` reads it off the
-    // declarations, which already name the rename's destination.
-    let data: pbps_mssql::doctor::DataTables = [("app.new_name".parse().unwrap(), seeded_table())]
-        .into_iter()
-        .collect();
-
-    // Granted on the table alone, under its *current* name — the shape a
-    // careful DBA reaches for, and the only name this environment has ever
-    // had for the object.
-    db.conn
-        .execute(&format!(
-            "USE [{0}]; GRANT INSERT, UPDATE, DELETE ON app.old_name TO [{login}];",
-            db.name
-        ))
-        .await
-        .expect("grant the DML on the object's current name");
-
-    let mut lp = connect_live(&as_login).await.expect("connect as the login");
-    let held = pbps_mssql::doctor::permissions(
-        &mut lp,
-        &[],
-        &["app".to_owned()],
-        &Default::default(),
-        &pbps_mssql::doctor::GrantTargets::default(),
-        &data,
-        &Default::default(),
-        &project_ids,
-    )
-    .await
-    .expect("read permissions");
-    assert!(
-        !held.schemas["app"].contains("INSERT"),
-        "the premise: nothing is held on the schema: {held:?}"
-    );
-    let gaps = pbps_mssql::doctor::missing(&held);
-    assert!(
-        gaps.is_empty(),
-        "a grant on the object's current name must be seen, though the \
-         declarations already call it something else: {gaps:?}"
-    );
-
-    // The converse, and the worse direction: the whole schema granted, with a
-    // `DENY` on the object's current name. Asked under the declared name —
-    // which the object does not answer to here — the question would find
-    // nothing to deny and fall back to the schema, reporting ready while the
-    // statement really fails.
-    db.conn
-        .execute(&format!(
-            "USE [{0}]; \
-             REVOKE INSERT, UPDATE, DELETE ON app.old_name FROM [{login}]; \
-             GRANT INSERT, UPDATE, DELETE ON SCHEMA::app TO [{login}]; \
-             DENY INSERT ON app.old_name TO [{login}];",
-            db.name
-        ))
-        .await
-        .expect("grant the schema and deny the object's current name");
-    drop(lp);
-    let mut lp = connect_live(&as_login).await.expect("reconnect");
-    let held = pbps_mssql::doctor::permissions(
-        &mut lp,
-        &[],
-        &["app".to_owned()],
-        &Default::default(),
-        &pbps_mssql::doctor::GrantTargets::default(),
-        &data,
-        &Default::default(),
-        &project_ids,
-    )
-    .await
-    .expect("read permissions");
-    assert!(
-        held.schemas["app"].contains("INSERT"),
-        "the premise: the schema grant stands: {held:?}"
-    );
-    assert!(
-        lp.execute("INSERT INTO app.old_name (code, label) VALUES ('a', N'A');")
-            .await
-            .is_err(),
-        "the premise: the DENY on the object's current name really refuses the statement"
-    );
-    assert_eq!(
-        named_gaps(&held),
-        ["INSERT on OBJECT::[app].[old_name]"],
-        "a DENY on the object's current name must be a gap on that object, resolved \
-         from the declared one, not silently answered by the schema grant: {held:?}"
-    );
-
-    // And the rename really happens: `sp_rename` keeps the `DENY` with the
-    // object, not with the name, so the same statement is refused under the
-    // new name too — the failure `doctor` exists to catch before `apply`
-    // gets there, not after.
-    db.conn
-        .execute("EXEC sp_rename 'app.old_name', 'new_name';")
-        .await
-        .expect("rename the table");
-    drop(lp);
-    let mut lp = connect_live(&as_login)
-        .await
-        .expect("reconnect after the rename");
-    assert!(
-        lp.execute("INSERT INTO app.new_name (code, label) VALUES ('a', N'A');")
-            .await
-            .is_err(),
-        "sp_rename keeps the DENY with the object: the INSERT must still be \
-         refused under its new name"
-    );
-
-    drop(lp);
-    drop_login(&login).await;
-    db.drop().await;
-}
-
-/// The collision the resolution above has to refuse, not just the resolution
-/// itself: a rename frees the name the departing identity carried, and the
-/// same plan can declare a *new* table under that freed name before the
-/// rename has reached this environment. Both declared names — `app.new_name`
-/// (the rename's destination) and `app.old_name` (the fresh declaration
-/// reusing what the rename frees) — resolve through the project's own ids to
-/// `app.old_name`, the one physical table this environment actually has.
-///
-/// Asking under the shared name and keying the answer by it once collapsed
-/// one of the two declarations' distinct DML demands into the other's map
-/// entry (issue #133 round 2, `Preserve distinct demands when a rename
-/// source is reused`); this test pins that `app.new_name`'s demand is
-/// answered by the object it resolves to, and `app.old_name`'s own demand —
-/// which this resolution cannot safely ask about, since the name is already
-/// confirmed to be a different identity's object — still falls back to the
-/// schema and is still reported, not silently dropped.
-#[tokio::test]
-#[ignore = "needs a live SQL Server; set PBPS_TEST_DB (see scripts/live-tests.sh)"]
-async fn a_renamed_and_a_reused_name_keep_their_own_distinct_demands() {
-    let mut db = TestDb::create("doctorreuse").await;
-    let login = format!("pbps_ru_{}", std::process::id());
-    let password = "pbpsLeastPrivilege!1";
-    let as_login = least_privilege_login(&mut db, &login, password).await;
-
-    // The one physical table this environment has, still under its current
-    // name — the rename this test is about has not been applied here, and
-    // there never was a second physical table under the name it frees.
-    db.conn
-        .execute(
-            "CREATE TABLE app.old_name (code varchar(20) NOT NULL PRIMARY KEY, \
-             label nvarchar(50) NOT NULL);",
-        )
-        .await
-        .expect("create the table under its current name");
-
-    // Object-level INSERT alone — not UPDATE, not DELETE, and nothing on the
-    // schema — so a gap reported against the wrong securable or read from
-    // the wrong identity's answer is distinguishable from one reported
-    // correctly.
-    db.conn
-        .execute(&format!(
-            "USE [{0}]; GRANT INSERT ON app.old_name TO [{login}];",
-            db.name
-        ))
-        .await
-        .expect("grant INSERT on the object's current name");
-
-    let uid1: Uid = "t_renam1".parse().expect("a well-formed table uid");
-    let uid2: Uid = "t_frees2".parse().expect("a well-formed table uid");
-    let mut recorded_ids = IdsFile::default();
-    recorded_ids
-        .tables
-        .insert(uid1.clone(), "app.old_name".parse().unwrap());
-    let mut project_ids = IdsFile::default();
-    project_ids
-        .tables
-        .insert(uid1, "app.new_name".parse().unwrap());
-    project_ids
-        .tables
-        .insert(uid2, "app.old_name".parse().unwrap());
-    pbps_mssql::state::record(
-        &mut db.conn,
-        &snapshot(
-            pbps_model::StateKind::Apply,
-            &Schema::default(),
-            &recorded_ids,
-        ),
-    )
-    .await
-    .expect("record the environment's own state");
-
-    // Both declared, under their own names: the rename's destination, and
-    // the fresh declaration reusing the name it frees.
-    let data: pbps_mssql::doctor::DataTables = [
-        ("app.new_name".parse().unwrap(), seeded_table()),
-        ("app.old_name".parse().unwrap(), seeded_table()),
-    ]
-    .into_iter()
-    .collect();
-
-    let mut lp = connect_live(&as_login).await.expect("connect as the login");
-    let held = pbps_mssql::doctor::permissions(
-        &mut lp,
-        &[],
-        &["app".to_owned()],
-        &Default::default(),
-        &pbps_mssql::doctor::GrantTargets::default(),
-        &data,
-        &Default::default(),
-        &project_ids,
-    )
-    .await
-    .expect("read permissions");
-    assert!(
-        held.schemas["app"].is_disjoint(
-            &["INSERT", "UPDATE", "DELETE"]
-                .into_iter()
-                .map(str::to_owned)
-                .collect()
-        ),
-        "the premise: nothing is held on the schema: {held:?}"
-    );
-
-    let mut named: Vec<String> = pbps_mssql::doctor::missing(&held)
-        .iter()
-        .map(|g| format!("{} on {}", g.permission, g.securable()))
-        .collect();
-    named.sort();
-    assert_eq!(
-        named,
-        [
-            // `app.new_name`'s own demand, answered by the object it
-            // actually resolves to — proof it was not collapsed into
-            // `app.old_name`'s entry or lost to it. Only INSERT was granted
-            // on the object, so UPDATE and DELETE are its gaps here.
-            "DELETE on OBJECT::[app].[old_name]",
-            // `app.old_name`'s own demand, which could not be asked about
-            // at object scope at all — the name is already confirmed to be
-            // `app.new_name`'s current object — so all three fall back to
-            // the schema instead of silently vanishing or reading the other
-            // identity's INSERT as if it were its own.
-            "DELETE on SCHEMA::[app]",
-            "INSERT on SCHEMA::[app]",
-            "UPDATE on OBJECT::[app].[old_name]",
-            "UPDATE on SCHEMA::[app]",
-        ],
-        "{:?}",
-        pbps_mssql::doctor::missing(&held)
-    );
-
-    drop(lp);
-    drop_login(&login).await;
-    db.drop().await;
-}
-
-/// The same collision, reachable through a declared grant target instead of
-/// a declared data table: `grant_targets()` resolves `granted.objects`
-/// exactly the way `data` is resolved above, and the same rename-frees-a-
-/// name-a-new-declaration-reuses shape can collide there too. GRANTED has no
-/// schema-scope fallback the way the data requirements do, so the target
-/// this resolution cannot safely ask about must be an unconditional gap —
-/// not silently dropped, and not answered from the other identity's object.
-#[tokio::test]
-#[ignore = "needs a live SQL Server; set PBPS_TEST_DB (see scripts/live-tests.sh)"]
-async fn a_granted_target_whose_name_is_reused_is_an_unconditional_gap() {
-    let mut db = TestDb::create("doctorgtreuse").await;
-    let login = format!("pbps_gr_{}", std::process::id());
-    let password = "pbpsLeastPrivilege!1";
-    let as_login = least_privilege_login(&mut db, &login, password).await;
-
-    db.conn
-        .execute(
-            "CREATE TABLE app.old_name (code varchar(20) NOT NULL PRIMARY KEY, \
-             label nvarchar(50) NOT NULL); \
-             CREATE ROLE app_writer;",
-        )
-        .await
-        .expect("create the table and the managed role");
-    // The role holds CONTROL on the one physical object, under its current
-    // name — a careful DBA's grant, on the object the rename has not
-    // reached here yet.
-    db.conn
-        .execute(&format!(
-            "USE [{0}]; \
-             GRANT CONTROL ON app.old_name TO app_writer; \
-             GRANT CREATE ROLE, ALTER ANY ROLE TO [{login}]; \
-             ALTER ROLE app_writer ADD MEMBER [{login}];",
-            db.name
-        ))
-        .await
-        .expect("grant CONTROL on the object's current name and add the login");
-
-    let uid1: Uid = "t_renam3".parse().expect("a well-formed table uid");
-    let uid2: Uid = "t_frees4".parse().expect("a well-formed table uid");
-    let mut recorded_ids = IdsFile::default();
-    recorded_ids
-        .tables
-        .insert(uid1.clone(), "app.old_name".parse().unwrap());
-    let mut project_ids = IdsFile::default();
-    project_ids
-        .tables
-        .insert(uid1, "app.new_name".parse().unwrap());
-    project_ids
-        .tables
-        .insert(uid2, "app.old_name".parse().unwrap());
-    pbps_mssql::state::record(
-        &mut db.conn,
-        &snapshot(
-            pbps_model::StateKind::Apply,
-            &Schema::default(),
-            &recorded_ids,
-        ),
-    )
-    .await
-    .expect("record the environment's own state");
-
-    // Both declared as grant targets, under their own names: the rename's
-    // destination, and the fresh declaration reusing the name it frees.
-    let targets = pbps_mssql::doctor::GrantTargets {
-        permissions: Default::default(),
-        objects: vec![
-            "app.new_name".parse().unwrap(),
-            "app.old_name".parse().unwrap(),
-        ],
-        schemas: vec![],
-        roles: vec!["app_writer".to_owned().into()],
-        ..Default::default()
-    };
-
-    let mut lp = connect_live(&as_login).await.expect("connect as the login");
-    let held = pbps_mssql::doctor::permissions(
-        &mut lp,
-        &[],
-        &["app".to_owned()],
-        &Default::default(),
-        &targets,
-        &pbps_mssql::doctor::DataTables::new(),
-        &Default::default(),
-        &project_ids,
-    )
-    .await
-    .expect("read permissions");
-
-    let mut named: Vec<String> = pbps_mssql::doctor::missing(&held)
-        .iter()
-        .map(|g| format!("{} on {}", g.permission, g.securable()))
-        .collect();
-    named.sort();
-    assert_eq!(
-        named,
-        // `app.new_name`'s own target is answered by the object it actually
-        // resolves to and is fully granted there, so it reports no gap.
-        // `app.old_name`'s own target could not be safely asked about at
-        // all, so it is an unconditional CONTROL gap under its own declared
-        // name — not silently dropped, and not answered by `app.new_name`'s
-        // CONTROL as if it were its own.
-        ["CONTROL on OBJECT::[app].[old_name]"],
-        "{:?}",
-        pbps_mssql::doctor::missing(&held)
-    );
-
-    drop(lp);
-    drop_login(&login).await;
-    db.drop().await;
-}
-
-/// The second door into the same collision, round 2's own review found
-/// (issue #133 round 3): a rename to `app.new_name` frees `app.Old_Name`,
-/// and the same plan declares a new `app.old_name` — three different Rust
-/// strings. Measured directly here rather than assumed: this container's
-/// default collation is `SQL_Latin1_General_CP1_CI_AS`, case-insensitive,
-/// so `OBJECT_ID`/`HAS_PERMS_BY_NAME` read `app.Old_Name` and `app.old_name`
-/// as the *same* securable — a claim check that trusted Rust's exact `Eq`
-/// would never see this collision, and the new table would silently inherit
-/// the departing identity's permissions answer.
-#[tokio::test]
-#[ignore = "needs a live SQL Server; set PBPS_TEST_DB (see scripts/live-tests-pg.sh)"]
-async fn a_case_differing_reused_name_collides_under_the_servers_default_collation() {
-    let mut db = TestDb::create("doctorcasereuse").await;
-    let login = format!("pbps_cs_{}", std::process::id());
-    let password = "pbpsLeastPrivilege!1";
-    let as_login = least_privilege_login(&mut db, &login, password).await;
-
-    // The one physical table this environment has, spelled with the case
-    // the recorded ids remember it under.
-    db.conn
-        .execute(
-            "CREATE TABLE app.Old_Name (code varchar(20) NOT NULL PRIMARY KEY, \
-             label nvarchar(50) NOT NULL);",
-        )
-        .await
-        .expect("create the table under its current, mixed-case name");
-
-    // Measured, not assumed: the server really does read the two spellings
-    // as one object on this container.
-    let same_object: i32 = db
-        .conn
-        .query("SELECT CASE WHEN OBJECT_ID('app.Old_Name') = OBJECT_ID('app.old_name') THEN 1 ELSE 0 END;")
-        .await
-        .expect("compare the two spellings")[0]
-        .try_get_at(0)
-        .unwrap()
-        .unwrap();
-    assert_eq!(
-        same_object, 1,
-        "the premise this test measures: the server's default collation \
-         must read `app.Old_Name` and `app.old_name` as one object"
-    );
-
-    // Object-level INSERT alone, spelled the way the recorded ids remember
-    // it — not UPDATE, not DELETE, and nothing on the schema.
-    db.conn
-        .execute(&format!(
-            "USE [{0}]; GRANT INSERT ON app.Old_Name TO [{login}];",
-            db.name
-        ))
-        .await
-        .expect("grant INSERT on the object's current, mixed-case name");
-
-    let uid1: Uid = "t_ccc333".parse().expect("a well-formed table uid");
-    let uid2: Uid = "t_ddd444".parse().expect("a well-formed table uid");
-    let mut recorded_ids = IdsFile::default();
-    recorded_ids
-        .tables
-        .insert(uid1.clone(), "app.Old_Name".parse().unwrap());
-    let mut project_ids = IdsFile::default();
-    project_ids
-        .tables
-        .insert(uid1, "app.new_name".parse().unwrap());
-    project_ids
-        .tables
-        .insert(uid2, "app.old_name".parse().unwrap());
-    pbps_mssql::state::record(
-        &mut db.conn,
-        &snapshot(
-            pbps_model::StateKind::Apply,
-            &Schema::default(),
-            &recorded_ids,
-        ),
-    )
-    .await
-    .expect("record the environment's own state");
-
-    let data: pbps_mssql::doctor::DataTables = [
-        ("app.new_name".parse().unwrap(), seeded_table()),
-        ("app.old_name".parse().unwrap(), seeded_table()),
-    ]
-    .into_iter()
-    .collect();
-
-    let mut lp = connect_live(&as_login).await.expect("connect as the login");
-    let held = pbps_mssql::doctor::permissions(
-        &mut lp,
-        &[],
-        &["app".to_owned()],
-        &Default::default(),
-        &pbps_mssql::doctor::GrantTargets::default(),
-        &data,
-        &Default::default(),
-        &project_ids,
-    )
-    .await
-    .expect("read permissions");
-
-    let mut named: Vec<String> = pbps_mssql::doctor::missing(&held)
-        .iter()
-        .map(|g| format!("{} on {}", g.permission, g.securable()))
-        .collect();
-    named.sort();
-    assert_eq!(
-        named,
-        [
-            // `app.new_name`'s own demand, answered by the object it
-            // actually resolves to. Only INSERT was granted, so UPDATE and
-            // DELETE are its gaps here.
-            "DELETE on OBJECT::[app].[Old_Name]",
-            // `app.old_name`'s own demand: its resolution collides, under
-            // this server's collation, with `app.new_name`'s confirmed
-            // claim on `app.Old_Name`, so it could not be asked about at
-            // object scope at all and falls back to the schema instead of
-            // silently reading the other identity's INSERT as its own.
-            "DELETE on SCHEMA::[app]",
-            "INSERT on SCHEMA::[app]",
-            "UPDATE on OBJECT::[app].[Old_Name]",
-            "UPDATE on SCHEMA::[app]",
-        ],
-        "{:?}",
-        pbps_mssql::doctor::missing(&held)
-    );
-
-    drop(lp);
-    drop_login(&login).await;
-    db.drop().await;
 }
 
 /// #676: whether an added column reuses a recorded column's name is the
@@ -9794,194 +8461,25 @@ async fn a_reused_column_name_is_found_by_the_databases_collation() {
     }
 }
 
-/// #384: the claim check asks the engine, not a Rust fold. On an
-/// accent-insensitive database `app.café` and `app.cafe` are one securable,
-/// which `to_lowercase` kept apart. With a rename freeing `app.café` and a new
-/// `app.cafe` declared, the new table must not be asked about under the
-/// departing identity's object. On a case-sensitive database, the control,
-/// `app.Old_Name` and `app.old_name` are two tables, and the new one is asked
-/// about as itself.
-#[tokio::test]
-#[ignore = "needs a live SQL Server; set PBPS_TEST_DB (see scripts/live-tests.sh)"]
-async fn a_reused_name_collides_by_the_databases_collation_not_by_a_case_fold() {
-    for (collation, old, new_decl, collides) in [
-        ("SQL_Latin1_General_CP1_CI_AI", "app.café", "app.cafe", true),
-        (
-            "Latin1_General_CS_AS",
-            "app.Old_Name",
-            "app.old_name",
-            false,
-        ),
-    ] {
-        let mut db = TestDb::create_collated("doctorcollation384", collation).await;
-        db.conn
-            .execute("IF SCHEMA_ID(N'app') IS NULL EXEC(N'CREATE SCHEMA app;');")
-            .await
-            .expect("the app schema");
-        let (schema, old_table) = old.split_once('.').unwrap();
-        let (_, new_table) = new_decl.split_once('.').unwrap();
-        db.conn
-            .execute(&format!(
-                "CREATE TABLE [{schema}].[{old_table}] (code varchar(20) NOT NULL PRIMARY KEY, \
-                 label nvarchar(50) NOT NULL);"
-            ))
-            .await
-            .expect("the departing identity's table");
-        if !collides {
-            // A different table here: the control asks about it as itself.
-            db.conn
-                .execute(&format!(
-                    "CREATE TABLE [{schema}].[{new_table}] (code varchar(20) NOT NULL \
-                     PRIMARY KEY, label nvarchar(50) NOT NULL);"
-                ))
-                .await
-                .expect("the arriving identity's own table");
-        }
-        let uid1: Uid = "t_eee555".parse().unwrap();
-        let uid2: Uid = "t_fff666".parse().unwrap();
-        let mut recorded_ids = IdsFile::default();
-        recorded_ids
-            .tables
-            .insert(uid1.clone(), old.parse().unwrap());
-        let mut project_ids = IdsFile::default();
-        project_ids
-            .tables
-            .insert(uid1, "app.new_name".parse().unwrap());
-        project_ids.tables.insert(uid2, new_decl.parse().unwrap());
-        pbps_mssql::state::record(
-            &mut db.conn,
-            &snapshot(
-                pbps_model::StateKind::Apply,
-                &Schema::default(),
-                &recorded_ids,
-            ),
-        )
-        .await
-        .expect("record the environment's own state");
-        let data: pbps_mssql::doctor::DataTables = [
-            ("app.new_name".parse().unwrap(), seeded_table()),
-            (new_decl.parse().unwrap(), seeded_table()),
-        ]
-        .into_iter()
-        .collect();
-        let held = pbps_mssql::doctor::permissions(
-            &mut db.conn,
-            &[],
-            &["app".to_owned()],
-            &Default::default(),
-            &pbps_mssql::doctor::GrantTargets::default(),
-            &data,
-            &Default::default(),
-            &project_ids,
-        )
-        .await
-        .expect("read permissions");
-        let arriving: pbps_model::ObjectName = new_decl.parse().unwrap();
-        let departing: pbps_model::ObjectName = old.parse().unwrap();
-        let asked: Vec<&pbps_model::ObjectName> = held.data_objects.keys().collect();
-        assert!(
-            asked.contains(&&departing),
-            "{collation}: the confirmed rename is asked under the recorded name: {asked:?}"
-        );
-        assert_eq!(
-            asked.contains(&&arriving),
-            !collides,
-            "{collation}: {new_decl} beside a recorded {old}: {asked:?}"
-        );
-        db.drop().await;
-    }
-}
-
-/// #673: which names are one securable is the collation's answer, so on a
-/// case-insensitive database a foreign-key target spelled `app.T` beside a
-/// declared `app.t`, and a catalog child `app.kid` of a declared `app.Kid`, are
-/// managed tables. They were asked about a second time under their other
-/// spelling. On a case-sensitive database they are different tables, and are
-/// asked about.
-#[tokio::test]
-#[ignore = "needs a live SQL Server; set PBPS_TEST_DB (see scripts/live-tests.sh)"]
-async fn a_managed_table_under_another_spelling_is_not_asked_about_twice() {
-    for (collation, one_securable) in [
-        ("SQL_Latin1_General_CP1_CI_AS", true),
-        ("Latin1_General_CS_AS", false),
-    ] {
-        let mut db = TestDb::create_collated("doctorspelling673", collation).await;
-        db.conn
-            .execute("IF SCHEMA_ID(N'app') IS NULL EXEC(N'CREATE SCHEMA app;');")
-            .await
-            .expect("the app schema");
-        db.conn
-            .execute(
-                "CREATE TABLE app.t (code varchar(20) NOT NULL PRIMARY KEY, \
-                 label nvarchar(50) NOT NULL); INSERT INTO app.t VALUES ('a', N'A');
-                 CREATE TABLE app.kid (id int NOT NULL PRIMARY KEY, \
-                 parent varchar(20) NULL REFERENCES app.t(code));",
-            )
-            .await
-            .expect("the parent and its child");
-        let managed: Vec<pbps_model::ObjectName> =
-            vec!["app.t".parse().unwrap(), "app.Kid".parse().unwrap()];
-        let mut referenced = pbps_mssql::doctor::ReferencedColumns::new();
-        referenced.insert(
-            "app.T".parse().unwrap(),
-            ["code".into()].into_iter().collect(),
-        );
-        let data: pbps_mssql::doctor::DataTables = [("app.t".parse().unwrap(), seeded_table())]
-            .into_iter()
-            .collect();
-        let held = pbps_mssql::doctor::permissions(
-            &mut db.conn,
-            &managed,
-            &["app".to_owned()],
-            &referenced,
-            &pbps_mssql::doctor::GrantTargets::default(),
-            &data,
-            &Default::default(),
-            &IdsFile::default(),
-        )
-        .await
-        .expect("read permissions");
-        let target: pbps_model::ObjectName = "app.T".parse().unwrap();
-        assert_eq!(
-            held.referenced_objects.contains_key(&target),
-            !one_securable,
-            "{collation}: the foreign-key target: {:?}",
-            held.referenced_objects
-        );
-        let child = pbps_mssql::doctor::Securable::Object("app.kid".parse().unwrap());
-        assert_eq!(
-            held.delete_children.contains_key(&child),
-            !one_securable,
-            "{collation}: the delete count's child: {:?}",
-            held.delete_children
-        );
-        db.drop().await;
-    }
-}
-
 /// The count that runs *before* a reference-data `DELETE` refuses until it can
-/// prove the row-level security policy catalog readable, and `doctor` has to
-/// say which read that is (DECISIONS 468, 505).
+/// prove the row-level security policy catalog readable, and says which read
+/// that is (DECISIONS 468).
 ///
 /// Nothing here can be settled without the engine. Whether `VIEW DEFINITION` on
 /// the managed schema lets a policy in another schema be seen, what the count
-/// really does to an account holding everything `doctor` used to ask for, and —
-/// the half a database `GRANT` cannot fix — whether an effective object or
-/// schema metadata `DENY` still stops it, are all claims about SQL Server. Each
-/// state below is measured twice: the gap `doctor` reports, and the refusal the
-/// real probe and the emitted guard meet under the same permissions.
+/// really does to the account, and whether an effective object or schema
+/// metadata `DENY` still stops it, are all claims about SQL Server. Each state
+/// below is met by the real probe and by the emitted guard.
 ///
 /// The parent is in `app`, the child in a schema this project does not manage,
-/// and the policy in a third — the arrangement `Needed::Managed`'s schema-scoped
-/// `VIEW DEFINITION` cannot see, and the reason the requirement is asked at the
-/// database.
+/// and the policy in a third.
 #[tokio::test]
 #[ignore = "needs a live SQL Server; set PBPS_TEST_DB (see scripts/live-tests.sh)"]
-async fn a_declaration_that_removes_rows_is_told_which_policy_catalog_read_its_count_needs() {
+async fn a_delete_count_refuses_until_the_policy_catalog_is_readable() {
     use pbps_model::RowChange;
     use pbps_model::{Change, ChangeSet, PlannedChange, RowKey, change::DeleteCause};
 
-    let mut db = TestDb::create("doctorrls").await;
+    let mut db = TestDb::create("deletecountrls").await;
     let login = format!("pbps_rls_{}", std::process::id());
     // Not a secret: this login exists for the length of one test inside a
     // throwaway container, and it is dropped below.
@@ -9989,9 +8487,9 @@ async fn a_declaration_that_removes_rows_is_told_which_policy_catalog_read_its_c
     let as_login = least_privilege_login(&mut db, &login, password).await;
     let role = format!("{login}_readers");
 
-    // The declared table, with the row DML granted on it, so that every gap
-    // below is about the catalog read and not about a permission the setup
-    // forgot.
+    // The declared table, with the row DML granted on it, so that every
+    // refusal below is about the catalog read and not about a permission the
+    // setup forgot.
     db.conn
         .execute(
             "CREATE TABLE app.t (code varchar(20) NOT NULL PRIMARY KEY, \
@@ -10019,10 +8517,8 @@ async fn a_declaration_that_removes_rows_is_told_which_policy_catalog_read_its_c
         )
         .await
         .expect("create the referencing child");
-    // The read the count makes of that child (`Needed::DeleteChild`, issue
-    // #515). Granted here so that the gap this test is about is the
-    // policy-catalog one: the child is a real demand of this fixture's own
-    // declaration, and it has its own test.
+    // The read the count makes of that child (issue #515), granted so that the
+    // refusal under test is the policy catalog's.
     db.conn
         .execute(&format!(
             "USE [{0}]; GRANT SELECT ON OBJECT::kid.child TO [{login}];",
@@ -10078,39 +8574,10 @@ async fn a_declaration_that_removes_rows_is_told_which_policy_catalog_read_its_c
         .remove(0)
         .sql;
 
-    // The policy's own id, which is all the report can offer for it: the `DENY`
-    // below is what takes its name away — measured on the pinned image,
-    // `OBJECT_NAME` answers NULL for it, and a grant on its schema does not
-    // bring the name back. Read here as the owner, so the assertion names the
-    // right object rather than whatever id came back.
-    let rows = db
-        .conn
-        .query("SELECT OBJECT_ID(N'sec.children') AS id;")
-        .await
-        .expect("read the policy's id");
-    let policy_id: i32 = rows[0]
-        .try_get("id")
-        .expect("id")
-        .expect("the policy is there");
-
-    let exact: pbps_mssql::doctor::DataTables = [("app.t".parse().unwrap(), seeded_table())]
-        .into_iter()
-        .collect();
-    // The same table declared `mode: ensure`: rows inserted and corrected, none
-    // removed. No `DELETE` is ever emitted for it, so the count never runs and
-    // this broad database grant must not be demanded (the over-demand this
-    // requirement is gated to avoid).
-    let ensure: pbps_mssql::doctor::DataTables = [("app.t".parse().unwrap(), ensured_table())]
-        .into_iter()
-        .collect();
-
-    for (state, change, expected_gaps, refusal) in [
+    for (state, change, refusal) in [
         (
-            // Everything `doctor` asked for before this requirement existed:
-            // the base minus the one grant this requirement added to it.
             "nothing granted at the database",
             format!("REVOKE VIEW DEFINITION TO [{login}];"),
-            vec!["VIEW DEFINITION on the database".to_owned()],
             "requires database VIEW DEFINITION",
         ),
         (
@@ -10118,16 +8585,12 @@ async fn a_declaration_that_removes_rows_is_told_which_policy_catalog_read_its_c
             // answer it exists to give: an enabled FILTER predicate.
             "database VIEW DEFINITION granted",
             format!("GRANT VIEW DEFINITION TO [{login}];"),
-            vec![],
             "row-level security FILTER predicate",
         ),
         (
             // The half the database grant cannot fix (DECISIONS 460).
             "a direct metadata DENY on the policy",
             format!("DENY VIEW DEFINITION ON OBJECT::sec.children TO [{login}];"),
-            vec![format!(
-                "VIEW DEFINITION on OBJECT::<unnameable: id {policy_id}>"
-            )],
             "metadata DENY",
         ),
         (
@@ -10138,7 +8601,6 @@ async fn a_declaration_that_removes_rows_is_told_which_policy_catalog_read_its_c
                 "REVOKE VIEW DEFINITION ON OBJECT::sec.children FROM [{login}]; \
                  DENY VIEW DEFINITION ON SCHEMA::sec TO [{role}];"
             ),
-            vec!["VIEW DEFINITION on SCHEMA::[sec]".to_owned()],
             "metadata DENY",
         ),
     ] {
@@ -10150,20 +8612,6 @@ async fn a_declaration_that_removes_rows_is_told_which_policy_catalog_read_its_c
             .await
             .unwrap_or_else(|e| panic!("{state}: connect as the login: {e}"));
 
-        let held = data_permissions(&mut lp, &exact).await;
-        assert_eq!(named_gaps(&held), expected_gaps, "{state}: {held:?}");
-        // The same account, the same server, a declaration that removes no
-        // row: neither the database read nor a denial is reported, because
-        // neither is needed.
-        let held = data_permissions(&mut lp, &ensure).await;
-        assert!(
-            named_gaps(&held).is_empty(),
-            "{state}: a declaration that emits no DELETE was asked for the \
-             delete count's catalog read: {held:?}"
-        );
-
-        // What the account really meets, which is what makes the report above
-        // a readiness answer rather than a guess.
         let counted = lp
             .query(&probe_sql)
             .await
@@ -10198,13 +8646,11 @@ async fn a_declaration_that_removes_rows_is_told_which_policy_catalog_read_its_c
     db.drop().await;
 }
 
-/// The base a least-privilege login needs before any of the questions this
-/// file asks about reference data: the managed permissions on `app`, the
-/// ledger's own on `dbo`, the four database `CREATE`s, and the database-wide
-/// `VIEW DEFINITION` the count before a reference-data `DELETE` asks for
-/// (DECISIONS 505). Everything the tests below then add or take away is DML,
-/// so a gap they report is about the grant under test and not about a
-/// permission the setup forgot.
+/// The base a least-privilege login needs before the tests below: the managed
+/// permissions on `app`, the ledger's own on `dbo`, the four database
+/// `CREATE`s, and the database-wide `VIEW DEFINITION` the count before a
+/// reference-data `DELETE` asks for (DECISIONS 505). What the tests then add or
+/// take away is the grant under test.
 ///
 /// `CREATE SCHEMA` has to be first in its batch, so it travels inside an
 /// `EXEC`, which gives it one of its own.
@@ -10268,173 +8714,9 @@ async fn holds_at_object_scope(conn: &mut Conn, object: &str, permission: &str) 
     held == 1
 }
 
-/// A column-level `GRANT` is a grant, and the readiness check has to see it.
-///
-/// SQL Server authorizes `UPDATE` column by column. An account granted exactly
-/// the columns a declaration writes holds nothing at object scope — the object
-/// question answers 0 — and its `UPDATE` runs. `doctor` used to report that as
-/// a gap it did not have, and the remedy it printed (`GRANT UPDATE ON app.t`)
-/// widened a deliberately narrow grant.
-///
-/// Nothing here can be settled without the engine. That the object question
-/// answers 0 under a column grant, that the column question answers 1, that
-/// the statement really runs, and — the case that decides which column list to
-/// ask about — that a column added *after* a column-level grant is not covered
-/// by it while one added after an object-level grant is.
-#[tokio::test]
-#[ignore = "needs a live SQL Server; set PBPS_TEST_DB (see scripts/live-tests.sh)"]
-async fn a_column_level_grant_is_seen_where_the_object_level_answer_is_zero() {
-    let mut db = TestDb::create("doctorcol").await;
-    let login = format!("pbps_col_{}", std::process::id());
-    // Not a secret: this login exists for the length of one test inside a
-    // throwaway container, and it is dropped below.
-    let password = "pbpsLeastPrivilege!1";
-    let as_login = least_privilege_login(&mut db, &login, password).await;
-
-    // Created by the owner, so that the login's refusals below are about DML
-    // and not about the DDL.
-    db.conn
-        .execute(
-            "CREATE TABLE app.t (code varchar(20) NOT NULL PRIMARY KEY, \
-             label nvarchar(50) NULL, note nvarchar(50) NULL); \
-             INSERT INTO app.t VALUES ('a', N'A', N'N');",
-        )
-        .await
-        .expect("create the data table");
-    // `INSERT` and `DELETE` on the object, so `UPDATE` is the only permission
-    // in question — those two SQL Server does not take at column scope at all.
-    // Then `UPDATE` on exactly the two columns the declaration can correct.
-    db.conn
-        .execute(&format!(
-            "USE [{0}]; \
-             GRANT INSERT, DELETE ON app.t TO [{login}]; \
-             GRANT UPDATE ON app.t(label) TO [{login}]; \
-             GRANT UPDATE ON app.t(note) TO [{login}];",
-            db.name
-        ))
-        .await
-        .expect("grant the column-level UPDATE");
-
-    let declared: pbps_mssql::doctor::DataTables = [(
-        "app.t".parse().unwrap(),
-        seeded_table_with(&["label", "note"]),
-    )]
-    .into_iter()
-    .collect();
-    let mut lp = connect_live(&as_login).await.expect("connect as the login");
-    // The premise: nothing at object scope, and the statement runs anyway.
-    assert!(
-        !holds_at_object_scope(&mut lp, "app.t", "UPDATE").await,
-        "the premise: a column-level grant answers 0 at object scope"
-    );
-    lp.execute("UPDATE app.t SET label = N'B', note = N'M' WHERE code = 'a';")
-        .await
-        .expect("the premise: the column grant really authorizes the UPDATE");
-    let held = data_permissions(&mut lp, &declared).await;
-    assert!(
-        held.data_objects[&"app.t".parse::<pbps_model::ObjectName>().unwrap()].contains("UPDATE"),
-        "the column-level grant is what the object question answers with: {held:?}"
-    );
-    let gaps = pbps_mssql::doctor::missing(&held);
-    assert!(gaps.is_empty(), "{gaps:?}");
-
-    // One writable column short of the declaration, and it is a gap again —
-    // reported on the object, which is where the operator's `GRANT` goes.
-    // `doctor` never sees a plan, so "held on some column" is not a question
-    // it could act on: the `UPDATE` may name any of them.
-    db.conn
-        .execute(&format!(
-            "USE [{0}]; REVOKE UPDATE ON app.t(note) FROM [{login}];",
-            db.name
-        ))
-        .await
-        .expect("revoke one column");
-    drop(lp);
-    let mut lp = connect_live(&as_login).await.expect("reconnect");
-    assert!(
-        lp.execute("UPDATE app.t SET note = N'X' WHERE code = 'a';")
-            .await
-            .is_err(),
-        "the premise: the revoked column really refuses the statement"
-    );
-    let held = data_permissions(&mut lp, &declared).await;
-    assert_eq!(
-        named_gaps(&held),
-        ["UPDATE on OBJECT::[app].[t]"],
-        "{held:?}"
-    );
-
-    // The column a plan is about to add. It is not in the catalog, so a
-    // column list taken from there would say "every column is granted" and
-    // call this ready for an `UPDATE` that will name a column the account
-    // holds nothing on. Asked as *declared*, it answers 0.
-    db.conn
-        .execute(&format!(
-            "USE [{0}]; GRANT UPDATE ON app.t(note) TO [{login}];",
-            db.name
-        ))
-        .await
-        .expect("restore the second column");
-    let adds_a_column: pbps_mssql::doctor::DataTables = [(
-        "app.t".parse().unwrap(),
-        seeded_table_with(&["label", "note", "extra"]),
-    )]
-    .into_iter()
-    .collect();
-    drop(lp);
-    let mut lp = connect_live(&as_login).await.expect("reconnect");
-    assert!(
-        pbps_mssql::doctor::missing(&data_permissions(&mut lp, &declared).await).is_empty(),
-        "the premise: the two existing columns are granted again"
-    );
-    assert_eq!(
-        named_gaps(&data_permissions(&mut lp, &adds_a_column).await),
-        ["UPDATE on OBJECT::[app].[t]"],
-        "a declared column that is not there yet is not granted either"
-    );
-
-    // And that gap is the truth, not caution: the column-level grants do not
-    // reach a column added after them, and the object-level grant does.
-    db.conn
-        .execute("ALTER TABLE app.t ADD extra nvarchar(50) NULL;")
-        .await
-        .expect("add the column the declaration names");
-    drop(lp);
-    let mut lp = connect_live(&as_login).await.expect("reconnect");
-    assert!(
-        lp.execute("UPDATE app.t SET extra = N'X' WHERE code = 'a';")
-            .await
-            .is_err(),
-        "a column-level grantee is refused the column added after its grants"
-    );
-    assert_eq!(
-        named_gaps(&data_permissions(&mut lp, &adds_a_column).await),
-        ["UPDATE on OBJECT::[app].[t]"],
-        "the same gap, now that the column exists and is ungranted"
-    );
-    db.conn
-        .execute(&format!(
-            "USE [{0}]; GRANT UPDATE ON app.t TO [{login}];",
-            db.name
-        ))
-        .await
-        .expect("grant UPDATE on the object");
-    drop(lp);
-    let mut lp = connect_live(&as_login).await.expect("reconnect");
-    lp.execute("UPDATE app.t SET extra = N'X' WHERE code = 'a';")
-        .await
-        .expect("an object-level grantee reaches a column added after the grant");
-    let gaps = pbps_mssql::doctor::missing(&data_permissions(&mut lp, &adds_a_column).await);
-    assert!(gaps.is_empty(), "{gaps:?}");
-
-    drop(lp);
-    drop_login(&login).await;
-    db.drop().await;
-}
-
 #[tokio::test]
 #[ignore = "needs a live SQL Server; set PBPS_TEST_DB"]
-async fn referenced_column_subsets_match_the_foreign_key_and_its_probe() {
+async fn a_foreign_keys_probe_reads_only_the_columns_the_key_names() {
     use pbps_model::ConstraintChange;
     use pbps_model::{Change, ChangeSet, PlannedChange};
     let mut db = TestDb::create("refsubset195").await;
@@ -10449,12 +8731,6 @@ async fn referenced_column_subsets_match_the_foreign_key_and_its_probe() {
          GRANT SELECT, REFERENCES ON shared.parent(code, alt) TO [{login}];"
     )).await.unwrap();
     let target: pbps_model::ObjectName = "shared.parent".parse().unwrap();
-    let referenced: pbps_db::doctor::ReferencedColumns = [(
-        target.clone(),
-        ["code".into(), "alt".into()].into_iter().collect(),
-    )]
-    .into_iter()
-    .collect();
     let changes = ChangeSet {
         changes: ["code", "alt"]
             .into_iter()
@@ -10476,7 +8752,6 @@ async fn referenced_column_subsets_match_the_foreign_key_and_its_probe() {
     let mut lp = connect_live(&as_login).await.unwrap();
     let object_select = holds_at_object_scope(&mut lp, "shared.parent", "SELECT").await;
     let unrelated = lp.query("SELECT label FROM shared.parent").await;
-    let ready = named_gaps(&referenced_permissions(&mut lp, &referenced).await);
     let probes = Mssql.fixture_preflight(&changes).probes;
     let mut counts = Vec::new();
     for probe in &probes {
@@ -10494,57 +8769,21 @@ async fn referenced_column_subsets_match_the_foreign_key_and_its_probe() {
         ))
         .await
         .unwrap();
-    let missing_references = named_gaps(&referenced_permissions(&mut lp, &referenced).await);
     let alt_statement = &Mssql
         .fixture_emit(&changes.changes[1].change, Default::default())
         .unwrap()[0]
         .sql;
     let refused_key = lp.execute(alt_statement).await;
     db.conn.execute(&format!("GRANT REFERENCES ON shared.parent(alt) TO [{login}]; REVOKE SELECT ON shared.parent(alt) FROM [{login}];")).await.unwrap();
-    let missing_select = named_gaps(&referenced_permissions(&mut lp, &referenced).await);
     let refused_probe = lp.query(&probes[1].sql).await;
     db.conn
         .execute(&format!("GRANT SELECT ON shared.parent(alt) TO [{login}];"))
         .await
         .unwrap();
 
-    // A malformed target name returns NULL, unlike an ordinary absent name's 0.
-    // The public permission request must fail closed for either answer.
-    let invalid_column = "x".repeat(129);
-    let rows = lp
-        .query_with(
-            "SELECT HAS_PERMS_BY_NAME('shared.parent', 'OBJECT', 'SELECT', @P1, 'COLUMN') AS held",
-            &[pbps_db::Param::from(invalid_column.as_str())],
-        )
-        .await
-        .unwrap();
-    let invalid_answer = rows[0].try_get::<i32>("held").unwrap();
-    let mut invalid = referenced.clone();
-    invalid
-        .get_mut(&target)
-        .unwrap()
-        .insert(invalid_column.into());
-    let invalid_gaps = named_gaps(&referenced_permissions(&mut lp, &invalid).await);
-    let mut unknown = referenced.clone();
-    unknown
-        .get_mut(&target)
-        .unwrap()
-        .insert("missing'; --".into());
-    let unknown_gaps = named_gaps(&referenced_permissions(&mut lp, &unknown).await);
-    let empty = reference_names(std::slice::from_ref(&target));
-    let empty_gaps = named_gaps(&referenced_permissions(&mut lp, &empty).await);
-    let absent = [(
-        "shared.absent".parse().unwrap(),
-        ["code".into()].into_iter().collect(),
-    )]
-    .into_iter()
-    .collect();
-    let absent_gaps = named_gaps(&referenced_permissions(&mut lp, &absent).await);
-    let restored = named_gaps(&referenced_permissions(&mut lp, &referenced).await);
-
     // Client drop does not wait for the server to release the login. Drop the
     // database first to terminate its sessions, then use best-effort login cleanup
-    // so a disconnect race cannot hide the permission assertions below.
+    // so a disconnect race cannot hide the assertions below.
     drop(lp);
     db.drop().await;
     drop_login(&login).await;
@@ -10553,256 +8792,19 @@ async fn referenced_column_subsets_match_the_foreign_key_and_its_probe() {
         unrelated.is_err(),
         "the unrelated label must really be ungranted"
     );
-    assert!(ready.is_empty(), "{ready:?}");
     assert_eq!(
         counts,
         [0, 0],
         "both emitted probes must run with only their named columns"
     );
-    assert_eq!(
-        missing_references,
-        ["REFERENCES on OBJECT::[shared].[parent]"]
-    );
     assert!(
         refused_key.is_err(),
         "a missing required REFERENCES grant must block the emitted key"
     );
-    assert_eq!(missing_select, ["SELECT on OBJECT::[shared].[parent]"]);
     assert!(
         refused_probe.is_err(),
         "a missing required SELECT grant must block the emitted probe"
     );
-    let both = [
-        "REFERENCES on OBJECT::[shared].[parent]",
-        "SELECT on OBJECT::[shared].[parent]",
-    ];
-    assert_eq!(
-        unknown_gaps, both,
-        "an unreadable named column cannot become a grant"
-    );
-    assert_eq!(
-        invalid_answer, None,
-        "the malformed column must really answer NULL"
-    );
-    assert_eq!(invalid_gaps, both, "NULL cannot become a grant");
-    assert_eq!(empty_gaps, both, "an empty subset cannot prove readiness");
-    assert_eq!(
-        absent_gaps,
-        [
-            "REFERENCES on OBJECT::[shared].[absent]",
-            "SELECT on OBJECT::[shared].[absent]"
-        ]
-    );
-    assert!(restored.is_empty(), "{restored:?}");
-}
-
-/// The same grant, on a securable whose columns pbps does not declare: a
-/// foreign-key target outside the managed schemas.
-///
-/// Both columns are explicitly referenced here. `SELECT` and `REFERENCES`
-/// granted column by column cover that demand; one required column short
-/// remains a gap.
-#[tokio::test]
-#[ignore = "needs a live SQL Server; set PBPS_TEST_DB (see scripts/live-tests.sh)"]
-async fn every_explicitly_referenced_column_needs_its_grant() {
-    let mut db = TestDb::create("doctorrefcol").await;
-    let login = format!("pbps_refcol_{}", std::process::id());
-    let password = "pbpsLeastPrivilege!1";
-    let as_login = least_privilege_login(&mut db, &login, password).await;
-    db.conn
-        .execute(
-            "EXEC(N'CREATE SCHEMA shared;'); \
-             CREATE TABLE shared.parent (code varchar(20) NOT NULL PRIMARY KEY, \
-             label nvarchar(50) NULL);",
-        )
-        .await
-        .expect("create the referenced table");
-
-    let referenced = [(
-        "shared.parent".parse().unwrap(),
-        ["code".into(), "label".into()].into_iter().collect(),
-    )]
-    .into_iter()
-    .collect();
-
-    // Every column of the parent, and nothing at object scope.
-    db.conn
-        .execute(&format!(
-            "USE [{0}]; \
-             GRANT SELECT, REFERENCES ON shared.parent(code) TO [{login}]; \
-             GRANT SELECT, REFERENCES ON shared.parent(label) TO [{login}];",
-            db.name
-        ))
-        .await
-        .expect("grant column by column");
-    let mut lp = connect_live(&as_login).await.expect("connect as the login");
-    assert!(
-        !holds_at_object_scope(&mut lp, "shared.parent", "SELECT").await,
-        "the premise: a column-level grant answers 0 at object scope"
-    );
-    lp.execute("SELECT 1 FROM shared.parent;")
-        .await
-        .expect("the premise: the probe this permission is for really runs");
-    let gaps = pbps_mssql::doctor::missing(&referenced_permissions(&mut lp, &referenced).await);
-    assert!(gaps.is_empty(), "{gaps:?}");
-
-    // One requested column short: the probe needs that column, so an absent
-    // grant is a gap — and it is reported on the object, where the `GRANT`
-    // goes.
-    db.conn
-        .execute(&format!(
-            "USE [{0}]; REVOKE SELECT ON shared.parent(label) FROM [{login}];",
-            db.name
-        ))
-        .await
-        .expect("revoke one column");
-    drop(lp);
-    let mut lp = connect_live(&as_login).await.expect("reconnect");
-    let held = referenced_permissions(&mut lp, &referenced).await;
-    assert_eq!(
-        named_gaps(&held),
-        ["SELECT on OBJECT::[shared].[parent]"],
-        "{held:?}"
-    );
-
-    drop(lp);
-    drop_login(&login).await;
-    db.drop().await;
-}
-
-/// `DENY` at a narrower securable beats an inherited `CONTROL`, and the
-/// readiness check has to see it.
-///
-/// `missing` used to return early on `CONTROL` at the database. The reasoning
-/// was that `CONTROL` implies everything below it — true of grants, and beside
-/// the point, because the inputs are `HAS_PERMS_BY_NAME` answers that already
-/// account for inheritance. So the shortcut bought nothing for an owner and
-/// discarded the only answer that matters here.
-///
-/// Only a real server can settle it: whether `fn_my_permissions` still lists
-/// `CONTROL` under a `DENY`, whether the scoped question answers 0, and whether
-/// the DDL actually fails are three separate facts, and the shortcut was built
-/// on the first one alone.
-#[tokio::test]
-#[ignore = "needs a live SQL Server; set PBPS_TEST_DB (see scripts/live-tests.sh)"]
-async fn a_deny_beats_control_and_the_readiness_check_sees_it() {
-    let mut db = TestDb::create("doctordeny").await;
-    let login = format!("pbps_ctl_{}", std::process::id());
-    // Not a secret: this login exists for the length of one test inside a
-    // throwaway container, and it is dropped below.
-    let password = "pbpsControl!1";
-
-    db.conn
-        .execute(&format!(
-            "USE master;              IF SUSER_ID('{login}') IS NOT NULL DROP LOGIN [{login}];              CREATE LOGIN [{login}] WITH PASSWORD = '{password}', CHECK_POLICY = OFF;"
-        ))
-        .await
-        .expect("create login");
-    db.conn
-        .execute(&format!("USE [{}];", db.name))
-        .await
-        .expect("use");
-    db.conn
-        .execute("CREATE SCHEMA [app];")
-        .await
-        .expect("create app schema");
-    db.conn
-        .execute(&format!(
-            "CREATE USER [{login}] FOR LOGIN [{login}]; GRANT CONTROL TO [{login}];"
-        ))
-        .await
-        .expect("grant control");
-
-    let base = conn_str();
-    let as_login = base
-        .split(';')
-        .filter(|p| {
-            let k = p
-                .split('=')
-                .next()
-                .unwrap_or("")
-                .trim()
-                .to_ascii_lowercase();
-            !matches!(
-                k.as_str(),
-                "user id" | "uid" | "password" | "pwd" | "database"
-            )
-        })
-        .collect::<Vec<_>>()
-        .join(";");
-    let as_login = format!(
-        "{as_login};User Id={login};Password={password};Database={}",
-        db.name
-    );
-
-    // The premise: an owner is clean, and is clean *without* the shortcut —
-    // its scoped answers come back full on their own.
-    let mut lp = connect_live(&as_login).await.expect("connect as the login");
-    let held = pbps_mssql::doctor::permissions(
-        &mut lp,
-        &[],
-        &["app".to_owned()],
-        &Default::default(),
-        &pbps_mssql::doctor::GrantTargets::default(),
-        &pbps_mssql::doctor::DataTables::new(),
-        &Default::default(),
-        &pbps_model::IdsFile::default(),
-    )
-    .await
-    .expect("read permissions");
-    assert!(
-        held.database.contains("CONTROL"),
-        "the test's premise is wrong if this login lacks CONTROL: {held:?}"
-    );
-    assert!(
-        pbps_mssql::doctor::missing(&held).is_empty(),
-        "an owner must not be reported as missing anything: {:?}",
-        pbps_mssql::doctor::missing(&held)
-    );
-
-    db.conn
-        .execute(&format!("DENY ALTER ON SCHEMA::app TO [{login}];"))
-        .await
-        .expect("deny");
-    drop(lp);
-    let mut lp = connect_live(&as_login).await.expect("reconnect");
-    let held = pbps_mssql::doctor::permissions(
-        &mut lp,
-        &[],
-        &["app".to_owned()],
-        &Default::default(),
-        &pbps_mssql::doctor::GrantTargets::default(),
-        &pbps_mssql::doctor::DataTables::new(),
-        &Default::default(),
-        &pbps_model::IdsFile::default(),
-    )
-    .await
-    .expect("read permissions");
-    // All three facts, because the old shortcut was built on the first alone.
-    assert!(
-        held.database.contains("CONTROL"),
-        "CONTROL is still listed under a DENY, which is the trap: {held:?}"
-    );
-    assert!(
-        !held.schemas["app"].contains("ALTER"),
-        "the scoped question has to see the DENY: {held:?}"
-    );
-    let denied = lp.execute("CREATE TABLE app.denied_probe (id int);").await;
-    assert!(
-        denied.is_err(),
-        "the premise is wrong if the DDL succeeds under the DENY"
-    );
-
-    let gaps = pbps_mssql::doctor::missing(&held);
-    assert!(
-        gaps.iter()
-            .any(|g| g.permission == "ALTER" && g.securable() == "SCHEMA::[app]"),
-        "an account that cannot alter its managed schema must not pass readiness: {gaps:?}"
-    );
-
-    drop(lp);
-    db.drop().await;
-    drop_login(&login).await;
 }
 
 /// A lock table the caller may not read is not an absent one.
@@ -10843,8 +8845,8 @@ async fn a_lock_table_that_cannot_be_read_is_not_an_absent_one() {
         .await
         .expect("take the lock");
     // The state table is readable, the lock table is not. That is the shape a
-    // half-granted deployment account really has, and `doctor` exists to catch
-    // it — but only if the lock read reports rather than shrugs.
+    // half-granted deployment account really has, and `doctor` can only report
+    // it if the lock read reports rather than shrugs.
     db.conn
         .execute(&format!(
             "CREATE USER [{login}] FOR LOGIN [{login}]; \
@@ -11031,162 +9033,6 @@ async fn a_ledger_that_cannot_be_read_is_not_an_uninitialized_one() {
     drop(lp);
     drop(none);
     fresh.drop().await;
-    db.drop().await;
-    drop_login(&login).await;
-}
-
-/// A foreign key into a schema the project does not manage.
-///
-/// `validate` accepts one whose target is undeclared — the target is somebody
-/// else's table — but the emitter still writes `REFERENCES [shared].[parent]`,
-/// which SQL Server authorizes on *that* table, and the pre-flight probe for
-/// the change reads it. Neither is covered by any question about the managed
-/// schemas, so a login could pass `doctor` and fail during `apply`.
-///
-/// Live because the whole question is what a real server authorizes: only it
-/// can say that `ALTER` on `app` does not carry `REFERENCES` on `shared.parent`.
-#[tokio::test]
-#[ignore = "needs a live SQL Server; set PBPS_TEST_DB (see scripts/live-tests.sh)"]
-async fn a_foreign_key_into_an_unmanaged_schema_needs_permission_on_its_target() {
-    let mut db = TestDb::create("fkacross").await;
-    let login = format!("pbps_fk_{}", std::process::id());
-    // Not a secret: this login exists for the length of one test inside a
-    // throwaway container, and it is dropped below.
-    let password = "pbpsForeignKey!1";
-
-    db.conn
-        .execute(&format!(
-            "USE master; \
-             IF SUSER_ID('{login}') IS NOT NULL DROP LOGIN [{login}]; \
-             CREATE LOGIN [{login}] WITH PASSWORD = '{password}', CHECK_POLICY = OFF;"
-        ))
-        .await
-        .expect("create login");
-    db.conn
-        .execute(&format!("USE [{}];", db.name))
-        .await
-        .expect("use");
-    // `CREATE SCHEMA` must be the first statement in its batch, so one each.
-    db.conn.execute("CREATE SCHEMA [app];").await.expect("app");
-    db.conn
-        .execute("CREATE SCHEMA [shared];")
-        .await
-        .expect("shared");
-    db.conn
-        .execute(
-            "CREATE TABLE shared.parent (id bigint NOT NULL CONSTRAINT pk_parent PRIMARY KEY);",
-        )
-        .await
-        .expect("the unmanaged parent table");
-    // Everything a project managing `app` needs, and nothing at all on
-    // `shared` — the shape a DBA produces when told "grant them their schema".
-    db.conn
-        .execute(&format!(
-            "CREATE USER [{login}] FOR LOGIN [{login}]; \
-             GRANT VIEW DEFINITION, SELECT, INSERT, DELETE, ALTER, REFERENCES \
-             ON SCHEMA::app TO [{login}]; \
-             GRANT VIEW DEFINITION, SELECT, INSERT, DELETE, ALTER, REFERENCES \
-             ON SCHEMA::dbo TO [{login}]; \
-             GRANT CREATE TABLE, CREATE VIEW, CREATE PROCEDURE, CREATE FUNCTION TO [{login}]; \
-             GRANT SELECT ON sys.sql_expression_dependencies TO [{login}];"
-        ))
-        .await
-        .expect("grant");
-
-    let base = conn_str();
-    let as_login = base
-        .split(';')
-        .filter(|p| {
-            let k = p
-                .split('=')
-                .next()
-                .unwrap_or("")
-                .trim()
-                .to_ascii_lowercase();
-            !matches!(
-                k.as_str(),
-                "user id" | "uid" | "password" | "pwd" | "database"
-            )
-        })
-        .collect::<Vec<_>>()
-        .join(";");
-    let as_login = format!(
-        "{as_login};User Id={login};Password={password};Database={}",
-        db.name
-    );
-
-    let mut lp = connect_live(&as_login).await.expect("connect as the login");
-    // The premise: with no foreign key out of `app`, this login is ready. If it
-    // were not, the assertion below would pass for the wrong reason.
-    let held = pbps_mssql::doctor::permissions(
-        &mut lp,
-        &[],
-        &["app".to_owned()],
-        &Default::default(),
-        &pbps_mssql::doctor::GrantTargets::default(),
-        &pbps_mssql::doctor::DataTables::new(),
-        &Default::default(),
-        &pbps_model::IdsFile::default(),
-    )
-    .await
-    .expect("read permissions");
-    assert!(
-        pbps_mssql::doctor::missing(&held).is_empty(),
-        "the premise is wrong if this login is short of something else: {:?}",
-        pbps_mssql::doctor::missing(&held)
-    );
-
-    // And with one, the target it points at is asked about.
-    let held = pbps_mssql::doctor::permissions(
-        &mut lp,
-        &[],
-        &["app".to_owned()],
-        &reference_names(&["shared.parent".parse().unwrap()]),
-        &pbps_mssql::doctor::GrantTargets::default(),
-        &pbps_mssql::doctor::DataTables::new(),
-        &Default::default(),
-        &pbps_model::IdsFile::default(),
-    )
-    .await
-    .expect("read permissions");
-    let gaps = pbps_mssql::doctor::missing(&held);
-    for permission in ["REFERENCES", "SELECT"] {
-        assert!(
-            gaps.iter()
-                .any(|g| g.permission == permission && g.securable() == "OBJECT::[shared].[parent]"),
-            "{permission} on the referenced table was not reported: {gaps:?}"
-        );
-    }
-
-    // Granted on the object alone — the narrowest thing a DBA can do — and the
-    // report goes quiet. A schema-scoped question could not see this grant.
-    db.conn
-        .execute(&format!(
-            "GRANT REFERENCES, SELECT ON OBJECT::shared.parent TO [{login}];"
-        ))
-        .await
-        .expect("grant on the object");
-    drop(lp);
-    let mut lp = connect_live(&as_login).await.expect("reconnect");
-    let held = pbps_mssql::doctor::permissions(
-        &mut lp,
-        &[],
-        &["app".to_owned()],
-        &reference_names(&["shared.parent".parse().unwrap()]),
-        &pbps_mssql::doctor::GrantTargets::default(),
-        &pbps_mssql::doctor::DataTables::new(),
-        &Default::default(),
-        &pbps_model::IdsFile::default(),
-    )
-    .await
-    .expect("read permissions");
-    assert!(
-        pbps_mssql::doctor::missing(&held).is_empty(),
-        "an object-scoped grant on the target must satisfy it: {:?}",
-        pbps_mssql::doctor::missing(&held)
-    );
-
-    drop(lp);
     db.drop().await;
     drop_login(&login).await;
 }
@@ -14365,375 +12211,6 @@ async fn roles_and_grants_round_trip_and_a_rename_keeps_the_members() {
     db.drop().await;
 }
 
-#[tokio::test]
-#[ignore = "needs a live SQL Server; run scripts/live-tests.sh"]
-async fn recorded_last_table_keeps_its_schema_in_the_readiness_check() {
-    let mut db = TestDb::create("doctorrecordedtable").await;
-    db.conn.execute("EXEC('CREATE SCHEMA legacy'); CREATE TABLE legacy.t (id int NOT NULL); CREATE USER deployer WITHOUT LOGIN; GRANT VIEW DEFINITION TO deployer;").await.unwrap();
-    pbps_mssql::state::ensure_tables(&mut db.conn)
-        .await
-        .unwrap();
-    db.conn
-        .execute("GRANT SELECT ON SCHEMA::dbo TO deployer;")
-        .await
-        .unwrap();
-    let mut recorded = Schema::default();
-    recorded
-        .tables
-        .insert(TableName::new("legacy", "t"), Table::default());
-    pbps_mssql::state::record(
-        &mut db.conn,
-        &StateSnapshot::new(
-            pbps_model::StateKind::Apply,
-            "mssql",
-            recorded,
-            IdsFile::default(),
-            "live-test",
-        ),
-    )
-    .await
-    .unwrap();
-
-    db.conn
-        .execute("EXECUTE AS USER = 'deployer';")
-        .await
-        .unwrap();
-    let held = pbps_mssql::doctor::permissions(
-        &mut db.conn,
-        &[],
-        &[],
-        &Default::default(),
-        &Default::default(),
-        &Default::default(),
-        &Default::default(),
-        &pbps_model::IdsFile::default(),
-    )
-    .await
-    .unwrap();
-    db.conn.execute("REVERT;").await.unwrap();
-    assert!(
-        pbps_mssql::doctor::missing(&held)
-            .iter()
-            .any(|gap| gap.permission == "ALTER" && gap.securable() == "SCHEMA::[legacy]"),
-        "{held:?}"
-    );
-    assert!(held.absent_schemas.is_empty());
-
-    // Once the last table's drop is recorded, its surviving schema is no
-    // longer managed and must not keep demanding ALTER forever.
-    db.conn.execute("DROP TABLE legacy.t;").await.unwrap();
-    let mut ids = IdsFile::default();
-    ids.tombstones.insert(
-        "t_aaaaaa".parse().unwrap(),
-        pbps_model::Tombstone {
-            require: None,
-            was: "legacy.t".to_owned(),
-            dropped_at: "2026-01-01".to_owned(),
-            reason: "retired".to_owned(),
-            operator: "live-test".to_owned(),
-        },
-    );
-    pbps_mssql::state::record(
-        &mut db.conn,
-        &StateSnapshot::new(
-            pbps_model::StateKind::Apply,
-            "mssql",
-            Schema::default(),
-            ids,
-            "live-test",
-        ),
-    )
-    .await
-    .unwrap();
-    db.conn
-        .execute("EXECUTE AS USER = 'deployer';")
-        .await
-        .unwrap();
-    let held = pbps_mssql::doctor::permissions(
-        &mut db.conn,
-        &[],
-        &[],
-        &Default::default(),
-        &Default::default(),
-        &Default::default(),
-        &Default::default(),
-        &pbps_model::IdsFile::default(),
-    )
-    .await
-    .unwrap();
-    db.conn.execute("REVERT;").await.unwrap();
-    assert!(!held.schemas.contains_key("legacy"), "{held:?}");
-    assert!(
-        !held.schemas.contains_key("dbo"),
-        "ledger schema alone is not managed"
-    );
-    db.drop().await;
-}
-
-/// `doctor` and roles (ADR-0005): a least-privilege login that can deploy
-/// tables is not ready to deploy a role — and the gaps are reported where the
-/// grants have to go, at the database for the role itself and on the securable
-/// for the `GRANT`. Only a real `HAS_PERMS_BY_NAME` can say whether `CONTROL`
-/// at object scope is answered the way this code expects.
-#[tokio::test]
-#[ignore = "needs a live SQL Server; run scripts/live-tests.sh"]
-async fn the_readiness_check_asks_for_role_permissions_only_where_a_role_is_granted() {
-    let mut db = TestDb::create("doctorrole").await;
-    let login = format!("pbps_lr_{}", std::process::id());
-    let password = "pbpsLeastPrivilege!1";
-    db.conn
-        .execute(&format!(
-            "USE master; \
-             IF SUSER_ID('{login}') IS NOT NULL DROP LOGIN [{login}]; \
-             CREATE LOGIN [{login}] WITH PASSWORD = '{password}', CHECK_POLICY = OFF;"
-        ))
-        .await
-        .expect("create login");
-    db.conn
-        .execute(&format!(
-            "USE [{0}]; \
-             CREATE TABLE dbo.customer (id int NOT NULL PRIMARY KEY); \
-             CREATE USER [{login}] FOR LOGIN [{login}]; \
-             GRANT VIEW DEFINITION, SELECT, INSERT, DELETE, ALTER, REFERENCES \
-             ON SCHEMA::dbo TO [{login}]; \
-             GRANT CREATE TABLE, CREATE VIEW, CREATE PROCEDURE, CREATE FUNCTION TO [{login}]; \
-             GRANT SELECT ON sys.sql_expression_dependencies TO [{login}];",
-            db.name
-        ))
-        .await
-        .expect("grant");
-
-    let base = conn_str();
-    let as_login = base
-        .split(';')
-        .filter(|p| {
-            let k = p
-                .split('=')
-                .next()
-                .unwrap_or("")
-                .trim()
-                .to_ascii_lowercase();
-            !matches!(
-                k.as_str(),
-                "user id" | "uid" | "password" | "pwd" | "database"
-            )
-        })
-        .collect::<Vec<_>>()
-        .join(";");
-    let as_login = format!(
-        "{as_login};User Id={login};Password={password};Database={}",
-        db.name
-    );
-    let mut lp = connect_live(&as_login).await.expect("connect as the login");
-
-    // The control: with no role declared, this account is ready.
-    let held = pbps_mssql::doctor::permissions(
-        &mut lp,
-        &[],
-        &["dbo".to_owned()],
-        &Default::default(),
-        &pbps_mssql::doctor::GrantTargets::default(),
-        &pbps_mssql::doctor::DataTables::new(),
-        &Default::default(),
-        &pbps_model::IdsFile::default(),
-    )
-    .await
-    .expect("read permissions");
-    assert!(
-        pbps_mssql::doctor::missing(&held).is_empty(),
-        "{:?}",
-        pbps_mssql::doctor::missing(&held)
-    );
-
-    // With a role granted on the table and on the schema: three gaps, each
-    // where the grant has to go.
-    let targets = pbps_mssql::doctor::GrantTargets {
-        permissions: Default::default(),
-        objects: vec!["dbo.customer".parse().unwrap()],
-        schemas: vec!["dbo".to_owned()],
-        roles: vec![],
-        ..Default::default()
-    };
-    let held = pbps_mssql::doctor::permissions(
-        &mut lp,
-        &[],
-        &["dbo".to_owned()],
-        &Default::default(),
-        &targets,
-        &pbps_mssql::doctor::DataTables::new(),
-        &Default::default(),
-        &pbps_model::IdsFile::default(),
-    )
-    .await
-    .expect("read permissions");
-    let gaps = pbps_mssql::doctor::missing(&held);
-    let mut where_missing: Vec<String> = gaps
-        .iter()
-        .map(|g| format!("{} on {}", g.permission, g.securable()))
-        .collect();
-    where_missing.sort();
-    assert_eq!(
-        where_missing,
-        [
-            "ALTER ANY ROLE on the database",
-            "CONTROL on OBJECT::[dbo].[customer]",
-            "CONTROL on SCHEMA::[dbo]",
-            "CREATE ROLE on the database",
-        ],
-        "{gaps:?}"
-    );
-
-    // A managed role that holds a grant the declarations no longer name: the
-    // next plan revokes it, so the securable it is on is asked about too —
-    // in another schema, so the schema-scoped CONTROL below does not cover
-    // it by accident.
-    // `CREATE SCHEMA` has to be a batch of its own.
-    db.conn
-        .execute(&format!(
-            "USE [{0}]; EXEC('CREATE SCHEMA legacy');",
-            db.name
-        ))
-        .await
-        .expect("a schema outside the declarations");
-    db.conn
-        .execute(&format!(
-            "USE [{0}]; \
-             CREATE TABLE legacy.archive (id int NOT NULL PRIMARY KEY); \
-             CREATE ROLE app_reader; \
-             GRANT SELECT ON legacy.archive TO app_reader; \
-             GRANT SELECT ON SCHEMA::legacy TO app_reader;",
-            db.name
-        ))
-        .await
-        .expect("a role with a grant outside the declarations");
-    // The login cannot see `app_reader`'s grants in the catalog — metadata
-    // visibility hides a securable from an account with no permission on it,
-    // which is exactly the account being checked — so the recorded state is
-    // where the check has to read them from.
-    let mut recorded = Schema::default();
-    let mut app_reader = pbps_model::Role::default();
-    app_reader.grants.insert(
-        pbps_model::GrantTarget::Object(TableName::new("legacy", "archive")),
-        [pbps_model::Permission::Select].into_iter().collect(),
-    );
-    app_reader.grants.insert(
-        pbps_model::GrantTarget::Schema("legacy".to_owned()),
-        [pbps_model::Permission::Select].into_iter().collect(),
-    );
-    recorded
-        .roles
-        .insert("app_reader".to_owned().into(), app_reader);
-    pbps_mssql::state::ensure_tables(&mut db.conn)
-        .await
-        .expect("ledger");
-    pbps_mssql::state::record(
-        &mut db.conn,
-        &StateSnapshot::new(
-            pbps_model::StateKind::Apply,
-            "mssql",
-            recorded,
-            IdsFile::default(),
-            "live-test",
-        ),
-    )
-    .await
-    .expect("record the state with the role");
-    let managed = pbps_mssql::doctor::GrantTargets {
-        permissions: Default::default(),
-        roles: vec!["app_reader".to_owned().into()],
-        ..targets.clone()
-    };
-    let held = pbps_mssql::doctor::permissions(
-        &mut lp,
-        &[],
-        &["dbo".to_owned()],
-        &Default::default(),
-        &managed,
-        &pbps_mssql::doctor::DataTables::new(),
-        &Default::default(),
-        &pbps_model::IdsFile::default(),
-    )
-    .await
-    .expect("read permissions");
-    let gaps = pbps_mssql::doctor::missing(&held);
-    let mut where_missing: Vec<String> = gaps
-        .iter()
-        .map(|g| format!("{} on {}", g.permission, g.securable()))
-        .collect();
-    where_missing.sort();
-    assert_eq!(
-        where_missing,
-        [
-            "ALTER ANY ROLE on the database",
-            "CONTROL on OBJECT::[dbo].[customer]",
-            "CONTROL on OBJECT::[legacy].[archive]",
-            "CONTROL on SCHEMA::[dbo]",
-            "CONTROL on SCHEMA::[legacy]",
-            "CREATE ROLE on the database",
-        ],
-        "{gaps:?}"
-    );
-
-    // A schema a role is granted on that the database does not have is
-    // reported as absent, not silently unasked: the GRANT would fail.
-    let nowhere = pbps_mssql::doctor::GrantTargets {
-        permissions: Default::default(),
-        schemas: vec!["dbo".to_owned(), "nowhere".to_owned()],
-        ..targets.clone()
-    };
-    let held = pbps_mssql::doctor::permissions(
-        &mut lp,
-        &[],
-        &["dbo".to_owned()],
-        &Default::default(),
-        &nowhere,
-        &pbps_mssql::doctor::DataTables::new(),
-        &Default::default(),
-        &pbps_model::IdsFile::default(),
-    )
-    .await
-    .expect("read permissions");
-    assert_eq!(
-        held.absent_schemas.iter().cloned().collect::<Vec<_>>(),
-        ["nowhere"]
-    );
-
-    // Granted exactly what the gaps name, the account is ready — and CONTROL
-    // on the schema covers the object inside it, which is the inheritance
-    // `HAS_PERMS_BY_NAME` has to account for.
-    db.conn
-        .execute(&format!(
-            "USE [{0}]; \
-             GRANT CREATE ROLE, ALTER ANY ROLE TO [{login}]; \
-             GRANT CONTROL ON SCHEMA::dbo TO [{login}]; \
-             GRANT CONTROL ON SCHEMA::legacy TO [{login}];",
-            db.name
-        ))
-        .await
-        .expect("grant the role permissions");
-    let held = pbps_mssql::doctor::permissions(
-        &mut lp,
-        &[],
-        &["dbo".to_owned()],
-        &Default::default(),
-        &managed,
-        &pbps_mssql::doctor::DataTables::new(),
-        &Default::default(),
-        &pbps_model::IdsFile::default(),
-    )
-    .await
-    .expect("read permissions");
-    assert!(
-        pbps_mssql::doctor::missing(&held).is_empty(),
-        "{:?}",
-        pbps_mssql::doctor::missing(&held)
-    );
-
-    drop(lp);
-    db.drop().await;
-    drop_login(&login).await;
-}
-
 /// A revision that retypes a column *and* changes one of its declared rows
 /// still holds that row to what the plan recorded (DECISIONS 149).
 ///
@@ -15218,161 +12695,10 @@ async fn a_new_foreign_key_is_probed_against_the_rows_the_plan_will_leave() {
     db.drop().await;
 }
 
-/// An object name is spelled for `HAS_PERMS_BY_NAME` by the server, with
-/// `QUOTENAME` on each part. Joined on the client with a dot and passed as
-/// one string, `dbo.a.b` split at the wrong dot and answered 0, and
-/// `dbo.x]y` did not parse and answered NULL — measured on the pinned image,
-/// as `sa`, which holds `CONTROL` on both — so `doctor` reported a gap the
-/// account did not have. Three names, one per shape the review named, on
-/// each of the three object-scope questions; and an object that is not
-/// there is still a gap, so the quoting did not turn absence into silence.
-#[tokio::test]
-#[ignore = "needs a live SQL Server; set PBPS_TEST_DB (see scripts/live-tests.sh)"]
-async fn an_object_name_holding_a_dot_or_a_bracket_is_asked_about_as_named() {
-    let mut db = TestDb::create("doctorquote").await;
-    db.conn
-        .execute(
-            "CREATE TABLE dbo.[a.b] (id int NOT NULL PRIMARY KEY); \
-             CREATE TABLE dbo.[x]]y] (id int NOT NULL PRIMARY KEY); \
-             CREATE TABLE dbo.[order-items] (id int NOT NULL PRIMARY KEY); \
-             CREATE ROLE app; \
-             GRANT SELECT ON OBJECT::dbo.[a.b] TO app;",
-        )
-        .await
-        .expect("create the oddly named tables and a role granted on one");
-
-    let dot: pbps_model::ObjectName = pbps_model::ObjectName::new("dbo", "a.b");
-    let bracket = pbps_model::ObjectName::new("dbo", "x]y");
-    let hyphen = pbps_model::ObjectName::new("dbo", "order-items");
-    let absent = pbps_model::ObjectName::new("dbo", "nope");
-    let targets = pbps_mssql::doctor::GrantTargets {
-        permissions: Default::default(),
-        objects: vec![hyphen.clone(), absent.clone()],
-        schemas: vec![],
-        // The role's own grant on `dbo.[a.b]` reaches the question through
-        // the catalog, spelled by `sys.objects`, not by these declarations.
-        roles: vec!["app".to_owned().into()],
-        ..Default::default()
-    };
-    let held = pbps_mssql::doctor::permissions(
-        &mut db.conn,
-        &[],
-        &["dbo".to_owned()],
-        &reference_names(std::slice::from_ref(&bracket)),
-        &targets,
-        &pbps_mssql::doctor::DataTables::new(),
-        &Default::default(),
-        &pbps_model::IdsFile::default(),
-    )
-    .await
-    .expect("read permissions");
-
-    for name in [&dot, &hyphen] {
-        assert!(
-            matches!(held.granted_objects.get(name), Some(pbps_mssql::doctor::GrantedAt::Object(rights)) if rights.contains("CONTROL")),
-            "{name}: {held:?}",
-            name = name.shown()
-        );
-    }
-    assert!(held.referenced_objects[&bracket].contains("REFERENCES"));
-    let gaps = pbps_mssql::doctor::missing(&held);
-    for name in [&dot, &hyphen, &bracket] {
-        assert!(
-            !gaps
-                .iter()
-                .any(|g| g.securable == pbps_mssql::doctor::Securable::Object(name.clone())),
-            "a gap on a permission `sa` holds, on {name}: {gaps:?}",
-            name = name.shown()
-        );
-    }
-    // Absent is still a gap: the object question asks every named target.
-    assert!(
-        gaps.iter().any(|g| g.permission == "CONTROL"
-            && g.securable == pbps_mssql::doctor::Securable::Object(absent.clone())),
-        "an object that is not there must still be reported: {gaps:?}"
-    );
-
-    db.drop().await;
-}
-
-/// A managed role granted on more tables than one statement can name. At
-/// two bound slots per object, about a thousand objects crossed the
-/// server's 2,100-parameter limit and the whole permission read failed, so
-/// `doctor` reported `permission.unknown` for an estate it could have
-/// checked. Asked in chunks, every table comes back, none twice, and `sa`
-/// holds `CONTROL` on all of them.
-#[tokio::test]
-#[ignore = "needs a live SQL Server; set PBPS_TEST_DB (see scripts/live-tests.sh)"]
-async fn a_role_granted_on_more_tables_than_one_statement_holds_is_read_whole() {
-    let mut db = TestDb::create("doctorchunk").await;
-    const TABLES: usize = 1_100;
-    // One batch per hundred tables: a single batch of 1,100 statements is
-    // slow to parse and says nothing the smaller ones do not.
-    for start in (0..TABLES).step_by(100) {
-        let mut batch = String::new();
-        for i in start..(start + 100).min(TABLES) {
-            batch.push_str(&format!(
-                "CREATE TABLE dbo.[many_{i}] (id int NOT NULL PRIMARY KEY); "
-            ));
-        }
-        db.conn.execute(&batch).await.expect("create tables");
-    }
-    let objects: Vec<pbps_model::ObjectName> = (0..TABLES)
-        .map(|i| pbps_model::ObjectName::new("dbo", format!("many_{i}")))
-        .collect();
-    let targets = pbps_mssql::doctor::GrantTargets {
-        permissions: Default::default(),
-        objects: objects.clone(),
-        schemas: vec![],
-        roles: vec![],
-        ..Default::default()
-    };
-    let held = pbps_mssql::doctor::permissions(
-        &mut db.conn,
-        &[],
-        &["dbo".to_owned()],
-        &reference_names(&objects),
-        &targets,
-        &pbps_mssql::doctor::DataTables::new(),
-        &Default::default(),
-        &pbps_model::IdsFile::default(),
-    )
-    .await
-    .expect("a list past one statement's worth of parameters must still be read");
-
-    assert_eq!(
-        held.granted_objects.len(),
-        TABLES,
-        "every declared target is asked about"
-    );
-    assert_eq!(
-        held.referenced_objects.len(),
-        TABLES,
-        "and every referenced one"
-    );
-    for o in &objects {
-        assert!(
-            matches!(&held.granted_objects[o], pbps_mssql::doctor::GrantedAt::Object(rights) if rights.contains("CONTROL")),
-            "`sa` holds CONTROL on {o}: {:?}",
-            held.granted_objects[o],
-            o = o.shown()
-        );
-    }
-    let gaps = pbps_mssql::doctor::missing(&held);
-    assert!(
-        !gaps
-            .iter()
-            .any(|g| matches!(g.securable, pbps_mssql::doctor::Securable::Object(_))),
-        "no gap on an object `sa` holds everything on: {gaps:?}"
-    );
-
-    db.drop().await;
-}
-
 /// Where the parameter limit really sits, measured. The server says 2,100;
 /// a statement bound through `sp_executesql` spends two of those on its own
 /// `@stmt` and `@params`, so the last count a query may bind is 2,098.
-/// `doctor::MAX_PARAMETERS` cites this test.
+/// `state::MAX_PARAMETERS` cites this test.
 #[tokio::test]
 #[ignore = "needs a live SQL Server; set PBPS_TEST_DB (see scripts/live-tests.sh)"]
 async fn a_query_may_bind_two_fewer_parameters_than_the_server_names() {
@@ -16384,7 +13710,7 @@ async fn a_fully_migrated_ledger_answers_the_timeline_without_reading_state_json
 }
 
 /// Builds a login that can read and write `dbo.__pbps_state` and
-/// `dbo.__pbps_lock` — the ordinary deployment grant, per `doctor` today —
+/// `dbo.__pbps_lock` — the ordinary deployment grant —
 /// but deliberately holds no `ALTER` anywhere, and returns a connection
 /// string for it. The caller creates both tables (in whatever shape it wants
 /// migrated) before calling this, so `CREATE_STATE`/`CREATE_LOCK`'s
@@ -16441,8 +13767,8 @@ async fn drop_login(login: &str) {
 
 /// Condition 4's ruling, pinned: a login that can read and write the ledger
 /// but cannot `ALTER` it meets a pre-#103 `__pbps_state` and is refused by
-/// name, not by a bare driver error. The diagnostic points to `doctor`'s
-/// migration readiness check while retaining the engine's original refusal.
+/// name, not by a bare driver error. The diagnostic names the right while
+/// retaining the engine's original refusal.
 #[tokio::test]
 #[ignore = "needs a live SQL Server; set PBPS_TEST_DB (see scripts/live-tests.sh)"]
 async fn a_login_without_alter_is_refused_by_name_on_a_pre_migration_ledger() {
@@ -16493,14 +13819,11 @@ async fn a_login_without_alter_is_refused_by_name_on_a_pre_migration_ledger() {
         "the error must name the right needed: {message}"
     );
     assert!(
-        message.contains("Run `pbps doctor`")
-            && message.contains("obtain the ALTER right it reports"),
-        "the error must recommend the current readiness check: {message}"
+        message.contains("needs ALTER on dbo.__pbps_state")
+            && message.contains("Connect as a login that holds it"),
+        "the error must name the right: {message}"
     );
-    assert!(
-        !message.contains("until that is fixed") && !message.contains("asks for today"),
-        "the error must not describe doctor as incomplete: {message}"
-    );
+    assert!(!message.contains("pbps doctor"), "{message}");
     assert!(!message.contains("Cannot find the object"), "{message}");
     assert!(
         std::error::Error::source(&err)
@@ -16851,7 +14174,7 @@ async fn a_malformed_timeline_row_is_refused_alone_and_the_rest_are_read() {
 
 /// Finding 4 from #353's round-1 review: `select_legacy_state_json` binds
 /// one parameter per legacy id, and SQL Server refuses more than
-/// [`pbps_mssql::doctor`]'s measured `MAX_PARAMETERS` (2,098) in one request.
+/// `state::MAX_PARAMETERS`, measured at 2,098, in one request.
 /// Until a deployer has run a deployment after upgrading, every row on a
 /// long-lived ledger is legacy, so `state list --limit` above that ceiling
 /// against such a ledger is the realistic case, not an exotic one — this
@@ -18293,9 +15616,6 @@ mod self_reference;
 #[path = "live/key_spelling.rs"]
 mod key_spelling;
 
-#[path = "live/doctor_select.rs"]
-mod doctor_select;
-
 #[path = "live/capture2141.rs"]
 mod capture2141;
 
@@ -18304,302 +15624,6 @@ mod binding619;
 
 #[path = "live/last_column2963.rs"]
 mod last_column2963;
-
-/// #351. Every declared and recorded schema used to be bound into one
-/// schema-permission statement, so an estate with more schemas than the
-/// server's parameter ceiling read the whole schema answer as unreadable. The
-/// read is now asked in pieces, and each schema is answered exactly once.
-#[tokio::test]
-#[ignore = "needs a live SQL Server; set PBPS_TEST_DB (see scripts/live-tests.sh)"]
-async fn doctor_reads_the_permissions_of_more_schemas_than_one_statement_can_bind() {
-    let mut db = TestDb::create("schemachunks").await;
-    // Past the ceiling on its own, before the permission names are counted.
-    let count = 2_150;
-    db.conn
-        .execute(&format!(
-            "DECLARE @i int = 0; DECLARE @s nvarchar(100); \
-             WHILE @i < {count} BEGIN \
-               SET @s = N'CREATE SCHEMA [s' + CAST(@i AS nvarchar(10)) + N']'; \
-               EXEC (@s); \
-               SET @i += 1; \
-             END"
-        ))
-        .await
-        .expect("create the schemas");
-    let schemas: Vec<String> = (0..count).map(|i| format!("s{i}")).collect();
-    let held = pbps_mssql::doctor::permissions(
-        &mut db.conn,
-        &[],
-        &schemas,
-        &Default::default(),
-        &pbps_mssql::doctor::GrantTargets::default(),
-        &pbps_mssql::doctor::DataTables::new(),
-        &Default::default(),
-        &pbps_model::IdsFile::default(),
-    )
-    .await
-    .expect("the schema answer is readable however many schemas there are");
-    assert!(held.absent_schemas.is_empty(), "{:?}", held.absent_schemas);
-    for schema in &schemas {
-        let perms = held
-            .schemas
-            .get(schema)
-            .unwrap_or_else(|| panic!("{schema} was not asked about"));
-        // The administrator holds everything, so an empty set would be a
-        // schema whose rows went missing between the pieces.
-        assert!(perms.contains("ALTER"), "{schema}: {perms:?}");
-    }
-    assert!(pbps_mssql::doctor::missing(&held).is_empty());
-
-    // The same two lists on the grant side: schemas a role is granted on, and
-    // the managed roles themselves, each past the ceiling alone.
-    let granted = pbps_mssql::doctor::GrantTargets {
-        schemas: schemas.clone(),
-        roles: (0..count).map(|i| format!("r{i}").into()).collect(),
-        ..Default::default()
-    };
-    let held = pbps_mssql::doctor::permissions(
-        &mut db.conn,
-        &[],
-        &[],
-        &Default::default(),
-        &granted,
-        &pbps_mssql::doctor::DataTables::new(),
-        &Default::default(),
-        &pbps_model::IdsFile::default(),
-    )
-    .await
-    .expect("the grant-side answer is readable however many schemas and roles there are");
-    for schema in &schemas {
-        assert!(
-            held.granted_schemas.contains_key(schema),
-            "{schema} was not asked about"
-        );
-    }
-    db.drop().await;
-}
-
-/// #352. A recorded table the project now declares in another schema is an
-/// identity-preserving move, `ALTER SCHEMA dest TRANSFER`, which needs
-/// `CONTROL` on the table and `ALTER` on the destination and nothing on the
-/// source. `doctor` must not demand the managed schema set on that source.
-/// The same recorded table with no declaration is a drop, and still does.
-#[tokio::test]
-#[ignore = "needs a live SQL Server; run scripts/live-tests.sh"]
-async fn a_moved_table_does_not_keep_its_source_schema_managed_but_a_dropped_one_does() {
-    let mut db = TestDb::create("doctormovedtable").await;
-    db.conn
-        .execute(
-            "EXEC('CREATE SCHEMA legacy'); EXEC('CREATE SCHEMA modern'); \
-             CREATE TABLE legacy.t (id int NOT NULL); \
-             CREATE USER deployer WITHOUT LOGIN; GRANT VIEW DEFINITION TO deployer; \
-             GRANT CONTROL ON legacy.t TO deployer; GRANT ALTER ON SCHEMA::modern TO deployer;",
-        )
-        .await
-        .unwrap();
-    pbps_mssql::state::ensure_tables(&mut db.conn)
-        .await
-        .unwrap();
-    // The ledger has to be readable, or neither call sees a recorded table
-    // at all and the drop negative below would pass for the wrong reason.
-    db.conn
-        .execute("GRANT SELECT ON SCHEMA::dbo TO deployer;")
-        .await
-        .unwrap();
-    let uid: pbps_model::Uid = "t_aaaaaa".parse().unwrap();
-    let mut recorded = Schema::default();
-    recorded
-        .tables
-        .insert(TableName::new("legacy", "t"), Table::default());
-    let mut recorded_ids = IdsFile::default();
-    recorded_ids
-        .tables
-        .insert(uid.clone(), TableName::new("legacy", "t"));
-    pbps_mssql::state::record(
-        &mut db.conn,
-        &StateSnapshot::new(
-            pbps_model::StateKind::Apply,
-            "mssql",
-            recorded,
-            recorded_ids,
-            "live-test",
-        ),
-    )
-    .await
-    .unwrap();
-
-    let mut moved_ids = IdsFile::default();
-    moved_ids
-        .tables
-        .insert(uid.clone(), TableName::new("modern", "t"));
-    db.conn
-        .execute("EXECUTE AS USER = 'deployer';")
-        .await
-        .unwrap();
-    let moved = pbps_mssql::doctor::permissions(
-        &mut db.conn,
-        &[TableName::new("modern", "t")],
-        &["modern".to_owned()],
-        &Default::default(),
-        &Default::default(),
-        &Default::default(),
-        &Default::default(),
-        &moved_ids,
-    )
-    .await
-    .unwrap();
-    let dropped = pbps_mssql::doctor::permissions(
-        &mut db.conn,
-        &[],
-        &[],
-        &Default::default(),
-        &Default::default(),
-        &Default::default(),
-        &Default::default(),
-        &IdsFile::default(),
-    )
-    .await
-    .unwrap();
-    // Measured, not assumed: this account can make the move with what it
-    // holds, and nothing on `legacy` is part of that.
-    let transferred = db
-        .conn
-        .execute("ALTER SCHEMA modern TRANSFER legacy.t;")
-        .await;
-    db.conn.execute("REVERT;").await.unwrap();
-    transferred.expect("CONTROL on the table and ALTER on the destination make the move");
-
-    assert!(!moved.schemas.contains_key("legacy"), "{moved:?}");
-    assert!(
-        !pbps_mssql::doctor::missing(&moved)
-            .iter()
-            .any(|gap| gap.securable() == "SCHEMA::[legacy]"),
-        "{moved:?}"
-    );
-    // The negative: no declaration keeps the table, so it is a drop, and its
-    // schema is still asked for the managed set.
-    assert!(
-        pbps_mssql::doctor::missing(&dropped)
-            .iter()
-            .any(|gap| gap.permission == "ALTER" && gap.securable() == "SCHEMA::[legacy]"),
-        "{dropped:?}"
-    );
-    db.drop().await;
-}
-
-/// #355. A recorded view, procedure or function that the declarations no
-/// longer name is a pending `DROP` in its schema, as a recorded table is. When
-/// it is the last managed object there, `doctor` must still ask for `ALTER` on
-/// that schema. Once the drop is recorded, the schema is no longer managed.
-#[tokio::test]
-#[ignore = "needs a live SQL Server; run scripts/live-tests.sh"]
-async fn a_recorded_module_keeps_its_schema_in_the_readiness_check_until_its_drop() {
-    for (kind, name, create) in [
-        (
-            pbps_model::ModuleKind::View,
-            "legacy.v",
-            "CREATE VIEW legacy.v AS SELECT 1 AS x",
-        ),
-        (
-            pbps_model::ModuleKind::Procedure,
-            "legacy.p",
-            "CREATE PROCEDURE legacy.p AS SELECT 1",
-        ),
-        (
-            pbps_model::ModuleKind::Function,
-            "legacy.f",
-            "CREATE FUNCTION legacy.f() RETURNS int AS BEGIN RETURN 1 END",
-        ),
-    ] {
-        let mut db = TestDb::create("doctorrecordedmodule").await;
-        db.conn
-            .execute(
-                "EXEC('CREATE SCHEMA legacy'); CREATE USER deployer WITHOUT LOGIN; \
-                 GRANT VIEW DEFINITION TO deployer;",
-            )
-            .await
-            .unwrap();
-        db.conn
-            .execute(&format!("EXEC('{}')", create.replace('\'', "''")))
-            .await
-            .unwrap();
-        pbps_mssql::state::ensure_tables(&mut db.conn)
-            .await
-            .unwrap();
-        // Readable, or the recorded state is invisible and the check below
-        // would pass for the wrong reason.
-        db.conn
-            .execute("GRANT SELECT ON SCHEMA::dbo TO deployer;")
-            .await
-            .unwrap();
-        let mut recorded = Schema::default();
-        recorded.modules.insert(
-            pbps_model::ModuleId::Named(name.parse().unwrap()),
-            pbps_model::Module {
-                kind,
-                description: None,
-                definition: create.to_owned(),
-                options: Default::default(),
-            },
-        );
-        pbps_mssql::state::record(
-            &mut db.conn,
-            &StateSnapshot::new(
-                pbps_model::StateKind::Apply,
-                "mssql",
-                recorded,
-                IdsFile::default(),
-                "live-test",
-            ),
-        )
-        .await
-        .unwrap();
-        let held = doctor_as_deployer(&mut db.conn).await;
-        assert!(
-            pbps_mssql::doctor::missing(&held)
-                .iter()
-                .any(|gap| gap.permission == "ALTER" && gap.securable() == "SCHEMA::[legacy]"),
-            "{name}: {held:?}"
-        );
-
-        // The drop is recorded: the schema is no longer this project's.
-        pbps_mssql::state::record(
-            &mut db.conn,
-            &StateSnapshot::new(
-                pbps_model::StateKind::Apply,
-                "mssql",
-                Schema::default(),
-                IdsFile::default(),
-                "live-test",
-            ),
-        )
-        .await
-        .unwrap();
-        let held = doctor_as_deployer(&mut db.conn).await;
-        assert!(!held.schemas.contains_key("legacy"), "{name}: {held:?}");
-        db.drop().await;
-    }
-}
-
-/// `doctor::permissions` for a project that declares nothing, asked as the
-/// `deployer` user.
-async fn doctor_as_deployer(conn: &mut Conn) -> pbps_mssql::doctor::Held {
-    conn.execute("EXECUTE AS USER = 'deployer';").await.unwrap();
-    let held = pbps_mssql::doctor::permissions(
-        conn,
-        &[],
-        &[],
-        &Default::default(),
-        &Default::default(),
-        &Default::default(),
-        &Default::default(),
-        &IdsFile::default(),
-    )
-    .await
-    .unwrap();
-    conn.execute("REVERT;").await.unwrap();
-    held
-}
 
 /// #898: two pipelines initializing the same empty database at once both
 /// succeed. Unserialized, the loser's `CREATE TABLE` failed with Msg 2714 on 37

@@ -201,91 +201,6 @@ mod ledger_read_states;
 
 #[test]
 #[ignore = "needs live mssql"]
-fn doctor_accepts_future_table_and_view_grants_before_a_db_owner_bootstrap() {
-    let server = std::env::var("PBPS_TEST_DB").unwrap();
-    let name = format!("pbps_future_cli_{}", std::process::id());
-    let password = "pbpsFutureCli!1806";
-    on_server(
-        &server,
-        &format!("CREATE LOGIN [{name}] WITH PASSWORD = '{password}', CHECK_POLICY = OFF;"),
-    );
-    struct Login(String, String);
-    impl Drop for Login {
-        fn drop(&mut self) {
-            drop_test_login(&self.0, &self.1);
-        }
-    }
-    let _login = Login(server.clone(), name.clone());
-    let own = OwnDatabase::new(&server, "future_grants1806");
-    on_server(
-        own.connection(),
-        &format!(
-            "CREATE USER [{name}] FOR LOGIN [{name}]; ALTER ROLE db_owner ADD MEMBER [{name}];"
-        ),
-    );
-    let base = server
-        .split(';')
-        .filter(|part| {
-            !matches!(
-                part.split('=')
-                    .next()
-                    .unwrap_or("")
-                    .trim()
-                    .to_ascii_lowercase()
-                    .as_str(),
-                "user id" | "uid" | "password" | "pwd" | "database"
-            )
-        })
-        .collect::<Vec<_>>()
-        .join(";");
-    let deployer = format!(
-        "{};User Id={name};Password={password};Database={}",
-        base.trim_end_matches(';'),
-        own.name()
-    );
-    on_server(
-        &deployer,
-        "IF IS_SRVROLEMEMBER('sysadmin') <> 0 THROW 51000, 'fixture must not be sysadmin', 1;",
-    );
-    let d = Demo::new("future-grants1806");
-    std::fs::write(
-        d.dir.join("pbps.yml"),
-        "dialect: mssql\nenvironments:\n  local:\n    url_env: PBPS_FUTURE_GRANT_TARGET\n",
-    )
-    .unwrap();
-    d.table(ONE_COLUMN);
-    d.module("v.yml", A_VIEW);
-    std::fs::write(
-        d.dir.join("schema/reader.yml"),
-        "role: reader\ngrants:\n  dbo.t: [select]\n  dbo.active_t: [select]\n",
-    )
-    .unwrap();
-    let planned = d.run(&["plan", "--no-dev"]);
-    assert_eq!(code(&planned), 0, "{}", stderr(&planned));
-    d.commit();
-    for connection in [own.connection(), deployer.as_str()] {
-        let before = d.run_with_env(
-            &["doctor", "--env", "local", "--format", "json"],
-            &[("PBPS_FUTURE_GRANT_TARGET", connection)],
-        );
-        assert_eq!(code(&before), 0, "{} {}", stdout(&before), stderr(&before));
-    }
-    let bootstrap = d.run_with_env(
-        &["bootstrap", "--env", "local"],
-        &[("PBPS_FUTURE_GRANT_TARGET", &deployer)],
-    );
-    assert_eq!(code(&bootstrap), 0, "{}", stderr(&bootstrap));
-    for command in ["doctor", "verify"] {
-        let after = d.run_with_env(
-            &[command, "--env", "local", "--format", "json"],
-            &[("PBPS_FUTURE_GRANT_TARGET", &deployer)],
-        );
-        assert_eq!(code(&after), 0, "{} {}", stdout(&after), stderr(&after));
-    }
-}
-
-#[test]
-#[ignore = "needs live mssql"]
 fn verify_distinguishes_missing_empty_and_unreadable_recorded_state() {
     verify_failures::state_failures(&std::env::var("PBPS_TEST_DB").unwrap(), false);
 }
@@ -831,13 +746,6 @@ fn try_on_server(connection: &str, sql: &str) -> Result<(), String> {
         Ok(())
     })
 }
-
-/// A reference-data table with a correctable column, for the readiness tests:
-/// one `exact` row, and a `label` an `UPDATE` could differ in.
-const SEEDED: &str = "table: app.t\ncolumns:\n  code: {type: varchar(20), nullable: false}\n  \
-                      label: {type: nvarchar(50), nullable: false}\n\
-                      primary_key: {name: pk_t, columns: [code]}\n\
-                      data:\n  mode: exact\n  rows:\n    new: {label: New}\n";
 
 /// A YAML double-quoted scalar can carry a bare `\r`, and the engine ends a
 /// `--` comment there. Read as one long comment, the `NULL` after it vanished
@@ -6664,14 +6572,11 @@ fn explain_names_a_check_that_cannot_run_before_the_plan() {
 
 // ---- Phase 3.1: `doctor` ----
 
-/// `doctor`'s permissions query has never met a real `sys.fn_my_permissions`
-/// until this runs, and a catalog query that is wrong offline is wrong
-/// silently: it returns an empty set, which `missing` reads as "this account
-/// holds nothing" and reports as one error per required permission. Only a live
-/// server can tell the two apart.
+/// `doctor`'s catalog questions have never met a real server until this runs,
+/// and a catalog query that is wrong offline is wrong silently.
 #[test]
 #[ignore = "needs a live SQL Server; set PBPS_TEST_DB (see scripts/live-tests.sh)"]
-fn doctor_against_a_real_server_reads_its_edition_and_permissions() {
+fn doctor_against_a_real_server_reads_its_edition_and_account() {
     let Ok(connection) = std::env::var("PBPS_TEST_DB") else {
         panic!("PBPS_TEST_DB is not set");
     };
@@ -6710,14 +6615,10 @@ fn doctor_against_a_real_server_reads_its_edition_and_permissions() {
     // assertion is on the field being answered at all: `None` would mean the
     // SERVERPROPERTY read failed and the report silently said nothing.
     assert!(env["supports_online"].is_boolean(), "{v}");
-    // The account the test container gives us is `sa`, which holds CONTROL.
-    // Anything in this list means the permissions query came back empty or the
-    // names it returns are not the ones `REQUIRED` spells.
-    assert_eq!(
-        env["missing_permissions"].as_array().unwrap().len(),
-        0,
-        "the deployment account should hold everything: {v}"
-    );
+    // The account is shown and not checked (DEC-3443.1): the test container
+    // gives us `sa`, which is `dbo` inside the database.
+    assert_eq!(env["account"], "sa (dbo)", "{v}");
+    assert!(env.get("missing_permissions").is_none(), "{v}");
     // A database with a ledger is ready; one without has never been touched.
     // Both are legitimate here, and neither is unreachable.
     assert!(
@@ -6730,328 +6631,10 @@ fn doctor_against_a_real_server_reads_its_edition_and_permissions() {
     );
 }
 
-/// #676: doctor asks about a declared column under the name its environment
-/// has for it. A plan about to rename `label` to `caption` has not reached the
-/// database yet, and `sp_rename` keeps a column's grants with it, so the
-/// account holding `SELECT` and `UPDATE` on `label` is ready. Asked about
-/// `caption`, which the catalog does not hold yet, doctor reported a gap the
-/// account does not have and named a column that does not exist.
-#[test]
-#[ignore = "needs a live SQL Server; set PBPS_TEST_DB"]
-fn doctor_asks_about_a_column_under_the_name_a_pending_rename_has_not_changed_yet() {
-    let server = std::env::var("PBPS_TEST_DB").expect("PBPS_TEST_DB");
-    let db = OwnDatabase::new(&server, "doctorcol676");
-    let login = format!("pbps_flow_col676_{}", std::process::id());
-    let password = "pbpsLeastPrivilege!1";
-    on_server(
-        &server,
-        &format!("CREATE LOGIN [{login}] WITH PASSWORD = '{password}', CHECK_POLICY = OFF;"),
-    );
-    let ok = |o: std::process::Output| {
-        assert_eq!(code(&o), 0, "{}{}", stdout(&o), stderr(&o));
-    };
-    let project = Demo::new("doctorcol676");
-    let var = format!("PBPS_DOCTOR_COL676_{}", std::process::id());
-    std::fs::write(
-        project.dir.join("pbps.yml"),
-        format!("dialect: mssql\nenvironments:\n  test:\n    url_env: {var}\n"),
-    )
-    .unwrap();
-    let declared = |label: &str, extra: &str| {
-        format!(
-            "table: app.t\ncolumns:\n  code: {{type: int, nullable: false}}\n  \
-             {label}: {{type: int}}\n{extra}primary_key: [code]\n\
-             data:\n  mode: ensure\n  rows:\n    1: {{{label}: 1}}\n"
-        )
-    };
-    on_server(db.connection(), "EXEC(N'CREATE SCHEMA app;');");
-    project.table(&declared("label", ""));
-    ok(project.run(&["plan"]));
-    project.commit();
-    ok(project.run(&["bootstrap", "--db", db.connection()]));
-    on_server(
-        db.connection(),
-        &format!(
-            "CREATE USER [{login}] FOR LOGIN [{login}];
-             GRANT VIEW DEFINITION, ALTER, REFERENCES ON SCHEMA::app TO [{login}];
-             GRANT SELECT, INSERT, UPDATE, DELETE, ALTER ON SCHEMA::dbo TO [{login}];
-             GRANT CREATE TABLE, CREATE VIEW, CREATE PROCEDURE, CREATE FUNCTION TO [{login}];
-             GRANT INSERT, DELETE ON OBJECT::app.t TO [{login}];
-             GRANT SELECT ON app.t(code, label) TO [{login}];
-             GRANT UPDATE ON app.t(label) TO [{login}];"
-        ),
-    );
-    let base = db
-        .connection()
-        .split(';')
-        .filter(|part| {
-            let key = part.split('=').next().unwrap_or("").trim();
-            !["user id", "uid", "password", "pwd"]
-                .iter()
-                .any(|credential| key.eq_ignore_ascii_case(credential))
-        })
-        .collect::<Vec<_>>()
-        .join(";");
-    let as_login = with_key(&with_key(&base, "User Id", &login), "Password", password);
-    let diagnose = || {
-        let output = Command::new(BIN)
-            .arg("--project")
-            .arg(&project.dir)
-            .args(["doctor", "--format", "json"])
-            .env(&var, &as_login)
-            .output()
-            .unwrap();
-        let value: serde_json::Value = serde_json::from_str(&stdout(&output)).unwrap();
-        value["data"]["environments"][0]["missing_permissions"]
-            .as_array()
-            .unwrap_or_else(|| panic!("no permission list: {value}"))
-            .iter()
-            .map(|gap| gap.as_str().unwrap().to_owned())
-            .collect::<Vec<String>>()
-    };
-    let on_the_table = |gaps: &[String]| -> Vec<String> {
-        gaps.iter()
-            .filter(|g| g.contains("[app].[t]") || g.contains("app.t"))
-            .filter(|g| g.starts_with("SELECT") || g.starts_with("UPDATE"))
-            .cloned()
-            .collect()
-    };
-
-    // The declaration renames `label`; the environment has not been changed.
-    project.table(&declared("caption", ""));
-    ok(project.run(&["rename", "app.t.label", "caption"]));
-    ok(project.run(&["plan"]));
-    project.commit();
-    let pending = diagnose();
-    assert!(on_the_table(&pending).is_empty(), "{pending:?}");
-    assert!(
-        !pending.iter().any(|g| g.contains("caption")),
-        "{pending:?}"
-    );
-
-    // The grants follow the column through `sp_rename`, so the account really
-    // was ready: the read-back and the `UPDATE` run under the new name.
-    on_server(
-        db.connection(),
-        "EXEC sp_rename 'app.t.label', 'caption', 'COLUMN';",
-    );
-    on_server(
-        &as_login,
-        "SELECT code, caption FROM app.t; UPDATE app.t SET caption = caption WHERE code = 1;",
-    );
-    on_server(
-        db.connection(),
-        "EXEC sp_rename 'app.t.caption', 'label', 'COLUMN';",
-    );
-
-    // A column the environment still records but the declaration no longer
-    // projects keeps its name, and its grants, until the plan runs. Here the
-    // renamed column is dropped and a new `label` declared: it must not be
-    // credited with the recorded `label`'s column grants.
-    project.table(
-        "table: app.t\ncolumns:\n  code: {type: int, nullable: false}\n\
-         primary_key: [code]\ndata:\n  mode: ensure\n  rows:\n    1: {}\n",
-    );
-    ok(project.run(&[
-        "drop",
-        "app.t.caption",
-        "--reason",
-        "replaced by a new label",
-    ]));
-    ok(project.run(&["plan"]));
-    project.commit();
-    project.table(&declared("label", ""));
-    ok(project.run(&["plan"]));
-    project.commit();
-    let reused = diagnose();
-    assert!(!on_the_table(&reused).is_empty(), "{reused:?}");
-
-    // A column this plan adds has no grant yet, and still needs one.
-    project.table(&declared("label", "  note: {type: int}\n"));
-    ok(project.run(&["plan"]));
-    project.commit();
-    let added = diagnose();
-    assert!(!on_the_table(&added).is_empty(), "{added:?}");
-
-    drop_test_login(&server, &login);
-    drop(db);
-}
-
-/// #822: a user that cannot read the deployment lock is told, in SQL Server's
-/// words, the one statement that repairs what its own catalog shows, and
-/// running exactly that statement repairs it. With no permission at all the
-/// table is invisible to the user (measured on 2025 RTM: `OBJECT_ID` is NULL,
-/// as for a table that is not there), so the first statement is the table's
-/// own `VIEW DEFINITION`, which shows no other schema's modules; once the
-/// table is visible, a fresh `doctor` names its `SELECT`. The user's name holds a `]`, so each statement is run with its
-/// placeholder replaced by the bracket-quoted name and nothing else changed.
-/// Then the negative: a `DENY` through a role overrides the grant the remedy
-/// names, the message says so, and running it leaves the finding in place.
-#[test]
-#[ignore = "needs a live SQL Server; set PBPS_TEST_DB"]
-fn doctor_mssql_lock_recovery_executes_the_emitted_statement() {
-    let server = std::env::var("PBPS_TEST_DB").expect("PBPS_TEST_DB");
-    let db = OwnDatabase::new(&server, "doctorlock822");
-    let login = format!("pbps]lock822_{}", std::process::id());
-    let quoted = format!("[{}]", login.replace(']', "]]"));
-    let password = "pbpsLeastPrivilege!1";
-    on_server(
-        &server,
-        &format!("CREATE LOGIN {quoted} WITH PASSWORD = '{password}', CHECK_POLICY = OFF;"),
-    );
-    let project = Demo::new("doctorlock822");
-    let var = format!("PBPS_DOCTOR_LOCK822_{}", std::process::id());
-    std::fs::write(
-        project.dir.join("pbps.yml"),
-        format!("dialect: mssql\nenvironments:\n  test:\n    url_env: {var}\n"),
-    )
-    .unwrap();
-    on_server(db.connection(), "EXEC(N'CREATE SCHEMA app;');");
-    project.table(
-        "table: app.t\ncolumns:\n  code: {type: int, nullable: false}\nprimary_key: [code]\n",
-    );
-    let ok = |o: std::process::Output| {
-        assert_eq!(code(&o), 0, "{}{}", stdout(&o), stderr(&o));
-    };
-    ok(project.run(&["plan"]));
-    project.commit();
-    ok(project.run(&["bootstrap", "--db", db.connection()]));
-    on_server(
-        db.connection(),
-        &format!(
-            "CREATE USER {quoted} FOR LOGIN {quoted};
-             EXEC(N'CREATE SCHEMA other;');
-             EXEC(N'CREATE PROCEDURE other.secret AS SELECT 42;');"
-        ),
-    );
-    let base = db
-        .connection()
-        .split(';')
-        .filter(|part| {
-            let key = part.split('=').next().unwrap_or("").trim();
-            !["user id", "uid", "password", "pwd"]
-                .iter()
-                .any(|credential| key.eq_ignore_ascii_case(credential))
-        })
-        .collect::<Vec<_>>()
-        .join(";");
-    let as_login = with_key(&with_key(&base, "User Id", &login), "Password", password);
-    let reads_lock = || try_on_server(&as_login, "SELECT COUNT(*) FROM dbo.__pbps_lock;");
-    // What the remedy must not open up: another schema's module definition.
-    let sees_other_modules = || {
-        try_on_server(
-            &as_login,
-            "IF OBJECT_DEFINITION(OBJECT_ID(N'other.secret')) IS NOT NULL \
-             THROW 50000, 'visible', 1;",
-        )
-        .is_err()
-    };
-    let diagnose = || {
-        let output = Command::new(BIN)
-            .arg("--project")
-            .arg(&project.dir)
-            .args(["doctor", "--format", "json"])
-            .env(&var, &as_login)
-            .output()
-            .unwrap();
-        assert!(
-            !stdout(&output).contains(password) && !stderr(&output).contains(password),
-            "the password leaked"
-        );
-        let value: serde_json::Value = serde_json::from_str(&stdout(&output))
-            .unwrap_or_else(|e| panic!("{e}: {}", stdout(&output)));
-        let found: Vec<serde_json::Value> = value["findings"]
-            .as_array()
-            .unwrap_or_else(|| panic!("{value}"))
-            .iter()
-            .filter(|f| f["id"] == "state.lock-unknown")
-            .cloned()
-            .collect();
-        assert!(found.len() <= 1, "{value}");
-        (value.clone(), found.into_iter().next())
-    };
-    // The placeholder, quotes included, replaced by the name quoted as an
-    // identifier, as the message says; every other byte as emitted.
-    let run_remedy = |finding: &serde_json::Value| {
-        let message = finding["message"].as_str().unwrap();
-        assert!(message.contains("quotes included"), "{message}");
-        let remedy = finding["remedy"].as_str().unwrap();
-        assert_eq!(remedy.matches("\"<database user>\"").count(), 1, "{remedy}");
-        on_server(
-            db.connection(),
-            &remedy.replace("\"<database user>\"", &quoted),
-        );
-    };
-
-    let denied = reads_lock().expect_err("the user cannot read the lock");
-    assert!(denied.contains("SELECT permission was denied"), "{denied}");
-    let (report, first) = diagnose();
-    let first = first.unwrap_or_else(|| panic!("no lock finding: {report}"));
-    assert_eq!(first["severity"], "error", "{report}");
-    assert_eq!(
-        first["remedy"], "GRANT VIEW DEFINITION ON OBJECT::dbo.__pbps_lock TO \"<database user>\";",
-        "an invisible table first, and only that table: {report}"
-    );
-    for foreign in ["public.", "USAGE", "pg_catalog"] {
-        assert!(
-            !first.to_string().contains(foreign),
-            "{foreign:?} in {first}"
-        );
-    }
-    assert!(!sees_other_modules());
-    run_remedy(&first);
-    reads_lock().expect_err("visibility is not SELECT");
-    assert!(
-        !sees_other_modules(),
-        "the object's grant shows that object and nothing else"
-    );
-
-    let (report, second) = diagnose();
-    let second = second.unwrap_or_else(|| panic!("the table gap remains: {report}"));
-    assert_eq!(
-        second["remedy"], "GRANT SELECT ON OBJECT::dbo.__pbps_lock TO \"<database user>\";",
-        "then the table: {report}"
-    );
-    run_remedy(&second);
-    reads_lock().expect("the user reads the lock itself");
-    assert!(!sees_other_modules());
-    let (report, cleared) = diagnose();
-    assert!(cleared.is_none(), "{report}");
-
-    // The negative: a DENY through a role beats the grant. The remedy still
-    // names the table's SELECT, the message says a role's DENY overrides it,
-    // and running it changes nothing.
-    on_server(
-        db.connection(),
-        &format!(
-            "CREATE ROLE pbps_lock822_deny; ALTER ROLE pbps_lock822_deny ADD MEMBER {quoted};
-             DENY SELECT ON OBJECT::dbo.__pbps_lock TO pbps_lock822_deny;"
-        ),
-    );
-    reads_lock().expect_err("the role's DENY wins");
-    let (report, denied) = diagnose();
-    let denied = denied.unwrap_or_else(|| panic!("no lock finding: {report}"));
-    assert_eq!(denied["remedy"], second["remedy"], "{report}");
-    assert!(
-        denied["message"].as_str().unwrap().contains("DENY"),
-        "{report}"
-    );
-    run_remedy(&denied);
-    reads_lock().expect_err("a grant does not override a role's DENY");
-    assert!(
-        diagnose().1.is_some(),
-        "the finding stays while the DENY does"
-    );
-
-    drop_test_login(&server, &login);
-    drop(db);
-}
-
 /// Review of #1641: a visible object under the lock table's name that is not
-/// a table — a view here — fails the lock read on its columns, and reads
-/// `NULL` from the table-typed `OBJECT_ID` even to its owner. That is not an
-/// invisible table, and no grant turns it into the lock, so `doctor` names no
-/// statement: its remedy is to check again, after looking at what is there.
+/// a table, a view here, fails the lock read on its columns. No grant turns it
+/// into the lock, and `doctor` computes none (DEC-3443.1): it gives the
+/// engine's error and names what reading the lock takes.
 #[test]
 #[ignore = "needs a live SQL Server; set PBPS_TEST_DB"]
 fn doctor_mssql_names_no_grant_for_a_lock_name_that_is_not_a_table() {
@@ -7120,12 +6703,17 @@ fn doctor_mssql_names_no_grant_for_a_lock_name_that_is_not_a_table() {
         .filter(|f| f["id"] == "state.lock-unknown")
         .collect();
     assert_eq!(lock.len(), 1, "{report}");
-    assert_eq!(lock[0]["remedy"], "pbps doctor --env test", "{report}");
+    assert_eq!(
+        lock[0]["remedy"],
+        "the deployment account needs to read the lock table: SELECT on dbo.__pbps_lock \
+         (SPEC 9.5, the deployment account)",
+        "{report}"
+    );
     assert!(
         lock[0]["message"]
             .as_str()
             .unwrap()
-            .contains("nothing this user can see explains it"),
+            .contains("Invalid column name"),
         "{report}"
     );
     assert!(!report.to_string().contains("GRANT"), "{report}");
@@ -7134,32 +6722,28 @@ fn doctor_mssql_names_no_grant_for_a_lock_name_that_is_not_a_table() {
     drop(db);
 }
 
-/// The managed-table list must reach the SQL Server readiness query, including
-/// for a declaration with no data block. Schema grants cannot answer whether
-/// a narrower object/column grant or denial authorizes the actual probe.
-#[test]
-#[ignore = "needs a live SQL Server; set PBPS_TEST_DB"]
-fn doctor_accepts_complete_managed_column_select_and_names_the_missing_scope() {
-    let server = std::env::var("PBPS_TEST_DB").expect("PBPS_TEST_DB");
-    let db = OwnDatabase::new(&server, "doctorcol194");
-    let login = format!("pbps_flow_col194_{}", std::process::id());
-    let password = "pbpsLeastPrivilege!1";
+/// A login of a test's own that may read and alter the schemas `a` and `b` and
+/// write the ledger, and was never granted `CREATE TABLE`. Returns it with its
+/// connection string to `own`.
+fn login_without_create_table(own: &OwnDatabase, login: &str) -> String {
+    let password = "pbpsNoCreate!3443";
     on_server(
-        &server,
+        &own.server,
         &format!("CREATE LOGIN [{login}] WITH PASSWORD = '{password}', CHECK_POLICY = OFF;"),
     );
     on_server(
-        db.connection(),
+        own.connection(),
         &format!(
-            "EXEC(N'CREATE SCHEMA app;');
-             CREATE USER [{login}] FOR LOGIN [{login}];
-             GRANT VIEW DEFINITION, ALTER, REFERENCES ON SCHEMA::app TO [{login}];
-             GRANT SELECT, INSERT, DELETE, ALTER ON SCHEMA::dbo TO [{login}];
-             GRANT CREATE TABLE, CREATE VIEW, CREATE PROCEDURE, CREATE FUNCTION TO [{login}]; \
-             GRANT SELECT ON sys.sql_expression_dependencies TO [{login}];"
+            "CREATE USER [{login}] FOR LOGIN [{login}]; \
+             EXEC(N'CREATE SCHEMA a;'); EXEC(N'CREATE SCHEMA b;'); \
+             GRANT VIEW DEFINITION TO [{login}]; \
+             GRANT SELECT ON sys.sql_expression_dependencies TO [{login}]; \
+             GRANT SELECT, INSERT, DELETE, ALTER, REFERENCES ON SCHEMA::a TO [{login}]; \
+             GRANT SELECT, INSERT, DELETE, ALTER, REFERENCES ON SCHEMA::b TO [{login}]; \
+             GRANT SELECT, INSERT, DELETE, ALTER ON SCHEMA::dbo TO [{login}];"
         ),
     );
-    let base = db
+    let base = own
         .connection()
         .split(';')
         .filter(|part| {
@@ -7170,606 +6754,166 @@ fn doctor_accepts_complete_managed_column_select_and_names_the_missing_scope() {
         })
         .collect::<Vec<_>>()
         .join(";");
-    let as_login = with_key(&base, "User Id", &login);
-    let as_login = with_key(&as_login, "Password", password);
-    let project = Demo::new("doctorcol194");
-    project.table(
-        "table: app.t\ncolumns:\n  code: {type: int, nullable: false}\n  label: {type: int}\n",
+    with_key(&with_key(&base, "User Id", login), "Password", password)
+}
+
+/// DEC-3443.1: `doctor` shows the account it connected as and predicts nothing
+/// about what it may do. A login that lacks a right gets no permission finding,
+/// and the exit follows the checks that remain.
+#[test]
+#[ignore = "needs a live SQL Server; set PBPS_TEST_DB"]
+fn doctor_reports_no_permission_finding_for_a_login_that_lacks_a_right() {
+    let server = std::env::var("PBPS_TEST_DB").expect("PBPS_TEST_DB");
+    let db = OwnDatabase::new(&server, "doctorlacking3443");
+    let login = format!("pbps_lacking3443_{}", std::process::id());
+    let as_login = login_without_create_table(&db, &login);
+    let refused = try_on_server(&as_login, "CREATE TABLE b.probe (id int);")
+        .expect_err("the login may not create a table");
+    assert!(
+        refused.contains("CREATE TABLE permission denied"),
+        "{refused}"
     );
-    let var = format!("PBPS_DOCTOR_COL194_{}", std::process::id());
+
+    let project = Demo::new("doctorlacking3443");
+    let var = format!("PBPS_DOCTOR_LACKING3443_{}", std::process::id());
     std::fs::write(
         project.dir.join("pbps.yml"),
         format!("dialect: mssql\nenvironments:\n  test:\n    url_env: {var}\n"),
     )
     .unwrap();
+    project.table("table: a.t\ncolumns:\n  id: {type: int}\n");
+    assert_eq!(code(&project.run(&["plan"])), 0);
     project.commit();
-    let diagnose = || {
-        let output = Command::new(BIN)
-            .arg("--project")
-            .arg(&project.dir)
-            .args(["doctor", "--format", "json"])
-            .env(&var, &as_login)
-            .output()
-            .unwrap();
-        let value: serde_json::Value = serde_json::from_str(&stdout(&output)).unwrap();
-        let gaps: Vec<String> = value["data"]["environments"][0]["missing_permissions"]
+    let output = Command::new(BIN)
+        .arg("--project")
+        .arg(&project.dir)
+        .args(["doctor", "--format", "json"])
+        .env(&var, &as_login)
+        .output()
+        .unwrap();
+    let report: serde_json::Value = serde_json::from_str(&stdout(&output))
+        .unwrap_or_else(|e| panic!("{e}: {}", stdout(&output)));
+    assert_eq!(code(&output), 0, "{report}");
+    assert!(
+        !report["findings"]
             .as_array()
-            .unwrap_or_else(|| panic!("no permission list: {value}"))
+            .unwrap()
             .iter()
-            .map(|gap| {
-                gap.as_str()
-                    .unwrap()
-                    .split(" — ")
-                    .next()
-                    .unwrap()
-                    .to_owned()
-            })
-            .collect();
-        (gaps, code(&output), value)
-    };
-    let absent = diagnose();
-    on_server(
-        db.connection(),
-        &format!("GRANT SELECT ON SCHEMA::app TO [{login}];"),
+            .any(|f| f["id"].as_str().unwrap().starts_with("permission.")),
+        "{report}"
     );
-    let future_grant = diagnose();
-    on_server(
-        db.connection(),
-        &format!(
-            "REVOKE SELECT ON SCHEMA::app FROM [{login}];
-             CREATE TABLE app.t (code int NOT NULL, label int NULL);
-             CREATE TABLE app.unmanaged (id int);
-             GRANT SELECT ON app.t(code) TO [{login}];
-             GRANT SELECT ON app.t(label) TO [{login}];"
-        ),
-    );
-    // Measure both premises under the actual deployment login. The unmanaged
-    // table shares the schema but must not become an extra SELECT demand.
-    on_server(
-        &as_login,
-        "IF HAS_PERMS_BY_NAME('[app]', 'SCHEMA', 'SELECT') <> 0
-             THROW 51940, 'the fixture unexpectedly grants schema SELECT', 1;
-         IF HAS_PERMS_BY_NAME('[app].[t]', 'OBJECT', 'SELECT') <> 0
-             THROW 51941, 'the fixture unexpectedly grants object SELECT', 1;
-         SELECT code, label FROM app.t;",
-    );
-    let complete_columns = diagnose();
-    on_server(
-        db.connection(),
-        &format!("REVOKE SELECT ON app.t(label) FROM [{login}];"),
-    );
-    let one_short = diagnose();
-    let missing_column_probe = try_on_server(&as_login, "SELECT code, label FROM app.t;");
-    on_server(
-        db.connection(),
-        &format!("GRANT SELECT ON OBJECT::app.t TO [{login}];"),
-    );
-    let object_grant = diagnose();
-    on_server(
-        db.connection(),
-        &format!(
-            "REVOKE SELECT ON app.t(code) FROM [{login}];
-             GRANT SELECT ON SCHEMA::app TO [{login}];
-             DENY SELECT ON OBJECT::app.t TO [{login}];"
-        ),
-    );
-    let object_deny = diagnose();
-    let denied_probe = try_on_server(&as_login, "SELECT code, label FROM app.t;");
+    let environment = &report["data"]["environments"][0];
+    assert_eq!(environment["account"], login.as_str(), "{report}");
+    assert!(environment.get("missing_permissions").is_none(), "{report}");
+
     drop_test_login(&server, &login);
     drop(db);
-
-    assert!(
-        missing_column_probe.is_err(),
-        "an ungranted column cannot be read"
-    );
-    assert!(
-        denied_probe.is_err(),
-        "an object DENY defeats the schema grant"
-    );
-    for result in [&future_grant, &complete_columns, &object_grant] {
-        assert!(result.0.is_empty(), "{}", result.2);
-        assert_eq!(result.1, 0, "{}", result.2);
-    }
-    for (result, scope) in [
-        (&absent, "SCHEMA::[app]"),
-        (&one_short, "OBJECT::[app].[t]"),
-        (&object_deny, "OBJECT::[app].[t]"),
-    ] {
-        assert_eq!(result.0, [format!("SELECT on {scope}")], "{}", result.2);
-        assert_eq!(result.1, FINDING, "{}", result.2);
-    }
 }
 
-/// The wiring, end to end: `doctor` reads each table's `data:` block out of
-/// the declarations and asks for the DML that block can actually emit, at the
-/// securable the engine authorizes it on.
-///
-/// The dialect's unit tests pin what `missing` does once it is told which
-/// tables carry rows, and its live suite pins what a real server says about
-/// object and schema scope. Neither can tell whether the CLI ever *looks* at
-/// `data:` — an argument left at its default here would keep every one of them
-/// green while `doctor` went on printing "ready" for an account that cannot
-/// write a single declared row.
-///
-/// Five declarations against one login, because what is demanded is read off
-/// the declaration alone: a table absent from the database falls back to its
-/// schema, the same table present is asked on the object, a key-only table is
-/// never asked for `UPDATE`, an `ensure` block with no row is asked for
-/// nothing, and no block at all likewise.
+/// DEC-3443.1: nothing predicts a missing permission, so `apply` is where it is
+/// met. The refusal names the statement and how many there are, and carries the
+/// engine's sentence and code once; the transaction takes the whole plan back,
+/// and the ledger gains one `failed` entry and keeps what it had recorded.
 #[test]
-#[ignore = "needs a live SQL Server; set PBPS_TEST_DB (see scripts/live-tests.sh)"]
-fn doctor_asks_for_the_dml_a_declared_data_block_needs() {
-    let Ok(server) = std::env::var("PBPS_TEST_DB") else {
-        panic!("PBPS_TEST_DB is not set");
-    };
-    let db = OwnDatabase::new(&server, "doctordml");
-    let login = format!("pbps_flow_dml_{}", std::process::id());
-    // Not a secret: this login exists for the length of one test inside a
-    // throwaway container, and it is dropped below.
-    let password = "pbpsLeastPrivilege!1";
-    on_server(
-        &server,
-        &format!(
-            "IF SUSER_ID('{login}') IS NOT NULL DROP LOGIN [{login}]; \
-             CREATE LOGIN [{login}] WITH PASSWORD = '{password}', CHECK_POLICY = OFF;"
-        ),
-    );
-    // Exactly the list `doctor` printed before reference data was on it: the
-    // managed permissions on `app`, the ledger's own on `dbo` (its tables do
-    // not exist yet, so those fall back to the schema), the four database
-    // `CREATE`s, and the database-wide `VIEW DEFINITION` the count before a
-    // reference-data `DELETE` asks for (DECISIONS 505). No DML anywhere near
-    // `app`. `CREATE SCHEMA` has to be first in its batch, so it travels
-    // inside an `EXEC`.
-    on_server(
-        db.connection(),
-        &format!(
-            "EXEC(N'CREATE SCHEMA app;'); \
-             CREATE USER [{login}] FOR LOGIN [{login}]; \
-             GRANT VIEW DEFINITION, SELECT, ALTER, REFERENCES ON SCHEMA::app TO [{login}]; \
-             GRANT SELECT, INSERT, DELETE, ALTER ON SCHEMA::dbo TO [{login}]; \
-             GRANT CREATE TABLE, CREATE VIEW, CREATE PROCEDURE, CREATE FUNCTION TO [{login}]; \
-             GRANT SELECT ON sys.sql_expression_dependencies TO [{login}]; \
-             GRANT VIEW DEFINITION TO [{login}];"
-        ),
-    );
+#[ignore = "needs a live SQL Server; set PBPS_TEST_DB"]
+fn apply_without_create_table_names_the_refused_statement_and_applies_nothing() {
+    let server = std::env::var("PBPS_TEST_DB").expect("PBPS_TEST_DB");
+    let db = OwnDatabase::new(&server, "applyrefused3443");
+    let connection = db.connection();
+    let login = format!("pbps_refused3443_{}", std::process::id());
+    let as_login = login_without_create_table(&db, &login);
+    let d = Demo::new("applyrefused3443");
+    d.table("table: a.t\ncolumns:\n  id: {type: int}\n");
+    let view = d.dir.join("schema/a.w.yml");
+    std::fs::write(&view, "view: a.w\ndefinition: |-\n  SELECT id FROM a.t\n").unwrap();
+    assert_eq!(code(&d.run(&["plan"])), 0);
+    d.commit();
+    let built = d.run(&["bootstrap", "--db", connection]);
+    assert_eq!(code(&built), 0, "{}", stderr(&built));
 
-    let base = server
-        .split(';')
-        .filter(|p| {
-            let k = p
-                .split('=')
-                .next()
-                .unwrap_or("")
-                .trim()
-                .to_ascii_lowercase();
-            !matches!(
-                k.as_str(),
-                "user id" | "uid" | "password" | "pwd" | "database"
-            )
-        })
-        .collect::<Vec<_>>()
-        .join(";");
-    let as_login = with_key(&base, "User Id", &login);
-    let as_login = with_key(&as_login, "Password", password);
-    let as_login = with_key(&as_login, "Database", db.name());
-
-    let d = Demo::new("doctordml");
-    d.table(SEEDED);
-    let var = format!("PBPS_DOCTOR_DML_{}", std::process::id());
+    // A view drop, which the login may run, and then a table, which it may not
+    // create.
+    std::fs::remove_file(&view).unwrap();
     std::fs::write(
-        d.dir.join("pbps.yml"),
-        format!("dialect: mssql\nenvironments:\n  test:\n    url_env: {var}\n"),
+        d.dir.join("schema/b.v.yml"),
+        "table: b.v\ncolumns:\n  id: {type: int}\n",
     )
     .unwrap();
+    assert_eq!(code(&d.run(&["plan"])), 0);
     d.commit();
+    let artifact = d.dir.join("refused-plan.json");
+    let planned = d.run(&[
+        "plan",
+        "--db",
+        &as_login,
+        "--out",
+        artifact.to_str().unwrap(),
+    ]);
+    assert_eq!(code(&planned), 0, "{}", stderr(&planned));
 
-    // The declarations, and `doctor`'s answer for whatever they currently say.
-    let gaps = || {
-        let o = Command::new(BIN)
-            .arg("--project")
-            .arg(&d.dir)
-            .args(["doctor", "--format", "json"])
-            .env(&var, &as_login)
-            .output()
-            .unwrap();
-        let v: serde_json::Value = serde_json::from_str(&stdout(&o)).unwrap();
-        let mut named: Vec<String> = v["data"]["environments"][0]["missing_permissions"]
-            .as_array()
-            .unwrap_or_else(|| panic!("no permission list: {v}"))
-            .iter()
-            .map(|g| g.as_str().unwrap_or_default().to_owned())
-            .collect();
-        named.sort();
-        (named, code(&o), v)
-    };
-
-    // The table is not in the database yet — every first deployment of a
-    // project that seeds rows — so the question falls back to its schema, the
-    // only place a grant can sit that early. Exactly three, because the
-    // account holds everything else.
-    let (named, exit, v) = gaps();
-    assert_eq!(named.len(), 3, "{v}");
-    for (gap, permission) in named.iter().zip(["DELETE", "INSERT", "UPDATE"]) {
-        assert!(
-            gap.starts_with(&format!("{permission} on SCHEMA::[app] — ")),
-            "{v}"
-        );
-    }
-    // And it is a finding the pipeline can block on, not a note.
-    assert_eq!(exit, FINDING, "{v}");
-
-    // With the table there, the same three move to the object — where SQL
-    // Server authorizes the statement, and where a careful DBA's grant sits.
-    on_server(
-        db.connection(),
-        "CREATE TABLE app.t (code varchar(20) NOT NULL CONSTRAINT pk_t PRIMARY KEY, \
-         label nvarchar(50) NOT NULL);",
-    );
-    let (named, exit, v) = gaps();
-    assert_eq!(named.len(), 3, "{v}");
-    for (gap, permission) in named.iter().zip(["DELETE", "INSERT", "UPDATE"]) {
-        assert!(
-            gap.starts_with(&format!("{permission} on OBJECT::[app].[t] — ")),
-            "{v}"
-        );
-    }
-    assert_eq!(exit, FINDING, "{v}");
-
-    // An enumeration table whose only column is its code can insert and
-    // delete and can never update: the differ builds an `UPDATE` only from the
-    // columns a row can hold a value in, and there are none. Demanding it
-    // would report a gap against an account that can run every statement this
-    // declaration can produce — and this is the commonest reference-data shape
-    // there is.
-    d.table(
-        "table: app.t\ncolumns:\n  code: {type: varchar(20), nullable: false}\n\
-         primary_key: {name: pk_t, columns: [code]}\ndata:\n  mode: exact\n  rows:\n    new: {}\n",
-    );
-    let (named, _, v) = gaps();
-    assert_eq!(named.len(), 2, "{v}");
-    for (gap, permission) in named.iter().zip(["DELETE", "INSERT"]) {
-        assert!(
-            gap.starts_with(&format!("{permission} on OBJECT::[app].[t] — ")),
-            "{v}"
-        );
-    }
-
-    // `mode: ensure` with no declared row manages no row at all: nothing is
-    // ever inserted, corrected or removed, so nothing is asked for. The
-    // demand follows what the declaration can actually emit, not the mere
-    // presence of a `data:` block.
-    d.table(
-        "table: app.t\ncolumns:\n  code: {type: varchar(20), nullable: false}\n\
-         primary_key: {name: pk_t, columns: [code]}\ndata:\n  mode: ensure\n  rows: {}\n",
-    );
-    let (named, _, v) = gaps();
-    assert!(
-        named.is_empty(),
-        "an `ensure` block with no row must not be asked for DML: {v}"
-    );
-
-    // And no `data:` block at all, the overwhelmingly common case.
-    d.table(
-        "table: app.t\ncolumns:\n  code: {type: varchar(20), nullable: false}\n\
-         primary_key: {name: pk_t, columns: [code]}\n",
-    );
-    let (named, _, v) = gaps();
-    assert!(
-        named.is_empty(),
-        "a project declaring no row must not be asked for DML: {v}"
-    );
-
-    // `sys.sql_expression_dependencies`, which the engine gives only to
-    // `db_owner` (#1359), is read only by the hidden-referrer proof since
-    // #1644: `pull`, `plan --db` and `verify` read dependencies through
-    // `sys.dm_sql_referenc*_entities`. Without it the account is ready, and
-    // `doctor` advises it, on that object, as a warning.
-    on_server(
-        db.connection(),
-        &format!("REVOKE SELECT ON sys.sql_expression_dependencies FROM [{login}];"),
-    );
-    let (named, exit, v) = gaps();
-    assert!(named.is_empty(), "{v}");
-    let advised: Vec<&serde_json::Value> = v["findings"]
-        .as_array()
+    let latest = || -> serde_json::Value {
+        serde_json::from_str(&text_on_server(
+            connection,
+            "SELECT TOP (1) state_json FROM dbo.__pbps_state ORDER BY id DESC",
+        ))
         .unwrap()
-        .iter()
-        .filter(|f| f["id"] == "permission.advised")
-        .collect();
-    assert_eq!(advised.len(), 1, "{v}");
-    assert_eq!(advised[0]["severity"], "warning", "{v}");
-    assert!(
-        advised[0]["message"]
-            .as_str()
-            .unwrap()
-            .contains("SELECT on OBJECT::[sys].[sql_expression_dependencies] — "),
-        "{v}"
-    );
-    assert_eq!(exit, 0, "{v}");
+    };
+    let entries = |kind: &str| {
+        text_on_server(
+            connection,
+            &format!(
+                "SELECT CONVERT(nvarchar(20), COUNT(*)) FROM dbo.__pbps_state WHERE kind {kind}"
+            ),
+        )
+        .parse::<u32>()
+        .unwrap()
+    };
+    let recorded = latest();
+    let (applied, failed) = (entries("<> 'failed'"), entries("= 'failed'"));
+    let refused = d.run(&[
+        "apply",
+        "--db",
+        &as_login,
+        "--plan",
+        artifact.to_str().unwrap(),
+        "--checksum",
+        &plan_checksum(&artifact),
+        "--allow",
+        "destructive",
+    ]);
+    let said = stderr(&refused);
+    assert_eq!(code(&refused), 1, "{said}");
+    for part in [
+        "the database rejected this statement, and the whole plan was rolled back \
+         (statement 2 of 2):",
+        "CREATE TABLE [b].[v]",
+        "CREATE TABLE permission denied",
+        "code: 262",
+    ] {
+        assert!(said.contains(part), "{part:?} in {said}");
+    }
+    // The driver's own sentence carries the code, so it is not said again.
+    assert!(!said.contains("server code"), "{said}");
+    assert_eq!(said.matches("code: 262").count(), 1, "{said}");
+    assert!(!said.contains("pbpsNoCreate"), "the password leaked");
+    let exists = |object: &str| {
+        text_on_server(
+            connection,
+            &format!("SELECT CONVERT(nvarchar(1), IIF(OBJECT_ID(N'{object}') IS NULL, 0, 1))"),
+        )
+    };
+    assert_eq!(exists("a.w"), "1", "the view that was dropped is back");
+    assert_eq!(exists("b.v"), "0");
+    assert_eq!(entries("<> 'failed'"), applied, "no state was recorded");
+    assert_eq!(entries("= 'failed'"), failed + 1, "the refusal is audited");
+    let audited = latest();
+    for part in ["schema", "ids"] {
+        assert!(!audited[part].is_null(), "{audited}");
+        assert_eq!(audited[part], recorded[part], "{part} moved");
+    }
 
     drop_test_login(&server, &login);
-}
-
-/// The CLI must union every foreign key's target columns and pass the result
-/// to SQL Server. A correct engine check alone cannot catch a dropped demand.
-#[test]
-#[ignore = "needs a live SQL Server; set PBPS_TEST_DB (see scripts/live-tests.sh)"]
-fn doctor_unions_only_the_columns_external_foreign_keys_reference() {
-    struct Login(String, String);
-    impl Drop for Login {
-        fn drop(&mut self) {
-            drop_test_login(&self.0, &self.1);
-        }
-    }
-    let server = std::env::var("PBPS_TEST_DB").expect("PBPS_TEST_DB is not set");
-    let login = Login(
-        server.clone(),
-        format!("pbps_refcols195_{}", std::process::id()),
-    );
-    let password = "pbpsReferenced195!1";
-    let db = OwnDatabase::new(&server, "doctorrefcols195");
-    on_server(
-        &server,
-        &format!(
-            "CREATE LOGIN [{}] WITH PASSWORD = '{password}', CHECK_POLICY = OFF;",
-            login.1
-        ),
-    );
-    on_server(
-        db.connection(),
-        &format!(
-            "EXEC(N'CREATE SCHEMA app;'); EXEC(N'CREATE SCHEMA shared;'); \
-         CREATE TABLE shared.parent (code int PRIMARY KEY, alt int UNIQUE, label nvarchar(50)); \
-         CREATE USER [{0}] FOR LOGIN [{0}]; \
-         GRANT VIEW DEFINITION, SELECT, ALTER, REFERENCES ON SCHEMA::app TO [{0}]; \
-         GRANT SELECT, INSERT, DELETE, ALTER ON SCHEMA::dbo TO [{0}]; \
-         GRANT CREATE TABLE, CREATE VIEW, CREATE PROCEDURE, CREATE FUNCTION TO [{0}]; \
-         GRANT SELECT ON sys.sql_expression_dependencies TO [{0}]; \
-         GRANT SELECT, REFERENCES ON OBJECT::shared.parent(code) TO [{0}];",
-            login.1
-        ),
-    );
-    let connection = with_key(
-        &with_key(db.connection(), "User Id", &login.1),
-        "Password",
-        password,
-    );
-    let d = Demo::new("doctor-refcols195");
-    let declaration = "table: app.child\ncolumns:\n  code: {type: int}\n  alt: {type: int}\nforeign_keys:\n  fk_code:\n    columns: [code]\n    references: shared.parent(code)\n  fk_alt:\n    columns: [alt]\n    references: shared.parent(alt)\n";
-    d.table(declaration);
-    d.commit();
-    let gaps = || {
-        let o = d.run(&["doctor", "--db", &connection, "--format", "json"]);
-        let v: serde_json::Value = serde_json::from_str(&stdout(&o))
-            .unwrap_or_else(|e| panic!("invalid doctor JSON: {e}: {} {}", stdout(&o), stderr(&o)));
-        let mut named: Vec<String> = v["data"]["environments"][0]["missing_permissions"]
-            .as_array()
-            .unwrap_or_else(|| panic!("no permission list: {v}"))
-            .iter()
-            .map(|g| g.as_str().unwrap().split(" — ").next().unwrap().to_owned())
-            .collect();
-        named.sort();
-        named
-    };
-    let both = [
-        "REFERENCES on OBJECT::[shared].[parent]",
-        "SELECT on OBJECT::[shared].[parent]",
-    ];
-    assert_eq!(
-        gaps(),
-        both,
-        "the second foreign key's ungranted column must remain in the union"
-    );
-    on_server(
-        db.connection(),
-        &format!(
-            "GRANT SELECT, REFERENCES ON OBJECT::shared.parent(alt) TO [{}];",
-            login.1
-        ),
-    );
-    assert!(
-        gaps().is_empty(),
-        "the unrelated label column needs no grant"
-    );
-    on_server(
-        db.connection(),
-        &format!(
-            "REVOKE SELECT ON OBJECT::shared.parent(code) FROM [{}];",
-            login.1
-        ),
-    );
-    assert_eq!(
-        gaps(),
-        [both[1]],
-        "the first foreign key's column must remain in the union too"
-    );
-    on_server(
-        db.connection(),
-        &format!(
-            "GRANT SELECT ON OBJECT::shared.parent(code) TO [{0}]; \
-         REVOKE SELECT, REFERENCES ON OBJECT::shared.parent(alt) FROM [{0}];",
-            login.1
-        ),
-    );
-    d.table(&declaration.replace(
-        "references: shared.parent(alt)",
-        "references: shared.parent(code)",
-    ));
-    assert!(
-        gaps().is_empty(),
-        "repeated references to code do not demand alt"
-    );
-    d.table(&declaration.replace(
-        "references: shared.parent(alt)",
-        "references: shared.parent(missing)",
-    ));
-    assert_eq!(
-        gaps(),
-        both,
-        "an unknown target column cannot read as ready"
-    );
-}
-
-/// #1511, DEC-1511.1. A moved delete-count child costs `SELECT` on its
-/// destination schema only while its key into the parent survives the plan.
-/// `doctor` asks the differ which keys do, with the declarations normalized
-/// against the database's default collation as `plan --db` normalizes them.
-/// On a database whose default is not the server's, a column declaring that
-/// default rebuilds nothing, so its key stays and the demand stays; a column
-/// the declarations genuinely retype rebuilds the key around the deletes, and
-/// the demand goes.
-#[test]
-#[ignore = "needs a live SQL Server; set PBPS_TEST_DB (see scripts/live-tests.sh)"]
-fn doctor_demands_a_moved_childs_destination_only_while_its_key_survives() {
-    struct Login(String, String);
-    impl Drop for Login {
-        fn drop(&mut self) {
-            drop_test_login(&self.0, &self.1);
-        }
-    }
-    let server = std::env::var("PBPS_TEST_DB").expect("PBPS_TEST_DB is not set");
-    let ok = |o: &Output| assert_eq!(code(o), 0, "{}{}", stdout(o), stderr(o));
-    let collation = "Latin1_General_CS_AS";
-    let login = Login(
-        server.clone(),
-        format!("pbps_keys1511_{}", std::process::id()),
-    );
-    let password = "pbpsSurviving1511!1";
-    let db = OwnDatabase::collated(&server, "doctorkeys1511", collation);
-    let d = Demo::new("doctor-keys1511");
-    let write = |file: &str, body: String| {
-        std::fs::write(d.dir.join("schema").join(file), body).unwrap();
-    };
-    let declare = |parent_type: &str, rows: &str, child_schema: &str, child_column: &str| {
-        write(
-            "app.p.yml",
-            format!(
-                "table: app.p\ncolumns:\n  id: {{type: {parent_type}, nullable: false}}\n\
-                 primary_key: {{name: pk_p, columns: [id]}}\n\
-                 data:\n  mode: exact\n  rows:\n{rows}"
-            ),
-        );
-        let moved = if child_schema == "src" {
-            String::new()
-        } else {
-            "renamed_from: src.c\n".to_owned()
-        };
-        write(
-            "c.yml",
-            format!(
-                "table: {child_schema}.c\n{moved}columns:\n  id: {{type: int, nullable: false}}\n  \
-                 p: {child_column}\nprimary_key: {{name: pk_c, columns: [id]}}\n\
-                 foreign_keys:\n  fk_c_p:\n    columns: [p]\n    references: app.p(id)\n"
-            ),
-        );
-    };
-    std::fs::remove_file(d.dir.join("schema/dbo.t.yml")).ok();
-    declare(
-        "varchar(10)",
-        "    a: {}\n    b: {}\n",
-        "src",
-        "{type: varchar(10)}",
-    );
-    on_server(
-        db.connection(),
-        "EXEC(N'CREATE SCHEMA app;'); EXEC(N'CREATE SCHEMA src;'); EXEC(N'CREATE SCHEMA dst;');",
-    );
-    ok(&d.run(&["plan"]));
-    d.commit();
-    ok(&d.run(&["bootstrap", "--db", db.connection()]));
-
-    // Everything the account could need here is granted except reading the
-    // destination, so that demand is the only gap that can come and go.
-    on_server(
-        &server,
-        &format!(
-            "CREATE LOGIN [{}] WITH PASSWORD = '{password}', CHECK_POLICY = OFF;",
-            login.1
-        ),
-    );
-    on_server(
-        db.connection(),
-        &format!(
-            "CREATE USER [{0}] FOR LOGIN [{0}]; \
-             GRANT VIEW DEFINITION TO [{0}]; \
-             GRANT SELECT ON sys.sql_expression_dependencies TO [{0}]; \
-             GRANT CONTROL ON SCHEMA::app TO [{0}]; \
-             GRANT CONTROL ON SCHEMA::src TO [{0}]; \
-             GRANT CONTROL ON SCHEMA::dbo TO [{0}]; \
-             GRANT ALTER, REFERENCES ON SCHEMA::dst TO [{0}]; \
-             GRANT CREATE TABLE, CREATE SCHEMA TO [{0}];",
-            login.1
-        ),
-    );
-    let connection = with_key(
-        &with_key(db.connection(), "User Id", &login.1),
-        "Password",
-        password,
-    );
-    let destination_gap = || {
-        ok(&d.run(&["plan"]));
-        let o = d.run(&["doctor", "--db", &connection, "--format", "json"]);
-        let v: serde_json::Value = serde_json::from_str(&stdout(&o))
-            .unwrap_or_else(|e| panic!("invalid doctor JSON: {e}: {} {}", stdout(&o), stderr(&o)));
-        let gaps = v["data"]["environments"][0]["missing_permissions"]
-            .as_array()
-            .unwrap_or_else(|| panic!("no permission list: {v}"))
-            .clone();
-        let demanded = gaps
-            .iter()
-            .any(|g| g.as_str().unwrap().starts_with("SELECT on SCHEMA::[dst]"));
-        (demanded, v)
-    };
-    // What the real plan does with the key, read from its script: whether the
-    // key is dropped before the delete of `b`. `doctor` must agree with it.
-    let sql = d.dir.join("plan1511.sql");
-    let key_dropped_before_delete = || {
-        ok(&d.run(&["plan"]));
-        d.commit();
-        ok(&d.run(&[
-            "plan",
-            "--db",
-            db.connection(),
-            "--sql",
-            sql.to_str().unwrap(),
-        ]));
-        let script = std::fs::read_to_string(&sql).unwrap();
-        let delete = script
-            .find("DELETE")
-            .unwrap_or_else(|| panic!("no delete in:\n{script}"));
-        script
-            .find("DROP CONSTRAINT [fk_c_p]")
-            .is_some_and(|drop| drop < delete)
-    };
-
-    // The child moves to `dst` while row `b` is deleted, its column declaring
-    // the database's own default collation. `plan --db` takes that collation
-    // out and rebuilds nothing, so the key is there when the delete counts
-    // `dst.c`, and so is the demand.
-    declare(
-        "varchar(10)",
-        "    a: {}\n",
-        "dst",
-        &format!("{{type: varchar(10), collation: {collation}}}"),
-    );
-    assert!(!key_dropped_before_delete());
-    let (demanded, v) = destination_gap();
-    assert!(
-        demanded,
-        "a surviving key keeps the destination demand: {v}"
-    );
-
-    // The same move with both key columns genuinely widened: the key is
-    // dropped before the delete and added after it, nothing counts `dst.c`
-    // through it, and nothing is demanded on `dst`.
-    declare("varchar(20)", "    a: {}\n", "dst", "{type: varchar(20)}");
-    assert!(key_dropped_before_delete());
-    let (demanded, v) = destination_gap();
-    assert!(
-        !demanded,
-        "a rebuilt key carries no destination demand: {v}"
-    );
+    drop(db);
 }
 
 // ---- Phase 3.1: the interactive prompt (SPEC 6.3) ----
@@ -14691,11 +13835,10 @@ fn ledger_migration_guidance_keeps_the_explicit_or_configured_target() {
         );
         assert!(message.contains("Cannot find the object"), "{message}");
         assert!(
-            message.contains(
-                "Run `pbps doctor` with the same `--db` or `--env` target as the failed command"
-            ),
+            message.contains("Connect as a login that holds it"),
             "{message}"
         );
+        assert!(!message.contains("pbps doctor"), "{message}");
         assert!(
             !message.contains(password) && !message.contains(&connection),
             "credentials must stay out of guidance"
@@ -15053,10 +14196,9 @@ fn the_connected_envelopes_match_the_published_schema() {
     assert_eq!(v["data"][0]["environment"], "live", "{v}");
 
     // `doctor` reads the same configured environments, and its payload is the
-    // one with fields that disappear when the news is good: an account holding
-    // every permission serializes no `permissions_unknown`, and a database with
-    // every declared schema no `absent_schemas`. A schema that required them
-    // rejected the healthy case — the one an operator sees most.
+    // one with fields that disappear when the news is good: a database with
+    // every declared schema serializes no `absent_schemas`. A schema that
+    // required it rejected the healthy case, the one an operator sees most.
     let o = Command::new(BIN)
         .arg("--project")
         .arg(&d.dir)
@@ -15069,9 +14211,10 @@ fn the_connected_envelopes_match_the_published_schema() {
     let env = &v["data"]["environments"][0];
     assert_eq!(env["environment"], "live", "{v}");
     assert!(
-        env.get("permissions_unknown").is_none() && env.get("absent_schemas").is_none(),
-        "the healthy case is the one that omits them: {v}"
+        env.get("absent_schemas").is_none(),
+        "the healthy case is the one that omits it: {v}"
     );
+    assert!(env["account"].is_string(), "{v}");
 }
 
 #[test]

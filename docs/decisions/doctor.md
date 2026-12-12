@@ -1,6 +1,6 @@
 # `doctor`
 
-Which permissions `doctor` asks for, and on which securables. Part of the
+What `doctor` reports and what it leaves to the engine. Part of the
 [decision record](../DECISIONS.md), which says how to add an entry here.
 
 <a id="decision-38"></a>
@@ -47,6 +47,10 @@ Which permissions `doctor` asks for, and on which securables. Part of the
     make the DDL fail. Returning early on that one signal called such an
     account ready.
 
+    *Superseded in part by [DEC-3443.1](#dec-3443-1): the rule that `doctor`
+    reimplements nothing and writes nothing stands; the permissions it asked
+    for are gone.*
+
 <a id="decision-62"></a>
 
 62. **`doctor` asks for the role permissions only of a project that declares a
@@ -60,6 +64,8 @@ Which permissions `doctor` asks for, and on which securables. Part of the
     per object and per schema the roles are granted on, the way foreign-key
     targets outside the managed schemas already are. `CONTROL` is what is
     asked for, because `HAS_PERMS_BY_NAME` cannot ask "held with grant option".
+
+    *Superseded by [DEC-3443.1](#dec-3443-1).*
 
 <a id="decision-69"></a>
 
@@ -78,6 +84,8 @@ Which permissions `doctor` asks for, and on which securables. Part of the
     measured useless: metadata visibility hides a securable from an account
     with no permission on it, which is exactly the account `doctor` is
     checking, so the live query saw nothing precisely where the gap was.
+
+    *Superseded by [DEC-3443.1](#dec-3443-1).*
 
 <a id="decision-134"></a>
 
@@ -122,6 +130,8 @@ Which permissions `doctor` asks for, and on which securables. Part of the
     (as on the other engine) rather than covered by a grant that also permits
     creating any schema at all.
 
+    *Superseded by [DEC-3443.1](#dec-3443-1).*
+
 <a id="decision-294"></a>
 
 294. **`doctor` asks for `USAGE` on a schema wherever objects in it are used,
@@ -146,6 +156,8 @@ Which permissions `doctor` asks for, and on which securables. Part of the
     that key performs, which the SQL Server list has carried since it was
     written.
 
+    *Superseded by [DEC-3443.1](#dec-3443-1).*
+
 <a id="decision-428"></a>
 
 428. **PostgreSQL doctor distinguishes data privileges from grant authority.**
@@ -168,6 +180,8 @@ Which permissions `doctor` asks for, and on which securables. Part of the
     block, same-named view/routine overloads, inherited grant options, and catalog
     grants absent from declarations. The CLI regression pins the complete
     declaration-to-JSON path and the named remedies (issues #304 and #317).
+
+    *Superseded by [DEC-3443.1](#dec-3443-1).*
 
 <a id="decision-439"></a>
 
@@ -223,6 +237,8 @@ Which permissions `doctor` asks for, and on which securables. Part of the
     resolution preferring the environment's recorded name over the declared
     one and falling back to the declared name when it cannot resolve, for
     each of the three reasons above.
+
+    *Superseded by [DEC-3443.1](#dec-3443-1).*
 
 <a id="decision-440"></a>
 
@@ -285,6 +301,8 @@ Which permissions `doctor` asks for, and on which securables. Part of the
     creates the key as that role — the check and the engine pinned to the
     same answer.
 
+    *Superseded by [DEC-3443.1](#dec-3443-1).*
+
 <a id="decision-466"></a>
 
 466. **SQL Server foreign-key readiness uses the declared target-column union
@@ -311,6 +329,8 @@ Which permissions `doctor` asks for, and on which securables. Part of the
      hostile column names, absent targets and empty subsets. The CLI regression
      checks both members of the union and repeated references to one column;
      the packing test covers a union too wide for one statement.
+
+    *Superseded by [DEC-3443.1](#dec-3443-1).*
 
 <a id="decision-467"></a>
 
@@ -342,6 +362,8 @@ Which permissions `doctor` asks for, and on which securables. Part of the
      schema fallback, and actual permitted/refused reads under the deployment
      login. Unit cases preserve distinct rename/reuse demands and recorded
      tables without turning an absent schema into an invented grant target.
+
+    *Superseded by [DEC-3443.1](#dec-3443-1).*
 
 <a id="decision-483"></a>
 
@@ -375,6 +397,8 @@ Which permissions `doctor` asks for, and on which securables. Part of the
      Live controls assert ACL effects, overload and scope negatives, recorded
      targets and schema-presence transitions; CLI JSON retains the quoted
      CREATE SCHEMA remedy.
+
+    *Superseded by [DEC-3443.1](#dec-3443-1).*
 
 <a id="decision-484"></a>
 
@@ -415,6 +439,8 @@ Which permissions `doctor` asks for, and on which securables. Part of the
      tests mint pending table/column ids through plan and verify both covered
      column grants and a revoked UPDATE. Managed-table catalog-wide SELECT
      coverage (#392) remains a separate demand from declared data readback.
+
+    *Superseded by [DEC-3443.1](#dec-3443-1).*
 
 <a id="decision-505"></a>
 
@@ -502,6 +528,9 @@ Which permissions `doctor` asks for, and on which securables. Part of the
      *differ* — pinning a second engine is worth its cost when it disagrees,
      not merely when it is older.
 
+    *Superseded in part by [DEC-3443.1](#dec-3443-1): `doctor` asks for no
+    read; the delete count's refusal at `plan` and `apply` stands.*
+
 <a id="decision-509"></a>
 
 509. **A foreign key's target is somebody else's table when the declarations do
@@ -531,6 +560,8 @@ Which permissions `doctor` asks for, and on which securables. Part of the
      question is the only one there is. A target the declarations *do* hold
      stays out either way: it is a managed table, asked about as one.
 
+    *Superseded by [DEC-3443.1](#dec-3443-1).*
+
 <a id="decision-510"></a>
 
 510. **`doctor` asks for the read that closes an apply, over the columns the
@@ -559,6 +590,8 @@ Which permissions `doctor` asks for, and on which securables. Part of the
      column list: the read covers the key and the `UPDATE` must not: demanding
      `UPDATE` on a primary key would refuse every column-level grant a careful
      DBA would write. One column list per object is all one statement can bind.
+
+    *Superseded by [DEC-3443.1](#dec-3443-1).*
 
 <a id="decision-512"></a>
 
@@ -609,6 +642,8 @@ Which permissions `doctor` asks for, and on which securables. Part of the
      over-demand is a separate question (#352), and this entry deliberately
      leaves it where it was.
 
+    *Superseded by [DEC-3443.1](#dec-3443-1).*
+
 <a id="decision-513"></a>
 
 513. **A key the declarations no longer name carries no demand, because the plan
@@ -643,6 +678,8 @@ Which permissions `doctor` asks for, and on which securables. Part of the
      an over-demand this reading cannot see; the destination demand was one it
      could.
 
+    *Superseded by [DEC-3443.1](#dec-3443-1).*
+
 <a id="dec-384-1"></a>
 
 **DEC-384.1. SQL Server `doctor` asks the database's collation which names are
@@ -668,6 +705,8 @@ comparison is right. On a case-sensitive database the engine keeps the
 spellings apart, and so do these checks. The cost is up to five round trips
 per environment, each skipped when its lists are empty.
 
+*Superseded by [DEC-3443.1](#dec-3443-1).*
+
 <a id="dec-352-1"></a>
 
 **DEC-352.1. On SQL Server, a recorded table that the project now declares in
@@ -692,6 +731,8 @@ SPEC §9.5 still leaves the transfer's own `CONTROL` demand unmodelled; this
 entry removes an over-demand and adds none. PostgreSQL's `doctor` takes its
 managed schemas from the declarations alone, so it has no such retention to
 narrow.
+
+*Superseded by [DEC-3443.1](#dec-3443-1).*
 
 <a id="dec-356-1"></a>
 
@@ -720,6 +761,8 @@ The live regressions are `recorded_last_table_keeps_its_schema_in_the_readiness_
 `a_recorded_module_keeps_its_schema_in_the_readiness_check_until_its_drop` (a
 view, a procedure and a function, each with the completed-drop negative).
 
+*Superseded by [DEC-3443.1](#dec-3443-1).*
+
 <a id="dec-392-1"></a>
 
 **DEC-392.1. On PostgreSQL, a managed table's `SELECT` gap is dropped only when
@@ -740,6 +783,8 @@ depend on a plan that `doctor` never sees. So every column is asked, which is
 into "ready": an object-level grant answers every column anyway, a table one
 column short keeps its gap, and a table whose column read returned nothing
 keeps it too.
+
+*Superseded by [DEC-3443.1](#dec-3443-1).*
 
 <a id="dec-416-1"></a>
 
@@ -771,6 +816,8 @@ The live regressions are `doctor_requires_alter_only_until_the_existing_ledger_i
 (SQL Server) and `doctor_requires_ownership_only_until_the_existing_ledger_is_migrated`
 (PostgreSQL). Each shows the gap on an unmigrated ledger and its absence once
 the ledger is migrated.
+
+*Superseded by [DEC-3443.1](#dec-3443-1).*
 
 <a id="dec-565-1"></a>
 
@@ -811,6 +858,8 @@ The live regression is `the_nearest_inherited_grantor_decides_an_adopted_revoke`
 It asks doctor and the catalog read, then checks each case with an actual
 `REVOKE` and an ACL readback: owner nearer, holder nearer, a tie, and a
 non-inheritable owner.
+
+*Superseded by [DEC-3443.1](#dec-3443-1).*
 
 <a id="dec-678-1"></a>
 
@@ -866,6 +915,8 @@ The second condition is gone, and so is the over-demand it kept. The
 collation test above is now
 `a_key_re_added_only_for_the_default_collation_keeps_its_demand`.*
 
+*Superseded by [DEC-3443.1](#dec-3443-1).*
+
 <a id="dec-1511-1"></a>
 
 **DEC-1511.1. `doctor` diffs the declarations as `plan --db` compares them, and
@@ -899,6 +950,8 @@ Pinned by:
   (`crates/pbps-cli/tests/flow.rs`). This test runs on a database whose
   default collation is not the server's, and reads the real plan's script to
   check that `doctor` agrees with it.
+
+*Superseded by [DEC-3443.1](#dec-3443-1).*
 
 <a id="dec-822-1"></a>
 
@@ -963,6 +1016,8 @@ Pinned by:
 
 Each live test runs the emitted statement with only the placeholder replaced,
 and the principal's name holds a quote character.
+
+*Superseded by [DEC-3443.1](#dec-3443-1).*
 
 <a id="dec-1644-1"></a>
 
@@ -1065,6 +1120,9 @@ Pinned by:
 - `the_dependency_view_and_database_view_definition_are_advice_not_gaps`
   (`crates/pbps-mssql/src/doctor.rs`).
 
+*Superseded in part by [DEC-3443.1](#dec-3443-1): `doctor` reports neither
+permission; how the reads are made stands.*
+
 <a id="dec-1704-1"></a>
 
 **DEC-1704.1. `doctor` requires `SELECT` on each per-object dependency function
@@ -1119,6 +1177,8 @@ Pinned by:
   `only_the_functions_a_servers_reads_ask_are_required`
   (`crates/pbps-mssql/src/doctor.rs`).
 
+*Superseded by [DEC-3443.1](#dec-3443-1).*
+
 <a id="dec-1717-1"></a>
 
 **DEC-1717.1. `SELECT` on `sys.dm_sql_referencing_entities` is advice in
@@ -1162,6 +1222,9 @@ Pinned by:
 - `a_denied_dependency_function_is_named_at_that_function` and
   `only_the_functions_a_servers_reads_ask_are_required`
   (`crates/pbps-mssql/src/doctor.rs`).
+
+*Superseded in part by [DEC-3443.1](#dec-3443-1): `doctor` no longer advises
+it; the refusal of the rename that needs it stands.*
 
 <a id="dec-1789-2"></a>
 
@@ -1333,6 +1396,8 @@ Pinned by the unit test
 the SQL Server live `future_grants_tests` module, and the CLI reproduction
 `doctor_accepts_future_table_and_view_grants_before_a_db_owner_bootstrap`.
 
+*Superseded by [DEC-3443.1](#dec-3443-1).*
+
 <a id="dec-1925-1"></a>
 
 **DEC-1925.1. `doctor` does not read a partitioned parent's occupancy as an
@@ -1476,3 +1541,61 @@ and
 and by the live `catalog_read_failures_are_not_unreachable_environments` on
 PostgreSQL 16 and 18 and SQL Server, with the refused-connection control
 `connection_failures_stay_unreachable_environments`.
+
+*Since [DEC-3443.1](#dec-3443-1) there is no `permission.unknown`: a schema
+question the server refuses is `environment.unreadable`.*
+
+<a id="dec-3443-1"></a>
+
+**DEC-3443.1. `doctor` does not predict what the deployment account may do;
+`apply` reports the engine's refusal.** `doctor` shows the account it connected
+as and has no permission finding (SPEC 9.5).
+
+Why:
+
+- **The prediction does not converge.** What a plan needs depends on the
+  statements the differ writes and on the reads of pbps's own checks, and what
+  the account holds depends on ownership, role membership and inheritance, grant
+  options, column and object grants, denials, row policies and functions that
+  run as their owner. Each rule added covered one case and left its neighbours:
+  the entries marked superseded above, and seventeen review rounds of the
+  closed PR #3487, which tried to make it follow a plan.
+- **The engine already decides it**, exactly and at the statement, and says
+  which right is missing. A partial PostgreSQL `GRANT` only warns, and `apply`
+  refuses it at the read-back instead (SPEC 9.5).
+- **A wrong answer costs more than none.** A false "ready" ends at the same
+  refusal, and a false gap asks an operator for a grant no plan needs.
+- **A transactional apply rolls back whole**, so the refusal leaves the database
+  as it was, with one `failed` ledger entry. A staged apply keeps its
+  checkpoint and resumes.
+
+What this asks of `apply`: the refusal says which statement of how many, and
+carries the engine's sentence and code. The code is added where the driver's
+sentence does not carry it, which is a fact of the driver profile and not a list
+of codes.
+
+What stays:
+
+- `doctor`'s other findings: project, connection, version and edition, ledger,
+  lock, staged checkpoint, partition runway, resolver discovery.
+- `schema.absent`, asked of the catalog with one query per server engine for the
+  declared schemas. A query the server refuses is `environment.unreadable`, not
+  an empty list.
+- `state.lock-unknown`, whose remedy says in words what reading the lock takes.
+  It computes no `GRANT`.
+- The refusals that are a command's own, unchanged: a ledger that needs
+  migrating by an account that may not (DEC-416.1's probe), and a delete count
+  the account cannot see the policies for.
+- The deployment account's rights, written once in SPEC 9.5 as a description
+  that nothing checks.
+- The questions PostgreSQL asks before it rewrites a table it owns moved out of
+  `pbps_pg::doctor` to `pbps_pg::ownership` unchanged; whether they stay is
+  #3502.
+
+Pinned by the live
+`doctor_reports_no_permission_finding_for_a_role_that_lacks_a_right` and
+`apply_without_create_on_a_schema_names_the_refused_statement_and_applies_nothing`
+on PostgreSQL, and
+`doctor_reports_no_permission_finding_for_a_login_that_lacks_a_right` and
+`apply_without_create_table_names_the_refused_statement_and_applies_nothing` on
+SQL Server.

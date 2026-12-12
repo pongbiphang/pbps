@@ -1199,6 +1199,9 @@ succeed. Full nested-tree adoption, apply, verify and pull remain a
 prerequisite outside this issue: DEC-1170.1 holds only a single-level tree,
 and this grant change does not broaden that boundary.
 
+*Superseded in part by [DEC-3443.1](doctor.md#dec-3443-1): `doctor` no
+longer runs the differ or asks for what it would write.*
+
 <a id="dec-2446-1"></a>
 
 **DEC-2446.1. Connected plan names unsupported permissions held by unmanaged

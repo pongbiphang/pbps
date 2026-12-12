@@ -7,9 +7,7 @@
 use std::collections::BTreeMap;
 
 use pbps_db::catalog::{Pulled, RowsError};
-use pbps_db::doctor::{
-    Ask, Capabilities, LockReadGap, PermissionGap, Permissions, RunwayAsk, RunwayReport,
-};
+use pbps_db::doctor::{Capabilities, RunwayAsk, RunwayReport};
 use pbps_db::engine::{AssertionTarget, Engine, EngineFuture, Read, TargetAssertions};
 use pbps_db::ledger::{StateRevision, StoredEntry};
 use pbps_db::resolver::Discovery;
@@ -197,40 +195,19 @@ impl Engine for MssqlEngine {
         Box::pin(async { Ok(Vec::new()) })
     }
 
-    fn permissions<'a>(
+    fn absent_schemas<'a>(
         &'a self,
         conn: &'a mut Conn,
-        project_ids: &'a IdsFile,
-        ask: &'a Ask<'a>,
-    ) -> EngineFuture<'a, Result<Permissions, DbError>> {
-        Box::pin(async move {
-            let held = crate::doctor::permissions(
-                conn,
-                ask.managed_tables,
-                ask.managed_schemas,
-                ask.referenced_columns,
-                ask.granted,
-                ask.data,
-                ask.declared_keys,
-                project_ids,
-            )
-            .await?;
-            let render = |gaps: Vec<crate::doctor::Gap>| -> Vec<PermissionGap> {
-                gaps.into_iter()
-                    .map(|g| PermissionGap {
-                        permission: g.permission,
-                        securable: g.securable(),
-                        why: g.why.into(),
-                    })
-                    .collect()
-            };
-            Ok(Permissions {
-                gaps: render(crate::doctor::missing(&held)),
-                advised: render(crate::doctor::advised(&held)),
-                absent_schemas: held.absent_schemas,
-                unasked: Vec::new(),
-            })
-        })
+        schemas: &'a [String],
+    ) -> EngineFuture<'a, Result<Vec<String>, DbError>> {
+        Box::pin(crate::doctor::absent_schemas(conn, schemas))
+    }
+
+    fn account<'a>(
+        &'a self,
+        conn: &'a mut Conn,
+    ) -> EngineFuture<'a, Result<Option<String>, DbError>> {
+        Box::pin(async move { crate::doctor::account(conn).await.map(Some) })
     }
 
     fn partition_runway<'a>(
@@ -243,13 +220,6 @@ impl Engine for MssqlEngine {
         // does not apply and the report is empty: an answer of this engine,
         // not a default.
         Box::pin(async { Ok(RunwayReport::default()) })
-    }
-
-    fn lock_read_gap<'a>(
-        &'a self,
-        conn: &'a mut Conn,
-    ) -> EngineFuture<'a, Result<LockReadGap, DbError>> {
-        Box::pin(crate::doctor::lock_read_gap(conn))
     }
 
     fn read_assertion_target<'a>(

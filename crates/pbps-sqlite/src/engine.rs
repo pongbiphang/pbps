@@ -16,7 +16,7 @@
 use std::collections::BTreeMap;
 
 use pbps_db::catalog::{Pulled, RowsError};
-use pbps_db::doctor::{Ask, Capabilities, Permissions, RunwayAsk, RunwayReport};
+use pbps_db::doctor::{Capabilities, RunwayAsk, RunwayReport};
 use pbps_db::engine::{Engine, EngineFuture, Read};
 use pbps_db::ledger::{StateRevision, StoredEntry};
 use pbps_db::sqlite::Connection;
@@ -261,13 +261,22 @@ impl Engine for SqliteEngine {
         Box::pin(async move { crate::state::ledger_problems(file(conn)?) })
     }
 
-    fn permissions<'a>(
+    fn absent_schemas<'a>(
         &'a self,
         conn: &'a mut Conn,
-        _project_ids: &'a IdsFile,
-        _ask: &'a Ask<'a>,
-    ) -> EngineFuture<'a, Result<Permissions, DbError>> {
-        Box::pin(async move { crate::doctor::permissions(file(conn)?) })
+        _schemas: &'a [String],
+    ) -> EngineFuture<'a, Result<Vec<String>, DbError>> {
+        // A file has `main`, and `validate` refuses every other schema, so
+        // none can be absent: this engine's answer, not a default.
+        Box::pin(async move { file(conn).map(|_| Vec::new()) })
+    }
+
+    fn account<'a>(
+        &'a self,
+        conn: &'a mut Conn,
+    ) -> EngineFuture<'a, Result<Option<String>, DbError>> {
+        // SQLite has no accounts: the answer is that there is none to show.
+        Box::pin(async move { file(conn).map(|_| None) })
     }
 
     fn partition_runway<'a>(
