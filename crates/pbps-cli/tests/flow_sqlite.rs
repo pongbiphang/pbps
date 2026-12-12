@@ -1564,6 +1564,30 @@ fn a_rebuild_is_refused_for_a_key_to_the_table_and_over_the_row_cap() {
     assert!(said.contains("1000001 rows") && !wrote, "{said}");
 }
 
+/// A primary key goes with its column: the drop is checked against the catalog,
+/// which still holds the key, and the rebuild in the same plan removes it.
+#[test]
+fn a_key_column_is_dropped_with_its_key_by_a_table_rebuild() {
+    let p = starter_with_rows("rebuild-key-column");
+    p.write_schema(
+        "main.items.yml",
+        "table: main.items\ncolumns:\n  name: {type: text, nullable: false}\n",
+    );
+    let out = p.pbps(&["drop", "main.items.id", "--reason", "no longer read"]);
+    assert_eq!(code(&out), 0, "{}", stderr(&out));
+    let file = p.dir.join("key.plan.json");
+    let out = p.pbps(&["plan", "--db", p.db_str(), "--out", file.to_str().unwrap()]);
+    let said = format!("{}\n{}", stdout(&out), stderr(&out));
+    assert_eq!(code(&out), 0, "{said}");
+    assert!(said.contains("rebuild table main.items"), "{said}");
+    assert!(said.contains("drop column id"), "{said}");
+    applies_and_settles(&p, &file, "destructive,table-rebuild");
+    assert_eq!(
+        names(&p.db, "SELECT name FROM items ORDER BY name"),
+        ["7", "x"]
+    );
+}
+
 const CHILD_OF_ITEMS: &str = "\
 table: main.child
 columns:
