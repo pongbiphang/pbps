@@ -7761,8 +7761,12 @@ revoke EXECUTE on `pg_collation_actual_version` or
 `pg_database_collation_actual_version` from PUBLIC, and the engine then refuses
 every statement naming one, a branch never taken and a statement over no rows
 included (measured on 16 and 18). The scope read asks for the version in a
-statement of its own, under a savepoint inside a transaction, and records a
-failure as unknown. The capture asks `has_function_privilege` first and records
+statement of its own and records a failure as unknown. Its caller says whether
+a transaction is open: inside one the statement runs under a savepoint, outside
+one the server would only refuse the savepoint. The versions are joined to
+their collations by identifier, and a user collation's key quotes both parts,
+since `"a.b".c` and `a."b.c"` share a dotted name and a sealed inventory with a
+repeated key is refused. The capture asks `has_function_privilege` first and records
 a version it may not ask for as unreadable, never as the NULL of a provider
 without one. For such a login a provider upgrade between plan and apply is not
 seen by this field; the recorded version is still compared.
@@ -7796,9 +7800,11 @@ and limitations are maps, so no shape changed.
 `the_preload_settings_are_named_and_not_compared`,
 `a_different_actual_collation_version_is_a_named_limitation`,
 `an_encoding_or_locale_name_still_refuses_across_a_patch_release`,
-`a_login_that_may_not_ask_a_provider_is_not_sent_its_function` and, live,
-`a_collation_version_the_login_may_not_ask_for_is_unknown_and_nothing_else_is`
-(`pbps-pg`);
+`a_login_that_may_not_ask_a_provider_is_not_sent_its_function`,
+`two_collations_that_share_a_dotted_name_have_two_keys` and, live,
+`a_collation_version_the_login_may_not_ask_for_is_unknown_and_nothing_else_is`,
+`two_collations_that_share_a_dotted_name_keep_their_own_versions` and
+`an_unframed_read_sends_no_statement_the_server_refuses` (`pbps-pg`);
 `a_different_build_of_one_major_is_a_named_limitation`,
 `another_or_unreadable_host_platform_is_a_named_limitation` and
 `another_or_unmeasured_major_is_refused_before_anything_else_is_compared`

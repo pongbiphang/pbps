@@ -395,7 +395,9 @@ impl ResolverEngine for PgResolver {
                 schemas,
                 write_path_extras: extras,
             };
-            pbps_pg::resolver::environment::read(connection, &scope).await
+            // Both scratch placements read after their own transactions end.
+            let framing = pbps_pg::resolver::environment::Framing::Autocommit;
+            pbps_pg::resolver::environment::read(connection, &scope, framing).await
         })
     }
 

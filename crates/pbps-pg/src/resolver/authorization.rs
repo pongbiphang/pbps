@@ -591,7 +591,7 @@ pub struct PlannedGrant {
     pub revoke: bool,
 }
 
-fn quote_ident(name: &str) -> String {
+pub(super) fn quote_ident(name: &str) -> String {
     format!("\"{}\"", name.replace('"', "\"\""))
 }
 

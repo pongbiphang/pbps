@@ -151,7 +151,7 @@ mod scope610 {
     use pbps_db::resolver::Observation;
     use pbps_db::resolver::environment::{FactStatus, Side, Verdict};
     use pbps_pg::resolver::compatibility::compare_reported;
-    use pbps_pg::resolver::environment::{Scope, read};
+    use pbps_pg::resolver::environment::{Framing, Scope, read};
 
     async fn connect(server: &str) -> Conn {
         Conn::connect(Driver::Postgres, server).await.unwrap()
@@ -218,7 +218,9 @@ mod scope610 {
             .unwrap()
             .unwrap()
             .to_owned();
-        let seen_by_deployer = read(&mut planning, &scope).await.unwrap();
+        let seen_by_deployer = read(&mut planning, &scope, Framing::Autocommit)
+            .await
+            .unwrap();
         let after = planning
             .query("SELECT current_setting('search_path') AS p")
             .await
@@ -294,7 +296,7 @@ mod scope610 {
         // would bind `t` differently, and the rule says so. The session-set
         // search configuration is unknown on the deployer's side, never a
         // match.
-        let seen_by_admin = read(&mut setup, &scope).await.unwrap();
+        let seen_by_admin = read(&mut setup, &scope, Framing::Autocommit).await.unwrap();
         let report = compare_reported(&seen_by_deployer.clone(), &seen_by_admin);
         assert_eq!(
             report.facts["visibility:a"],
@@ -340,7 +342,9 @@ mod scope610 {
             .execute("RESET default_text_search_config")
             .await
             .unwrap();
-        let reset = read(&mut planning, &scope).await.unwrap();
+        let reset = read(&mut planning, &scope, Framing::Autocommit)
+            .await
+            .unwrap();
         let same = compare_reported(&reset.clone(), &reset);
         assert_eq!(same.verdict(), Verdict::Verified, "{same:?}");
 
@@ -405,8 +409,10 @@ mod scope610 {
                 schemas: &[],
                 write_path_extras: &[],
             };
-            let allowed = read(&mut setup, &scope).await.unwrap();
-            let unframed = read(&mut denied, &scope).await.unwrap();
+            let allowed = read(&mut setup, &scope, Framing::Autocommit).await.unwrap();
+            let unframed = read(&mut denied, &scope, Framing::Autocommit)
+                .await
+                .unwrap();
             let (snapshot, _) = pbps_pg::resolver::scope_facts(&mut denied, &scope, &[])
                 .await
                 .unwrap();
@@ -464,6 +470,129 @@ mod scope610 {
         }
     }
 
+    /// `"a.b".c` and `a."b.c"` share their dotted name. Each keeps the version
+    /// its own provider reports, under a key of its own.
+    #[tokio::test]
+    #[ignore = "needs PostgreSQL 18 and 16; set PBPS_TEST_PG_DB and PBPS_TEST_PG_OLD_DB"]
+    async fn two_collations_that_share_a_dotted_name_keep_their_own_versions() {
+        for variable in ["PBPS_TEST_PG_DB", "PBPS_TEST_PG_OLD_DB"] {
+            let server = std::env::var(variable).unwrap();
+            let database = format!("pbps_dotted3437_{}", std::process::id());
+            let mut admin = connect(&server).await;
+            admin
+                .execute(&format!("CREATE DATABASE {database} TEMPLATE template0"))
+                .await
+                .unwrap();
+            let mut conn = connect(&format!("{server} dbname={database}")).await;
+            // Two providers, so that a swapped version is another value.
+            conn.execute(
+                "CREATE SCHEMA a; CREATE SCHEMA \"a.b\"; \
+                 CREATE COLLATION \"a.b\".c (provider = icu, locale = 'de-DE'); \
+                 CREATE COLLATION a.\"b.c\" (provider = libc, locale = 'en_US.utf8')",
+            )
+            .await
+            .unwrap();
+            let mut versions = Vec::new();
+            for name in ["\"a.b\".c", "a.\"b.c\""] {
+                let rows = conn
+                    .query(&format!(
+                        "SELECT pg_catalog.pg_collation_actual_version('{name}'::pg_catalog.regcollation) AS v"
+                    ))
+                    .await
+                    .unwrap();
+                versions.push(rows[0].try_get::<&str>("v").unwrap().unwrap().to_owned());
+            }
+            assert_ne!(versions[0], versions[1], "{variable}");
+            let scope = Scope {
+                schemas: &[],
+                write_path_extras: &[],
+            };
+            let unframed = read(&mut conn, &scope, Framing::Autocommit).await.unwrap();
+            let (snapshot, _) = pbps_pg::resolver::scope_facts(&mut conn, &scope, &[])
+                .await
+                .unwrap();
+            for facts in [unframed, snapshot] {
+                let recorded: std::collections::BTreeMap<_, _> = facts
+                    .collations
+                    .iter()
+                    .filter(|c| c.key != "default")
+                    .map(|c| {
+                        (
+                            c.key.as_str(),
+                            (c.provider.as_str(), c.actual_version.value()),
+                        )
+                    })
+                    .collect();
+                assert_eq!(
+                    recorded,
+                    std::collections::BTreeMap::from([
+                        ("\"a.b\".\"c\"", ("i", Some(versions[0].as_str()))),
+                        ("\"a\".\"b.c\"", ("c", Some(versions[1].as_str()))),
+                    ]),
+                    "{variable}"
+                );
+            }
+            drop(conn);
+            admin
+                .execute(&format!("DROP DATABASE {database} WITH (FORCE)"))
+                .await
+                .unwrap();
+        }
+    }
+
+    /// Outside a transaction there is nothing for a savepoint to protect, and
+    /// the server refuses one. A failed statement there is a rollback in the
+    /// database's counters (measured on 16 and 18).
+    #[tokio::test]
+    #[ignore = "needs PostgreSQL 18 and 16; set PBPS_TEST_PG_DB and PBPS_TEST_PG_OLD_DB"]
+    async fn an_unframed_read_sends_no_statement_the_server_refuses() {
+        for variable in ["PBPS_TEST_PG_DB", "PBPS_TEST_PG_OLD_DB"] {
+            let server = std::env::var(variable).unwrap();
+            let database = format!("pbps_unframed3437_{}", std::process::id());
+            let mut admin = connect(&server).await;
+            admin
+                .execute(&format!("CREATE DATABASE {database} TEMPLATE template0"))
+                .await
+                .unwrap();
+            let mut conn = connect(&format!("{server} dbname={database}")).await;
+            // A user collation, so that both optional versions are asked for.
+            conn.execute("CREATE COLLATION public.c3437 (provider = icu, locale = 'de-DE')")
+                .await
+                .unwrap();
+            let scope = Scope {
+                schemas: &[],
+                write_path_extras: &[],
+            };
+            read(&mut conn, &scope, Framing::Autocommit).await.unwrap();
+            drop(conn);
+            // The counters arrive as the sessions above end.
+            let mut counted = None;
+            for _ in 0..100 {
+                let rows = admin
+                    .query(&format!(
+                        "SELECT pg_catalog.pg_sleep(0.1), d.xact_rollback::text AS rollbacks, \
+                                (d.xact_commit > 0 AND NOT EXISTS (SELECT 1 FROM pg_catalog.pg_stat_activity a \
+                                  WHERE a.datname = d.datname))::text AS settled \
+                         FROM pg_catalog.pg_stat_database d WHERE d.datname = '{database}'"
+                    ))
+                    .await
+                    .unwrap();
+                if rows[0].try_get::<&str>("settled").unwrap() == Some("true") {
+                    counted = rows[0]
+                        .try_get::<&str>("rollbacks")
+                        .unwrap()
+                        .map(str::to_owned);
+                    break;
+                }
+            }
+            assert_eq!(counted.as_deref(), Some("0"), "{variable}");
+            admin
+                .execute(&format!("DROP DATABASE {database} WITH (FORCE)"))
+                .await
+                .unwrap();
+        }
+    }
+
     #[tokio::test]
     #[ignore = "needs PostgreSQL 18 and 16; set PBPS_TEST_PG_DB and PBPS_TEST_PG_OLD_DB"]
     async fn the_rule_refuses_version_and_collation_differences_between_real_servers_and_verifies_a_matching_side()
@@ -501,8 +630,12 @@ mod scope610 {
             .unwrap();
         let mut resolver = connect(&format!("{old} dbname={name}")).await;
 
-        let target_facts = read(&mut target, &scope).await.unwrap();
-        let resolver_facts = read(&mut resolver, &scope).await.unwrap();
+        let target_facts = read(&mut target, &scope, Framing::Autocommit)
+            .await
+            .unwrap();
+        let resolver_facts = read(&mut resolver, &scope, Framing::Autocommit)
+            .await
+            .unwrap();
         assert_eq!(
             target_facts.observations["database_locale_provider"].value(),
             Some("i")
@@ -601,6 +734,7 @@ mod scope610 {
                 schemas: &schemas,
                 write_path_extras: &extras,
             },
+            Framing::Autocommit,
         )
         .await
         .unwrap();

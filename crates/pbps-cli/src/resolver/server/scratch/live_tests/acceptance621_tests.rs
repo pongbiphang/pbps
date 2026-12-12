@@ -312,6 +312,16 @@ async fn resolver_plans_for_a_deployer_who_may_not_ask_the_collation_version() {
         for statement in cases::TARGET_SETUP {
             setup.execute(statement).await.unwrap();
         }
+        // Two collations that share a dotted name: sealing refuses a
+        // collation inventory with a repeated key.
+        setup
+            .execute(
+                "CREATE SCHEMA a; CREATE SCHEMA \"a.b\"; \
+                 CREATE COLLATION \"a.b\".c (provider = icu, locale = 'de-DE'); \
+                 CREATE COLLATION a.\"b.c\" (provider = libc, locale = 'en_US.utf8')",
+            )
+            .await
+            .unwrap();
         // `pg_proc` is per database, so the revoke ends with the target.
         Conn::connect(Driver::Postgres, &fixture.on(&target_db))
             .await
@@ -376,7 +386,7 @@ async fn resolver_plans_for_a_deployer_who_may_not_ask_the_collation_version() {
 }
 
 async fn replacement(connection: &str) {
-    use pbps_pg::resolver::environment::{Scope, read};
+    use pbps_pg::resolver::environment::{Framing, Scope, read};
     let mut checked = Conn::connect(Driver::Postgres, connection).await.unwrap();
     checked
         .execute("CREATE SCHEMA pbps_acceptance621")
@@ -387,13 +397,15 @@ async fn replacement(connection: &str) {
         schemas: &schemas,
         write_path_extras: &[],
     };
-    let original = read(&mut checked, &scope).await.unwrap();
+    let original = read(&mut checked, &scope, Framing::Autocommit)
+        .await
+        .unwrap();
     let backend = pbps_pg::resolver::scratch::backend(&mut checked)
         .await
         .unwrap();
     let state = SessionState::checked(backend, None);
     let mut other = Conn::connect(Driver::Postgres, connection).await.unwrap();
-    let fresh = read(&mut other, &scope).await.unwrap();
+    let fresh = read(&mut other, &scope, Framing::Autocommit).await.unwrap();
     assert_eq!(
         pbps_pg::resolver::compatibility::compare_reported(&original, &fresh).verdict(),
         Verdict::Verified,
@@ -404,7 +416,7 @@ async fn replacement(connection: &str) {
         .execute("SET default_text_search_config = 'pg_catalog.simple'")
         .await
         .unwrap();
-    let changed = read(&mut other, &scope).await.unwrap();
+    let changed = read(&mut other, &scope, Framing::Autocommit).await.unwrap();
     let report = pbps_pg::resolver::compatibility::compare_reported(&original, &changed);
     assert!(
         matches!(
@@ -434,7 +446,7 @@ async fn replacement(connection: &str) {
     reset_and_restore(&mut other, &restarted, Reset::All)
         .await
         .unwrap();
-    let fresh = read(&mut other, &scope).await.unwrap();
+    let fresh = read(&mut other, &scope, Framing::Autocommit).await.unwrap();
     assert_eq!(
         pbps_pg::resolver::compatibility::compare_reported(&original, &fresh).verdict(),
         Verdict::Verified,
