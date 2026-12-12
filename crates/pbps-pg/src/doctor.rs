@@ -385,7 +385,7 @@ pub struct Held {
 
 /// Where a [`Gap`] is, kept typed so the report cannot spell one of them
 /// wrongly and so a caller can tell them apart without parsing prose.
-#[derive(Debug, Clone, PartialEq, Eq)]
+#[derive(Debug, Clone, PartialEq, Eq, PartialOrd, Ord)]
 pub enum Securable {
     Schema(String),
     Object(ObjectName),

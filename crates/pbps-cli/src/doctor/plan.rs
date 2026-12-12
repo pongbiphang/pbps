@@ -49,8 +49,8 @@ impl Walk {
         by: Spender,
         created: &Created,
         own: &[Securable],
-        renamed: &[Rename],
-        regrants: &[Regrant],
+        renamed: &Renames,
+        regrants: &Regrants,
     ) {
         // The creations that own it are looked up by key, not found by a
         // scan of every creation: a plan creating N tables asked N demands
@@ -73,13 +73,16 @@ impl Walk {
             return;
         }
         let created = by_creation || (privilege && own.iter().any(|c| owners.contains(c)));
-        need.on = before_renames(need.on, renamed);
+        need.on = renamed.before(need.on);
         // Only a change of a privilege this right asks of can have changed
-        // it: an unrelated `GRANT` says nothing of a missing `SELECT`.
-        let regranted = (regrants.iter())
-            .filter(|(on, ..)| need.on == *on || need.on.owned_through(on))
-            .filter(|(_, permissions, _)| need.right.affected_by(permissions))
-            .map(|(.., role)| role.clone())
+        // it: an unrelated `GRANT` says nothing of a missing `SELECT`. The
+        // grants that can are those on the securable or on what owns it,
+        // looked up by key, not found by a scan of every grant.
+        let regranted = (need.on.owners().iter())
+            .filter_map(|on| regrants.get(on))
+            .flatten()
+            .filter(|(permissions, _)| need.right.affected_by(permissions))
+            .map(|(_, role)| role.clone())
             .collect();
         let asked = Asked {
             demand: need,
@@ -103,22 +106,69 @@ type Created = BTreeMap<Securable, usize>;
 
 type Rename = (Securable, Securable);
 
-/// What an earlier `GRANT` or `REVOKE` in the plan changes, by the securable
-/// it is on, as named before the plan, the privileges it moves and its
-/// grantee.
-type Regrant = (
-    Securable,
-    std::collections::BTreeSet<pbps_model::Permission>,
-    pbps_model::RoleName,
-);
-
-fn before_renames(on: Securable, renamed: &[Rename]) -> Securable {
-    (renamed.iter().rev()).fold(on, |on, (from, to)| on.before_rename(from, to))
+/// The renames of the plan so far, found by what they rename. A rename
+/// changes a securable only when it is the rename's target or sits on the
+/// target's table (`before_rename`), so a demand reads those alone, newest
+/// first, not every rename of the plan.
+#[derive(Default)]
+struct Renames {
+    all: Vec<Rename>,
+    /// Positions in `all`, ascending, by the target itself and by its table.
+    by_target: BTreeMap<Securable, Vec<usize>>,
+    by_table: BTreeMap<ObjectName, Vec<usize>>,
 }
+
+impl Renames {
+    fn push(&mut self, rename: Rename) {
+        let at = self.all.len();
+        self.by_target.entry(rename.1.clone()).or_default().push(at);
+        if let Some(table) = rename.1.table() {
+            self.by_table.entry(table.clone()).or_default().push(at);
+        }
+        self.all.push(rename);
+    }
+
+    /// `on` as named before every rename so far: each that can matter,
+    /// newest first, then the ones before it under the name it gave back.
+    fn before(&self, mut on: Securable) -> Securable {
+        let mut cursor = self.all.len();
+        loop {
+            let latest = |positions: Option<&Vec<usize>>| {
+                let positions = positions?;
+                let below = positions.partition_point(|&at| at < cursor);
+                below.checked_sub(1).map(|i| positions[i])
+            };
+            let by_table = on.table().and_then(|t| latest(self.by_table.get(t)));
+            let Some(at) = latest(self.by_target.get(&on)).max(by_table) else {
+                return on;
+            };
+            let (from, to) = &self.all[at];
+            on = on.before_rename(from, to);
+            cursor = at;
+        }
+    }
+}
+
+/// What an earlier `GRANT` or `REVOKE` in the plan changes, by the securable
+/// it is on (as named before the plan), then the privileges it moves and its
+/// grantee. A grant covers its securable and what that owns
+/// (`Securable::owners`), so a demand looks up its own owners.
+type Regrants = BTreeMap<
+    Securable,
+    Vec<(
+        std::collections::BTreeSet<pbps_model::Permission>,
+        pbps_model::RoleName,
+    )>,
+>;
+
+type Permissions = std::collections::BTreeSet<pbps_model::Permission>;
 
 /// The securable a `GRANT` or `REVOKE` changes what is held on: a table's
 /// covers its columns and its own grants (`owned_through`).
-fn regrant(change: &Change, renamed: &[Rename]) -> Option<Regrant> {
+fn regrant(
+    change: &Change,
+    renamed: &Renames,
+) -> Option<(Securable, Permissions, pbps_model::RoleName)> {
     use pbps_model::{GrantChange, GrantTarget};
     let Change::Permission(
         GrantChange::Grant {
@@ -141,18 +191,14 @@ fn regrant(change: &Change, renamed: &[Rename]) -> Option<Regrant> {
         GrantTarget::Routine(r) => Securable::Routine(r.clone()),
         GrantTarget::Sequence(_) => Securable::Grant(target.clone()),
     };
-    Some((
-        before_renames(on, renamed),
-        permissions.clone(),
-        role.clone(),
-    ))
+    Some((renamed.before(on), permissions.clone(), role.clone()))
 }
 
 /// What an insert's `nextval` spends on the sequences of the `serial`
 /// columns the plan created and the insert leaves out: the catalog, which
 /// answers [`Securable::Numbered`], does not hold them yet. Each is asked as
 /// created, of the deployer's default ACL.
-fn new_sequences<'a>(need: &Demand, serials: &'a [Securable]) -> Vec<(Demand, &'a Securable)> {
+fn new_sequences<'a>(need: &Demand, numbering: &'a Numbering) -> Vec<(Demand, &'a Securable)> {
     use pbps_dialect::{RowOperation, RowWrite};
     let Securable::Numbered(RowWrite {
         table,
@@ -161,7 +207,7 @@ fn new_sequences<'a>(need: &Demand, serials: &'a [Securable]) -> Vec<(Demand, &'
     else {
         return Vec::new();
     };
-    (serials.iter())
+    (numbering.serials.get(table).into_iter().flatten())
         .filter(|s| {
             matches!(s, Securable::Grant(pbps_model::GrantTarget::Sequence(c))
                 if &c.table == table && !columns.contains(&c.name))
@@ -178,11 +224,12 @@ fn new_sequences<'a>(need: &Demand, serials: &'a [Securable]) -> Vec<(Demand, &'
 /// DEFAULT (`gone`: left out of the catalog's answer).
 #[derive(Default)]
 struct Numbering {
-    /// The sequences of the `serial` columns the plan has created and kept.
-    serials: Vec<Securable>,
+    /// The sequences of the `serial` columns the plan has created and kept,
+    /// by table: an insert reads its own table's, not every table's.
+    serials: BTreeMap<ObjectName, Vec<Securable>>,
     /// The columns whose pre-plan DEFAULT the plan has removed or replaced,
-    /// as column sets named as they are now.
-    gone: Vec<Securable>,
+    /// as column sets named as they are now, by table.
+    gone: BTreeMap<ObjectName, Vec<Securable>>,
 }
 
 impl Numbering {
@@ -192,10 +239,8 @@ impl Numbering {
         if let Securable::Numbered(write) = &mut on
             && let pbps_dialect::RowOperation::Insert { columns } = &mut write.operation
         {
-            for gone in &self.gone {
-                if let Securable::Columns(table, names) = gone
-                    && table == &write.table
-                {
+            for gone in self.gone.get(&write.table).into_iter().flatten() {
+                if let Securable::Columns(_, names) = gone {
                     columns.extend(names.iter().cloned());
                 }
             }
@@ -206,23 +251,39 @@ impl Numbering {
     /// After a change: its removed DEFAULTs, then the sequences it creates.
     fn after(&mut self, gone: &[pbps_model::ColumnRef], made: &[pbps_model::ColumnRef]) {
         for column in gone {
-            let sequence = pbps_model::GrantTarget::Sequence(column.clone());
-            self.serials
-                .retain(|s| *s != Securable::Grant(sequence.clone()));
+            let sequence = Securable::Grant(pbps_model::GrantTarget::Sequence(column.clone()));
+            if let Some(kept) = self.serials.get_mut(&column.table) {
+                kept.retain(|s| *s != sequence);
+            }
             let named = std::iter::once(column.name.clone()).collect();
+            let columns = Securable::Columns(column.table.clone(), named);
             self.gone
-                .push(Securable::Columns(column.table.clone(), named));
+                .entry(column.table.clone())
+                .or_default()
+                .push(columns);
         }
-        let made = made.iter().cloned();
-        let made = made.map(|c| Securable::Grant(pbps_model::GrantTarget::Sequence(c)));
-        self.serials.extend(made);
+        for column in made {
+            let table = column.table.clone();
+            let sequence = Securable::Grant(pbps_model::GrantTarget::Sequence(column.clone()));
+            self.serials.entry(table).or_default().push(sequence);
+        }
     }
 
     /// Folded forward through a rename: what the plan created is named as it
     /// is now.
     fn renamed(&mut self, from: &Securable, to: &Securable) {
-        for s in self.serials.iter_mut().chain(self.gone.iter_mut()) {
-            *s = s.before_rename(to, from);
+        // Only what sits on the renamed table changes, and a table rename
+        // moves it to the new table's key.
+        let Some(table) = from.table() else {
+            return;
+        };
+        for map in [&mut self.serials, &mut self.gone] {
+            for s in map.remove(table).unwrap_or_default() {
+                let s = s.before_rename(to, from);
+                if let Some(at) = s.table().cloned() {
+                    map.entry(at).or_default().push(s);
+                }
+            }
         }
     }
 }
@@ -236,9 +297,10 @@ pub(crate) fn walk<'a>(
     data: impl Iterator<Item = &'a ObjectName>,
     demands: impl Fn(&Change, &[Statement]) -> Option<Demands>,
 ) -> Option<Walk> {
-    let (mut walk, mut created, mut renamed) = (Walk::default(), Created::new(), Vec::new());
+    let (mut walk, mut created, mut renamed) =
+        (Walk::default(), Created::new(), Renames::default());
     let mut dropped_keys = std::collections::BTreeSet::new();
-    let mut regrants = Vec::new();
+    let mut regrants = Regrants::new();
     let mut numbering = Numbering::default();
     let mut position = 0;
     for (change, statements) in steps {
@@ -256,7 +318,7 @@ pub(crate) fn walk<'a>(
             }
             // Asked of the insert as it names its columns: a serial the
             // plan gave a new sequence is not one of the gone DEFAULTs.
-            for (need, sequence) in new_sequences(&need, &numbering.serials) {
+            for (need, sequence) in new_sequences(&need, &numbering) {
                 let own = std::slice::from_ref(sequence);
                 walk.take(need, Some(at), &created, own, &renamed, &regrants);
             }
@@ -269,7 +331,9 @@ pub(crate) fn walk<'a>(
             };
             walk.take(need, Some(at), &created, own, &renamed, &regrants);
         }
-        regrants.extend(regrant(change, &renamed));
+        if let Some((on, permissions, role)) = regrant(change, &renamed) {
+            regrants.entry(on).or_default().push((permissions, role));
+        }
         numbering.after(&d.defaults_gone, &d.serials);
         for (from, to) in d.renames {
             numbering.renamed(&from, &to);

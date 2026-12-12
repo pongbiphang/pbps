@@ -1500,7 +1500,8 @@ async fn questions_as_the_login(base: &str, names: &Names, major: &str) {
         base,
         &names.db,
         &fill(
-            "GRANT SELECT ON q.mine TO {o2}; GRANT SELECT ON q.theirs TO {o2}",
+            "GRANT SELECT ON q.mine TO {o2}; GRANT SELECT ON q.theirs TO {o2}; \
+             GRANT SELECT ON q.oth TO {o2}",
             "q",
             names,
         ),
@@ -1520,8 +1521,18 @@ async fn questions_as_the_login(base: &str, names: &Names, major: &str) {
             Securable::Grant(object("mine")),
         ),
         ask(
-            Right::Revoke(grantee, select),
+            Right::Revoke(grantee.clone(), select),
             Securable::Grant(object("theirs")),
+        ),
+        // Three tables revoked from one role, decoded once: the third is
+        // another owner's, and a fourth holds no entry at all.
+        ask(
+            Right::Revoke(grantee.clone(), select),
+            Securable::Grant(object("oth")),
+        ),
+        ask(
+            Right::Revoke(grantee, select),
+            Securable::Grant(object("num")),
         ),
     ];
     let rights = pbps_pg::doctor::plan_rights(&mut conn, &authority)
@@ -1539,8 +1550,31 @@ async fn questions_as_the_login(base: &str, names: &Names, major: &str) {
             (0, Holding::Held),
             (1, Holding::Missing),
             (2, Holding::Held),
-            (3, Holding::Missing)
+            (3, Holding::Missing),
+            (4, Holding::Missing)
         ],
+        "{:?}",
+        rights.answers
+    );
+    // Each revoke is answered on its own table with the grantor that gave
+    // the entry (its owner), and a table with no entry has no answer.
+    let owner = &names.owner;
+    for (i, name) in [(2, "mine"), (3, "theirs"), (4, "oth")] {
+        let grantor = if i == 2 { &names.login } else { owner };
+        let said: Vec<(&str, &str)> = (rights.answers.iter())
+            .filter(|a| a.asked == i)
+            .map(|a| (a.right.as_str(), a.on.as_str()))
+            .collect();
+        assert_eq!(said.len(), 1, "{name}: {:?}", rights.answers);
+        assert!(
+            said[0]
+                .0
+                .contains(&format!("grantor \"{grantor}\" to revoke SELECT"))
+        );
+        assert_eq!(said[0].1, format!("TABLE \"q\".\"{name}\""));
+    }
+    assert!(
+        rights.answers.iter().all(|a| a.asked != 5),
         "{:?}",
         rights.answers
     );

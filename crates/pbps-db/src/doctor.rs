@@ -731,6 +731,28 @@ impl Securable {
         self.owners().contains(created)
     }
 
+    /// The table this securable is on or of, where it has one: the key a
+    /// rename of that table (or of one of its columns) is found by. Every
+    /// shape [`Self::before_rename`] reads a table from is here.
+    #[must_use]
+    pub fn table(&self) -> Option<&ObjectName> {
+        match self {
+            Self::Relation(t)
+            | Self::Columns(t, _)
+            | Self::AnyColumn(t)
+            | Self::Referrers(t, _)
+            | Self::Grant(GrantTarget::Object(t)) => Some(t),
+            Self::Reached(w) | Self::Numbered(w) => Some(&w.table),
+            Self::Grant(GrantTarget::Sequence(c)) | Self::Replaced(c) => Some(&c.table),
+            Self::Schema(_)
+            | Self::Type(_)
+            | Self::Routine(_)
+            | Self::Extension(_)
+            | Self::Search(..)
+            | Self::Grant(GrantTarget::Routine(_) | GrantTarget::Schema(_)) => None,
+        }
+    }
+
     /// This securable as named before the rename `from` → `to` ran, where it
     /// names `to`. A rename of a relation moves every securable on it; a
     /// rename of one column moves that column of a column set.

@@ -7,7 +7,7 @@
 use std::collections::{BTreeMap, BTreeSet};
 
 use pbps_db::doctor::{Answer, Asked, Holding, PlanRights, Remedy, Right, Securable as On};
-use pbps_db::{Conn, DbError, Param};
+use pbps_db::{Conn, DbError, Param, Row};
 use pbps_model::{ObjectName, Permission};
 
 use super::{
@@ -897,13 +897,18 @@ async fn revoke_answers(
         return Ok(Vec::new());
     }
     // The question's rows do not name their grantee, so it is asked once
-    // per revoked role: a plan revokes from few.
+    // per revoked role: a plan revokes from few. Each role's rows are
+    // decoded once and indexed, not decoded again for every revoked target.
     let roles: BTreeSet<&str> = asked.iter().map(|(_, _, r, _)| r.raw()).collect();
-    let mut by_role = BTreeMap::new();
+    let mut rows = BTreeMap::new();
     for role in roles {
         let query = super::grants::catalog_question(&super::values_list(1, 1));
-        let rows = crate::catalog::canonical_query(conn, &query, &[Param::Str(role)]).await?;
-        by_role.insert(role, rows);
+        let got = crate::catalog::canonical_query(conn, &query, &[Param::Str(role)]).await?;
+        rows.insert(role, got);
+    }
+    let mut entries = BTreeMap::new();
+    for (role, rows) in &rows {
+        entries.insert(*role, Entries::of(rows)?);
     }
     let mut out = Vec::new();
     for (i, target, role, p) in asked {
@@ -914,31 +919,17 @@ async fn revoke_answers(
             continue;
         }
         let word = grant_word(*p);
-        let wanted = super::grants::question(target, *p).0;
         // On a partition, the sequences are its root's, as the emitter finds
         // them through `pg_partition_root`.
-        let root = match (target, serial) {
+        let revoked = match (target, serial) {
             (pbps_model::GrantTarget::Object(table), true) => {
-                Some(partition_root(conn, table).await?)
+                let root = partition_root(conn, table).await?;
+                entries[role.raw()].sequences_of(&root, word)
             }
-            (_, _) => None,
+            (_, true) => Vec::new(),
+            (_, false) => entries[role.raw()].on(&super::grants::question(target, *p).0, word),
         };
-        let revoked = |securable: &Securable| match (securable, &root) {
-            (Securable::Sequence(c), Some(root)) => &c.table == root,
-            _ => !serial && *securable == wanted,
-        };
-        for row in by_role.get(role.raw()).into_iter().flatten() {
-            let Some(securable) = super::grants::catalog_securable(
-                &text(row, "kind")?,
-                ObjectName::new(text(row, "schema_name")?, text(row, "object_name")?),
-                text(row, "signature")?,
-                text(row, "column_name")?,
-            ) else {
-                continue;
-            };
-            if !revoked(&securable) || text(row, "privilege")? != word {
-                continue;
-            }
+        for (securable, row) in revoked {
             let (grantor, named) = (spelled(&text(row, "grantor")?), spelled(role.raw()));
             let right = format!("the authority of grantor {grantor} to revoke {word} from {named}");
             let said = answer(*i, right, securable.to_string(), flag(row, "held")?.into());
@@ -949,6 +940,64 @@ async fn revoke_answers(
         }
     }
     Ok(out)
+}
+
+/// One role's adopted ACL entries, decoded once and found by what a revoke
+/// names: the securable and the privilege, or, for the sequences of a
+/// table's serial columns, the table and the privilege. Each list keeps the
+/// catalog's order.
+struct Entries<'a> {
+    all: Vec<(Securable, &'a Row)>,
+    by_target: BTreeMap<(Securable, String), Vec<usize>>,
+    by_table: BTreeMap<(ObjectName, String), Vec<usize>>,
+}
+
+impl<'a> Entries<'a> {
+    fn of(rows: &'a [Row]) -> Result<Entries<'a>, DbError> {
+        let mut entries = Entries {
+            all: Vec::new(),
+            by_target: BTreeMap::new(),
+            by_table: BTreeMap::new(),
+        };
+        for row in rows {
+            let Some(securable) = super::grants::catalog_securable(
+                &text(row, "kind")?,
+                ObjectName::new(text(row, "schema_name")?, text(row, "object_name")?),
+                text(row, "signature")?,
+                text(row, "column_name")?,
+            ) else {
+                continue;
+            };
+            let (at, word) = (entries.all.len(), text(row, "privilege")?);
+            if let Securable::Sequence(c) = &securable {
+                let key = (c.table.clone(), word.clone());
+                entries.by_table.entry(key).or_default().push(at);
+            }
+            entries
+                .by_target
+                .entry((securable.clone(), word))
+                .or_default()
+                .push(at);
+            entries.all.push((securable, row));
+        }
+        Ok(entries)
+    }
+
+    fn found(&self, at: Option<&Vec<usize>>) -> Vec<(&Securable, &'a Row)> {
+        (at.into_iter().flatten())
+            .map(|&i| (&self.all[i].0, self.all[i].1))
+            .collect()
+    }
+
+    /// The entries of privilege `word` on exactly `on`.
+    fn on(&self, on: &Securable, word: &str) -> Vec<(&Securable, &'a Row)> {
+        self.found(self.by_target.get(&(on.clone(), word.to_owned())))
+    }
+
+    /// The entries of privilege `word` on a sequence of `table`.
+    fn sequences_of(&self, table: &ObjectName, word: &str) -> Vec<(&Securable, &'a Row)> {
+        self.found(self.by_table.get(&(table.clone(), word.to_owned())))
+    }
 }
 
 #[cfg(test)]

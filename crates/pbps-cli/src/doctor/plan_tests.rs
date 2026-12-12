@@ -1086,7 +1086,14 @@ fn many_demands_and_their_repeats_deduplicate_in_first_met_order() {
         .collect();
     let mut walk = Walk::default();
     for (at, n) in order.iter().enumerate() {
-        walk.take(demand(*n), Some(at), &Created::new(), &[], &[], &[]);
+        walk.take(
+            demand(*n),
+            Some(at),
+            &Created::new(),
+            &[],
+            &Renames::default(),
+            &Regrants::new(),
+        );
     }
     // What a scan of the earlier demands gives.
     let mut firsts: Vec<(Demand, Vec<Spender>)> = Vec::new();
@@ -1109,14 +1116,35 @@ fn many_demands_and_their_repeats_deduplicate_in_first_met_order() {
     let one = demand(0);
     let other = Demand::new(Right::Privilege("INSERT"), one.on.clone());
     let regranted = std::iter::once("g".into()).collect::<BTreeSet<_>>();
-    apart.take(one.clone(), Some(0), &Created::new(), &[], &[], &[]);
-    apart.take(other, Some(1), &Created::new(), &[], &[], &[]);
-    let grant = (
-        one.on.clone(),
-        BTreeSet::from([pbps_model::Permission::Select]),
-        "g".into(),
+    apart.take(
+        one.clone(),
+        Some(0),
+        &Created::new(),
+        &[],
+        &Renames::default(),
+        &Regrants::new(),
     );
-    apart.take(one, Some(2), &Created::new(), &[], &[], &[grant]);
+    apart.take(
+        other,
+        Some(1),
+        &Created::new(),
+        &[],
+        &Renames::default(),
+        &Regrants::new(),
+    );
+    let mut regrants = Regrants::new();
+    regrants
+        .entry(one.on.clone())
+        .or_default()
+        .push((BTreeSet::from([pbps_model::Permission::Select]), "g".into()));
+    apart.take(
+        one,
+        Some(2),
+        &Created::new(),
+        &[],
+        &Renames::default(),
+        &regrants,
+    );
     assert_eq!(apart.asked.len(), 3, "{:?}", apart.asked);
     assert!(apart.asked.iter().any(|a| a.regranted == regranted));
 }
@@ -1316,4 +1344,202 @@ fn many_creations_meet_exactly_their_own_demands() {
         "{:?}",
         walk.asked
     );
+}
+
+fn table_names() -> Vec<ObjectName> {
+    (0..6).map(|n| t(&format!("app.t{n}"))).collect()
+}
+
+/// Every shape `before_rename` reads, over every table and a few columns.
+fn securables_over_tables() -> Vec<Securable> {
+    use pbps_dialect::{RowOperation, RowWrite};
+    let mut out = Vec::new();
+    for table in table_names() {
+        let columns = |names: &[&str]| names.iter().map(|c| (*c).into()).collect::<BTreeSet<_>>();
+        let write = |operation| RowWrite {
+            table: table.clone(),
+            operation,
+        };
+        out.extend([
+            Securable::Relation(table.clone()),
+            Securable::AnyColumn(table.clone()),
+            Securable::Referrers(table.clone(), Default::default()),
+            Securable::Grant(pbps_model::GrantTarget::Object(table.clone())),
+            Securable::Reached(write(RowOperation::Delete)),
+            Securable::Numbered(write(RowOperation::Insert {
+                columns: columns(&["old", "c"]),
+            })),
+            Securable::Numbered(write(RowOperation::Insert {
+                columns: columns(&["new"]),
+            })),
+        ]);
+        for set in [&["old"][..], &["new"], &["old", "c"], &["new", "c"], &["c"]] {
+            out.push(Securable::Columns(table.clone(), columns(set)));
+        }
+        for column in ["old", "new", "c"] {
+            let column = table.column(column);
+            out.push(Securable::Replaced(column.clone()));
+            out.push(Securable::Grant(pbps_model::GrantTarget::Sequence(column)));
+        }
+    }
+    out.push(Securable::Schema("app".into()));
+    out
+}
+
+/// A plan's renames are found by key, newest first and then the ones before
+/// them under the name they gave back; the result is the one the fold over
+/// every rename gave, for chains, a rename back and column renames too.
+#[test]
+fn renames_found_by_key_give_what_the_fold_over_every_rename_gave() {
+    let [t0, t1, t2, t3, t4, _] = <[ObjectName; 6]>::try_from(table_names()).unwrap();
+    let rel = |t: &ObjectName| Securable::Relation(t.clone());
+    let cols = |t: &ObjectName, c: &str| Securable::Columns(t.clone(), [c.into()].into());
+    let renames = [
+        (rel(&t0), rel(&t1)),
+        (rel(&t1), rel(&t2)),
+        (rel(&t3), rel(&t4)),
+        (cols(&t2, "old"), cols(&t2, "new")),
+        (rel(&t4), rel(&t3)),
+        (rel(&t2), rel(&t0)),
+    ];
+    for upto in 0..=renames.len() {
+        let mut indexed = Renames::default();
+        for rename in &renames[..upto] {
+            indexed.push(rename.clone());
+        }
+        for on in securables_over_tables() {
+            let folded = (renames[..upto].iter().rev())
+                .fold(on.clone(), |on, (from, to)| on.before_rename(from, to));
+            assert_eq!(indexed.before(on.clone()), folded, "{on:?} after {upto}");
+        }
+    }
+    // Negative: no renames leaves every securable as it is.
+    for on in securables_over_tables() {
+        assert_eq!(Renames::default().before(on.clone()), on);
+    }
+}
+
+/// Earlier grants are found by the securables that own a demand, and give the
+/// grantees the pairwise scan of every grant gave, with the permission filter.
+#[test]
+fn regrants_found_by_owner_give_what_the_scan_of_every_grant_gave() {
+    use pbps_model::Permission;
+    let tables = table_names();
+    let sequence =
+        |t: &ObjectName| Securable::Grant(pbps_model::GrantTarget::Sequence(t.column("c")));
+    let mut grants: Vec<(Securable, BTreeSet<Permission>, pbps_model::RoleName)> = Vec::new();
+    for (n, table) in tables.iter().enumerate() {
+        let permission = [Permission::Select, Permission::Update, Permission::Usage][n % 3];
+        grants.push((
+            Securable::Relation(table.clone()),
+            BTreeSet::from([permission]),
+            format!("r{n}").as_str().into(),
+        ));
+        grants.push((
+            Securable::Relation(table.clone()),
+            BTreeSet::from([Permission::Insert]),
+            format!("s{n}").as_str().into(),
+        ));
+        grants.push((
+            sequence(table),
+            BTreeSet::from([Permission::Usage]),
+            "q".into(),
+        ));
+    }
+    grants.push((
+        Securable::Schema("app".into()),
+        BTreeSet::from([Permission::Usage]),
+        "sch".into(),
+    ));
+    let mut indexed = Regrants::new();
+    for (on, permissions, role) in &grants {
+        indexed
+            .entry(on.clone())
+            .or_default()
+            .push((permissions.clone(), role.clone()));
+    }
+    let rights = [
+        Right::Privilege("SELECT"),
+        Right::Privilege("UPDATE"),
+        Right::Privilege("INSERT"),
+        Right::Privilege("USAGE"),
+        Right::Ownership,
+    ];
+    let mut seen = 0;
+    for on in securables_over_tables() {
+        for right in &rights {
+            let mut walk = Walk::default();
+            let need = Demand::new(right.clone(), on.clone());
+            walk.take(
+                need.clone(),
+                Some(0),
+                &Created::new(),
+                &[],
+                &Renames::default(),
+                &indexed,
+            );
+            let scanned: BTreeSet<pbps_model::RoleName> = (grants.iter())
+                .filter(|(at, ..)| on == *at || on.owned_through(at))
+                .filter(|(_, permissions, _)| right.affected_by(permissions))
+                .map(|(.., role)| role.clone())
+                .collect();
+            assert_eq!(walk.asked[0].regranted, scanned, "{need:?}");
+            seen += usize::from(!scanned.is_empty());
+        }
+    }
+    // The comparison is not vacuous: many demands meet a grant, many do not.
+    assert!(seen > 20, "{seen}");
+}
+
+/// The numbering state of a plan is read by table: an insert into one table
+/// sees its own serials and removed DEFAULTs, through a rename of the table
+/// and of the column, and no other table's.
+#[test]
+fn numbering_by_table_follows_a_rename_and_keeps_other_tables_apart() {
+    let (a, b, c) = (t("app.a"), t("app.b"), t("app.c"));
+    let mut numbering = Numbering::default();
+    numbering.after(&[b.column("n")], &[a.column("id"), c.column("id")]);
+    let insert = |table: &ObjectName| {
+        Demand::new(
+            Right::Privilege("USAGE"),
+            Securable::Numbered(pbps_dialect::RowWrite {
+                table: table.clone(),
+                operation: pbps_dialect::RowOperation::Insert {
+                    columns: Default::default(),
+                },
+            }),
+        )
+    };
+    let seen = |numbering: &Numbering, table: &ObjectName| -> Vec<Securable> {
+        let found = new_sequences(&insert(table), numbering);
+        found.into_iter().map(|(_, s)| s.clone()).collect()
+    };
+    let sequence =
+        |t: &ObjectName| Securable::Grant(pbps_model::GrantTarget::Sequence(t.column("id")));
+    assert_eq!(seen(&numbering, &a), [sequence(&a)]);
+    assert_eq!(seen(&numbering, &c), [sequence(&c)]);
+    // `b`'s removed DEFAULT counts its column as supplied, and only for `b`.
+    let asked = |table: &ObjectName| {
+        let on = numbering.ask(insert(table).on);
+        let Securable::Numbered(write) = on else {
+            panic!("not a write: {on:?}");
+        };
+        let pbps_dialect::RowOperation::Insert { columns } = write.operation else {
+            panic!("not an insert");
+        };
+        columns.len()
+    };
+    assert_eq!((asked(&a), asked(&b), asked(&c)), (0, 1, 0));
+    // A rename of `a` moves its sequence to the new name, and `c`'s stays.
+    let moved = t("app.moved");
+    numbering.renamed(
+        &Securable::Relation(a.clone()),
+        &Securable::Relation(moved.clone()),
+    );
+    assert_eq!(seen(&numbering, &moved), [sequence(&moved)]);
+    assert!(seen(&numbering, &a).is_empty());
+    assert_eq!(seen(&numbering, &c), [sequence(&c)]);
+    // A column given up is no longer one of the table's sequences.
+    numbering.after(&[moved.column("id")], &[]);
+    assert!(seen(&numbering, &moved).is_empty());
 }
