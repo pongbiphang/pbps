@@ -727,6 +727,10 @@ pub(in super::super) fn refuse_owns_after_copies<'a>(
     let mut added: BTreeMap<&TableName, Vec<(Built<'_>, bool)>> = BTreeMap::new();
     // What it builds on each partition as its own, and whether apart from its creation.
     let mut owns = Vec::new();
+    // The same, by partition and object, so the older-key check below asks one object's timing
+    // without scanning `owns` (the first of an object's builds, as a scan would find).
+    let mut apart_of: BTreeMap<(&TableName, &str, Option<&pbps_model::ObjectLocalName>), bool> =
+        BTreeMap::new();
     // The foreign keys it adds, new or added again around a drop of what they were bound to,
     // by the partition and columns they reference as declared: read once per plan, so an own
     // looks up its partition's alone, and none where the plan adds no key.
@@ -762,7 +766,10 @@ pub(in super::super) fn refuse_owns_after_copies<'a>(
                 .or_default()
                 .extend(built.into_iter().map(|b| (b, apart))),
             Some(t) if t.partition_of.is_some() => {
-                owns.extend(built.into_iter().map(|b| (table, b, apart)));
+                for b in built {
+                    apart_of.entry((table, b.what, b.name)).or_insert(apart);
+                    owns.push((table, b, apart));
+                }
             }
             _ => {}
         }
@@ -835,10 +842,13 @@ pub(in super::super) fn refuse_owns_after_copies<'a>(
             && !created_with(&tables[leaf]).iter().any(|older| {
                 (older.what, older.name) != (own.what, own.name)
                     && older.backs.as_ref().is_some_and(|b| same_key_columns(b, keys))
-                    && owns
-                        .iter()
-                        .find(|(t, b, _)| *t == leaf && (b.what, b.name) == (older.what, older.name))
-                        .is_none_or(|(_, _, built_apart)| !built_apart && *copy_apart)
+                    && {
+                        #[cfg(test)]
+                        OLDER_KEYS_EXAMINED.with(|n| n.set(n.get() + 1));
+                        apart_of
+                            .get(&(leaf, older.what, older.name))
+                            .is_none_or(|built_apart| !built_apart && *copy_apart)
+                    }
             })
         {
             errs.push(refuse(format!(
@@ -853,6 +863,16 @@ pub(in super::super) fn refuse_owns_after_copies<'a>(
             )));
         }
     }
+}
+
+#[cfg(test)]
+thread_local! {
+    /// How many built objects this thread's key rule has examined to place an older key.
+    pub(in super::super) static OLDER_KEYS_EXAMINED: std::cell::Cell<usize> =
+        const { std::cell::Cell::new(0) };
+    /// How many copies this thread has enumerated to be named.
+    pub(in super::super) static COPIES_ENUMERATED: std::cell::Cell<usize> =
+        const { std::cell::Cell::new(0) };
 }
 
 /// A copy the plan builds on a partition of its parent's index, key or
@@ -886,7 +906,14 @@ impl<'a> PlannedCopies<'a> {
         added: &BTreeMap<&TableName, Vec<(Built<'a>, bool)>>,
     ) -> Self {
         let mut out = Self::default();
+        // A schema no own asked a name in has no name to take, and no copy of it is listed.
+        if asked.is_empty() {
+            return out;
+        }
         for (leaf, table) in &declared.schema.tables {
+            let Some(names) = asked.get(leaf.schema.as_str()) else {
+                continue;
+            };
             let Some((parent, of)) = table
                 .partition_of
                 .as_ref()
@@ -911,15 +938,14 @@ impl<'a> PlannedCopies<'a> {
                 .map(|built| (built, false));
             let apart = later.iter().map(|&built| (built.clone(), true));
             for (built, apart) in with.chain(apart) {
+                #[cfg(test)]
+                COPIES_ENUMERATED.with(|n| n.set(n.get() + 1));
                 let copy = || PlannedCopy {
                     leaf,
                     parent,
                     built: built.clone(),
                 };
-                let names = asked.get(leaf.schema.as_str());
-                for name in names.map_or_else(Vec::new, |n| {
-                    dialect.partition_copy_names(leaf, &built.copy, n)
-                }) {
+                for name in dialect.partition_copy_names(leaf, &built.copy, names) {
                     let slot = out.0.entry((&leaf.schema, name)).or_default();
                     if !apart {
                         slot[0].get_or_insert_with(copy);

@@ -6014,6 +6014,97 @@ fn refused_for_key(planned: &Result<ChangeSet, Vec<String>>, own: &str) -> bool 
     })
 }
 
+/// Placing the older key of a partition looks up that one object, and scans no other (round 8
+/// of #3435): thirty standing partitions each hold a unique index over `(s, k)`, gain a unique
+/// index over `(k, s)` and a key that references it, and the parent gains a unique index over
+/// `(k, s)`. The standing index is not among what the plan builds, so a scan of the plan's
+/// owns for it would read every one, thirty times over. Negative: with no key added, no older
+/// key is asked at all.
+#[test]
+fn the_older_key_of_each_partition_is_looked_up_not_scanned_for() {
+    use super::partitions::refusals::OLDER_KEYS_EXAMINED;
+    let leaves: Vec<String> = (0..30).map(|n| format!("ev_{n}")).collect();
+    let leaves: Vec<&str> = leaves.iter().map(String::as_str).collect();
+    let tree = |new: bool, keys: bool| {
+        let mut s = copies_tree(&leaves, false);
+        for leaf in &leaves {
+            let t = copies_table(&mut s, leaf);
+            t.indexes
+                .insert(format!("{leaf}_ss").into(), copies_index(&["s", "k"], true));
+            if new {
+                t.indexes
+                    .insert(format!("{leaf}_ks").into(), copies_index(&["k", "s"], true));
+            }
+        }
+        if new {
+            copies_table(&mut s, "ev")
+                .indexes
+                .insert("ev_ks".into(), copies_index(&["k", "s"], true));
+        }
+        if keys {
+            let mut r = table(&[("k", Column::new(ty("int"))), ("s", Column::new(ty("int")))]);
+            for leaf in &leaves {
+                r.foreign_keys.insert(
+                    format!("r_{leaf}").into(),
+                    pbps_model::ForeignKey {
+                        columns: vec!["k".into(), "s".into()],
+                        references_table: format!("app.{leaf}").parse().unwrap(),
+                        references_columns: vec!["k".into(), "s".into()],
+                        on_delete: Default::default(),
+                        on_update: Default::default(),
+                    },
+                );
+            }
+            s.tables.insert("app.r".parse().unwrap(), r);
+        }
+        s
+    };
+    for (keys, examined) in [(true, leaves.len()), (false, 0)] {
+        OLDER_KEYS_EXAMINED.with(|n| n.set(0));
+        let planned = copies_planned(&tree(false, false), &tree(true, keys));
+        assert!(planned.is_ok(), "keys {keys}: {planned:?}");
+        assert_eq!(
+            OLDER_KEYS_EXAMINED.with(std::cell::Cell::get),
+            examined,
+            "keys: {keys}"
+        );
+    }
+}
+
+/// A copy is enumerated only in a schema some own asked a name in (round 8 of #3435): a
+/// standing parent gains twenty indexes, which are copied onto each of thirty new partitions
+/// that hold no index of their own, and no name is asked, so no copy is listed. Negative: an
+/// own named as a retry of a copy's name makes them listed.
+#[test]
+fn no_copy_is_enumerated_where_no_own_asks_a_name() {
+    use super::partitions::refusals::COPIES_ENUMERATED;
+    let leaves: Vec<String> = (0..30).map(|n| format!("ev_{n}")).collect();
+    let leaves: Vec<&str> = leaves.iter().map(String::as_str).collect();
+    let tree = |indexes: usize, own: bool| {
+        let mut s = copies_tree(&leaves, false);
+        for n in 0..indexes {
+            copies_table(&mut s, "ev")
+                .indexes
+                .insert(format!("ev_i{n}").into(), copies_index(&["s"], false));
+        }
+        if own {
+            copies_table(&mut s, "ev_0")
+                .indexes
+                .insert("ev_0_s_idx1".into(), copies_index(&["note"], false));
+        }
+        s
+    };
+    for (own, listed) in [(false, false), (true, true)] {
+        COPIES_ENUMERATED.with(|n| n.set(0));
+        let _ = copies_planned(&copies_tree(&[], false), &tree(20, own));
+        assert_eq!(
+            COPIES_ENUMERATED.with(std::cell::Cell::get) > 0,
+            listed,
+            "own: {own}"
+        );
+    }
+}
+
 /// A foreign key binds to the older of two unique indexes over its columns, measured on
 /// 16.15 and 18.6 (DEC-3108.1). Where the plan adds the parent's unique index or primary key
 /// over a partition's own unique index's columns and builds the own after the copy (split out
