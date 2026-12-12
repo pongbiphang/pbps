@@ -37,8 +37,10 @@ where
     let name = format!("pbps2374_{tag}_{}", std::process::id());
     let mut admin = connect_live(&server).await.unwrap();
     let collate = collation.map_or(String::new(), |c| format!(" COLLATE {c}"));
-    admin
-        .execute(&format!("CREATE DATABASE [{name}]{collate};"))
+    // Through the `model` lock retry (#1055): `live-tests.sh` runs this module
+    // with other tests in parallel, and two `CREATE DATABASE`s at once can
+    // collide on `model`'s exclusive lock (Msg 1807, #3430).
+    super::create_database(&mut admin, &format!("CREATE DATABASE [{name}]{collate};"))
         .await
         .unwrap();
     let mut conn = connect_live(&format!("{server};Database={name}"))
