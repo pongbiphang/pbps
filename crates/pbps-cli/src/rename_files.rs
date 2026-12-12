@@ -689,37 +689,56 @@ fn contracts(
         // `Renamed::of` makes no other kind.
         Root::Type(_) | Root::Module(_) => false,
     };
-    let mut at = Vec::new();
+    // The name the line gives. Every line names what the declaration was called
+    // (`renamed.old`), which is what the entry spells, except for a column whose
+    // table the same batch renames: its entry is `app.parent.code` and the
+    // declaration is `app.master.code` by now, a spelling the user cannot find in
+    // `pbps.yml`. There the line gives the entry's own text.
+    let printed = |entry: &str| -> String {
+        let renamed_away = entry
+            .parse::<ColumnRef>()
+            .is_ok_and(|c| table_renames.contains_key(&c.table));
+        match &renamed.root {
+            Root::Column(_) if renamed_away => pbps_model::escape::Escaped(entry).to_string(),
+            Root::Column(_) | Root::Table(_) | Root::Role(_) | Root::Type(_) | Root::Module(_) => {
+                renamed.old.clone()
+            }
+        }
+    };
+    let mut at: Vec<(String, String)> = Vec::new();
     if let Root::Role(role) = &renamed.root
         && project.config.trusted_roles.contains(role)
     {
-        at.push("trusted_roles".to_owned());
+        at.push(("trusted_roles".to_owned(), renamed.old.clone()));
     }
     for (name, consumer) in &project.config.consumers {
         for (key, entries) in [("uses", &consumer.uses), ("writes", &consumer.writes)] {
-            if entries.iter().any(|entry| names_old(entry)) {
-                at.push(format!(
-                    "consumers.{}.{key}",
-                    pbps_model::escape::Escaped(name)
+            if let Some(entry) = entries.iter().find(|entry| names_old(entry)) {
+                at.push((
+                    format!("consumers.{}.{key}", pbps_model::escape::Escaped(name)),
+                    printed(entry),
                 ));
             }
         }
     }
     if let Some(policies) = &project.config.policies {
         for suppression in &policies.suppress {
-            if suppression.on.as_deref().is_some_and(&names_old) {
-                at.push(format!(
-                    "policies.suppress `{}`",
-                    pbps_model::escape::Escaped(&suppression.rule)
+            if let Some(on) = suppression.on.as_deref().filter(|on| names_old(on)) {
+                at.push((
+                    format!(
+                        "policies.suppress `{}`",
+                        pbps_model::escape::Escaped(&suppression.rule)
+                    ),
+                    printed(on),
                 ));
             }
         }
     }
     at.into_iter()
-        .map(|at| {
+        .map(|(at, names)| {
             output::Finding::warning(
                 "rename.contract",
-                format!("`{at}` still names `{}`; edit it by hand", renamed.old),
+                format!("`{at}` still names `{names}`; edit it by hand"),
             )
             .at(project.root().join("pbps.yml"), None)
         })

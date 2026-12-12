@@ -1750,9 +1750,11 @@ fn a_contract_on_a_column_is_listed_when_the_same_batch_renames_its_table() {
         "label",
     ]);
     let table = "`consumers.report.uses` still names `app.parent`; edit it by hand";
-    let column = "`consumers.report.uses` still names `app.master.code`; edit it by hand";
+    // The spelling the entry has, which the user can find in `pbps.yml`.
+    let column = "`consumers.report.uses` still names `app.parent.code`; edit it by hand";
     assert!(said.contains(table), "{said}");
     assert!(said.contains(column), "{said}");
+    assert!(!said.contains("still names `app.master.code`"), "{said}");
     // Negative: another column of the renamed table is only the table's concern.
     assert_eq!(
         said.matches("`consumers.other.uses` still names").count(),
