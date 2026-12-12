@@ -40,6 +40,11 @@ pub(crate) fn carries(intents: &[Intent]) -> bool {
 }
 
 /// What a rename will write, decided and checked, not yet written.
+///
+/// Every way out of the command ends in one of two calls on it: [`apply_rewrite`]
+/// where identity resolved, or [`Rewrite::show_refused`] where something else
+/// refused first. So what the rewrite would have refused is never learned of a
+/// run later, and nothing is written in either case until identity is settled.
 pub(crate) struct Rewrite {
     files: Vec<Carried>,
     /// Every declaration the decision was made from, as read, in [`Carried::index`]
@@ -62,6 +67,16 @@ struct Carried {
     read: LoadedFile,
 }
 
+impl Rewrite {
+    /// Prints what the rewrite refuses, beside another refusal that came first
+    /// (an identity blocker, an identity tree it cannot plan). Nothing is written
+    /// whichever refuses, so the user learns of every step to take, `pbps fmt`
+    /// among them, in one run.
+    pub(crate) fn show_refused(&self) {
+        eprint!("{}", output::human(&self.refused));
+    }
+}
+
 /// What the user is told once the rename is recorded.
 pub(crate) struct Report {
     /// One line per rename, then one per file it changed.
@@ -70,6 +85,9 @@ pub(crate) struct Report {
     left: Vec<output::Finding>,
     /// The old names, for the sentence about SQL text.
     old_names: BTreeSet<String>,
+    /// The declarations written, set by [`apply_rewrite`]: what the user is told
+    /// of when the identity files cannot be written after them.
+    written: Vec<PathBuf>,
 }
 
 impl Report {
@@ -118,7 +136,7 @@ pub(crate) fn plan_rewrite(
 ) -> anyhow::Result<(pbps_load::Loaded, Rewrite)> {
     let dialect = crate::dialect(project)?;
     let dialect = dialect.as_ref();
-    let dir = project.schema_dir();
+    let dir = crate::declarations_dir(project).map_err(crate::load_failed)?;
     let paths = pbps_load::schema_files(&dir)
         .with_context(|| format!("cannot list `{}`", dir.display()))?;
     let staged = crate::stage_fmt_inputs(&paths).map_err(crate::load_failed)?;
@@ -213,6 +231,16 @@ pub(crate) fn plan_rewrite(
                 .insert(slot);
         }
     }
+    // A contract spells the table as it was, whatever the batch calls it now.
+    let table_renames: BTreeMap<TableName, TableName> = intents
+        .iter()
+        .filter_map(|intent| {
+            let Intent::RenameTable { from, to } = intent else {
+                return None;
+            };
+            Some((from.clone(), to.clone()))
+        })
+        .collect();
     let mut changes = Vec::new();
     let mut old_names = BTreeSet::new();
     for intent in intents {
@@ -233,7 +261,12 @@ pub(crate) fn plan_rewrite(
                 slots.join(", ")
             ));
         }
-        left.extend(contracts(project, &before.schema.tables, &renamed));
+        left.extend(contracts(
+            project,
+            &before.schema.tables,
+            &table_renames,
+            &renamed,
+        ));
         old_names.insert(renamed.leaf);
     }
 
@@ -266,6 +299,7 @@ pub(crate) fn plan_rewrite(
                 changes,
                 left,
                 old_names,
+                written: Vec::new(),
             },
         },
     ))
@@ -276,12 +310,15 @@ pub(crate) fn plan_rewrite(
 /// command (DEC-3325.3).
 pub(crate) fn apply_rewrite(rewrite: Rewrite) -> anyhow::Result<Report> {
     if !rewrite.refused.is_empty() {
-        eprint!("{}", output::human(&rewrite.refused));
+        rewrite.show_refused();
         return Err(Found::new("nothing was written").into());
     }
     let mut written = Vec::new();
     match replace(&rewrite.files, &rewrite.inputs, &mut written) {
-        Ok(()) => Ok(rewrite.report),
+        Ok(()) => Ok(Report {
+            written,
+            ..rewrite.report
+        }),
         Err((path, error)) => {
             let before = if written.is_empty() {
                 "no declaration was written".to_owned()
@@ -303,6 +340,30 @@ pub(crate) fn apply_rewrite(rewrite: Rewrite) -> anyhow::Result<Report> {
             anyhow::bail!("a declaration could not be written")
         }
     }
+}
+
+/// What the identity files' failing to be written means after the declarations
+/// were: the rename is carried in them and not recorded, and the same command
+/// finishes it, as it does when a declaration cannot be written (DEC-3325.3).
+/// With no declaration written there is nothing to add, and the error is the
+/// bare one it has always been.
+pub(crate) fn identity_failed(report: Option<&Report>, error: anyhow::Error) -> anyhow::Error {
+    let Some(report) = report.filter(|report| !report.written.is_empty()) else {
+        return error;
+    };
+    let list: Vec<String> = report.written.iter().map(|p| shown(p)).collect();
+    eprint!(
+        "{}",
+        output::human(&[output::Finding::error(
+            "rename.identity-write-failed",
+            format!(
+                "{error:#}; already written: {}; the rename is not recorded, so run the same \
+                 command again",
+                list.join(", ")
+            ),
+        )])
+    );
+    anyhow::anyhow!("the identity files could not be written")
 }
 
 fn replace(
@@ -553,6 +614,8 @@ fn remainder(
 
 /// One rename, in the words the report uses.
 struct Renamed {
+    /// The kind of name, as the contract lines say it.
+    kind: &'static str,
     old: String,
     new: String,
     /// The old name alone, as SQL text would most likely spell it.
@@ -565,6 +628,7 @@ impl Renamed {
     fn of(intent: &Intent) -> Option<Self> {
         match intent {
             Intent::RenameColumn { table, from, to } => Some(Self {
+                kind: "column",
                 old: format!("{}.{}", table.shown(), from.shown()),
                 new: to.shown().to_string(),
                 leaf: from.shown().to_string(),
@@ -572,6 +636,7 @@ impl Renamed {
                 declaration: Declaration::Table(table.clone()),
             }),
             Intent::RenameTable { from, to } => Some(Self {
+                kind: "table",
                 old: from.shown().to_string(),
                 new: to.shown().to_string(),
                 leaf: pbps_model::escape::Escaped(&from.name).to_string(),
@@ -579,6 +644,7 @@ impl Renamed {
                 declaration: Declaration::Table(to.clone()),
             }),
             Intent::RenameRole { from, to } => Some(Self {
+                kind: "role",
                 old: from.shown().to_string(),
                 new: to.shown().to_string(),
                 leaf: from.shown().to_string(),
@@ -604,6 +670,7 @@ impl Renamed {
 fn contracts(
     project: &Project,
     tables: &BTreeMap<TableName, Table>,
+    table_renames: &BTreeMap<TableName, TableName>,
     renamed: &Renamed,
 ) -> Vec<output::Finding> {
     // A partition's columns are its root's: an entry may spell either.
@@ -617,44 +684,65 @@ fn contracts(
             text.parse::<TableName>().is_ok_and(|t| t == *from)
                 || text.parse::<ColumnRef>().is_ok_and(|c| c.table == *from)
         }
-        Root::Column(column) => text
-            .parse::<ColumnRef>()
-            .is_ok_and(|c| c.name == column.name && root(&c.table) == root(&column.table)),
+        // The renamed column's table is the one the declarations have now, and an
+        // entry still spells the one the same batch renamed away from: it is an
+        // entry of the column as much as of the table, and each rename says so.
+        Root::Column(column) => text.parse::<ColumnRef>().is_ok_and(|c| {
+            let table = table_renames.get(&c.table).unwrap_or(&c.table);
+            c.name == column.name && root(table) == root(&column.table)
+        }),
         Root::Role(from) => text.strip_prefix("role ") == Some(from.raw()),
         // `Renamed::of` makes no other kind.
         Root::Type(_) | Root::Module(_) => false,
     };
-    let mut at = Vec::new();
+    // Each line names the entry as it is written in `pbps.yml`, which is what the
+    // user can find and edit: not the declaration's name, which a partition's
+    // column spelled by its root, or a column whose table the same batch renames,
+    // would not match. One line per matching entry, so every place is listed; two
+    // entries of a list with the same text are one place.
+    let named = |at: String, entries: Vec<&str>| {
+        let mut seen = BTreeSet::new();
+        entries
+            .into_iter()
+            .filter(|entry| names_old(entry) && seen.insert(*entry))
+            .map(|entry| (at.clone(), pbps_model::escape::Escaped(entry).to_string()))
+            .collect::<Vec<_>>()
+    };
+    let mut at: Vec<(String, String)> = Vec::new();
     if let Root::Role(role) = &renamed.root
         && project.config.trusted_roles.contains(role)
     {
-        at.push("trusted_roles".to_owned());
+        at.push(("trusted_roles".to_owned(), role.shown().to_string()));
     }
     for (name, consumer) in &project.config.consumers {
         for (key, entries) in [("uses", &consumer.uses), ("writes", &consumer.writes)] {
-            if entries.iter().any(|entry| names_old(entry)) {
-                at.push(format!(
-                    "consumers.{}.{key}",
-                    pbps_model::escape::Escaped(name)
-                ));
-            }
+            at.extend(named(
+                format!("consumers.{}.{key}", pbps_model::escape::Escaped(name)),
+                entries.iter().map(String::as_str).collect(),
+            ));
         }
     }
     if let Some(policies) = &project.config.policies {
         for suppression in &policies.suppress {
-            if suppression.on.as_deref().is_some_and(&names_old) {
-                at.push(format!(
+            at.extend(named(
+                format!(
                     "policies.suppress `{}`",
                     pbps_model::escape::Escaped(&suppression.rule)
-                ));
-            }
+                ),
+                suppression.on.as_deref().into_iter().collect(),
+            ));
         }
     }
     at.into_iter()
-        .map(|at| {
+        .map(|(at, names)| {
             output::Finding::warning(
                 "rename.contract",
-                format!("`{at}` still names `{}`; edit it by hand", renamed.old),
+                // Which rename it is about: a batch can rename a table and its column,
+                // and an entry of both is one line for each, told apart by this.
+                format!(
+                    "`{at}` still names `{names}` ({} `{}` is now `{}`); edit it by hand",
+                    renamed.kind, renamed.old, renamed.new
+                ),
             )
             .at(project.root().join("pbps.yml"), None)
         })
@@ -776,6 +864,7 @@ mod tests {
             changes: Vec::new(),
             left: Vec::new(),
             old_names: BTreeSet::new(),
+            written: Vec::new(),
         };
         let refused = Vec::new();
         (

@@ -1392,7 +1392,9 @@ fn a_trusted_role_that_names_the_old_role_is_listed_and_not_rewritten() {
     };
     let said = rename_role("reader, other");
     assert!(
-        said.contains("`trusted_roles` still names `reader`; edit it by hand"),
+        said.contains(
+            "`trusted_roles` still names `reader` (role `reader` is now `auditor`); edit it by hand"
+        ),
         "{said}"
     );
     // Negative: another role in the set is none of this rename's business.
@@ -1426,7 +1428,10 @@ fn a_contract_naming_a_partition_root_column_through_a_leaf_is_listed() {
     p.edit("ev.yml", "\n  ts:\n", "\n  at:\n");
     let said = p.ok(&["rename", "app.ev.ts", "at"]);
     for at in ["consumers.report.uses", "policies.suppress `naming.table`"] {
-        let line = format!("`{at}` still names `app.ev.ts`; edit it by hand");
+        // The entry as it is written, the leaf, not the root's name.
+        let line = format!(
+            "`{at}` still names `app.ev_rest.ts` (column `app.ev.ts` is now `at`); edit it by hand"
+        );
         assert!(said.contains(&line), "{said}");
     }
     // Negative: another column of the same leaf is none of this rename's business.
@@ -1510,4 +1515,394 @@ fn a_rewrite_is_the_same_whatever_files_it_changes() {
         }
     }
     p.ok(&["validate"]);
+}
+
+/// `chmod` on the identity directory and what is under it, so that no file can
+/// be created or replaced there. Gives false where the user can write anyway
+/// (a superuser), and then there is no failure to test.
+#[cfg(unix)]
+fn close_ids(p: &Project, closed: bool) -> bool {
+    use std::os::unix::fs::PermissionsExt as _;
+    fn walk(dir: &Path, out: &mut Vec<PathBuf>) {
+        out.push(dir.to_path_buf());
+        for entry in std::fs::read_dir(dir).unwrap() {
+            let path = entry.unwrap().path();
+            if path.is_dir() {
+                walk(&path, out);
+            }
+        }
+    }
+    let mut dirs = Vec::new();
+    walk(&p.dir.join(".pbps/ids"), &mut dirs);
+    // Children before parents, so a closed parent never hides a child.
+    for dir in dirs.iter().rev() {
+        let bits = if closed { 0o555 } else { 0o755 };
+        std::fs::set_permissions(dir, std::fs::Permissions::from_mode(bits)).unwrap();
+    }
+    let probe = p.dir.join(".pbps/ids/.probe");
+    let writable = std::fs::write(&probe, "").is_ok();
+    let _ = std::fs::remove_file(&probe);
+    !(closed && writable)
+}
+
+/// #3398 item 4: the declarations are written before the identity files, so an
+/// identity write that fails leaves the rename half done. The output says which
+/// files were written and that the same command finishes it, as a failure inside
+/// the declarations does.
+#[cfg(unix)]
+#[test]
+fn a_failed_identity_write_lists_the_declarations_already_written() {
+    for engine in ENGINES {
+        let p = Project::standard(engine);
+        let s = engine.schema;
+        p.edit("parent.yml", "\n  code:\n", "\n  label:\n");
+        if !close_ids(&p, true) {
+            close_ids(&p, false);
+            return;
+        }
+        let o = p.run(&["rename", &format!("{s}.parent.code"), "label"]);
+        let said = text(&o);
+        close_ids(&p, false);
+        assert_eq!(code(&o), 1, "{said}");
+        assert!(
+            said.contains("already written: ")
+                && said.contains(&native("schema/child.yml"))
+                && said.contains("the rename is not recorded, so run the same command again"),
+            "{said}"
+        );
+        // The declarations are carried; the rerun records the rename.
+        assert!(p.read("child.yml").contains("parent(label)"));
+        p.ok(&["rename", &format!("{s}.parent.code"), "label"]);
+        p.ok(&["validate"]);
+        p.ok(&["plan", "--check"]);
+    }
+}
+
+/// Item 4's negative: where no declaration was rewritten, the error is the bare
+/// one it always was.
+#[cfg(unix)]
+#[test]
+fn a_failed_identity_write_with_nothing_rewritten_prints_the_bare_error() {
+    let p = Project::standard(POSTGRES);
+    // The column is renamed in its own table only: nothing else names it.
+    p.edit("child.yml", "\n  parent_code:", "\n  owner_code:");
+    p.edit(
+        "child.yml",
+        "columns: [parent_code]",
+        "columns: [owner_code]",
+    );
+    if !close_ids(&p, true) {
+        close_ids(&p, false);
+        return;
+    }
+    let o = p.run(&["rename", "app.child.parent_code", "owner_code"]);
+    let said = text(&o);
+    close_ids(&p, false);
+    assert_eq!(code(&o), 1, "{said}");
+    assert!(!said.contains("already written"), "{said}");
+    assert!(!said.contains("the rename is not recorded"), "{said}");
+    assert!(!said.contains("no declaration was written"), "{said}");
+}
+
+/// A project whose one declaration the rename must change is not canonical, and
+/// whose batch (`code` and `id` both renamed to `x`) has an identity blocker.
+fn blocked_batch_beside_a_file_to_change() -> Project {
+    let p = Project::standard(POSTGRES);
+    p.edit("parent.yml", "\n  code:\n", "\n  x:\n");
+    p.edit(
+        "parent.yml",
+        "\n  id:\n    type: integer\n    nullable: false\n",
+        "\n",
+    );
+    p.ok(&["fmt"]);
+    let child = p.read("child.yml");
+    p.write("child.yml", &format!("# kept by hand\n{child}"));
+    p
+}
+
+const BLOCKED: [&str; 7] = [
+    "intent",
+    "--rename",
+    "app.parent.code",
+    "x",
+    "--rename",
+    "app.parent.id",
+    "x",
+];
+
+/// #3398 item 6: the refusal of the rewrite is shown beside the identity blocker,
+/// so the `fmt` step is not learned of a run later.
+#[test]
+fn a_pending_rewrite_refusal_is_shown_beside_an_identity_blocker() {
+    let p = blocked_batch_beside_a_file_to_change();
+    let before = p.snapshot();
+    let o = p.run(&BLOCKED);
+    let said = text(&o);
+    assert_eq!(code(&o), 2, "{said}");
+    assert!(said.contains("nothing says which one you meant"), "{said}");
+    assert!(said.contains("not in canonical form"), "{said}");
+    assert!(said.contains(&native("schema/child.yml")), "{said}");
+    assert_eq!(p.snapshot(), before);
+}
+
+/// The same beside an identity-tree refusal (`child.yml` and `child.yaml` map to
+/// one identity file).
+#[test]
+fn a_pending_rewrite_refusal_is_shown_beside_an_identity_tree_refusal() {
+    let p = Project::standard(POSTGRES);
+    p.write(
+        "child.yaml",
+        "table: app.other\ncolumns:\n  id: {type: integer, nullable: false}\nprimary_key: [id]\n",
+    );
+    p.ok(&["fmt"]);
+    p.edit("parent.yml", "\n  code:\n", "\n  label:\n");
+    let child = p.read("child.yml");
+    p.write("child.yml", &format!("# kept by hand\n{child}"));
+    let before = p.snapshot();
+    let o = p.run(&["rename", "app.parent.code", "label"]);
+    let said = text(&o);
+    assert_eq!(code(&o), 1, "{said}");
+    assert!(said.contains("are both declared at"), "{said}");
+    assert!(said.contains("not in canonical form"), "{said}");
+    assert_eq!(p.snapshot(), before);
+}
+
+/// Item 6's negatives: a rewrite with nothing pending beside a blocker or an
+/// identity-tree refusal prints that alone.
+#[test]
+fn a_clean_rewrite_beside_a_refusal_prints_the_refusal_alone() {
+    let p = blocked_batch_beside_a_file_to_change();
+    p.write(
+        "child.yml",
+        &p.read("child.yml").replacen("# kept by hand\n", "", 1),
+    );
+    let o = p.run(&BLOCKED);
+    let said = text(&o);
+    assert_eq!(code(&o), 2, "{said}");
+    assert!(said.contains("nothing says which one you meant"), "{said}");
+    assert!(!said.contains("canonical"), "{said}");
+
+    let p = Project::standard(POSTGRES);
+    p.write(
+        "child.yaml",
+        "table: app.other\ncolumns:\n  id: {type: integer, nullable: false}\nprimary_key: [id]\n",
+    );
+    p.ok(&["fmt"]);
+    p.edit("parent.yml", "\n  code:\n", "\n  label:\n");
+    let o = p.run(&["rename", "app.parent.code", "label"]);
+    let said = text(&o);
+    assert_eq!(code(&o), 1, "{said}");
+    assert!(said.contains("are both declared at"), "{said}");
+    assert!(!said.contains("canonical"), "{said}");
+}
+
+/// #3398 item 2: a project with no declarations directory gets the problem
+/// report `validate` and `plan` print, not a bare listing error.
+#[test]
+fn a_missing_declarations_directory_is_the_load_error_validate_prints() {
+    for engine in ENGINES {
+        let p = Project::new(engine);
+        std::fs::remove_dir_all(p.dir.join("schema")).unwrap();
+        let validate = p.run(&["validate"]);
+        let said = String::from_utf8_lossy(&validate.stderr).into_owned();
+        // The load error itself: what `validate` adds after it is its own.
+        let end = said.find("no declarations directory").expect(&said) + 25;
+        let report = said[..end].to_owned();
+        assert!(report.contains("pbps::load::io"), "{report}");
+        for args in [
+            &["rename", "a.b.c", "d"][..],
+            &["rename-table", "a.b", "a.c"],
+        ] {
+            let o = p.run(args);
+            let said = text(&o);
+            assert_eq!(code(&o), 1, "{said}");
+            assert!(said.contains(&report), "{said}");
+            assert!(!said.contains("cannot list"), "{said}");
+        }
+    }
+}
+
+/// Item 2's negative: an empty directory is a project with nothing declared, not
+/// a missing one.
+#[test]
+fn an_empty_declarations_directory_is_not_a_missing_one() {
+    let p = Project::new(POSTGRES);
+    let o = p.run(&["rename-table", "app.a", "app.b"]);
+    let said = text(&o);
+    assert!(!said.contains("no declarations directory"), "{said}");
+    assert!(!said.contains("cannot list"), "{said}");
+}
+
+/// #3398 item 5: in a batch that renames a column and its table, the column's
+/// rename names the table as it is now, and a contract still spells the old one.
+/// The entry is for the column as much as for the table, and the user who edits
+/// only what the table's line says would write a column that no longer exists.
+#[test]
+fn a_contract_on_a_column_is_listed_for_the_table_and_for_the_column_when_the_same_batch_renames_both()
+ {
+    let config = "dialect: postgres\nconsumers:\n  report:\n    uses: [app.parent.code]\n  \
+                  other:\n    uses: [app.parent.id]\n";
+    let p = Project::standard(POSTGRES);
+    std::fs::write(p.dir.join("pbps.yml"), config).unwrap();
+    p.edit("parent.yml", "table: app.parent\n", "table: app.master\n");
+    p.edit("parent.yml", "\n  code:\n", "\n  label:\n");
+    let said = p.ok(&[
+        "intent",
+        "--rename-table",
+        "app.parent",
+        "app.master",
+        "--rename",
+        "app.master.code",
+        "label",
+    ]);
+    // The entry as the file has it, listed for each rename it is an entry of, so
+    // that the user is told the column is `label` now as well as the table
+    // `app.master`: following the table's line alone writes a column that is gone.
+    let line = |who: &str, entry: &str, what: &str| {
+        format!("`consumers.{who}.uses` still names `{entry}` ({what}); edit it by hand")
+    };
+    let table = "table `app.parent` is now `app.master`";
+    let column = "column `app.master.code` is now `label`";
+    for what in [table, column] {
+        assert_eq!(
+            said.matches(&line("report", "app.parent.code", what))
+                .count(),
+            1,
+            "{said}"
+        );
+    }
+    assert!(!said.contains("`app.master.code`; edit"), "{said}");
+    // Another column of the renamed table is an entry of the table alone.
+    assert_eq!(
+        said.matches(&line("other", "app.parent.id", table)).count(),
+        1,
+        "{said}"
+    );
+    assert!(!said.contains("`app.parent.id` (column"), "{said}");
+}
+
+/// Item 5's negative: a column rename with no table rename prints one line for
+/// the entry, as it always did.
+#[test]
+fn a_contract_on_a_column_gets_one_line_when_its_table_is_not_renamed() {
+    let config = "dialect: postgres\nconsumers:\n  report:\n    uses: [app.parent.code]\n";
+    let p = Project::standard(POSTGRES);
+    std::fs::write(p.dir.join("pbps.yml"), config).unwrap();
+    p.edit("parent.yml", "\n  code:\n", "\n  label:\n");
+    let said = p.ok(&["rename", "app.parent.code", "label"]);
+    assert_eq!(said.matches("edit it by hand").count(), 1, "{said}");
+    assert!(
+        said.contains("still names `app.parent.code` (column `app.parent.code` is now `label`)"),
+        "{said}"
+    );
+}
+
+/// A list that holds several entries of the renamed name has every one listed, each
+/// by its own text and in the list's order, so no place to edit is hidden behind
+/// the first; the same text twice is one place, and an entry that is not the
+/// renamed column's is none.
+#[test]
+fn every_matching_entry_of_a_list_is_listed_by_its_own_text() {
+    let config = "dialect: postgres\nconsumers:\n  report:\n    uses: [app.ev.ts, app.ev.id, \
+                  app.ev_rest.ts]\npolicies:\n  suppress:\n    - rule: naming.table\n      on: \
+                  app.ev_rest.ts\n      reason: kept\n";
+    let p = Project::new(POSTGRES);
+    std::fs::write(p.dir.join("pbps.yml"), config).unwrap();
+    p.write(
+        "ev.yml",
+        "table: app.ev\ncolumns:\n  id: {type: integer, nullable: false}\n  \
+         ts: {type: date, nullable: false}\nprimary_key: [id, ts]\npartition_by: [ts]\n\
+         partitions:\n  ev_rest: default\n",
+    );
+    p.record();
+    // Written twice after the plan: `plan` itself flags a list with a repeated entry.
+    let config = config.replace("app.ev_rest.ts]", "app.ev_rest.ts, app.ev.ts]");
+    std::fs::write(p.dir.join("pbps.yml"), config).unwrap();
+    p.edit("ev.yml", "\n  ts:\n", "\n  at:\n");
+    let said = p.ok(&["rename", "app.ev.ts", "at"]);
+    let line = |entry: &str| {
+        format!(
+            "`consumers.report.uses` still names `{entry}` (column `app.ev.ts` is now `at`); \
+             edit it by hand"
+        )
+    };
+    let first = said.find(&line("app.ev.ts")).expect(&said);
+    let second = said.find(&line("app.ev_rest.ts")).expect(&said);
+    assert!(first < second, "{said}");
+    // Once for the text written twice, and none for another column.
+    assert_eq!(said.matches(&line("app.ev.ts")).count(), 1, "{said}");
+    assert!(!said.contains(&line("app.ev.id")), "{said}");
+    assert_eq!(
+        said.matches("`consumers.report.uses` still names").count(),
+        2,
+        "{said}"
+    );
+}
+
+/// A table rename lists a consumer's column entry of that table by its own text,
+/// beside the entry for the table.
+#[test]
+fn a_table_rename_lists_a_column_entry_of_the_table_by_its_own_text() {
+    let config = "dialect: postgres\nconsumers:\n  report:\n    uses: [app.parent, \
+                  app.parent.code, app.child]\n";
+    let p = Project::standard(POSTGRES);
+    std::fs::write(p.dir.join("pbps.yml"), config).unwrap();
+    p.edit("parent.yml", "table: app.parent\n", "table: app.master\n");
+    let said = p.ok(&["rename-table", "app.parent", "app.master"]);
+    for entry in ["app.parent", "app.parent.code"] {
+        let line = format!(
+            "`consumers.report.uses` still names `{entry}` (table `app.parent` is now \
+             `app.master`); edit it by hand"
+        );
+        assert!(said.contains(&line), "{said}");
+    }
+    assert!(!said.contains("still names `app.child`"), "{said}");
+}
+
+/// #3497: a declarations directory that cannot be looked at is not a missing one.
+/// `Path::is_dir()` said so for any metadata error; the real error (here a
+/// symlink loop, the same kind of thing as a parent the user cannot traverse) is
+/// what the user has to fix, and `validate`, `plan` and `rename` all give it.
+#[cfg(unix)]
+#[test]
+fn an_unreadable_declarations_directory_reports_its_error_not_a_missing_directory() {
+    let p = Project::new(POSTGRES);
+    let schema = p.dir.join("schema");
+    std::fs::remove_dir_all(&schema).unwrap();
+    std::os::unix::fs::symlink("schema", &schema).unwrap();
+    for args in [
+        &["validate"][..],
+        &["plan"],
+        &["rename", "a.b.c", "d"],
+        &["rename-table", "a.b", "a.c"],
+    ] {
+        let said = text(&p.run(args));
+        assert!(said.contains("pbps::load::io"), "{args:?}: {said}");
+        assert!(said.contains("symbolic links"), "{args:?}: {said}");
+        assert!(
+            !said.contains("no declarations directory"),
+            "{args:?}: {said}"
+        );
+    }
+}
+
+/// #3497's negatives: a missing `schema` and a `schema` that is a regular file are
+/// both a project with no declarations directory, as they always were.
+#[test]
+fn a_missing_or_regular_file_declarations_directory_is_still_no_declarations_directory() {
+    for regular in [false, true] {
+        let p = Project::new(POSTGRES);
+        let schema = p.dir.join("schema");
+        std::fs::remove_dir_all(&schema).unwrap();
+        if regular {
+            std::fs::write(&schema, "not a directory").unwrap();
+        }
+        for args in [&["validate"][..], &["plan"], &["rename", "a.b.c", "d"]] {
+            let said = text(&p.run(args));
+            assert!(
+                said.contains("no declarations directory"),
+                "regular={regular} {args:?}: {said}"
+            );
+        }
+    }
 }

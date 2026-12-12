@@ -3515,6 +3515,35 @@ pub(crate) fn dialect_for(name: DialectName) -> emission::SelectedDialect {
     }
 }
 
+/// The project's declarations directory, or the load error every command gives
+/// for a project that has none. One check, so a command that lists the files
+/// itself (`rename`) reports it as `validate` and `plan` do.
+///
+/// Absent, not a directory and unreadable are three different things: only the
+/// first two are "no declarations directory". `Path::is_dir` is false for a
+/// metadata error too, so a symlink loop or a parent the user cannot traverse
+/// would have been reported as a missing directory, and the user told to create
+/// what is there. Any other error is reported as it is.
+pub(crate) fn declarations_dir(project: &Project) -> Result<PathBuf, Vec<pbps_load::LoadError>> {
+    let dir = project.schema_dir();
+    let missing = || std::io::Error::new(std::io::ErrorKind::NotFound, "no declarations directory");
+    let source = match std::fs::metadata(&dir) {
+        Ok(found) if found.is_dir() => return Ok(dir),
+        Ok(_) => missing(),
+        // A component of the path that is a file cannot hold the directory either.
+        Err(error)
+            if matches!(
+                error.kind(),
+                std::io::ErrorKind::NotFound | std::io::ErrorKind::NotADirectory
+            ) =>
+        {
+            missing()
+        }
+        Err(error) => error,
+    };
+    Err(vec![pbps_load::LoadError::Io { path: dir, source }])
+}
+
 /// Loads the declarations, returning every error in one pass.
 ///
 /// Silent, because `validate` has to decide how to render these — as miette
@@ -3523,13 +3552,7 @@ pub(crate) fn dialect_for(name: DialectName) -> emission::SelectedDialect {
 pub(crate) fn load_quiet(
     project: &Project,
 ) -> Result<pbps_load::Loaded, Vec<pbps_load::LoadError>> {
-    let dir = project.schema_dir();
-    if !dir.is_dir() {
-        return Err(vec![pbps_load::LoadError::Io {
-            path: dir.clone(),
-            source: std::io::Error::new(std::io::ErrorKind::NotFound, "no declarations directory"),
-        }]);
-    }
+    let dir = declarations_dir(project)?;
     let mut loaded = pbps_load::load_schema_dir(&dir)?;
     // Both the quiet planning path and the ordinary loader compare this side.
     // The marker has no declaration spelling, so validation can ignore it.
@@ -4142,15 +4165,7 @@ pub fn validate_findings(
     dialect: &dyn Dialect,
     since: Option<&str>,
 ) -> (Vec<output::Finding>, ValidateData) {
-    let dir = project.schema_dir();
-    let inspected = if dir.is_dir() {
-        pbps_load::inspect_schema_dir(&dir)
-    } else {
-        Err(vec![pbps_load::LoadError::Io {
-            path: dir,
-            source: std::io::Error::new(std::io::ErrorKind::NotFound, "no declarations directory"),
-        }])
-    };
+    let inspected = declarations_dir(project).and_then(|dir| pbps_load::inspect_schema_dir(&dir));
     match inspected {
         Ok(mut inspected) => inspected.inspect(|loaded, conflicts| {
             validate_inspected(project, dialect, since, Ok(loaded), conflicts)
@@ -5347,11 +5362,17 @@ fn cmd_intent_with(
                 project,
                 &res.ids,
                 &loaded.declared_paths(&project.schema_dir())?,
-            )?;
+            )
+            .inspect_err(|_| {
+                if let Some(rewrite) = &rewrite {
+                    rewrite.show_refused();
+                }
+            })?;
             // Declarations first, identity last: a run that stops between the
             // two leaves the rename pending, and the same command finishes it.
             let report = rewrite.map(rename_files::apply_rewrite).transpose()?;
-            tree.apply()?;
+            tree.apply()
+                .map_err(|error| rename_files::identity_failed(report.as_ref(), error))?;
             if let Some(report) = &report {
                 report.print_changes();
             }
@@ -5363,6 +5384,9 @@ fn cmd_intent_with(
         }
         Err(blockers) => {
             eprintln!("{}", report::blockers_with_intents(&blockers, &supplied));
+            if let Some(rewrite) = &rewrite {
+                rewrite.show_refused();
+            }
             Err(Found::new("identity could not be resolved").into())
         }
     }

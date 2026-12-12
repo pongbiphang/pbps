@@ -2034,11 +2034,12 @@ rewrites SQL text: views, routine bodies, checks, defaults, filters, expression
 keys, computed and generated expressions, policy predicates. A PostgreSQL or
 SQLite trigger names its table in that text, so its `on:` is left for the user
 to change with it. `pbps.yml` entries that name the old name (a consumer's `uses` and `writes`,
-a suppression's `on`, and `trusted_roles` for a role) are listed, not edited. A type or text search rename carries nothing.
+a suppression's `on`, and `trusted_roles` for a role) are listed, not edited. Each line names the entry as it is written in `pbps.yml` and says which rename it is about ("table `app.old` is now `app.new`"), one line for each matching entry of a list and each rename, so every place to edit is listed: an entry of a column whose table the same batch renames gets a line for the table and one for the column. A type or text search rename carries nothing.
 
 A file the rename has to change must already be in canonical form (4.3):
 otherwise nothing is written, identity files included, and the refusal prints
-the `pbps fmt` command. The identity write is planned before the first declaration
+the `pbps fmt` command. The refusal is printed as well when identity cannot be resolved or its tree
+cannot be planned, which writes nothing either. The identity write is planned before the first declaration
 is written, so a refusal it can make writes nothing. Declarations are written
 first and the identity files last. A run that stops between two files is finished
 by the same command, with one exception: a stop after a moved trigger's file and
@@ -2048,7 +2049,9 @@ same command alone does not finish it: write the entry in the `object::` form, t
 run the command again (DEC-3325.3). One cut short inside a
 file's write leaves that file as it was cut, which may still parse as a smaller
 declaration: compare it with git and restore it, with your edit of the key, before
-running again (DEC-3325.3). A batch `intent` that stopped after recording some of its renames is finished by repeating it with only
+running again (DEC-3325.3). When the identity files cannot be written after the declarations were, the
+error names the declarations already written and says the rename is not recorded and the same command
+finishes it. A batch `intent` that stopped after recording some of its renames is finished by repeating it with only
 the renames not yet recorded: the recorded ones are refused as matching nothing.
 A file the walk leaves alone is never rewritten: when the renamed names would make
 one of its `depends_on` entries ambiguous, the command stops before writing
