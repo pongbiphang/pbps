@@ -17,12 +17,18 @@ DEC-3164.1). In a shared one, Cargo can read the other tree's build as fresh and
 run its binary, even when the crates differ. `proof` asks Cargo, under your
 environment, where it builds the proved worktree, and builds into
 `<target directory>/pbps-proof/<tree>` instead, with `CARGO_TARGET_DIR` set for
-its child. Where Cargo reports a build directory (1.91 and later) it sets
-`CARGO_BUILD_BUILD_DIR` to `<build directory>/pbps-proof/<tree>` as well, which
-overrides a configured `build.build-dir`, a template included. `<tree>` is the
-git tree id of the proved worktree. The proof records the canonical directories
-Cargo reports for that child, through a symlink too. This applies to whole Python
-and Cargo checks as well.
+its child and nothing else: a build directory follows the target (Cargo 1.91 and
+later). `<tree>` is the git tree id of the proved worktree. The proof records the
+canonical directories Cargo reports for that child, through a symlink too. This
+applies to whole Python and Cargo checks as well.
+
+**`proof` refuses a build directory of your own**, before any child runs: a
+`CARGO_BUILD_BUILD_DIR` in the environment (also with a Cargo before 1.91, which
+ignores it), or a `build.build-dir` in any Cargo configuration file that puts the
+build directory somewhere other than the target. Remove the setting; the message
+names it. Cargo reads a build directory as a template, so no spelling of the
+per-tree path is safe to give it, and the maintainer chose to refuse the class
+(DEC-3164.1). CI and the local gates configure none.
 
 `--rerun-unregistered` refuses a proof of which any recorded directory has no
 `pbps-proof/<its own tree>` component, so a proof from before this rule, or one
@@ -33,8 +39,6 @@ pass and a head pass of different trees that name a directory in common.
 - Your `CARGO_TARGET_DIR`, or the `target` of the worktree when unset, is the
   base, not the directory. Both proofs may be given the same one: each tree gets
   its own below it.
-- Your `CARGO_BUILD_BUILD_DIR` is part of the inputs digest, so its text must
-  match the gate's. The per-tree directories `proof` sets are not.
 - The cost is a cold build the first time a tree is proved under a base, which
   the shared sccache softens. Later proofs of the same tree under the same base
   reuse that directory and its build. The `pbps-proof/` directories stay where

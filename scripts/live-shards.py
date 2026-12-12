@@ -1344,10 +1344,9 @@ def run_with_fixtures(selected, command, assigned, source):
 def cargo_spelled(env):
     """The absolute target directory Cargo reports for ROOT, and its build directory, as spelled.
 
-    A symlink is kept as Cargo reports it (Cargo 1.100), so the spelling can be
-    handed back to Cargo, which a resolved path cannot: the build directory is a
-    template, and a brace in the link's destination reads as a variable. The build
-    directory is None for a Cargo before 1.91, which has none (#3106). Ask Cargo
+    A symlink is kept as Cargo reports it (Cargo 1.100), so the target's spelling
+    can be handed back to Cargo, which a resolved path cannot. The build directory
+    is None for a Cargo before 1.91, which has none (#3106). Ask Cargo
     rather than the environment, which covers an unset variable, a `target`
     symlink and `.cargo/config` alike.
     """
@@ -1388,52 +1387,38 @@ def cargo_directories(env):
 
 
 def per_tree_cargo_environment(env, tree):
-    """`env` with Cargo's directories moved into one named after the proved tree (#3164).
+    """`env` with Cargo's target directory moved into one named after the proved tree (#3164).
 
     #3106 compared the two proofs of a pair, which misses a directory a third run
     built another tree into: a formerly shared one kept by one proof while the
     other is recorded again elsewhere. A directory derived from the tree cannot
     have been built into by another tree, so no pair has to be compared. What the
     caller's environment and configuration say becomes the base, not the directory.
-    `CARGO_BUILD_BUILD_DIR` is what Cargo reads for `build.build-dir`; it
-    overrides a configured value, a template included, so it is set only for a
-    build directory that does not follow the target, and only from that build
-    directory's own spelling. The inputs digest is taken
-    from the caller's environment before this, so a gate's digest still matches.
+    Only `CARGO_TARGET_DIR` is set, and a build directory follows it (Cargo 1.91+).
+    A caller that configures a build directory of its own is refused: Cargo reads
+    it as a template, so no spelling of the new path is safe to hand back to it.
+    The inputs digest is taken from the caller's environment before this, so a
+    gate's digest still matches.
     """
-    # The child is told the spelling Cargo reported and only the check below uses
-    # the resolved paths: a build directory reached through a brace-free link to a
-    # braced destination is valid, and its resolved form is not (#3510).
+    # Before any child runs, and whether or not this Cargo has a build directory:
+    # one that ignores the variable is refused too, which is simpler and says so.
+    remove = "`proof` needs the build directory to follow the target; remove "
+    require("CARGO_BUILD_BUILD_DIR" not in env, remove + "CARGO_BUILD_BUILD_DIR from the environment")
     spelled_target, spelled_build = spelled = cargo_spelled(env)
     target, build = resolve_pair(spelled)
+    require(build is None or build == target,
+            f"{remove}`build.build-dir` from the Cargo configuration (it reports {spelled_build}, not {spelled_target})")
     child = dict(env, CARGO_TARGET_DIR=str(Path(spelled_target) / RERUN.PROOF_DIRECTORY / tree))
-    # Cargo reads `CARGO_TARGET_DIR` as a literal path but `CARGO_BUILD_BUILD_DIR`
-    # as a template, so exporting a target path with braces as the build directory
-    # fails. A build directory that follows the target follows the new one without
-    # it; an inherited value would keep it at the old directory (Cargo 1.100).
-    child.pop("CARGO_BUILD_BUILD_DIR", None)
-    # The one rule for this variable: it is only ever the build directory's own
-    # spelling plus the tree's suffix. A target's spelling or a resolved path may
-    # hold a brace the template parse rejects, and neither is what Cargo reported.
-    own_build = None if spelled_build is None else str(Path(spelled_build) / RERUN.PROOF_DIRECTORY / tree)
-    if build is not None and build != target:
-        child["CARGO_BUILD_BUILD_DIR"] = own_build
-    # Before any child runs: the evidence check after the build cannot undo a
+    # Also before any child runs: the evidence check after the build cannot undo a
     # build that went into another tree's directory through a symlink. Ask Cargo
     # under the child's environment, so what it will use is what is checked.
-    reported = cargo_reported(child)
-    if build is not None and build == target and reported[1] != reported[0]:
-        # Configured to the same path as the target, it does not follow the new
-        # one (Cargo 1.100), so it is set, from its own spelling and not the target's:
-        # the two are one directory, not one text, and only its own is a valid template.
-        child["CARGO_BUILD_BUILD_DIR"] = own_build
-        reported = cargo_reported(child)
-    for name, canonical in zip(("CARGO_TARGET_DIR", "CARGO_BUILD_BUILD_DIR"), reported):
+    names = (f"CARGO_TARGET_DIR {child['CARGO_TARGET_DIR']}", "the build directory")
+    for name, canonical in zip(names, cargo_reported(child)):
         if canonical is not None:
             require(Path(canonical).parts[-2:] == (RERUN.PROOF_DIRECTORY, tree),
-                    f"{name} {child.get(name, 'unset')} resolves to {canonical}, which is not "
+                    f"{name} resolves to {canonical}, which is not "
                     f"{RERUN.PROOF_DIRECTORY}/{tree}, this tree's own directory; "
-                    "remove the redirecting link and prove again")
+                    "remove the redirecting link and any `build.build-dir` and prove again")
     return child
 
 

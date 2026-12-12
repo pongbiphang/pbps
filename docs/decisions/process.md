@@ -2790,13 +2790,10 @@ refused for sharing a directory, then the head proof recorded again elsewhere,
 leaves the master proof in the formerly shared one (#3164).
 
 `proof` now sets `CARGO_TARGET_DIR` for its child to
-`<target directory Cargo reports>/pbps-proof/<tree>`, and, where Cargo reports a
-build directory (1.91 and later) that does not follow the target,
-`CARGO_BUILD_BUILD_DIR` to
-`<build directory Cargo reports>/pbps-proof/<tree>`. `<tree>` is the tree id that
-`tree_identity` has already checked to be hexadecimal, so it needs no escaping.
-The reported directories are asked of Cargo under the caller's environment, so
-an operator's `CARGO_TARGET_DIR` or `build.build-dir` becomes the base and no
+`<target directory Cargo reports>/pbps-proof/<tree>`, and nothing else. `<tree>`
+is the tree id that `tree_identity` has already checked to be hexadecimal, so it
+needs no escaping. The target is asked of Cargo under the caller's environment,
+so an operator's `CARGO_TARGET_DIR` or `target` link becomes the base and no
 longer the directory. The proof records the directories Cargo reports under the
 child's environment. `gate_rerun.py` refuses a proof of which any recorded
 directory has no `pbps-proof/<its own tree>` component pair, and says to record
@@ -2814,29 +2811,30 @@ stays, as a second line behind it.
   operator's choice to defend, not a gap in the check.
 - *Every kind that runs Cargo.* An exact test, `--cargo-check` and a whole
   Python check, which builds the workspace through `ignored_test_inventory.py`.
-- *Which variable.* Measured on Cargo 1.100: `CARGO_BUILD_BUILD_DIR` moves the
-  reported `build_directory`, and it overrides `build.build-dir` of the
-  configuration, a template included. Without a reported build directory only
-  the target directory is set. The build directory is set only when it does
-  not follow the target, because Cargo reads `CARGO_TARGET_DIR` as a literal path
-  but `CARGO_BUILD_BUILD_DIR` as a template, so a target with braces exported as
-  the build directory fails, and one that follows the target needs no variable;
-  any inherited value is removed, and `cargo metadata` under the child's
-  environment must report both directories under `pbps-proof/<tree>`.
-- *Which spelling.* One rule: a build override is only ever derived from the
-  build directory's own reported spelling, never from the target's and never
-  from a resolved path. The child is told that spelling, a symlink included
-  (measured on Cargo 1.100), plus `/pbps-proof/<tree>`, at every site that sets
-  `CARGO_BUILD_BUILD_DIR`, the fallback for a build directory configured to the
-  target's own path included; only the isolation check and the recorded
-  `cargo_directories` use the resolved path. A build directory reached through a
-  brace-free link to a path with braces is valid, and neither that path's
-  resolved form nor a braced target's text, read back as a template, would be
-  (#3510). A build directory configured with braces of its own is refused by
-  Cargo itself, on the configuration, before any child runs (measured on 1.100).
+- *Which setting is refused.* `proof` refuses, before any child runs, a caller
+  with a configured build directory: `CARGO_BUILD_BUILD_DIR` in the
+  environment, or a `cargo metadata` under the caller's environment that
+  reports a `build_directory` which, resolved, differs from its
+  `target_directory` (a `build.build-dir` in any configuration file). The
+  message says that `proof` needs the build directory to follow the target and
+  names the setting to remove. A Cargo before 1.91 reports no build directory
+  and ignores the variable, but one exported is refused all the same, which is
+  simpler and says so. A build directory configured to the target's own path
+  passes that check, does not follow the new target (measured on Cargo 1.100),
+  and is refused by the check below.
+- *Why refuse and not set it.* Cargo reads `CARGO_TARGET_DIR` as a literal path
+  but a build directory as a template, in which a brace opens a variable. Each
+  spelling handed back to it (the target's text, a resolved path, the build
+  directory's own link) failed on some input in review rounds 3 to 6 and 8, and
+  the next one would too. The maintainer chose to stop meeting spellings and
+  refuse the class (2026-12-12). CI and the local gates configure no build
+  directory, so no gate is refused. With the target the only setting, a build
+  directory follows it (Cargo 1.91+), and `cargo metadata` under the child's
+  environment must report every directory under `pbps-proof/<tree>`, which also
+  refuses a link that redirects it (the recorded `cargo_directories` use the
+  resolved path).
 - *The inputs digest.* It is taken from the caller's environment before the
-  directories are set, as `CARGO_TARGET_DIR` already was left out of it. A
-  caller's own `CARGO_BUILD_BUILD_DIR` is still an input, as DEC-3106.1 says.
+  target is set, as `CARGO_TARGET_DIR` already was left out of it.
 - *The version moves to 3.* The proof keeps its fields, but a version 2 proof
   may have been built in a directory shared by both trees, and one whose
   directory happens to match the new name would pass the path check, so only the
