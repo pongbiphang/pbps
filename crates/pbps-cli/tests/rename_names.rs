@@ -2502,3 +2502,131 @@ fn no_input_writes_no_declaration() {
         assert_eq!(p.snapshot(), before);
     }
 }
+
+/// A table whose declaration says `renamed_from:` is still recorded under the old
+/// name, and so are its columns: the recorded owner of a column is found through the
+/// declarations' pending table renames as through the batch's.
+#[test]
+fn a_column_under_a_table_with_a_pending_rename_is_found_where_it_is_recorded() {
+    for engine in ENGINES {
+        let s = engine.schema;
+        let annotated = || {
+            let p = Project::new(engine);
+            p.write(
+                "parent.yml",
+                &format!(
+                    "table: {s}.parent\ncolumns:\n  id: {{type: {}, nullable: false}}\n  code: \
+                     {{type: {}}}\nprimary_key: [id]\n",
+                    engine.int, engine.text
+                ),
+            );
+            p.record();
+            p.edit(
+                "parent.yml",
+                &format!("table: {s}.parent"),
+                &format!("table: {s}.master\nrenamed_from: {s}.parent"),
+            );
+            p
+        };
+        let p = annotated();
+        let said = p.ok(&["rename", &format!("{s}.master.code"), "label"]);
+        assert!(
+            said.contains(&format!("{s}.master.code -> label")),
+            "{said}"
+        );
+        let file = p.read("parent.yml");
+        // The column's key changed, and the table's own annotation is still pending.
+        assert!(file.contains("label:") && !file.contains("code:"), "{file}");
+        assert!(
+            file.contains(&format!("renamed_from: {s}.parent")),
+            "{file}"
+        );
+        let planned = p.ok(&["plan", "--no-input"]);
+        assert!(planned.contains("rename column code -> label"), "{planned}");
+        // Negative: a column held under neither name is still a typo, and nothing is written.
+        let p = annotated();
+        refused(
+            &p,
+            &["rename", &format!("{s}.master.nope"), "label"],
+            "likely a typo",
+        );
+    }
+}
+
+#[test]
+fn a_blank_new_name_is_refused_as_blank_for_every_kind() {
+    for engine in ENGINES {
+        let p = Project::standard(engine);
+        let s = engine.schema;
+        for blank in ["   ", "\t"] {
+            refused(
+                &p,
+                &["rename", &format!("{s}.parent.code"), blank],
+                "give the new column name alone",
+            );
+            refused(
+                &p,
+                &[
+                    "rename-table",
+                    &format!("{s}.parent"),
+                    &format!("{s}.{blank}"),
+                ],
+                "give a table name that is not blank",
+            );
+            if engine.roles {
+                refused(
+                    &p,
+                    &["rename-role", "reader", blank],
+                    "give a role name that is not blank",
+                );
+            }
+        }
+        // Negative: a role name with padding is not blank and keeps its bytes.
+        if engine.roles {
+            p.ok(&["rename-role", "reader", " rd "]);
+            assert!(
+                p.read("reader.yml").contains(" rd "),
+                "{}",
+                p.read("reader.yml")
+            );
+        }
+    }
+}
+
+/// A partitioned parent and a column of it are renamed together; a consumer that
+/// names the column through a partition is told, as one naming it through the parent.
+#[test]
+fn a_consumer_naming_a_partitions_column_is_listed_when_the_parent_is_renamed_too() {
+    let p = Project::new(POSTGRES);
+    p.write(
+        "app.ev.yml",
+        "table: app.ev\ncolumns:\n  id: {type: integer, nullable: false}\n  ts: {type: date, \
+         nullable: false}\nprimary_key: [id, ts]\npartition_by: [ts]\npartitions:\n  \
+         ev_2026_11: {from: ['2026-11-01'], to: ['2026-12-01']}\n  ev_rest: default\n",
+    );
+    p.record();
+    std::fs::write(
+        p.dir.join("pbps.yml"),
+        "dialect: postgres\nconsumers:\n  c:\n    uses: [app.ev_rest.ts, app.ev.ts, other.t.ts]\n",
+    )
+    .unwrap();
+    let said = p.ok(&[
+        "intent",
+        "--rename-table",
+        "app.ev",
+        "app.events",
+        "--rename",
+        "app.events.ts",
+        "at",
+    ]);
+    // One line per entry per rename, each as written in `pbps.yml` and naming its rename.
+    for line in [
+        "`consumers.c.uses` still names `app.ev_rest.ts` (column `app.events.ts` is now `at`)",
+        "`consumers.c.uses` still names `app.ev.ts` (column `app.events.ts` is now `at`)",
+        "`consumers.c.uses` still names `app.ev.ts` (table `app.ev` is now `app.events`)",
+    ] {
+        assert!(said.contains(line), "{line}\n{said}");
+    }
+    // Negative: an entry of an unrelated table is not listed, for either rename.
+    assert!(!said.contains("still names `other.t.ts`"), "{said}");
+}

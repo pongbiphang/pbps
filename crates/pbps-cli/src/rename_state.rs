@@ -262,9 +262,10 @@ struct Held<'a> {
     /// Each table the files declare, a partition too, with its file and whether it is one.
     tables: BTreeMap<&'a TableName, (usize, bool)>,
     roles: BTreeMap<&'a RoleName, usize>,
-    /// The table a batch renames away from, by the name it renames to: a column
-    /// intent in the batch names the new table, while the files still hold the old
-    /// one (the command's form) and the identity files always do.
+    /// The table a rename moves away from, by the name it moves to: the batch's
+    /// and the declarations' own (`renamed_from:`, still pending). A column intent
+    /// names the new table, while the identity files still hold the old one, and
+    /// the files hold it too when the command makes the rename.
     table_was: BTreeMap<&'a TableName, &'a TableName>,
 }
 
@@ -279,7 +280,12 @@ struct Looked {
 }
 
 impl<'a> Held<'a> {
-    fn new(staged: &'a [FmtInput], ids: &'a IdsFile, renamed: &'a [Option<Renamed>]) -> Self {
+    fn new(
+        staged: &'a [FmtInput],
+        ids: &'a IdsFile,
+        renamed: &'a [Option<Renamed>],
+        pending: &'a [Intent],
+    ) -> Self {
         let mut held = Self {
             staged,
             ids,
@@ -306,11 +312,18 @@ impl<'a> Held<'a> {
                 | LoadedFile::Module(_) => {}
             }
         }
-        for renamed in renamed.iter().flatten() {
-            if let Change::Table { from, to } = &renamed.change {
-                held.table_was.insert(to, from);
-            }
-        }
+        // The batch's last, so what the user just asked for wins a name both give.
+        let batch = renamed.iter().flatten().filter_map(|r| match &r.change {
+            Change::Table { from, to } => Some((to, from)),
+            Change::Role { .. } | Change::Column { .. } => None,
+        });
+        let annotated = pending.iter().filter_map(|intent| {
+            let Intent::RenameTable { from, to } = intent else {
+                return None;
+            };
+            Some((to, from))
+        });
+        held.table_was.extend(annotated.chain(batch));
         held
     }
 
@@ -328,7 +341,7 @@ impl<'a> Held<'a> {
                         old_recorded: self.ids.tables.values().any(|t| t == from),
                         new_recorded: self.ids.tables.values().any(|t| t == to),
                         same_name: from == to,
-                        new_name_ok: true,
+                        new_name_ok: !pbps_model::name::is_blank(&to.name),
                         old_is_partition: old.is_some_and(|(_, child)| child),
                     },
                     file: old.or(self.tables.get(to).copied()).map(|(index, _)| index),
@@ -343,7 +356,7 @@ impl<'a> Held<'a> {
                     old_recorded: self.ids.roles.values().any(|r| r == from),
                     new_recorded: self.ids.roles.values().any(|r| r == to),
                     same_name: from == to,
-                    new_name_ok: !to.raw().is_empty(),
+                    new_name_ok: !pbps_model::name::is_blank(to.raw()),
                     old_is_partition: false,
                 },
                 file: self.roles.get(from).or(self.roles.get(to)).copied(),
@@ -387,7 +400,8 @@ impl<'a> Held<'a> {
                         old_recorded: recorded(from),
                         new_recorded: recorded(to),
                         same_name: from == to,
-                        new_name_ok: !to.raw().is_empty() && !to.raw().contains('.'),
+                        new_name_ok: !pbps_model::name::is_blank(to.raw())
+                            && !to.raw().contains('.'),
                         old_is_partition: holder.is_some_and(|(_, child)| child),
                     },
                     file: holder.map(|(index, _)| index),
@@ -421,10 +435,11 @@ pub(crate) fn decide_all(
     staged: &[FmtInput],
     ids: &IdsFile,
     renamed: &[Option<Renamed>],
+    pending: &[Intent],
     dialect: &dyn Dialect,
     shown: impl Fn(&std::path::Path) -> String,
 ) -> Decided {
-    let held = Held::new(staged, ids, renamed);
+    let held = Held::new(staged, ids, renamed, pending);
     let mut out = Decided {
         forms: vec![Form::Resolver; renamed.len()],
         changes: Vec::new(),
@@ -495,6 +510,12 @@ pub(crate) fn apply(changes: &[(usize, Change)], files: &mut [LoadedFile], decla
                         && t.name == *from
                     {
                         t.name = to.clone();
+                        // The loader names the file's table as each partition's parent.
+                        for (_, partition) in &mut t.partitions {
+                            if let Some(of) = &mut partition.partition_of {
+                                of.parent = to.clone();
+                            }
+                        }
                         for intent in &mut t.intents {
                             if let Intent::RenameColumn { table, .. } = intent
                                 && table == from
@@ -506,6 +527,16 @@ pub(crate) fn apply(changes: &[(usize, Change)], files: &mut [LoadedFile], decla
                 }
                 if let Some(table) = declared.tables.remove(from) {
                     declared.tables.insert(to.clone(), table);
+                }
+                // As the loader makes them when the user edits the key: each partition
+                // names its parent by the key it has now, so whatever follows a
+                // partition to its root (a contract entry, a column's owner) finds it.
+                for table in declared.tables.values_mut() {
+                    if let Some(of) = &mut table.partition_of
+                        && of.parent == *from
+                    {
+                        of.parent = to.clone();
+                    }
                 }
             }
             Change::Role { from, to } => {

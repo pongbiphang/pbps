@@ -165,9 +165,10 @@ pub(crate) fn plan_rewrite(
 
     // What each rename is, from the files already read. A refusal writes nothing.
     let renamed: Vec<Option<Renamed>> = intents.iter().map(Renamed::of).collect();
-    let decided = rename_state::decide_all(&staged, ids, &renamed, dialect, |path| {
-        shown_in(project, path)
-    });
+    let decided =
+        rename_state::decide_all(&staged, ids, &renamed, &before.intents, dialect, |path| {
+            shown_in(project, path)
+        });
     if !decided.refused.is_empty() {
         return Ok((
             before,
@@ -1266,5 +1267,31 @@ mod tests {
         let carry = carry_answers(&project, &ids, &answers, &resolved, true).unwrap();
         assert!(matches!(carry, Carry::Nothing));
         assert_eq!(tree(&project), before);
+    }
+
+    /// The prompt's answer to a column under a table whose declaration says
+    /// `renamed_from:` finds the column where it is recorded, under the old table.
+    #[test]
+    fn an_answered_column_under_a_pending_table_rename_carries_its_names() {
+        let project = recorded("pending-table");
+        let file = project.schema_dir().join("parent.yml");
+        let text = std::fs::read_to_string(&file).unwrap();
+        std::fs::write(
+            &file,
+            text.replace(
+                "table: main.parent",
+                "table: main.master\nrenamed_from: main.parent",
+            )
+            .replace("  code:", "  note:"),
+        )
+        .unwrap();
+        let (ids, answers, resolved) = answered(&project, "1\n");
+        let Carry::Recorded(_) = carry_answers(&project, &ids, &answers, &resolved, true).unwrap()
+        else {
+            panic!("the answer renames a column of a table that is itself being renamed");
+        };
+        let carried = std::fs::read_to_string(&file).unwrap();
+        assert!(carried.contains("uq: [note]"), "{carried}");
+        assert!(carried.contains("renamed_from: main.parent"), "{carried}");
     }
 }
