@@ -197,6 +197,11 @@ fn foldable(change: &Change) -> Option<&TableName> {
     performed(change, None).map(|(table, _)| table)
 }
 
+/// Whether a rebuild of its table performs `change`.
+pub(crate) fn performs(change: &Change) -> bool {
+    foldable(change).is_some()
+}
+
 /// The table a change rebuilds, if it is a rebuild.
 fn rebuilt(change: &Change) -> Option<&TableName> {
     if let Change::Table(TableChange::RebuildTable { name, .. }) = change {

@@ -190,6 +190,10 @@ impl Dialect for Sqlite {
         crate::emit::need::reason(change).is_some()
     }
 
+    fn rebuild_performs(&self, change: &pbps_model::Change) -> bool {
+        crate::emit::table_rebuild::performs(change)
+    }
+
     fn rebuild_heads(&self, changes: &[pbps_model::PlannedChange]) -> Vec<Option<usize>> {
         crate::emit::table_rebuild::heads(changes)
     }

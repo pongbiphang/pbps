@@ -1,0 +1,217 @@
+//! Folding a table's changes into one table rebuild (#2950 item 8,
+//! DEC-2950.33).
+//!
+//! Where the dialect names a change it has no statement for
+//! ([`Dialect::needs_table_rebuild`]), the plan gets one
+//! `TableChange::RebuildTable` for the table, and every change of that table a
+//! rebuild performs stands behind it as its parts: listed and classed on their
+//! own, written by the rebuild. Nothing here names an engine.
+//!
+//! What a rebuild writes back that the model does not hold is read from the
+//! database and handed in ([`Hints::rebuilds`], DEC-3291.5). A table with no
+//! entry is left as the changes found it, so the engine refuses them by name:
+//! an offline plan writes no rebuild.
+
+use super::*;
+use pbps_model::{Column, DEFAULT_REBUILD_MAX_ROWS};
+
+/// Adds the head of each rebuild the changes ask for. The parts stay where they
+/// are; [`gather`] moves them behind it once the plan is sorted.
+pub(super) fn add_heads(
+    base: Side<'_>,
+    declared: Side<'_>,
+    renames: &Renames,
+    dialect: &(impl Dialect + ?Sized),
+    hints: &Hints,
+    changes: &mut Vec<Change>,
+    errs: &mut Vec<DiffError>,
+) {
+    let identity = declared.ids.index();
+    let mut wanted = BTreeMap::new();
+    for change in changes.iter() {
+        if !dialect.needs_table_rebuild(change) {
+            continue;
+        }
+        let Some(table) = change.table() else {
+            continue;
+        };
+        // A table the plan creates has no identity in the base: what is asked
+        // of it is written inside its `CREATE`.
+        if let Some(uid) = identity.table_uid(table)
+            && let Some(base_name) = base.ids.tables.get(uid)
+        {
+            wanted.insert(table.clone(), (uid.clone(), base_name.clone()));
+        }
+    }
+    for (name, (uid, base_name)) in wanted {
+        let (Some(facts), Some(stood), Some(declares)) = (
+            hints.rebuilds.get(&uid),
+            base.schema.tables.get(&base_name),
+            declared.schema.tables.get(&name),
+        ) else {
+            continue;
+        };
+        let before = match as_renamed(stood, &base_name, renames) {
+            Ok(before) => before,
+            Err(column) => {
+                errs.push(DiffError::RebuildAfterRename {
+                    table: name,
+                    column,
+                });
+                continue;
+            }
+        };
+        let before = comparable(before, dialect);
+        let mut after = comparable(declares.clone(), dialect);
+        keep_key_name(&before, &mut after);
+        changes.push(Change::Table(TableChange::RebuildTable {
+            uid,
+            name,
+            before: Box::new(before),
+            after: Box::new(after),
+            layout: Box::new(facts.layout.clone()),
+            statistics: facts.statistics,
+            max_rows: DEFAULT_REBUILD_MAX_ROWS,
+        }));
+    }
+}
+
+/// `table` as the plan's renames leave it, its columns in the order they stood
+/// in: the rebuild runs after them. `Err` names a column that is renamed onto a
+/// name another column still holds then, which the plan drops.
+fn as_renamed(
+    table: &Table,
+    base_name: &TableName,
+    renames: &Renames,
+) -> Result<Table, ColumnName> {
+    let mut renamed = renames.apply(table, base_name).into_owned();
+    // `Renames::apply` follows references; a column's own key is not one.
+    let columns = std::mem::take(&mut renamed.columns);
+    for (name, column) in columns {
+        let name = renames.column(base_name, &name);
+        if renamed.columns.insert(name.clone(), column).is_some() {
+            return Err(name);
+        }
+    }
+    Ok(renamed)
+}
+
+/// `table` as a rebuild carries it: every type in the spelling the changes use,
+/// so that the parts replayed onto the one make the other, and nothing a rebuild
+/// does not write, the declared rows and the parts' comments.
+fn comparable(mut table: Table, dialect: &(impl Dialect + ?Sized)) -> Table {
+    for Column { ty, .. } in table.columns.values_mut() {
+        if let Ok(normal) = dialect.normalize_type(ty) {
+            *ty = normal;
+        }
+    }
+    table.data = None;
+    table.part_descriptions = Default::default();
+    table
+}
+
+/// A declaration that leaves the primary key unnamed matches the name the
+/// database holds, which is why no change is planned for it: the rebuild writes
+/// that name back and does not drop it.
+fn keep_key_name(before: &Table, after: &mut Table) {
+    if let (Some(stored), Some(declared)) = (&before.primary_key, &mut after.primary_key)
+        && declared.name.is_none()
+        && declared.columns == stored.columns
+    {
+        declared.name.clone_from(&stored.name);
+    }
+}
+
+fn head(change: &Change) -> Option<(&Uid, &TableName)> {
+    if let Change::Table(TableChange::RebuildTable { uid, name, .. }) = change {
+        Some((uid, name))
+    } else {
+        None
+    }
+}
+
+/// Moves each rebuild's parts right behind its head, in the order the sort gave
+/// them, which is the order they apply in; and puts the rebuilds oldest table
+/// first, so that rebuilding leaves the order the tables were made in as it was
+/// (DEC-3291.3).
+pub(super) fn gather(
+    planned: Vec<PlannedChange>,
+    dialect: &(impl Dialect + ?Sized),
+    hints: &Hints,
+) -> Vec<PlannedChange> {
+    let rebuilt: BTreeMap<TableName, u64> = planned
+        .iter()
+        .filter_map(|p| head(&p.change))
+        .map(|(uid, name)| {
+            let age = hints.rebuilds.get(uid).map_or(u64::MAX, |facts| facts.age);
+            (name.clone(), age)
+        })
+        .collect();
+    if rebuilt.is_empty() {
+        return planned;
+    }
+    let mut at = None;
+    let mut rest = Vec::new();
+    let mut blocks: BTreeMap<(u64, TableName), (Vec<PlannedChange>, Vec<PlannedChange>)> =
+        BTreeMap::new();
+    for p in planned {
+        let table = p.change.table().and_then(|t| rebuilt.get_key_value(t));
+        let is_head = head(&p.change).is_some();
+        match table {
+            Some((name, age)) if is_head || dialect.rebuild_performs(&p.change) => {
+                let (heads, parts) = blocks.entry((*age, name.clone())).or_default();
+                if is_head {
+                    at.get_or_insert(rest.len());
+                    heads.push(p);
+                } else {
+                    parts.push(p);
+                }
+            }
+            Some(_) | None => rest.push(p),
+        }
+    }
+    let after = rest.split_off(at.unwrap_or(rest.len()));
+    for (heads, parts) in blocks.into_values() {
+        rest.extend(heads);
+        rest.extend(parts);
+    }
+    rest.extend(after);
+    rest
+}
+
+/// Refuses a plan in which a change a rebuild performs does not stand in that
+/// rebuild's block, where it would be written on its own, before the copy or
+/// after it. Asked of the finished order.
+pub(super) fn check_blocks(
+    planned: &[PlannedChange],
+    dialect: &(impl Dialect + ?Sized),
+    errs: &mut Vec<DiffError>,
+) {
+    let rebuilt: BTreeMap<&TableName, usize> = planned
+        .iter()
+        .enumerate()
+        .filter_map(|(at, p)| head(&p.change).map(|(_, name)| (name, at)))
+        .collect();
+    if rebuilt.is_empty() {
+        return;
+    }
+    let heads = dialect.rebuild_heads(planned);
+    for (at, p) in planned.iter().enumerate() {
+        let Some(table) = p.change.table() else {
+            continue;
+        };
+        if let Some(head) = rebuilt.get(table)
+            && dialect.rebuild_performs(&p.change)
+            && heads.get(at).copied().flatten() != Some(*head)
+        {
+            errs.push(DiffError::RebuildSplit {
+                table: table.clone(),
+                change: change_in_words(&p.change),
+            });
+        }
+    }
+}
+
+#[cfg(test)]
+#[path = "rebuild_fold_tests.rs"]
+mod tests;

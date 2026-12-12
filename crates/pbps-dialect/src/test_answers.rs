@@ -329,6 +329,11 @@ macro_rules! answers_of {
             $crate::Dialect::needs_table_rebuild(&$b, change)
         }
     };
+    (@one $b:expr, rebuild_performs) => {
+        fn rebuild_performs(&self, change: &$crate::__t::Change) -> bool {
+            $crate::Dialect::rebuild_performs(&$b, change)
+        }
+    };
     (@one $b:expr, rebuild_heads) => {
         fn rebuild_heads(&self, changes: &[$crate::__t::model::PlannedChange]) -> ::std::vec::Vec<::core::option::Option<usize>> {
             $crate::Dialect::rebuild_heads(&$b, changes)
@@ -521,6 +526,7 @@ mod tests {
         alters_modules_in_place,
         rebuilds_tables,
         needs_table_rebuild,
+        rebuild_performs,
         rebuild_heads,
         table_rebuild_refusal,
         has_extensions,

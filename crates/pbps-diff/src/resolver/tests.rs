@@ -5796,7 +5796,7 @@ impl pbps_dialect::Dialect for Candidates {
         declares_a_constraint, clones_to_partitions, implicit_relation_fallbacks, bare_name_rank,
         schema_bound_teardown, stale_names, ungates_a_restated_trigger, manages_roles,
         changes_numbering, refuses_dropping_last_column, alters_modules_in_place, rebuilds_tables,
-        needs_table_rebuild, rebuild_heads, table_rebuild_refusal, has_extensions,
+        needs_table_rebuild, rebuild_performs, rebuild_heads, table_rebuild_refusal, has_extensions,
         manages_row_security, puts_checks_back_unvalidated, has_cross_database_dependencies,
         names_relations_in_literals, filter_binds_expression, compares_names_exactly,
         engine_effects, expression_reads, symbolic_effects, symbolic_facts,

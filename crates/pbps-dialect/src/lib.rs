@@ -3814,6 +3814,14 @@ pub trait Dialect {
         false
     }
 
+    /// Whether a rebuild of its table performs `change`, as a part of it that
+    /// writes no statement of its own where it stands behind the rebuild. The
+    /// differ asks it to put every such change of a rebuilt table there. The
+    /// default, `false`, is every engine that rebuilds no table.
+    fn rebuild_performs(&self, _change: &Change) -> bool {
+        false
+    }
+
     /// For each change of a plan, the position of the rebuild it is a part of,
     /// when the engine rebuilds tables and that change is one it performs, which
     /// writes no statement of its own. `None`, the default, for every change of
@@ -6862,7 +6870,7 @@ mod tests {
             bare_name_rank, rebound_modules, schema_bound_teardown, stale_names,
             ungates_a_restated_trigger, manages_roles, changes_numbering,
             refuses_dropping_last_column, rebuilds_modules, alters_modules_in_place,
-            rebuilds_tables, needs_table_rebuild, rebuild_heads, table_rebuild_refusal,
+            rebuilds_tables, needs_table_rebuild, rebuild_performs, rebuild_heads, table_rebuild_refusal,
             has_extensions, manages_row_security, puts_checks_back_unvalidated,
             has_cross_database_dependencies, names_relations_in_literals, filter_binds_expression,
             compares_names_exactly, engine_effects, expression_reads, symbolic_effects,
@@ -8191,7 +8199,7 @@ impl Dialect for DescribingDialect {
         declares_a_constraint, clones_to_partitions, implicit_relation_fallbacks, bare_name_rank,
         rebound_modules, schema_bound_teardown, stale_names, ungates_a_restated_trigger,
         manages_roles, changes_numbering, refuses_dropping_last_column, rebuilds_modules,
-        alters_modules_in_place, rebuilds_tables, needs_table_rebuild, rebuild_heads,
+        alters_modules_in_place, rebuilds_tables, needs_table_rebuild, rebuild_performs, rebuild_heads,
         table_rebuild_refusal, has_extensions, manages_row_security, puts_checks_back_unvalidated,
         has_cross_database_dependencies, names_relations_in_literals, filter_binds_expression,
         compares_names_exactly, engine_effects, expression_reads, symbolic_effects, symbolic_facts,

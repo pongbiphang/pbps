@@ -377,6 +377,29 @@ pub enum DiffError {
     )]
     RebuildTable { table: TableName, why: String },
 
+    /// A rebuild runs after the plan's column renames, and writes what the
+    /// plan drops from the table inside itself (DEC-2950.33).
+    #[error(
+        "the rebuild of `{table}`: the column `{column}` is renamed to the name of a column \
+         this plan drops, and the drop is part of the rebuild, which runs after the rename. \
+         Drop that column in a plan of its own first (DEC-2950.33)",
+        table = .table.shown(),
+        column = .column.shown(),
+    )]
+    RebuildAfterRename {
+        table: TableName,
+        column: ColumnName,
+    },
+
+    /// A change a table's rebuild performs that the plan's order set apart from
+    /// it, where it would be written as a statement of its own (DEC-2950.33).
+    #[error(
+        "the {change} on `{table}` does not stand with that table's rebuild in the plan's \
+         order. Make that change in a plan of its own (DEC-2950.33)",
+        table = .table.shown(),
+    )]
+    RebuildSplit { table: TableName, change: String },
+
     #[error("the rebuild intent for {uid} has no source parent identity")]
     RebuildIdentity { uid: Uid },
 
