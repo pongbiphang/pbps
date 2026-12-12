@@ -217,6 +217,9 @@ pub fn cmd_init(root: &Path, args: &InitArgs) -> anyhow::Result<()> {
                     "cannot adopt the database because ${var} is not set.\nExport it, then run the same `pbps init --from ...` command again."
                 )
             })?;
+                // One record for every leave-out of this adoption: what a later pass answers for
+                // (the keys to a table an earlier one took out) is read from it.
+                let mut remedies = crate::adopt::Remedies::default();
                 let mut pulled = db::runtime()?.block_on(async {
                     let mut conn =
                         pbps_db::Conn::connect(db::driver_for(config.dialect), &connection).await?;
@@ -230,7 +233,7 @@ pub fn cmd_init(root: &Path, args: &InitArgs) -> anyhow::Result<()> {
                         &mut conn,
                         &mut pulled,
                         &[],
-                        &mut Default::default(),
+                        &mut remedies,
                     )
                     .await?;
                     Ok::<_, anyhow::Error>(pulled)
@@ -245,12 +248,12 @@ pub fn cmd_init(root: &Path, args: &InitArgs) -> anyhow::Result<()> {
                 crate::adopt::leave_out_unmanaged_providers(
                     &mut pulled,
                     &Default::default(),
-                    &mut Default::default(),
+                    &mut remedies,
                 );
                 crate::adopt::leave_out_what_validate_refuses(
                     &mut pulled,
                     crate::dialect_for(config.dialect).as_ref(),
-                    &mut Default::default(),
+                    &mut remedies,
                 );
                 crate::adopt::leave_out_cluster_roles_without_grants(
                     &mut pulled,

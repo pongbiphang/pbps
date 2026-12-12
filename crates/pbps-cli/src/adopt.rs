@@ -397,6 +397,9 @@ pub(crate) async fn hand_over_external_partitions(
         }
         for partition in &partitions {
             pulled.schema.tables.remove(partition);
+            // Handed over by request, so no reason is recorded (above); a key to one still
+            // names a table the declarations no longer hold.
+            remedies.gone.insert(partition.clone());
         }
         if let Some(by) = pulled
             .schema
@@ -443,7 +446,8 @@ fn note_left_out_table(
         target: LimitationTarget::Relation(name.clone()),
         detail: why.to_owned(),
     });
-    remedies.0.insert(name.clone(), remedy);
+    remedies.gone.insert(name.clone());
+    remedies.by_table.insert(name.clone(), remedy);
 }
 
 /// What lets a pull take back each table the passes left out, recorded WITH the reason at the
@@ -451,11 +455,18 @@ fn note_left_out_table(
 /// no entry was left out by a reader, which sees only the catalog and so can only say a fact
 /// about the database; it takes the database remedy.
 #[derive(Debug, Default)]
-pub(crate) struct Remedies(BTreeMap<TableName, LeftOutRemedy>);
+pub(crate) struct Remedies {
+    by_table: BTreeMap<TableName, LeftOutRemedy>,
+    /// Every table an adoption pass took out of the pull, whether or not it records a reason:
+    /// what [`leave_out_keys_to_absent_tables`] answers for. Filled where a table is left
+    /// out ([`note_left_out_table`], and the one loop that takes partitions out by request),
+    /// so a key to a table the READER did not hand over is never this pass's to judge.
+    gone: BTreeSet<TableName>,
+}
 
 impl Remedies {
     fn of(&self, name: &TableName) -> LeftOutRemedy {
-        self.0.get(name).cloned().unwrap_or_default()
+        self.by_table.get(name).cloned().unwrap_or_default()
     }
 }
 
@@ -794,6 +805,11 @@ pub(crate) fn leave_out_what_validate_refuses(
         ));
     }
 
+    // Every table is out that will be: what hangs off one is settled once, here, whichever
+    // pass took it (a pass before this function, or one above).
+    leave_out_keys_to_absent_tables(pulled, remedies);
+    let schema = &mut pulled.schema;
+
     let refused: Vec<_> = schema
         .modules
         .iter()
@@ -862,6 +878,75 @@ pub(crate) fn leave_out_what_validate_refuses(
                 name = name.shown(),
             ));
         }
+    }
+}
+
+/// Takes out of the tables that stay every foreign key to a table an adoption pass took out,
+/// and says so in the words the reader uses for the same event (#3498 round 6).
+///
+/// Only those: which tables they are is recorded where a table is taken out (`remedies.gone`),
+/// not read off the schema, so a key the reader kept to a table it never handed over is left
+/// exactly as the reader gave it. Measured: the readers keep none (PostgreSQL reads every
+/// non-system schema, and drops a key to an extension's table in its own words; SQL Server
+/// drops a key to a table outside the declarations in its own words). The record is the
+/// one a pass must make anyway to refuse a recorded identity of the table (DEC-3498.2), so a
+/// future pass that leaves a table out is covered by recording its reason. A snapshot of the
+/// names on entry would miss the passes that run before the one that holds this call.
+///
+/// The one place for it, after the last pass that takes a table out: the readers drop a key to
+/// a table they did not read themselves, but a table an adoption pass leaves out
+/// ([`leave_out_unmanaged_providers`], a refused type, a declaration `validate` refuses, a
+/// partition's tree) was read, so its keys were assembled, and `validate` accepts an undeclared
+/// target. Written, the key is one an empty database cannot be built from. What else hangs off
+/// a left-out table is settled where it is: a partition goes with its parent, a trigger and a
+/// role's grants in the passes below, an index with its table; a view's SQL text is not
+/// tracked (the model holds no edge from it to a table).
+///
+/// The limitation is recorded on the table that keeps its place, as the reader does, so a
+/// recorded key of it is not read as dropped.
+fn leave_out_keys_to_absent_tables(pulled: &mut Pulled, remedies: &Remedies) {
+    let mut left = Vec::new();
+    for (name, table) in &pulled.schema.tables {
+        for (key, foreign) in &table.foreign_keys {
+            if remedies.gone.contains(&foreign.references_table)
+                && !pulled.schema.tables.contains_key(&foreign.references_table)
+            {
+                left.push((name.clone(), key.clone()));
+            }
+        }
+    }
+    for (name, key) in left {
+        let Some(foreign) = pulled
+            .schema
+            .tables
+            .get_mut(&name)
+            .and_then(|table| table.foreign_keys.remove(&key))
+        else {
+            continue;
+        };
+        let shown = |columns: &[pbps_model::ColumnName]| {
+            columns
+                .iter()
+                .map(|column| column.shown().to_string())
+                .collect::<Vec<_>>()
+                .join(", ")
+        };
+        pbps_db::pull::record_limitation(
+            &mut pulled.warnings,
+            &mut pulled.limitations,
+            Some(LimitationTarget::Relation(name.clone())),
+            format!(
+                "foreign key `{key}` on `{table}` references the table `{target}`, which this \
+                 pull left out, so it is left out too -- read back it would be a key with \
+                 nothing to point at, and recreating this schema would fail on it. The key was \
+                 `FOREIGN KEY ({columns}) REFERENCES {target}({referenced})`.",
+                key = key.shown(),
+                table = name.shown(),
+                target = foreign.references_table.shown(),
+                columns = shown(&foreign.columns),
+                referenced = shown(&foreign.references_columns),
+            ),
+        );
     }
 }
 
@@ -2385,6 +2470,172 @@ mod tests {
             warned.contains("table `app.p_rest` was left out: it is a partition of `$user.p`"),
             "{warned}"
         );
+    }
+
+    /// What a left-out table's incoming foreign key does is one answer for every pass that
+    /// leaves a table out (#3498 round 6): the key goes, named in the reader's words, and the
+    /// limitation sits on the table that stays. Each site, by the way it takes the table out:
+    /// an unmanaged provider's type, a refused domain, a declaration `validate` refuses and a
+    /// partition tree `validate` refuses. **Negative**: a key to a table that stays is kept, and
+    /// so is one to a table no pass took out (the reader's to judge); nothing is said of either.
+    #[test]
+    fn a_foreign_key_to_a_table_an_adoption_pass_leaves_out_is_left_out_with_it() {
+        use pbps_model::{Column, ColumnType, ForeignKey, ManagedType, PartitionBy};
+        let key = |to: &str| ForeignKey {
+            columns: vec!["pid".into()],
+            references_table: to.parse().unwrap(),
+            references_columns: vec!["id".into()],
+            on_delete: Default::default(),
+            on_update: Default::default(),
+        };
+        let child = |to: &str| {
+            let mut t = table("integer", None);
+            t.columns
+                .insert("pid".into(), Column::new("integer".parse().unwrap()));
+            t.foreign_keys.insert("fk_pid".into(), key(to));
+            t
+        };
+        let site = |at: &str| -> Pulled {
+            let mut pulled = Pulled::default();
+            let mut parent = table("integer", None);
+            match at {
+                "provider" => {
+                    let citext: pbps_model::TypeRef = "ext.citext".parse().unwrap();
+                    parent.columns.insert(
+                        "c".into(),
+                        Column::new(ColumnType::reference(citext.clone())),
+                    );
+                    pulled.provided_types.insert(citext, "citext".into());
+                }
+                "type" => {
+                    pulled.schema.types.insert(
+                        "app.d_bit".parse().unwrap(),
+                        ManagedType::Domain {
+                            base: "bit(3)".parse().unwrap(),
+                            not_null: false,
+                            default: None,
+                            checks: Default::default(),
+                            collation: None,
+                        },
+                    );
+                    parent.columns.insert(
+                        "b".into(),
+                        Column::new("app.d_bit".parse::<ColumnType>().unwrap()),
+                    );
+                }
+                "declaration" => {
+                    parent = table(
+                        "smallint",
+                        Some(Identity {
+                            seed: 1,
+                            increment: 40000,
+                            options: Default::default(),
+                        }),
+                    );
+                }
+                "partition" => {
+                    parent.partition_by = Some(PartitionBy {
+                        external: false,
+                        columns: vec!["id".into()],
+                        strategy: Default::default(),
+                    });
+                    let mut part = pbps_model::Table {
+                        partition_of: Some(pbps_model::PartitionOf {
+                            parent: TableName::new("app", "p"),
+                            bound: pbps_model::PartitionBound::Default,
+                            columns: Default::default(),
+                        }),
+                        ..Default::default()
+                    };
+                    part.indexes.insert(
+                        "p_1_ix".into(),
+                        pbps_model::Index {
+                            columns: vec![pbps_model::IndexColumn {
+                                key: pbps_model::IndexKey::Column("nope".into()),
+                                descending: false,
+                                opclass: None,
+                                collation: None,
+                                opclass_parameters: Default::default(),
+                            }],
+                            include: Vec::new(),
+                            unique: false,
+                            filter: None,
+                            method: Default::default(),
+                            storage_parameters: Default::default(),
+                            filegroup: None,
+                        },
+                    );
+                    pulled
+                        .schema
+                        .tables
+                        .insert(TableName::new("app", "p_1"), part);
+                }
+                other => unreachable!("{other}"),
+            }
+            pulled
+                .schema
+                .tables
+                .insert(TableName::new("app", "p"), parent);
+            pulled
+                .schema
+                .tables
+                .insert(TableName::new("app", "keep"), table("integer", None));
+            pulled
+                .schema
+                .tables
+                .insert(TableName::new("app", "c"), child("app.p"));
+            pulled
+                .schema
+                .tables
+                .insert(TableName::new("app", "c_keep"), child("app.keep"));
+            // A key the reader kept to a table it never handed over: no pass took that table
+            // out, so the key is not this pass's to judge.
+            pulled
+                .schema
+                .tables
+                .insert(TableName::new("app", "c_far"), child("other.far"));
+            pulled
+        };
+        for at in ["provider", "type", "declaration", "partition"] {
+            let mut pulled = site(at);
+            let remedies = &mut Remedies::default();
+            leave_out_unmanaged_providers(&mut pulled, &BTreeSet::new(), remedies);
+            leave_out_what_validate_refuses(&mut pulled, pg().as_ref(), remedies);
+            let tables = &pulled.schema.tables;
+            assert!(!tables.contains_key(&TableName::new("app", "p")), "{at}");
+            assert!(
+                tables[&TableName::new("app", "c")].foreign_keys.is_empty(),
+                "{at}: the key of the child is left out with its target"
+            );
+            let warned = pulled.warnings.join("\n");
+            assert!(
+                warned.contains(
+                    "foreign key `fk_pid` on `app.c` references the table `app.p`, which this \
+                     pull left out, so it is left out too"
+                ) && warned.contains("`FOREIGN KEY (pid) REFERENCES app.p(id)`"),
+                "{at}: {warned}"
+            );
+            assert!(
+                pulled.limitations.iter().any(|l| l.target
+                    == LimitationTarget::Relation(TableName::new("app", "c"))
+                    && l.detail.contains("fk_pid")),
+                "{at}: {:?}",
+                pulled.limitations
+            );
+            // The negative: a key to a table that stays is kept, and not mentioned.
+            assert_eq!(
+                tables[&TableName::new("app", "c_keep")].foreign_keys.len(),
+                1,
+                "{at}"
+            );
+            assert!(!warned.contains("app.c_keep"), "{at}: {warned}");
+            assert_eq!(
+                tables[&TableName::new("app", "c_far")].foreign_keys.len(),
+                1,
+                "{at}"
+            );
+            assert!(!warned.contains("other.far"), "{at}: {warned}");
+        }
     }
 
     /// A partition whose own checks or indexes validation refuses takes its
