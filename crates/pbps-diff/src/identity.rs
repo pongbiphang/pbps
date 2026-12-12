@@ -215,9 +215,11 @@ pub enum LeftOutRemedy {
     /// change there lets the same pull succeed.
     #[default]
     ChangeDatabase,
-    /// The table is left out because its provider is installed but not managed: opting the
-    /// extension in, by `--extension` or a declaration, restores it with no database change.
-    ManageExtension(String),
+    /// The table is left out because the providers of its column types are installed but not
+    /// managed: opting every one of them in (distinct, in name order), by `--extension` or a
+    /// declaration, takes it back with no database change, unless another reason still leaves
+    /// it out, which the next refusal then names.
+    ManageExtensions(Vec<String>),
 }
 
 /// The half of a rename that two intents fought over.
@@ -2366,7 +2368,7 @@ mod tests {
         let opted = LeftOut {
             table_remedies: [(
                 name.clone(),
-                LeftOutRemedy::ManageExtension("citext".into()),
+                LeftOutRemedy::ManageExtensions(vec!["citext".into()]),
             )]
             .into(),
             ..left_out.clone()
@@ -2376,7 +2378,7 @@ mod tests {
             vec![Blocker::MissingTable {
                 name: name.clone(),
                 unrepresentable: "a column of a refused type".into(),
-                remedy: LeftOutRemedy::ManageExtension("citext".into()),
+                remedy: LeftOutRemedy::ManageExtensions(vec!["citext".into()]),
             }]
         );
         let gone = resolve_pulled(&declared, &ids, &Default::default(), &ctx()).unwrap_err();

@@ -2305,19 +2305,34 @@ was not this PR's alone.
   part depends on the REASON, so it is recorded with it, where the reason is recorded
   (`adopt::note_left_out_table` takes a typed `LeftOutRemedy`, kept in `adopt::Remedies` and
   carried by `LeftOut` into `Blocker::MissingTable`), and never read back out of the reason's
-  text (review of #3511, rounds 3 and 4 found the first two wordings false for a case each).
-  There are two real answers. `ChangeDatabase`: pull reads the database, not the declarations,
-  so the user removes the reported condition in the database and pulls again. Measured on
-  PostgreSQL 18: editing the declarations and `pbps intent --drop-table` leave the same pull
-  refusing, and `pbps.yml` has no ignore rule. `ManageExtension(name)`: the table is left out
-  only because its provider is installed but not managed, so `pbps pull --extension <name>`, or
-  a declared extension, restores it with no change to the database (measured: both succeed),
-  which is the command the leave-out warning above it already names. The sweep, each site
-  with its answer:
+  text (review of #3511, rounds 3, 4 and 5 found the first three wordings false for a case
+  each). The claims each sentence makes, and what makes each true:
+  - `ChangeDatabase`, "pull reads the database, not the declarations, so editing them does not
+    help: remove what is named above in the database, then run the same pull again". True for
+    every reason that reaches it: a reason is a fact about the database (a reader sees only the
+    catalog; `validate` reads the pulled schema alone; pg_partman's template exists because the
+    parent is maintained). Measured on PostgreSQL 18: editing the declarations and `pbps intent
+    --drop-table` leave the same pull refusing, `pbps.yml` has no ignore rule, and changing the
+    database lets the pull succeed. "What is named above" and not "that condition", because a
+    reason can join several conditions. "The same pull", because the blocker exists only where
+    identities are recorded and the pull then needs `--force` and its target.
+  - `ManageExtensions(names)`, "Add `--extension a --extension b` to the same pull command, or
+    declare the extension in the project: that needs no change to the database, and takes the
+    table back unless another reason still leaves it out, which the next refusal names". It does
+    not print a whole command: `pbps pull --extension x` alone is refused where identities are
+    recorded (no `--force`, no target), so the flags are added to what the user ran. The leave-out
+    warning above it ("To manage it: pbps pull --extension x") predates this decision and is
+    the right line for a first pull; it is unchanged, one warning per provider. The set holds
+    every distinct provider of the table's columns in name order (a table with two providers
+    needed both flags, and a retry with one was refused again), and a partition inherits its
+    parent's set. It does not promise success: once the providers are managed the table is read
+    again and a later pass can still leave it out (a refused type, say), whose refusal then says
+    so with its own remedy. Measured: the flag and a declared extension each take a table back
+    with no change to the database.
   | where the reason is recorded | answer |
   |---|---|
-  | `leave_out_unmanaged_providers`, a column of an unmanaged package's type | `ManageExtension` (measured) |
-  | a partition of such a table, left out with it | the parent's, inherited when recorded |
+  | `leave_out_unmanaged_providers`, a column of an unmanaged package's type | `ManageExtensions` (measured) |
+  | a partition of such a table, left out with it | the parent's, whole set inherited |
   | pg_partman's template table, in `hand_over_external_partitions` | `ChangeDatabase` (measured: `--extension pg_partman` does not restore it; ending pg_partman's maintenance of the parent does) |
   | a table with a column of a type `validate` refuses (`leave_out_refused_types`) | `ChangeDatabase` (measured, round 3) |
   | a table whose declaration `validate` refuses | `ChangeDatabase`: `validate` reads the pulled schema alone |

@@ -244,7 +244,7 @@ fn a_recorded_table_or_type_that_is_left_out_is_refused_whole_and_not_read_as_ab
         "ALTER TABLE app.t ADD COLUMN b bit(3)",
         &[
             "table `app.t` exists in the database and was left out of the pull",
-            "Pull reads the database, not the declarations, so editing them does not help: remove that condition in the database, then pull again",
+            "Pull reads the database, not the declarations, so editing them does not help: remove what is named above in the database, then run the same pull again",
         ],
     );
     // The sentence is true: with the condition gone from the database the same pull succeeds.
@@ -374,17 +374,20 @@ fn a_recorded_table_replaced_by_a_view_of_its_name_is_dropped_and_not_read_as_le
 }
 
 /// What unblocks a refused pull belongs to the REASON (DEC-3498.2). A recorded table that gains
-/// a column of an installed but unmanaged extension's type is left out for that, and the same
-/// pull is refused with the opt-in remedy, the very command the leave-out line names, and not
-/// with "change the database": declarations and identity files byte-equal; then
-/// `--extension citext` takes it back, and so does a declared extension, with no change to the
-/// database either time. **Negative**: a table left out for a fact about the database (the
-/// neighbouring test) is still told to change the database, and never to manage an extension.
+/// columns of installed but unmanaged extensions' types is left out for that, and the same pull
+/// is refused with the opt-in remedy: the flags are to be ADDED to the pull the user ran (the
+/// printed words are followed literally here: the same command, `--force` and target kept, plus
+/// the flags), never a bare command, and "change the database" is not said; declarations and
+/// identity files byte-equal. With every provider named, the retry takes the table back; so does
+/// a declaration of each; neither changes the database. With only one of two managed, the retry
+/// is refused again and names the other. **Negative**: a table left out for a fact about the
+/// database (the neighbouring test) is told to change the database, never to manage an extension.
 #[test]
 #[ignore = "needs a live PostgreSQL; set PBPS_TEST_PG_DB (see scripts/live-tests-pg.sh)"]
 fn a_recorded_table_left_out_for_an_unmanaged_extension_is_restored_by_managing_it() {
     let server = server();
-    let refused = |label: &str| {
+    // A recorded table with a column of each extension's type, then refused.
+    let refused = |label: &str, columns: &str, flags: &str| {
         let own = OwnDatabase::new(&server, label);
         let connection = own.connection().to_owned();
         on_server(
@@ -394,31 +397,37 @@ fn a_recorded_table_left_out_for_an_unmanaged_extension_is_restored_by_managing_
         let d = managed(label, &connection);
         on_server(
             &connection,
-            "CREATE EXTENSION citext SCHEMA public; ALTER TABLE app.t ADD c public.citext",
+            &format!(
+                "CREATE EXTENSION citext SCHEMA public; CREATE EXTENSION hstore SCHEMA public; \
+                 ALTER TABLE app.t {columns}"
+            ),
         );
         let before = snapshot(&d);
         let out = d.run(&["pull", "--force", "--db", &connection]);
         let text = said(&out);
         assert_eq!(code(&out), 1, "{label}: {text}");
         assert!(
-            text.contains("table `app.t` was left out: column `c` is of the type `public.citext`")
-                && text.contains("pbps pull --extension citext"),
-            "{label}: {text}"
-        );
-        assert!(
             text.contains("table `app.t` exists in the database and was left out of the pull")
-                && text.contains("Manage the extension and pull again, with no change to the database: pbps pull --extension citext"),
+                && text.contains(&format!("Add {flags} to the same pull command")),
             "{label}: {text}"
         );
         assert!(
-            !text.contains("remove that condition in the database"),
+            !text.contains("pbps pull --extension citext --extension"),
+            "no bare command: {text}"
+        );
+        assert!(
+            !text.contains("remove what is named above in the database"),
             "{text}"
         );
         assert_eq!(snapshot(&d), before, "nothing is published: {text}");
         (own, d, connection)
     };
-    // The flag.
-    let (_own, d, connection) = refused("pull-type3498-ext-flag");
+    // One provider: the same command plus the flag.
+    let (_own, d, connection) = refused(
+        "pull-type3498-ext-flag",
+        "ADD c public.citext",
+        "--extension citext",
+    );
     let out = d.run(&[
         "pull",
         "--force",
@@ -429,12 +438,47 @@ fn a_recorded_table_left_out_for_an_unmanaged_extension_is_restored_by_managing_
     ]);
     assert_eq!(code(&out), 0, "{}", said(&out));
     // A declared extension, no flag.
-    let (_own, d, connection) = refused("pull-type3498-ext-declared");
+    let (_own, d, connection) = refused(
+        "pull-type3498-ext-declared",
+        "ADD c public.citext",
+        "--extension citext",
+    );
     std::fs::write(
         d.dir.join("schema").join("citext.yml"),
         "extension: citext\nschema: public\nversion: '1.4'\n",
     )
     .unwrap();
     let out = d.run(&["pull", "--force", "--db", &connection]);
+    assert_eq!(code(&out), 0, "{}", said(&out));
+    // Two providers: all flags are said together; one alone is refused again and names the other.
+    let (_own, d, connection) = refused(
+        "pull-type3498-ext-two",
+        "ADD c public.citext, ADD h public.hstore",
+        "--extension citext --extension hstore",
+    );
+    let out = d.run(&[
+        "pull",
+        "--force",
+        "--extension",
+        "citext",
+        "--db",
+        &connection,
+    ]);
+    let text = said(&out);
+    assert_eq!(code(&out), 1, "{text}");
+    assert!(
+        text.contains("Add --extension hstore to the same pull command"),
+        "{text}"
+    );
+    let out = d.run(&[
+        "pull",
+        "--force",
+        "--extension",
+        "citext",
+        "--extension",
+        "hstore",
+        "--db",
+        &connection,
+    ]);
     assert_eq!(code(&out), 0, "{}", said(&out));
 }

@@ -128,45 +128,61 @@ pub(crate) fn leave_out_unmanaged_providers(
     managed: &BTreeSet<pbps_model::ObjectLocalName>,
     remedies: &mut Remedies,
 ) {
-    let mut left: Vec<(pbps_model::TableName, String, String, String)> = Vec::new();
+    // Per table, each distinct provider with the first column that needs it: the retry has to
+    // manage every one of them, so all are collected, not the first found.
+    let mut left: Vec<(TableName, Vec<(String, String, String)>)> = Vec::new();
     for (name, table) in &pulled.schema.tables {
+        let mut found: Vec<(String, String, String)> = Vec::new();
         for (column, spec) in &table.columns {
             if let Some(reference) = spec.ty.type_ref()
                 && let Some(extension) = pulled.provided_types.get(reference)
                 && !managed.contains(extension)
+                && !found.iter().any(|(_, _, held)| held == extension.raw())
             {
-                left.push((
-                    name.clone(),
+                found.push((
                     column.shown().to_string(),
                     reference.shown().to_string(),
                     extension.raw().to_owned(),
                 ));
-                break;
             }
+        }
+        if !found.is_empty() {
+            left.push((name.clone(), found));
         }
     }
     leave_out_unmanaged_classes(pulled, managed);
-    for (name, column, ty, extension) in left {
+    for (name, found) in left {
         pulled.schema.tables.remove(&name);
+        let mut extensions: Vec<String> = found.iter().map(|(_, _, e)| e.clone()).collect();
+        extensions.sort();
         note_left_out_table(
             &mut pulled.limitations,
             remedies,
             &name,
-            &format!(
-                "column `{column}` is of the type `{ty}`, which an unmanaged extension provides"
-            ),
-            // Opting the provider in restores it, with no change to the database.
-            LeftOutRemedy::ManageExtension(extension.clone()),
+            &found
+                .iter()
+                .map(|(column, ty, _)| {
+                    format!(
+                        "column `{column}` is of the type `{ty}`, which an unmanaged extension \
+                         provides"
+                    )
+                })
+                .collect::<Vec<_>>()
+                .join("; "),
+            // Opting the providers in takes it back, with no change to the database.
+            LeftOutRemedy::ManageExtensions(extensions),
         );
-        let argument = crate::report::shell_arg(&extension)
-            .unwrap_or_else(|| crate::report::placeholder("extension name"));
-        pulled.warnings.push(format!(
-            "table `{table}` was left out: column `{column}` is of the type `{ty}`, which the \
-             extension `{extension}` provides and this project does not manage. To manage it: \
-             pbps pull --extension {argument}",
-            table = name.shown(),
-            extension = pbps_model::escape::Escaped(&extension),
-        ));
+        for (column, ty, extension) in found {
+            let argument = crate::report::shell_arg(&extension)
+                .unwrap_or_else(|| crate::report::placeholder("extension name"));
+            pulled.warnings.push(format!(
+                "table `{table}` was left out: column `{column}` is of the type `{ty}`, which \
+                 the extension `{extension}` provides and this project does not manage. To \
+                 manage it: pbps pull --extension {argument}",
+                table = name.shown(),
+                extension = pbps_model::escape::Escaped(&extension),
+            ));
+        }
     }
 }
 
@@ -2217,10 +2233,14 @@ mod tests {
         let citext: TypeRef = "ext.citext".parse().unwrap();
         let mut pulled = Pulled::default();
         let mut parent = table("integer", None);
-        parent.columns.insert(
-            "c".into(),
-            Column::new(ColumnType::reference(citext.clone())),
-        );
+        // Two providers, and a second column of the first: each provider once, in name order.
+        let hstore: TypeRef = "ext.hstore".parse().unwrap();
+        for (column, ty) in [("c", &citext), ("d", &hstore), ("e", &citext)] {
+            parent.columns.insert(
+                column.into(),
+                Column::new(ColumnType::reference(ty.clone())),
+            );
+        }
         parent.partition_by = Some(pbps_model::PartitionBy {
             external: false,
             columns: vec!["id".into()],
@@ -2246,6 +2266,7 @@ mod tests {
             .tables
             .insert(TableName::new("$user", "mine"), table("integer", None));
         pulled.provided_types.insert(citext, "citext".into());
+        pulled.provided_types.insert(hstore, "hstore".into());
         // A reader's own limitation on a table it left out of the schema.
         pulled.limitations.push(Limitation {
             target: LimitationTarget::Relation(TableName::new("app", "inherits")),
@@ -2272,8 +2293,13 @@ mod tests {
                 .cloned()
                 .unwrap_or_else(|| panic!("`{name}` is not left out: {:?}", left_out.tables))
         };
-        let opt_in = LeftOutRemedy::ManageExtension("citext".into());
+        let opt_in = LeftOutRemedy::ManageExtensions(vec!["citext".into(), "hstore".into()]);
         assert_eq!(remedy("app.uses"), opt_in);
+        // One warning per provider, each naming its own flag; the reason lists both columns.
+        let warned = pulled.warnings.join("\n");
+        assert!(warned.contains("column `c`") && warned.contains("pbps pull --extension citext"));
+        assert!(warned.contains("column `d`") && warned.contains("pbps pull --extension hstore"));
+        assert!(!warned.contains("column `e`"), "{warned}");
         assert_eq!(
             remedy("app.uses_rest"),
             opt_in,
