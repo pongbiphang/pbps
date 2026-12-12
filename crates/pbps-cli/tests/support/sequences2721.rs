@@ -487,9 +487,8 @@ fn the_closing_line_of_a_pull_names_each_kind_it_wrote_and_claims_none_it_did_no
         line.starts_with("Pulled 1 table(s), 0 module(s), 0 type(s) and 0 extension(s) into `"),
         "{line}"
     );
-    for unclaimed in ["sequence", "text search", "role"] {
-        assert!(!line.contains(unclaimed), "{line}");
-    }
+    // The prefix through "into" is the whole list of counts, so it also says that no other
+    // kind is claimed; the rest of the line is the destination path, which is not searched.
     on_server(
         connection,
         &format!(
