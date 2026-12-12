@@ -366,6 +366,57 @@ fn order_name_handovers<S: Clone>(
 impl PlanSession for Sqlite {
     type State = PlanState;
 
+    /// Beside the facts every engine reads, what each table this plan may
+    /// rebuild holds that the model does not (#2950, DEC-2950.33). Read before
+    /// the differ, so it is asked of every table that differs: the differ plans
+    /// a rebuild only where a change needs one, and refuses nothing here. A
+    /// table the database does not hold gets no entry; one that cannot be read
+    /// fails the plan.
+    async fn type_rebuild_hints(
+        &self,
+        conn: &mut Conn,
+        base: &Schema,
+        declared: &Schema,
+        recorded_ids: &IdsFile,
+        resolved_ids: &IdsFile,
+        hints: &mut pbps_model::Hints,
+    ) -> anyhow::Result<()> {
+        defaults::rebuild_hints(self.name(), base, declared)?;
+        features::type_rebuilds::read_type_hints(self, conn, base, recorded_ids, hints).await?;
+        let differing: Vec<_> = recorded_ids
+            .tables
+            .iter()
+            .filter_map(|(uid, from)| {
+                let to = resolved_ids.tables.get(uid)?;
+                (base.tables.get(from)? != declared.tables.get(to)?).then_some((uid, from, to))
+            })
+            .collect();
+        if differing.is_empty() {
+            return Ok(());
+        }
+        let asked: Vec<(&str, &str)> = differing
+            .iter()
+            .map(|(_, from, to)| (from.name.as_str(), to.name.as_str()))
+            .collect();
+        // One transaction of its own: the planning one opens after the differ.
+        conn.begin(&pbps_sqlite::READ).await?;
+        let read = sqlite_conn(conn).and_then(|c| pbps_sqlite::rebuild::baselines(c, &asked));
+        let ended = conn.rollback(&pbps_sqlite::READ).await;
+        let read = read?;
+        ended?;
+        for ((uid, _, _), found) in differing.into_iter().zip(read) {
+            if let Some(found) = found {
+                let facts = pbps_model::RebuildFacts {
+                    layout: found.layout,
+                    statistics: found.statistics,
+                    age: found.age,
+                };
+                hints.rebuilds.insert(uid.clone(), facts);
+            }
+        }
+        Ok(())
+    }
+
     /// Asks the SQLite answer of [`features::value_spellings`], which refuses
     /// declared rows and partitions by table and otherwise answers empty.
     async fn misspelt(
@@ -5021,5 +5072,109 @@ mod tests {
         assert_eq!(kept, BTreeSet::from([&id("main.w")]));
         // Negative: the module the plan writes is not among them.
         assert!(!kept.contains(&id("main.v")));
+    }
+
+    /// A file of three tables, `a` (with statistics), `b` and `c`, made in that
+    /// order, read back with the identities of each table.
+    fn three_tables() -> (TempDb, Conn, Schema, IdsFile) {
+        let (tmp, mut conn) = TempDb::create();
+        for statement in [
+            "CREATE TABLE a (x integer, y text)",
+            "CREATE INDEX ai ON a (y)",
+            "INSERT INTO a VALUES (1, 't')",
+            "CREATE TABLE b (z integer)",
+            "CREATE TABLE c (w integer)",
+            "ANALYZE",
+        ] {
+            now(conn.execute(statement)).expect(statement);
+        }
+        let read = pbps_sqlite::catalog::introspect(sqlite_conn(&mut conn).expect("SQLite"))
+            .expect("read")
+            .schema;
+        let mut ids = IdsFile::default();
+        for (name, _) in &read.tables {
+            ids.tables.insert(table_uid(&name.name), name.clone());
+        }
+        (tmp, conn, read, ids)
+    }
+
+    fn table_uid(name: &str) -> pbps_model::Uid {
+        pbps_model::Uid::derived(pbps_model::UidKind::Table, name, 0)
+    }
+
+    fn rebuild_facts(
+        conn: &mut Conn,
+        base: &Schema,
+        declared: &Schema,
+        ids: &IdsFile,
+    ) -> anyhow::Result<pbps_model::Hints> {
+        let mut hints = pbps_model::Hints::default();
+        now(Sqlite::default().type_rebuild_hints(conn, base, declared, ids, ids, &mut hints))?;
+        Ok(hints)
+    }
+
+    /// Every table that differs is read, with its statistics and its place
+    /// among the tables; one that stands as it was is not, and a table the
+    /// database does not hold has no facts rather than empty ones.
+    #[test]
+    fn the_facts_of_the_tables_that_differ_are_read_before_the_differ() {
+        let (_tmp, mut conn, base, ids) = three_tables();
+        let mut declared = base.clone();
+        for table in ["a", "c"] {
+            declared
+                .tables
+                .get_mut(&TableName::new("main", table))
+                .expect("held")
+                .columns
+                .values_mut()
+                .next()
+                .expect("a column")
+                .ty = "text".parse().expect("type");
+        }
+        let hints = rebuild_facts(&mut conn, &base, &declared, &ids).expect("reads");
+        assert_eq!(
+            hints
+                .rebuilds
+                .keys()
+                .collect::<std::collections::BTreeSet<_>>(),
+            [&table_uid("a"), &table_uid("c")].into()
+        );
+        let (a, c) = (
+            &hints.rebuilds[&table_uid("a")],
+            &hints.rebuilds[&table_uid("c")],
+        );
+        assert!(a.statistics && !c.statistics, "ANALYZE saw the rows of a");
+        assert!(a.age < c.age, "a was made before c");
+        // The read leaves no transaction open for the planning one to meet.
+        now(conn.execute("BEGIN")).expect("opens");
+        now(conn.execute("ROLLBACK")).expect("closes");
+
+        let none = rebuild_facts(&mut conn, &base, &base, &ids).expect("reads");
+        assert!(none.rebuilds.is_empty());
+        now(conn.execute("DROP TABLE c")).expect("drop");
+        let hints = rebuild_facts(&mut conn, &base, &declared, &ids).expect("reads");
+        assert_eq!(hints.rebuilds.keys().collect::<Vec<_>>(), [&table_uid("a")]);
+    }
+
+    /// A database that cannot be read fails the plan; it is not a database
+    /// without the table.
+    #[test]
+    fn a_catalog_that_cannot_be_read_fails_the_rebuild_facts() {
+        let (tmp, mut conn, base, ids) = three_tables();
+        let mut declared = base.clone();
+        declared.tables.remove(&TableName::new("main", "b"));
+        declared
+            .tables
+            .get_mut(&TableName::new("main", "a"))
+            .expect("a")
+            .columns
+            .shift_remove("y");
+        // Fail the read at once instead of waiting out the lock.
+        now(conn.execute("PRAGMA busy_timeout = 0")).expect("busy_timeout=0");
+        let locker =
+            pbps_db::sqlite::Connection::open(tmp.path(), pbps_db::sqlite::OpenMode::ExistingOnly)
+                .expect("second connection");
+        locker.execute("BEGIN EXCLUSIVE", &[]).expect("lock file");
+        rebuild_facts(&mut conn, &base, &declared, &ids).expect_err("locked");
     }
 }
