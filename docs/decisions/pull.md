@@ -2280,12 +2280,25 @@ was not this PR's alone.
 - **One path.** Every place that leaves a table out records why as a
   `LimitationTarget::Relation` limitation (`adopt::note_left_out_table`), and a type
   left out as a `LimitationTarget::Type` one, with each transitively omitted domain.
-  `main.rs` collects the ones whose name has a recorded identity into
+  `adopt::left_out_of_recorded` collects the ones whose name has a recorded identity into
   `pbps_diff::LeftOut`, and `resolve_pulled` returns `MissingType` or `MissingTable`
   for a recorded name that is absent from the pulled schema and has a reason, before
   anything is published (the same bail as an unrepresentable type, DEC-1635.2). A
   table with no reason is gone and goes the `DropTableNeedsReason` way, unchanged; a
   fresh adoption has no identity to retire and still skips and names the object.
+- **A view of the table's name is not the table (review of #3511, round 2).** Relations
+  share one namespace, so a `Relation` limitation speaks of a left-out TABLE exactly
+  when no module of that name is known to the pull: held (`schema.modules`, as a
+  `Named` module) or unmanaged (`unmanaged_modules`); `adopt::left_out_of_recorded` asks
+  that of sets built once. A recorded table dropped and replaced by a view is then a drop to
+  be decided, not a table that was left out. This is exact because of how each engine
+  reads: PostgreSQL mirrors every module limitation in `unmanaged_modules` (`catalog.rs`,
+  `note_module`) except a view it holds that has a column default (`introspect.rs`, the
+  held view), which the held side of the rule covers; SQLite's `unmanaged()` pushes both,
+  and a held view carries no limitation; SQL Server emits `SharedModule` for its modules
+  and never `Relation`, so a `Relation` limitation there is a table's, and its single
+  object namespace means the table and a module cannot both hold the name. A routine or
+  trigger is in no relation namespace and hides nothing.
 - **The words.** The blocker says the object exists in the database and was left out
   because of the reason, that its identity remains recorded so pull will not publish
   its absence, and that the user can declare it in a form pbps takes or change the
@@ -2306,10 +2319,12 @@ was not this PR's alone.
 - **Pinned by** the unit `a_recorded_table_left_out_is_hidden_and_one_that_is_gone_is_dropped`,
   `a_left_out_table_is_said_to_exist_and_is_not_offered_a_drop` and, for the chain
   ordered child-before-parent and the limitations,
-  `a_refused_type_is_left_out_with_what_needs_it_and_the_rest_stays` and
+  `a_relation_limitation_is_a_tables_only_where_no_module_has_the_name`, `a_refused_type_is_left_out_with_what_needs_it_and_the_rest_stays` and
   `a_long_domain_chain_over_a_refused_type_is_left_out_whole_in_any_order`; and the live
   `a_recorded_partition_handed_to_an_external_manager_still_asks_for_its_drop_reason`
-  (the exception's negative) and the live
+  (the exception's negative), the live
+  `a_recorded_table_replaced_by_a_view_of_its_name_is_dropped_and_not_read_as_left_out`
+  (a materialized view, and a held view with a column default) and the live
   `a_recorded_table_or_type_that_is_left_out_is_refused_whole_and_not_read_as_absent`
   (the three causes, declarations and identity files byte-equal, the fresh adoption
   that skips, the table that really disappeared).

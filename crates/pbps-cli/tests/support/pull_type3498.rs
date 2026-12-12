@@ -322,3 +322,46 @@ fn a_recorded_partition_handed_to_an_external_manager_still_asks_for_its_drop_re
         "{text}"
     );
 }
+
+/// Relations share one namespace, so a recorded table that is dropped and replaced by a view of
+/// its name is GONE, not left out: the limitation the view carries is not the table's
+/// (DEC-3498.2). Two views: a materialized view with an index the model does not hold (not held at all:
+/// an unmanaged module) and a plain view with a column default (held, with a limitation of its
+/// own). Each goes the drop way and asks for the reason. (The negative, a table that exists and is
+/// left out being refused as hidden, is the neighbouring test above.)
+#[test]
+#[ignore = "needs a live PostgreSQL; set PBPS_TEST_PG_DB (see scripts/live-tests-pg.sh)"]
+fn a_recorded_table_replaced_by_a_view_of_its_name_is_dropped_and_not_read_as_left_out() {
+    let server = server();
+    let replaced = |label: &str, replacement: &str| {
+        let own = OwnDatabase::new(&server, label);
+        let connection = own.connection();
+        on_server(
+            connection,
+            "CREATE SCHEMA app; CREATE TABLE app.t (id integer PRIMARY KEY, n integer)",
+        );
+        let d = managed(label, connection);
+        on_server(connection, &format!("DROP TABLE app.t; {replacement}"));
+        let out = d.run(&["pull", "--force", "--db", connection]);
+        let text = said(&out);
+        assert_eq!(code(&out), 2, "{label}: {text}");
+        assert!(
+            text.contains(
+                "table app.t disappeared from the declarations, but a drop must record why"
+            ),
+            "{label}: {text}"
+        );
+        assert!(
+            !text.contains("exists in the database and was left out"),
+            "{label}: {text}"
+        );
+    };
+    replaced(
+        "pull-type3498-matview",
+        "CREATE MATERIALIZED VIEW app.t AS SELECT 1 AS id",
+    );
+    replaced(
+        "pull-type3498-view-default",
+        "CREATE VIEW app.t AS SELECT 1 AS id; ALTER VIEW app.t ALTER COLUMN id SET DEFAULT 7",
+    );
+}
