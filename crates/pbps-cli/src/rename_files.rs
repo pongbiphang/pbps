@@ -215,27 +215,6 @@ pub(crate) fn plan_rewrite(
     // files and in the declared schema the walk asks, and the walk and the writer
     // then see what they see when the user edited the key (DEC-3325.6).
     rename_state::apply(&decided.changes, &mut walked, &mut before.schema);
-    // Asked once, of the declared schema as the whole batch leaves it, before the walk
-    // and before anything is written: a name `validate` refuses then (a table on a
-    // name a view, index, sequence or constraint holds, a name the batch's own
-    // derived names meet, two renames that meet each other) is refused with
-    // `validate`'s own sentences. Nothing is compared with the schema before: a
-    // project that already holds such a collision is one no plan can be made of, so
-    // the lead sentence is true whichever the case.
-    let mut said: Vec<String> = Vec::new();
-    for problem in pbps_dialect::name_collisions(&before.schema, dialect, &Default::default()) {
-        if !said.contains(&problem) {
-            said.push(problem);
-        }
-    }
-    if !said.is_empty() {
-        let message = format!(
-            "With this rename the declarations hold a name `validate` refuses:\n  {}",
-            said.join("\n  ")
-        );
-        let refused = vec![output::Finding::error("rename.new-exists", message)];
-        return Ok((before, Rewrite::halted(refused, false)));
-    }
     let mut rule = Dangling::new(&before.schema, intents);
     let trigger_text = dialect.trigger_table_is_in_text();
     let (moved, holders) = walk(&mut walked, !trigger_text, &mut rule);
@@ -385,6 +364,33 @@ pub(crate) fn plan_rewrite(
         )?
     };
 
+    // Asked once, of the project the bytes about to be written read back as, and of no
+    // other schema: the keys changed and the references the walk carried are both in it
+    // (a carried reference can itself make a collision), and what is asked is what
+    // `validate` will say of the result. A name `validate` refuses there (a table on a
+    // name a view, index, sequence or constraint holds, a name the batch's own derived
+    // names meet, two renames that meet each other) refuses the rename whole with
+    // `validate`'s own sentences. Nothing is compared with the project before: one that
+    // already holds such a collision is one no plan can be made of, so the lead sentence
+    // is true whichever the case. Not asked while another refusal is pending, whose
+    // files were not read back.
+    if refused.is_empty() {
+        let mut said: Vec<String> = Vec::new();
+        for problem in pbps_dialect::name_collisions(&after.schema, dialect, &Default::default()) {
+            if !said.contains(&problem) {
+                said.push(problem);
+            }
+        }
+        if !said.is_empty() {
+            let message = format!(
+                "With this rename the declarations hold a name `validate` refuses:\n  {}",
+                said.join("\n  ")
+            );
+            let refused = vec![output::Finding::error("rename.new-exists", message)];
+            return Ok((after, Rewrite::halted(refused, false)));
+        }
+    }
+
     Ok((
         after,
         Rewrite {
@@ -451,7 +457,14 @@ pub(crate) fn record_uncarried(
     resolved: &IdsFile,
     quiet: bool,
 ) -> anyhow::Result<bool> {
-    if crate::load(project, crate::dialect(project)?.as_ref())? != *asked_from {
+    let now = output::or_unanswerable_beside(
+        "plan",
+        quiet,
+        "rename.unstageable",
+        crate::dialect(project).and_then(|dialect| crate::load(project, dialect.as_ref())),
+        Vec::new(),
+    )?;
+    if now != *asked_from {
         return Ok(false);
     }
     output::or_unanswerable(
@@ -500,7 +513,16 @@ pub(crate) fn carry_answers(
     if !carries(answered) {
         return Ok(Carry::Nothing);
     }
-    let (after, rewrite) = plan_rewrite(project, ids, answered, Some(asked_from))?;
+    // Nothing is written yet, so under `--format json` a failure staging the answer (the
+    // rename makes a short reference ambiguous, a file changed under the read) is the
+    // plan's structured failure, not prose beside an empty stdout.
+    let (after, rewrite) = output::or_unanswerable_beside(
+        "plan",
+        quiet,
+        "rename.unstageable",
+        plan_rewrite(project, ids, answered, Some(asked_from)),
+        Vec::new(),
+    )?;
     if rewrite.is_stale() {
         return Ok(Carry::Stale);
     }

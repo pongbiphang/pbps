@@ -1594,7 +1594,6 @@ fn run() -> anyhow::Result<()> {
                     // read-only.
                     may_prompt: !cli.no_input && !check,
                     format,
-                    carried: Vec::new(),
                 },
             )
         }
@@ -3700,11 +3699,13 @@ fn load(project: &Project, dialect: &dyn Dialect) -> anyhow::Result<pbps_load::L
 }
 
 fn load_failed(errs: Vec<pbps_load::LoadError>) -> anyhow::Error {
-    let count = errs.len();
+    let findings = errs.iter().map(load_finding).collect();
     for e in errs {
         print_load_error(e);
     }
-    anyhow::anyhow!("the declarations have {count} problem(s)")
+    // The typed findings ride on the error, so a JSON report of it names each file and
+    // reason as `plan`'s own load does (`output::failure_findings`).
+    anyhow::Error::new(output::LoadProblems(findings))
 }
 
 /// [`load`] over declarations the caller has parsed, which may not be on disk yet.
@@ -4015,7 +4016,7 @@ fn declaration_problems_with_sources(
     // history table (#1176), an index, a key, a sequence or a generated name
     // (issue #176), and on SQL Server a constraint (issue #496). One list, so a
     // command that must not hand a table such a name asks exactly this.
-    for problem in pbps_dialect::name_collisions(schema, dialect, conflicts) {
+    for problem in pbps_dialect::name_problems(schema, dialect, conflicts, true) {
         out.push(("schema.name-collision", problem));
     }
     // And a foreign key to a history, which has no key to reference (#1513).
@@ -5445,7 +5446,7 @@ fn resolve_with_intent(
                     )? {
                         rename_files::Carry::Stale => {
                             say_answers_are_stale(quiet);
-                            return Ok(Resolved::Reload(Vec::new()));
+                            return Ok(Resolved::Reload);
                         }
                         rename_files::Carry::Refused => break,
                         rename_files::Carry::Recorded(report) => {
@@ -5453,13 +5454,14 @@ fn resolve_with_intent(
                                 // Nothing is printed under `--format json`, so what
                                 // is left to edit rides into the restarted plan's
                                 // report instead of being lost with this one.
-                                return Ok(Resolved::Reload(report.into_left()));
+                                output::carry(report.into_left());
+                                return Ok(Resolved::Reload);
                             }
                             report.print_changes();
                             println!("updated {}", project.ids_dir().display());
                             report.print_remainder(project)?;
                             // The plan is made from the files as they now are.
-                            return Ok(Resolved::Reload(Vec::new()));
+                            return Ok(Resolved::Reload);
                         }
                         rename_files::Carry::Nothing => {}
                     }
@@ -5482,7 +5484,7 @@ fn resolve_with_intent(
                     // answer that carries nothing (a drop, a type).
                     if !rename_files::record_uncarried(project, &asked, &r.ids, quiet)? {
                         say_answers_are_stale(quiet);
-                        return Ok(Resolved::Reload(Vec::new()));
+                        return Ok(Resolved::Reload);
                     }
                     return Ok(Resolved::Done(Box::new(r)));
                 }
@@ -5528,7 +5530,7 @@ enum Resolved {
     Blocked(Vec<pbps_diff::Blocker>),
     /// An answer rewrote declarations: the plan starts again from the files, with
     /// what the rewrite left for the user to edit.
-    Reload(Vec<output::Finding>),
+    Reload,
 }
 
 /// What `plan` produced, for `--format json`.
@@ -5600,11 +5602,6 @@ struct PlanOptions<'a> {
     /// question, or a pipeline hangs on one nobody can see.
     may_prompt: bool,
     format: OutputFormat,
-    /// What an answered rename left for the user to edit, when this plan restarts
-    /// the one that asked: the old plan printed it, but under `--format json` it
-    /// prints nothing, and the restarted plan no longer has the old name to find it
-    /// again. It goes into this plan's report.
-    carried: Vec<output::Finding>,
 }
 
 /// Guard both planning paths in dispatch so refusals precede identity writes
@@ -5709,7 +5706,6 @@ fn cmd_plan(
         no_dev,
         may_prompt,
         format,
-        carried,
     } = opts;
     // Decided first. Everything below can fail, and a failure that escaped
     // before this was decided printed prose to stderr and nothing to stdout —
@@ -5806,7 +5802,7 @@ fn cmd_plan(
             bail!("the declarations have {} problem(s)", collisions.len());
         }
 
-        let mut findings: Vec<output::Finding> = carried;
+        let mut findings: Vec<output::Finding> = Vec::new();
         for notice in crate::row_security::binding_notices(&loaded.schema) {
             if !json {
                 eprintln!("warning: {notice}");
@@ -5849,7 +5845,7 @@ fn cmd_plan(
             json,
         )? {
             Resolved::Done(r) => *r,
-            Resolved::Reload(carried) => {
+            Resolved::Reload => {
                 return cmd_plan(
                     project,
                     source,
@@ -5861,7 +5857,6 @@ fn cmd_plan(
                         no_dev,
                         may_prompt,
                         format,
-                        carried,
                     },
                 );
             }
@@ -6095,7 +6090,6 @@ fn cmd_plan(
                             no_dev,
                             may_prompt,
                             format,
-                            carried: Vec::new(),
                         },
                     );
                 }

@@ -2344,11 +2344,23 @@ more kind the rename did not ask (a SQL Server trigger, an index or a standalone
 a serial column's named sequence, then two renames of one batch meeting each other, then a
 collision the project already had read as a new one by its rewritten text). So the rename
 no longer predicts what `validate` would refuse, and no longer compares with the schema
-before it: after `rename_state::apply` has made every change of the batch (the schema
-the walk reads), `pbps_dialect::name_collisions` is asked of it once, before the walk and
-before anything is written. It is the one list of the collision passes `validate` itself
+before it. It is asked of the schema the bytes about to be written READ BACK AS, once, and
+of no other: `plan_rewrite` reads the staged files back before it allows a write
+(DEC-3325.3), and `pbps_dialect::name_collisions` is asked of that project, so the keys
+the batch changed and the references the walk carried (a carried reference can itself
+make a collision: a `history:` rewritten onto a declared table's name) are both in it, and
+no schema other than the one written can be asked. The sixth round found the earlier
+place, after `apply` and before the walk, was that other schema. Not asked while another
+refusal is pending, whose files were not read back; a read-back that fails to load is
+refused as before. It is the one list of the collision passes `validate` itself
 runs (module, history, index and generated-name, constraint names), and `validate` calls
-it. If it is not empty the rename is refused whole under `rename.new-exists`: "With this
+it. A diagnostic that needs no second holder is not in it: the routine-shape check of
+`check_module_names` (a PostgreSQL function declared without an argument list) is split
+out as `check_module_name_collisions`, so an unrelated rename carries and lists it
+(DEC-3325.4) instead of refusing as `rename.new-exists`, while `validate` keeps both in
+the same order and words. The other three passes were swept for the same shape: the
+history, index and generated-name, and constraint passes each report only a name two
+things hold. If it is not empty the rename is refused whole under `rename.new-exists`: "With this
 rename the declarations hold a name `validate` refuses:" and `validate`'s own sentences,
 each once. The lead is true whether the rename made the collision or the project already
 had it, which is deliberately not computed: a project that holds one is one `validate`
@@ -2367,9 +2379,13 @@ writes and lists those as DEC-3325.4 decides.
 
 Under `--format json` the plan that carried an answered rename prints nothing and
 restarts. What the carry left for the user to edit (a consumer contract that still names
-the old column, an expression left alone) is passed to the restarted plan as a parameter
-of the restart and put first in its report, so the consumer sees it where the human sees
-it printed; a rename that leaves nothing adds nothing.
+the old column, an expression left alone) is held by `output::carry`, and every `plan`
+report is built from it (`Report::new`), so a restart (a conversion accepted) and an early
+exit (a conversion required, a blocker, a stale tree, a failed step) cannot forget it; a
+rename that leaves nothing adds nothing. A failure staging the answer under JSON (the
+rename makes a short `depends_on` item ambiguous, or the files changed under the read)
+is the plan's structured failure with each load error's file and reason, `rename.unstageable`,
+and nothing is recorded; a failure after the first write is not covered (#3505).
 
 <a id="dec-3325-8"></a>
 

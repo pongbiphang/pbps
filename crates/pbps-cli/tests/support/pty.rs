@@ -60,7 +60,8 @@ fn run_with_limit(command: &str, input: &[u8], limit: Duration) -> Output {
     );
     assert!(written.is_ok(), "write PTY input: {written:?}\n{details}");
     assert!(
-        matches!(out.status.code(), Some(0 | 2)),
+        // 1 is a command that could not answer, which `--format json` reports.
+        matches!(out.status.code(), Some(0..=2)),
         "PTY command failed: {}\n{details}",
         out.status
     );

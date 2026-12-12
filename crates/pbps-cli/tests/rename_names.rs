@@ -1721,6 +1721,54 @@ fn two_triggers_of_one_name_that_would_meet_refuse_the_rename_whole() {
     );
 }
 
+/// What the walk carries is what is checked: a table's key the user edited first to
+/// `dbo.new`, and another table's `history:` still naming `dbo.old`. The rename carries
+/// the history slot to `dbo.new`, which a declared table holds; asked of the keys alone
+/// the project looked clean (round 5). Refused before anything is written.
+#[test]
+fn a_reference_the_rename_carries_into_a_taken_name_is_refused() {
+    let p = Project::new(MSSQL);
+    let versioned = |history: &str| {
+        format!(
+            "table: dbo.t\ncolumns:\n  id: {{type: int, nullable: false}}\n  vf: {{type: datetime2(7), nullable: false}}\n  vt: {{type: datetime2(7), nullable: false}}\n\nprimary_key: [id]\n\nsystem_time:\n  period: [vf, vt]\n  versioning:\n    history: {history}\n"
+        )
+    };
+    p.write(
+        "p.yml",
+        "table: dbo.old\ncolumns:\n  id: {type: int, nullable: false}\n",
+    );
+    p.write("t.yml", &versioned("dbo.t_history"));
+    p.record();
+    p.edit("p.yml", "table: dbo.old\n", "table: dbo.new\n");
+    p.write("t.yml", &versioned("dbo.old"));
+    p.ok(&["fmt"]);
+    refused(
+        &p,
+        &["rename-table", "dbo.old", "dbo.new"],
+        "as its history table",
+    );
+    // Positive: with the history on a name nothing holds, the same rename goes through.
+    p.write("t.yml", &versioned("dbo.t_history"));
+    p.ok(&["fmt"]);
+    p.ok(&["rename-table", "dbo.old", "dbo.new"]);
+}
+
+/// A routine declared without the argument list PostgreSQL needs is a problem of its
+/// own, not a name two things hold: an unrelated rename carries and lists it
+/// (DEC-3325.4) instead of refusing as `rename.new-exists`.
+#[test]
+fn a_routine_shape_problem_does_not_refuse_an_unrelated_rename() {
+    let p = Project::standard(POSTGRES);
+    p.write(
+        "g.yml",
+        "function: app.g\ndefinition: |-\n  RETURNS int LANGUAGE sql AS $$ SELECT 1 $$\n",
+    );
+    let said = p.ok(&["rename", "app.parent.code", "label"]);
+    assert!(said.contains("updated "), "{said}");
+    assert!(!said.contains("rename.new-exists"), "{said}");
+    assert!(said.contains("without an argument list"), "{said}");
+}
+
 /// A type rename carries nothing, so it neither walks nor asks `validate`.
 #[test]
 fn a_type_rename_walks_nothing_and_lists_nothing() {

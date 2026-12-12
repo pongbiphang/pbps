@@ -2072,7 +2072,7 @@ were, exit 2, and one id and wording for each state (DEC-3325.6). The state is
 decided from whether the old and the new name are declared and whether they are
 recorded: `rename.new-exists` (the new name is taken, by a column, a table or role,
 or, for any rename, a name `validate` refuses in the declarations as the whole batch
-leaves them: the refusal prints `validate`'s own sentences and holds for a project that
+leaves them, read back as the files would be written: the refusal prints `validate`'s own sentences and holds for a project that
 already had such a collision, which no plan can be made of),
 `rename.both-declared` (the files declare both), `rename.neither-declared`,
 `rename.not-recorded` (the old name was never recorded, or is a computed column,
