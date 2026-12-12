@@ -13604,11 +13604,10 @@ fn ledger_migration_guidance_keeps_the_explicit_or_configured_target() {
         );
         assert!(message.contains("Cannot find the object"), "{message}");
         assert!(
-            message.contains(
-                "Run `pbps doctor` with the same `--db` or `--env` target as the failed command"
-            ),
+            message.contains("Connect as a login that holds it"),
             "{message}"
         );
+        assert!(!message.contains("pbps doctor"), "{message}");
         assert!(
             !message.contains(password) && !message.contains(&connection),
             "credentials must stay out of guidance"
