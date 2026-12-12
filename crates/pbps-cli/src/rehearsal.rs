@@ -1602,7 +1602,12 @@ mod tests {
                 },
             ));
             p.strategy.revalidate = revalidate;
-            classify(&ChangeSet { changes: vec![p] }, &Schema::default()).0
+            classify(
+                &ChangeSet { changes: vec![p] },
+                &Schema::default(),
+                &pbps_pg::Postgres::new(),
+            )
+            .0
         };
         let skipped = left(pbps_model::Revalidate::Skip);
         assert_eq!(skipped.len(), 1, "{skipped:?}");
