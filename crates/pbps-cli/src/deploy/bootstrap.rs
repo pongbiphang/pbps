@@ -777,15 +777,20 @@ pub(super) async fn bootstrap_async(
                 // again: the check the apply runs at its closing read (DEC-3441.1),
                 // here before the record is written. The transaction is the
                 // build's own, so it rolls back and the database stays empty.
-                let names = pbps_model::plan_names::PlanNames::of(&cs.changes, &ids)?;
-                guard::refuse_stored_as_parent(dialect.as_ref(), cs, &names, &built.schema)
-                    .map_err(|e| {
-                        guard::StoredAsParent::told(
-                            e.into(),
-                            guard::StoredAsParentCaller::Build,
-                            std::convert::identity,
-                        )
-                    })?;
+                // The index of names it needs is built only for a plan that sets
+                // one: inside the open DDL transaction, its cost grows with the
+                // schema, partitions or not.
+                if guard::sets_a_partition_own_default(cs) {
+                    let names = pbps_model::plan_names::PlanNames::of(&cs.changes, &ids)?;
+                    guard::refuse_stored_as_parent(dialect.as_ref(), cs, &names, &built.schema)
+                        .map_err(|e| {
+                            guard::StoredAsParent::told(
+                                e.into(),
+                                guard::StoredAsParentCaller::Build,
+                                std::convert::identity,
+                            )
+                        })?;
+                }
                 // And it can take one back. `ddl_command_end` fires on `GRANT`
                 // and on `REVOKE` (measured), so a trigger already in the
                 // database can reverse what this build just settled about

@@ -239,6 +239,39 @@ pub(crate) fn refuse_stored_as_parent(
     )))
 }
 
+/// The default texts a partition's shape declares of its own. A column it
+/// declares no default on is kept out: it holds what the parent's gives it, and
+/// nothing was set. The one reading both the fold and [`sets_a_partition_own_default`]
+/// take, so the two cannot disagree on what a created or attached partition sets.
+fn own_texts(of: &pbps_model::PartitionOf) -> impl Iterator<Item = (&ColumnName, &str)> {
+    of.columns
+        .iter()
+        .filter_map(|(column, own)| Some((column, own.default.as_deref()?)))
+}
+
+/// Whether any change of the plan sets a partition's own default, which is the
+/// only thing [`refuse_stored_as_parent`] can refuse. A caller that has no
+/// plan names yet asks this first, so a schema with no partition default does
+/// not pay for the index of every table, column, role and type that the check
+/// needs: a created or attached partition with an own text, or a
+/// `SetPartitionDefault` that sets one (a `None` clears, and declares nothing).
+// The kinds are the three the fold declares from; every other leaves them be.
+#[allow(clippy::wildcard_enum_match_arm)]
+pub(crate) fn sets_a_partition_own_default(changes: &ChangeSet) -> bool {
+    changes.changes.iter().any(|planned| match &planned.change {
+        Change::Table(TableChange::CreateTable { table, .. }) => table
+            .partition_of
+            .as_ref()
+            .is_some_and(|of| own_texts(of).next().is_some()),
+        Change::Partition(PartitionChange::AttachPartition { shape, .. }) => shape
+            .partition_of
+            .as_ref()
+            .is_some_and(|of| own_texts(of).next().is_some()),
+        Change::Partition(PartitionChange::SetPartitionDefault { to, .. }) => to.is_some(),
+        _ => false,
+    })
+}
+
 fn declare<'a>(
     held: &mut BTreeMap<(TableName, ColumnName), Declared<'a>>,
     names: &PlanNames<'_>,
@@ -252,12 +285,7 @@ fn declare<'a>(
     let Some(parent) = final_table(names, &of.parent, at) else {
         return;
     };
-    for (column, own) in &of.columns {
-        // A column the partition declares no default on is kept out: it holds
-        // what the parent's gives it, and nothing here was set.
-        let Some(text) = own.default.as_deref() else {
-            continue;
-        };
+    for (column, text) in own_texts(of) {
         if let Some(column) = final_column(names, &of.parent, column, at) {
             held.insert(
                 (table.clone(), column),
@@ -455,6 +483,71 @@ mod tests {
         )
         .expect("the read-back holds the own default");
         refusal(Vec::new(), &serial_parent(None)).expect("nothing of the plan sets it");
+    }
+
+    /// Each kind of change the fold declares an own default from, and a shape
+    /// of it that declares none.
+    fn the_changes_the_fold_declares_from() -> Vec<(&'static str, Change, Change)> {
+        let shape = |own: Option<&str>| read_back(Some("1"), own).tables[&partition_name()].clone();
+        let created = |own| {
+            Change::Table(TableChange::CreateTable {
+                uid: "t_000002".parse().unwrap(),
+                name: partition_name(),
+                table: Box::new(shape(own)),
+                beside_default: None,
+                moves_at_most: None,
+            })
+        };
+        let attached = |own| {
+            let shape = shape(own);
+            Change::Partition(PartitionChange::AttachPartition {
+                uid: "t_000002".parse().unwrap(),
+                table: partition_name(),
+                parent: parent_name(),
+                bound: shape.partition_of.as_ref().unwrap().bound.clone(),
+                key: Vec::new(),
+                shape: Box::new(shape),
+                rehearsal: None,
+            })
+        };
+        vec![
+            ("created", created(Some("(1)")), created(None)),
+            ("attached", attached(Some("(1)")), attached(None)),
+            ("set", set(Some("(1)")), set(None)),
+        ]
+    }
+
+    #[test]
+    fn the_predicate_holds_for_each_change_the_fold_declares_from_and_for_no_other() {
+        let plan = |change: Change| ChangeSet {
+            changes: vec![PlannedChange::new(change)],
+        };
+        let stored = read_back(Some("1"), None);
+        for (kind, sets, sets_none) in the_changes_the_fold_declares_from() {
+            // The fold refuses what the predicate lets through, ...
+            assert!(sets_a_partition_own_default(&plan(sets.clone())), "{kind}");
+            refusal(vec![sets], &stored).expect_err(&format!(
+                "{kind}: the fold declares what the predicate admits"
+            ));
+            // ... and the predicate keeps out what the fold does not declare.
+            assert!(
+                !sets_a_partition_own_default(&plan(sets_none.clone())),
+                "{kind}"
+            );
+            refusal(vec![sets_none], &stored)
+                .unwrap_or_else(|e| panic!("{kind}: nothing declared, nothing refused: {e}"));
+        }
+        // Negatives: no change at all, and changes that set no partition default.
+        assert!(!sets_a_partition_own_default(&ChangeSet::default()));
+        assert!(!sets_a_partition_own_default(&plan(parent_default("5"))));
+        let plain = Change::Table(TableChange::CreateTable {
+            uid: "t_000003".parse().unwrap(),
+            name: parent_name(),
+            table: Box::new(Table::default()),
+            beside_default: None,
+            moves_at_most: None,
+        });
+        assert!(!sets_a_partition_own_default(&plan(plain)), "no partition");
     }
 
     #[test]

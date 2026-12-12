@@ -1743,6 +1743,9 @@ a build the next connected plan would change again is rolled back with the build
 tail ("Nothing was built — the build's transaction was rolled back"), which claims no more: the
 failed bootstrap still adds its `failed` audit entry, as any other refused build does. It records no state. The parent's last default change is kept
 by index and compared in one final pass, so the work is linear in the plan.
+Bootstrap builds the plan's name index for the check only when `sets_a_partition_own_default` holds
+(it reads the same own texts the fold declares), so a schema with no partition default pays nothing
+inside the open DDL transaction.
 A parent whose default is a serial's (`ValueSource::Sequence`, DEC-2217.1) is asked the same way:
 a partition that declares the call of the parent's sequence reads back as having none (measured
 on 16 and 18), and the message names the call as the dialect renders it
