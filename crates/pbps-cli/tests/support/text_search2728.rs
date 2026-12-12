@@ -465,6 +465,43 @@ fn an_undeclared_text_search_object_does_not_stop_a_rehearsal() {
     });
 }
 
+/// A plan whose only object in a schema is a text search object is rehearsed like any other
+/// (#3498): the scratch holds the schema the object is created in, which the scope named for
+/// a table, a module or a type and not for this kind, so the rehearsal refused a plan that
+/// applies (`schema "srch" does not exist`). The target holds the schema empty, and beside it
+/// a second empty schema nothing in the plan touches.
+#[test]
+#[ignore = "needs a live PostgreSQL; set PBPS_TEST_PG_DB (see scripts/live-tests-pg.sh)"]
+fn a_plan_whose_only_object_in_a_schema_is_a_text_search_object_converges_on_the_scratch() {
+    let f = Fixture::new(
+        &server(),
+        "search3498-rehearsal",
+        Kind::Supplied,
+        &Options {
+            target_only: Some("CREATE SCHEMA srch; CREATE SCHEMA untouched"),
+            ..Options::default()
+        },
+    );
+    declare(
+        &f.d,
+        "srch.d.textsearch-dictionary.yml",
+        "text_search_dictionary: srch.d\ntemplate: pg_catalog.simple\n",
+    );
+    succeeds(f.d.run(&["plan"]));
+    f.d.commit();
+    let planned = f.plan(&[]);
+    assert_eq!(code(&planned), 0, "{}", said(&planned));
+    let text = stdout(&planned);
+    assert!(text.contains("Rehearsal: converged on scratch"), "{text}");
+    assert!(
+        text.contains("create text search dictionary `srch.d`"),
+        "{text}"
+    );
+    // Negative: the one change is the dictionary's; the schema beside it is not in the plan.
+    assert!(text.contains("1 change(s)"), "{text}");
+    assert!(!text.contains("untouched"), "{text}");
+}
+
 /// A recorded object whose declaration is removed while the database keeps it is no
 /// difference to `snapshot`: the database equals the record, as `verify` says. The new
 /// record then stops naming it, so dropping it afterwards is no drift. Changed in the

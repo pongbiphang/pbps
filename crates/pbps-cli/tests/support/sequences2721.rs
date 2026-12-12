@@ -4,7 +4,7 @@
 //! by name because nothing plans them yet. Each case runs on both pinned engines.
 
 use super::rehearsal2379::{Fixture, Kind, Options};
-use super::{code, on_server, stderr, stdout, succeeds};
+use super::{ClusterRoles, Demo, OwnDatabase, code, on_server, server, stderr, stdout, succeeds};
 use std::collections::BTreeMap;
 use std::process::Output;
 
@@ -448,4 +448,62 @@ fn an_undeclared_sequence_present_when_a_state_is_recorded_is_not_recorded_and_d
             said(&out)
         );
     });
+}
+
+/// The closing line of a pull counts every kind the pull wrote (#3498): a sequence, a text
+/// search object and a role are named beside the table, so the line no longer disagrees with
+/// the identities it minted one line later. **Negative**: a pull of a table alone says what it
+/// always said and claims none of the three.
+#[test]
+#[ignore = "needs a live PostgreSQL; set PBPS_TEST_PG_DB (see scripts/live-tests-pg.sh)"]
+fn the_closing_line_of_a_pull_names_each_kind_it_wrote_and_claims_none_it_did_not() {
+    let server = server();
+    let reader = format!(
+        "r3498_reader_{}_{:08x}",
+        std::process::id(),
+        rand::random::<u32>()
+    );
+    let _roles = ClusterRoles {
+        server: server.clone(),
+        names: vec![reader.clone()],
+    };
+    on_server(&server, &format!("CREATE ROLE {reader}"));
+    let own = OwnDatabase::new(&server, "pull-line3498");
+    let connection = own.connection();
+    on_server(
+        connection,
+        "CREATE SCHEMA app; CREATE TABLE app.t (id integer PRIMARY KEY)",
+    );
+    let closing = |out: &Output| {
+        stdout(out)
+            .lines()
+            .find(|line| line.starts_with("Pulled "))
+            .unwrap_or_else(|| panic!("no closing line: {}", said(out)))
+            .to_owned()
+    };
+    let d = Demo::new("pull-line3498-table");
+    let line = closing(&succeeds(d.run(&["pull", "--db", connection])));
+    assert!(
+        line.starts_with("Pulled 1 table(s), 0 module(s), 0 type(s) and 0 extension(s) into `"),
+        "{line}"
+    );
+    // The prefix through "into" is the whole list of counts, so it also says that no other
+    // kind is claimed; the rest of the line is the destination path, which is not searched.
+    on_server(
+        connection,
+        &format!(
+            "CREATE SEQUENCE app.s; \
+             CREATE TEXT SEARCH DICTIONARY app.d (TEMPLATE = pg_catalog.simple); \
+             GRANT USAGE ON SCHEMA app TO {reader}"
+        ),
+    );
+    let d = Demo::new("pull-line3498-all");
+    let line = closing(&succeeds(d.run(&["pull", "--db", connection])));
+    assert!(
+        line.starts_with(
+            "Pulled 1 table(s), 0 module(s), 0 type(s), 0 extension(s), 1 text search \
+             object(s), 1 sequence(s) and 1 role(s) into `"
+        ),
+        "{line}"
+    );
 }

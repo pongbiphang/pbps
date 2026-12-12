@@ -49,8 +49,14 @@ fn scope_of(
             tables,
             modules,
             types,
-            // Not asked here today.
-            search: _,
+            // A text search object is created in a schema the scratch must hold, and nothing
+            // else of the plan may name that schema: left out, a plan whose only object in
+            // a schema was one refused its rehearsal with `schema "app" does not exist`
+            // (#3498).
+            search,
+            // No plan creates, alters or drops a standalone sequence (DEC-2721.1), and the
+            // scratch is built without the ones the target holds (DEC-2855.1), so no schema
+            // is needed for one. A plan that can create one must name its schema here.
             sequences: _,
             // A package and a role live in no schema.
             extensions: _,
@@ -61,6 +67,7 @@ fn scope_of(
         schemas.extend(tables.keys().map(|name| name.schema.clone()));
         schemas.extend(modules.keys().map(|id| id.schema().to_owned()));
         schemas.extend(types.keys().map(|name| name.schema().to_owned()));
+        schemas.extend(search.keys().map(|name| name.name.schema().to_owned()));
     }
     schemas.extend(planned.iter().map(|grant| grant.schema.clone()));
     ScopeRequest {
@@ -621,6 +628,82 @@ mod remap_tests {
             remap(&set(&[&a, &b]), &set(&[&b, &a]), &BTreeSet::new())
                 .unwrap()
                 .is_empty()
+        );
+    }
+}
+
+#[cfg(test)]
+mod scope_tests {
+    use super::{request_as_it_stands, scope_of};
+    use pbps_model::{IdsFile, Schema, SearchKind, SearchObject, SearchRef, TableName};
+
+    fn dictionary(name: &str) -> (SearchRef, SearchObject) {
+        (
+            SearchRef::new(SearchKind::Dictionary, name.parse().unwrap()),
+            SearchObject::Dictionary {
+                template: "pg_catalog.simple".parse().unwrap(),
+                options: Default::default(),
+            },
+        )
+    }
+
+    fn schemas_of(base: &Schema, desired: &Schema) -> Vec<String> {
+        let ids = IdsFile::default();
+        let side = |schema| pbps_diff::Side { schema, ids: &ids };
+        scope_of(side(base), side(desired), Vec::new(), &[]).schemas
+    }
+
+    /// The scratch holds the schemas of the scope, so a text search object must put its schema
+    /// there, on the target's side and the declared one alike (#3498).
+    #[test]
+    fn the_scope_names_the_schema_of_a_text_search_object_on_either_side() {
+        let mut desired = Schema::default();
+        let (name, object) = dictionary("srch.d");
+        desired.search.insert(name, object);
+        let mut base = Schema::default();
+        let (name, object) = dictionary("held.d");
+        base.search.insert(name, object);
+        assert_eq!(schemas_of(&base, &desired), ["held", "srch"]);
+    }
+
+    /// Negative: a schema nothing declared, a sequence's schema (no plan creates one) and a
+    /// schema named once however many objects it holds, are not added to the scope.
+    #[test]
+    fn the_scope_names_no_schema_nothing_in_the_plan_lives_in() {
+        let mut desired = Schema::default();
+        desired
+            .tables
+            .insert(TableName::new("app", "t"), Default::default());
+        for name in ["app.a", "app.b"] {
+            let (name, object) = dictionary(name);
+            desired.search.insert(name, object);
+        }
+        desired.sequences.insert(
+            "seq.s".parse().unwrap(),
+            pbps_model::Sequence {
+                ty: pbps_model::ColumnType::simple("bigint"),
+                start: 1,
+                increment: 1,
+                options: Default::default(),
+            },
+        );
+        let named = schemas_of(&Schema::default(), &desired);
+        assert_eq!(named, ["app"]);
+        assert!(schemas_of(&Schema::default(), &Schema::default()).is_empty());
+        assert_eq!(
+            request_as_it_stands(
+                pbps_diff::Side {
+                    schema: &Schema::default(),
+                    ids: &IdsFile::default()
+                },
+                pbps_diff::Side {
+                    schema: &desired,
+                    ids: &IdsFile::default()
+                },
+                &[]
+            )
+            .schemas,
+            ["app"]
         );
     }
 }

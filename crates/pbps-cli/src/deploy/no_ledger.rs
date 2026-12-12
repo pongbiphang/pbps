@@ -153,6 +153,10 @@ fn unmapped_held(
         roles: _,
         // Not asked here today.
         sequences: _,
+        // Not an object bootstrap creates: on a dialect with packages a declared one must
+        // already be installed, and a database holding only it is the intended start of a
+        // bootstrap, so reading it as new is right (DEC-2447.2). `occupied_names` leaves it
+        // out for the same reason.
         extensions: _,
         // Modules carry no identity (ADR-0009 §1).
         modules: _,
