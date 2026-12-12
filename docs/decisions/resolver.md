@@ -8093,3 +8093,49 @@ pulled call is qualified. Nor does one pin the rename shape: the declared path c
 `amount` onto the name `id` frees in the same plan, since a column declared
 under `id` again leaves the intent `id` to `old_id` matching no disappeared
 column (`UnusedIntent`).
+
+<a id="dec-3515-1"></a>
+
+**DEC-3515.1. The target capture reads every collation the scratch reaches,
+whoever made it, and one the target lacks is refused by name (#3515).**
+
+**Context.** A collation's logical identity has three parts: schema, name and
+the encoding it is for. The capture retained on the target what scratch reaches
+and the engine owns, and recognised that by a two-part name, so it retained no
+collation at all. The target therefore read a collation only when something on
+it already used one. A resolved plan that newly referred to another, say a
+`CHECK` naming `"POSIX"`, sealed a closing manifest whose new record bound an
+object the manifest did not hold, and failed as "evidence omits a required
+prerequisite ... a bug in pbps". Measured on 16 and 18 with `"POSIX"`,
+`ucs_basic` and `"en-x-icu"`, in a `CHECK`, an index predicate and a view.
+
+**Decision.** `capture::scope` retains every `pg_collation` record the first
+scratch capture reaches (`required_of_target`), with the engine's own objects.
+pbps creates no collation, so each one is the engine's, an extension's or the
+externals file's, and the target has to hold it before the plan runs. The rule
+is by catalog class, not by surface kind, so it covers any declaration that
+reaches one. A collation the target lacks fails the opening capture naming it;
+one the externals file made and the target lacks is refused earlier by the
+externals comparison (DEC-1673.1), as before.
+
+**Rejected.**
+
+- **Making collations candidate sets too.** `derived` reads two-part names, so
+  it adds none, and reading three there would compare each same-named
+  `pg_catalog` collation's properties between target and scratch, its recorded
+  version among them. That version follows the host's ICU or C library, which a
+  stock container cannot be made to match (DEC-3437.1), so plans against such a
+  server would be newly refused. It also would not answer this: a collation the
+  engine chose for an operator's input is no name lookup.
+- **Dropping the encoding from the identity.** Two collations of one name can
+  differ only in it, and sealed plans hold the identity.
+
+**Not covered.** A same-named collation that only the target holds, earlier on
+a surface's path than the one scratch bound, is not refused when planning.
+Measured with `pg_catalog.mine` beside a declared `app.mine` written bare: the
+plan succeeds, apply's closing check refuses it and rolls back, and planning
+again gives the same plan. It takes a superuser's collation in `pg_catalog`, or
+one in a write-path extra, of a name a declaration leaves unqualified.
+
+Pinned by `every_collation_scratch_reaches_is_required_of_the_target`
+(pbps-pg) and on 16 and 18 by `support/resolved_collation3515.rs`.

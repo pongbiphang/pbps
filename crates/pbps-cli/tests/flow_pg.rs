@@ -298,6 +298,8 @@ mod rehearsal1671;
 mod resolved_adds1671;
 #[path = "support/resolved_attach3075.rs"]
 mod resolved_attach3075;
+#[path = "support/resolved_collation3515.rs"]
+mod resolved_collation3515;
 #[path = "support/resolved_excl_binding3154.rs"]
 mod resolved_excl_binding3154;
 #[path = "support/resolved_flat_excl3127.rs"]
