@@ -40,28 +40,6 @@ pub enum ConfigError {
     )]
     UnknownResolver { name: String, available: String },
 
-    /// A selection naming one of the measured profiles pbps once had. It is
-    /// told apart from an unknown name so the operator learns what replaced
-    /// it, not only that it is missing (#1636).
-    #[error(
-        "`{name}` was a measured resolver profile, which pbps no longer has (#1636). Declare a resolver under resolvers in {CONFIG_FILE}, with kind: docker or kind: server, and select it by its name with --resolve-with"
-    )]
-    RemovedResolverProfile { name: String },
-
-    /// A resolver entry carrying the `profile` field the measured profiles
-    /// were chosen by (#1636).
-    #[error(
-        "`{path}` is malformed: resolver `{resolver}` names a profile, but the measured resolver profiles were removed (#1636). An entry is the resolver itself, chosen by its kind: docker or server"
-    )]
-    RemovedResolverProfileField { path: PathBuf, resolver: String },
-
-    /// A resolver entry naming its externals file by the field's old name:
-    /// "baseline" is also the ledger's state reset, `pbps baseline` (#2007).
-    #[error(
-        "`{path}` is malformed: resolver `{resolver}` names `baseline:`, which is now `externals:` (#2007). The file is unchanged: it stages the external objects the declarations read. Rename the field"
-    )]
-    RenamedResolverBaseline { path: PathBuf, resolver: String },
-
     #[error(
         "resolver `{resolver}` sets `same_instance`, which applies only to SQL Server server entries; remove it for {dialect}"
     )]
@@ -488,25 +466,9 @@ impl Config {
 
     /// Parse either layout without handing it to a legacy flat consumer.
     pub fn parse_project(yaml: &str, path: &Path) -> Result<Self, ConfigError> {
-        let config: Self = serde_saphyr::from_str(yaml).map_err(|e| {
-            // Read again only on failure, so every other error keeps the
-            // typed parse's own position.
-            if let Some(resolver) = resolver::entry_carrying(yaml, "profile") {
-                ConfigError::RemovedResolverProfileField {
-                    path: path.to_owned(),
-                    resolver,
-                }
-            } else if let Some(resolver) = resolver::entry_carrying(yaml, "baseline") {
-                ConfigError::RenamedResolverBaseline {
-                    path: path.to_owned(),
-                    resolver,
-                }
-            } else {
-                ConfigError::Parse {
-                    path: path.to_owned(),
-                    message: e.to_string(),
-                }
-            }
+        let config: Self = serde_saphyr::from_str(yaml).map_err(|e| ConfigError::Parse {
+            path: path.to_owned(),
+            message: e.to_string(),
         })?;
         if config
             .resolvers

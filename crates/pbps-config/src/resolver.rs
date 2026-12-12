@@ -370,30 +370,6 @@ fn image_reference<'de, D: serde::Deserializer<'de>>(d: D) -> Result<String, D::
     }
 }
 
-/// The measured profiles pbps once implemented (#1636). A resolver may still
-/// be configured under one of these names; only an unconfigured selection of
-/// one is refused as removed.
-const REMOVED_PROFILES: [&str; 3] = [
-    "linux-amd64-v1",
-    "linux-dedicated-v1",
-    "linux-dedicated-pg16-v1",
-];
-
-/// The first resolver entry that carries `field`, read loosely from a
-/// configuration the typed parse refused: a field pbps removed (`profile`,
-/// #1636) or renamed (`baseline`, #2007).
-pub(super) fn entry_carrying(yaml: &str, field: &str) -> Option<String> {
-    let value: serde_json::Value = serde_saphyr::from_str(yaml).ok()?;
-    value
-        .get("resolvers")?
-        .as_object()?
-        .iter()
-        // A name the loader would refuse is not echoed: the plain parse
-        // error reports that entry instead.
-        .find(|(name, entry)| entry.get(field).is_some() && valid_profile_name(name))
-        .map(|(name, _)| name.clone())
-}
-
 pub(super) fn valid_profile_name(value: &str) -> bool {
     value
         .bytes()
@@ -479,24 +455,21 @@ impl Config {
         if !valid_profile_name(name) {
             return Err(ConfigError::InvalidResolverName);
         }
-        let profile = self.resolvers.get(name);
-        if profile.is_none() && REMOVED_PROFILES.contains(&name) {
-            return Err(ConfigError::RemovedResolverProfile {
+        let profile = self
+            .resolvers
+            .get(name)
+            .ok_or_else(|| ConfigError::UnknownResolver {
                 name: name.to_owned(),
-            });
-        }
-        let profile = profile.ok_or_else(|| ConfigError::UnknownResolver {
-            name: name.to_owned(),
-            available: if self.resolvers.is_empty() {
-                "none".to_owned()
-            } else {
-                self.resolvers
-                    .keys()
-                    .cloned()
-                    .collect::<Vec<_>>()
-                    .join(", ")
-            },
-        })?;
+                available: if self.resolvers.is_empty() {
+                    "none".to_owned()
+                } else {
+                    self.resolvers
+                        .keys()
+                        .cloned()
+                        .collect::<Vec<_>>()
+                        .join(", ")
+                },
+            })?;
         Ok(Some(ResolverSelection {
             name: name.to_owned(),
             source,
@@ -583,11 +556,13 @@ mod tests {
         assert!(parse("postgres", "{kind: server, url_env: S}").is_ok());
     }
 
-    /// #1636: a selection or an entry naming a measured profile is refused
-    /// with a message that says the profiles are gone and names the
-    /// resolver, not as an unknown name or field.
+    /// #3406: a name or field only an earlier development build accepted
+    /// gets the refusal any unknown one gets. A measured profile's name
+    /// (#1636) is an unknown resolver, never "no resolver selected", and the
+    /// `profile` field is an unknown field named by the parse error, never
+    /// dropped.
     #[test]
-    fn a_removed_measured_profile_is_refused_naming_the_resolver() {
+    fn a_measured_profile_name_or_field_is_refused_as_unknown() {
         let config = |resolvers: &str| {
             Config::parse(
                 &format!("dialect: postgres\nresolvers:\n{resolvers}"),
@@ -595,47 +570,44 @@ mod tests {
             )
         };
         let ours = config("  ours: {kind: server, url_env: S}\n").unwrap();
-        for removed in REMOVED_PROFILES {
-            let refused = ours.select_resolver(Some(removed), None).unwrap_err();
+        for name in [
+            "linux-amd64-v1",
+            "linux-dedicated-v1",
+            "linux-dedicated-pg16-v1",
+        ] {
+            let refused = ours.select_resolver(Some(name), None).unwrap_err();
             assert!(
-                matches!(&refused, ConfigError::RemovedResolverProfile { name } if name == removed),
+                matches!(&refused, ConfigError::UnknownResolver { name: unknown, available }
+                    if unknown == name && available == "ours"),
                 "{refused}"
             );
-            let message = refused.to_string();
             assert!(
-                message.contains("resolver") && message.contains("#1636"),
-                "{message}"
+                refused.to_string().contains(&format!("`{name}`")),
+                "{refused}"
             );
         }
-        // Negative: any other missing name is merely unknown.
-        assert!(matches!(
-            ours.select_resolver(Some("linux-amd64-v2"), None),
-            Err(ConfigError::UnknownResolver { .. })
-        ));
-        // Negative: a resolver configured under a removed name is selected.
+        // Negative: a resolver configured under such a name is selected.
         let reused = config("  linux-amd64-v1: {kind: docker, image: postgres:18}\n").unwrap();
         assert!(reused.select_resolver(Some("linux-amd64-v1"), None).is_ok());
 
-        for entry in [
-            "  r: {kind: server, url_env: S, profile: linux-dedicated-v1}\n",
-            "  r: {kind: docker, image: postgres:18, profile: linux-amd64-v1}\n",
-            "  r: {kind: supplied, profile: linux-dedicated-v1}\n",
+        for (entry, named) in [
+            (
+                "  r: {kind: server, url_env: S, profile: linux-dedicated-v1}\n",
+                "unknown field `profile`",
+            ),
+            (
+                "  r: {kind: docker, image: postgres:18, profile: linux-amd64-v1}\n",
+                "unknown field `profile`",
+            ),
+            // The measured profiles' own kind is an unknown kind.
+            (
+                "  r: {kind: supplied, profile: linux-dedicated-v1}\n",
+                "unknown variant `supplied`",
+            ),
         ] {
             let refused = config(entry).unwrap_err();
             assert!(
-                matches!(&refused, ConfigError::RemovedResolverProfileField { resolver, .. } if resolver == "r"),
-                "{entry}: {refused}"
-            );
-        }
-        // Negative: another malformed entry keeps its positioned parse error,
-        // and an entry name the loader refuses is never echoed.
-        for entry in [
-            "  r: {kind: server, url_env: S, trusted: true}\n",
-            "  'bad name': {kind: server, profile: linux-dedicated-v1}\n",
-        ] {
-            let refused = config(entry).unwrap_err();
-            assert!(
-                matches!(refused, ConfigError::Parse { .. }),
+                matches!(&refused, ConfigError::Parse { message, .. } if message.contains(named)),
                 "{entry}: {refused}"
             );
         }
@@ -783,10 +755,11 @@ mod tests {
         }
     }
 
-    /// #2007: an entry still naming `baseline:` is refused by name, with the
-    /// field it became, on either kind.
+    /// #3406: the externals file's name before #2007, `baseline:`, is an
+    /// unknown field named by the parse error on either kind, never dropped
+    /// as if no externals file were named.
     #[test]
-    fn an_entry_naming_baseline_is_refused_with_its_new_name() {
+    fn an_entry_naming_baseline_is_refused_as_an_unknown_field() {
         for entry in [
             "{kind: server, url_env: S, baseline: db/b.sql}",
             "{kind: docker, image: postgres:18, baseline: db/b.sql}",
@@ -797,18 +770,21 @@ mod tests {
             )
             .unwrap_err();
             assert!(
-                matches!(&error, crate::ConfigError::RenamedResolverBaseline { resolver, .. } if resolver == "r"),
+                matches!(&error, crate::ConfigError::Parse { message, .. }
+                    if message.contains("unknown field `baseline`")),
                 "{entry}: {error}"
             );
-            assert!(error.to_string().contains("now `externals:`"), "{error}");
         }
-        // Negative: another unknown field keeps the plain parse error.
-        let error = Config::parse(
-            "dialect: postgres\nresolvers:\n  r: {kind: server, url_env: S, stage: db/b.sql}\n",
+        // Negative: the field it became is read.
+        let config = Config::parse(
+            "dialect: postgres\nresolvers:\n  r: {kind: server, url_env: S, externals: db/b.sql}\n",
             Path::new("pbps.yml"),
         )
-        .unwrap_err();
-        assert!(matches!(error, crate::ConfigError::Parse { .. }), "{error}");
+        .unwrap();
+        assert!(matches!(
+            &config.resolvers["r"],
+            ResolverProfile::Server { externals: Some(path), .. } if path == Path::new("db/b.sql")
+        ));
     }
 
     #[test]
