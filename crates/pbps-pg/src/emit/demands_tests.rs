@@ -11,7 +11,12 @@ fn t(name: &str) -> ObjectName {
 }
 
 fn has(d: &Demands, right: Right, on: Securable) -> bool {
-    d.needs.contains(&Demand::new(right, on))
+    d.needs.iter().any(|n| n.right == right && n.on == on)
+}
+
+/// The guard a demand carries: what it is asked only while still to rename.
+fn renamings(d: &Demands) -> Vec<&pbps_db::doctor::Renaming> {
+    d.needs.iter().filter_map(|n| n.renaming.as_ref()).collect()
 }
 
 #[test]
@@ -1436,6 +1441,14 @@ fn a_sequence_and_an_index_clone_renamed_by_a_change_ask_create_on_their_schema(
     };
     let renamed = retune(sequence(Some("a")), sequence(Some("b")));
     assert!(create(&renamed, "app"), "{renamed:?}");
+    // Asked only while the sequence has another name than the new one.
+    assert_eq!(
+        renamings(&renamed),
+        [&pbps_db::doctor::Renaming::Sequence {
+            column: t("app.t").column("id"),
+            to: "b".into()
+        }]
+    );
     // Negative: the same name, a name the base did not know, no name.
     for (from, to) in [
         (sequence(Some("a")), sequence(Some("a"))),
@@ -1460,10 +1473,185 @@ fn a_sequence_and_an_index_clone_renamed_by_a_change_ask_create_on_their_schema(
     };
     let index = detach(pbps_model::DetachedKind::Index, Some("c_ix"));
     assert!(create(&index, "other"), "{index:?}");
+    // Asked only while the clone of the parent's index has another name.
+    assert_eq!(
+        renamings(&index),
+        [&pbps_db::doctor::Renaming::IndexClone {
+            partition: t("other.c"),
+            parent: t("app.p"),
+            index: "p_ix".into(),
+            to: "c_ix".into(),
+        }]
+    );
     for other in [
         detach(pbps_model::DetachedKind::Unique, Some("c_key")),
         detach(pbps_model::DetachedKind::Index, None),
     ] {
         assert!(!create(&other, "other"), "{other:?}");
+    }
+}
+
+/// Every schema an emitted statement names an object in, as `"schema"."name"`.
+fn qualified_schemas(sql: &str) -> BTreeSet<String> {
+    let chars: Vec<char> = sql.chars().collect();
+    let mut found = BTreeSet::new();
+    let (mut i, mut in_text) = (0, false);
+    while i < chars.len() {
+        match chars[i] {
+            '\'' => in_text = !in_text,
+            '"' if !in_text => {
+                let mut ident = String::new();
+                i += 1;
+                while i < chars.len() {
+                    if chars[i] == '"' {
+                        if chars.get(i + 1) == Some(&'"') {
+                            ident.push('"');
+                            i += 2;
+                            continue;
+                        }
+                        break;
+                    }
+                    ident.push(chars[i]);
+                    i += 1;
+                }
+                if chars.get(i + 1) == Some(&'.') && chars.get(i + 2) == Some(&'"') {
+                    found.insert(ident);
+                }
+            }
+            _ => {}
+        }
+        i += 1;
+    }
+    found
+}
+
+/// A statement that names an object in a schema needs `USAGE` there, so the
+/// demands of a change carry `USAGE` on every schema its emitted statements
+/// name an object in: swept over the changes whose statements name schemas
+/// the demand's own securables do not (DEC-3443.4). `pg_catalog` is
+/// everyone's.
+#[test]
+fn every_schema_an_emitted_statement_names_an_object_in_is_asked_usage() {
+    use crate::Postgres;
+    use pbps_model::{EnumRebuildStep as Step, ManagedType};
+    let pg = Postgres::new();
+    let uid: Uid = "y_000001".parse().unwrap();
+    let enum_type = || {
+        Box::new(ManagedType::Enum {
+            values: vec!["a".into()],
+        })
+    };
+    let ty = |schema: &str, name: &str| pbps_model::TypeRef::new(schema, name).unwrap();
+    let changes = vec![
+        (
+            "table moved and renamed",
+            Change::Table(TableChange::RenameTable {
+                uid: Uid::generate(UidKind::Table),
+                from: t("old.t"),
+                to: t("new.u"),
+                defaults: Vec::new(),
+            }),
+        ),
+        (
+            "table moved",
+            Change::Table(TableChange::RenameTable {
+                uid: Uid::generate(UidKind::Table),
+                from: t("old.t"),
+                to: t("new.t"),
+                defaults: Vec::new(),
+            }),
+        ),
+        (
+            "type moved and renamed",
+            Change::Type(pbps_model::TypeChange::RenameType {
+                uid: uid.clone(),
+                from: ty("old", "e"),
+                to: ty("new", "f"),
+                definition: enum_type(),
+            }),
+        ),
+        (
+            "detach renaming clones",
+            Change::Partition(PartitionChange::DetachPartition {
+                uid: Uid::generate(UidKind::Table),
+                table: t("other.c"),
+                parent: t("app.p"),
+                names: vec![
+                    pbps_model::DetachedName {
+                        kind: pbps_model::DetachedKind::Index,
+                        parent: "p_ix".into(),
+                        name: Some("c_ix".into()),
+                    },
+                    pbps_model::DetachedName {
+                        kind: pbps_model::DetachedKind::Unique,
+                        parent: "p_key".into(),
+                        name: Some("c_key".into()),
+                    },
+                ],
+                shape: Box::default(),
+            }),
+        ),
+        (
+            "owned sequence renamed",
+            Change::Column(ColumnChange::AlterColumnNumbering {
+                uid: Uid::generate(UidKind::Column),
+                column: t("app.t").column("id"),
+                ty: "integer".parse().unwrap(),
+                from: pbps_model::ValueSource::Sequence(pbps_model::OwnedSequence {
+                    name: Some("a".into()),
+                    ..pbps_model::OwnedSequence::serial()
+                }),
+                to: pbps_model::ValueSource::Sequence(pbps_model::OwnedSequence {
+                    name: Some("b".into()),
+                    ..pbps_model::OwnedSequence::serial()
+                }),
+            }),
+        ),
+        (
+            "search renamed",
+            Change::Search(pbps_model::SearchChange::RenameSearch {
+                uid: "s_aaaaaa".parse().unwrap(),
+                from: "dictionary app.words".parse().unwrap(),
+                to: "dictionary app.terms".parse().unwrap(),
+                definition: Box::new(pbps_model::SearchObject::Dictionary {
+                    template: "pg_catalog.simple".parse().unwrap(),
+                    options: Default::default(),
+                }),
+            }),
+        ),
+        (
+            "enum rebuild swap",
+            Change::TypeValue(TypeValueChange::EnumRebuild {
+                uid: uid.clone(),
+                name: ty("old", "e"),
+                tmp: ty("old", "tmp"),
+                step: Step::Swap {
+                    definition: enum_type(),
+                    comment: None,
+                    depth: 0,
+                    over: None,
+                },
+            }),
+        ),
+    ];
+    for (shape, change) in changes {
+        let statements = super::super::emit(&pg, &change, pbps_model::Strategy::default())
+            .unwrap_or_else(|e| panic!("{shape}: {e:?}"));
+        let d = super::demands(&change, &statements);
+        for schema in statements
+            .iter()
+            .flat_map(|s| qualified_schemas(&s.sql))
+            .filter(|schema| schema != "pg_catalog")
+        {
+            assert!(
+                has(
+                    &d,
+                    Right::Privilege("USAGE"),
+                    Securable::Schema(schema.clone())
+                ),
+                "{shape}: no USAGE on {schema}: {d:?}\n{:?}",
+                statements.iter().map(|s| &s.sql).collect::<Vec<_>>()
+            );
+        }
     }
 }

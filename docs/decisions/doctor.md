@@ -1927,3 +1927,50 @@ owner holding `USAGE` and no `CREATE`, over the statement the emitter writes
 A constraint clone's rename in a detach asks none: `ALTER TABLE ... RENAME
 CONSTRAINT` is among the accepted. A new rename arm states its schema right
 by this table.
+
+<a id="dec-3443-4"></a>
+
+**DEC-3443.4. `USAGE` is asked on the schema a rename moves into, where a
+statement names an object there (#3443).** A move that also renames is two
+statements: `ALTER TABLE old.t SET SCHEMA new`, then `ALTER TABLE new.t RENAME
+TO u`. The first names the schema bare, and `CREATE` on it is all the engine
+asks (measured on 16.15 and 18.6: a table moved alone with `CREATE` and no
+`USAGE` succeeds). The second names the table qualified by the new schema, and
+fails without `USAGE` there (measured: an owner with `CREATE` and no `USAGE`
+is refused, and passes with it). The same holds for a type moved and renamed.
+`with_schema_usage` derived `USAGE` only from the securables a change names,
+which are the old schema's. It now also asks it for the schema of each rename's
+target when any emitted statement holds that schema as `"schema".`, the
+spelling the emitter gives every qualified name. A rename within one schema,
+an enum rebuild's swap (both names in the type's schema) and a detach's or a
+retune's renames add nothing, since those schemas are already named. A test
+walks the emitted statements of the moves, the swap, a detach, a retune and a
+search rename, and requires `USAGE` on every schema they name an object in.
+
+<a id="dec-3443-5"></a>
+
+**DEC-3443.5. A rename the statement skips where the name is already right
+asks nothing, found in the catalog as the statement finds it (#3443).** A
+detach renames an index clone `IF c <> new name`, and a retune renames an owned
+sequence `IF parse_ident(seq) <> ARRAY[schema, new name]`; both rename checks
+need `CREATE` (DEC-3443.3), but only when they run. The demand now carries
+`Demand::renaming`, the object and the name the statement gives it. `doctor
+--plan` resolves the clone as the emitter's SQL does, by the parent's index
+on the partition, and the sequence by `pg_get_serial_sequence`, in the catalog
+as it is before the plan, and asks nothing where the name is already the
+new one (measured on 16 and 18: a detach whose clone is already named applies
+without `CREATE`). Where the object cannot be found once (the plan creates it,
+or the column is gone) a missing `CREATE` is reported as not known, never as
+missing. The partition, its parent and the column are followed back through the
+plan's renames as every demand is; the clone and the sequence themselves are
+not renamed by any other change, so no earlier step moves them. A rename of a
+clone by an earlier change of the plan would be #3489's class, a change whose
+effect on a later demand is not tracked.
+
+Other conditional statements the emitters write were swept. The refusals
+(`IF ... THEN RAISE`: a serial's absence, a row back after a delete, a count of
+rows, a sequence's bounds, a copy's `max_rows`, a data trigger's guards) run no
+privileged statement. A primary key dropped `IF pk IS NOT NULL` asks table
+ownership; the plan drops a key its baseline holds, so the branch that
+drops it is the one taken, and the demand stays unconditional. A constraint clone
+renamed `IF c <> new name` needs ownership of the table alone.

@@ -1624,3 +1624,161 @@ fn deletes_of_one_table_share_a_demand_per_generation_as_building_each_gave() {
     // Negative: far fewer demands than deletes, one spender list per.
     assert!(shared.asked.len() < 500, "{}", shared.asked.len());
 }
+
+/// A guarded rename is asked of the catalog as it is before the plan, so the
+/// partition, its parent and the column a later change names are followed
+/// back through the plan's renames, as every other demand is (DEC-3443.5).
+#[test]
+fn a_guarded_rename_is_asked_under_the_names_the_catalog_has() {
+    use pbps_db::doctor::Renaming;
+    let detach = Change::Partition(pbps_model::PartitionChange::DetachPartition {
+        uid: Uid::generate(UidKind::Table),
+        table: t("app.c2"),
+        parent: t("app.p2"),
+        names: vec![pbps_model::DetachedName {
+            kind: pbps_model::DetachedKind::Index,
+            parent: "p_ix".into(),
+            name: Some("c_ix".into()),
+        }],
+        shape: Box::default(),
+    });
+    let retune = Change::Column(ColumnChange::AlterColumnNumbering {
+        uid: Uid::generate(UidKind::Column),
+        column: t("app.s2").column("id"),
+        ty: "integer".parse().unwrap(),
+        from: pbps_model::ValueSource::Sequence(pbps_model::OwnedSequence {
+            name: Some("a".into()),
+            ..pbps_model::OwnedSequence::serial()
+        }),
+        to: pbps_model::ValueSource::Sequence(pbps_model::OwnedSequence {
+            name: Some("b".into()),
+            ..pbps_model::OwnedSequence::serial()
+        }),
+    });
+    let walk = walked(&[
+        rename("app.c", "app.c2"),
+        rename("app.p", "app.p2"),
+        rename("app.s", "app.s2"),
+        detach,
+        retune,
+    ]);
+    let renamings: Vec<&Renaming> = (walk.asked.iter())
+        .filter_map(|a| a.demand.renaming.as_ref())
+        .collect();
+    assert_eq!(
+        renamings,
+        [
+            &Renaming::IndexClone {
+                partition: t("app.c"),
+                parent: t("app.p"),
+                index: "p_ix".into(),
+                to: "c_ix".into(),
+            },
+            &Renaming::Sequence {
+                column: t("app.s").column("id"),
+                to: "b".into(),
+            },
+        ]
+    );
+}
+
+/// The grouping before the spenders were read per group, kept as the oracle:
+/// each answer copied its demand's whole list of spenders.
+fn findings_by_copying(plan: &Plan, answers: &[Answer]) -> Vec<(String, String)> {
+    type Group = (Holding, Vec<Spender>);
+    let mut grouped: BTreeMap<(&str, &str), Group> = BTreeMap::new();
+    for a in answers {
+        let entry = grouped
+            .entry((a.right.as_str(), a.on.as_str()))
+            .or_insert((Holding::Held, Vec::new()));
+        entry.0 = entry.0.max(a.holding);
+        entry.1.extend(&plan.walk.spent_by[a.asked]);
+    }
+    let mut out = Vec::new();
+    for ((right, on), (holding, mut spent)) in grouped {
+        if holding == Holding::Held {
+            continue;
+        }
+        spent.sort_by_key(|s| s.unwrap_or(usize::MAX));
+        spent.dedup();
+        out.push((
+            format!("{right} {on}"),
+            spender(plan, spent[0], spent.len() - 1),
+        ));
+    }
+    out
+}
+
+/// A plan of many deletes answered by many referencing tables, all held,
+/// reads no spender at all; where some are missing, the findings are the
+/// ones copying every answer's spenders gave, and only the demands behind
+/// them are read, once each.
+#[test]
+fn a_clean_answer_collects_no_spenders_and_a_finding_reads_each_demand_once() {
+    let mut changes = Vec::new();
+    for round in 0..4 {
+        for key in 0..50 {
+            for table in ["app.p0", "app.p1", "app.p2"] {
+                changes.push(delete(table, round * 100 + key));
+            }
+        }
+        changes.push(drop_key("app.c", &format!("fk{round}")));
+    }
+    let statements: Vec<Vec<Statement>> = changes
+        .iter()
+        .map(|_| vec![Statement::new("SELECT 1;")])
+        .collect();
+    let walk = walked_with(&changes, &statements);
+    let heads = (0..changes.len()).map(|i| format!("DELETE {i}")).collect();
+    let plan = Plan { heads, walk };
+    let referrers: Vec<usize> = (plan.walk.asked.iter().enumerate())
+        .filter(|(_, a)| matches!(a.demand.on, Securable::Referrers(..)))
+        .map(|(i, _)| i)
+        .collect();
+    assert!(referrers.len() >= 12, "{referrers:?}");
+    // Each referrers demand answers for 40 tables, with the right and name
+    // the engine spells for each.
+    let answer = |asked: usize, table: usize, holding| Answer {
+        asked,
+        right: "SELECT".into(),
+        on: format!("TABLE app.ref{table}"),
+        holding,
+        remedy: None,
+    };
+    let held: Vec<Answer> = (referrers.iter())
+        .flat_map(|&i| (0..40).map(move |n| answer(i, n, Holding::Held)))
+        .collect();
+    let mut spent = Spent::default();
+    let clean = findings_counting(&plan, &held, "dev", "role", &repair(), &mut spent);
+    assert!(clean.is_empty(), "{clean:?}");
+    assert_eq!(spent.collected, 0);
+    assert!(findings_by_copying(&plan, &held).is_empty());
+    // Missing on two tables: the findings are the copying grouping's.
+    let mut answers = held.clone();
+    for a in &mut answers {
+        if a.on.ends_with("ref3") || a.on.ends_with("ref7") {
+            a.holding = Holding::Missing;
+        }
+    }
+    let mut spent = Spent::default();
+    let findings = findings_counting(&plan, &answers, "dev", "role", &repair(), &mut spent);
+    let oracle = findings_by_copying(&plan, &answers);
+    assert_eq!(oracle.len(), 2, "{oracle:?}");
+    assert_eq!(findings.len(), 2, "{findings:?}");
+    for (found, (key, why)) in findings.iter().zip(&oracle) {
+        assert!(
+            found.message.contains(why.as_str()),
+            "{key}: {found:?} / {why}"
+        );
+    }
+    // Each demand behind a finding is read once, however many groups.
+    let behind: usize = (referrers.iter())
+        .map(|&i| {
+            let mut spent = plan.walk.spent_by[i].clone();
+            spent.sort_by_key(|s| s.unwrap_or(usize::MAX));
+            spent.dedup();
+            spent.len()
+        })
+        .sum();
+    assert_eq!(spent.collected, behind);
+}

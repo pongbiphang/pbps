@@ -6,7 +6,9 @@
 
 use std::collections::{BTreeMap, BTreeSet};
 
-use pbps_db::doctor::{Answer, Asked, Holding, PlanRights, Remedy, Right, Securable as On};
+use pbps_db::doctor::{
+    Answer, Asked, Holding, PlanRights, Remedy, Renaming, Right, Securable as On,
+};
 use pbps_db::{Conn, DbError, Param, Row};
 use pbps_model::{ObjectName, Permission};
 
@@ -37,6 +39,8 @@ pub async fn plan_rights(conn: &mut Conn, asked: &[Asked]) -> Result<PlanRights,
             super::data::future_privilege(conn, schema, kind, word).await?,
         );
     }
+    // The demands whose rename is not answerable from the catalog as it is.
+    let mut unsure = BTreeSet::new();
     for (
         i,
         Asked {
@@ -44,6 +48,21 @@ pub async fn plan_rights(conn: &mut Conn, asked: &[Asked]) -> Result<PlanRights,
         },
     ) in asked.iter().enumerate()
     {
+        // A rename the statement skips where the name is already the new one
+        // asks nothing (DEC-3443.5).
+        if let Some(renaming) = &demand.renaming {
+            match already_named(conn, renaming).await? {
+                Some(true) => {
+                    let (right, on) = (reported(&demand.right), spell(&demand.on));
+                    rights.answers.push(answer(i, right, on, Holding::Held));
+                    continue;
+                }
+                Some(false) => {}
+                None => {
+                    unsure.insert(i);
+                }
+            }
+        }
         if let (On::Grant(pbps_model::GrantTarget::Object(table)), false) = (&demand.on, *created)
             && matches!(
                 demand.right,
@@ -98,8 +117,96 @@ pub async fn plan_rights(conn: &mut Conn, asked: &[Asked]) -> Result<PlanRights,
         revoke_answers(conn, &revokes).await?,
     ];
     rights.answers.extend(answers.into_iter().flatten());
+    // The rename may not run at all, so a missing right is not known to be
+    // one the apply meets.
+    for answer in &mut rights.answers {
+        if unsure.contains(&answer.asked) && answer.holding == Holding::Missing {
+            answer.holding = Holding::Unverified;
+        }
+    }
     unverified(conn, asked, &mut rights.answers).await?;
     Ok(rights)
+}
+
+/// Whether the object a guarded rename names already carries the new name,
+/// found as the emitter's own statement finds it (`detach_partition` by the
+/// parent's index on the partition, `numbering` by `pg_get_serial_sequence`).
+/// `None` where the catalog cannot say: the object is not there, as when the
+/// plan creates it, or is not found once.
+async fn already_named(conn: &mut Conn, renaming: &Renaming) -> Result<Option<bool>, DbError> {
+    let (sql, params): (&str, Vec<&str>) = match renaming {
+        Renaming::IndexClone {
+            partition,
+            parent,
+            index,
+            to,
+        } => (
+            "SELECT ci.relname = $6 AS already
+               FROM pg_catalog.pg_class pt
+               JOIN pg_catalog.pg_namespace pn ON pn.oid = pt.relnamespace
+               JOIN pg_catalog.pg_index i ON i.indrelid = pt.oid
+               JOIN pg_catalog.pg_class ci ON ci.oid = i.indexrelid
+               JOIN pg_catalog.pg_inherits h ON h.inhrelid = ci.oid
+               JOIN pg_catalog.pg_class pi ON pi.oid = h.inhparent
+               JOIN pg_catalog.pg_index x ON x.indexrelid = pi.oid
+               JOIN pg_catalog.pg_class par ON par.oid = x.indrelid
+               JOIN pg_catalog.pg_namespace pan ON pan.oid = par.relnamespace
+              WHERE pn.nspname = $1 AND pt.relname = $2
+                AND pan.nspname = $3 AND par.relname = $4 AND pi.relname = $5",
+            vec![
+                &partition.schema,
+                &partition.name,
+                &parent.schema,
+                &parent.name,
+                index,
+                to,
+            ],
+        ),
+        Renaming::Sequence { column, to } => {
+            // The function raises on a table or column that is not there, and
+            // the planner may call it before a join filters those out, so
+            // the column is looked for first.
+            let found = conn
+                .query_with(
+                    "SELECT 1 AS found
+                       FROM pg_catalog.pg_class c
+                       JOIN pg_catalog.pg_namespace n ON n.oid = c.relnamespace
+                       JOIN pg_catalog.pg_attribute a ON a.attrelid = c.oid
+                      WHERE n.nspname = $1 AND c.relname = $2 AND a.attname = $3
+                        AND a.attnum > 0 AND NOT a.attisdropped",
+                    &[
+                        Param::Str(&column.table.schema),
+                        Param::Str(&column.table.name),
+                        Param::Str(column.name.raw()),
+                    ],
+                )
+                .await?;
+            if found.is_empty() {
+                return Ok(None);
+            }
+            // The sequence the column owns, as the retune's own `IF` reads it.
+            (
+                "SELECT pg_catalog.parse_ident(s) OPERATOR(pg_catalog.=) ARRAY[$1::text, $4::text]
+                        AS already
+                   FROM (SELECT pg_catalog.pg_get_serial_sequence(
+                                    pg_catalog.format('%I.%I', $1::text, $2::text), $3::text)
+                                AS s) q
+                  WHERE s IS NOT NULL",
+                vec![
+                    &column.table.schema,
+                    &column.table.name,
+                    column.name.raw(),
+                    to,
+                ],
+            )
+        }
+    };
+    let params: Vec<Param<'_>> = params.into_iter().map(Param::Str).collect();
+    let rows = conn.query_with(sql, &params).await?;
+    let [row] = rows.as_slice() else {
+        return Ok(None);
+    };
+    Ok(Some(flag(row, "already")?))
 }
 
 /// What a default ACL's answer depends on: the schema, the kind of object

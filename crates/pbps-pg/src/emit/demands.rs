@@ -9,7 +9,7 @@
 use std::collections::BTreeSet;
 
 use crate::quote;
-use pbps_db::doctor::{Demand, Demands, Right, Securable};
+use pbps_db::doctor::{Demand, Demands, Renaming, Right, Securable};
 use pbps_model::{
     Change, ColumnChange, ColumnType, CommentTarget, ConstraintChange, ExtensionChange,
     GrantChange, GrantTarget, IndexChange, ModuleChange, ModuleId, ObjectName, PartitionChange,
@@ -133,8 +133,19 @@ pub(crate) fn demands(change: &Change, statements: &[pbps_dialect::Statement]) -
                 }
                 // An index clone is renamed with `ALTER INDEX`, which checks
                 // `CREATE` on its schema; a constraint's rename does not.
-                if crate::emit::detach_renames_index(names) {
-                    d.create_in(&table.schema);
+                for n in crate::emit::detach_renamed_indexes(names) {
+                    d.create_in_while(
+                        &table.schema,
+                        Renaming::IndexClone {
+                            partition: table.clone(),
+                            parent: parent.clone(),
+                            index: n.parent.raw().to_owned(),
+                            to: n
+                                .name
+                                .as_ref()
+                                .map_or_else(String::new, |to| to.raw().to_owned()),
+                        },
+                    );
                 }
             }
             PartitionChange::AttachPartition { table, parent, .. } => {
@@ -200,8 +211,13 @@ pub(crate) fn demands(change: &Change, statements: &[pbps_dialect::Statement]) -
                 d.own(&column.table);
                 // A retune that renames the owned sequence: `ALTER SEQUENCE
                 // ... RENAME` checks `CREATE` on its schema.
-                if crate::emit::sequence_renamed(from, to) {
-                    d.create_in(&column.table.schema);
+                if let Some(name) = crate::emit::sequence_renamed(from, to) {
+                    let to = name.to_owned();
+                    let renaming = Renaming::Sequence {
+                        column: column.clone(),
+                        to,
+                    };
+                    d.create_in_while(&column.table.schema, renaming);
                 }
                 if crate::emit::numbering_locks(from, to) {
                     d.privilege(LOCKS, rel(&column.table));
@@ -502,6 +518,16 @@ impl Spend {
         self.privilege("CREATE", Securable::Schema(schema.to_owned()));
     }
 
+    /// `CREATE` on a schema, for a rename the statement runs only while the
+    /// object does not already carry the new name.
+    fn create_in_while(&mut self, schema: &str, renaming: Renaming) {
+        let demand = Demand::new(
+            Right::Privilege("CREATE"),
+            Securable::Schema(schema.to_owned()),
+        );
+        self.0.needs.push(demand.while_renaming(renaming));
+    }
+
     /// A move to another schema needs `CREATE` there.
     fn moved(&mut self, from: &str, to: &str) {
         if from != to {
@@ -678,10 +704,25 @@ impl Spend {
             };
             spelling.is_some_and(|s| statements.iter().filter(|st| st.sql.contains(&s)).count() > 1)
         };
+        // A rename's target is named only by its final spelling, which the
+        // second statement of a move-and-rename never uses: that statement
+        // names the object by its new schema and the old name. So a schema a
+        // rename moves into needs `USAGE` where any statement names an
+        // object qualified by it (measured on 16 and 18, DEC-3443.4); a
+        // move alone names it bare, as `CREATE` alone covers.
+        let into = self.0.renames.iter().filter_map(|(_, to)| {
+            let schema = schema_of(to)?;
+            let qualified = format!("{}.", quote(&schema).ok()?);
+            let named = statements.iter().any(|st| st.sql.contains(&qualified));
+            named.then_some(schema)
+        });
         let named = self.0.needs.iter().map(|demand| &demand.on);
         let created = self.0.creates.iter().filter(|on| named_again(on));
-        let schemas: std::collections::BTreeSet<String> =
-            named.chain(created).filter_map(schema_of).collect();
+        let schemas: std::collections::BTreeSet<String> = named
+            .chain(created)
+            .filter_map(schema_of)
+            .chain(into)
+            .collect();
         for schema in schemas {
             self.privilege("USAGE", Securable::Schema(schema));
         }

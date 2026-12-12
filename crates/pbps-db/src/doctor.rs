@@ -654,6 +654,67 @@ pub struct Demand {
     /// The statement runs without it and does less: advice, never a gap
     /// (PostgreSQL's `ANALYZE` warns and skips a table it may not analyze).
     pub advised: bool,
+    /// The statement that spends it runs only while this name differs from
+    /// the one the statement gives it: a rename guarded by `IF <> new name`.
+    /// Asked of the catalog as it is before the plan (DEC-3443.5).
+    pub renaming: Option<Renaming>,
+}
+
+/// An object a statement renames only where it does not already carry the
+/// new name, found as the statement finds it.
+#[derive(Debug, Clone, PartialEq, Eq, PartialOrd, Ord)]
+pub enum Renaming {
+    /// The clone on `partition` of `parent`'s index `index`, which a detach
+    /// renames to `to`.
+    IndexClone {
+        partition: ObjectName,
+        parent: ObjectName,
+        index: String,
+        to: String,
+    },
+    /// The sequence a column owns, which a retune renames to `to`, in the
+    /// column's schema.
+    Sequence {
+        column: pbps_model::ColumnRef,
+        to: String,
+    },
+}
+
+impl Renaming {
+    /// The same object as named before the plan's renames, by the way
+    /// `Securable::before_rename` follows a relation and a column.
+    #[must_use]
+    pub fn before(self, earlier: impl Fn(Securable) -> Securable) -> Self {
+        let table = |t: ObjectName| {
+            if let Securable::Relation(was) = earlier(Securable::Relation(t.clone())) {
+                was
+            } else {
+                t
+            }
+        };
+        match self {
+            Self::IndexClone {
+                partition,
+                parent,
+                index,
+                to,
+            } => Self::IndexClone {
+                partition: table(partition),
+                parent: table(parent),
+                index,
+                to,
+            },
+            Self::Sequence { column, to } => {
+                let was = earlier(Securable::Replaced(column.clone()));
+                let column = if let Securable::Replaced(was) = was {
+                    was
+                } else {
+                    column
+                };
+                Self::Sequence { column, to }
+            }
+        }
+    }
 }
 
 impl Demand {
@@ -663,7 +724,15 @@ impl Demand {
             right,
             on,
             advised: false,
+            renaming: None,
         }
+    }
+
+    /// Asked only while `renaming` is still to be done.
+    #[must_use]
+    pub fn while_renaming(mut self, renaming: Renaming) -> Self {
+        self.renaming = Some(renaming);
+        self
     }
 }
 

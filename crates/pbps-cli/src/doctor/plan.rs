@@ -77,6 +77,7 @@ impl Walk {
         }
         let created = by_creation || (privilege && own.iter().any(|c| owners.contains(c)));
         need.on = renamed.before(need.on);
+        need.renaming = need.renaming.map(|r| r.before(|on| renamed.before(on)));
         // Only a change of a privilege this right asks of can have changed
         // it: an unrelated `GRANT` says nothing of a missing `SELECT`. The
         // grants that can are those on the securable or on what owns it,
@@ -679,6 +680,42 @@ fn probe_findings(
         .collect()
 }
 
+/// The statements that spend each demand, sorted and counted. A demand's
+/// spenders are read only for a group that reports a finding, and once per
+/// demand: a clean answer, however many deletes spend the demand and however
+/// many tables it answers for, reads none.
+#[derive(Default)]
+struct Spent {
+    by_demand: BTreeMap<usize, Vec<Spender>>,
+    /// How many positions were collected, which a clean plan keeps at zero.
+    collected: usize,
+}
+
+impl Spent {
+    /// The first statement that spends any of `demands` and how many more do.
+    fn first_and_more(&mut self, walk: &Walk, demands: &[usize]) -> (Spender, usize) {
+        for &i in demands {
+            if !self.by_demand.contains_key(&i) {
+                let mut spent = walk.spent_by[i].clone();
+                spent.sort_by_key(|s| s.unwrap_or(usize::MAX));
+                spent.dedup();
+                self.collected += spent.len();
+                self.by_demand.insert(i, spent);
+            }
+        }
+        if let [only] = demands {
+            let spent = &self.by_demand[only];
+            return (spent[0], spent.len() - 1);
+        }
+        let mut all: Vec<Spender> = (demands.iter())
+            .flat_map(|i| self.by_demand[i].iter().copied())
+            .collect();
+        all.sort_by_key(|s| s.unwrap_or(usize::MAX));
+        all.dedup();
+        (all[0], all.len() - 1)
+    }
+}
+
 /// One finding per right and securable, naming the first statement that
 /// spends it and how many more do: a plan that alters one table ten times
 /// asks for one remedy, not ten.
@@ -689,7 +726,22 @@ fn findings_of(
     subject: &str,
     repair: &Repair,
 ) -> Vec<Finding> {
-    type Group<'a> = (Holding, bool, Vec<Spender>, Option<&'a Remedy>);
+    findings_counting(plan, answers, label, subject, repair, &mut Spent::default())
+}
+
+/// [`findings_of`], with the spenders it collected kept where a test reads
+/// them.
+fn findings_counting(
+    plan: &Plan,
+    answers: &[pbps_db::doctor::Answer],
+    label: &str,
+    subject: &str,
+    repair: &Repair,
+    spenders: &mut Spent,
+) -> Vec<Finding> {
+    // The demands behind each group, not their spenders: N deletes of M
+    // referrers would be N positions in each of M groups.
+    type Group<'a> = (Holding, bool, Vec<usize>, Option<&'a Remedy>);
     let mut grouped: BTreeMap<(&str, &str), Group<'_>> = BTreeMap::new();
     for a in answers {
         let Some(asked) = plan.walk.asked.get(a.asked) else {
@@ -702,14 +754,18 @@ fn findings_of(
         // The worst answer stands: absent, then missing, then held.
         entry.0 = entry.0.max(a.holding);
         entry.1 &= asked.demand.advised;
-        entry.2.extend(&plan.walk.spent_by[a.asked]);
+        if !entry.2.contains(&a.asked) {
+            entry.2.push(a.asked);
+        }
         entry.3 = entry.3.or(a.remedy.as_ref());
     }
     let mut out = Vec::new();
-    for ((right, on), (holding, advised, mut spent, remedy)) in grouped {
-        spent.sort_by_key(|s| s.unwrap_or(usize::MAX));
-        spent.dedup();
-        let why = spender(plan, spent[0], spent.len() - 1);
+    for ((right, on), (holding, advised, demands, remedy)) in grouped {
+        if holding == Holding::Held {
+            continue;
+        }
+        let (first, more) = spenders.first_and_more(&plan.walk, &demands);
+        let why = spender(plan, first, more);
         // Names out of the plan are shown escaped, as a refusal shows them.
         let (right, on) = (Escaped(right), Escaped(on));
         let finding = match (holding, advised) {

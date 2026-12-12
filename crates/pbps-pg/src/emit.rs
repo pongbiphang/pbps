@@ -1698,9 +1698,7 @@ fn numbering(
             // A name compared on both sides (`OwnedSequence::declares`), and
             // changed: the new one, in the table's schema. Not where the base
             // did not know the old one, which it then took to be this one.
-            if sequence_renamed(from, to)
-                && let Some(name) = &sequence.name
-            {
+            if let Some(name) = sequence_renamed(from, to) {
                 steps.push_str(&format!(
                     "\nIF pg_catalog.parse_ident(pbps.pbps_seq) OPERATOR(pg_catalog.<>) \
                      ARRAY[{}, {}] THEN\n    \
@@ -2309,27 +2307,29 @@ pub(crate) fn detach_renames(names: &[pbps_model::DetachedName]) -> bool {
     })
 }
 
-/// Whether a detach renames an index clone (`ALTER INDEX ... RENAME`, which
-/// checks `CREATE` on the schema, unlike a constraint's rename).
-pub(crate) fn detach_renames_index(names: &[pbps_model::DetachedName]) -> bool {
+/// The index clones a detach renames (`ALTER INDEX ... RENAME`, which checks
+/// `CREATE` on the schema, unlike a constraint's rename), where the clone
+/// does not already carry the name.
+pub(crate) fn detach_renamed_indexes(
+    names: &[pbps_model::DetachedName],
+) -> impl Iterator<Item = &pbps_model::DetachedName> {
     names
         .iter()
-        .any(|n| n.kind == pbps_model::DetachedKind::Index && n.name.is_some())
+        .filter(|n| n.kind == pbps_model::DetachedKind::Index && n.name.is_some())
 }
 
-/// Whether a retune of an owned sequence names it afresh: the one change of
+/// The name a retune of an owned sequence gives it afresh: the one change of
 /// numbering that runs `ALTER SEQUENCE ... RENAME`.
-pub(crate) fn sequence_renamed(
+pub(crate) fn sequence_renamed<'a>(
     from: &pbps_model::ValueSource,
-    to: &pbps_model::ValueSource,
-) -> bool {
+    to: &'a pbps_model::ValueSource,
+) -> Option<&'a str> {
     use pbps_model::ValueSource;
     let (ValueSource::Sequence(was), ValueSource::Sequence(now)) = (from, to) else {
-        return false;
+        return None;
     };
-    now.name
-        .as_ref()
-        .is_some_and(|name| was.name.as_ref().is_some_and(|was| was != name))
+    let name = now.name.as_deref()?;
+    was.name.as_deref().filter(|was| *was != name).map(|_| name)
 }
 
 /// Whether a change of numbering source runs under `LOCK TABLE ... ACCESS

@@ -12,7 +12,7 @@
 //! Then the questions `doctor --plan` asks are asked as the same login, which
 //! measures that every catalog they read is readable without a grant.
 
-use pbps_db::doctor::{Asked, Demand, Holding, Right, Securable};
+use pbps_db::doctor::{Asked, Demand, Holding, Renaming, Right, Securable};
 use pbps_db::{Conn, DbError, Driver};
 use pbps_model::{GrantTarget, Permission};
 
@@ -178,6 +178,22 @@ const CASES: &[Case] = &[
               ALTER INDEX {s}.p1_id_idx RENAME TO p1_ix;",
         expect: Expect::Demand,
     },
+    // The same detach where the clone already carries its declared name: the
+    // statement renames it only `IF c <> to` (emit.rs `detach_partition`), so
+    // no `CREATE` is asked (DEC-3443.5).
+    Case {
+        shape: "DETACH where the index clone is already named",
+        setup: "CREATE TABLE {s}.p (id int) PARTITION BY RANGE (id); \
+                CREATE TABLE {s}.p1 PARTITION OF {s}.p FOR VALUES FROM (0) TO (10); \
+                CREATE INDEX p_id ON {s}.p (id); \
+                ALTER TABLE {s}.p OWNER TO {o}; ALTER TABLE {s}.p1 OWNER TO {o};",
+        parts: &["ALTER TABLE {s}.p OWNER TO {a};"],
+        run: "ALTER TABLE {s}.p DETACH PARTITION {s}.p1; \
+              DO $$ DECLARE c name := 'p1_id_idx'; BEGIN \
+              IF c <> 'p1_id_idx' THEN EXECUTE 'ALTER INDEX {s}.p1_id_idx RENAME TO x'; \
+              END IF; END $$;",
+        expect: Expect::Demand,
+    },
     // Negatives: these renames check ownership alone, so a demand for
     // `CREATE` on the schema would over-ask (a type, a column, a constraint,
     // an enum value, a trigger, a policy).
@@ -243,6 +259,40 @@ const CASES: &[Case] = &[
                 CREATE TABLE {s}.t (id int); ALTER TABLE {s}.t OWNER TO {a};",
         parts: &["GRANT CREATE ON SCHEMA {s}_to TO {a};"],
         run: "ALTER TABLE {s}.t SET SCHEMA {s}_to;",
+        expect: Expect::Demand,
+    },
+    // A move that also renames is two statements (emit.rs `rename_table`,
+    // emit/type.rs): the second names the object in the destination, which
+    // needs `USAGE` there. A move alone names the schema bare: `CREATE` only
+    // (DEC-3443.4).
+    Case {
+        shape: "SET SCHEMA alone needs no USAGE at the destination",
+        setup: "CREATE SCHEMA {s}_to AUTHORIZATION {o}; \
+                CREATE TABLE {s}.t (id int); ALTER TABLE {s}.t OWNER TO {a};",
+        parts: &["GRANT CREATE ON SCHEMA {s}_to TO {a};"],
+        run: "ALTER TABLE {s}.t SET SCHEMA {s}_to;",
+        expect: Expect::Demand,
+    },
+    Case {
+        shape: "a table moved and renamed needs USAGE at the destination",
+        setup: "CREATE SCHEMA {s}_to AUTHORIZATION {o}; \
+                CREATE TABLE {s}.t (id int); ALTER TABLE {s}.t OWNER TO {a};",
+        parts: &[
+            "GRANT CREATE ON SCHEMA {s}_to TO {a};",
+            "GRANT USAGE ON SCHEMA {s}_to TO {a};",
+        ],
+        run: "ALTER TABLE {s}.t SET SCHEMA {s}_to; ALTER TABLE {s}_to.t RENAME TO u;",
+        expect: Expect::Demand,
+    },
+    Case {
+        shape: "a type moved and renamed needs USAGE at the destination",
+        setup: "CREATE SCHEMA {s}_to AUTHORIZATION {o}; \
+                CREATE TYPE {s}.e AS ENUM ('a'); ALTER TYPE {s}.e OWNER TO {a};",
+        parts: &[
+            "GRANT CREATE ON SCHEMA {s}_to TO {a};",
+            "GRANT USAGE ON SCHEMA {s}_to TO {a};",
+        ],
+        run: "ALTER TYPE {s}.e SET SCHEMA {s}_to; ALTER TYPE {s}_to.e RENAME TO e2;",
         expect: Expect::Demand,
     },
     // A column of a declared type (emit/column.rs): `USAGE` on the type.
@@ -904,6 +954,7 @@ async fn measure(base: &str, major: &str) {
     explain_reads_no_row(base, &names).await;
     a_fenced_read_runs_no_policy_function(base, &names).await;
     questions_as_the_login(base, &names, major).await;
+    a_guarded_rename_asks_only_while_the_name_differs(base, &names, major).await;
 
     superuser(
         base,
@@ -1737,4 +1788,96 @@ async fn each_demand_shape_is_necessary_and_sufficient_on_16_and_18() {
     let current = std::env::var("PBPS_TEST_PG_DB").expect("the PostgreSQL 18 fixture");
     measure(&old, "16").await;
     measure(&current, "18").await;
+}
+
+/// A detach renames an index clone, and a retune an owned sequence, only
+/// where it does not already carry the new name (`IF c <> to`): `CREATE` on
+/// the schema is asked of the catalog as the statement reads it, held without
+/// it where the name already matches, missing where it differs, and not known
+/// where the object cannot be found (DEC-3443.5).
+async fn a_guarded_rename_asks_only_while_the_name_differs(base: &str, names: &Names, major: &str) {
+    superuser(
+        base,
+        &names.db,
+        &fill(
+            "CREATE SCHEMA g AUTHORIZATION {o}; GRANT USAGE ON SCHEMA g TO {a}; \
+             CREATE TABLE g.p (id int) PARTITION BY RANGE (id); \
+             CREATE TABLE g.p1 PARTITION OF g.p FOR VALUES FROM (0) TO (10); \
+             CREATE INDEX p_id ON g.p (id); \
+             CREATE TABLE g.s (id serial);",
+            "g",
+            names,
+        ),
+    )
+    .await;
+    let table = |name: &str| pbps_model::ObjectName::new("g", name);
+    let clone = |partition: &str, to: &str| Renaming::IndexClone {
+        partition: table(partition),
+        parent: table("p"),
+        index: "p_id".into(),
+        to: to.into(),
+    };
+    let sequence = |column: &str, to: &str| Renaming::Sequence {
+        column: table("s").column(column),
+        to: to.into(),
+    };
+    let create = || Demand::new(Right::Privilege("CREATE"), Securable::Schema("g".into()));
+    let cases = [
+        (
+            create().while_renaming(clone("p1", "p1_id_idx")),
+            Holding::Held,
+        ),
+        (
+            create().while_renaming(clone("p1", "p1_ix")),
+            Holding::Missing,
+        ),
+        (
+            create().while_renaming(clone("gone", "p1_ix")),
+            Holding::Unverified,
+        ),
+        (
+            create().while_renaming(sequence("id", "s_id_seq")),
+            Holding::Held,
+        ),
+        (
+            create().while_renaming(sequence("id", "s_other")),
+            Holding::Missing,
+        ),
+        (
+            create().while_renaming(sequence("gone", "s_other")),
+            Holding::Unverified,
+        ),
+        // Not a guarded rename: asked outright.
+        (create(), Holding::Missing),
+    ];
+    let asked: Vec<Asked> = cases
+        .iter()
+        .map(|(demand, _)| Asked {
+            demand: demand.clone(),
+            created: false,
+            regranted: Default::default(),
+        })
+        .collect();
+    let mut conn = Conn::connect(
+        Driver::Postgres,
+        &connection(base, &names.db, Some(&names.login)),
+    )
+    .await
+    .expect("connect as the login");
+    let rights = pbps_pg::doctor::plan_rights(&mut conn, &asked)
+        .await
+        .expect("every question is readable as the narrow login");
+    for (i, (demand, expected)) in cases.iter().enumerate() {
+        let said: Vec<Holding> = (rights.answers.iter())
+            .filter(|a| a.asked == i)
+            .map(|a| a.holding)
+            .collect();
+        assert_eq!(
+            said,
+            vec![*expected],
+            "PostgreSQL {major}, {:?}: {:?}",
+            demand.renaming,
+            rights.answers
+        );
+    }
 }
