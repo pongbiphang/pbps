@@ -266,10 +266,7 @@ fn select_timeline() -> String {
 /// issue #103 does not have.
 ///
 /// `state list` is a read and must never require ownership of the table to
-/// run (that is [`crate::doctor::Needed::LedgerCreation`]'s territory, and
-/// widening a read into a migration would collide with the gap tracked
-/// beside this change), so it cannot call [`ensure_tables`] to make the
-/// columns appear. An unmigrated ledger is a known shape instead — "absent,
+/// run, so it cannot call [`ensure_tables`] to make the columns appear. An unmigrated ledger is a known shape instead — "absent,
 /// empty and unreadable are three different things," and this is a fourth
 /// [`timeline`] already knows how to serve: every row on it is legacy, by
 /// construction, so [`timeline`] sends this query rather than
@@ -1265,9 +1262,8 @@ fn migration_error(e: DbError, ownership_missing: bool) -> DbError {
     let guidance = if code.as_deref() == Some(INSUFFICIENT_PRIVILEGE) && ownership_missing {
         "This is a one-time migration that needs ownership of \
          public.__pbps_state -- PostgreSQL authorizes ALTER TABLE by ownership, \
-         not by a grantable privilege. Run `pbps doctor` with the same `--db` or \
-         `--env` target as the failed command and obtain the \
-         ownership right it reports before retrying."
+         not by a grantable privilege. Connect as the table's owner or a member \
+         of that role before retrying."
     } else {
         "The timeline-column migration failed. Investigate the original database \
          or connection error in the error chain before retrying."
@@ -1538,14 +1534,12 @@ mod tests {
                     original
                 );
                 assert_eq!(
-                    message
-                        .contains("with the same `--db` or `--env` target as the failed command"),
+                    message.contains("Connect as the table's owner or a member of that role"),
                     code == Some("42501") && ownership_missing
                 );
-                assert_eq!(
-                    message.contains("right it reports"),
-                    code == Some("42501") && ownership_missing
-                );
+                // It names the right and sends nobody to `doctor`, which
+                // checks none (DEC-3443.1).
+                assert!(!message.contains("pbps doctor"), "{message}");
                 assert_eq!(
                     message.contains("Investigate the original"),
                     code != Some("42501") || !ownership_missing

@@ -154,7 +154,7 @@ impl Feature<pbps_pg::Postgres> for Postgres {
         ids: &IdsFile,
     ) -> anyhow::Result<ConnectedCheck> {
         let tables = crate::row_security::standing_owners(changes, ids)?;
-        let ownership = pbps_pg::doctor::table_ownership(conn, &tables)
+        let ownership = pbps_pg::ownership::table_ownership(conn, &tables)
             .await
             .map_err(|error| {
                 anyhow::Error::new(error).context(format!(
