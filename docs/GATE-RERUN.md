@@ -175,7 +175,7 @@ scope review in the PR, then write a JSON evidence file:
 ```
 
 Proof paths are relative to the evidence file or absolute. A proof is the
-version 2 file `proof` writes; an older one, or one without `cargo_directories`,
+version 3 file `proof` writes; an older one, or one without `cargo_directories`,
 is refused. `paths` contains
 tracked repository paths, including the defining file and every external
 module/fixture it uses; directory paths cover their descendants. Scope paths must be literal,

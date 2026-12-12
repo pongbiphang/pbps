@@ -2820,9 +2820,11 @@ stays, as a second line behind it.
 - *The inputs digest.* It is taken from the caller's environment before the
   directories are set, as `CARGO_TARGET_DIR` already was left out of it. A
   caller's own `CARGO_BUILD_BUILD_DIR` is still an input, as DEC-3106.1 says.
-- *No format change.* The proof keeps its fields, so `PROOF_VERSION` stays 2: a
-  proof recorded before this has no such component and is refused with the
-  message above.
+- *The version moves to 3.* The proof keeps its fields, but a version 2 proof
+  may have been built in a directory shared by both trees, and one whose
+  directory happens to match the new name would pass the path check, so only the
+  recorder that isolates writes 3 and `gate_rerun.py` refuses any other version
+  with the message above.
 
 *Cost.* Each proof builds cold in a directory of its own, which the shared
 sccache softens. The `pbps-proof/<tree>` directories are left in place and the

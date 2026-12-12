@@ -481,7 +481,7 @@ class IndependentFailures(Harness):
         for label, commit in (("master", self.master), ("head", git(self.repo, "rev-parse", "HEAD"))):
             path = self.runs / f"{label}-{self.counter}.json"
             tree = git(self.repo, "rev-parse", commit + "^{tree}")
-            path.write_text(json.dumps({"version": 2, "commit": commit,
+            path.write_text(json.dumps({"version": 3, "commit": commit,
                 "tree": tree, "inputs": manifest["inputs"],
                 "cargo": cargo, "test": name, "status": "ok", "returncode": 0, "valid": True,
                 "cargo_directories": [str(self.runs / f"target-{label}" / "pbps-proof" / tree)]}))
@@ -1156,10 +1156,32 @@ class IndependentFailures(Harness):
     def test_an_old_version_pass_proof_is_refused(self):
         # The field is present, so only the version can refuse it.
         for label in ("master", "head"):
-            for version in (1, None, "2"):
+            for version in (1, 2, None, "3"):
                 with self.subTest(label=label, version=version):
                     self.altered_proof(label, lambda proof: proof.update(version=version),
-                                       "pass proof is not version 2")
+                                       "pass proof is not version 3; record it again")
+
+    def test_a_version_2_proof_whose_directories_match_the_per_tree_name_is_refused(self):
+        # An operator's shared `/cache` target gave the old master proof exactly
+        # `<base>/pbps-proof/<master tree>`, so the path rule alone passes it; only
+        # the version says the recorder never isolated the build.
+        shared = self.own_directory("shared-v2")
+        before, evidence, proofs = self.recorded(master={"CARGO_TARGET_DIR": str(shared)},
+                                                 head={"CARGO_TARGET_DIR": str(shared)})
+        data = json.loads(evidence.read_text())
+        path = Path(data["names"][0]["master_pass"])
+        proof = json.loads(path.read_text())
+        self.assertEqual(proof["cargo_directories"], [str(self.proof_directory(shared, proofs["master"]["tree"]))])
+        proof["version"] = 2
+        path.write_text(json.dumps(proof))
+        self.refused_evidence(before, evidence, "pass proof is not version 3; record it again")
+
+    def test_a_version_3_proof_recorded_by_the_isolating_recorder_is_accepted(self):
+        shared = self.own_directory("shared-v3")
+        before, evidence, proofs = self.recorded(master={"CARGO_TARGET_DIR": str(shared)},
+                                                 head={"CARGO_TARGET_DIR": str(shared)})
+        self.assertEqual({proof["version"] for proof in proofs.values()}, {3})
+        self.accepted_evidence(before, evidence)
 
     def test_every_kind_of_proof_builds_and_records_per_tree_directories(self):
         target, build = self.own_directory("reported-target"), self.own_directory("reported-build")
@@ -1175,7 +1197,7 @@ class IndependentFailures(Harness):
                 result, path = self.image_proof(env=dict(env, FAKE_CARGO_ENV=str(seen)), check_args=check_args)
                 self.assertEqual(result.returncode, 0, result.stdout + result.stderr)
                 proof = json.loads(path.read_text())
-                self.assertEqual((proof["version"], proof["cargo_directories"]), (2, sorted([own_target, own_build])))
+                self.assertEqual((proof["version"], proof["cargo_directories"]), (3, sorted([own_target, own_build])))
                 # The child built where the proof says: the operator's directory is
                 # the base, and the build directory Cargo reported is too.
                 self.assertEqual({tuple(json.loads(line).items()) for line in seen.read_text().splitlines()},

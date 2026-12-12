@@ -35,7 +35,11 @@ SHARED_INPUTS = (
     "Cargo.toml", "Cargo.lock", "rust-toolchain.toml", ".cargo", ".github/workflows/ci.yml",
     *RUNNER_INPUTS)
 # 2 added `cargo_directories`, without which independence cannot be judged (#3106).
-PROOF_VERSION = 2
+# 3 means the proof was recorded by a `proof` that builds into a directory named
+# after the tree (#3164). A version 2 proof may have been built in a directory
+# the operator shared between the two trees, and a path rule alone cannot tell
+# one that happens to match the new name from one that was isolated.
+PROOF_VERSION = 3
 # `proof` builds into `<Cargo's reported directory>/pbps-proof/<tree>` (#3164).
 PROOF_DIRECTORY = "pbps-proof"
 
