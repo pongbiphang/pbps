@@ -721,18 +721,20 @@ fn overloads_dropped<'a>(
                 .iter()
                 .filter(move |d| reach.shares(schema, &d.routine.name.schema))
         });
-    let targeted = binding
-        .bindings
-        .iter()
-        .filter_map(|b| {
-            let (name, qualifier) = b.target.name.split_last()?;
+    // The expansion depends on a binding's target alone, and a view calls one
+    // target from many places: expand each distinct target once.
+    let targets: BTreeSet<_> = binding.bindings.iter().map(|b| &b.target).collect();
+    let targeted = targets
+        .into_iter()
+        .filter_map(|target| {
+            let (name, qualifier) = target.name.split_last()?;
             let departures = departing.by_target.get(name.as_str())?;
-            Some((b, qualifier.last()?, departures))
+            Some((target, qualifier.last()?, departures))
         })
-        .flat_map(move |(b, schema, departures)| {
+        .flat_map(move |(target, schema, departures)| {
             departures.iter().filter(move |d| {
                 d.object.is_some_and(|object| {
-                    object != &b.target && (reach.names.rivals)(&b.target.class, &object.class)
+                    object != target && (reach.names.rivals)(&target.class, &object.class)
                 }) && reach.shares(schema, &d.routine.name.schema)
             })
         });
