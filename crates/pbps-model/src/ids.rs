@@ -2141,7 +2141,7 @@ mod extension_tests {
     }
 
     #[test]
-    fn old_snapshots_own_no_extensions_and_new_checksums_pin_exact_packages() {
+    fn a_snapshot_without_extensions_owns_none_and_new_checksums_pin_exact_packages() {
         let old = crate::StateSnapshot::new(
             crate::StateKind::Baseline,
             "postgres",
@@ -2149,9 +2149,8 @@ mod extension_tests {
             IdsFile::default(),
             "operator",
         );
-        let mut json = serde_json::to_value(&old).unwrap();
-        json["version"] = (crate::state::OBJECT_DEPS_VERSION - 1).into();
-        json.as_object_mut().unwrap().shift_remove("object_deps");
+        let json = serde_json::to_value(&old).unwrap();
+        assert!(json["schema"].get("extensions").is_none());
         let back = crate::StateSnapshot::from_json(&json.to_string()).unwrap();
         assert!(back.schema.extensions.is_empty());
         assert!(back.ids.extensions.is_empty());

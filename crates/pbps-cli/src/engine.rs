@@ -2748,15 +2748,124 @@ mod removal_note_tests {
 }
 
 /// Snapshot and baseline retain a source UID until its approved copy commits.
+///
+/// Which side of a rebuild the database holds is read from the newest entry, so
+/// under a rebuild lineage an entry this build cannot read stops the record. It
+/// is never read as absent, and absent is refused as well
+/// (`pbps_diff::rebuild::installation`).
 pub async fn installation_ids(conn: &mut Conn, ids: &IdsFile) -> anyhow::Result<IdsFile> {
     if ids.rebuilds.is_empty() {
         return Ok(ids.clone());
     }
-    let previous = latest(conn).await?;
+    let previous = latest(conn).await.map_err(unreadable_under_a_lineage)?;
     Ok(pbps_diff::rebuild::installation(
         ids,
         previous.as_ref().map(|e| &e.snapshot),
     )?)
+}
+
+/// The refusal of [`installation_ids`] for a newest entry that cannot be read.
+///
+/// `baseline` and `snapshot` read no entry before they record, except here, so
+/// the entry's own words do not say why either was stopped: an older entry's
+/// even name `pbps baseline` as how the work goes on (DEC-3406.1). The entry's
+/// words stay, since they name the entry and why it is unreadable; what follows
+/// says why neither command records and what recording takes.
+///
+/// It names no single way out, because the entry's own differ: a newer entry is
+/// read by upgrading, as its words say, and an older or a damaged one by no
+/// build a user is expected to hold. Every other failure of the read is passed
+/// on as it is.
+fn unreadable_under_a_lineage(error: LedgerError) -> anyhow::Error {
+    let LedgerError::BadEntry { .. } = &error else {
+        return error.into();
+    };
+    anyhow::anyhow!(
+        "{error}\n\
+         In this project neither `pbps baseline` nor `pbps snapshot` records while the newest \
+         entry is one this build does not read: the identity files hold a table rebuild, and \
+         which side of it this database holds is read from that entry. Recording takes a pbps \
+         that reads the entry, or a new environment."
+    )
+}
+
+#[cfg(test)]
+mod lineage_read_tests {
+    use super::*;
+
+    /// The entry error a read of `row` gives, as `entry_from_row` builds it.
+    fn unreadable(row: &str) -> LedgerError {
+        let error = pbps_model::StateSnapshot::read_json(row).expect_err("the row is refused");
+        LedgerError::BadEntry {
+            id: 7,
+            message: error.to_string(),
+        }
+    }
+
+    fn row_at(version: u32) -> String {
+        serde_json::json!({ "version": version }).to_string()
+    }
+
+    #[test]
+    fn an_unreadable_newest_entry_under_a_lineage_is_told_what_recording_takes() {
+        let current = pbps_model::state::CURRENT_VERSION;
+        for row in [row_at(current - 1), row_at(current + 1), "{".to_owned()] {
+            let entry = unreadable(&row);
+            let cause = entry.to_string();
+            let said = unreadable_under_a_lineage(entry).to_string();
+            // The entry is still named, by its own words and first.
+            let after = said.strip_prefix(&cause).expect(&said);
+            assert!(
+                after.contains("neither `pbps baseline` nor `pbps snapshot` records")
+                    && after.contains("the identity files hold a table rebuild")
+                    && after.ends_with(
+                        "Recording takes a pbps that reads the entry, or a new environment."
+                    ),
+                "{said}"
+            );
+        }
+    }
+
+    /// The two directions keep their own remedies: nothing added under a lineage
+    /// tells a user who was told to upgrade to do something else instead.
+    #[test]
+    fn a_newer_newest_entry_under_a_lineage_is_still_read_by_upgrading() {
+        let current = pbps_model::state::CURRENT_VERSION;
+        let said = unreadable_under_a_lineage(unreadable(&row_at(current + 1))).to_string();
+        assert!(
+            said.contains("upgrade this one rather than reading it partially.")
+                && !said.contains("instead")
+                && !said.contains("Bootstrap"),
+            "{said}"
+        );
+        // Negative: the older entry is the one whose words name a baseline, and
+        // under a lineage it is told that the baseline does not record either.
+        let said = unreadable_under_a_lineage(unreadable(&row_at(current - 1))).to_string();
+        assert!(
+            said.contains("`pbps baseline --reason ...` records the database as it stands")
+                && said.contains("neither `pbps baseline` nor `pbps snapshot` records")
+                && !said.contains("upgrade"),
+            "{said}"
+        );
+    }
+
+    #[test]
+    fn every_other_failure_of_the_read_keeps_its_own_words_and_its_type() {
+        for error in [
+            LedgerError::NotInitialized,
+            LedgerError::Db(DbError::Refused("ledger query denied".into())),
+            LedgerError::Locked(pbps_db::LockInfo {
+                locked_by: "another operator".into(),
+                locked_at: "2026-10-13T00:00:00Z".into(),
+                session_lookup: None,
+            }),
+        ] {
+            let cause = error.to_string();
+            let passed = unreadable_under_a_lineage(error);
+            assert_eq!(passed.to_string(), cause);
+            assert!(passed.downcast_ref::<LedgerError>().is_some(), "{cause}");
+        }
+    }
 }
 
 pub type RebuildVerification = pbps_pg::rebuild::Verification;

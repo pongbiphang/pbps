@@ -1241,7 +1241,7 @@ record, as table expressions are (decisions 207/208, DEC-1635.4). After the
 catalog checksum has verified drift, this text overlays the existing domain
 expressions for diffing. Create records it, rename carries it, and drop removes
 it. A layout-only edit remains a declaration difference. Pull/baseline and
-older states without a record compare the engine's text. The catalog read-back
+states without a record compare the engine's text. The catalog read-back
 itself is unchanged and remains the evidence for drift.
 
 An omitted DEFAULT on a scalar derived PostgreSQL domain copies the base's
@@ -2960,10 +2960,11 @@ or reference-data rows. A script hash identifies bytes read while recording,
 not proof that those bytes ran. Contract assertions (#2401), constraints and
 drop preconditions check truth separately.
 
-Snapshot version 34 carries this payload. Versions 6–33 stay readable as their
-original versions; appending upgrades by copying into a new version-34 entry,
-without rewriting history. Both engines need no new SQL columns. Older clients
-refuse the new snapshot version. Data-work and failed-attempt rows do not
+Snapshot version 34 carries this payload. Appending copies the newest state into
+a new entry at the current version, without rewriting history; a ledger whose
+newest entry is at an older version is refused by that version (DEC-3406.1).
+Both engines need no new SQL columns. Older clients refuse the new snapshot
+version. Data-work and failed-attempt rows do not
 establish deployed-schema commit evidence; Apply, Baseline, Bootstrap and
 Staged do. List shows the event kind, operator and reason using projections;
 show's human/JSON output exposes the complete payload. Drift, verify and the

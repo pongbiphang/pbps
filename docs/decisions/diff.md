@@ -1016,6 +1016,8 @@ Pinned by `a_gin_index_over_jsonb_round_trips_and_changes_as_a_typed_plan`
 (`crates/pbps-pg/tests/live.rs`), which reads hand-written DDL, rebuilds it,
 replaces and drops an index, and refuses to take a B-tree for the GIN index.
 
+Superseded by DEC-3406.1 (#3406): versions 6 to 9 are no longer read.
+
 <a id="dec-1169-2"></a>
 
 **DEC-1169.2. An index key is a column or an expression, and which one is
@@ -1069,6 +1071,8 @@ Pinned by `a_btree_expression_index_round_trips_and_changes_as_a_typed_plan`
 (`crates/pbps-pg/tests/live.rs`) and
 `a_declared_expression_index_is_dropped_and_restored_around_a_function_rebuild`
 (`crates/pbps-cli/tests/flow_pg.rs`).
+
+Superseded by DEC-3406.1 (#3406): an older state is no longer read; an older plan is refused by its own number.
 
 <a id="dec-1118-1"></a>
 
@@ -1208,6 +1212,8 @@ and `a_generated_columns_expression_change_is_refused_by_name_before_postgres_17
 generation expression that names a function the plan creates or rebuilds
 follows that create, with what may read the column after it, and an
 expression change moves only when its text names one.*
+
+Superseded by DEC-3406.1 (#3406): versions 6 to 11 are no longer read.
 
 <a id="dec-981-2"></a>
 

@@ -1,7 +1,6 @@
 //! The saved form of the declared annotations: a flat list of edges (DEC-2469.7).
 
 use super::{ObjectDeps, ObjectRef, Problem};
-use crate::ModuleDeps;
 use schemars::JsonSchema;
 use serde::{Deserialize, Deserializer, Serialize};
 use std::collections::BTreeSet;
@@ -70,17 +69,6 @@ impl ObjectEdges {
                 })
             },
         )))
-    }
-
-    /// A state row written before `object_deps` held module edges only.
-    pub fn from_legacy(deps: &ModuleDeps) -> Self {
-        Self::from_edges(deps.iter().flat_map(|(owner, targets)| {
-            let module = |id: &crate::ModuleId| ObjectRef::whole(super::Root::Module(id.clone()));
-            targets.iter().map(move |target| ObjectEdge {
-                owner: module(owner),
-                target: module(target),
-            })
-        }))
     }
 
     /// The in-memory form, one entry per owner.

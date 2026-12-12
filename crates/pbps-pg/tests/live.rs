@@ -12923,9 +12923,29 @@ async fn a_row_from_another_development_build_is_refused_by_latest_and_still_lis
         .expect("record this build's row");
     let mut foreign = snapshot(StateKind::Apply);
     foreign.format_fingerprint = Some("ab".repeat(32));
-    state::record(&mut db.conn, &foreign)
+    // The recorder refuses the fingerprint and writes nothing (DEC-3406.1).
+    let refused = state::record(&mut db.conn, &foreign)
         .await
-        .expect("writing never checks the fingerprint");
+        .expect_err("another build's row is not recorded");
+    assert!(
+        matches!(refused, LedgerError::BadEntry { id: 0, .. }),
+        "{refused:?}"
+    );
+    let before = state::timeline(&mut db.conn, 10).await.expect("timeline");
+    assert_eq!(before.len(), 1, "the refused row was not written");
+    // So the other build's row is made by hand: a row this build recorded,
+    // then given the other fingerprint. The projected number does not change.
+    let id = state::record(&mut db.conn, &snapshot(StateKind::Apply))
+        .await
+        .expect("record the row to rewrite");
+    let foreign_json = serde_json::to_string(&foreign).expect("serialize");
+    db.conn
+        .execute_with(
+            "UPDATE public.__pbps_state SET state_json = $1 WHERE id = $2",
+            &[foreign_json.as_str().into(), id.into()],
+        )
+        .await
+        .expect("rewrite the row as another build would have written it");
 
     match state::latest(&mut db.conn).await {
         Err(LedgerError::BadEntry { message, .. }) => {
@@ -36216,6 +36236,9 @@ async fn timeline_answers_a_never_migrated_ledger_without_ever_calling_ensure_ta
 /// refuses the same version — never present it as ordinary data with counts.
 /// The positive case sits beside it: a row at a version this build reads is
 /// not refused.
+///
+/// This build's own recorder never writes such a row: it refuses the number
+/// and leaves the ledger as it was, which the test asserts first.
 #[tokio::test]
 #[ignore = "needs a live PostgreSQL; set PBPS_TEST_PG_DB (see scripts/live-tests-pg.sh)"]
 async fn a_projected_row_from_a_newer_pbps_is_unsupported_not_ordinary_data() {
@@ -36242,9 +36265,34 @@ async fn a_projected_row_from_a_newer_pbps_is_unsupported_not_ordinary_data() {
         "live-test",
     );
     future.version = pbps_model::state::CURRENT_VERSION + 1;
-    state::record(&mut db.conn, &future)
+    // The recorder refuses the number and writes nothing (DEC-3406.1).
+    let refused = state::record(&mut db.conn, &future)
         .await
-        .expect("record a row a newer pbps wrote — writing never checks the version");
+        .expect_err("a row at another number is not recorded");
+    assert!(
+        matches!(refused, pbps_db::LedgerError::BadEntry { id: 0, .. }),
+        "{refused:?}"
+    );
+    let before = state::timeline(&mut db.conn, 10).await.expect("timeline");
+    assert_eq!(before.len(), 1, "the refused row was not written");
+
+    // So the newer build's row is made by hand: a row this build recorded,
+    // then given the newer number in both places a recorder writes it.
+    let id = state::record(&mut db.conn, &ok)
+        .await
+        .expect("record the row to rewrite");
+    let future_json = serde_json::to_string(&future).expect("serialize");
+    db.conn
+        .execute_with(
+            "UPDATE public.__pbps_state SET state_json = $1, state_version = $2 WHERE id = $3",
+            &[
+                future_json.as_str().into(),
+                (pbps_model::state::CURRENT_VERSION as i32 + 1).into(),
+                id.into(),
+            ],
+        )
+        .await
+        .expect("rewrite the row as a newer pbps would have written it");
 
     let rows = state::timeline(&mut db.conn, 10)
         .await

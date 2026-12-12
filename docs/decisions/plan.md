@@ -176,6 +176,8 @@ which says how to add an entry here.
     `docs/STATUS.md` under open items, because a decision that has to be acted
     on months later is worthless anywhere a reader does not look.
 
+    Superseded by DEC-3406.1 (#3406): the state reader's pre-release upgrade path goes now, not at the first tagged release; only the reset of the numbers to 1 still waits for it.
+
 <a id="decision-155"></a>
 
 155. **A baseline is read at the paths its own revision used.** `schema_dir`

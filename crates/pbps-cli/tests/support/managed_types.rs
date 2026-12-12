@@ -157,7 +157,7 @@ fn domain_expression_records_converge_without_masking_layout_changes_or_live_dri
 
 #[test]
 #[ignore = "needs live PostgreSQL 16 and 18"]
-fn adopted_domains_and_older_states_keep_engine_expression_text() {
+fn adopted_domains_keep_engine_expression_text() {
     for server in [
         server(),
         std::env::var("PBPS_TEST_PG_OLD_DB").expect("PG 16 fixture"),
@@ -185,15 +185,6 @@ fn adopted_domains_and_older_states_keep_engine_expression_text() {
                 serde_json::from_slice(&std::fs::read(&path).unwrap()).unwrap();
             assert!(plan.changes.is_empty());
         };
-        clean();
-        // Version 30 predates `object_deps`, and a row of that age may not hold it
-        // (it is empty here: no module is declared).
-        on_server(
-            db,
-            "UPDATE public.__pbps_state SET state_version = 30, state_json = jsonb_set(state_json::jsonb - 'object_deps', '{version}', '30')::text",
-        );
-        assert_eq!(latest_snapshot(db).version, 30);
-        assert!(latest_snapshot(db).declared.types.is_empty());
         clean();
         succeeds(d.run(&["verify", "--db", db]));
     }

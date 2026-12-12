@@ -871,7 +871,9 @@ fn baseline_can_come_from_a_snapshot_file_without_git() {
     // Assemble a state snapshot by hand; Phase 3's pbps snapshot will produce it.
     let ids: serde_json::Value = serde_json::to_value(crate::idtree::model(&d.dir)).unwrap();
     let snap = serde_json::json!({
-        "version": 6,
+        "version": pbps_model::state::CURRENT_VERSION,
+        "format_fingerprint": pbps_model::format::STATE.identity(),
+        "object_deps": [],
         "kind": "baseline",
         "schema": { "tables": { "dbo.t": { "columns": {
             "id": { "type": "bigint", "nullable": false }
@@ -14805,8 +14807,8 @@ fn a_state_list_envelope_with_a_zero_limit_is_refused_by_the_published_schema() 
 /// One entry this build cannot read does not erase the history above it, and
 /// the two ways it can be unreadable stay apart.
 ///
-/// An environment upgraded across a state-format change keeps rows older than
-/// `OLDEST_READABLE_VERSION`. Reading the timeline through the same reader
+/// An environment upgraded across a state-format change keeps rows at a number
+/// this build does not read. Reading the timeline through the same reader
 /// `latest` uses made one such row fail the whole call, so an environment with
 /// a valid current baseline answered "when was this last applied to?" with an
 /// error. The row is carried instead, with its projected columns and the
@@ -14833,11 +14835,11 @@ fn state_list_carries_an_unreadable_entry_rather_than_losing_the_timeline() {
         0
     );
 
-    // Row 2: from before this build's oldest readable version. The reader takes
+    // Row 2: from before this build's version. The reader takes
     // the version out of the envelope before parsing the shape, so this is a
     // version answer and not "unknown field `on`" — which is what makes it
     // worth writing by hand rather than copying a current row.
-    let old = pbps_model::state::OLDEST_READABLE_VERSION - 1;
+    let old = pbps_model::state::CURRENT_VERSION - 1;
     on_server(
         &connection,
         &format!(

@@ -112,7 +112,7 @@ impl StoredEntry {
 /// to work with — `latest` is right to refuse. A timeline is the list of what
 /// happened, and every row of it exists whether or not this build understands
 /// the snapshot inside: an environment upgraded across a state-format change
-/// keeps rows older than `OLDEST_READABLE_VERSION`, and letting one of them
+/// keeps rows at a number this build does not read, and letting one of them
 /// erase the history above it would answer "when was this database last
 /// applied to?" with an error (SPEC §14.1).
 #[derive(Debug, Clone, PartialEq, Eq)]
@@ -620,7 +620,7 @@ mod tests {
             .expect_err("a future version must be refused");
         assert!(matches!(err, pbps_model::Unreadable::UnsupportedVersion(_)));
 
-        let too_old = pbps_model::state::OLDEST_READABLE_VERSION - 1;
+        let too_old = pbps_model::state::CURRENT_VERSION - 1;
         let err = TimelineState::from_projected(too_old, 3, 1, None)
             .expect_err("a version older than this build reads must be refused too");
         assert!(matches!(err, pbps_model::Unreadable::UnsupportedVersion(_)));

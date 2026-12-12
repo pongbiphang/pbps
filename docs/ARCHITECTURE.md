@@ -389,5 +389,5 @@ collation checks remain in the SQL Server planning adapter. No persisted model
 changes beyond the field: `Hints` carries `Annotations`, and the saved plan and
 state write the declared set as `object_deps` (a flat sorted list of reference
 pairs) through `Annotations::wire`; the state always writes it and the plan omits
-an empty list. A state row older than the cut
-`OBJECT_DEPS_VERSION` is converted on read; a plan is never migrated.
+an empty list. Neither is migrated: a state row at an older number is refused by
+that number (DEC-3406.1).

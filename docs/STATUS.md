@@ -480,14 +480,14 @@ Before the first release, the plan, state and schema-set formats carry no
 compatibility promise.
 
 The plan file, the state snapshot and the published editor schemas are each
-several versions in, and the snapshot reader carries an upgrade path from the
-older ones — but this tool has never been released: the workspace is `0.0.0`
-and there is no tag. Those numbers therefore record a history nobody has, and
-the upgrade path leads from versions no deployment ever wrote. **At the first
-tagged release, reset `plan::CURRENT_VERSION`, `state::CURRENT_VERSION` and
-`integration::SCHEMA_VERSION` to 1 and drop `state::OLDEST_READABLE_VERSION`'s
-back-compatibility with the pre-release numbering** (DECISIONS 145). Until
-then no change moves a number: each format records a fingerprint of its own
+several versions in, but this tool has never been released: the workspace is
+`0.0.0` and there is no tag. Those numbers therefore record a history nobody
+has. The snapshot reader reads the current number only and refuses an older
+one by name, with the remedy: no upgrade path is kept for an artifact only an
+earlier development build wrote (DEC-3406.1). **At the first tagged release,
+reset `plan::CURRENT_VERSION`, `state::CURRENT_VERSION` and
+`integration::SCHEMA_VERSION` to 1** (DECISIONS 145). Until then no change
+moves a number: each format records a fingerprint of its own
 shape beside it, a reader refuses another development build's artifact, and a
 change adds no number, no archive and no history comment (DEC-2412.2,
 DEC-2412.3). The reset and the first freeze follow

@@ -7,6 +7,7 @@ use crate::certified_fixture::FixtureEmission;
 use pbps_dialect::Dialect;
 use pbps_model::GrantChange;
 use pbps_model::ModuleChange;
+use pbps_model::object_ref::{ObjectEdge, ObjectEdges, ObjectRef, Root};
 use pbps_model::{
     Change, ChangeSet, Declared, IdsFile, Module, ModuleId, ModuleKind, PlanBaseline, PlanOrigin,
     PlannedChange, RoutineId, SavedPlan, Schema, StateKind, StateSnapshot, TableName,
@@ -91,8 +92,11 @@ fn artifacts(text: &str, dialect: &dyn Dialect) -> (Schema, SavedPlan, StateSnap
         ChangeSet { changes },
         ids.clone(),
     );
-    plan.object_deps =
-        pbps_model::object_ref::ObjectEdges::from_legacy(&[(view, [routine].into())].into());
+    let whole = |id| ObjectRef::whole(Root::Module(id));
+    plan.object_deps = ObjectEdges::from_edges([ObjectEdge {
+        owner: whole(view),
+        target: whole(routine),
+    }]);
     let mut state =
         StateSnapshot::new(StateKind::Apply, "postgres", schema.clone(), ids, "fixture");
     state.declared = Declared::from_schema(&schema);
@@ -108,7 +112,7 @@ fn routine_and_module_artifacts_keep_master_bytes_and_filename_components() {
         &pbps_pg::Postgres::new() as &dyn FixtureEmission,
         &pbps_mssql::Mssql,
     ] {
-        let (schema, mut plan, mut state) = artifacts(NAME, dialect);
+        let (schema, mut plan, state) = artifacts(NAME, dialect);
         let current_checksum = plan.wire_fingerprint();
         let sql = plan
             .changes
@@ -180,8 +184,6 @@ fn routine_and_module_artifacts_keep_master_bytes_and_filename_components() {
             .join(dialect.name());
         let historical_checksum = std::fs::read_to_string(root.join("plan.sha256")).unwrap();
         plan = plan.as_written_at(42);
-        state = state.as_written_at(25);
-        state.plan_checksum = Some(historical_checksum.clone());
         let outputs = [
             ("schema.json", serde_json::to_string(&schema).unwrap()),
             ("state.sha256", state_checksum(&schema, &state.ids)),
@@ -203,12 +205,9 @@ fn routine_and_module_artifacts_keep_master_bytes_and_filename_components() {
             serde_json::from_str::<SavedPlan>(&serde_json::to_string(&plan).unwrap()).unwrap(),
             plan
         );
-        // The captured row is the historical input: it carries the edge as
-        // `module_deps`, which no current struct can write, so it is read and
-        // must convert to the edge the fixture builds (DEC-2469.7).
+        // The state this build writes reads back whole, names and edge included.
         assert_eq!(
-            StateSnapshot::from_json(&std::fs::read_to_string(root.join("state.json")).unwrap())
-                .unwrap(),
+            StateSnapshot::from_json(&serde_json::to_string(&state).unwrap()).unwrap(),
             state
         );
         let (_, mut ordinary, _) = artifacts("ordinary", dialect);

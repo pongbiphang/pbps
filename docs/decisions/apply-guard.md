@@ -208,6 +208,8 @@ which says how to add an entry here.
     went — it passed unchanged with the boundary put back to 3. A historical
     format version is a fixed thing and the test now names it.
 
+    Superseded by DEC-3406.1 (#3406): `OLDEST_READABLE_VERSION` is gone, and no older state version is read; the rule about absence stands.
+
 <a id="decision-161"></a>
 
 161. **A postcondition is only fair once the statement has run, and only
