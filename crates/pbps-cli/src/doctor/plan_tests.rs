@@ -1543,3 +1543,84 @@ fn numbering_by_table_follows_a_rename_and_keeps_other_tables_apart() {
     numbering.after(&[moved.column("id")], &[]);
     assert!(seen(&numbering, &moved).is_empty());
 }
+
+fn delete(table: &str, key: usize) -> Change {
+    Change::Row(RowChange::DeleteRow {
+        table: t(table),
+        key_column: "id".into(),
+        key: pbps_model::RowKey::from(key.to_string().as_str()),
+        cause: pbps_model::change::DeleteCause::Undeclared,
+        row: Default::default(),
+        dropped: Default::default(),
+        types: Default::default(),
+        after_types: Default::default(),
+        key_type: None,
+    })
+}
+
+fn drop_key(child: &str, name: &str) -> Change {
+    Change::Constraint(pbps_model::ConstraintChange::DropForeignKey {
+        table: t(child),
+        name: name.into(),
+    })
+}
+
+/// The deletes of one table in one generation of the plan are one demand
+/// built once: the walk of a plan with many deletes, drops of keys, a grant,
+/// a creation and a rename between them gives the demands, their order and
+/// every `spent_by` that building each delete's demand gave.
+#[test]
+fn deletes_of_one_table_share_a_demand_per_generation_as_building_each_gave() {
+    let mut changes = Vec::new();
+    for round in 0..8 {
+        for key in 0..40 {
+            for table in ["app.p0", "app.p1", "app.p2", "app.fresh"] {
+                changes.push(delete(table, round * 100 + key));
+            }
+        }
+        // Between rounds: a dropped key, then a grant, a creation or a
+        // rename, or nothing the generation depends on.
+        changes.push(drop_key("app.c", &format!("fk{round}")));
+        match round % 4 {
+            0 => changes.push(Change::Permission(pbps_model::GrantChange::Grant {
+                role: "reader".into(),
+                target: pbps_model::GrantTarget::Object(t("app.p0")),
+                permissions: [pbps_model::Permission::Select].into(),
+            })),
+            1 => changes.push(create(&format!("app.n{round}"))),
+            2 => changes.push(rename("app.p2", "app.p2b")),
+            // Only the dropped key: the generation moves on it alone.
+            _ => {}
+        }
+        changes.push(set_default("app.p1"));
+    }
+    changes.insert(0, create("app.fresh"));
+    let statements: Vec<Vec<Statement>> = changes
+        .iter()
+        .map(|_| vec![Statement::new("SELECT 1;")])
+        .collect();
+    let steps: Vec<(usize, &[Statement])> = (statements.iter().enumerate())
+        .map(|(i, s)| (i, s.as_slice()))
+        .collect();
+    let walk = |memoise| walk_with(memoise, &changes, &steps, std::iter::empty(), pg).unwrap();
+    let (shared, built) = (walk(true), walk(false));
+    assert_eq!(shared.asked, built.asked);
+    assert_eq!(shared.spent_by, built.spent_by);
+    assert_eq!(shared.by_creation.len(), built.by_creation.len());
+    // The comparison is not vacuous: the referrers are asked in several
+    // generations, each carrying the keys dropped before it.
+    let referrers: Vec<&Asked> = (shared.asked.iter())
+        .filter(|a| matches!(&a.demand.on, Securable::Referrers(..)))
+        .collect();
+    let gone = |a: &&Asked| {
+        if let Securable::Referrers(_, gone) = &a.demand.on {
+            gone.len()
+        } else {
+            0
+        }
+    };
+    assert!(referrers.iter().any(|a| gone(a) == 0), "{referrers:?}");
+    assert!(referrers.iter().any(|a| gone(a) >= 7), "{referrers:?}");
+    // Negative: far fewer demands than deletes, one spender list per.
+    assert!(shared.asked.len() < 500, "{}", shared.asked.len());
+}

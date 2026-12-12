@@ -43,6 +43,9 @@ impl Walk {
     /// Asks `need` of the database as it stands before the plan: met by an
     /// earlier creation, or under the name an earlier rename moved it from.
     /// `own` is what the spending change itself creates.
+    ///
+    /// Returns where the demand stands in `asked`, or `None` where creation
+    /// met it and it is only noted.
     fn take(
         &mut self,
         mut need: Demand,
@@ -51,7 +54,7 @@ impl Walk {
         own: &[Securable],
         renamed: &Renames,
         regrants: &Regrants,
-    ) {
+    ) -> Option<usize> {
         // The creations that own it are looked up by key, not found by a
         // scan of every creation: a plan creating N tables asked N demands
         // of N creations.
@@ -70,7 +73,7 @@ impl Walk {
         let grant = matches!(need.right, Right::GrantOption(_));
         if let (true, false, false, Some(at)) = (by_creation, privilege, grant, by) {
             self.by_creation.push((need, at));
-            return;
+            return None;
         }
         let created = by_creation || (privilege && own.iter().any(|c| owners.contains(c)));
         need.on = renamed.before(need.on);
@@ -90,11 +93,16 @@ impl Walk {
             regranted,
         };
         match self.index.get(&asked) {
-            Some(&i) => self.spent_by[i].push(by),
+            Some(&i) => {
+                self.spent_by[i].push(by);
+                Some(i)
+            }
             None => {
-                self.index.insert(asked.clone(), self.asked.len());
+                let i = self.asked.len();
+                self.index.insert(asked.clone(), i);
                 self.asked.push(asked);
                 self.spent_by.push(vec![by]);
+                Some(i)
             }
         }
     }
@@ -297,10 +305,29 @@ pub(crate) fn walk<'a>(
     data: impl Iterator<Item = &'a ObjectName>,
     demands: impl Fn(&Change, &[Statement]) -> Option<Demands>,
 ) -> Option<Walk> {
+    walk_with(true, changes, steps, data, demands)
+}
+
+/// [`walk`], where `memoise` is off only for the test that compares it with
+/// the construction of every demand it replaces.
+fn walk_with<'a>(
+    memoise: bool,
+    changes: &[Change],
+    steps: &[(usize, &[Statement])],
+    data: impl Iterator<Item = &'a ObjectName>,
+    demands: impl Fn(&Change, &[Statement]) -> Option<Demands>,
+) -> Option<Walk> {
     let (mut walk, mut created, mut renamed) =
         (Walk::default(), Created::new(), Renames::default());
     let mut dropped_keys = std::collections::BTreeSet::new();
     let mut regrants = Regrants::new();
+    // What a demand's answer depends on changes only where a step creates,
+    // renames, grants or drops a key: the walk's generation. A table's
+    // referrers asked again in the same generation are the demand already
+    // asked, so the later deletes of it neither rebuild the demand nor
+    // copy every dropped key into it.
+    let mut generation = 0_usize;
+    let mut referrers: BTreeMap<(usize, Right, ObjectName), usize> = BTreeMap::new();
     let mut numbering = Numbering::default();
     let mut position = 0;
     for (change, statements) in steps {
@@ -312,7 +339,20 @@ pub(crate) fn walk<'a>(
             continue;
         }
         walk.spans.insert(at, statements.len());
+        let mut moved = false;
         for mut need in d.needs {
+            let seen = if let Securable::Referrers(table, _) = &need.on
+                && memoise
+                && d.creates.is_empty()
+            {
+                Some((generation, need.right.clone(), table.clone()))
+            } else {
+                None
+            };
+            if let Some(&i) = seen.as_ref().and_then(|key| referrers.get(key)) {
+                walk.spent_by[i].push(Some(at));
+                continue;
+            }
             if let Securable::Referrers(_, gone) = &mut need.on {
                 gone.extend(dropped_keys.iter().cloned());
             }
@@ -329,11 +369,16 @@ pub(crate) fn walk<'a>(
             } else {
                 &d.creates
             };
-            walk.take(need, Some(at), &created, own, &renamed, &regrants);
+            let at_index = walk.take(need, Some(at), &created, own, &renamed, &regrants);
+            if let (Some(key), Some(i)) = (seen, at_index) {
+                referrers.insert(key, i);
+            }
         }
         if let Some((on, permissions, role)) = regrant(change, &renamed) {
             regrants.entry(on).or_default().push((permissions, role));
+            moved = true;
         }
+        moved |= !(d.creates.is_empty() && d.renames.is_empty() && d.drops_keys.is_empty());
         numbering.after(&d.defaults_gone, &d.serials);
         for (from, to) in d.renames {
             numbering.renamed(&from, &to);
@@ -353,6 +398,7 @@ pub(crate) fn walk<'a>(
             *created.entry(c).or_default() += 1;
         }
         dropped_keys.extend(d.drops_keys);
+        generation += usize::from(moved);
     }
     // The read-back names each table, so it needs its schema's `USAGE` too.
     for table in data {

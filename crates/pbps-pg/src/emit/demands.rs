@@ -68,7 +68,10 @@ pub(crate) fn demands(change: &Change, statements: &[pbps_dialect::Statement]) -
             }
             TableChange::RenameTable { from, to, .. } => {
                 d.own(from);
-                d.moved(&from.schema, &to.schema);
+                // Both the move (`SET SCHEMA`) and the rename check `CREATE`
+                // on the schema the table ends up in, even within one schema
+                // (measured on 16 and 18, DEC-3443.3).
+                d.create_in(&to.schema);
                 d.rename(rel(from), rel(to));
             }
             // SQLite's; this emitter refuses it, so nothing runs.
@@ -127,6 +130,11 @@ pub(crate) fn demands(change: &Change, statements: &[pbps_dialect::Statement]) -
                 if crate::emit::detach_renames(names) {
                     d.own(table);
                     d.privilege(LOCKS, rel(parent));
+                }
+                // An index clone is renamed with `ALTER INDEX`, which checks
+                // `CREATE` on its schema; a constraint's rename does not.
+                if crate::emit::detach_renames_index(names) {
+                    d.create_in(&table.schema);
                 }
             }
             PartitionChange::AttachPartition { table, parent, .. } => {
@@ -190,6 +198,11 @@ pub(crate) fn demands(change: &Change, statements: &[pbps_dialect::Statement]) -
                 column, from, to, ..
             } => {
                 d.own(&column.table);
+                // A retune that renames the owned sequence: `ALTER SEQUENCE
+                // ... RENAME` checks `CREATE` on its schema.
+                if crate::emit::sequence_renamed(from, to) {
+                    d.create_in(&column.table.schema);
+                }
                 if crate::emit::numbering_locks(from, to) {
                     d.privilege(LOCKS, rel(&column.table));
                 }
@@ -443,7 +456,9 @@ pub(crate) fn demands(change: &Change, statements: &[pbps_dialect::Statement]) -
             }
             SearchChange::RenameSearch { from, to, .. } => {
                 d.need(Right::Ownership, search_object(from));
-                d.moved(from.name.schema(), to.name.schema());
+                // `AlterObjectRename_internal` checks `CREATE` on the schema,
+                // and a search rename never leaves it (DEC-2728.5).
+                d.create_in(to.name.schema());
                 d.rename(search_object(from), search_object(to));
             }
         },

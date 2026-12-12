@@ -1899,3 +1899,31 @@ here: the PostgreSQL emitter refuses every role change as a by-hand step
 Rejected: a required parameter on `Statement::new`, since probes
 and ledger writes are not statements of a change; and a trait method alone,
 since a body that ignores a new variant still compiles.
+
+<a id="dec-3443-3"></a>
+
+**DEC-3443.3. A rename asks `CREATE` on its schema for exactly the kinds the
+engine asks it for (#3443).** PostgreSQL's `AlterObjectRename_internal` and
+`RenameRelation` check `CREATE` on the object's namespace, even for its owner
+and even within one schema; `ALTER TYPE ... RENAME` and the renames of a
+column, a constraint, an enum value, a trigger and a policy check ownership
+alone. `moved` asked for `CREATE` only when a rename changed schema, so a
+same-schema rename of a table or a text search object passed `doctor --plan`
+and was refused by `apply`. Measured on 16.15 and 18.6, identical, as an
+owner holding `USAGE` and no `CREATE`, over the statement the emitter writes
+(`demands3443` holds the cases that run; the table is the whole sweep):
+
+| Rename | Without `CREATE` | Asked now |
+|---|---|---|
+| table, partition, partitioned table | refused | `CREATE` on the schema it ends in (`RenameTable`, always) |
+| text search configuration, dictionary | refused | `CREATE` (`RenameSearch`; it never leaves its schema, DEC-2728.5) |
+| sequence | refused | `CREATE`, where a retune names the owned sequence afresh (`sequence_renamed`) |
+| index | refused | `CREATE`, where a detach renames an index clone (`detach_renames_index`) |
+| view, materialized view, function, procedure, aggregate, collation, statistics | refused | no change renames them |
+| type (enum, domain, composite), enum swap | accepted | none (a move to another schema still asks, `moved`) |
+| column, table constraint, enum value, trigger, policy | accepted | none |
+| schema | refused: `CREATE` on the database | not planned |
+
+A constraint clone's rename in a detach asks none: `ALTER TABLE ... RENAME
+CONSTRAINT` is among the accepted. A new rename arm states its schema right
+by this table.

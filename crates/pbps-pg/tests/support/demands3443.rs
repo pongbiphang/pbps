@@ -115,6 +115,86 @@ const CASES: &[Case] = &[
         run: "CREATE TABLE {s}.n (id int);",
         expect: Expect::Demand,
     },
+    // A rename within its schema (DEC-3443.3, measured on 16 and 18): a
+    // table, a text search object, a sequence and an index are refused
+    // without `CREATE` on the schema, by `AlterObjectRename_internal` and
+    // `RenameRelation`.
+    Case {
+        shape: "RENAME TABLE within its schema",
+        setup: "CREATE TABLE {s}.t (id int); ALTER TABLE {s}.t OWNER TO {o};",
+        parts: &[
+            "ALTER TABLE {s}.t OWNER TO {a};",
+            "GRANT CREATE ON SCHEMA {s} TO {a};",
+        ],
+        run: "ALTER TABLE {s}.t RENAME TO t2;",
+        expect: Expect::Demand,
+    },
+    Case {
+        shape: "RENAME TEXT SEARCH CONFIGURATION within its schema",
+        setup: "CREATE TEXT SEARCH CONFIGURATION {s}.c (COPY = simple); \
+                ALTER TEXT SEARCH CONFIGURATION {s}.c OWNER TO {o};",
+        parts: &[
+            "ALTER TEXT SEARCH CONFIGURATION {s}.c OWNER TO {a};",
+            "GRANT CREATE ON SCHEMA {s} TO {a};",
+        ],
+        run: "ALTER TEXT SEARCH CONFIGURATION {s}.c RENAME TO c2;",
+        expect: Expect::Demand,
+    },
+    Case {
+        shape: "RENAME TEXT SEARCH DICTIONARY within its schema",
+        setup: "CREATE TEXT SEARCH DICTIONARY {s}.d (TEMPLATE = simple); \
+                ALTER TEXT SEARCH DICTIONARY {s}.d OWNER TO {o};",
+        parts: &[
+            "ALTER TEXT SEARCH DICTIONARY {s}.d OWNER TO {a};",
+            "GRANT CREATE ON SCHEMA {s} TO {a};",
+        ],
+        run: "ALTER TEXT SEARCH DICTIONARY {s}.d RENAME TO d2;",
+        expect: Expect::Demand,
+    },
+    // A retune that names an owned sequence afresh (emit.rs `numbering`).
+    Case {
+        shape: "RENAME SEQUENCE within its schema",
+        setup: "CREATE SEQUENCE {s}.q; ALTER SEQUENCE {s}.q OWNER TO {o};",
+        parts: &[
+            "ALTER SEQUENCE {s}.q OWNER TO {a};",
+            "GRANT CREATE ON SCHEMA {s} TO {a};",
+        ],
+        run: "ALTER SEQUENCE {s}.q RENAME TO q2;",
+        expect: Expect::Demand,
+    },
+    // A detach renaming an index clone (emit.rs `detach_partition`).
+    Case {
+        shape: "RENAME INDEX clone after a DETACH",
+        setup: "CREATE TABLE {s}.p (id int) PARTITION BY RANGE (id); \
+                CREATE TABLE {s}.p1 PARTITION OF {s}.p FOR VALUES FROM (0) TO (10); \
+                CREATE INDEX p_id ON {s}.p (id); \
+                ALTER TABLE {s}.p OWNER TO {o}; ALTER TABLE {s}.p1 OWNER TO {o};",
+        parts: &[
+            "ALTER TABLE {s}.p OWNER TO {a};",
+            "ALTER TABLE {s}.p1 OWNER TO {a};",
+            "GRANT CREATE ON SCHEMA {s} TO {a};",
+        ],
+        run: "ALTER TABLE {s}.p DETACH PARTITION {s}.p1; \
+              ALTER INDEX {s}.p1_id_idx RENAME TO p1_ix;",
+        expect: Expect::Demand,
+    },
+    // Negatives: these renames check ownership alone, so a demand for
+    // `CREATE` on the schema would over-ask (a type, a column, a constraint,
+    // an enum value, a trigger, a policy).
+    Case {
+        shape: "RENAME TYPE, COLUMN, CONSTRAINT and VALUE need no CREATE",
+        setup: "CREATE TYPE {s}.e AS ENUM ('a'); ALTER TYPE {s}.e OWNER TO {o}; \
+                CREATE TABLE {s}.t (id int PRIMARY KEY, c int); \
+                ALTER TABLE {s}.t OWNER TO {o};",
+        parts: &[
+            "ALTER TYPE {s}.e OWNER TO {a};",
+            "ALTER TABLE {s}.t OWNER TO {a};",
+        ],
+        run: "ALTER TYPE {s}.e RENAME TO e2; ALTER TYPE {s}.e2 RENAME VALUE 'a' TO 'b'; \
+              ALTER TABLE {s}.t RENAME COLUMN c TO c2; \
+              ALTER TABLE {s}.t RENAME CONSTRAINT t_pkey TO t_pk2;",
+        expect: Expect::Demand,
+    },
     // `CREATE INDEX` (emit/index.rs): the table's owner, and `CREATE` on the
     // schema the index goes into, which `DefineIndex` checks again.
     Case {

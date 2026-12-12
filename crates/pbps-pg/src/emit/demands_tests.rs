@@ -1337,3 +1337,133 @@ fn what_numbering_statements_do_is_what_they_ask() {
         );
     }
 }
+
+/// A rename within its schema asks `CREATE` there for every kind the engine
+/// refuses without it, and for none it accepts (measured on 16 and 18,
+/// DEC-3443.3). A table and a text search object were asked only when they
+/// moved schema.
+#[test]
+fn a_rename_asks_create_on_its_schema_exactly_where_the_engine_does() {
+    let create = |schema: &str| (Right::Privilege("CREATE"), Securable::Schema(schema.into()));
+    let asks = |d: &Demands, schema: &str| {
+        let (right, on) = create(schema);
+        has(d, right, on)
+    };
+    // A table, renamed or moved: the schema it ends in.
+    let table = |from: &str, to: &str| {
+        demands(&Change::Table(TableChange::RenameTable {
+            uid: Uid::generate(UidKind::Table),
+            from: t(from),
+            to: t(to),
+            defaults: Vec::new(),
+        }))
+    };
+    assert!(asks(&table("app.a", "app.b"), "app"));
+    assert!(asks(&table("app.a", "other.a"), "other"));
+    // A text search configuration and a dictionary, within the schema.
+    for (kind, from, to) in [
+        ("config", "app.docs", "app.articles"),
+        ("dictionary", "app.words", "app.terms"),
+    ] {
+        let definition: pbps_model::SearchObject = if kind == "dictionary" {
+            pbps_model::SearchObject::Dictionary {
+                template: "pg_catalog.simple".parse().unwrap(),
+                options: Default::default(),
+            }
+        } else {
+            pbps_model::SearchObject::Config {
+                parser: "pg_catalog.default".parse().unwrap(),
+                mappings: Default::default(),
+            }
+        };
+        let rename = demands(&Change::Search(pbps_model::SearchChange::RenameSearch {
+            uid: "s_aaaaaa".parse().unwrap(),
+            from: format!("{kind} {from}").parse().unwrap(),
+            to: format!("{kind} {to}").parse().unwrap(),
+            definition: Box::new(definition),
+        }));
+        assert!(asks(&rename, "app"), "{kind}: {rename:?}");
+    }
+    // Negative: a type's rename within its schema, a column's, an enum
+    // value's check ownership alone.
+    let ty = |name: &str| pbps_model::TypeRef::new("app", name).unwrap();
+    let retype = demands(&Change::Type(pbps_model::TypeChange::RenameType {
+        uid: Uid::generate(UidKind::Type),
+        from: ty("e"),
+        to: ty("e2"),
+        definition: Box::new(pbps_model::ManagedType::Enum {
+            values: vec!["a".into()],
+        }),
+    }));
+    assert!(!asks(&retype, "app"), "{retype:?}");
+    let column = demands(&Change::Column(ColumnChange::RenameColumn {
+        uid: Uid::generate(UidKind::Column),
+        table: t("app.t"),
+        from: "c".into(),
+        to: "c2".into(),
+        table_was: None,
+    }));
+    assert!(!asks(&column, "app"), "{column:?}");
+}
+
+/// The two renames a numbering change and a detach make inside their own
+/// statement: an owned sequence named afresh, and an index clone, ask
+/// `CREATE` on the schema; a constraint clone's rename and an unchanged name
+/// ask none.
+#[test]
+fn a_sequence_and_an_index_clone_renamed_by_a_change_ask_create_on_their_schema() {
+    let create = |d: &Demands, schema: &str| {
+        has(
+            d,
+            Right::Privilege("CREATE"),
+            Securable::Schema(schema.into()),
+        )
+    };
+    let sequence = |name: Option<&str>| {
+        pbps_model::ValueSource::Sequence(pbps_model::OwnedSequence {
+            name: name.map(str::to_owned),
+            ..pbps_model::OwnedSequence::serial()
+        })
+    };
+    let retune = |from, to| {
+        demands(&Change::Column(ColumnChange::AlterColumnNumbering {
+            uid: Uid::generate(UidKind::Column),
+            column: t("app.t").column("id"),
+            ty: "integer".parse().unwrap(),
+            from,
+            to,
+        }))
+    };
+    let renamed = retune(sequence(Some("a")), sequence(Some("b")));
+    assert!(create(&renamed, "app"), "{renamed:?}");
+    // Negative: the same name, a name the base did not know, no name.
+    for (from, to) in [
+        (sequence(Some("a")), sequence(Some("a"))),
+        (sequence(None), sequence(Some("b"))),
+        (sequence(Some("a")), sequence(None)),
+    ] {
+        let kept = retune(from, to);
+        assert!(!create(&kept, "app"), "{kept:?}");
+    }
+    let detach = |kind, name: Option<&str>| {
+        demands(&Change::Partition(PartitionChange::DetachPartition {
+            uid: Uid::generate(UidKind::Table),
+            table: t("other.c"),
+            parent: t("app.p"),
+            names: vec![pbps_model::DetachedName {
+                kind,
+                parent: "p_ix".into(),
+                name: name.map(Into::into),
+            }],
+            shape: Box::default(),
+        }))
+    };
+    let index = detach(pbps_model::DetachedKind::Index, Some("c_ix"));
+    assert!(create(&index, "other"), "{index:?}");
+    for other in [
+        detach(pbps_model::DetachedKind::Unique, Some("c_key")),
+        detach(pbps_model::DetachedKind::Index, None),
+    ] {
+        assert!(!create(&other, "other"), "{other:?}");
+    }
+}
