@@ -942,6 +942,15 @@ fn left_out_text(kind: &str, name: &str, why: &str, remedy: &pbps_diff::LeftOutR
              remove what is named above in the database, then run the same pull again"
                 .to_owned()
         }
+        pbps_diff::LeftOutRemedy::HandOverPartitions(parent) => {
+            let argument = shell_arg(&parent.raw().to_string())
+                .unwrap_or_else(|| placeholder("partitioned parent"));
+            format!(
+                "Add --partitions-external {argument} to the same pull command: its partitions \
+                 are then handed to the tool that makes them, and each one the project records \
+                 asks for a drop reason, as a recorded partition does"
+            )
+        }
         pbps_diff::LeftOutRemedy::ManageExtensions(extensions) => {
             let flags = extensions
                 .iter()

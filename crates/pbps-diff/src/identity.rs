@@ -220,6 +220,11 @@ pub enum LeftOutRemedy {
     /// declaration, takes it back with no database change, unless another reason still leaves
     /// it out, which the next refusal then names.
     ManageExtensions(Vec<String>),
+    /// The table is a partition of a parent whose partitions another tool now makes
+    /// (pg_partman), found by the pull and not asked for. Naming the parent with
+    /// `--partitions-external` hands the partitions over by request, which turns each recorded
+    /// one into a drop decision with a reason.
+    HandOverPartitions(pbps_model::TableName),
 }
 
 /// The half of a rename that two intents fought over.

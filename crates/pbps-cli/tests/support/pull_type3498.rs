@@ -720,3 +720,62 @@ fn a_key_to_a_partition_handed_to_an_external_manager_is_dropped_by_the_reader_n
     let file = std::fs::read_to_string(d.dir.join("schema").join("app.c_parent.yml")).unwrap();
     assert!(file.contains("app.ev"), "{file}");
 }
+
+/// A recorded partition whose parent pg_partman STARTS to maintain is a table the pull left
+/// out, not one the user handed over (round 10 of #3511): the pull found the parent in
+/// pg_partman's catalog and nobody asked for it, so `pull --force` without
+/// `--partitions-external` refuses whole and names the flag, with declarations and identity
+/// files byte-equal. It used to write the parent without the partition and ask for a drop
+/// reason (measured identical on the merge base). **Negative**: the same tree with the parent
+/// NAMED is handed over as before, a drop decision with a reason.
+#[test]
+#[ignore = "needs a live PostgreSQL with pg_partman; set PBPS_TEST_PG_DB (see scripts/live-tests-pg.sh)"]
+fn a_recorded_partition_that_pg_partman_starts_to_maintain_is_refused_and_a_named_parent_is_handed_over()
+ {
+    let server = server();
+    let own = OwnDatabase::new(&server, "pull-type3498-partman");
+    let connection = own.connection().to_owned();
+    on_server(
+        &connection,
+        "CREATE SCHEMA app; CREATE SCHEMA partman; CREATE EXTENSION pg_partman SCHEMA partman; \
+         CREATE TABLE app.ev (id integer NOT NULL, ts timestamptz NOT NULL) PARTITION BY RANGE (ts); \
+         CREATE TABLE app.ev_2020 PARTITION OF app.ev \
+             FOR VALUES FROM ('2020-01-01') TO ('2020-02-01')",
+    );
+    let d = managed("pull-type3498-partman", &connection);
+    on_server(
+        &connection,
+        "SELECT partman.create_parent(p_parent_table := 'app.ev', p_control := 'ts', \
+             p_interval := '1 month')",
+    );
+    let before = snapshot(&d);
+    let out = d.run(&["pull", "--force", "--db", &connection]);
+    let text = said(&out);
+    assert_eq!(code(&out), 1, "{text}");
+    assert!(
+        text.contains("pull could not mint identities")
+            && text.contains("table `app.ev_2020` exists in the database and was left out")
+            && text.contains("Add --partitions-external app.ev to the same pull command"),
+        "{text}"
+    );
+    assert!(!text.contains("a drop must record why"), "{text}");
+    assert_eq!(snapshot(&d), before, "nothing is published: {text}");
+    // Negative: named, the partitions are handed over by request and a recorded one is a drop
+    // decision, as it always was.
+    let out = d.run(&[
+        "pull",
+        "--force",
+        "--partitions-external",
+        "app.ev",
+        "--db",
+        &connection,
+    ]);
+    let text = said(&out);
+    assert_eq!(code(&out), 2, "{text}");
+    assert!(
+        text.contains(
+            "table app.ev_2020 disappeared from the declarations, but a drop must record why"
+        ) && !text.contains("exists in the database and was left out"),
+        "{text}"
+    );
+}

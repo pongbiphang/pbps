@@ -399,15 +399,14 @@ pub(crate) async fn hand_over_external_partitions(
         }
         for partition in &partitions {
             pulled.schema.tables.remove(partition);
-            // Handed over by request: no recorded reason (above), but a key to one still
-            // names a table the declarations no longer hold.
-            remedies.gone.insert(
-                partition.clone(),
-                format!(
-                    "it is a partition of `{}`, whose partitions are external ({why})",
-                    name.shown()
-                ),
+            // Recorded like any table a pass takes out; only the ones the user NAMED may leave
+            // a recorded identity without the refusal.
+            let why = format!(
+                "it is a partition of `{}`, whose partitions are external ({why})",
+                name.shown()
             );
+            let remedy = LeftOutRemedy::HandOverPartitions(name.clone());
+            remedies.leave_out(partition, &why, remedy, named.contains(name));
         }
         if let Some(by) = pulled
             .schema
@@ -454,8 +453,18 @@ fn note_left_out_table(
         target: LimitationTarget::Relation(name.clone()),
         detail: why.to_owned(),
     });
-    remedies.gone.insert(name.clone(), why.to_owned());
-    remedies.by_table.insert(name.clone(), remedy);
+    remedies.leave_out(name, why, remedy, false);
+}
+
+/// Why a pass took a table out of the pull, and whether the user asked for it by name.
+#[derive(Debug)]
+struct Gone {
+    why: String,
+    /// Handed over by `--partitions-external <parent>`: the user asked, in the open, for the
+    /// partitions to leave the declarations, so a recorded one is a drop decision to be
+    /// recorded (DEC-1533.1), not a table hidden from the pull. Carried as that fact, never
+    /// inferred from the absence of a limitation.
+    requested: bool,
 }
 
 /// What lets a pull take back each table the passes left out, recorded WITH the reason at the
@@ -470,10 +479,19 @@ pub(crate) struct Remedies {
     /// hand over is never this pass's to judge. Filled by [`note_left_out_table`] and the
     /// loop that takes partitions out by request. The reason is carried because not every
     /// table has a warning of its own, so the key's warning says it itself.
-    gone: BTreeMap<TableName, String>,
+    gone: BTreeMap<TableName, Gone>,
 }
 
 impl Remedies {
+    /// The ONE record of a table a pass took out: what the refusal of a recorded identity of
+    /// it (DEC-3498.2) and the key warning both answer from, so no pass has to remember to
+    /// feed two places.
+    fn leave_out(&mut self, name: &TableName, why: &str, remedy: LeftOutRemedy, requested: bool) {
+        let why = why.to_owned();
+        self.gone.insert(name.clone(), Gone { why, requested });
+        self.by_table.insert(name.clone(), remedy);
+    }
+
     fn of(&self, name: &TableName) -> LeftOutRemedy {
         self.by_table.get(name).cloned().unwrap_or_default()
     }
@@ -487,6 +505,9 @@ pub(crate) fn left_out_of_recorded(
     ids: &pbps_model::ids::IdsFile,
     remedies: &Remedies,
 ) -> pbps_diff::LeftOut {
+    if ids.types.is_empty() && ids.tables.is_empty() {
+        return pbps_diff::LeftOut::default(); // a fresh adoption: nothing recorded to refuse
+    }
     let recorded_types: BTreeMap<(&str, &str), &pbps_model::TypeRef> = ids
         .types
         .values()
@@ -508,8 +529,12 @@ pub(crate) fn left_out_of_recorded(
                     &limitation.detail,
                 )
             }
+            // A READER's omission only: a table a pass took out is answered from the one
+            // record below, whether or not the pass also wrote a limitation.
             LimitationTarget::Relation(table)
-                if recorded_tables.contains(table) && !modules.contains(table) =>
+                if recorded_tables.contains(table)
+                    && !modules.contains(table)
+                    && !remedies.gone.contains_key(table) =>
             {
                 left_out
                     .table_remedies
@@ -529,6 +554,15 @@ pub(crate) fn left_out_of_recorded(
             why.push_str("; ");
         }
         why.push_str(detail);
+    }
+    // Every table a pass took out, except the ones the user handed over by name.
+    for (table, gone) in &remedies.gone {
+        if !gone.requested && recorded_tables.contains(table) && !modules.contains(table) {
+            left_out.tables.insert(table.clone(), gone.why.clone());
+            left_out
+                .table_remedies
+                .insert(table.clone(), remedies.of(table));
+        }
     }
     left_out
 }
@@ -912,11 +946,14 @@ pub(crate) fn leave_out_what_validate_refuses(
 /// call. After the last pass that takes a table out, beside the triggers and grants of the
 /// same kind.
 fn name_keys_to_left_out_tables(pulled: &mut Pulled, remedies: &Remedies) {
+    if remedies.gone.is_empty() {
+        return;
+    }
     let mut named = Vec::new();
     for (name, table) in &pulled.schema.tables {
         for (key, foreign) in &table.foreign_keys {
             let target = &foreign.references_table;
-            if let Some(why) = remedies.gone.get(target)
+            if let Some(Gone { why, .. }) = remedies.gone.get(target)
                 && !pulled.schema.tables.contains_key(target)
             {
                 named.push((
@@ -2300,6 +2337,59 @@ mod tests {
         assert_eq!(clean.schema, before);
         assert!(clean.warnings.is_empty(), "{:?}", clean.warnings);
         assert!(clean.limitations.is_empty());
+    }
+
+    /// The refusal of a recorded table a pass took out answers from ONE record (round 10 of
+    /// #3511): every table in it is refused, whether or not its pass also wrote a limitation,
+    /// except those the user handed over by name (`--partitions-external`), which are a drop
+    /// decision. **Negative**: the named one, a table nobody recorded, and a view that took a
+    /// recorded table's name are not refused.
+    #[test]
+    fn a_recorded_table_a_pass_took_out_is_refused_unless_the_user_named_its_parent() {
+        use pbps_model::ids::IdsFile;
+        let mut remedies = Remedies::default();
+        let parent: TableName = "app.ev".parse().unwrap();
+        let reason = "it is a partition of `app.ev`, whose partitions are external (x)";
+        let found = LeftOutRemedy::HandOverPartitions(parent.clone());
+        // No limitation is written for any of them: the record alone decides.
+        remedies.leave_out(&"app.found".parse().unwrap(), reason, found.clone(), false);
+        remedies.leave_out(&"app.named".parse().unwrap(), reason, found.clone(), true);
+        remedies.leave_out(
+            &"app.unrecorded".parse().unwrap(),
+            reason,
+            found.clone(),
+            false,
+        );
+        remedies.leave_out(&"app.view".parse().unwrap(), reason, found.clone(), false);
+        let mut pulled = Pulled::default();
+        pulled.schema.modules.insert(
+            ModuleId::Named("app.view".parse().unwrap()),
+            Module {
+                kind: ModuleKind::View,
+                description: None,
+                options: Default::default(),
+                definition: "SELECT 1".into(),
+            },
+        );
+        let mut ids = IdsFile::default();
+        for (k, name) in ["app.found", "app.named", "app.view"].iter().enumerate() {
+            ids.tables.insert(
+                format!("t_00000{k}").parse().unwrap(),
+                name.parse().unwrap(),
+            );
+        }
+        let left_out = left_out_of_recorded(&pulled, &ids, &remedies);
+        let refused: Vec<_> = left_out
+            .tables
+            .keys()
+            .map(|t| t.shown().to_string())
+            .collect();
+        assert_eq!(refused, ["app.found"]);
+        assert_eq!(left_out.tables[&"app.found".parse().unwrap()], reason);
+        assert_eq!(
+            left_out.table_remedies[&"app.found".parse().unwrap()],
+            found
+        );
     }
 
     /// What lets a pull take a left-out table back belongs to the reason, and arrives with it

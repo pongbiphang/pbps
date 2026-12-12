@@ -2321,10 +2321,17 @@ then asked for `drop-table`, because `DropTableNeedsReason` permits publication.
 Measured on PostgreSQL 18 on master for the kinds that already existed, so the hole
 was not this PR's alone.
 
-- **One path.** Every place that leaves a table out records why as a
-  `LimitationTarget::Relation` limitation (`adopt::note_left_out_table`), and a type
-  left out as a `LimitationTarget::Type` one, with each transitively omitted domain.
-  `adopt::left_out_of_recorded` collects the ones whose name has a recorded identity into
+- **One path.** Every place that leaves a table out records it in `Remedies::gone`, with why
+  and whether the user NAMED its parent (`Remedies::leave_out`, called by
+  `adopt::note_left_out_table` and by the loop that hands partitions over), and also a
+  `LimitationTarget::Relation` limitation for the warnings and the limitation list; a type
+  left out is a `LimitationTarget::Type` one, with each transitively omitted domain. A
+  reader's own omission has only the limitation. `adopt::left_out_of_recorded` answers for
+  tables from `gone` (every entry not named by the user) and from the limitations of the
+  tables not in `gone`, so a pass cannot forget one of two sources (round 10 of #3511: a
+  partition of a parent pg_partman STARTED to maintain was in `gone` only, and `pull
+  --force` wrote the parent without it and asked for a drop reason; measured identical on
+  the merge base, so not introduced here). It collects the ones whose name has a recorded identity into
   `pbps_diff::LeftOut`, and `resolve_pulled` returns `MissingType` or `MissingTable`
   for a recorded name that is absent from the pulled schema and has a reason, before
   anything is published (the same bail as an unrepresentable type, DEC-1635.2). A
@@ -2412,7 +2419,14 @@ was not this PR's alone.
   in the open, for another tool to own them. A partition the project holds is then a drop
   decision by design (DEC-1533.1: handing partitions over is made by dropping or detaching
   them in a plan of their own first), not a hidden table: `hand_over_external_partitions`
-  records no reason, and the pull asks for `drop-table` with its reason.
+  records those partitions as `requested`, which `left_out_of_recorded` does not refuse, and
+  the pull asks for `drop-table` with its reason. A parent found only in pg_partman's
+  catalog is NOT requested: its recorded partitions are refused whole, with the remedy
+  `LeftOutRemedy::HandOverPartitions` ("Add --partitions-external <parent> to the same pull
+  command"), since nobody said they leave the project. Writers of `gone`, each unrequested
+  but the named loop: providers, pg_partman's template, the types' tables, tables `validate`
+  refuses, the tree of a refused partition, orphan partitions, and the partitions of an
+  external parent (requested iff the parent was named).
 - **Pinned by** the unit `a_recorded_table_left_out_is_hidden_and_one_that_is_gone_is_dropped`,
   `a_left_out_table_is_said_to_exist_and_is_not_offered_a_drop` and, for the chain
   ordered child-before-parent and the limitations,
@@ -2453,9 +2467,8 @@ it first in its own words. Nothing re-states the key, so the sentence cannot pri
 referential actions, say). `name_keys_to_left_out_tables` is the one place, after the last
 pass that takes a table out, beside the triggers and grants of the same kind.
 - **Only the tables the passes took out.** They are recorded where a table is taken out
-  (`Remedies::gone`, filled by `note_left_out_table`, which every pass must call to refuse a
-  recorded identity (DEC-3498.2), and by the one loop that hands partitions over by
-  request); a snapshot of the names on entry would miss the passes that run before the
+  (`Remedies::gone`, filled by `Remedies::leave_out`, which every pass must call and which
+  is also the record the refusal of a recorded identity answers from (DEC-3498.2)); a snapshot of the names on entry would miss the passes that run before the
   function holding the call. A key the reader kept to a table it never handed over is none
   of this pass's: measured, the readers keep none (PostgreSQL reads every non-system schema
   and drops a key to an extension's table in its own words; SQL Server, by reading
