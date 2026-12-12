@@ -1566,14 +1566,6 @@ fn run() -> anyhow::Result<()> {
                     refuse("--check changes no files, so it cannot take --sql")?;
                 }
             }
-            refuse_aliased_outputs(
-                &project,
-                out.as_deref(),
-                sql.as_deref(),
-                base.as_deref(),
-                &assertions,
-                json,
-            )?;
             let source = match base {
                 Some(p) => baseline::Source::File(p),
                 None if since == "HEAD" => baseline::default_source(&project),
@@ -1588,6 +1580,7 @@ fn run() -> anyhow::Result<()> {
                     sql: sql.as_deref(),
                     dev: dev.as_deref(),
                     no_dev,
+                    assertions: &assertions,
                     // `--check` is the CI file check and changes nothing, so it
                     // must not be able to ask a question either: a prompt there
                     // would hang a pipeline on a run that was supposed to be
@@ -5627,6 +5620,8 @@ struct PlanOptions<'a> {
     sql: Option<&'a std::path::Path>,
     dev: Option<&'a str>,
     no_dev: bool,
+    /// Inputs the plan's artifacts must not be written over.
+    assertions: &'a [PathBuf],
     /// False when there is no terminal, when `--no-input` was given, and always
     /// under `--check` — the read-only CI check must not be able to ask a
     /// question, or a pipeline hangs on one nobody can see.
@@ -5634,7 +5629,8 @@ struct PlanOptions<'a> {
     format: OutputFormat,
 }
 
-/// Guard both planning paths in dispatch so refusals precede identity writes
+/// Guard both planning paths before anything else (the connected one in dispatch,
+/// the offline one at each start of `cmd_plan`) so refusals precede identity writes
 /// and connections, and are not wrapped in a second JSON envelope by the
 /// connected command's operational-error handler (DEC-1800.1).
 fn refuse_aliased_outputs(
@@ -5734,6 +5730,7 @@ fn cmd_plan(
         sql,
         dev,
         no_dev,
+        assertions,
         may_prompt,
         format,
     } = opts;
@@ -5742,6 +5739,15 @@ fn cmd_plan(
     // so a consumer asking for JSON got "pbps produced no output" instead of the
     // typed `load.*` findings it was owed.
     let json = format == OutputFormat::Json;
+
+    // Here and not in dispatch: a plan that starts again after an answer reads the
+    // declarations anew, and one that appeared at an artifact's path meanwhile must
+    // be refused as it would have been at the start, not written over.
+    let base = match source {
+        baseline::Source::File(path) => Some(path.as_path()),
+        baseline::Source::Git { .. } | baseline::Source::Empty => None,
+    };
+    refuse_aliased_outputs(project, out, sql, base, assertions, json)?;
 
     let (mut loaded, asked) = match load_quiet_from(project, may_prompt && prompt::interactive()) {
         Ok(l) => l,
@@ -5886,6 +5892,7 @@ fn cmd_plan(
                         sql,
                         dev,
                         no_dev,
+                        assertions,
                         may_prompt,
                         format,
                     },
@@ -6119,6 +6126,7 @@ fn cmd_plan(
                             sql,
                             dev,
                             no_dev,
+                            assertions,
                             may_prompt,
                             format,
                         },
