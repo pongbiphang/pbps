@@ -538,7 +538,7 @@ fn a_name_taken_by_a_view_is_refused_as_existing() {
         refused(
             &p,
             &["rename-table", &format!("{s}.parent"), &format!("{s}.v")],
-            &format!("`{s}.v` is already the name of a view or routine"),
+            &format!("`{s}.v` is already the name of the view `{s}.v`"),
         );
     }
 }
@@ -2662,7 +2662,7 @@ fn a_name_a_trigger_holds_is_refused_only_where_the_engine_keeps_it_beside_table
             refused(
                 &with_trigger(),
                 &args,
-                &format!("`{s}.audit` is already the name of a view or routine"),
+                &format!("`{s}.audit` is already the name of the trigger `{s}.child.audit`"),
             );
         } else {
             let said = with_trigger().ok(&args);
@@ -2713,5 +2713,51 @@ fn both_declared_names_both_files_when_they_are_two() {
             );
             refused(&p, &["rename-role", "reader", "reader2"], &said);
         }
+    }
+}
+
+/// An index's name is a table's name where the engine keeps them in one namespace per
+/// schema (PostgreSQL, SQLite); SQL Server gives an index its table's namespace, so the
+/// same name there is allowed. The refusal names the index and its table.
+#[test]
+fn a_name_an_index_holds_is_refused_only_where_the_engine_keeps_it_beside_tables() {
+    for engine in ENGINES {
+        let s = engine.schema;
+        let p = Project::standard(engine);
+        p.edit(
+            "child.yml",
+            "primary_key: [id]",
+            "primary_key: [id]\nindexes:\n  x:\n    columns: [parent_code]",
+        );
+        p.ok(&["fmt"]);
+        let args = ["rename-table", &format!("{s}.parent"), &format!("{s}.x")];
+        if engine.dialect == "mssql" {
+            p.ok(&args);
+        } else {
+            refused(
+                &p,
+                &args,
+                &format!("`{s}.x` is already the name of the index `{s}.child.x`"),
+            );
+        }
+    }
+}
+
+/// A standalone sequence is a relation of its schema on PostgreSQL, so its name is a
+/// table's name there. The other engines declare none (SQLite has no sequences; SQL
+/// Server's are refused altogether), so there is nothing to ask of them.
+#[test]
+fn a_name_a_sequence_holds_is_refused_on_postgresql() {
+    for engine in ENGINES.into_iter().filter(|e| e.dialect == "postgres") {
+        let s = engine.schema;
+        let p = Project::standard(engine);
+        p.write("q.sequence.yml", &format!("sequence: {s}.x\n"));
+        refused(
+            &p,
+            &["rename-table", &format!("{s}.parent"), &format!("{s}.x")],
+            &format!("`{s}.x` is already the name of the sequence `{s}.x`"),
+        );
+        // Negative: a name nothing holds is renamed.
+        p.ok(&["rename-table", &format!("{s}.parent"), &format!("{s}.free")]);
     }
 }

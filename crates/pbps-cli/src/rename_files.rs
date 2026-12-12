@@ -199,10 +199,15 @@ pub(crate) fn plan_rewrite(
     }
     // What each rename is, from the files already read. A refusal writes nothing.
     let renamed: Vec<Option<Renamed>> = intents.iter().map(Renamed::of).collect();
-    let decided =
-        rename_state::decide_all(&staged, ids, &renamed, &before.intents, dialect, |path| {
-            shown_in(project, path)
-        });
+    let decided = rename_state::decide_all(
+        &staged,
+        ids,
+        &renamed,
+        &before.intents,
+        &before.schema,
+        dialect,
+        |path| shown_in(project, path),
+    );
     if !decided.refused.is_empty() {
         return Ok((before, Rewrite::halted(decided.refused, false)));
     }
@@ -414,6 +419,28 @@ pub(crate) fn apply_rewrite(rewrite: Rewrite) -> anyhow::Result<Report> {
             anyhow::bail!("a declaration could not be written")
         }
     }
+}
+
+/// Records the identity an answer that carries nothing resolved, if the declarations
+/// are still what the question was asked from: they are read once more for that, on
+/// the interactive path only (one `load`, the cost the carry's own second read
+/// already has). `false` means they changed, and nothing was recorded.
+pub(crate) fn record_uncarried(
+    project: &Project,
+    asked_from: &pbps_load::Loaded,
+    resolved: &IdsFile,
+    quiet: bool,
+) -> anyhow::Result<bool> {
+    if crate::load(project, crate::dialect(project)?.as_ref())? != *asked_from {
+        return Ok(false);
+    }
+    output::or_unanswerable(
+        "plan",
+        quiet,
+        "identity.unwritable",
+        crate::write_ids(project, resolved),
+    )?;
+    Ok(true)
 }
 
 /// What came of carrying the renames a person answered at the prompt.
@@ -1398,5 +1425,71 @@ mod tests {
             .expect("a refusal, not an error");
         assert!(matches!(carry, Carry::Refused));
         assert_eq!(tree(&project), before);
+    }
+
+    /// The same rule for an answer that carries nothing: a drop answered, the file
+    /// changed back while the person typed. Nothing is recorded (no tombstone for a
+    /// column the file declares); the same answer on unchanged files is recorded.
+    #[test]
+    fn a_drop_answered_for_declarations_that_changed_meanwhile_records_nothing() {
+        let project = recorded("stale-drop");
+        let file = project.schema_dir().join("parent.yml");
+        let text = std::fs::read_to_string(&file).unwrap();
+        std::fs::write(&file, text.replace("  code:", "  note:")).unwrap();
+        let (asked, ids, _answers, resolved) = answered(&project, "2\ngone\n");
+        assert_ne!(resolved, ids);
+        std::fs::write(&file, &text).unwrap();
+        let before = tree(&project);
+        assert!(!record_uncarried(&project, &asked, &resolved, true).unwrap());
+        assert_eq!(tree(&project), before);
+        assert_eq!(crate::read_ids(&project).unwrap(), ids);
+        // Positive: the files as they were asked of record the answer.
+        std::fs::write(&file, text.replace("  code:", "  note:")).unwrap();
+        assert!(record_uncarried(&project, &asked, &resolved, true).unwrap());
+        assert_eq!(crate::read_ids(&project).unwrap(), resolved);
+    }
+
+    /// `plan` spells routines by the dialect on the schema it holds but not on where
+    /// each declaration came from, so its project differs from a fresh `load` of the
+    /// same bytes whenever a routine is written in another spelling than the engine's.
+    /// Compared as it is, every answer would read as "changed" and the prompt would ask
+    /// forever; spelled as `load` spells it, unchanged bytes compare equal.
+    #[test]
+    fn unchanged_bytes_compare_equal_to_what_plan_asked_from_even_with_a_routine() {
+        let dir = std::env::temp_dir().join(format!("pbps-carry-routine-{}", std::process::id()));
+        let _ = std::fs::remove_dir_all(&dir);
+        std::fs::create_dir_all(dir.join("schema")).unwrap();
+        std::fs::write(dir.join("pbps.yml"), "dialect: postgres\n").unwrap();
+        std::fs::write(
+            dir.join("schema/f.yml"),
+            "function: app.f(int)\ndefinition: |-\n  () RETURNS integer LANGUAGE sql AS $$ \
+             SELECT 1 $$\n",
+        )
+        .unwrap();
+        let project = Project::load(&dir.join("pbps.yml")).unwrap();
+        let dialect = crate::dialect(&project).unwrap();
+        // What `cmd_plan` holds: loaded quietly, the routine pass on the schema only.
+        let mut planned = crate::load_quiet(&project).unwrap();
+        let collisions = crate::routine_ids_as_the_dialect_spells_them(
+            &mut planned.schema,
+            &mut planned.hints,
+            dialect.as_ref(),
+        );
+        assert!(collisions.is_empty());
+        let fresh = crate::load(&project, dialect.as_ref()).unwrap();
+        assert_ne!(
+            planned, fresh,
+            "the sources still carry the file's spelling"
+        );
+        let asked = crate::spelled_by(planned, dialect.as_ref()).unwrap();
+        assert_eq!(asked, fresh);
+        // Negative: other bytes still differ.
+        std::fs::write(
+            dir.join("schema/f.yml"),
+            "function: app.f(int)\ndefinition: |-\n  () RETURNS integer LANGUAGE sql AS $$ \
+             SELECT 2 $$\n",
+        )
+        .unwrap();
+        assert_ne!(asked, crate::load(&project, dialect.as_ref()).unwrap());
     }
 }

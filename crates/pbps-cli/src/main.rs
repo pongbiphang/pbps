@@ -5418,6 +5418,11 @@ fn resolve_with_intent(
     let mut blockers = original.clone();
 
     if may_prompt && prompt::interactive() {
+        // What the questions are asked from, spelled as `load` spells it, so that a
+        // later read of the same bytes compares equal: `plan` has run the routine
+        // pass over the schema but not over where each declaration came from.
+        // (Interactive path only: one clone.)
+        let asked = spelled_by(loaded.clone(), dialect(project)?.as_ref())?;
         if prompt::offers_carrying_rename(&blockers) {
             eprintln!("{}", prompt::CARRY_NOTICE);
         }
@@ -5452,15 +5457,10 @@ fn resolve_with_intent(
                     // user is back where they started with the reason named.
                     let answered = &intents[annotation_count..];
                     match rename_files::carry_answers(
-                        project, ids, loaded, answered, &r.ids, quiet,
+                        project, ids, &asked, answered, &r.ids, quiet,
                     )? {
                         rename_files::Carry::Stale => {
-                            if !quiet {
-                                eprintln!(
-                                    "The declarations changed while you were answering, so nothing \
-                                     was recorded. Asking again from the files as they are now."
-                                );
-                            }
+                            say_answers_are_stale(quiet);
                             return Ok(Resolved::Reload);
                         }
                         rename_files::Carry::Refused => break,
@@ -5488,12 +5488,14 @@ fn resolve_with_intent(
                     // left this one escaping. `quiet` is the JSON flag under
                     // another name — the caller passes it so nothing prints
                     // above a prompt.
-                    output::or_unanswerable(
-                        "plan",
-                        quiet,
-                        "identity.unwritable",
-                        write_ids(project, &r.ids),
-                    )?;
+                    //
+                    // Only for the declarations the question was asked from: the
+                    // carry above compared them, and `record_uncarried` does for an
+                    // answer that carries nothing (a drop, a type).
+                    if !rename_files::record_uncarried(project, &asked, &r.ids, quiet)? {
+                        say_answers_are_stale(quiet);
+                        return Ok(Resolved::Reload);
+                    }
                     return Ok(Resolved::Done(Box::new(r)));
                 }
                 Err(again) => blockers = again,
@@ -5518,6 +5520,18 @@ fn resolve_with_intent(
         eprintln!("{}", report::blockers(&blockers));
     }
     Ok(Resolved::Blocked(blockers))
+}
+
+/// An answer is valid for the bytes that produced the question: when the
+/// declarations differ at the moment it would be recorded, nothing is, and the plan
+/// asks again from the files as they are (DEC-3325.7).
+fn say_answers_are_stale(quiet: bool) {
+    if !quiet {
+        eprintln!(
+            "The declarations changed while you were answering, so nothing was recorded. \
+             Asking again from the files as they are now."
+        );
+    }
 }
 
 /// What came of resolving identity for a plan.

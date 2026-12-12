@@ -127,8 +127,8 @@ struct Subject<'a> {
     other_file: Option<String>,
     /// The old name is a computed column, which has no identity.
     computed: bool,
-    /// The new name is taken by a view or routine in the tables' namespace.
-    by_module: bool,
+    /// What holds a table's new name, when it is not a table.
+    held_by: Option<String>,
 }
 
 fn finding(why: Why, s: &Subject<'_>) -> output::Finding {
@@ -160,8 +160,9 @@ fn finding(why: Why, s: &Subject<'_>) -> output::Finding {
                  rename could not be planned."
             ),
         },
-        Why::NewExists if s.by_module => format!(
-            "`{new}` is already the name of a view or routine, and a table cannot share it."
+        Why::NewExists if s.held_by.is_some() => format!(
+            "`{new}` is already the name of the {}, and a table cannot share it.",
+            s.held_by.as_deref().unwrap_or_default()
         ),
         Why::NewExists => match scope {
             Some(scope) => format!("`{scope}` already has a column `{new}`."),
@@ -430,20 +431,20 @@ impl<'a> Held<'a> {
             }
         }
     }
+}
 
-    /// A name in a view's or routine's namespace is as taken as a table's.
-    fn taken_by_module(&self, change: &Change, dialect: &dyn Dialect) -> bool {
-        let Change::Table { to, .. } = change else {
-            return false;
-        };
-        // The question `validate` asks of the same names, so a trigger the engine
-        // keeps beside tables (SQL Server) is as taken as a view.
-        self.staged.iter().any(|input| {
-            matches!(&input.loaded, LoadedFile::Module(m)
-                if pbps_dialect::name_shared_with_tables(dialect, &m.id, &m.module).as_ref()
-                    == Some(to))
-        })
-    }
+/// What holds a table's new name among the relations of its schema, if anything: a
+/// name in a view's, routine's, index's or sequence's namespace is as taken as a
+/// table's. The question `validate` asks of the same names, from the same code.
+fn held_by_other_relation(
+    change: &Change,
+    schema: &pbps_model::Schema,
+    dialect: &dyn Dialect,
+) -> Option<String> {
+    let Change::Table { to, .. } = change else {
+        return None;
+    };
+    pbps_dialect::relation_holding_name(schema, dialect, to)
 }
 
 /// Decides every rename of a column, table or role, from the files as read,
@@ -453,6 +454,7 @@ pub(crate) fn decide_all(
     ids: &IdsFile,
     renamed: &[Option<Renamed>],
     pending: &[Intent],
+    schema: &pbps_model::Schema,
     dialect: &dyn Dialect,
     shown: impl Fn(&std::path::Path) -> String,
 ) -> Decided {
@@ -477,14 +479,15 @@ pub(crate) fn decide_all(
                 .map(|index| shown(&staged[index].path)),
             path,
             computed: looked.computed,
-            by_module: false,
+            held_by: None,
         };
         match decide(looked.facts) {
-            Ok(Form::Command) if held.taken_by_module(&looked.change, dialect) => {
-                subject.by_module = true;
-                out.refused.push(finding(Why::NewExists, &subject));
-            }
             Ok(Form::Command) => {
+                if let Some(holder) = held_by_other_relation(&looked.change, schema, dialect) {
+                    subject.held_by = Some(holder);
+                    out.refused.push(finding(Why::NewExists, &subject));
+                    continue;
+                }
                 out.forms[at] = Form::Command;
                 out.changes.push((at, looked.change));
             }
@@ -676,7 +679,7 @@ mod tests {
                 file: None,
                 other_file: None,
                 computed: false,
-                by_module: false,
+                held_by: None,
             };
             finding(Why::Partition, &subject).message
         };

@@ -2329,11 +2329,25 @@ the first, as parsed (`Loaded` equality, the same project the question was asked
 a difference writes nothing, records nothing, prints one line, and the plan starts
 again from the files (`Resolved::Reload`). The whole-project read is the one the carry
 makes anyway; no third read is added, and the write-time check of DEC-3325.3 still
-guards the window after it. Where an answer carries nothing (a drop, a type) the
-identity is recorded from the first read as it was before this decision; that path is
-not changed here. An identity tree that cannot be planned (two declarations that map
-to one identity path) is a refusal with its own text, then the commands of 6.4, not an
-error that leaves `plan`: nothing is written at that point.
+guards the window after it. An answer that carries nothing (a drop, a type)
+recorded the identity resolved from the first read with no second read at all, so the
+same hole was there; it is closed by the same rule: before the write the declarations
+are loaded once more, on the interactive path only (one `load`, no more than the
+carry's own second read), and a difference records nothing, prints the same line and
+asks again (`rename_files::record_uncarried`, `Resolved::Reload`). An identity tree
+that cannot be planned (two declarations that map to one identity path) is a refusal
+with its own text, then the commands of 6.4, not an error that leaves `plan`: nothing
+is written at that point.
+
+A table's new name is also asked of every relation that shares the tables' namespace,
+not only of views and routines: `pbps_dialect::relation_holding_name` answers it from
+the claims `validate` itself builds (`check_module_names`, `check_index_names`), so the
+rename refuses what `validate` would then refuse, and names what holds the name (its
+kind and where it is declared). A trigger SQL Server keeps beside tables, an index or
+key on PostgreSQL and SQLite, and a standalone PostgreSQL sequence are in it; SQL
+Server's indexes (their own namespace) are not, and its sequences are refused
+altogether. A PostgreSQL enum or domain that takes a table's name is not asked here,
+because `validate` itself does not know that collision.
 
 <a id="dec-3325-8"></a>
 

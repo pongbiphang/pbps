@@ -4454,6 +4454,36 @@ pub fn name_shared_with_tables(
         .then(|| id.object_name())
 }
 
+/// What already holds `name` among the relations of its schema, other than a table
+/// (a table is a question of its own): a view, a routine or a trigger the engine
+/// keeps beside tables, and where it does, an index, a key's index, an exclusion
+/// or a standalone sequence. The text names its kind and where it is declared.
+///
+/// It reads the same claims `check_module_names` and `check_index_names` build, so
+/// a command that must not hand a table a name asks what `validate` would then
+/// refuse, from the same code, and the dialect predicates decide the engines.
+pub fn relation_holding_name(
+    schema: &Schema,
+    dialect: &(impl Dialect + ?Sized),
+    name: &ObjectName,
+) -> Option<String> {
+    if schema.tables.contains_key(name) {
+        return None;
+    }
+    if let Some((id, module)) = schema
+        .modules
+        .iter()
+        .find(|(id, module)| name_shared_with_tables(dialect, id, module).as_ref() == Some(name))
+    {
+        return Some(format!("{} `{}`", module.kind, id.shown()));
+    }
+    if !dialect.indexes_share_namespace_with_tables() {
+        return None;
+    }
+    let (mut claims, _) = declared_relation_claims(schema, dialect);
+    claims.remove(name).map(|claim| claim.descriptor)
+}
+
 pub fn check_module_names(schema: &Schema, dialect: &(impl Dialect + ?Sized)) -> Vec<String> {
     let mut problems = Vec::new();
     if dialect.trigger_names_are_database_wide() {
