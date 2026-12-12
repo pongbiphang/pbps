@@ -1386,15 +1386,8 @@ primary_key: [id]
     assert_eq!(code(&p.pbps(&["verify", "--db", p.db_str()])), 0);
 }
 
-#[test]
-fn table_rebuild_change_is_refused_by_name() {
-    let p = SqliteProject::new("rebuild-refusal");
-    p.bootstrap_starter();
-
-    // Altering a column's type on SQLite requires rebuilding the table (not built yet).
-    p.write_schema(
-        "main.items.yml",
-        "\
+/// `main.items` with `name` retyped, which no statement of SQLite's does.
+const ITEMS_RETYPED: &str = "\
 table: main.items
 columns:
   id:
@@ -1404,24 +1397,171 @@ columns:
     type: integer
     nullable: false
 primary_key: [id]
-",
+";
+
+const ITEMS_TRIGGER: &str = "\
+trigger: main.items_audit
+on: main.items
+definition: AFTER INSERT ON items BEGIN SELECT 1; END
+";
+
+/// The starter file with two rows, one of them a number held as text.
+fn starter_with_rows(tag: &str) -> SqliteProject {
+    let p = SqliteProject::new(tag);
+    p.bootstrap_starter();
+    exec_sqlite(&p.db, "INSERT INTO items VALUES (1, '7'), (2, 'x')");
+    p
+}
+
+#[test]
+fn a_retype_is_planned_as_a_table_rebuild_and_applied() {
+    let p = starter_with_rows("rebuild-retype");
+    p.write_schema("main.items.yml", ITEMS_RETYPED);
+    let (plan, said) = planned(&p, "retype.plan.json", &[]);
+    assert!(said.contains("rebuild table main.items"), "{said}");
+    let line = "(done by the rebuild above; the copy converts values by SQLite's type affinity, \
+                unchecked)";
+    assert!(said.contains(line), "{said}");
+    assert!(said.contains("nothing checks the result"), "{said}");
+    let explained = p.pbps(&["explain", "--plan", plan.to_str().unwrap()]);
+    assert!(stdout(&explained).contains(line), "{}", stdout(&explained));
+
+    let gated = apply_saved(&p, &plan, "");
+    assert_ne!(code(&gated), 0, "a rebuild needs its --allow");
+    applies_and_settles(&p, &plan, "narrowing,table-rebuild");
+    assert_eq!(
+        names(
+            &p.db,
+            "SELECT id || ':' || name || ':' || typeof(name) FROM items ORDER BY id"
+        ),
+        ["1:7:integer", "2:x:text"]
     );
-    let plan_file = p.dir.join("rebuild.plan.json");
-    let out = p.pbps(&[
-        "plan",
-        "--db",
-        p.db_str(),
-        "--out",
-        plan_file.to_str().unwrap(),
-    ]);
-    assert_ne!(code(&out), 0);
-    let combined = format!("{}\n{}", stdout(&out), stderr(&out));
+}
+
+/// An offline plan reads no database, so it cannot say what a rebuild writes
+/// back, and names where one is planned instead. Negative: a change SQLite does
+/// in place is planned offline as before.
+#[test]
+fn an_offline_plan_refuses_a_change_that_needs_a_rebuild() {
+    let p = starter_with_rows("rebuild-offline");
+    let git = |args: &[&str]| {
+        let out = Command::new("git")
+            .args(["-c", "user.name=t", "-c", "user.email=t@example.com"])
+            .args(["-c", "commit.gpgsign=false"])
+            .args(args)
+            .current_dir(&p.root)
+            .output()
+            .unwrap();
+        assert!(out.status.success(), "git {args:?}: {}", stderr(&out));
+    };
+    git(&["init", "-q"]);
+    git(&["add", "-A"]);
+    git(&["commit", "-q", "-m", "baseline"]);
+
+    p.write_schema(
+        "main.items.yml",
+        &ITEMS_TABLE.replace("primary_key:", "  note:\n    type: text\nprimary_key:"),
+    );
+    let in_place = p.pbps(&["plan"]);
+    assert_eq!(code(&in_place), 0, "{}", stderr(&in_place));
+
+    p.write_schema(
+        "main.items.yml",
+        &ITEMS_RETYPED.replace("primary_key:", "  note:\n    type: text\nprimary_key:"),
+    );
+    let preview = p.dir.join("preview.plan.json");
+    let out = p.pbps(&["plan", "--out", preview.to_str().unwrap()]);
+    let said = format!("{}\n{}", stdout(&out), stderr(&out));
+    assert_ne!(code(&out), 0, "{said}");
     assert!(
-        combined.to_ascii_lowercase().contains("sqlite")
-            && combined.to_ascii_lowercase().contains("rebuild"),
-        "expected SQLite rebuild refusal:\n{combined}"
+        said.contains(
+            "a table rebuild is planned only against a database, and this plan needs one of \
+             `main.items` (alter column type): run `pbps plan --db` (or `--env`)"
+        ),
+        "{said}"
     );
-    assert!(!plan_file.exists(), "refused plan must not be written");
+    assert!(!preview.exists(), "no preview that could not be applied");
+    let out = p.pbps(&["plan", "--format", "json"]);
+    assert_ne!(code(&out), 0);
+    assert!(
+        stdout(&out).contains("plan.rebuild-offline"),
+        "{}",
+        stdout(&out)
+    );
+    // The same project plans it against the database.
+    let (rc, said, wrote) = {
+        let file = p.dir.join("connected.plan.json");
+        let out = p.pbps(&["plan", "--db", p.db_str(), "--out", file.to_str().unwrap()]);
+        let said = format!("{}\n{}", stdout(&out), stderr(&out));
+        (code(&out), said, file.exists())
+    };
+    assert_eq!(rc, 0, "{said}");
+    assert!(wrote && said.contains("rebuild table main.items"), "{said}");
+}
+
+/// The rebuild drops the table and its triggers with it. A trigger the plan
+/// leaves standing refuses it; one the plan drops first does not; and a change
+/// in place of the same table does not ask.
+#[test]
+fn a_trigger_refuses_a_rebuild_and_no_change_in_place() {
+    let p = SqliteProject::new("rebuild-trigger");
+    p.write_schema("main.items_audit.yml", ITEMS_TRIGGER);
+    p.bootstrap_starter();
+
+    p.write_schema(
+        "main.items.yml",
+        &ITEMS_TABLE.replace("primary_key:", "  note:\n    type: text\nprimary_key:"),
+    );
+    let (plan, said) = {
+        assert_eq!(code(&p.pbps(&["plan"])), 0);
+        planned(&p, "in-place.plan.json", &[])
+    };
+    assert!(!said.contains("rebuild table"), "{said}");
+    applies_and_settles(&p, &plan, "");
+
+    let retyped = ITEMS_RETYPED.replace("primary_key:", "  note:\n    type: text\nprimary_key:");
+    p.write_schema("main.items.yml", &retyped);
+    let (rc, said, wrote) = plan_db(&p, "kept.plan.json");
+    assert_ne!(rc, 0, "{said}");
+    assert!(
+        said.contains("the rebuild of `main.items`") && said.contains("items_audit"),
+        "{said}"
+    );
+    assert!(!wrote, "a refused plan must not be written");
+
+    p.remove_schema("main.items_audit.yml");
+    let (rc, said, wrote) = plan_db(&p, "dropped.plan.json");
+    assert_eq!(rc, 0, "{said}");
+    assert!(wrote && said.contains("rebuild table main.items"), "{said}");
+}
+
+/// A key to the table, one the model holds and one it does not, and a table
+/// over the row cap, each refuse by name while the plan is made.
+#[test]
+fn a_rebuild_is_refused_for_a_key_to_the_table_and_over_the_row_cap() {
+    let p = starter_with_rows("rebuild-refused");
+    exec_sqlite(
+        &p.db,
+        "CREATE TABLE kid (item integer REFERENCES items(id) DEFERRABLE INITIALLY DEFERRED)",
+    );
+    p.write_schema("main.items.yml", ITEMS_RETYPED);
+    let (rc, said, wrote) = plan_db(&p, "key.plan.json");
+    assert_ne!(rc, 0, "{said}");
+    assert!(
+        said.contains("`main`.`kid`") || said.contains("`kid`"),
+        "{said}"
+    );
+    assert!(said.contains("not built yet") && !wrote, "{said}");
+
+    exec_sqlite(
+        &p.db,
+        "DROP TABLE kid; \
+         WITH RECURSIVE n(i) AS (SELECT 3 UNION ALL SELECT i + 1 FROM n WHERE i <= 1000000) \
+         INSERT INTO items SELECT i, 'x' FROM n",
+    );
+    let (rc, said, wrote) = plan_db(&p, "rows.plan.json");
+    assert_ne!(rc, 0, "{said}");
+    assert!(said.contains("1000001 rows") && !wrote, "{said}");
 }
 
 const CHILD_OF_ITEMS: &str = "\
@@ -1497,7 +1637,7 @@ unique:
 }
 
 /// The other side of the same rule: a key added to a table that already
-/// stands has no statement and is still refused by name.
+/// stands takes a rebuild, which a table with a foreign key does not get yet.
 #[test]
 fn a_foreign_key_added_to_a_table_that_stands_is_still_refused_by_name() {
     let p = SqliteProject::new("key-on-existing");
@@ -1545,8 +1685,8 @@ foreign_keys:
     // them (round 5: the plan refuses before the catalog is read).
     assert!(
         said.contains(
-            "SQLite has no statement for this, and the table rebuild that would write it is not \
-             built yet (item 8 of #2950): adding the foreign key `fk_self` on the table `main.items`"
+            "the rebuild of `main.items`: the table has the foreign key `fk_self` to `main.items`, \
+             and a rebuild of a table with a foreign key is not built yet; nothing was planned"
         ),
         "{said}"
     );
@@ -1555,9 +1695,9 @@ foreign_keys:
 
 /// A file holding `main.items`, keyed by text so that its rowids are its own,
 /// and `main.tags`, whose key deletes with its item; and a saved plan that
-/// rebuilds `main.items`. Nothing plans a rebuild yet (item 8 of #2950), so the
-/// plan is the one that adds a column, with a rebuild written before it by hand,
-/// which makes the addition its part.
+/// rebuilds `main.items`. The differ plans no rebuild of a table with foreign
+/// keys yet (item 8 of #2950), so the plan is the one that adds a column, with a
+/// rebuild written before it by hand, which makes the addition its part.
 struct HandRebuild {
     p: SqliteProject,
     plan: pbps_model::SavedPlan,
