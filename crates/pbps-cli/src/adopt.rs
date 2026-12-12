@@ -131,7 +131,9 @@ pub(crate) fn leave_out_unmanaged_providers(
     // Per table, each distinct provider with the first column that needs it: the retry has to
     // manage every one of them, so all are collected, not the first found.
     let mut left: Vec<(TableName, Vec<(String, String, String)>)> = Vec::new();
-    for (name, table) in &pulled.schema.tables {
+    // No type an extension provides: no column walk to learn it.
+    let tables = pulled.schema.tables.iter();
+    for (name, table) in tables.filter(|_| !pulled.provided_types.is_empty()) {
         let mut found: Vec<(String, String, String)> = Vec::new();
         for (column, spec) in &table.columns {
             if let Some(reference) = spec.ty.type_ref()
@@ -397,9 +399,15 @@ pub(crate) async fn hand_over_external_partitions(
         }
         for partition in &partitions {
             pulled.schema.tables.remove(partition);
-            // Handed over by request, so no reason is recorded (above); a key to one still
+            // Handed over by request: no recorded reason (above), but a key to one still
             // names a table the declarations no longer hold.
-            remedies.gone.insert(partition.clone());
+            remedies.gone.insert(
+                partition.clone(),
+                format!(
+                    "it is a partition of `{}`, whose partitions are external ({why})",
+                    name.shown()
+                ),
+            );
         }
         if let Some(by) = pulled
             .schema
@@ -446,7 +454,7 @@ fn note_left_out_table(
         target: LimitationTarget::Relation(name.clone()),
         detail: why.to_owned(),
     });
-    remedies.gone.insert(name.clone());
+    remedies.gone.insert(name.clone(), why.to_owned());
     remedies.by_table.insert(name.clone(), remedy);
 }
 
@@ -457,11 +465,12 @@ fn note_left_out_table(
 #[derive(Debug, Default)]
 pub(crate) struct Remedies {
     by_table: BTreeMap<TableName, LeftOutRemedy>,
-    /// Every table an adoption pass took out of the pull, whether or not it records a reason:
-    /// what [`name_keys_to_left_out_tables`] answers for. Filled where a table is left
-    /// out ([`note_left_out_table`], and the one loop that takes partitions out by request),
-    /// so a key to a table the READER did not hand over is never this pass's to judge.
-    gone: BTreeSet<TableName>,
+    /// Every table an adoption pass took out of the pull, with why: what
+    /// [`name_keys_to_left_out_tables`] answers for, so a key to a table the READER did not
+    /// hand over is never this pass's to judge. Filled by [`note_left_out_table`] and the
+    /// loop that takes partitions out by request. The reason is carried because not every
+    /// table has a warning of its own, so the key's warning says it itself.
+    gone: BTreeMap<TableName, String>,
 }
 
 impl Remedies {
@@ -569,6 +578,9 @@ fn leave_out_refused_types(pulled: &mut Pulled, dialect: &dyn Dialect, remedies:
                 ),
             );
         }
+    }
+    if gone.is_empty() {
+        return; // the usual pull: no domain index, no walk over every column
     }
     // The domains next, walked from each type left out through the domains over it (an
     // index from a base type to them, built once), so that a domain over a domain is as
@@ -903,27 +915,32 @@ fn name_keys_to_left_out_tables(pulled: &mut Pulled, remedies: &Remedies) {
     let mut named = Vec::new();
     for (name, table) in &pulled.schema.tables {
         for (key, foreign) in &table.foreign_keys {
-            if remedies.gone.contains(&foreign.references_table)
-                && !pulled.schema.tables.contains_key(&foreign.references_table)
+            let target = &foreign.references_table;
+            if let Some(why) = remedies.gone.get(target)
+                && !pulled.schema.tables.contains_key(target)
             {
-                named.push((name.clone(), key.clone(), foreign.references_table.clone()));
+                named.push((
+                    name.clone(),
+                    format!(
+                        "foreign key `{}` on `{}` references the table `{}`, which this pull \
+                         left out ({why}). The key is kept as the database holds it, so these \
+                         declarations cannot be built on an empty database until it can be \
+                         declared.",
+                        key.shown(),
+                        name.shown(),
+                        target.shown(),
+                    ),
+                ));
             }
         }
     }
-    for (name, key, target) in named {
+    for (name, detail) in named {
+        let target = Some(LimitationTarget::Relation(name));
         pbps_db::pull::record_limitation(
             &mut pulled.warnings,
             &mut pulled.limitations,
-            Some(LimitationTarget::Relation(name.clone())),
-            format!(
-                "foreign key `{key}` on `{table}` references the table `{target}`, which this \
-                 pull left out. The key is kept as the database holds it, so these declarations \
-                 cannot be built on an empty database until `{target}` can be declared (its own \
-                 warning says why it was left out).",
-                key = key.shown(),
-                table = name.shown(),
-                target = target.shown(),
-            ),
+            target,
+            detail,
         );
     }
 }
@@ -2588,13 +2605,28 @@ mod tests {
                 "{at}: the key of the child is kept as the database holds it"
             );
             let warned = pulled.warnings.join("\n");
+            // The warning says WHY the table was left out itself: not every table has a
+            // warning of its own (a partition handed over by request has none).
+            let reason = match at {
+                "provider" => "an unmanaged extension provides",
+                "type" => "which was left out",
+                "declaration" => "`pbps validate` refuses its declaration",
+                _ => "`pbps validate` refuses its partition `app.p_1`",
+            };
             assert!(
                 warned.contains(
                     "foreign key `fk_pid` on `app.c` references the table `app.p`, which this \
-                     pull left out. The key is kept as the database holds it"
-                ) && !warned.contains("The key was"),
+                     pull left out ("
+                ) && warned.contains("). The key is kept as the database holds it")
+                    && !warned.contains("The key was")
+                    && !warned.contains("its own warning"),
                 "{at}: {warned}"
             );
+            let said = warned
+                .lines()
+                .find(|l| l.contains("foreign key `fk_pid`"))
+                .unwrap_or_default();
+            assert!(said.contains(reason), "{at}: {said}");
             assert!(
                 pulled.limitations.iter().any(|l| l.target
                     == LimitationTarget::Relation(TableName::new("app", "c"))

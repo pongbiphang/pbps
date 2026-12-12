@@ -2373,17 +2373,20 @@ was not this PR's alone.
     again and a later pass can still leave it out (a refused type, say), whose refusal then says
     so with its own remedy. Measured: the flag and a declared extension each take a table back
     with no change to the database.
-  - **One retry (round 8).** The identity refusal comes before the overwrite refusal,
-    deliberately (an unforced `pull` on a project with a recorded type reaches it; one without
-    is refused for the overwrite before it connects). A pull that would overwrite is
-    therefore short of `--force` after either remedy: `pull_blockers(list, needs_force)`
-    renders "Add --force --extension a ..." and "then run the same pull again with --force"
-    when the pull that ran had no `--force`, and neither when it had. Measured on PostgreSQL
-    18: before, the same command plus the flag stopped at "pull would overwrite them", and
-    so did the same pull after the database fix. The other commands' blockers say nothing of
-    it. The pull's other sentences that name a bare `pbps pull --extension x` (the leave-out
-    warning and the closing "To manage one" line) are the base's text for a first pull and
-    are not changed here.
+  - **One retry (rounds 8 and 9).** The identity refusal comes before the overwrite
+    refusal, deliberately (an unforced `pull` on a project with a recorded type reaches it;
+    one without is refused for the overwrite before it connects). A pull that would
+    overwrite is therefore short of `--force` whichever remedy is taken. That is said ONCE,
+    in one sentence after the whole refusal ("Whichever you choose, the next pull also needs
+    --force: this project already has declarations."), by `pull_blockers(list, needs_force)`
+    and only for a pull without `--force`; the remedies read exactly as for a forced pull,
+    and a remedy added later is covered. Round 8 wove `--force` into each alternative and round 9 found the declaration
+    alternative without it: a fact that holds for every alternative is stated outside them.
+    Measured on PostgreSQL 18: the flag, the declared extension and the database fix each
+    end at "pull would overwrite them" unforced and succeed with `--force`. The other
+    commands' blockers say nothing of it. The pull's other sentences that name a bare
+    `pbps pull --extension x` (the leave-out warning and the closing "To manage one" line)
+    are the base's text for a first pull and are not changed here.
   | where the reason is recorded | answer |
   |---|---|
   | `leave_out_unmanaged_providers`, a column of an unmanaged package's type | `ManageExtensions` (measured) |
@@ -2441,8 +2444,12 @@ The reader's own omission is consistent because the reader drops the key in ever
 So the rule: **a foreign key from a table that stays to a table an adoption pass left out is
 KEPT as the database holds it, and the pull says so**, one warning and one limitation on the
 table that stays, naming the key and the left-out table and saying the declarations cannot
-be built on an empty database until that table can be declared (its own warning says why it
-was left out). Nothing re-states the key, so the sentence cannot print it wrongly (its
+be built on an empty database until that table can be declared. The warning says why the
+table was left out itself, from the reason recorded where it was taken out (`Remedies::gone`
+maps each table to it), since not every table has a warning of its own (a pg_partman
+template or a partition handed over by request has a notice at most). Measured: a key to a
+partition handed over by `--partitions-external` never reaches this pass, as the reader drops
+it first in its own words. Nothing re-states the key, so the sentence cannot print it wrongly (its
 referential actions, say). `name_keys_to_left_out_tables` is the one place, after the last
 pass that takes a table out, beside the triggers and grants of the same kind.
 - **Only the tables the passes took out.** They are recorded where a table is taken out

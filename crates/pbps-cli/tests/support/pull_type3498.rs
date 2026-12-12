@@ -528,8 +528,9 @@ fn a_foreign_key_to_a_table_that_is_left_out_is_kept_and_named() {
             text.contains("table `app.p` was left out")
                 && text.contains(
                     "foreign key `c_pid_fkey` on `app.c` references the table `app.p`, which \
-                     this pull left out. The key is kept as the database holds it"
+                     this pull left out ("
                 )
+                && text.contains("). The key is kept as the database holds it")
                 && !text.contains("The key was"),
             "{label}: {text}"
         );
@@ -577,13 +578,13 @@ fn a_foreign_key_to_a_table_that_is_left_out_is_kept_and_named() {
     }
 }
 
-/// The retry a left-out table's remedy names must be ONE retry (round 8 of #3511). An UNFORCED
-/// `pull` on a project with recorded identities reaches the identity refusal before the overwrite
-/// refusal, so a remedy that says "run the same pull again" or "add the flag to the same
-/// command" leaves the user at the overwrite refusal on the next run. The remedy of a pull that
-/// would overwrite therefore names `--force`, for both remedies (the extension to manage, and a
-/// fact of the database to change); the command, followed literally, succeeds. **Negative**: a
-/// pull that already has `--force` is not told to add it.
+/// The retry a left-out table's remedy names must be ONE retry (rounds 8 and 9 of #3511). An
+/// UNFORCED `pull` on a project with recorded identities reaches the identity refusal before the
+/// overwrite refusal, so whichever remedy is taken (the flag, the declared extension, a change
+/// to the database) the next unforced pull ends at the overwrite refusal. The message says so
+/// ONCE, for every alternative; each alternative followed literally plus `--force` succeeds, and
+/// without it is refused for the overwrite. **Negative**: a pull that already has `--force` is
+/// not told to add it.
 #[test]
 #[ignore = "needs a live PostgreSQL; set PBPS_TEST_PG_DB (see scripts/live-tests-pg.sh)"]
 fn an_unforced_pull_refused_for_a_left_out_table_names_force_in_its_remedy() {
@@ -619,14 +620,17 @@ fn an_unforced_pull_refused_for_a_left_out_table_names_force_in_its_remedy() {
         );
         (own, d, connection, text)
     };
-    // The extension to manage.
+    let sentence = "Whichever you choose, the next pull also needs --force";
+    let overwrite = "pull would overwrite them";
+    // The extension to manage, by the flag: unforced it ends at the overwrite refusal.
     let citext = "CREATE EXTENSION citext SCHEMA public; ALTER TABLE app.t ADD c public.citext";
     let (_own, d, connection, text) = refused("pull-type3498-force-ext", citext, false);
     assert!(
-        text.contains("Add --force --extension citext to the same pull command"),
+        text.contains("Add --extension citext to the same pull command") && text.contains(sentence),
         "{text}"
     );
-    // Followed literally: the same command plus those flags, one retry.
+    let out = d.run(&["pull", "--db", &connection, "--extension", "citext"]);
+    assert!(said(&out).contains(overwrite), "{}", said(&out));
     let out = d.run(&[
         "pull",
         "--db",
@@ -636,14 +640,28 @@ fn an_unforced_pull_refused_for_a_left_out_table_names_force_in_its_remedy() {
         "citext",
     ]);
     assert_eq!(code(&out), 0, "{}", said(&out));
+    // The extension to manage, by declaring it: the same.
+    let (_own, d, connection, text) = refused("pull-type3498-force-decl", citext, false);
+    assert!(text.contains(sentence), "{text}");
+    std::fs::write(
+        d.dir.join("schema").join("citext.yml"),
+        "extension: citext\nschema: public\nversion: '1.4'\n",
+    )
+    .unwrap();
+    let out = d.run(&["pull", "--db", &connection]);
+    assert!(said(&out).contains(overwrite), "{}", said(&out));
+    let out = d.run(&["pull", "--db", &connection, "--force"]);
+    assert_eq!(code(&out), 0, "{}", said(&out));
     // A fact of the database to change.
     let inherit = "ALTER TABLE app.t INHERIT app.base";
     let (_own, d, connection, text) = refused("pull-type3498-force-db", inherit, false);
     assert!(
-        text.contains("then run the same pull again with --force"),
+        text.contains("then run the same pull again") && text.contains(sentence),
         "{text}"
     );
     on_server(&connection, "ALTER TABLE app.t NO INHERIT app.base");
+    let out = d.run(&["pull", "--db", &connection]);
+    assert!(said(&out).contains(overwrite), "{}", said(&out));
     let out = d.run(&["pull", "--db", &connection, "--force"]);
     assert_eq!(code(&out), 0, "{}", said(&out));
     // Negative: a forced pull is not told to add what it has.
@@ -656,4 +674,49 @@ fn an_unforced_pull_refused_for_a_left_out_table_names_force_in_its_remedy() {
     let (_own, _d, _connection, text) = refused("pull-type3498-force-neg-db", inherit, true);
     assert!(text.contains("then run the same pull again"), "{text}");
     assert!(!text.contains("--force"), "{text}");
+}
+
+/// A key to a partition handed over by `--partitions-external` never reaches the kept-key
+/// warning (round 9 of #3511): that partition has no warning of its own, so a warning pointing at
+/// one would point at nothing, but the READER drops such a key itself, in its own words, since
+/// the partition's uniqueness is not read. Measured here, so the claim is checked and not
+/// assumed. **Negative**: a key to the parent, which stays, is kept and not mentioned.
+#[test]
+#[ignore = "needs a live PostgreSQL; set PBPS_TEST_PG_DB (see scripts/live-tests-pg.sh)"]
+fn a_key_to_a_partition_handed_to_an_external_manager_is_dropped_by_the_reader_not_kept() {
+    let server = server();
+    let own = OwnDatabase::new(&server, "pull-type3498-external-key");
+    let connection = own.connection();
+    on_server(
+        connection,
+        "CREATE SCHEMA app; \
+         CREATE TABLE app.ev (id integer, ts date NOT NULL, PRIMARY KEY (id, ts)) \
+           PARTITION BY RANGE (ts); \
+         CREATE TABLE app.ev_2026 PARTITION OF app.ev FOR VALUES FROM ('2026-01-01') TO ('2027-01-01'); \
+         CREATE TABLE app.c_part (id integer, ts date NOT NULL, \
+           FOREIGN KEY (id, ts) REFERENCES app.ev_2026 (id, ts)); \
+         CREATE TABLE app.c_parent (id integer, ts date NOT NULL, \
+           FOREIGN KEY (id, ts) REFERENCES app.ev (id, ts))",
+    );
+    let d = Demo::new("pull-type3498-external-key");
+    let out = d.run(&[
+        "pull",
+        "--partitions-external",
+        "app.ev",
+        "--db",
+        connection,
+    ]);
+    let text = said(&out);
+    assert_eq!(code(&out), 0, "{text}");
+    assert!(
+        text.contains("foreign key `c_part_id_ts_fkey` on `app.c_part` is enforced against a uniqueness on the referenced table that this pull left out"),
+        "{text}"
+    );
+    assert!(
+        !text.contains("which this pull left out (") && !text.contains("its own warning"),
+        "{text}"
+    );
+    assert!(!text.contains("c_parent_id_ts_fkey"), "{text}");
+    let file = std::fs::read_to_string(d.dir.join("schema").join("app.c_parent.yml")).unwrap();
+    assert!(file.contains("app.ev"), "{file}");
 }
