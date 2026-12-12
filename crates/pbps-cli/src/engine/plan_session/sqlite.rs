@@ -453,12 +453,22 @@ impl PlanSession for Sqlite {
     ) -> anyhow::Result<()> {
         defaults::rebuild_hints(self.name(), base, declared)?;
         features::type_rebuilds::read_type_hints(self, conn, base, recorded_ids, hints).await?;
+        // The differ goes by identity: a column replaced under its own name and
+        // definition leaves the two tables equal and is still a drop and an add.
+        // Such a column is one the recorded state has no identity for.
+        let replaced: BTreeSet<&TableName> = resolved_ids
+            .columns
+            .iter()
+            .filter(|(uid, _)| !recorded_ids.columns.contains_key(*uid))
+            .map(|(_, column)| &column.table)
+            .collect();
         let differing: Vec<_> = recorded_ids
             .tables
             .iter()
             .filter_map(|(uid, from)| {
                 let to = resolved_ids.tables.get(uid)?;
-                (base.tables.get(from)? != declared.tables.get(to)?).then_some((uid, from, to))
+                let (was, is) = (base.tables.get(from)?, declared.tables.get(to)?);
+                (was != is || replaced.contains(to)).then_some((uid, from, to))
             })
             .collect();
         if differing.is_empty() {

@@ -3473,7 +3473,9 @@ of 200 bytes 42 against 71 ms without an index, 4,000,000 narrow rows 14 against
 
 **DEC-2950.33. The differ plans one rebuild per table from facts read before it (#2950).**
 The plan session reads the facts (DEC-3291.5) of every table that stands in both
-schemas by identity and differs, before the differ, and hands them in
+schemas by identity and differs, or holds a column the recorded state has no
+identity for (a column replaced under its own definition leaves the two shapes
+equal), before the differ, and hands them in
 `Hints::rebuilds`. That over-approximates the tables rebuilt, at the cost of one
 reading of the catalog; a second diff to learn them first was rejected.
 

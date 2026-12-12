@@ -1783,6 +1783,52 @@ fn an_unnamed_constraint_over_a_renamed_column_is_dropped_by_the_rebuild() {
     }
 }
 
+/// A column dropped and declared again under its name and definition is another
+/// column, though the two tables read the same: the plan rebuilds its table, and
+/// the rows take the new column's default, not the old one's values. The other
+/// table is not rebuilt.
+#[test]
+fn a_column_replaced_under_its_own_definition_is_rebuilt() {
+    let table = |name: &str, stamped: bool| {
+        let stamp = if stamped {
+            "  stamp: {type: text, default: CURRENT_TIMESTAMP}\n"
+        } else {
+            ""
+        };
+        format!(
+            "table: main.{name}\ncolumns:\n  id: {{type: integer, nullable: false}}\n{stamp}\
+             primary_key: [id]\n"
+        )
+    };
+    let p = SqliteProject::new("replaced-column");
+    p.write_schema("main.t.yml", &table("t", true));
+    p.write_schema("main.u.yml", &table("u", true));
+    assert_eq!(code(&p.pbps(&["plan"])), 0);
+    let boot = p.pbps(&["bootstrap", "--db", p.db_str(), "--create"]);
+    assert_eq!(code(&boot), 0, "{}", stderr(&boot));
+    exec_sqlite(&p.db, "INSERT INTO t VALUES (1, 'then')");
+
+    // The revision that drops it is recorded and never deployed.
+    p.write_schema("main.t.yml", &table("t", false));
+    let dropped = p.pbps(&["drop", "main.t.stamp", "--reason", "gone for a while"]);
+    assert_eq!(code(&dropped), 0, "{}", stderr(&dropped));
+    assert_eq!(code(&p.pbps(&["plan"])), 0);
+    p.write_schema("main.t.yml", &table("t", true));
+    assert_eq!(code(&p.pbps(&["plan"])), 0);
+
+    let (plan, said) = planned(&p, "replaced.plan.json", &[]);
+    assert!(said.contains("rebuild table main.t "), "{said}");
+    assert!(!said.contains("main.u"), "{said}");
+    applies_and_settles(&p, &plan, "table-rebuild,destructive");
+    assert_eq!(
+        names(
+            &p.db,
+            "SELECT CASE stamp WHEN 'then' THEN 'kept' ELSE 'new' END FROM t"
+        ),
+        ["new"]
+    );
+}
+
 const CHILD_OF_ITEMS: &str = "\
 table: main.child
 columns:
