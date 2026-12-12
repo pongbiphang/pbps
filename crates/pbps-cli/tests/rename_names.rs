@@ -1727,3 +1727,53 @@ fn an_empty_declarations_directory_is_not_a_missing_one() {
     assert!(!said.contains("no declarations directory"), "{said}");
     assert!(!said.contains("cannot list"), "{said}");
 }
+
+/// #3398 item 5: in a batch that renames a column and its table, the column's
+/// rename names the table as it is now, and a contract still spells the old one.
+/// The entry is for the column as much as for the table, and the user who edits
+/// only what the table's line says would write a column that no longer exists.
+#[test]
+fn a_contract_on_a_column_is_listed_when_the_same_batch_renames_its_table() {
+    let config = "dialect: postgres\nconsumers:\n  report:\n    uses: [app.parent.code]\n  \
+                  other:\n    uses: [app.parent.id]\n";
+    let p = Project::standard(POSTGRES);
+    std::fs::write(p.dir.join("pbps.yml"), config).unwrap();
+    p.edit("parent.yml", "table: app.parent\n", "table: app.master\n");
+    p.edit("parent.yml", "\n  code:\n", "\n  label:\n");
+    let said = p.ok(&[
+        "intent",
+        "--rename-table",
+        "app.parent",
+        "app.master",
+        "--rename",
+        "app.master.code",
+        "label",
+    ]);
+    let table = "`consumers.report.uses` still names `app.parent`; edit it by hand";
+    let column = "`consumers.report.uses` still names `app.master.code`; edit it by hand";
+    assert!(said.contains(table), "{said}");
+    assert!(said.contains(column), "{said}");
+    // Negative: another column of the renamed table is only the table's concern.
+    assert_eq!(
+        said.matches("`consumers.other.uses` still names").count(),
+        1,
+        "{said}"
+    );
+    assert!(
+        !said.contains("`consumers.other.uses` still names `app.master"),
+        "{said}"
+    );
+}
+
+/// Item 5's negative: a column rename with no table rename prints one line for
+/// the entry, as it always did.
+#[test]
+fn a_contract_on_a_column_gets_one_line_when_its_table_is_not_renamed() {
+    let config = "dialect: postgres\nconsumers:\n  report:\n    uses: [app.parent.code]\n";
+    let p = Project::standard(POSTGRES);
+    std::fs::write(p.dir.join("pbps.yml"), config).unwrap();
+    p.edit("parent.yml", "\n  code:\n", "\n  label:\n");
+    let said = p.ok(&["rename", "app.parent.code", "label"]);
+    assert_eq!(said.matches("edit it by hand").count(), 1, "{said}");
+    assert!(said.contains("still names `app.parent.code`"), "{said}");
+}

@@ -231,6 +231,16 @@ pub(crate) fn plan_rewrite(
                 .insert(slot);
         }
     }
+    // A contract spells the table as it was, whatever the batch calls it now.
+    let table_renames: BTreeMap<TableName, TableName> = intents
+        .iter()
+        .filter_map(|intent| {
+            let Intent::RenameTable { from, to } = intent else {
+                return None;
+            };
+            Some((from.clone(), to.clone()))
+        })
+        .collect();
     let mut changes = Vec::new();
     let mut old_names = BTreeSet::new();
     for intent in intents {
@@ -251,7 +261,12 @@ pub(crate) fn plan_rewrite(
                 slots.join(", ")
             ));
         }
-        left.extend(contracts(project, &before.schema.tables, &renamed));
+        left.extend(contracts(
+            project,
+            &before.schema.tables,
+            &table_renames,
+            &renamed,
+        ));
         old_names.insert(renamed.leaf);
     }
 
@@ -650,6 +665,7 @@ impl Renamed {
 fn contracts(
     project: &Project,
     tables: &BTreeMap<TableName, Table>,
+    table_renames: &BTreeMap<TableName, TableName>,
     renamed: &Renamed,
 ) -> Vec<output::Finding> {
     // A partition's columns are its root's: an entry may spell either.
@@ -663,9 +679,12 @@ fn contracts(
             text.parse::<TableName>().is_ok_and(|t| t == *from)
                 || text.parse::<ColumnRef>().is_ok_and(|c| c.table == *from)
         }
-        Root::Column(column) => text
-            .parse::<ColumnRef>()
-            .is_ok_and(|c| c.name == column.name && root(&c.table) == root(&column.table)),
+        // The renamed column's table is the one the declarations have now, and an
+        // entry still spells the one the same batch renamed away from.
+        Root::Column(column) => text.parse::<ColumnRef>().is_ok_and(|c| {
+            let table = table_renames.get(&c.table).unwrap_or(&c.table);
+            c.name == column.name && root(table) == root(&column.table)
+        }),
         Root::Role(from) => text.strip_prefix("role ") == Some(from.raw()),
         // `Renamed::of` makes no other kind.
         Root::Type(_) | Root::Module(_) => false,
