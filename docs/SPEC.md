@@ -4673,45 +4673,39 @@ silence. Nothing in pbps emits `CREATE SCHEMA`, so a project declaring
 schemas asked about are those of declared tables, their history tables and
 modules, and those a declared role grant names.
 
-**The deployment account.** What to grant the account `apply` runs as, written
-once. It is a description, not a check: nothing in pbps verifies it, and a plan
-needs only the part its statements touch. Grant these rather than making the
-account a database owner.
+**The deployment account.** What to give the account `apply` runs as. The
+simplest one owns what pbps manages:
 
-On PostgreSQL:
+- On PostgreSQL, the owner of the managed schemas and of the objects in them, or
+  a member of the owning role.
+- On SQL Server, the owner of the managed schemas, which controls everything in
+  them, with `CREATE TABLE`, `CREATE VIEW`, `CREATE PROCEDURE`,
+  `CREATE FUNCTION` and `VIEW DEFINITION` on the database. pbps's own reads
+  need the last: without it the catalog read meets definitions it may not see,
+  and a delete of declared rows cannot check row-level security.
 
-- **Ownership of what pbps manages**, directly or through membership of the
-  owning role. `ALTER` and `DROP` are authorized by ownership and by no
-  privilege. An owner can still have lost an ordinary privilege, `SELECT` among
-  them.
-- `USAGE` and `CREATE` on each managed schema.
-- `SELECT` on the managed tables, `INSERT`, `UPDATE` and `DELETE` on the tables
-  whose declarations carry rows, and `REFERENCES` and `SELECT` on a
-  foreign-key target it does not own.
-- For declared role grants, ownership of the granted object or the privilege
-  `WITH GRANT OPTION`.
-- The ledger and the lock, in `public` (8.1): `USAGE` on the schema, and
-  `SELECT`, `INSERT` and `DELETE` on `public.__pbps_state` and
-  `public.__pbps_lock`. Creating them the first time takes `CREATE` on
-  `public`; migrating a ledger made by an earlier release takes ownership of
-  `__pbps_state`. #3449 (open) is to move them to a schema the account owns.
+Ownership carries the data rights declared rows use: `INSERT` and `UPDATE`
+under `ensure`, and `DELETE` too under `exact` (ADR-0004). Beyond what it owns,
+the account needs:
 
-On SQL Server:
+- for a foreign-key target in another schema, `REFERENCES` and `SELECT` on it;
+- for a function in another schema, `EXECUTE`, and on SQL Server `REFERENCES`;
+- on PostgreSQL, `USAGE` on the schema of either;
+- for role changes on SQL Server (ADR-0005), `CREATE ROLE`, and
+  `ALTER ANY ROLE` to rename or drop one. On PostgreSQL pbps creates no role
+  (ADR-0010);
+- for a grant on an object it does not own, that privilege `WITH GRANT OPTION`;
+- for the ledger and the lock (8.1), in `public` on PostgreSQL and `dbo` on
+  SQL Server, `SELECT`, `INSERT` and `DELETE` on `__pbps_state` and
+  `__pbps_lock`, and `USAGE` on `public`. Creating them the first time takes
+  `CREATE` on `public`, or `CREATE TABLE` on the database and `ALTER` on `dbo`.
+  Migrating a ledger made by an earlier release takes ownership of
+  `__pbps_state` on PostgreSQL, `ALTER` on it on SQL Server. #3449 (open) is to
+  move the PostgreSQL ones to a schema the account owns.
 
-- `ALTER` and `VIEW DEFINITION` on each managed schema, and `CREATE TABLE`,
-  `CREATE VIEW`, `CREATE PROCEDURE` and `CREATE FUNCTION` on the database.
-- `SELECT` on the managed tables, `INSERT`, `UPDATE` and `DELETE` on the tables
-  whose declarations carry rows, and `REFERENCES` and `SELECT` on a
-  foreign-key target outside the declarations.
-- `CONTROL` on a table a plan moves to another schema, and on the schema of an
-  object a plan creates and then grants on.
-- Database `VIEW DEFINITION` for a plan that removes declared rows. For a plan
-  that alters or drops what a hidden computed column or module could refer to,
-  also `SELECT` on `sys.sql_expression_dependencies` (DEC-1644.1).
-- The ledger and the lock, in `dbo` (8.1): `SELECT`, `INSERT` and `DELETE` on
-  `dbo.__pbps_state` and `dbo.__pbps_lock`. Creating them the first time takes
-  `CREATE TABLE` and `ALTER` on `dbo`; migrating a ledger made by an earlier
-  release takes `ALTER` on `dbo.__pbps_state`.
+The list is not exhaustive and nothing checks it: where the account lacks a
+right, the engine refuses the statement at `apply` and names what it refused,
+and a transactional apply rolls back (DEC-3443.1).
 
 On SQLite there are no accounts: the process needs to write the database file
 and its directory.
