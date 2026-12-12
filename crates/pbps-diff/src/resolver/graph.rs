@@ -736,18 +736,23 @@ fn overloads_dropped<'a>(
                 }) && reach.shares(schema, &d.routine.name.schema)
             })
         });
-    managed
+    // A view calling K overloads of a name meets each departing overload K
+    // times: deduplicate first, then ask the set, so the work follows the
+    // departures, not their product with the inputs.
+    let candidates: BTreeSet<(usize, &RoutineId)> = managed
         .chain(targeted)
-        .filter(|d| !names_routine(binding, d.routine))
         .map(|d| (d.drop, d.routine))
+        .collect();
+    candidates
+        .into_iter()
+        .filter(|(_, routine)| !names_routine(binding, routine))
         .collect()
 }
 
 fn names_routine(binding: &BoundSurface, routine: &RoutineId) -> bool {
     binding
         .managed_inputs
-        .iter()
-        .any(|input| matches!(input, Surface::Module(ModuleId::Routine(named)) if named == routine))
+        .contains(&Surface::Module(ModuleId::Routine(routine.clone())))
 }
 
 /// The column a column step is about, by its recorded UID.
