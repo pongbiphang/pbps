@@ -1086,7 +1086,7 @@ fn many_demands_and_their_repeats_deduplicate_in_first_met_order() {
         .collect();
     let mut walk = Walk::default();
     for (at, n) in order.iter().enumerate() {
-        walk.take(demand(*n), Some(at), &[], &[], &[], &[]);
+        walk.take(demand(*n), Some(at), &Created::new(), &[], &[], &[]);
     }
     // What a scan of the earlier demands gives.
     let mut firsts: Vec<(Demand, Vec<Spender>)> = Vec::new();
@@ -1109,14 +1109,14 @@ fn many_demands_and_their_repeats_deduplicate_in_first_met_order() {
     let one = demand(0);
     let other = Demand::new(Right::Privilege("INSERT"), one.on.clone());
     let regranted = std::iter::once("g".into()).collect::<BTreeSet<_>>();
-    apart.take(one.clone(), Some(0), &[], &[], &[], &[]);
-    apart.take(other, Some(1), &[], &[], &[], &[]);
+    apart.take(one.clone(), Some(0), &Created::new(), &[], &[], &[]);
+    apart.take(other, Some(1), &Created::new(), &[], &[], &[]);
     let grant = (
         one.on.clone(),
         BTreeSet::from([pbps_model::Permission::Select]),
         "g".into(),
     );
-    apart.take(one, Some(2), &[], &[], &[], &[grant]);
+    apart.take(one, Some(2), &Created::new(), &[], &[], &[grant]);
     assert_eq!(apart.asked.len(), 3, "{:?}", apart.asked);
     assert!(apart.asked.iter().any(|a| a.regranted == regranted));
 }
@@ -1199,4 +1199,121 @@ fn a_missing_right_carries_the_remedy_the_engine_writes() {
         Some("apply as a role that owns it")
     );
     assert_eq!(finding.message, "m");
+}
+
+/// A tab, a carriage return or a newline in the plan's own text (a name, a
+/// statement's first line) reaches a human message escaped, so the message
+/// stays one line; a plain name reads as it did.
+#[test]
+fn plan_text_with_a_control_character_stays_one_escaped_line_in_a_message() {
+    let odd = ObjectName::new("app", "we\tird\nname");
+    let plain = ObjectName::new("app", "plain");
+    let changes = [
+        Change::Table(TableChange::CreateTable {
+            uid: Uid::generate(UidKind::Table),
+            name: odd.clone(),
+            table: Box::default(),
+            beside_default: None,
+            moves_at_most: None,
+        }),
+        set_default("app.plain"),
+        Change::Column(ColumnChange::AlterColumnDefault {
+            uid: Uid::generate(UidKind::Column),
+            column: odd.column("c"),
+            from: None,
+            to: Some("1".into()),
+        }),
+    ];
+    let walk = walked(&changes);
+    let plan = Plan {
+        heads: vec!["CREATE TABLE a\tb\r".into(); 3],
+        walk,
+    };
+    let engine = crate::engine::of(pbps_db::Driver::Postgres);
+    let notes = held_by_creation(&plan, engine, "dev");
+    assert!(!notes.is_empty(), "{:#?}", plan.walk);
+    for note in &notes {
+        let said = &note.message;
+        assert!(!said.contains(['\t', '\n', '\r']), "{said:?}");
+        assert!(said.contains(r"a\tb"), "{said}");
+    }
+    assert!(
+        notes.iter().any(|n| n.message.contains(r"we\tird\nname")),
+        "{notes:?}"
+    );
+    // A missing answer is shown the same way, the statement's head included.
+    let at = plan
+        .walk
+        .asked
+        .iter()
+        .position(|a| a.demand.on == Securable::Relation(plain.clone()))
+        .expect("the plain table's demand is asked");
+    let answers = [Answer {
+        asked: at,
+        right: "OWNERSHIP".into(),
+        on: "TABLE \"app\".\"we\tird\nname\"".into(),
+        holding: Holding::Missing,
+        remedy: None,
+    }];
+    let findings = findings_of(&plan, &answers, "dev", "role", &repair());
+    assert_eq!(findings.len(), 1, "{findings:?}");
+    let said = &findings[0].message;
+    assert!(!said.contains(['\t', '\n', '\r']), "{said:?}");
+    assert!(
+        said.contains(r"a\tb") && said.contains(r"we\tird\nname"),
+        "{said}"
+    );
+    // Negative: plain text is unchanged.
+    let plan = Plan {
+        heads: vec!["DROP TABLE x;".into(); 3],
+        walk: walked(&changes[1..2]),
+    };
+    let answers = [Answer {
+        asked: 0,
+        right: "OWNERSHIP".into(),
+        on: "TABLE \"app\".\"plain\"".into(),
+        holding: Holding::Missing,
+        remedy: None,
+    }];
+    let said = &findings_of(&plan, &answers, "dev", "role", &repair())[0].message;
+    assert_eq!(
+        said,
+        "dev: the role lacks OWNERSHIP on TABLE \"app\".\"plain\" — statement 1 of 3: DROP TABLE x;"
+    );
+}
+
+/// A plan creating many tables is walked by looking each creation up, and the
+/// result is the one the scan of every creation gave: every demand on a
+/// created table is met by its creation, a table the plan does not create
+/// is asked, and a rename moves a creation's key.
+#[test]
+fn many_creations_meet_exactly_their_own_demands() {
+    let n = 400;
+    let mut changes: Vec<Change> = (0..n).map(|i| create(&format!("app.t{i}"))).collect();
+    changes.extend((0..n).map(|i| set_default(&format!("app.t{i}"))));
+    changes.push(rename("app.t0", "app.renamed"));
+    changes.push(set_default("app.renamed"));
+    changes.push(set_default("app.old"));
+    let walk = walked(&changes);
+    let own = |name: &str| Securable::Relation(t(name));
+    // Nothing asked of a created table's ownership; the table the plan does
+    // not create is asked once.
+    for i in 0..n {
+        assert!(
+            !asks(&walk, Right::Ownership, own(&format!("app.t{i}"))),
+            "t{i}"
+        );
+    }
+    assert!(!asks(&walk, Right::Ownership, own("app.renamed")));
+    assert!(!asks(&walk, Right::Ownership, own("app.t0")));
+    assert!(asks(&walk, Right::Ownership, own("app.old")));
+    assert_eq!(
+        walk.asked
+            .iter()
+            .filter(|a| a.demand.right == Right::Ownership)
+            .count(),
+        1,
+        "{:?}",
+        walk.asked
+    );
 }

@@ -1728,7 +1728,8 @@ with each part withheld and once with all of them, by
   detaches from and the table); the data-trigger guard's `guarded_write`
   (`ROW EXCLUSIVE` on the written table, and on every relation its closure
   reaches, `Securable::Reached`, found by the guard's own walk with nothing
-  locked or judged, `reached_relations`, each with `USAGE` on its schema);
+  locked or judged, `reached_relations`, each with `USAGE` on its schema, all
+  asked in one catalog query by the OIDs the walk found);
   a rehearsed statement's `adoption::hold_locks`; a rebuild copy's
   `rebuild::window_lock`; and a retained expression's `retained::held_lock`
   (`ACCESS SHARE`, before the first statement). A foreign key the plan drops

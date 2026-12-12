@@ -19,8 +19,8 @@
 //! - `ALTER SCHEMA <name> OWNER TO <account>;`
 
 use pbps_db::doctor::{Remedy, Right, Securable as On};
-use pbps_model::GrantTarget;
 use pbps_model::escape::Escaped;
+use pbps_model::{GrantTarget, Permission};
 
 use super::data::Created;
 use super::plan::{grant_word, reported, spell};
@@ -117,7 +117,7 @@ fn statement(right: &Right, on: &On) -> Option<Remedy> {
             "",
         )),
         (Right::GrantOption(p), On::Grant(GrantTarget::Object(o)))
-            if TABLE.contains(&grant_word(*p)) =>
+            if TABLE.contains(&grant_word(*p)) && *p != Permission::SerialSequences =>
         {
             Some(grant(
                 grant_word(*p),
@@ -127,7 +127,7 @@ fn statement(right: &Right, on: &On) -> Option<Remedy> {
             ))
         }
         (Right::GrantOption(p), On::Grant(GrantTarget::Schema(s)))
-            if SCHEMA.contains(&grant_word(*p)) =>
+            if SCHEMA.contains(&grant_word(*p)) && *p != Permission::SerialSequences =>
         {
             Some(grant(
                 grant_word(*p),
@@ -168,6 +168,14 @@ fn instruction(right: &Right, on: &On, trusted: Option<bool>) -> String {
                 .to_owned()
         }
         Right::Install(_) => "apply as a superuser: this version is not trusted".to_owned(),
+        // The question asks the table's sequences (the partition root's, for
+        // a partition), so the grant is on those, not on the table.
+        Right::GrantOption(Permission::SerialSequences) => format!(
+            "as the owner of each sequence owned by a column of {} (of its partition root, for a \
+             partition), or a role that may grant it, grant the account USAGE WITH GRANT OPTION \
+             on it",
+            Escaped(&at)
+        ),
         Right::Privilege(_) | Right::GrantOption(_) => match by_name(&reported(right), &at) {
             Remedy::Instruction(text) => text,
             Remedy::Statement { .. } => String::new(),
@@ -179,7 +187,7 @@ fn instruction(right: &Right, on: &On, trusted: Option<bool>) -> String {
 mod tests {
     use super::*;
     use crate::lock::Mode;
-    use pbps_model::{ObjectName, Permission};
+    use pbps_model::ObjectName;
 
     fn table(name: &str) -> On {
         On::Relation(ObjectName::new("app", name))
@@ -323,6 +331,31 @@ mod tests {
         );
         // Negative: never the placeholder database of the guess it replaces.
         assert!(!instruction_of(&trusted).contains("<database>"));
+    }
+
+    /// A grant option on a table's serial sequences is asked of the
+    /// sequences, so it is repaired on them: never as a grant on the table,
+    /// and never as a statement, since no test runs a sequence form.
+    #[test]
+    fn a_missing_grant_option_on_serial_sequences_is_repaired_on_the_sequences() {
+        let option = Right::GrantOption(Permission::SerialSequences);
+        let on = On::Grant(GrantTarget::Object(ObjectName::new("app", "we\nird")));
+        let said = remedy(&option, &on, None);
+        let said = instruction_of(&said);
+        assert!(
+            said.contains("each sequence owned by a column of"),
+            "{said}"
+        );
+        assert!(said.contains("partition root"), "{said}");
+        assert!(said.contains("USAGE WITH GRANT OPTION"), "{said}");
+        // The name is shown escaped, on one line.
+        assert!(said.contains("we\\nird") && !said.contains('\n'), "{said}");
+        // Negative: a table's own grant option is still a statement on it,
+        // and a schema's is not read as the sequences'.
+        let own = Right::GrantOption(Permission::Select);
+        assert!(statement(&remedy(&own, &on, None)).is_some());
+        let schema = On::Grant(GrantTarget::Schema("app".into()));
+        assert!(statement(&remedy(&option, &schema, None)).is_none());
     }
 
     /// Every right over every kind of securable is a statement of a form a

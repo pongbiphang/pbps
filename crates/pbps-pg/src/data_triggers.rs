@@ -377,11 +377,11 @@ pub(crate) const LOCK: crate::lock::Mode = crate::lock::Mode::RowExclusive;
 /// The relations the guard's closure locks beyond the table `write` names,
 /// by the guard's own walk with nothing locked or judged, as they stand now:
 /// a table that is not there yet reaches nothing (DEC-3443.2). A foreign key
-/// the plan drops before the write is still followed.
-pub async fn reached_relations(
-    conn: &mut Conn,
-    write: &RowWrite,
-) -> Result<Vec<TableName>, DbError> {
+/// the plan drops before the write is still followed. Returned as OIDs, in
+/// ascending order, for the caller to ask the catalog of them in one query:
+/// naming each by a query of its own cost a round trip per relation, and
+/// resolving a name back to an OID could find another relation.
+pub async fn reached_relations(conn: &mut Conn, write: &RowWrite) -> Result<Vec<i64>, DbError> {
     let walked = walk(
         conn,
         write,
@@ -391,26 +391,7 @@ pub async fn reached_relations(
         Visit::List,
     )
     .await?;
-    let mut out = Vec::new();
-    for oid in &walked.reached {
-        let rows = conn
-            .query(&format!(
-                "SELECT n.nspname AS schema_name, c.relname AS table_name
-                 FROM pg_catalog.pg_class c
-                 JOIN pg_catalog.pg_namespace n ON n.oid = c.relnamespace
-                 WHERE c.oid = {oid}::pg_catalog.oid"
-            ))
-            .await?;
-        if let Some(row) = rows.first() {
-            let schema = row.try_get::<&str>("schema_name")?.ok_or_else(missing)?;
-            let name = row.try_get::<&str>("table_name")?.ok_or_else(missing)?;
-            let table = TableName::new(schema, name);
-            if table != write.table {
-                out.push(table);
-            }
-        }
-    }
-    Ok(out)
+    Ok(walked.reached.into_iter().collect())
 }
 
 /// What the catalog says of a trigger's function.

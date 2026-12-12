@@ -47,12 +47,16 @@ impl Walk {
         &mut self,
         mut need: Demand,
         by: Spender,
-        created: &[Securable],
+        created: &Created,
         own: &[Securable],
         renamed: &[Rename],
         regrants: &[Regrant],
     ) {
-        let by_creation = created.iter().any(|c| need.on.owned_through(c));
+        // The creations that own it are looked up by key, not found by a
+        // scan of every creation: a plan creating N tables asked N demands
+        // of N creations.
+        let owners = need.on.owners();
+        let by_creation = owners.iter().any(|o| created.contains_key(o));
         // A privilege stays asked even of what the plan creates, the
         // spending change included: creation gives ownership, and what its
         // owner holds besides is the deployer's default ACL, which may leave
@@ -68,7 +72,7 @@ impl Walk {
             self.by_creation.push((need, at));
             return;
         }
-        let created = by_creation || (privilege && own.iter().any(|c| need.on.owned_through(c)));
+        let created = by_creation || (privilege && own.iter().any(|c| owners.contains(c)));
         need.on = before_renames(need.on, renamed);
         // Only a change of a privilege this right asks of can have changed
         // it: an unrelated `GRANT` says nothing of a missing `SELECT`.
@@ -92,6 +96,10 @@ impl Walk {
         }
     }
 }
+
+/// What the plan has created so far, with how many times: a creation is
+/// found by its key.
+type Created = BTreeMap<Securable, usize>;
 
 type Rename = (Securable, Securable);
 
@@ -228,7 +236,7 @@ pub(crate) fn walk<'a>(
     data: impl Iterator<Item = &'a ObjectName>,
     demands: impl Fn(&Change, &[Statement]) -> Option<Demands>,
 ) -> Option<Walk> {
-    let (mut walk, mut created, mut renamed) = (Walk::default(), Vec::new(), Vec::new());
+    let (mut walk, mut created, mut renamed) = (Walk::default(), Created::new(), Vec::new());
     let mut dropped_keys = std::collections::BTreeSet::new();
     let mut regrants = Vec::new();
     let mut numbering = Numbering::default();
@@ -265,12 +273,21 @@ pub(crate) fn walk<'a>(
         numbering.after(&d.defaults_gone, &d.serials);
         for (from, to) in d.renames {
             numbering.renamed(&from, &to);
-            match created.iter_mut().find(|c| **c == from) {
-                Some(c) => *c = to,
+            // One creation of the name moves; any other stays under it.
+            match created.get_mut(&from) {
+                Some(n) => {
+                    *n -= 1;
+                    if *n == 0 {
+                        created.remove(&from);
+                    }
+                    *created.entry(to).or_default() += 1;
+                }
                 None => renamed.push((from, to)),
             }
         }
-        created.extend(d.creates);
+        for c in d.creates {
+            *created.entry(c).or_default() += 1;
+        }
         dropped_keys.extend(d.drops_keys);
     }
     // The read-back names each table, so it needs its schema's `USAGE` too.
@@ -394,9 +411,19 @@ pub fn cmd_doctor_plan(
     let rights = rt.block_on(async {
         let mut conn = pbps_db::Conn::connect(driver, target.connection())
             .await
-            .map_err(|e| ("environment.unreachable", format!("{label}: {e}")))?;
+            .map_err(|e| {
+                (
+                    "environment.unreachable",
+                    format!("{label}: {}", Escaped(&e.to_string())),
+                )
+            })?;
         let rights = engine.plan_rights(&mut conn, &plan.walk.asked).await;
-        let unread = |e| format!("{label}: the rights could not be read: {e}");
+        let unread = |e: pbps_db::DbError| {
+            format!(
+                "{label}: the rights could not be read: {}",
+                Escaped(&e.to_string())
+            )
+        };
         let rights = rights.map_err(|e| ("permission.unknown", unread(e)))?;
         Ok((rights, explained(&mut conn, project, &probing).await))
     });
@@ -414,7 +441,7 @@ pub fn cmd_doctor_plan(
         })
         .collect();
     findings.extend(rights.every_apply_absent.iter().map(|(on, why)| {
-        let message = format!("{label}: {on} is not there — {why}");
+        let message = format!("{label}: {} is not there — {why}", Escaped(on));
         Finding::error("securable.absent", message)
     }));
     findings.extend(findings_of(
@@ -511,21 +538,26 @@ fn probe_findings(
     subject: &str,
 ) -> Vec<Finding> {
     let unchecked = |why: String| {
-        let message = format!("{label}: {why}; `doctor --plan` does not check it either");
+        let message = format!(
+            "{label}: {}; `doctor --plan` does not check it either",
+            Escaped(&why)
+        );
         Finding::note("preflight.unchecked", message)
     };
     let explained = match probes {
         Ok(Some(explained)) => explained,
         Ok(None) => return Vec::new(),
         Err(e) => {
-            let message = format!("{label}: apply's pre-flight probes could not be listed: {e:#}");
+            let said = Escaped(&format!("{e:#}")).to_string();
+            let message = format!("{label}: apply's pre-flight probes could not be listed: {said}");
             return vec![Finding::error("preflight.unknown", message)];
         }
     };
     let refused = explained.refused.iter().map(|what| {
         let message = format!(
             "{label}: the {subject} may not read what apply's pre-flight check of {what} \
-             reads (SQLSTATE 42501) — it runs before any statement"
+             reads (SQLSTATE 42501) — it runs before any statement",
+            what = Escaped(what)
         );
         // The engine's error names no statement a grant could be copied from.
         let remedy = "grant the account what that read needs on the table it names, then rerun \
@@ -648,8 +680,12 @@ fn held_by_creation(
     let note = |(demand, at): &(Demand, usize)| {
         let why = spender(plan, Some(*at), 0);
         let message = match engine.spell_demand(demand) {
+            // The engine spells a name as `GRANT` would, which leaves a control
+            // character as it is; a message shows every name escaped.
             Some((right, on)) => format!(
-                "{label}: {right} on {on} is held because an earlier statement creates it — {why}"
+                "{label}: {} on {} is held because an earlier statement creates it — {why}",
+                Escaped(&right),
+                Escaped(&on)
             ),
             None => format!(
                 "{label}: a right is held because an earlier statement creates its securable — {why}"
@@ -663,7 +699,9 @@ fn held_by_creation(
 fn spender(plan: &Plan, first: Spender, more: usize) -> String {
     let first = match first {
         Some(at) => {
-            let head = plan.heads.get(at).map_or("", String::as_str);
+            // The statement's own first line, as the plan wrote it: a tab or
+            // a carriage return in it would bend the report's line.
+            let head = Escaped(plan.heads.get(at).map_or("", String::as_str));
             let (all, last) = (
                 plan.heads.len(),
                 at + plan.walk.spans.get(&at).unwrap_or(&1),

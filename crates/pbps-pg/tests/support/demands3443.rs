@@ -948,6 +948,8 @@ async fn questions_as_the_login(base: &str, names: &Names, major: &str) {
              ALTER TABLE q.kid OWNER TO {o}; \
              CREATE TABLE q.kid2 (pid int REFERENCES q.par (id) ON DELETE CASCADE); \
              ALTER TABLE q.kid2 OWNER TO {o}; GRANT DELETE ON q.kid2 TO {a}; \
+             CREATE TABLE q3.kid4 (pid int REFERENCES q.par (id) ON DELETE CASCADE); \
+             ALTER TABLE q3.kid4 OWNER TO {o}; GRANT DELETE ON q3.kid4 TO {a}; \
              ALTER TABLE q.par ADD COLUMN code int UNIQUE; \
              CREATE TABLE q.kid3 (pcode int REFERENCES q.par (code) ON UPDATE CASCADE); \
              ALTER TABLE q.kid3 OWNER TO {o}; \
@@ -1410,8 +1412,10 @@ async fn questions_as_the_login(base: &str, names: &Names, major: &str) {
         "{:?}",
         rights.answers
     );
-    // The cascade's children, each the lock's right and its schema: the
-    // child the login may delete from is held, the other is not.
+    // The cascade's children, each the lock's right and its schema, all
+    // found by one query: of three, the one the login may not delete from is
+    // missing; the one in a schema the login may not use is held on the
+    // table and missing on the schema.
     let mut reached: Vec<(&str, &str, Holding)> = (rights.answers.iter())
         .filter(|a| a.asked == 30)
         .map(|a| (a.right.as_str(), a.on.as_str(), a.holding))
@@ -1423,8 +1427,10 @@ async fn questions_as_the_login(base: &str, names: &Names, major: &str) {
         [
             (any, "TABLE \"q\".\"kid\"", Holding::Missing),
             (any, "TABLE \"q\".\"kid2\"", Holding::Held),
+            (any, "TABLE \"q3\".\"kid4\"", Holding::Held),
             ("USAGE", "SCHEMA \"q\"", Holding::Held),
             ("USAGE", "SCHEMA \"q\"", Holding::Held),
+            ("USAGE", "SCHEMA \"q3\"", Holding::Missing),
         ],
         "{:?}",
         rights.answers

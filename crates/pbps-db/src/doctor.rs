@@ -692,22 +692,43 @@ pub struct Demands {
 }
 
 impl Securable {
+    /// The creations that make the apply login the owner of this securable:
+    /// itself, and the one it hangs from. [`Self::owned_through`] is defined
+    /// by this list, so a walk can look a creation up by key instead of
+    /// scanning every creation for each demand.
+    #[must_use]
+    pub fn owners(&self) -> Vec<Self> {
+        let mut owners = vec![self.clone()];
+        match self {
+            Self::Grant(GrantTarget::Object(o)) => owners.push(Self::Relation(o.clone())),
+            Self::Grant(GrantTarget::Sequence(s)) => owners.push(Self::Relation(s.table.clone())),
+            Self::Replaced(s) => {
+                owners.push(Self::Relation(s.table.clone()));
+                // The sequence an earlier change of the plan created is the
+                // one a later change gives up.
+                owners.push(Self::Grant(GrantTarget::Sequence(s.clone())));
+            }
+            Self::Grant(GrantTarget::Routine(r)) => owners.push(Self::Routine(r.clone())),
+            Self::Columns(t, _) | Self::AnyColumn(t) => owners.push(Self::Relation(t.clone())),
+            Self::Schema(_)
+            | Self::Relation(_)
+            | Self::Referrers(..)
+            | Self::Reached(_)
+            | Self::Numbered(_)
+            | Self::Type(_)
+            | Self::Routine(_)
+            | Self::Extension(_)
+            | Self::Search(..)
+            | Self::Grant(GrantTarget::Schema(_)) => {}
+        }
+        owners
+    }
+
     /// Whether a creation of `created` makes the apply login the owner of
     /// this securable.
     #[must_use]
     pub fn owned_through(&self, created: &Self) -> bool {
-        match (self, created) {
-            (Self::Grant(GrantTarget::Object(o)), Self::Relation(c)) => o == c,
-            (Self::Grant(GrantTarget::Sequence(s)) | Self::Replaced(s), Self::Relation(c)) => {
-                &s.table == c
-            }
-            // The sequence an earlier change of the plan created is the one
-            // a later change gives up.
-            (Self::Replaced(s), Self::Grant(GrantTarget::Sequence(c))) => s == c,
-            (Self::Grant(GrantTarget::Routine(r)), Self::Routine(c)) => r == c,
-            (Self::Columns(t, _) | Self::AnyColumn(t), Self::Relation(c)) => t == c,
-            _ => self == created,
-        }
+        self.owners().contains(created)
     }
 
     /// This securable as named before the rename `from` → `to` ran, where it
@@ -948,5 +969,56 @@ mod demand_tests {
         assert!(!Securable::AnyColumn(t("app.u")).owned_through(&created));
         assert!(!Securable::Relation(t("app.u")).owned_through(&created));
         assert!(!Securable::Schema("app".into()).owned_through(&created));
+    }
+
+    /// The pairwise rule as it was written before the walk looked creations
+    /// up by key (`owners`): the two must agree on every pair.
+    fn scanned(on: &Securable, created: &Securable) -> bool {
+        match (on, created) {
+            (Securable::Grant(GrantTarget::Object(o)), Securable::Relation(c)) => o == c,
+            (
+                Securable::Grant(GrantTarget::Sequence(s)) | Securable::Replaced(s),
+                Securable::Relation(c),
+            ) => &s.table == c,
+            (Securable::Replaced(s), Securable::Grant(GrantTarget::Sequence(c))) => s == c,
+            (Securable::Grant(GrantTarget::Routine(r)), Securable::Routine(c)) => r == c,
+            (Securable::Columns(t, _) | Securable::AnyColumn(t), Securable::Relation(c)) => t == c,
+            _ => on == created,
+        }
+    }
+
+    #[test]
+    fn a_creation_is_found_by_key_exactly_where_the_pairwise_rule_found_it() {
+        let seq = |table: &str, column: &str| t(table).column(column);
+        let all = [
+            Securable::Schema("app".into()),
+            Securable::Relation(t("app.t")),
+            Securable::Relation(t("app.u")),
+            Securable::Columns(t("app.t"), ["a".into()].into()),
+            Securable::Columns(t("app.t"), BTreeSet::new()),
+            Securable::AnyColumn(t("app.t")),
+            Securable::AnyColumn(t("app.u")),
+            Securable::Grant(GrantTarget::Object(t("app.t"))),
+            Securable::Grant(GrantTarget::Object(t("app.u"))),
+            Securable::Grant(GrantTarget::Schema("app".into())),
+            Securable::Grant(GrantTarget::Sequence(seq("app.t", "id"))),
+            Securable::Grant(GrantTarget::Sequence(seq("app.u", "id"))),
+            Securable::Grant(GrantTarget::Routine("app.f(integer)".parse().unwrap())),
+            Securable::Grant(GrantTarget::Routine("app.g(integer)".parse().unwrap())),
+            Securable::Replaced(seq("app.t", "id")),
+            Securable::Replaced(seq("app.t", "n")),
+            Securable::Routine("app.f(integer)".parse().unwrap()),
+            Securable::Routine("app.g(integer)".parse().unwrap()),
+            Securable::Extension("hstore".into()),
+        ];
+        for on in &all {
+            for created in &all {
+                assert_eq!(
+                    on.owned_through(created),
+                    scanned(on, created),
+                    "{on:?} through {created:?}"
+                );
+            }
+        }
     }
 }

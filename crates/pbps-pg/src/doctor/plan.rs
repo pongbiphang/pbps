@@ -170,40 +170,54 @@ async fn unverified(
 /// The relations the data-trigger guard's closure locks beyond the table a
 /// write names, found by the guard's own walk (`reached_relations`), each
 /// asked the lock's right and `USAGE` on its schema, since the guard names
-/// it qualified.
+/// it qualified. One query answers every relation, by the OIDs the walk
+/// found, in their order.
 async fn reached_answers(
     conn: &mut Conn,
     i: usize,
     write: &pbps_dialect::RowWrite,
     word: &'static str,
 ) -> Result<Vec<Answer>, DbError> {
+    let oids = crate::data_triggers::reached_relations(conn, write).await?;
+    if oids.is_empty() {
+        return Ok(Vec::new());
+    }
+    let list = format!(
+        "[{}]",
+        oids.iter()
+            .map(i64::to_string)
+            .collect::<Vec<_>>()
+            .join(",")
+    );
+    let rows = conn
+        .query_with(
+            "SELECT n.nspname AS schema_name, c.relname AS table_name,
+                    pg_catalog.has_table_privilege(c.oid, $2) AS held,
+                    pg_catalog.has_schema_privilege(n.oid, 'USAGE') AS usage_ok
+               FROM pg_catalog.pg_class c
+               JOIN pg_catalog.pg_namespace n ON n.oid = c.relnamespace
+              WHERE c.oid IN (SELECT x.oid::pg_catalog.int8::pg_catalog.oid
+                                FROM pg_catalog.json_array_elements_text(
+                                         $1::text::pg_catalog.json) AS x(oid))
+              ORDER BY c.oid",
+            &[Param::Str(&list), Param::Str(word)],
+        )
+        .await?;
     let mut out = Vec::new();
-    for table in crate::data_triggers::reached_relations(conn, write).await? {
-        let rows = conn
-            .query_with(
-                "SELECT pg_catalog.has_table_privilege(c.oid, $3) AS held,
-                        pg_catalog.has_schema_privilege(n.oid, 'USAGE') AS usage_ok
-                   FROM pg_catalog.pg_class c
-                   JOIN pg_catalog.pg_namespace n ON n.oid = c.relnamespace
-                  WHERE n.nspname = $1 AND c.relname = $2",
-                &[
-                    Param::Str(&table.schema),
-                    Param::Str(&table.name),
-                    Param::Str(word),
-                ],
-            )
-            .await?;
-        let right = reported(&Right::Privilege(word));
-        for row in &rows {
-            let (on, schema) = (
-                On::Relation(table.clone()),
-                On::Schema(table.schema.clone()),
-            );
-            let said = answer(i, right.clone(), spell(&on), flag(row, "held")?.into());
-            out.push(fixed(said, || privilege_on(word, &on)));
-            let said = answer(i, "USAGE", spell(&schema), flag(row, "usage_ok")?.into());
-            out.push(fixed(said, || usage_of(&schema)));
+    let right = reported(&Right::Privilege(word));
+    for row in &rows {
+        let table = ObjectName::new(text(row, "schema_name")?, text(row, "table_name")?);
+        if table.schema == write.table.schema && table.name == write.table.name {
+            continue;
         }
+        let (on, schema) = (
+            On::Relation(table.clone()),
+            On::Schema(table.schema.clone()),
+        );
+        let said = answer(i, right.clone(), spell(&on), flag(row, "held")?.into());
+        out.push(fixed(said, || privilege_on(word, &on)));
+        let said = answer(i, "USAGE", spell(&schema), flag(row, "usage_ok")?.into());
+        out.push(fixed(said, || usage_of(&schema)));
     }
     Ok(out)
 }
@@ -785,7 +799,13 @@ async fn grant_option(
     }
     params.push(Param::Str(&with));
     let rows = crate::catalog::canonical_query(conn, &query, &params).await?;
-    let on = securable.to_string();
+    // The question asks the sequences a table owns, so the answer names
+    // them, not the table the question is keyed by.
+    let on = if p == Permission::SerialSequences {
+        format!("the sequences owned by {securable}")
+    } else {
+        securable.to_string()
+    };
     let mut out = Vec::new();
     if rows.is_empty() {
         out.push(answer(i, &*with, on.clone(), Holding::Absent));
