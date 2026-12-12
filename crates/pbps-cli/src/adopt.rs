@@ -401,6 +401,11 @@ pub(crate) async fn hand_over_external_partitions(
 /// Records why a table is no longer in `pulled.schema`, where a recorded identity of it is
 /// read: `pull` refuses to publish the absence of a table that exists and was left out, as
 /// it would a dropped one (DEC-3498.2). Warnings and notices stay each pass's own.
+///
+/// The one deliberate exception is the loop of [`hand_over_external_partitions`] that takes a
+/// parent's partitions out: there the user asked, in the open, for them to leave the
+/// declarations (`--partitions-external`), and a partition the project holds is then a drop
+/// decision to be recorded (DEC-1533.1), not a table hidden from the pull.
 fn note_left_out_table(limitations: &mut Vec<Limitation>, name: &TableName, why: &str) {
     limitations.push(Limitation {
         target: LimitationTarget::Relation(name.clone()),
@@ -432,36 +437,36 @@ fn leave_out_refused_types(pulled: &mut Pulled, dialect: &dyn Dialect) {
             );
         }
     }
-    // The domains first, to the point where nothing more depends on what is gone (a
-    // domain over a domain is as dependent as the first), so the tables are scanned
-    // once however long the chain is and whichever order its names sort in.
-    loop {
-        let more: Vec<_> = schema
-            .types
-            .iter()
-            .filter_map(|(name, definition)| {
-                let pbps_model::ManagedType::Domain { base, .. } = definition else {
-                    return None;
-                };
-                let needed = base
-                    .type_ref()
-                    .filter(|needed| gone.contains_key(*needed))?;
-                (!gone.contains_key(name)).then(|| {
-                    (
-                        name.clone(),
-                        format!(
-                            "it is a domain over the type `{}`, which was left out",
-                            needed.shown()
-                        ),
-                    )
-                })
-            })
-            .collect();
-        if more.is_empty() {
-            break;
+    // The domains next, walked from each type left out through the domains over it (an
+    // index from a base type to them, built once), so that a domain over a domain is as
+    // dependent as the first, whichever order its names sort in, and the work is one visit
+    // per domain however long the chain is.
+    let mut over: BTreeMap<&pbps_model::TypeRef, Vec<&pbps_model::TypeRef>> = BTreeMap::new();
+    for (name, definition) in &schema.types {
+        if let pbps_model::ManagedType::Domain { base, .. } = definition
+            && let Some(base) = base.type_ref()
+        {
+            over.entry(base).or_default().push(name);
         }
-        gone.extend(more);
     }
+    let mut queue: Vec<pbps_model::TypeRef> = gone.keys().cloned().collect();
+    let mut dependents = BTreeMap::new();
+    while let Some(needed) = queue.pop() {
+        for name in over.get(&needed).into_iter().flatten() {
+            if gone.contains_key(*name) || dependents.contains_key(*name) {
+                continue;
+            }
+            dependents.insert(
+                (*name).clone(),
+                format!(
+                    "it is a domain over the type `{}`, which was left out",
+                    needed.shown()
+                ),
+            );
+            queue.push((*name).clone());
+        }
+    }
+    gone.extend(dependents);
     let left: Vec<_> = schema
         .tables
         .iter()
@@ -1810,6 +1815,57 @@ mod tests {
                 "{warned}"
             );
         }
+    }
+
+    /// A chain of domains is followed to its end whichever order its names sort in, and
+    /// each is left out once: the walk goes from the type left out through the domains
+    /// over it (DEC-3498.1), not over every type again per level.
+    #[test]
+    fn a_long_domain_chain_over_a_refused_type_is_left_out_whole_in_any_order() {
+        use pbps_model::ManagedType;
+        let mut pulled = Pulled::default();
+        let domain = |base: &str| ManagedType::Domain {
+            base: base.parse().unwrap(),
+            not_null: false,
+            default: None,
+            checks: Default::default(),
+            collation: None,
+        };
+        pulled
+            .schema
+            .types
+            .insert("app.z_bit".parse().unwrap(), domain("bit(3)"));
+        // d00 over z_bit, d01 over d00, ...: each sorts before the one it needs, bar the first.
+        let mut base = "app.z_bit".to_owned();
+        for k in 0..60 {
+            let name = format!("app.d{:02}", 59 - k);
+            pulled
+                .schema
+                .types
+                .insert(name.parse().unwrap(), domain(&base));
+            base = name;
+        }
+        pulled
+            .schema
+            .types
+            .insert("app.keep".parse().unwrap(), domain("integer"));
+        leave_out_what_validate_refuses(&mut pulled, pg().as_ref());
+        let kept: Vec<_> = pulled
+            .schema
+            .types
+            .keys()
+            .map(|t| t.shown().to_string())
+            .collect();
+        assert_eq!(kept, ["app.keep"]);
+        assert_eq!(
+            pulled
+                .limitations
+                .iter()
+                .filter(|l| matches!(l.target, LimitationTarget::Type(_)))
+                .count(),
+            61,
+            "each type is recorded once"
+        );
     }
 
     /// A type `validate` refuses is left out and named, with a domain over it, a table
