@@ -483,6 +483,43 @@ pub async fn server_version(conn: &mut Conn) -> Result<Version, DbError> {
     })
 }
 
+/// Which of `schemas` this database does not have, sorted.
+///
+/// `pg_namespace` is readable by every role, so a schema this role cannot
+/// enter is still present: absent is never how an unreadable one reads.
+pub async fn absent_schemas(conn: &mut Conn, schemas: &[String]) -> Result<Vec<String>, DbError> {
+    if schemas.is_empty() {
+        return Ok(Vec::new());
+    }
+    let sql = format!(
+        "WITH wanted(schema_name) AS (VALUES {})
+SELECT w.schema_name FROM wanted w
+ WHERE NOT EXISTS (SELECT 1 FROM pg_catalog.pg_namespace n
+                    WHERE n.nspname OPERATOR(pg_catalog.=) w.schema_name)",
+        values_list(schemas.len(), 1)
+    );
+    let params: Vec<Param<'_>> = schemas.iter().map(|s| Param::Str(s.as_str())).collect();
+    let mut absent = conn
+        .query_with(&sql, &params)
+        .await?
+        .iter()
+        .map(|row| text(row, "schema_name"))
+        .collect::<Result<Vec<_>, _>>()?;
+    absent.sort();
+    Ok(absent)
+}
+
+/// The role the connection runs as, for a report to show.
+pub async fn account(conn: &mut Conn) -> Result<String, DbError> {
+    let rows = conn
+        .query("SELECT current_user::pg_catalog.text AS account")
+        .await?;
+    let row = rows
+        .first()
+        .ok_or_else(|| DbError::BadRow("the account question returned no row".into()))?;
+    text(row, "account")
+}
+
 /// Why this role cannot read the deployment lock, as the catalog shows it
 /// (#822). Asked on a session of its own, after the lock read failed.
 ///

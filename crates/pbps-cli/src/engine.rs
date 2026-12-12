@@ -39,8 +39,7 @@ use pbps_diff::order::PlanningPlan;
 use std::collections::{BTreeMap, BTreeSet};
 
 use pbps_db::catalog::{CatalogNames, Pulled, RowsError, Spellings};
-use pbps_db::doctor::Ask;
-pub use pbps_db::doctor::{Capabilities, Permissions};
+pub use pbps_db::doctor::Capabilities;
 use pbps_db::impact::{ImpactError, ImpactReport, RenameTarget};
 use pbps_db::{Conn, DbError, Driver, LedgerEntry, LedgerError, LockInfo, TimelineEntry};
 use pbps_model::adoption::Relations;
@@ -1128,21 +1127,15 @@ pub async fn ledger_problems(conn: &mut Conn) -> Result<Vec<String>, DbError> {
     of(conn.driver()).ledger_problems(conn).await
 }
 
-/// Reads what the connected account holds and reports what it lacks.
-///
-/// The gaps are rendered by the engine because the securable's spelling is
-/// the engine's: `OBJECT::[dbo].[t]` on one, `TABLE "app"."t"` on the other,
-/// and the report offers each as the securable a `GRANT` names.
-///
-/// `project_ids` is the project's own identity mapping — every name in `ask`
-/// is the declared one. Both engines resolve it against this environment's
-/// recorded mapping before asking about a pending rename's current object.
-pub async fn permissions(
-    conn: &mut Conn,
-    project_ids: &IdsFile,
-    ask: &Ask<'_>,
-) -> Result<Permissions, DbError> {
-    of(conn.driver()).permissions(conn, project_ids, ask).await
+/// Which of `schemas` the connected database does not have.
+pub async fn absent_schemas(conn: &mut Conn, schemas: &[String]) -> Result<Vec<String>, DbError> {
+    of(conn.driver()).absent_schemas(conn, schemas).await
+}
+
+/// The account the connection runs as, for `doctor` to show (DEC-3443.1).
+/// `None` for an engine with no accounts.
+pub async fn account(conn: &mut Conn) -> Result<Option<String>, DbError> {
+    of(conn.driver()).account(conn).await
 }
 
 /// Whether each partitioned parent's partitions reach far enough past its
@@ -1162,80 +1155,12 @@ pub async fn partition_runway(
         .await
 }
 
-/// What `doctor` tells the operator when its lock read was refused, in this
-/// engine's words: why, and the one statement that repairs what a fresh
-/// session could see (#822).
-///
-/// The remedies used to be SQL Server's alone: a PostgreSQL environment whose
-/// lock read was denied was told to grant `SELECT` on `dbo.__pbps_lock`, a
-/// table that does not exist there (#306). Then they were prose, which
-/// neither `psql` nor `sqlcmd` can run, and asked for every grant at once —
-/// including `SELECT` on a lock table a never-initialized database does not
-/// have (#821, #822). Now the statement is chosen from what the catalog
-/// shows, one grant at a time; after it, `doctor` run again names the next.
-#[derive(Debug, Clone, PartialEq, Eq)]
-pub struct LockRemedy {
-    /// Why the lock could not be read, as far as the catalog says, and how
-    /// to run the statement. Goes in the finding's message.
-    pub why: String,
-    /// One complete statement, or `None` when nothing seen explains the
-    /// failure and no grant is named.
-    pub statement: Option<String>,
-}
-
-/// Asks a session of its own, with the same connection string, why the lock
-/// could not be read (#822).
-///
-/// A fresh session rather than the one that failed: the failed read's own
-/// recovery is deliberately quiet (`rewind_quietly`), so that session is not
-/// proof of a usable one, and a question asked on it could answer for the
-/// wrong state. Same identity, so the catalog answers for the role that
-/// deploys. Every failure here, the connection included, is
-/// [`LockReadGap::Unexplained`]: a question that could not be asked never
-/// becomes a grant.
-pub async fn lock_read_gap(driver: Driver, connection: &str) -> pbps_db::doctor::LockReadGap {
-    use pbps_db::doctor::LockReadGap;
-    let Ok(mut conn) = Conn::connect(driver, connection).await else {
-        return LockReadGap::Unexplained;
-    };
-    of(driver)
-        .lock_read_gap(&mut conn)
-        .await
-        .unwrap_or(LockReadGap::Unexplained)
-}
-
-/// The remedy for a lock read that failed, from what [`lock_read_gap`] saw.
-/// `None` — nothing asked — is treated as nothing seen.
-///
-/// The principal is the whole quoted placeholder, `"<database role>"` or
-/// `"<database user>"`: the message says to replace it, quotes included,
-/// with the name quoted as an identifier. It is not SQL-escaped for the
-/// operator, and it cannot be: pbps does not know which principal they will
-/// grant to.
-pub fn lock_remedy(driver: Driver, gap: Option<pbps_db::doctor::LockReadGap>) -> LockRemedy {
-    use pbps_db::doctor::LockReadGap;
-    let gap = gap.unwrap_or(LockReadGap::Unexplained);
-    let facts = profile::profile(driver);
-    let noun = facts.lock_principal_noun;
-    let principal = crate::report::placeholder(facts.lock_principal_placeholder);
-    let how = format!(
-        "run the remedy as a principal allowed to grant it, with {principal} (quotes \
-         included) replaced by this {noun}'s name quoted as an identifier, then rerun doctor"
-    );
-    let next = "if the lock is still unreadable after that, doctor names the next grant";
-    (facts.lock_remedy)(gap, &how, next, &principal)
-}
-
-/// What to check when `doctor` could not read the account's permissions, in
-/// this engine's words. Advice, not a statement: which read failed is not
-/// carried this far, so no single grant is known to be the repair (#822).
-pub fn permission_read_advice(driver: Driver) -> String {
-    (profile::profile(driver).permission_read_advice)()
-}
-
-/// What `doctor` calls the permission subject (`"account"` or `"process"`).
-pub const fn permission_subject(driver: Driver) -> &'static str {
-    profile::profile(driver).permission_subject
+/// What the deployment account needs in order to read the lock, in this
+/// engine's words: `doctor`'s remedy for a lock it could not read. A fixed
+/// sentence, not a diagnosis of why this read failed (DEC-3443.1); the
+/// engine's own error is in the finding's message.
+pub fn lock_read_remedy(driver: Driver) -> String {
+    (profile::profile(driver).lock_read_remedy)()
 }
 
 /// The step of reading an environment that failed (#1817, DEC-1817.1).
@@ -1792,31 +1717,6 @@ mod tests {
         let mut kept = vec![crate::output::Finding::warning("plan.edition", "w")];
         refuse_answered_temporal(&[], true, &mut kept).unwrap();
         assert_eq!(kept.len(), 1);
-    }
-
-    /// #822: when the follow-up question cannot be asked — here, nothing
-    /// answers the connection — the answer is "unexplained", which names no
-    /// grant, on either engine. A failure to ask is never read as a gap.
-    #[test]
-    fn a_lock_question_that_cannot_be_asked_names_no_grant() {
-        use pbps_db::doctor::LockReadGap;
-        // Network-server engines only: SQLite has no network server or database
-        // grants, so its lock remedy never names a GRANT statement.
-        for (driver, connection) in [
-            (
-                Driver::Postgres,
-                "host=127.0.0.1 port=1 user=u dbname=d sslmode=disable connect_timeout=1",
-            ),
-            (
-                Driver::Mssql,
-                "Server=127.0.0.1,1;User Id=u;Password=p;TrustServerCertificate=true;\
-                 Connect Timeout=1",
-            ),
-        ] {
-            let gap = block_on(lock_read_gap(driver, connection));
-            assert_eq!(gap, LockReadGap::Unexplained, "{driver:?}");
-            assert_eq!(lock_remedy(driver, Some(gap)).statement, None, "{driver:?}");
-        }
     }
 
     /// The one frame the ready-phase review named: a `DbError::Driver`'s

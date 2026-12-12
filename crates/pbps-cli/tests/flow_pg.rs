@@ -13450,11 +13450,6 @@ fn a_partition_tree_round_trips_through_the_cli() {
     };
     assert_eq!(stored("app.ev_rest"), 11);
     assert_eq!(stored("app.ev_2025"), 0);
-    // The readiness check finds the grants it recorded, the parent's
-    // included (#1579 review).
-    let o = d.run(&["doctor", "--db", &tgt]);
-    assert_eq!(code(&o), 0, "{}{}", stdout(&o), stderr(&o));
-
     // Granted on the standing partition, as on any table.
     std::fs::write(
         &role_path,
@@ -17529,117 +17524,6 @@ fn ledger_migration_guidance_keeps_the_explicit_or_configured_target() {
     }
 }
 
-#[test]
-#[ignore = "needs a live PostgreSQL; set PBPS_TEST_PG_DB"]
-fn doctor_reports_data_and_role_grant_gaps_from_the_declarations() {
-    struct Roles(String, Vec<String>);
-    impl Drop for Roles {
-        fn drop(&mut self) {
-            for role in &self.1 {
-                let _ = try_on_server(&self.0, &format!("DROP ROLE IF EXISTS {role}"));
-            }
-        }
-    }
-    let server = server();
-    let roles = Roles(
-        server.clone(),
-        vec![
-            format!("pbps_doctor_deployer_{}", std::process::id()),
-            format!("pbps_doctor_reader_{}", std::process::id()),
-        ],
-    );
-    let deployer = &roles.1[0];
-    let reader = &roles.1[1];
-    let own = OwnDatabase::new(&server, "doctor-demand");
-    let connection = own.connection();
-    on_server(
-        connection,
-        &format!(
-            "CREATE ROLE {deployer} LOGIN PASSWORD 'doctor-test'; CREATE ROLE {reader}; \
-         CREATE SCHEMA app AUTHORIZATION {deployer}; \
-         CREATE TABLE app.t (id bigint NOT NULL PRIMARY KEY); \
-         ALTER TABLE app.t OWNER TO {deployer}; \
-         REVOKE INSERT ON app.t FROM {deployer}; \
-         CREATE SCHEMA shared; CREATE VIEW shared.v AS SELECT 1 AS id; \
-         CREATE FUNCTION shared.f(integer) RETURNS integer LANGUAGE sql AS 'SELECT $1'; \
-         CREATE FUNCTION shared.f(text) RETURNS text LANGUAGE sql AS 'SELECT $1'; \
-         GRANT USAGE ON SCHEMA shared TO {deployer}; \
-         GRANT SELECT ON shared.v TO {deployer}; \
-         GRANT EXECUTE ON FUNCTION shared.f(text) TO {deployer} WITH GRANT OPTION; \
-         GRANT CREATE ON SCHEMA public TO {deployer}"
-        ),
-    );
-    let login = format!(
-        "{} user={deployer} password=doctor-test",
-        connection
-            .split_whitespace()
-            .filter(|word| !word.starts_with("user=") && !word.starts_with("password="))
-            .collect::<Vec<_>>()
-            .join(" ")
-    );
-    let d = Demo::new("doctor-demand");
-    std::fs::write(
-        d.dir.join("pbps.yml"),
-        "dialect: postgres\nenvironments:\n  dev:\n    url_env: PBPS_FLOW_PG_DEV\n",
-    )
-    .unwrap();
-    d.table(&format!(
-        "{ONE_COLUMN}data:\n  mode: ensure\n  rows:\n    1: {{}}\n"
-    ));
-    std::fs::write(d.dir.join("schema/reader.yml"), format!(
-        "role: {reader}\ngrants:\n  schema::shared: [usage]\n  shared.v: [select]\n  shared.f(integer): [execute]\n"
-    )).unwrap();
-    succeeds(d.run(&["plan"]));
-    d.commit();
-    let diagnose = || {
-        let output = d.run_with_env(
-            &["doctor", "--format", "json"],
-            &[("PBPS_FLOW_PG_DEV", login.as_str())],
-        );
-        let json: serde_json::Value = serde_json::from_str(&stdout(&output)).unwrap();
-        (output, json)
-    };
-    let (output, json) = diagnose();
-    assert_eq!(code(&output), 2, "{json}");
-    let gaps = json["data"]["environments"][0]["missing_permissions"]
-        .as_array()
-        .unwrap();
-    for expected in [
-        "INSERT on TABLE \"app\".\"t\"",
-        "USAGE WITH GRANT OPTION on SCHEMA \"shared\"",
-        "SELECT WITH GRANT OPTION on TABLE \"shared\".\"v\"",
-        "EXECUTE WITH GRANT OPTION on ROUTINE \"shared\".\"f\"(integer)",
-    ] {
-        assert!(
-            gaps.iter()
-                .any(|g| g.as_str().unwrap().starts_with(expected)),
-            "missing {expected}: {json}"
-        );
-    }
-    assert!(
-        !gaps
-            .iter()
-            .any(|g| g.as_str().unwrap().starts_with("DELETE")
-                || g.as_str().unwrap().starts_with("UPDATE")),
-        "a key-only ensure block never updates or deletes: {json}"
-    );
-    on_server(
-        connection,
-        &format!(
-            "GRANT INSERT (id) ON app.t TO {deployer}; \
-         GRANT USAGE ON SCHEMA shared TO {deployer} WITH GRANT OPTION; \
-         GRANT SELECT ON shared.v TO {deployer} WITH GRANT OPTION; \
-         GRANT EXECUTE ON FUNCTION shared.f(integer) TO {deployer} WITH GRANT OPTION"
-        ),
-    );
-    let (_, json) = diagnose();
-    assert_eq!(
-        json["data"]["environments"][0]["missing_permissions"],
-        serde_json::json!([]),
-        "the named remedies remove every permission gap: {json}"
-    );
-}
-
 /// #820. Once a project has recorded identities, `doctor`'s permission read
 /// starts by reading the last recorded state, so a deploying role that may not
 /// `SELECT` from `public.__pbps_state` gets `permission.unknown` even though
@@ -17738,23 +17622,18 @@ fn doctor_names_the_recorded_state_read_when_its_select_is_denied() {
             .as_array()
             .unwrap_or_else(|| panic!("{json}"))
             .iter()
-            .filter(|f| f["id"] == "permission.unknown")
+            .filter(|f| f["id"] == "state.unreadable")
             .cloned()
             .collect()
     };
     let identities = || crate::idtree::text(&d.dir);
     let ledger = || scalar(connection, "SELECT count(*) FROM public.__pbps_state");
 
-    // Readable: the permission read answers.
+    // Readable: nothing to say.
     assert!(can_select());
     reads_it().expect("the login reads the recorded state");
     let (_, json) = diagnose();
     assert!(unknown(&json).is_empty(), "{json}");
-    // Serialized only when set.
-    assert_ne!(
-        json["data"]["environments"][0]["permissions_unknown"], true,
-        "{json}"
-    );
 
     // That one grant taken away, and nothing else granting it.
     on_server(
@@ -17779,20 +17658,23 @@ fn doctor_names_the_recorded_state_read_when_its_select_is_denied() {
     let found = unknown(&json);
     assert_eq!(found.len(), 1, "{json}");
     assert_eq!(found[0]["severity"], "error", "{json}");
-    // Since #822 the finding's message carries the advice, and its remedy is
-    // the command that checks again: which read failed is not known there.
-    let advice = found[0]["message"]
+    // The engine's own words, and no permission finding beside them.
+    let message = found[0]["message"]
         .as_str()
         .unwrap_or_else(|| panic!("{json}"));
-    assert!(advice.contains("SELECT on public.__pbps_state"), "{advice}");
-    assert!(advice.contains("USAGE on schema public"), "{advice}");
-    assert_eq!(found[0]["remedy"], "pbps doctor --env dev", "{json}");
-    let environment = &json["data"]["environments"][0];
-    assert_eq!(environment["permissions_unknown"], true, "{json}");
-    let detail = environment["detail"]
-        .as_str()
-        .unwrap_or_else(|| panic!("{json}"));
-    assert!(detail.contains("recorded identities"), "{detail}");
+    assert!(message.contains("__pbps_state"), "{message}");
+    assert!(
+        !json["findings"]
+            .as_array()
+            .unwrap()
+            .iter()
+            .any(|f| f["id"].as_str().unwrap().starts_with("permission.")),
+        "{json}"
+    );
+    assert_eq!(
+        json["data"]["environments"][0]["state"], "unreadable",
+        "{json}"
+    );
     // Read-only: doctor changed neither the declarations nor the ledger.
     assert_eq!(identities(), ids);
     assert_eq!(ledger(), 1);
@@ -17811,260 +17693,6 @@ fn doctor_names_the_recorded_state_read_when_its_select_is_denied() {
 
     // The database goes before the cluster-wide role, which it holds grants for.
     drop(own);
-}
-
-/// #566: doctor keys a declared routine the way the dialect spells it, as
-/// the planner does. A managed `app.f(integer)` whose ACL grants `EXECUTE` to
-/// a declared role, granted by somebody this deployer cannot act for, needs
-/// the grant option to be managed. Declared as `app.f(int)`, the file's
-/// spelling matched nothing the catalog reads back, the adopted ACL was set
-/// aside as unmanaged, and doctor reported no gap at all. Both spellings now
-/// report the same one.
-#[test]
-#[ignore = "needs a live PostgreSQL; set PBPS_TEST_PG_DB"]
-fn doctor_reports_an_adopted_routine_grant_whatever_the_argument_spelling() {
-    for spelling in ["int", "integer"] {
-        let server = server();
-        let deployer = format!("pbps_d566_dep_{}_{spelling}", std::process::id());
-        let reader = format!("pbps_d566_read_{}_{spelling}", std::process::id());
-        let _roles = ClusterRoles {
-            server: server.clone(),
-            names: vec![deployer.clone(), reader.clone()],
-        };
-        let own = OwnDatabase::new(&server, &format!("doctor-566-{spelling}"));
-        let connection = own.connection();
-        on_server(
-            connection,
-            &format!(
-                "CREATE ROLE {deployer} LOGIN PASSWORD 'doctor-test'; CREATE ROLE {reader}; \
-                 CREATE SCHEMA app AUTHORIZATION {deployer}; \
-                 GRANT CREATE ON SCHEMA public TO {deployer}; \
-                 CREATE FUNCTION app.f(integer) RETURNS integer LANGUAGE sql AS 'SELECT $1'; \
-                 GRANT EXECUTE ON FUNCTION app.f(integer) TO {reader}"
-            ),
-        );
-        let login = format!(
-            "{} user={deployer} password=doctor-test",
-            connection
-                .split_whitespace()
-                .filter(|word| !word.starts_with("user=") && !word.starts_with("password="))
-                .collect::<Vec<_>>()
-                .join(" ")
-        );
-        let d = Demo::new(&format!("doctor-566-{spelling}"));
-        std::fs::write(
-            d.dir.join("pbps.yml"),
-            "dialect: postgres\nenvironments:\n  dev:\n    url_env: PBPS_FLOW_PG_DEV\n",
-        )
-        .unwrap();
-        std::fs::write(
-            d.dir.join("schema/f.yml"),
-            format!(
-                "function: app.f({spelling})\n\
-                 definition: (n {spelling}) RETURNS integer LANGUAGE sql AS 'SELECT n'\n"
-            ),
-        )
-        .unwrap();
-        std::fs::write(d.dir.join("schema/reader.yml"), format!("role: {reader}\n")).unwrap();
-        succeeds(d.run(&["plan"]));
-        d.commit();
-        let output = d.run_with_env(
-            &["doctor", "--format", "json"],
-            &[("PBPS_FLOW_PG_DEV", login.as_str())],
-        );
-        let json: serde_json::Value = serde_json::from_str(&stdout(&output)).unwrap();
-        assert_eq!(code(&output), 2, "{spelling}: {json}");
-        let gaps = json["data"]["environments"][0]["missing_permissions"]
-            .as_array()
-            .unwrap();
-        assert!(
-            gaps.iter().any(|g| g
-                .as_str()
-                .unwrap()
-                .starts_with("EXECUTE WITH GRANT OPTION on ROUTINE \"app\".\"f\"(integer)")),
-            "{spelling}: {json}"
-        );
-    }
-}
-
-/// #2249: adopted sequence ACLs need the same original-grantor authority
-/// doctor already checks for relations and routines. The physical sequence
-/// name is deliberately unrelated to the column address used by the plan.
-#[test]
-#[ignore = "needs live PostgreSQL 16 and 18; set PBPS_TEST_PG_DB and PBPS_TEST_PG_OLD_DB"]
-fn doctor_predicts_the_adopted_serial_sequence_grant_the_plan_cannot_revoke() {
-    let mut failed_versions = Vec::new();
-    for (version, server) in [
-        (16, std::env::var("PBPS_TEST_PG_OLD_DB").unwrap()),
-        (18, server()),
-    ] {
-        // Exercise both engines even when a mutation breaks the first one.
-        let result = std::panic::catch_unwind(|| {
-            let deployer = format!("pbps_d2249_dep_{version}_{}", std::process::id());
-            let grantor = format!("pbps_d2249_grant_{version}_{}", std::process::id());
-            let reader = format!("pbps_d2249_read_{version}_{}", std::process::id());
-            let _roles = ClusterRoles {
-                server: server.clone(),
-                names: vec![reader.clone(), grantor.clone(), deployer.clone()],
-            };
-            let own = OwnDatabase::new(&server, &format!("doctor-sequence2249-{version}"));
-            let connection = own.connection();
-            assert_eq!(
-                scalar(
-                    connection,
-                    "SELECT current_setting('server_version_num')::bigint / 10000"
-                ),
-                version
-            );
-            on_server(
-                connection,
-                &format!(
-                    "CREATE ROLE {deployer} LOGIN NOSUPERUSER NOCREATEDB NOCREATEROLE PASSWORD 'trigger-test'; \
-                 CREATE ROLE {grantor} NOSUPERUSER; CREATE ROLE {reader} NOSUPERUSER; \
-                 CREATE SCHEMA app AUTHORIZATION {deployer}; \
-                 GRANT CREATE ON SCHEMA public TO {deployer}"
-                ),
-            );
-            let login = as_role(connection, &deployer);
-            on_server(
-                &login,
-                "CREATE TABLE app.t (id serial PRIMARY KEY); ALTER SEQUENCE app.t_id_seq RENAME TO custom2249",
-            );
-            let d = Demo::new(&format!("doctor-sequence2249-{version}"));
-            std::fs::write(
-                d.dir.join("pbps.yml"),
-                "dialect: postgres\nenvironments:\n  dev:\n    url_env: PBPS_FLOW_PG_DEV\n",
-            )
-            .unwrap();
-            d.table("table: app.t\ncolumns:\n  id: {type: serial, sequence: {name: custom2249}}\nprimary_key: {name: t_pkey, columns: [id]}\n");
-            succeeds(d.run(&["plan"]));
-            d.commit();
-            succeeds(d.run(&[
-                "baseline",
-                "--db",
-                &login,
-                "--reason",
-                "existing serial table",
-            ]));
-
-            // The table is recorded before the recipient is managed. Neither
-            // declarations nor ledger contain this ACL; adoption of the newly
-            // managed role must reach the planner's revocability check.
-            on_server(
-                &login,
-                &format!(
-                    "GRANT USAGE ON SCHEMA app TO {grantor}; \
-                 GRANT USAGE ON SEQUENCE app.custom2249 TO {grantor} WITH GRANT OPTION"
-                ),
-            );
-            on_server(
-                connection,
-                &format!(
-                    "SET ROLE {grantor}; GRANT USAGE ON SEQUENCE app.custom2249 TO {reader}; RESET ROLE"
-                ),
-            );
-            std::fs::write(d.dir.join("schema/reader.yml"), format!("role: {reader}\n")).unwrap();
-            succeeds(d.run(&["plan"]));
-            d.commit();
-            let target: pbps_model::GrantTarget = "sequence::app.t.id".parse().unwrap();
-            let unrevocable = tokio::runtime::Builder::new_current_thread()
-                .enable_all()
-                .build()
-                .unwrap()
-                .block_on(async {
-                    let mut conn = pbps_db::Conn::connect(pbps_db::Driver::Postgres, &login)
-                        .await
-                        .unwrap();
-                    pbps_pg::catalog::introspect(&mut conn)
-                        .await
-                        .unwrap()
-                        .unrevocable
-                });
-            assert!(
-                unrevocable.iter().any(|g| g.role.raw() == reader
-                    && g.target == target
-                    && g.permission == pbps_model::Permission::Usage),
-                "{unrevocable:?}"
-            );
-            let diagnose = || {
-                let output = d.run_with_env(
-                    &["doctor", "--format", "json"],
-                    &[("PBPS_FLOW_PG_DEV", login.as_str())],
-                );
-                let json: serde_json::Value = serde_json::from_str(&stdout(&output)).unwrap();
-                (output, json)
-            };
-            let (diagnosis, json) = diagnose();
-            let plan = d.dir.join("plan.json");
-            let planning = ["plan", "--db", &login, "--out", plan.to_str().unwrap()];
-            let refused = d.run(&planning);
-            assert_eq!(
-                code(&refused),
-                1,
-                "{}{}",
-                stdout(&refused),
-                stderr(&refused)
-            );
-            let why = stderr(&refused);
-            for needle in ["unrevocable_grants", "app.custom2249", grantor.as_str()] {
-                assert!(why.contains(needle), "{needle}: {why}");
-            }
-            assert!(!plan.exists(), "a refused plan must not be saved");
-            eprintln!("PG {version}: plan refuses the original-grantor ACL on sequence::app.t.id");
-            let gap = "USAGE WITH GRANT OPTION on SEQUENCE owned by app.t.id";
-            assert_eq!(code(&diagnosis), 2, "PG {version}: {json}");
-            let gaps = json["data"]["environments"][0]["missing_permissions"]
-                .as_array()
-                .unwrap();
-            assert!(
-                gaps.iter().any(|g| {
-                    let g = g.as_str().unwrap();
-                    g.starts_with(gap) && g.contains(&grantor)
-                }),
-                "PG {version}: {json}"
-            );
-            eprintln!("PG {version}: doctor reports the same owning-column authority gap");
-
-            // Only the original grantor changes. The owner's otherwise
-            // identical ACL is revocable and must produce no doctor gap.
-            on_server(
-                connection,
-                &format!(
-                    "SET ROLE {grantor}; REVOKE USAGE ON SEQUENCE app.custom2249 FROM {reader}; RESET ROLE"
-                ),
-            );
-            on_server(
-                &login,
-                &format!("GRANT USAGE ON SEQUENCE app.custom2249 TO {reader}"),
-            );
-            let (_, json) = diagnose();
-            let gaps = json["data"]["environments"][0]["missing_permissions"]
-                .as_array()
-                .unwrap();
-            assert!(gaps.is_empty(), "PG {version}: {json}");
-            assert_ne!(
-                json["data"]["environments"][0]["permissions_unknown"], true,
-                "{json}"
-            );
-            succeeds(d.run(&planning));
-            let saved: pbps_model::SavedPlan =
-                serde_json::from_str(&std::fs::read_to_string(&plan).unwrap()).unwrap();
-            assert!(saved.changes.changes.iter().any(|p| matches!(&p.change,
-                pbps_model::Change::Permission(pbps_model::GrantChange::Revoke { role, target: found, permissions })
-                    if role.raw() == reader && found == &target && permissions.contains(&pbps_model::Permission::Usage)
-            )), "{:?}", saved.changes);
-            eprintln!(
-                "PG {version}: the revocable control has no gap and plans the same sequence target"
-            );
-        });
-        if result.is_err() {
-            failed_versions.push(version);
-        }
-    }
-    assert!(
-        failed_versions.is_empty(),
-        "failed PostgreSQL versions: {failed_versions:?}"
-    );
 }
 
 #[test]
@@ -22774,9 +22402,12 @@ fn postgres_rename_impact_reaches_the_cli_as_advisory_and_requires_explicit_appr
     succeeds(d.run(&["verify", "--db", connection]));
 }
 
+/// DEC-3443.1: `doctor` shows the account it connected as and predicts nothing
+/// about what that account may do. A real restricted role that lacks a right
+/// gets no permission finding, and the exit follows the checks that remain.
 #[test]
 #[ignore = "needs a live PostgreSQL; set PBPS_TEST_PG_DB"]
-fn doctor_exercises_a_real_non_superuser_and_names_the_permission_removed_from_it() {
+fn doctor_reports_no_permission_finding_for_a_role_that_lacks_a_right() {
     struct Role(String, String);
     impl Drop for Role {
         fn drop(&mut self) {
@@ -22818,77 +22449,78 @@ fn doctor_exercises_a_real_non_superuser_and_names_the_permission_removed_from_i
         ),
         0
     );
-    let ready = json_output(succeeds(
-        d.run(&["doctor", "--db", &login, "--format", "json"]),
-    ));
-    assert_eq!(
-        ready["data"]["environments"][0]["missing_permissions"],
-        serde_json::json!([]),
-        "{ready}"
-    );
-    // The role owns `app.t`, and an owner can still lose ordinary `SELECT`:
-    // ownership keeps the grant option, not the privilege (DECISIONS 428,
-    // measured on 18.6, #368). The setup asserts both halves of that, so the
-    // exit 2 below is `doctor` reading a real missing privilege.
-    let privilege = |which: &str| {
-        scalar(
-            connection,
-            &format!(
-                "SELECT pg_catalog.has_table_privilege('{}', 'app.t', '{which}')::int::int8",
-                role.1
-            ),
-        )
+    // The role owns `app.t`, and an owner can still lose ordinary `SELECT`
+    // (measured on 18.6, #368). `CREATE` on `public` goes too, so the role
+    // lacks what both a read of its own table and a new object would need.
+    let held = |sql: String| scalar(connection, &format!("SELECT ({sql})::int::int8")) == 1;
+    let select = || {
+        held(format!(
+            "pg_catalog.has_table_privilege('{}', 'app.t', 'SELECT')",
+            role.1
+        ))
     };
-    assert_eq!(privilege("SELECT"), 1, "the owner starts with SELECT");
+    let create = || {
+        held(format!(
+            "pg_catalog.has_schema_privilege('{}', 'public', 'CREATE')",
+            role.1
+        ))
+    };
+    assert!(select() && create(), "the role starts with both");
     on_server(
         connection,
-        &format!("REVOKE SELECT ON app.t FROM {}", role.1),
+        &format!(
+            "REVOKE SELECT ON app.t FROM {0}; REVOKE CREATE ON SCHEMA public FROM {0}",
+            role.1
+        ),
     );
-    assert_eq!(
-        privilege("SELECT"),
-        0,
-        "the REVOKE took SELECT from the owner"
-    );
-    assert_eq!(
-        privilege("SELECT WITH GRANT OPTION"),
-        1,
-        "and left the owner's grant option standing"
-    );
-    let refused = d.run(&["doctor", "--db", &login, "--format", "json"]);
-    assert_eq!(
-        code(&refused),
-        2,
-        "{}{}",
-        stdout(&refused),
-        stderr(&refused)
-    );
-    let refused = json_output(refused);
-    let missing = refused["data"]["environments"][0]["missing_permissions"]
-        .as_array()
-        .unwrap();
+    assert!(!select() && !create(), "both are gone");
+
+    let permission_findings = |report: &serde_json::Value| {
+        report["findings"]
+            .as_array()
+            .unwrap_or_else(|| panic!("{report}"))
+            .iter()
+            .filter(|f| f["id"].as_str().unwrap().starts_with("permission."))
+            .count()
+    };
+    let lacking = json_output(succeeds(
+        d.run(&["doctor", "--db", &login, "--format", "json"]),
+    ));
+    assert_eq!(permission_findings(&lacking), 0, "{lacking}");
+    let environment = &lacking["data"]["environments"][0];
+    assert_eq!(environment["account"], role.1.as_str(), "{lacking}");
+    assert_eq!(environment["state"], "ready", "{lacking}");
     assert!(
-        missing.iter().any(|v| v
-            .as_str()
-            .is_some_and(|s| s.contains("SELECT") && s.contains("app"))),
-        "{refused}"
+        environment.get("missing_permissions").is_none(),
+        "{lacking}"
     );
-    assert!(!refused.to_string().contains("invariant-test"));
-    on_server(connection, &format!("GRANT SELECT ON app.t TO {}", role.1));
-    succeeds(d.run(&["doctor", "--db", &login]));
+    assert!(!lacking.to_string().contains("invariant-test"));
+
+    // The same account and a check that remains: a declared schema this
+    // database does not have is still found, and still exits 2.
+    std::fs::write(
+        d.dir.join("schema/nowhere.t.yml"),
+        "table: nowhere.t\ncolumns:\n  id: {type: integer}\n",
+    )
+    .unwrap();
+    let absent = d.run(&["doctor", "--db", &login, "--format", "json"]);
+    assert_eq!(code(&absent), 2, "{}{}", stdout(&absent), stderr(&absent));
+    let absent = json_output(absent);
+    assert_eq!(permission_findings(&absent), 0, "{absent}");
+    assert_eq!(
+        absent["data"]["environments"][0]["absent_schemas"],
+        serde_json::json!(["nowhere"]),
+        "{absent}"
+    );
 }
 
-/// #306, #821, #822: a role that cannot read the deployment lock is told,
-/// in PostgreSQL's words, the one statement that repairs what the catalog
-/// shows, and running exactly that statement repairs it. Two gaps here, the
-/// schema's `USAGE` and the table's `SELECT`: the remedy names the schema
-/// first, and only after it is run does a fresh `doctor` name the table. A
-/// real restricted role against a ledger another role created, as a
-/// deployment account meets it, with a name holding an upper-case letter and
-/// a double quote, so the emitted statement is run with its placeholder
-/// replaced exactly as the message says and nothing else changed.
+/// DEC-3443.1: a role that cannot read the deployment lock is told what the
+/// engine said and what reading the lock takes. `doctor` computes no statement
+/// for this account. A real restricted role against a ledger another role
+/// created, as a deployment account meets it.
 #[test]
 #[ignore = "needs a live PostgreSQL; set PBPS_TEST_PG_DB"]
-fn doctor_tells_a_role_that_cannot_read_the_lock_what_to_grant_in_postgres_terms() {
+fn doctor_tells_a_role_that_cannot_read_the_lock_the_engines_error_and_no_statement() {
     struct Role(String, String);
     impl Drop for Role {
         fn drop(&mut self) {
@@ -22896,16 +22528,15 @@ fn doctor_tells_a_role_that_cannot_read_the_lock_what_to_grant_in_postgres_terms
         }
     }
     let server = server();
-    let name = format!("Pbps\"Lock_{}", std::process::id());
-    let quoted = format!("\"{}\"", name.replace('"', "\"\""));
-    let _role = Role(server.clone(), quoted.clone());
+    let name = format!("pbps_lock_{}", std::process::id());
+    let _role = Role(server.clone(), name.clone());
     let own = OwnDatabase::new(&server, "lock_remedy");
     let connection = own.connection();
     let d = bootstrapped_demo(connection, "lock-remedy", ONE_COLUMN);
     on_server(
         connection,
         &format!(
-            "CREATE ROLE {quoted} LOGIN NOSUPERUSER PASSWORD 'pw-306-secret'; \
+            "CREATE ROLE {name} LOGIN NOSUPERUSER PASSWORD 'pw-306-secret'; \
              REVOKE SELECT ON public.__pbps_lock FROM PUBLIC; \
              REVOKE USAGE ON SCHEMA public FROM PUBLIC"
         ),
@@ -22919,19 +22550,8 @@ fn doctor_tells_a_role_that_cannot_read_the_lock_what_to_grant_in_postgres_terms
             .join(" ")
     );
     try_on_server(&login, "SELECT 1").expect("the role connects as itself");
-    let fact = |sql: String| scalar(connection, &format!("SELECT count(*) WHERE {sql}")) == 1;
-    let usage = || {
-        fact(format!(
-            "has_schema_privilege('{}', 'public', 'USAGE')",
-            name.replace('\'', "''")
-        ))
-    };
-    let select = || {
-        fact(format!(
-            "has_table_privilege('{}', 'public.__pbps_lock', 'SELECT')",
-            name.replace('\'', "''")
-        ))
-    };
+    try_on_server(&login, "SELECT count(*) FROM public.__pbps_lock")
+        .expect_err("the role cannot read the lock");
     let lock_rows = || scalar(connection, "SELECT count(*) FROM public.__pbps_lock");
     let diagnose = || {
         let o = d.run(&["doctor", "--db", &login, "--format", "json"]);
@@ -22951,186 +22571,39 @@ fn doctor_tells_a_role_that_cannot_read_the_lock_what_to_grant_in_postgres_terms
         assert!(found.len() <= 1, "{report}");
         found.first().map(|f| (*f).clone())
     };
-    // The placeholder, quotes included, replaced by the role's name quoted as
-    // an identifier, as the message says; every other byte as emitted.
-    let run_remedy = |finding: &serde_json::Value| {
-        let message = finding["message"].as_str().unwrap();
-        assert!(message.contains("quotes included"), "{message}");
-        let remedy = finding["remedy"].as_str().unwrap();
-        assert_eq!(remedy.matches("\"<database role>\"").count(), 1, "{remedy}");
-        on_server(connection, &remedy.replace("\"<database role>\"", &quoted));
-    };
     let before = lock_rows();
-    assert!(!usage() && !select(), "both gaps are real");
 
     let report = diagnose();
-    let first = lock_finding(&report).unwrap_or_else(|| panic!("no lock finding: {report}"));
-    assert_eq!(first["severity"], "error", "{report}");
-    assert_eq!(
-        first["remedy"], "GRANT USAGE ON SCHEMA public TO \"<database role>\";",
-        "the schema first: {report}"
+    let found = lock_finding(&report).unwrap_or_else(|| panic!("no lock finding: {report}"));
+    assert_eq!(found["severity"], "error", "{report}");
+    assert!(
+        found["message"]
+            .as_str()
+            .unwrap()
+            .contains("permission denied"),
+        "{report}"
     );
-    let text = report.to_string();
-    for foreign in ["dbo.__pbps_lock", "VIEW DEFINITION", "OBJECT::"] {
-        assert!(!text.contains(foreign), "{foreign:?} in {report}");
-    }
-    run_remedy(&first);
-    assert!(usage() && !select(), "the schema's grant, and nothing more");
-
-    let report = diagnose();
-    let second = lock_finding(&report).unwrap_or_else(|| panic!("the table gap remains: {report}"));
     assert_eq!(
-        second["remedy"], "GRANT SELECT ON TABLE public.__pbps_lock TO \"<database role>\";",
-        "then the table: {report}"
+        found["remedy"],
+        "the deployment account needs to read the lock table: USAGE on schema public and \
+         SELECT on public.__pbps_lock (SPEC 9.5, the deployment account)",
+        "{report}"
     );
-    run_remedy(&second);
-    assert!(select());
-    try_on_server(&login, "SELECT count(*) FROM public.__pbps_lock")
-        .expect("the role reads the lock itself");
+    assert!(!report.to_string().contains("GRANT "), "{report}");
 
+    // What the remedy names, granted: the finding goes.
+    on_server(
+        connection,
+        &format!(
+            "GRANT USAGE ON SCHEMA public TO {name}; \
+             GRANT SELECT ON public.__pbps_lock TO {name}"
+        ),
+    );
     let report = diagnose();
     assert!(lock_finding(&report).is_none(), "{report}");
     assert_eq!(lock_rows(), before, "doctor wrote nothing to the lock");
 
     // The database goes before the cluster-wide role it holds grants for.
-    drop(own);
-}
-
-/// #821. Without `USAGE` on `public`, PostgreSQL refuses the lock lookup at
-/// the schema, before the table is found or missed, so an uninitialized
-/// database reads as `state.lock-unknown` too (measured on 18.6: "permission
-/// denied for schema public", then "relation ... does not exist" once the
-/// schema is usable). Its remedy used to ask for `SELECT` on a lock table that
-/// did not exist yet. The remedy names the schema alone (#822), and running
-/// it as emitted has to finish the job here without any grant on the table.
-#[test]
-#[ignore = "needs a live PostgreSQL; set PBPS_TEST_PG_DB"]
-fn doctor_repairs_schema_access_before_an_absent_lock_table() {
-    struct Role(String, String);
-    impl Drop for Role {
-        fn drop(&mut self) {
-            let _ = try_on_server(&self.0, &format!("DROP ROLE IF EXISTS {}", self.1));
-        }
-    }
-    let server = server();
-    let role = Role(
-        server.clone(),
-        format!("pbps_lock_schema_{}", std::process::id()),
-    );
-    let own = OwnDatabase::new(&server, "lock_absent");
-    let connection = own.connection();
-    on_server(
-        connection,
-        &format!(
-            "CREATE ROLE {} LOGIN NOSUPERUSER PASSWORD 'pw-821-secret'; \
-             REVOKE USAGE ON SCHEMA public FROM PUBLIC",
-            role.1
-        ),
-    );
-    let login = format!(
-        "{} user={} password=pw-821-secret",
-        connection
-            .split_whitespace()
-            .filter(|w| !w.starts_with("user=") && !w.starts_with("password="))
-            .collect::<Vec<_>>()
-            .join(" "),
-        role.1
-    );
-    let d = Demo::new("lock-absent");
-    std::fs::write(
-        d.dir.join("pbps.yml"),
-        "dialect: postgres\nenvironments:\n  dev:\n    url_env: PBPS_FLOW_PG_DEV\n",
-    )
-    .unwrap();
-    d.table(ONE_COLUMN);
-    succeeds(d.run(&["plan"]));
-    d.commit();
-    let ledger_tables = || {
-        scalar(
-            connection,
-            "SELECT count(*) FROM pg_class c JOIN pg_namespace n ON n.oid = c.relnamespace \
-             WHERE n.nspname = 'public' AND c.relname IN ('__pbps_state', '__pbps_lock')",
-        )
-    };
-    let has_usage = || {
-        scalar(
-            connection,
-            &format!(
-                "SELECT count(*) WHERE has_schema_privilege('{}', 'public', 'USAGE')",
-                role.1
-            ),
-        ) == 1
-    };
-    let diagnose = || {
-        let o = d.run_with_env(
-            &["doctor", "--format", "json"],
-            &[("PBPS_FLOW_PG_DEV", login.as_str())],
-        );
-        assert!(
-            !stdout(&o).contains("pw-821-secret") && !stderr(&o).contains("pw-821-secret"),
-            "the password is never printed"
-        );
-        json_output(o)
-    };
-    let lock_findings = |report: &serde_json::Value| -> Vec<serde_json::Value> {
-        report["findings"]
-            .as_array()
-            .unwrap_or_else(|| panic!("{report}"))
-            .iter()
-            .filter(|f| f["id"] == "state.lock-unknown")
-            .cloned()
-            .collect()
-    };
-
-    // The premise, established directly: no ledger, no schema access, and the
-    // role's own lookup refused at the schema rather than missing the table.
-    assert_eq!(ledger_tables(), 0, "the database is uninitialized");
-    assert!(
-        !has_usage(),
-        "no grant, direct or through PUBLIC, reaches public"
-    );
-    let refused = try_on_server(&login, "SELECT locked_by FROM public.__pbps_lock")
-        .expect_err("the lookup is refused");
-    assert!(
-        refused.contains("permission denied for schema public"),
-        "{refused}"
-    );
-
-    let report = diagnose();
-    let found = lock_findings(&report);
-    assert_eq!(found.len(), 1, "{report}");
-    assert_eq!(found[0]["severity"], "error", "{report}");
-    assert_eq!(
-        report["data"]["environments"][0]["state"], "lock-unknown",
-        "{report}"
-    );
-    // #822: one statement, the schema's, and no grant on a table the
-    // catalog cannot show — there is none.
-    let remedy = found[0]["remedy"]
-        .as_str()
-        .unwrap_or_else(|| panic!("{report}"));
-    assert_eq!(
-        remedy, "GRANT USAGE ON SCHEMA public TO \"<database role>\";",
-        "{report}"
-    );
-
-    // Run as emitted, with only the placeholder replaced.
-    on_server(
-        connection,
-        &remedy.replace("\"<database role>\"", &format!("\"{}\"", role.1)),
-    );
-    assert!(has_usage());
-    let report = diagnose();
-    assert!(lock_findings(&report).is_empty(), "{report}");
-    assert_eq!(
-        report["data"]["environments"][0]["state"], "uninitialized",
-        "{report}"
-    );
-    // No second statement was ever named: the finding is gone and the table
-    // still does not exist, so there was nothing to grant on.
-    assert_eq!(ledger_tables(), 0, "doctor created nothing");
-
-    // The database goes before the cluster-wide role it holds a grant for.
     drop(own);
 }
 
@@ -27055,205 +26528,6 @@ CREATE EVENT TRIGGER deny_recovery ON ddl_command_start WHEN TAG IN ('DROP INDEX
     succeeds(d.run(&["verify", "--db", connection]));
 }
 
-#[test]
-#[ignore = "needs a live PostgreSQL; set PBPS_TEST_PG_DB"]
-fn doctor_json_reports_external_schema_absence_before_grant_authority() {
-    struct Roles(String, Vec<String>);
-    impl Drop for Roles {
-        fn drop(&mut self) {
-            for role in &self.1 {
-                let _ = try_on_server(&self.0, &format!("DROP ROLE IF EXISTS {role}"));
-            }
-        }
-    }
-    let server = server();
-    let roles = Roles(
-        server.clone(),
-        vec![
-            format!("pbps_doctor_ext333_d_{}", std::process::id()),
-            format!("pbps_doctor_ext333_r_{}", std::process::id()),
-        ],
-    );
-    let deployer = &roles.1[0];
-    let reader = &roles.1[1];
-    let own = OwnDatabase::new(&server, "doctor-external333");
-    let connection = own.connection();
-    on_server(
-        connection,
-        &format!(
-            "CREATE ROLE {deployer} LOGIN PASSWORD 'doctor-test'; CREATE ROLE {reader};
-         GRANT CREATE ON SCHEMA public TO {deployer};
-         CREATE SCHEMA app AUTHORIZATION {deployer};
-         CREATE TABLE app.t (id bigint NOT NULL PRIMARY KEY); ALTER TABLE app.t OWNER TO {deployer};
-         CREATE TABLE public.\"External Space\"(id integer)"
-        ),
-    );
-    let login = format!(
-        "{} user={deployer} password=doctor-test",
-        connection
-            .split_whitespace()
-            .filter(|w| !w.starts_with("user=") && !w.starts_with("password="))
-            .collect::<Vec<_>>()
-            .join(" ")
-    );
-    let d = Demo::new("doctor-external333");
-    std::fs::write(
-        d.dir.join("pbps.yml"),
-        "dialect: postgres\nenvironments:\n  dev:\n    url_env: PBPS_FLOW_PG_DEV\n",
-    )
-    .unwrap();
-    d.table(ONE_COLUMN);
-    std::fs::write(
-        d.dir.join("schema/reader.yml"),
-        format!("role: {reader}\ngrants:\n  'schema::External Space': [usage]\n"),
-    )
-    .unwrap();
-    succeeds(d.run(&["plan"]));
-    d.commit();
-    let diagnose = || {
-        let out = d.run_with_env(
-            &["doctor", "--format", "json"],
-            &[("PBPS_FLOW_PG_DEV", login.as_str())],
-        );
-        let value: serde_json::Value = serde_json::from_str(&stdout(&out)).unwrap();
-        (code(&out), value)
-    };
-    let (exit, absent) = diagnose();
-    assert_eq!(exit, 2, "{absent}");
-    assert_eq!(
-        absent["data"]["environments"][0]["absent_schemas"],
-        serde_json::json!(["External Space"])
-    );
-    let finding = absent["findings"]
-        .as_array()
-        .unwrap()
-        .iter()
-        .find(|f| f["id"] == "schema.absent")
-        .unwrap();
-    assert_eq!(finding["remedy"], "CREATE SCHEMA \"External Space\";");
-    assert_eq!(
-        absent["data"]["environments"][0]["missing_permissions"],
-        serde_json::json!([])
-    );
-    on_server(connection, "CREATE SCHEMA \"External Space\"");
-    let (_, present) = diagnose();
-    assert!(
-        present["data"]["environments"][0]
-            .get("absent_schemas")
-            .is_none(),
-        "{present}"
-    );
-    assert!(
-        !present["findings"]
-            .as_array()
-            .unwrap()
-            .iter()
-            .any(|f| f["id"] == "schema.absent")
-    );
-    let gaps = present["data"]["environments"][0]["missing_permissions"]
-        .as_array()
-        .unwrap();
-    assert_eq!(gaps.len(), 1, "{present}");
-    assert!(
-        gaps[0]
-            .as_str()
-            .unwrap()
-            .starts_with("USAGE WITH GRANT OPTION on SCHEMA \"External Space\"")
-    );
-    on_server(
-        connection,
-        &format!("GRANT USAGE ON SCHEMA \"External Space\" TO {deployer} WITH GRANT OPTION"),
-    );
-    let (_, authorized) = diagnose();
-    assert!(
-        authorized["data"]["environments"][0]
-            .get("absent_schemas")
-            .is_none(),
-        "{authorized}"
-    );
-    assert_eq!(
-        authorized["data"]["environments"][0]["missing_permissions"],
-        serde_json::json!([])
-    );
-}
-
-#[test]
-#[ignore = "needs live PostgreSQL"]
-fn doctor_json_follows_recorded_table_and_column_ids_before_pending_renames() {
-    struct Role(String, String);
-    impl Drop for Role {
-        fn drop(&mut self) {
-            let _ = try_on_server(&self.0, &format!("DROP ROLE IF EXISTS {}", self.1));
-        }
-    }
-    let server = server();
-    let role = Role(
-        server.clone(),
-        format!("pbps_doctor_data331_{}", std::process::id()),
-    );
-    let own = OwnDatabase::new(&server, "doctor-data331");
-    let connection = own.connection();
-    on_server(
-        connection,
-        &format!(
-            "CREATE ROLE {} LOGIN PASSWORD 'doctor-test'; GRANT CREATE ON SCHEMA public TO {}; CREATE SCHEMA app AUTHORIZATION {}",
-            role.1, role.1, role.1
-        ),
-    );
-    let login = format!(
-        "{} user={} password=doctor-test",
-        connection
-            .split_whitespace()
-            .filter(|w| !w.starts_with("user=") && !w.starts_with("password="))
-            .collect::<Vec<_>>()
-            .join(" "),
-        role.1
-    );
-    let d = Demo::new("doctor-data331");
-    d.table("table: app.old_name\ncolumns:\n  id: {type: integer, nullable: false}\n  old_label: {type: text, default: \"'seed'\"}\nprimary_key: [id]\n");
-    succeeds(d.run(&["plan"]));
-    d.commit();
-    succeeds(d.run(&["bootstrap", "--db", &login]));
-    d.table("table: app.new_name\nrenamed_from: app.old_name\ncolumns:\n  id: {type: integer, nullable: false}\n  label: {type: text, default: \"'seed'\", renamed_from: old_label}\nprimary_key: [id]\ndata:\n  mode: ensure\n  rows:\n    1: {}\n");
-    succeeds(d.run(&["plan"]));
-    on_server(
-        connection,
-        &format!(
-            "REVOKE INSERT, UPDATE ON app.old_name FROM {}; GRANT INSERT(id), UPDATE(old_label) ON app.old_name TO {}",
-            role.1, role.1
-        ),
-    );
-    let diagnose = || {
-        let out = d.run(&["doctor", "--db", &login, "--format", "json"]);
-        let value: serde_json::Value = serde_json::from_str(&stdout(&out)).unwrap();
-        (code(&out), value)
-    };
-    let (ok_code, covered) = diagnose();
-    assert_eq!(ok_code, 0, "{covered}");
-    assert_eq!(
-        covered["data"]["environments"][0]["missing_permissions"],
-        serde_json::json!([])
-    );
-    on_server(
-        connection,
-        &format!("REVOKE UPDATE(old_label) ON app.old_name FROM {}", role.1),
-    );
-    let (gap_code, missing) = diagnose();
-    assert_eq!(gap_code, 2, "{missing}");
-    let gaps = missing["data"]["environments"][0]["missing_permissions"]
-        .as_array()
-        .unwrap();
-    assert_eq!(gaps.len(), 1, "{missing}");
-    let gap = gaps[0].as_str().unwrap();
-    assert!(gap.contains("UPDATE") && gap.contains("old_name"), "{gap}");
-    assert!(!gap.contains("new_name"), "{gap}");
-    on_server(
-        connection,
-        &format!("GRANT UPDATE(old_label) ON app.old_name TO {}", role.1),
-    );
-    assert_eq!(diagnose().0, 0);
-}
-
 fn connected_policy_change(connection: &str, slug: &str) -> Demo {
     on_server(connection, "CREATE SCHEMA app");
     let d = Demo::new(slug);
@@ -27478,210 +26752,6 @@ fn connected_plan_json_retains_identity_remedies_and_operational_errors() {
     let report = json_output(unreachable);
     assert_eq!(report["result"], "unanswerable");
     assert_eq!(report["findings"][0]["id"], "plan.failed");
-}
-
-/// A foreign key's target is somebody else's table even when it shares a
-/// schema with the declarations, and the deployer needs `SELECT` and
-/// `REFERENCES` **on it** (issues #315 and #510).
-///
-/// The filter used to be the schema, because the managed `SELECT` was asked
-/// there too. Both dialects have since narrowed that read to the tables, and
-/// an undeclared parent inside a managed schema fell out of both lists: on
-/// this engine a schema carries only `USAGE` and `CREATE`, so nothing covered
-/// either half. Measured here rather than reasoned about — the report, the
-/// exit code, and the statements the two privileges authorize.
-#[test]
-#[ignore = "needs a live PostgreSQL; set PBPS_TEST_PG_DB"]
-fn doctor_asks_about_an_undeclared_foreign_key_parent_in_a_managed_schema() {
-    struct Role(String, String);
-    impl Drop for Role {
-        fn drop(&mut self) {
-            let _ = try_on_server(&self.0, &format!("DROP ROLE IF EXISTS {}", self.1));
-        }
-    }
-    let server = server();
-    let role = Role(
-        server.clone(),
-        format!("pbps_doctor_fk315_{}", std::process::id()),
-    );
-    let deployer = &role.1;
-    let own = OwnDatabase::new(&server, "doctor_fk315");
-    let connection = own.connection();
-    // `app.parent` shares the managed schema and is not declared; `far.parent`
-    // is the case that already worked, outside it. Both are owned by somebody
-    // else, so the deployer holds nothing on them but what is granted below.
-    on_server(
-        connection,
-        &format!(
-            "CREATE ROLE {deployer} LOGIN NOSUPERUSER NOCREATEDB NOCREATEROLE PASSWORD 'doctor-test';
-             GRANT CREATE ON SCHEMA public TO {deployer};
-             CREATE SCHEMA app AUTHORIZATION {deployer};
-             CREATE SCHEMA far;
-             GRANT USAGE ON SCHEMA far TO {deployer};
-             CREATE TABLE app.parent (code bigint NOT NULL PRIMARY KEY);
-             CREATE TABLE far.parent (code bigint NOT NULL PRIMARY KEY);
-             GRANT SELECT, REFERENCES ON far.parent TO {deployer}"
-        ),
-    );
-    let login = format!(
-        "{} user={deployer} password=doctor-test",
-        connection
-            .split_whitespace()
-            .filter(|w| !w.starts_with("user=") && !w.starts_with("password="))
-            .collect::<Vec<_>>()
-            .join(" ")
-    );
-    let d = Demo::new("doctor-fk315");
-    // A declared table pointing at both, and a second key into the same
-    // undeclared parent: the target is asked about once however many keys
-    // name it.
-    d.table(
-        "table: app.child\ncolumns:\n  id: {type: bigint, nullable: false}\n  \
-         other: {type: bigint}\n  away: {type: bigint}\n\
-         primary_key: {name: pk_child, columns: [id]}\n\
-         foreign_keys:\n  \
-         fk_near:\n    columns: [id]\n    references: app.parent(code)\n  \
-         fk_near_again:\n    columns: [other]\n    references: app.parent(code)\n  \
-         fk_far:\n    columns: [away]\n    references: far.parent(code)\n",
-    );
-    succeeds(d.run(&["plan"]));
-    d.commit();
-    // Granted for the bootstrap itself, which really does write the key: the
-    // point of the check is that it is needed, so a deployer without it
-    // cannot get as far as having a ledger to ask about.
-    on_server(
-        connection,
-        &format!("GRANT SELECT, REFERENCES ON app.parent TO {deployer}"),
-    );
-    succeeds(d.run(&["bootstrap", "--db", &login]));
-    on_server(
-        connection,
-        &format!("REVOKE SELECT, REFERENCES ON app.parent FROM {deployer}"),
-    );
-
-    let diagnose = || {
-        let out = d.run(&["doctor", "--db", &login, "--format", "json"]);
-        let value: serde_json::Value = serde_json::from_str(&stdout(&out)).unwrap();
-        (code(&out), value)
-    };
-    // The report spells a name the way a `GRANT` would.
-    const PARENT: &str = "\"app\".\"parent\"";
-    const FAR: &str = "\"far\".\"parent\"";
-    let named = |report: &serde_json::Value| -> Vec<String> {
-        report["data"]["environments"][0]["missing_permissions"]
-            .as_array()
-            .unwrap()
-            .iter()
-            .map(|v| v.as_str().unwrap().to_owned())
-            .collect()
-    };
-
-    // Neither privilege, and the managed schema's own rights say nothing
-    // about them: two gaps on the one table, and none on the declared child
-    // the deployer owns or on the external target it was granted.
-    let (exit, none) = diagnose();
-    assert_eq!(exit, 2, "{none}");
-    let missing = named(&none);
-    for privilege in ["SELECT", "REFERENCES"] {
-        assert_eq!(
-            missing
-                .iter()
-                .filter(|m| m.contains(privilege) && m.contains(PARENT))
-                .count(),
-            1,
-            "{privilege} on the undeclared parent, named once: {none}"
-        );
-    }
-    assert!(
-        !missing.iter().any(|m| m.contains(FAR)),
-        "the external target is granted and must not be reported: {none}"
-    );
-    assert!(
-        !missing.iter().any(|m| m.contains("\"child\"")),
-        "the declared child is the deployer's own: {none}"
-    );
-
-    // One at a time, so each gap is named for the privilege that is actually
-    // absent rather than for whichever is checked first.
-    on_server(
-        connection,
-        &format!("GRANT SELECT ON app.parent TO {deployer}"),
-    );
-    let (exit, read_only) = diagnose();
-    assert_eq!(exit, 2, "{read_only}");
-    let missing = named(&read_only);
-    assert!(
-        missing
-            .iter()
-            .any(|m| m.contains("REFERENCES") && m.contains(PARENT)),
-        "{read_only}"
-    );
-    assert!(
-        !missing
-            .iter()
-            .any(|m| m.contains("SELECT") && m.contains(PARENT)),
-        "{read_only}"
-    );
-
-    on_server(
-        connection,
-        &format!(
-            "REVOKE SELECT ON app.parent FROM {deployer}; GRANT REFERENCES ON app.parent TO {deployer}"
-        ),
-    );
-    let (exit, write_only) = diagnose();
-    assert_eq!(exit, 2, "{write_only}");
-    let missing = named(&write_only);
-    assert!(
-        missing
-            .iter()
-            .any(|m| m.contains("SELECT") && m.contains(PARENT)),
-        "{write_only}"
-    );
-    assert!(
-        !missing
-            .iter()
-            .any(|m| m.contains("REFERENCES") && m.contains(PARENT)),
-        "{write_only}"
-    );
-
-    // Both, and the report is clean — and the deployer really can do what the
-    // plan will ask of it.
-    on_server(
-        connection,
-        &format!("GRANT SELECT ON app.parent TO {deployer}"),
-    );
-    let (exit, ready) = diagnose();
-    assert_eq!(exit, 0, "{ready}");
-    assert_eq!(
-        ready["data"]["environments"][0]["missing_permissions"],
-        serde_json::json!([]),
-        "{ready}"
-    );
-    // And both gaps were the truth rather than caution: each privilege
-    // authorizes one of the two statements a key into this parent makes.
-    assert_eq!(scalar(&login, "SELECT count(*) FROM app.parent"), 0);
-    on_server(
-        connection,
-        &format!("REVOKE REFERENCES ON app.parent FROM {deployer}"),
-    );
-    assert!(
-        try_on_server(
-            &login,
-            "ALTER TABLE app.child ADD CONSTRAINT fk_probe \
-             FOREIGN KEY (other) REFERENCES app.parent (code)"
-        )
-        .is_err(),
-        "REFERENCES on the parent is what authorizes the key"
-    );
-    on_server(
-        connection,
-        &format!("REVOKE SELECT ON app.parent FROM {deployer}"),
-    );
-    assert!(
-        try_on_server(&login, "SELECT count(*) FROM app.parent").is_err(),
-        "SELECT on the parent is what authorizes the probe's read"
-    );
 }
 
 /// A fingerprint key for the routine-pin tests: base64 of 32 copies of `byte`.

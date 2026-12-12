@@ -2989,6 +2989,48 @@ pub fn supports_create_or_alter(product_version: &str, edition_raw: &str) -> boo
     }
 }
 
+/// Which of `schemas` this database does not have, compared under the
+/// database's collation and returned as asked.
+///
+/// `sys.schemas` shows every schema to every user. Measured on 17.0.4075.5: a
+/// user with no grant reads them all, and still reads one it is denied `VIEW
+/// DEFINITION` on. So absent is never how an unreadable one reads.
+pub async fn absent_schemas(conn: &mut Conn, schemas: &[String]) -> Result<Vec<String>, DbError> {
+    let mut absent = Vec::new();
+    for chunk in schemas.chunks(MAX_PARAMETERS) {
+        let slots: Vec<String> = (1..=chunk.len()).map(|i| format!("(@P{i})")).collect();
+        let sql = format!(
+            "SELECT w.n AS [schema] FROM (VALUES {}) AS w(n) \
+             WHERE NOT EXISTS (SELECT 1 FROM sys.schemas AS s WHERE s.name = w.n);",
+            slots.join(", ")
+        );
+        let params: Vec<Param<'_>> = chunk.iter().map(|s| Param::from(s.as_str())).collect();
+        for row in conn.query_with(&sql, &params).await? {
+            absent.push(get::<&str>(&row, "schema")?.to_owned());
+        }
+    }
+    absent.sort();
+    Ok(absent)
+}
+
+/// The account the connection runs as, for a report to show: the login, and
+/// the database user beside it where the two names differ.
+pub async fn account(conn: &mut Conn) -> Result<String, DbError> {
+    let rows = conn
+        .query("SELECT SUSER_SNAME() AS [login], USER_NAME() AS [user];")
+        .await?;
+    let row = rows
+        .first()
+        .ok_or_else(|| DbError::BadRow("the account question returned no row".into()))?;
+    let login: &str = get(row, "login")?;
+    let user: &str = get(row, "user")?;
+    Ok(if login == user {
+        login.to_owned()
+    } else {
+        format!("{login} ({user})")
+    })
+}
+
 /// The server's own version banner, for the report.
 /// Why this user cannot read the deployment lock, as the catalog shows it
 /// (#822). Asked on a session of its own, after the lock read failed.

@@ -63,21 +63,8 @@ pub(crate) struct Profile {
     /// Whether a catalog read inside the plan's own transaction must be
     /// revalidated before it is recorded ([`needs_readback_revalidation`]).
     pub revalidates_read_inside_own_transaction: bool,
-    /// What the principal that lacks a grant is called in [`lock_remedy`]'s
-    /// words.
-    pub lock_principal_noun: &'static str,
-    /// The placeholder [`lock_remedy`] prints for that principal.
-    pub lock_principal_placeholder: &'static str,
-    /// The remedy for one gap in reading the lock. `how` and `next` are the
-    /// sentences every engine shares, and `principal` is the quoted
-    /// placeholder.
-    pub lock_remedy:
-        fn(gap: pbps_db::doctor::LockReadGap, how: &str, next: &str, principal: &str) -> LockRemedy,
-    /// Read by [`permission_read_advice`].
-    pub permission_read_advice: fn() -> String,
-    /// What `doctor` calls the subject whose permissions are checked
-    /// (`"account"` for server engines, `"process"` for SQLite).
-    pub permission_subject: &'static str,
+    /// Read by [`lock_read_remedy`].
+    pub lock_read_remedy: fn() -> String,
     /// What `doctor` advises checking when an environment cannot be reached.
     pub unreachable_remedy: &'static str,
     /// What `doctor` labels the engine's version line (`"server"` or
@@ -130,11 +117,7 @@ static MSSQL: Profile = Profile {
     cost_report_engine: "sqlserver",
     truncate_reason: pbps_mssql::state::truncate_reason,
     revalidates_read_inside_own_transaction: false,
-    lock_principal_noun: "user",
-    lock_principal_placeholder: "database user",
-    lock_remedy: mssql_lock_remedy,
-    permission_read_advice: mssql_permission_read_advice,
-    permission_subject: "account",
+    lock_read_remedy: mssql_lock_read_remedy,
     unreachable_remedy: "check the variable named by `url_env:`, the host, and the firewall",
     version_label: "server",
     online_depends_on_the_edition: true,
@@ -155,11 +138,7 @@ static POSTGRES: Profile = Profile {
     cost_report_engine: "postgres",
     truncate_reason: pbps_pg::state::truncate_reason,
     revalidates_read_inside_own_transaction: true,
-    lock_principal_noun: "role",
-    lock_principal_placeholder: "database role",
-    lock_remedy: postgres_lock_remedy,
-    permission_read_advice: postgres_permission_read_advice,
-    permission_subject: "account",
+    lock_read_remedy: postgres_lock_read_remedy,
     unreachable_remedy: "check the variable named by `url_env:`, the host, and the firewall",
     version_label: "server",
     online_depends_on_the_edition: false,
@@ -183,13 +162,7 @@ static SQLITE: Profile = Profile {
     cost_report_engine: "sqlite",
     truncate_reason: pbps_sqlite::state::truncate_reason,
     revalidates_read_inside_own_transaction: false,
-    // SQLite has no database principals or GRANTs; the operating-system
-    // process and file permissions control access.
-    lock_principal_noun: "process",
-    lock_principal_placeholder: "operating-system user",
-    lock_remedy: sqlite_lock_remedy,
-    permission_read_advice: sqlite_permission_read_advice,
-    permission_subject: "process",
+    lock_read_remedy: sqlite_lock_read_remedy,
     unreachable_remedy: "check the path in `url_env:` (or `--db`), that the file exists, and file and directory permissions",
     version_label: "library",
     online_depends_on_the_edition: false,
@@ -288,116 +261,20 @@ fn mssql_identity_unread(error: DbError) -> crate::resolution::Refused {
     ))
 }
 
-fn mssql_lock_remedy(
-    gap: pbps_db::doctor::LockReadGap,
-    how: &str,
-    next: &str,
-    principal: &str,
-) -> LockRemedy {
-    use pbps_db::doctor::LockReadGap;
-    match gap {
-        // Measured on 2025 RTM: without any permission on it the table is
-        // invisible, and whether it lacks only `SELECT` cannot be told. The
-        // object's own `VIEW DEFINITION` makes it visible and nothing else:
-        // the database-wide grant would also show every other schema's
-        // objects and module definitions, which the narrower grants of
-        // DECISIONS 505 keep hidden (review of #1641).
-        LockReadGap::Hidden => LockRemedy {
-            why: format!(
-                "this user cannot see {table} at all, so what it lacks on it cannot be told \
-                 yet; {how}; {next}; the statement fails if {table} does not exist, and then \
-                 the database is not initialized as pbps expects",
-                table = pbps_mssql::state::LOCK_TABLE
-            ),
-            statement: Some(format!(
-                "GRANT VIEW DEFINITION ON OBJECT::{} TO {principal};",
-                pbps_mssql::state::LOCK_TABLE
-            )),
-        },
-        LockReadGap::TableSelect => LockRemedy {
-            why: format!(
-                "{} exists and this user may not read it; {how}; a DENY through a role this \
-                 user is in overrides the grant, and leaves the lock unreadable",
-                pbps_mssql::state::LOCK_TABLE
-            ),
-            statement: Some(format!(
-                "GRANT SELECT ON OBJECT::{} TO {principal};",
-                pbps_mssql::state::LOCK_TABLE
-            )),
-        },
-        LockReadGap::SchemaUsage | LockReadGap::Unexplained => LockRemedy {
-            why: format!(
-                "nothing this user can see explains it: check what the login is mapped to in \
-                 this database and that {} is intact, then rerun doctor",
-                pbps_mssql::state::LOCK_TABLE
-            ),
-            statement: None,
-        },
-    }
-}
-
-fn postgres_lock_remedy(
-    gap: pbps_db::doctor::LockReadGap,
-    how: &str,
-    next: &str,
-    principal: &str,
-) -> LockRemedy {
-    use pbps_db::doctor::LockReadGap;
-    match gap {
-        LockReadGap::SchemaUsage => LockRemedy {
-            why: format!(
-                "this role may not use schema {schema}, which holds the ledger; {how}; {next}",
-                schema = pbps_pg::state::LEDGER_SCHEMA
-            ),
-            statement: Some(format!(
-                "GRANT USAGE ON SCHEMA {} TO {principal};",
-                pbps_pg::state::LEDGER_SCHEMA
-            )),
-        },
-        LockReadGap::TableSelect => LockRemedy {
-            why: format!(
-                "{} exists and this role may not read it; {how}",
-                pbps_pg::state::LOCK_TABLE
-            ),
-            statement: Some(format!(
-                "GRANT SELECT ON TABLE {} TO {principal};",
-                pbps_pg::state::LOCK_TABLE
-            )),
-        },
-        LockReadGap::Hidden | LockReadGap::Unexplained => LockRemedy {
-            why: format!(
-                "nothing this role can see explains it: check that the connection names the \
-                 role that deploys and that {} is intact, then rerun doctor",
-                pbps_pg::state::LOCK_TABLE
-            ),
-            statement: None,
-        },
-    }
-}
-
-fn mssql_permission_read_advice() -> String {
-    "check that this user has VIEW DEFINITION in this database and what \
-     the login is mapped to, then rerun doctor"
-        .to_owned()
-}
-
-fn postgres_permission_read_advice() -> String {
-    // The read asks `has_*_privilege` and the system catalogs, which
-    // every role may read unless someone revoked it; the other way it
-    // fails is a connection that is not the role meant to deploy. But
-    // once the project has recorded identities (tables, columns or a
-    // tombstone), `pbps_pg::doctor::permissions` first reads the last
-    // recorded state, and that read needs the ledger's own grants: a
-    // role without them was sent to the catalogs, which were fine
-    // (#820). Named conditionally, because which read failed is not
-    // carried this far, and the table may not exist at all.
+fn mssql_lock_read_remedy() -> String {
     format!(
-        "check that the connection names the role that deploys and that it can read the \
-         system catalogs (`pg_catalog`); once this project has recorded identities, doctor \
-         also reads its last recorded state, which needs USAGE on schema {} and, where that \
-         table exists, SELECT on {}",
+        "the deployment account needs to read the lock table: SELECT on {} (SPEC 9.5, the \
+         deployment account)",
+        pbps_mssql::state::LOCK_TABLE
+    )
+}
+
+fn postgres_lock_read_remedy() -> String {
+    format!(
+        "the deployment account needs to read the lock table: USAGE on schema {} and SELECT on \
+         {} (SPEC 9.5, the deployment account)",
         pbps_pg::state::LEDGER_SCHEMA,
-        pbps_pg::state::STATE_TABLE
+        pbps_pg::state::LOCK_TABLE
     )
 }
 
@@ -434,34 +311,11 @@ fn sqlite_identity_unread(error: DbError) -> crate::resolution::Refused {
     ))
 }
 
-fn sqlite_lock_remedy(
-    gap: pbps_db::doctor::LockReadGap,
-    _how: &str,
-    _next: &str,
-    _principal: &str,
-) -> LockRemedy {
-    // SQLite has no database principals or SQL GRANTs, and `LockReadGap` has
-    // no file-permission or busy-file variant. Never fabricate a GRANT
-    // statement: point the operator at the database file, its permissions and
-    // the ledger lock table instead.
-    let _ = gap;
-    LockRemedy {
-        why: format!(
-            "SQLite has no database grants; check that this process can read the database file \
-             and its directory, that no other writer holds it busy, and that {} is intact, then \
-             rerun doctor",
-            pbps_sqlite::state::LOCK_TABLE
-        ),
-        statement: None,
-    }
-}
-
-fn sqlite_permission_read_advice() -> String {
+fn sqlite_lock_read_remedy() -> String {
     format!(
-        "check that the database file and its directory are readable and writable by this \
-         process, that the file is not held busy by another writer, and that {} is intact, then \
-         rerun doctor",
-        pbps_sqlite::state::STATE_TABLE
+        "check that this process can read the database file and its directory, that no other \
+         writer holds it busy, and that {} is intact (SPEC 9.5, the deployment account)",
+        pbps_sqlite::state::LOCK_TABLE
     )
 }
 
@@ -494,7 +348,6 @@ fn sqlite_impact_notes(report: &ImpactReport) -> Vec<String> {
 #[cfg(test)]
 mod tests {
     use super::*;
-    use pbps_db::doctor::LockReadGap;
 
     #[test]
     fn the_two_profiles_differ_on_the_facts_that_are_meant_to_differ() {
@@ -516,7 +369,6 @@ mod tests {
             pg.online_depends_on_the_edition
         );
         assert_ne!(ms.cost_report_engine, pg.cost_report_engine);
-        assert_ne!(ms.lock_principal_noun, pg.lock_principal_noun);
     }
 
     #[test]
@@ -536,11 +388,7 @@ mod tests {
                 needs_readback_revalidation(driver, Read::InsideOwnTransaction),
                 facts.revalidates_read_inside_own_transaction
             );
-            assert_eq!(
-                permission_read_advice(driver),
-                (facts.permission_read_advice)()
-            );
-            assert_eq!(permission_subject(driver), facts.permission_subject);
+            assert_eq!(lock_read_remedy(driver), (facts.lock_read_remedy)());
             assert_eq!(unreachable_remedy(driver), facts.unreachable_remedy);
             assert_eq!(version_label(driver), facts.version_label);
             assert_eq!(has_resolver(driver), facts.owned_test.is_some());
@@ -583,23 +431,20 @@ mod tests {
     }
 
     #[test]
-    fn a_lock_remedy_names_its_engines_principal_and_grants_only_what_was_seen() {
-        // Network-server engines emit GRANT statements; SQLite has no database grants
-        // and is pinned in `sqlite_profile_readers_return_its_own_facts_and_never_fabricate_a_grant`.
-        for driver in crate::engine::server_drivers() {
-            let facts = profile(driver);
-            let seen = lock_remedy(driver, Some(LockReadGap::TableSelect));
-            assert!(
-                seen.why.contains(facts.lock_principal_noun),
-                "the remedy speaks of the engine's own principal: {}",
-                seen.why
-            );
-            assert!(seen.statement.is_some());
-            // Nothing seen never becomes a grant, whichever engine is asked.
-            for gap in [None, Some(LockReadGap::Unexplained)] {
-                assert_eq!(lock_remedy(driver, gap).statement, None);
-            }
+    fn the_lock_remedy_names_each_engines_own_lock_table_and_no_statement() {
+        for (driver, table) in [
+            (Driver::Mssql, pbps_mssql::state::LOCK_TABLE),
+            (Driver::Postgres, pbps_pg::state::LOCK_TABLE),
+            (Driver::Sqlite, pbps_sqlite::state::LOCK_TABLE),
+        ] {
+            let remedy = lock_read_remedy(driver);
+            assert!(remedy.contains(table), "{driver:?}: {remedy}");
+            // Nothing is computed about this account, so no statement is
+            // offered and no other engine's table is named (DEC-3443.1).
+            assert!(!remedy.contains("GRANT "), "{driver:?}: {remedy}");
+            assert!(!remedy.contains("pbps doctor"), "{driver:?}: {remedy}");
         }
+        assert!(!lock_read_remedy(Driver::Postgres).contains("dbo."));
     }
 
     #[test]
@@ -612,7 +457,7 @@ mod tests {
     }
 
     #[test]
-    fn sqlite_profile_readers_return_its_own_facts_and_never_fabricate_a_grant() {
+    fn sqlite_profile_readers_return_its_own_facts() {
         let facts = profile(Driver::Sqlite);
         assert_eq!(facts.cost_report_engine, "sqlite");
         assert!(!scratch_compiles_base_namespace(Driver::Sqlite));
@@ -622,11 +467,6 @@ mod tests {
             Read::InsideOwnTransaction
         ));
         assert!(!needs_readback_revalidation(Driver::Sqlite, Read::Snapshot));
-        assert_eq!(
-            permission_read_advice(Driver::Sqlite),
-            (facts.permission_read_advice)()
-        );
-        assert_eq!(permission_subject(Driver::Sqlite), "process");
         assert_eq!(version_label(Driver::Sqlite), "library");
         assert!(!has_resolver(Driver::Sqlite));
         assert_eq!(preflight_warning_id(Driver::Sqlite), "plan.version-floor");
@@ -653,7 +493,6 @@ mod tests {
             unreachable_remedy(Driver::Sqlite).contains("path")
                 && !unreachable_remedy(Driver::Sqlite).contains("firewall")
         );
-        assert!(permission_read_advice(Driver::Sqlite).contains(pbps_sqlite::state::STATE_TABLE));
         assert_eq!(
             capabilities_unknown_message(Driver::Sqlite, "boom"),
             (facts.capabilities_unknown_message)("boom")
@@ -665,23 +504,6 @@ mod tests {
             truncate_reason(Driver::Sqlite, &long).chars().count(),
             pbps_sqlite::state::REASON_CHARS
         );
-        // SQLite has no database grants, so every LockReadGap produces no SQL statement.
-        for gap in [
-            None,
-            Some(LockReadGap::Hidden),
-            Some(LockReadGap::TableSelect),
-            Some(LockReadGap::SchemaUsage),
-            Some(LockReadGap::Unexplained),
-        ] {
-            let remedy = lock_remedy(Driver::Sqlite, gap);
-            assert_eq!(remedy.statement, None, "{gap:?}");
-            assert!(
-                remedy.why.contains("SQLite")
-                    && remedy.why.contains(pbps_sqlite::state::LOCK_TABLE),
-                "{}",
-                remedy.why
-            );
-        }
         // Negative: SQLite owns no test scratch container and refuses by name.
         let owned = require_owned_test(Driver::Sqlite)
             .err()
