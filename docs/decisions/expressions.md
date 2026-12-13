@@ -507,6 +507,10 @@ how to add an entry here.
     before the probe is returned, because as text it is a syntax error
     the runner would read as unchecked.
 
+    *Amended by [DEC-3439.1](data/pre-delete.md#dec-3439-1): the pre-delete
+    probe no longer counts a key this plan adds, so the splice serves the
+    constraint probes alone.*
+
 <a id="decision-354"></a>
 
 354. **The parent's own readability is asked before the children are

@@ -253,36 +253,6 @@ fn foreign_key_probe_prose_shows_raw_row_keys_and_defaulted_columns_once() {
                     )
                 );
                 assert!(!catalog.description.chars().any(char::is_control));
-                if dialect.name() == "postgres" {
-                    let planned = report
-                        .probes
-                        .iter()
-                        .find(|p| {
-                            p.description
-                                .starts_with("column(s) of the foreign key this plan adds")
-                        })
-                        .unwrap_or_else(|| panic!("{report:#?}"));
-                    assert_eq!(
-                        planned.description,
-                        format!(
-                            "column(s) of the foreign key this plan adds from app.child into app.parent that hold a default the probe cannot evaluate, which may be row `{shown}` being deleted: {shown} (row `{shown}`); spell the value"
-                        )
-                    );
-                    let ordinary = report
-                        .probes
-                        .iter()
-                        .find(|p| {
-                            p.description
-                                .starts_with("rows of app.child that reference")
-                        })
-                        .unwrap();
-                    assert_eq!(
-                        ordinary.description,
-                        format!(
-                            "rows of app.child that reference app.parent row `{shown}` through the foreign key this plan adds on a column it also adds, whose default is what every stored row will hold there; the key cannot be added once the row is gone"
-                        )
-                    );
-                }
                 assert_eq!(
                     serde_json::to_value(&changes.changes[1].change).unwrap()["key"],
                     name

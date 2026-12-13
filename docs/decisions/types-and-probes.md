@@ -1346,6 +1346,14 @@ to add an entry here.
     does not. A probe with nothing to exclude carries no such clause: the
     count still means exactly what it always did.
 
+    *Amended by [DEC-3439.1](data/pre-delete.md#dec-3439-1): the delete probe takes no
+    key this plan adds, and
+    `a_key_this_plan_adds_on_a_column_it_retypes_compares_the_converted_values`
+    was removed with that simulation. The per-row exclusion stays in the
+    constraint probes, where
+    `narrowing_projection_keeps_added_foreign_key_checks_for_fitting_rows`
+    pins it.*
+
 <a id="decision-462"></a>
 
 462. **An identity increment must fit PostgreSQL's directional sequence span
@@ -1915,6 +1923,10 @@ the key succeed, while the same repair after ADD does not:
 The extraction was first checked against 192 existing preflight reports with
 byte-identical SQL and diagnostics before changing the read boundaries.
 
+*Amended by [DEC-3439.1](data/pre-delete.md#dec-3439-1): on PostgreSQL the delete probe
+takes no key the plan adds, and
+`a_new_key_validates_writes_before_its_own_step_and_never_after_it` was removed
+with that simulation.*
 
 <a id="dec-1977-1"></a>
 
@@ -1950,6 +1962,13 @@ before/after key controls and checks the DELETE boundary and retired keys.
 Name reads never move past the current statement, and later repairs remain
 invisible. Conversion, collation, backfill and key comparison stay engine-owned.
 
+*Amended by [DEC-3439.1](data/pre-delete.md#dec-3439-1): the two PostgreSQL planned-key
+tests named here,
+`a_planned_key_counts_only_references_that_survive_the_current_delete` and
+`a_new_key_validates_writes_before_its_own_step_and_never_after_it`, were
+removed with the simulation.
+`a_catalog_key_counts_only_references_that_survive_the_current_delete` still
+pins the rule for stored keys on both engines.*
 
 <a id="dec-1634-1"></a>
 

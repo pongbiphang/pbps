@@ -171,6 +171,9 @@ the [decision record](../../DECISIONS.md), which says how to add an entry here.
     constraint of one name; a table this plan also renames is named as the
     catalog has it now, because the probe runs before the rename does.
 
+    *Amended by [DEC-3439.1](#dec-3439-1): a plan that removes a declared key into
+    a table it deletes rows from is refused. The exclusion stays in the count.*
+
 <a id="decision-144"></a>
 
 144. **A disabled foreign key is not counted when a row is deleted.**
@@ -370,6 +373,10 @@ the [decision record](../../DECISIONS.md), which says how to add an entry here.
     apply can still be stopped; in the guard it would be one more reason to
     abort after the plan is half applied.
 
+    *Amended by [DEC-3439.1](#dec-3439-1): a plan that adds a key into a table it
+    deletes rows from is refused. The unreadable-child and NULL-default halves
+    stand.*
+
 <a id="decision-336"></a>
 
 336. **A key this plan adds on a column it also adds is counted through the
@@ -422,6 +429,9 @@ the [decision record](../../DECISIONS.md), which says how to add an entry here.
     cell: the update writes `DEFAULT`, which the probe cannot compare, beside
     the NULL, which it can.
 
+    *Amended by [DEC-3439.1](#dec-3439-1): the planned-key count is gone. A NULL the
+    plan writes still decides the tuple first.*
+
 <a id="decision-337"></a>
 
 337. **A planned key is backfilled on the referenced side as well, and a NULL
@@ -472,6 +482,9 @@ the [decision record](../../DECISIONS.md), which says how to add an entry here.
     in the probe now goes through it — the third time a NULL was compared by
     its spelling in this file (329, 334).
 
+    *Amended by [DEC-3439.1](#dec-3439-1): the planned-key count is gone. An omitted
+    column is still a known NULL, and `NULL::text` is still NULL.*
+
 <a id="decision-338"></a>
 
 338. **A surviving parent row is the row this plan leaves there.** 337's
@@ -496,6 +509,9 @@ the [decision record](../../DECISIONS.md), which says how to add an entry here.
     the deleted row's own updates do not outlive it. The child side already
     saw its own updates and inserts (336); this is the same rule on the other
     table.
+
+    Superseded by [DEC-3439.1](#dec-3439-1) (#3439): no survivor is asked about, as
+    no key this plan adds is counted.
 
 <a id="decision-339"></a>
 
@@ -525,6 +541,9 @@ the [decision record](../../DECISIONS.md), which says how to add an entry here.
     treated as a backfill the probe cannot evaluate: refused as 124 asks,
     named as "its identity, assigned to every stored row" rather than "its
     default", because the remedy differs — there is no value to spell.
+
+    *Amended by [DEC-3439.1](#dec-3439-1): the pre-delete probe reads no backfill. The
+    orphan and unique probes still do.*
 
 <a id="decision-340"></a>
 
@@ -558,6 +577,9 @@ the [decision record](../../DECISIONS.md), which says how to add an entry here.
     refused, and a `count(*)` that reads a column it may not is still
     `42501`, which the runner reports as unchecked — the question the
     refusal answers is whether that will happen.
+
+    *Amended by [DEC-3439.1](#dec-3439-1): a plan that retypes a referencing column is
+    refused. The column-grant half stands.*
 
 <a id="decision-341"></a>
 
@@ -597,6 +619,9 @@ the [decision record](../../DECISIONS.md), which says how to add an entry here.
     postcondition refuses a value the engine stores in another spelling
     (137), so it cannot have been the test. `numeric` without a typmod is,
     because both spellings survive the round trip.
+
+    *Amended by [DEC-3439.1](#dec-3439-1): the pre-delete probe asks about no
+    survivor. The other probes still compare literals through the column's type.*
 
 <a id="decision-342"></a>
 
@@ -667,6 +692,10 @@ the [decision record](../../DECISIONS.md), which says how to add an entry here.
     fixing. The answer is clamped first: two billion referencing rows and
     two billion and one are the same refusal.
 
+    *Amended by [DEC-3439.1](#dec-3439-1): the created child's planned-key count is
+    gone. The catalog refusal of a key column left to the engine and the clamp
+    stand.*
+
 <a id="decision-344"></a>
 
 344. **A foreign key whose delete action will not run in this session is not
@@ -734,6 +763,8 @@ the [decision record](../../DECISIONS.md), which says how to add an entry here.
     Such a row now joins the refusal, unless it writes a NULL to a column of
     the key, which references nothing however the backfill evaluates (334).
 
+    Superseded by [DEC-3439.1](#dec-3439-1) (#3439): no planned key is counted.
+
 <a id="decision-346"></a>
 
 346. **The delete's guard asks about the referencing relations, not the
@@ -775,6 +806,8 @@ the [decision record](../../DECISIONS.md), which says how to add an entry here.
     arrivals. The stored rows the plan leaves alone keep the table-wide
     answer, because for them it is the row's answer.
 
+    Superseded by [DEC-3439.1](#dec-3439-1) (#3439): no planned key is counted.
+
 <a id="decision-348"></a>
 
 348. **A stored row's tuple is read from the row, too.** 347 left the stored
@@ -794,6 +827,8 @@ the [decision record](../../DECISIONS.md), which says how to add an entry here.
     and were being counted twice. A backfilled column stays table-wide: its
     value is one value for every row, and 336's `backfill_null` already
     answers it.
+
+    Superseded by [DEC-3439.1](#dec-3439-1) (#3439): no planned key is counted.
 
 <a id="decision-349"></a>
 
@@ -816,6 +851,9 @@ the [decision record](../../DECISIONS.md), which says how to add an entry here.
     backfill. Only NULLs are carried: a value left alone is a stored cell
     the count reads from the table, and the refusal has nothing to learn
     from it.
+
+    *Amended by [DEC-3439.1](#dec-3439-1): the planned key's half is gone. The
+    refusal of unevaluable defaults still reads the NULLs left alone.*
 
 <a id="decision-366"></a>
 
@@ -842,6 +880,8 @@ the [decision record](../../DECISIONS.md), which says how to add an entry here.
     columns' collations differ the engine accepts the key only when both are
     deterministic, under which equality is one answer, so nothing changes
     there.
+
+    Superseded by [DEC-3439.1](#dec-3439-1) (#3439): no planned key is counted.
 
 <a id="decision-468"></a>
 
@@ -1114,3 +1154,44 @@ and a column the plan converts can move a value onto the deleted row's after it.
 
 On PostgreSQL, the simulation terms it makes unreachable are removed in the
 next PR; SQL Server's are removed after that, behind the same refusal.
+
+The entries of this file before this one:
+
+| Entry | Now | What |
+|---|---|---|
+| 55 | kept | catalog discovery, cascades counted, the plan's own rows left out |
+| 73 | kept | exclusion by the column the update sets |
+| 85 | kept | the engine decides whether an update moves a row |
+| 112 | kept | rows the plan puts onto the parent |
+| 116 | kept | every key to the table |
+| 117 | kept | defaults an insert carries |
+| 121 | kept | composite keys as one tuple |
+| 124 | kept | a written default the probe cannot evaluate |
+| 128 | replaced by the refusal | a plan that removes a declared key into the table is refused |
+| 144 | kept | disabled keys |
+| 320 | kept | `convalidated` is not read |
+| 325 | kept | `query_to_xml` |
+| 333 | kept | an incomplete count is refused |
+| 334 | kept | coverage of inheritance and partitions, NULL tuples |
+| 335 | partly replaced | planned keys replaced; unreadable children and NULL defaults kept |
+| 336 | partly replaced | planned keys replaced; a written NULL decides first, kept |
+| 337 | partly replaced | planned keys replaced; omitted columns and `NULL::text` kept |
+| 338 | gone | survivors were asked only of planned keys |
+| 339 | replaced by the refusal | the other probes keep the backfill |
+| 340 | partly replaced | retyped planned keys replaced; column grants kept |
+| 341 | replaced by the refusal | the other probes keep the typed literal |
+| 342 | kept | `int4` answers and schema `USAGE` |
+| 343 | partly replaced | created child replaced; engine-assigned key columns and the clamp kept |
+| 344 | kept | a delete action that will not run |
+| 345 | gone | the planned-key path |
+| 346 | kept | the guard's row-security question |
+| 347 | gone | planned-key rows |
+| 348 | gone | planned-key rows |
+| 349 | partly replaced | planned half gone; unchanged NULLs kept for the refusal |
+| 366 | gone | planned-key collation |
+| 468 | kept | SQL Server row filters |
+| 470 | kept | SQL Server self-reference |
+| 489 | kept | referential-action locks |
+| 511 | kept | readiness finds the same children |
+| DEC-1770.1 | kept | removals are still resolved at their step, for the other probes |
+| DEC-1771.1 | kept | NULLs in SQL Server tuples |

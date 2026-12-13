@@ -72,6 +72,10 @@
 //! other refuse, or the refusal arrives after a staged apply has committed
 //! everything ahead of the delete (DECISIONS 333).
 //!
+//! The count is over the keys and columns as they are stored before the first
+//! statement. A plan that changes what references the table it deletes from is
+//! refused by `plan` (DEC-3439.1), so no probe here simulates such a change.
+//!
 //! # Why the referencing tables are found at run time
 //!
 //! A probe is built from the plan and nothing else, and the plan does not know
@@ -330,27 +334,6 @@ fn assembled_count(term: &str, clauses: &[String]) -> String {
     )
 }
 
-/// How many stored rows of `child_sql` satisfy `condition`, a text expression
-/// split into the pieces the engine concatenates ([`pieces_of`]).
-///
-/// Wide, not clamped (#591): each probe adds this to other terms and clamps
-/// the sum once. A term already narrowed to int4 overflows in that addition
-/// (22003) before the outer [`saturated_count`] runs.
-fn stored_count(child_sql: &str, condition: Vec<String>) -> String {
-    let mut body = vec![value_literal(&format!("{child_sql} AS ch WHERE "))];
-    body.extend(condition);
-    format!(
-        "COALESCE((SELECT (pg_catalog.xpath('/row/n/text()',\n           \
-           pg_catalog.query_to_xml('SELECT (SELECT count(*) FROM '\n             \
-             || CASE WHEN cl.relkind = 'p' THEN '' ELSE 'ONLY ' END\n             \
-             || {} || ') AS n', false, true, '')))[1]::text::numeric\n    \
-         FROM pg_catalog.pg_class cl\n   \
-        WHERE cl.oid = pg_catalog.to_regclass({})), 0)",
-        body.join(" || "),
-        value_literal(child_sql)
-    )
-}
-
 /// The key as a conjunction the engine assembles at run time: ` AND p.<rc>
 /// [COLLATE …] OPERATOR(…) <child side>` for each of its columns, where
 /// `child_side` is SQL over `c.attname` spelling what the child holds in that
@@ -465,9 +448,6 @@ struct AsStored<'v, 'p> {
     view: View<'v, 'p>,
     partitions: pbps_model::Partitions,
     moved: BTreeMap<TableName, Moved>,
-    /// Foreign keys already added by this prefix but absent from the stored
-    /// catalog. A subsequent delete must include them (DECISIONS 335).
-    added: Vec<Added>,
     /// Columns this plan adds, each as it is added: what every stored row of
     /// the table holds in it once `ADD COLUMN` has run (DECISIONS 336, 339).
     columns_added: BTreeMap<ColumnRef, AddedColumn>,
@@ -514,7 +494,7 @@ struct AsStored<'v, 'p> {
     deleted_from: BTreeSet<TableName>,
 }
 
-/// A column this plan adds, as the pre-delete probe needs it.
+/// A column this plan adds, as the probes need it.
 #[derive(Debug, Clone)]
 struct AddedColumn {
     default: Option<String>,
@@ -531,51 +511,22 @@ struct AddedColumn {
     /// from each row during the `ADD COLUMN` (DEC-1168.1). A `serial`'s
     /// sequence hands them out the same way (#1631).
     identity: bool,
-    /// Which of the two it is, for the refusal to name: a `serial`'s
-    /// sequence (#1631).
-    serial: bool,
 }
 
 impl AddedColumn {
     fn of(column: &pbps_model::Column) -> Self {
-        let (default, identity, serial) = match &column.value_source {
-            ValueSource::None => (None, false, false),
-            ValueSource::Default(default) => (Some(default.clone()), false, false),
-            ValueSource::Identity(_) | ValueSource::Generated(_) => (None, true, false),
+        let (default, identity) = match &column.value_source {
+            ValueSource::None => (None, false),
+            ValueSource::Default(default) => (Some(default.clone()), false),
             // A `serial`'s sequence numbers every stored row as an identity's does.
-            ValueSource::Sequence(_) => (None, true, true),
+            ValueSource::Identity(_) | ValueSource::Generated(_) | ValueSource::Sequence(_) => {
+                (None, true)
+            }
         };
         Self {
             default,
             ty: column.ty.clone(),
             identity,
-            serial,
-        }
-    }
-}
-
-/// A foreign key this plan adds, in the plan's own names.
-#[derive(Debug)]
-struct Added {
-    child: TableName,
-    name: pbps_model::ObjectLocalName,
-    columns: Vec<ColumnName>,
-    parent: TableName,
-    referenced: Vec<ColumnName>,
-}
-
-impl Added {
-    fn of(
-        table: &TableName,
-        name: &pbps_model::ObjectLocalName,
-        constraint: &pbps_model::ForeignKey,
-    ) -> Self {
-        Self {
-            child: table.clone(),
-            name: name.clone(),
-            columns: constraint.columns.clone(),
-            parent: constraint.references_table.clone(),
-            referenced: constraint.references_columns.clone(),
         }
     }
 }
@@ -594,8 +545,7 @@ impl Added {
 /// own triggers off it is too. Introspection already leaves such a key out
 /// of the model as one whose checks are not running, and the SQL Server
 /// probe skips `is_disabled` keys; a count through one refused a delete the
-/// engine takes (DECISIONS 344). A key this plan adds never reaches a catalog
-/// read: `planned_key_probes` asks about it from the plan (345).
+/// engine takes (DECISIONS 344).
 const DELETE_ACTION_FIRES: &str = "NOT EXISTS (SELECT 1 FROM pg_catalog.pg_trigger t      WHERE t.tgconstraint = con.oid AND t.tgrelid = con.confrelid AND (t.tgtype & 8) <> 0        AND NOT (t.tgenabled = 'A'              OR (t.tgenabled = 'O' AND pg_catalog.current_setting('session_replication_role') <> 'replica')              OR (t.tgenabled = 'R' AND pg_catalog.current_setting('session_replication_role') = 'replica')))";
 
 /// The SQL the engine compares a written cell by: the literal, or `None` for
@@ -648,7 +598,6 @@ impl<'v, 'p> AsStored<'v, 'p> {
             view,
             partitions: partitions.clone(),
             moved: Default::default(),
-            added: Default::default(),
             columns_added: Default::default(),
             retyped: Default::default(),
             retyped_from: Default::default(),
@@ -695,19 +644,6 @@ impl<'v, 'p> AsStored<'v, 'p> {
                         this.column_types
                             .insert(name.column(column), declared.ty.clone());
                     }
-                }
-                // A preceding key addition must participate in the delete's
-                // count even though the catalog does not hold it yet.
-                Event::AddForeignKey {
-                    table,
-                    name,
-                    constraint,
-                } => {
-                    this.added.push(Added::of(table, name, constraint));
-                }
-                Event::DropForeignKey { table, name } => {
-                    this.added
-                        .retain(|key| key.child != *table || key.name != *name);
                 }
                 Event::UpdateRow {
                     table,
@@ -764,7 +700,11 @@ impl<'v, 'p> AsStored<'v, 'p> {
                 Event::DropColumn { column, .. } => {
                     this.vacated.insert(column.clone());
                 }
-                Event::AddComputedColumn { .. }
+                // A plan that adds or drops a key into a table it deletes
+                // rows from is refused before it gets here (DEC-3439.1).
+                Event::AddForeignKey { .. }
+                | Event::DropForeignKey { .. }
+                | Event::AddComputedColumn { .. }
                 | Event::DropComputedColumn { .. }
                 | Event::DropTable { .. } => {}
                 Event::AttachPartition { table, parent, .. } => {
@@ -1276,12 +1216,9 @@ pub(crate) fn still_referenced(
             gone: "",
             keys: DELETE_ACTION_FIRES,
             rows: "''",
-            // The catalog's keys only, as every read of them is (345). A key
-            // this plan adds is not there yet when this runs either — but the
-            // probe has already refused the plan for it before the first
-            // statement, which is the only place a staged apply can still be
-            // stopped; here it would be one more reason to abort after the
-            // plan is half applied.
+            // The catalog's keys only, as every read of them is (345): a plan
+            // that adds a key into this table beside the delete is refused
+            // before it gets here (DEC-3439.1).
             // The one exception is the row this statement is about to delete.
             // A self-referencing foreign key makes it its own child, and it
             // still points at itself when the guard runs — the delete has not
@@ -1374,44 +1311,6 @@ fn a_hidden_child(parent: &str) -> String {
 }
 
 impl AsStored<'_, '_> {
-    /// The stored children whose key into `parent` this plan adds, under the
-    /// names the catalog holds now (DECISIONS 336, 345).
-    fn planned_children(&self, parent: &TableName, keys: &[Added]) -> Vec<TableName> {
-        keys.iter()
-            .filter(|a| a.parent == *parent)
-            .filter_map(|a| self.view().table(&a.child))
-            .collect()
-    }
-
-    /// The stored columns of `child` the planned-key count reads: the key's
-    /// stored columns, and the row key where the plan moves rows of it
-    /// (DECISIONS 340).
-    fn planned_reads(
-        &self,
-        parent: &TableName,
-        stored_child: &TableName,
-        keys: &[Added],
-    ) -> BTreeSet<ColumnName> {
-        let mut out = BTreeSet::new();
-        for a in keys.iter().filter(|a| a.parent == *parent) {
-            if self.view().table(&a.child).as_ref() != Some(stored_child) {
-                continue;
-            }
-            for c in &a.columns {
-                if self.columns_added.contains_key(&a.child.column(c)) {
-                    continue;
-                }
-                if let Some(r) = self.column(&a.child.column(c)) {
-                    out.insert(r.name);
-                }
-            }
-            if let Some(key) = self.row_key_read(&a.child) {
-                out.insert(key);
-            }
-        }
-        out
-    }
-
     /// The row key column of `child`, under the catalog's name, where the
     /// count reads it: the plan deletes or updates rows of the child, and the
     /// exclusions name them by key.
@@ -1466,35 +1365,9 @@ impl AsStored<'_, '_> {
         }
     }
 
-    /// `expr`, converted to the type this plan gives `column` — as it is
-    /// where the plan leaves the type alone.
-    ///
-    /// **Always the plain `CAST`, never a guarded one** — `origin/master`'s
-    /// own behaviour, unconditionally. A caller comparing this against
-    /// another stored value, where the retype might raise, pairs it with
-    /// `raise_guard` and excludes the row from its own count with an
-    /// `AND NOT (...)` rather than asking this function to launder that
-    /// exclusion into a manufactured `NULL`: a NULL already carries a
-    /// specific meaning everywhere a probe here compares two stored columns
-    /// — "this tuple references nothing" (DECISIONS 337, 348) — and "this
-    /// value could not be tested" is a different fact than "this key column
-    /// is absent". Collapsing the two into one signal was tried and measured
-    /// unsafe on the parent side (see `raise_guard`): a parent row excluded
-    /// this way stops matching as a survivor for *every* child, which
-    /// over-counts the very probe DECISIONS 449 exists to keep honest.
-    fn converted(&self, column: &ColumnRef, expr: String) -> String {
-        match self.retyped.get(column) {
-            Some(to) => {
-                let to = crate::types::normalize(to).unwrap_or_else(|_| to.clone());
-                format!("CAST({expr} AS {to})", to = to.raw())
-            }
-            None => expr,
-        }
-    }
-
-    /// The predicate over `expr` — a raw, unconverted stored expression, the
-    /// same one `converted` would be given — that names the rows whose
-    /// `CAST` on this column `converted` would raise on. `None` where the
+    /// The predicate over `expr` — a raw, unconverted stored expression —
+    /// that names the rows whose `CAST` to the type this plan gives the
+    /// column would raise. `None` where the
     /// column is not one this plan retypes, where the retype cannot raise
     /// (`TypeChangeRisk::Safe`), or where `types::cannot_become` has no
     /// predicate for the pair at all.
@@ -1569,37 +1442,8 @@ fn hidden_children_probe(
     key: &RowKey,
     stored: &ColumnRef,
     names: &AsStored,
-    keys: &[Added],
 ) -> Result<Probe, DialectError> {
     let parent = qualified(&stored.table)?;
-    // A child whose key this plan adds has no constraint row yet, and is
-    // asked about by name (DECISIONS 336, 345).
-    let mut planned = String::new();
-    for child in names.planned_children(table, keys) {
-        let reads: Vec<String> = names
-            .planned_reads(table, &child, keys)
-            .iter()
-            .map(|c| {
-                format!(
-                    "pg_catalog.has_column_privilege(cl.oid, {}, 'SELECT')",
-                    value_literal(c.raw())
-                )
-            })
-            .collect();
-        planned.push_str(&format!(
-            "\n   + (SELECT count(*) FROM pg_catalog.pg_class cl\n      \
-               WHERE cl.oid = pg_catalog.to_regclass({})\n        \
-                 AND (pg_catalog.row_security_active(cl.oid)\n              \
-                      OR NOT (pg_catalog.has_schema_privilege(cl.relnamespace, 'USAGE')\n                              \
-                              AND (pg_catalog.has_table_privilege(cl.oid, 'SELECT') OR ({})))))",
-            value_literal(&qualified(&child)?),
-            if reads.is_empty() {
-                "true".to_owned()
-            } else {
-                reads.join(" AND ")
-            }
-        ));
-    }
     // The columns the count reads, beyond the key's own: the row key of a
     // child whose rows this plan deletes or updates.
     let mut row_keys = Vec::new();
@@ -1623,29 +1467,15 @@ fn hidden_children_probe(
         format!("CASE {} ELSE true END", row_keys.join(" "))
     };
     // The parent's own side: every count reads the deleted row by its key
-    // column and compares the referenced columns of every key — the stored
-    // keys' from the catalog, a planned key's by name — and `DELETE` grants
-    // none of those reads. **Measured**: with `DELETE` and `SELECT` on the
-    // key column alone, the count fails `permission denied for table`, the
+    // column and compares the referenced columns of every key, and `DELETE`
+    // grants none of those reads. **Measured**: with `DELETE` and `SELECT` on
+    // the key column alone, the count fails `permission denied for table`, the
     // delete runs, and `ON DELETE CASCADE` takes the child the count never
     // saw (DECISIONS 354).
-    let mut parent_reads = vec![format!(
+    let parent_reads = format!(
         "pg_catalog.has_column_privilege(pc.oid, {}, 'SELECT')",
         value_literal(stored.name.raw())
-    )];
-    for a in keys {
-        if a.parent != *table {
-            continue;
-        }
-        for r in &a.referenced {
-            if let Some(stored_r) = names.column(&a.parent.column(r)) {
-                parent_reads.push(format!(
-                    "pg_catalog.has_column_privilege(pc.oid, {}, 'SELECT')",
-                    value_literal(stored_r.name.raw())
-                ));
-            }
-        }
-    }
+    );
     let parent_side = format!(
         "\n   + (SELECT count(*) FROM pg_catalog.pg_class pc\n      \
            WHERE pc.oid = pg_catalog.to_regclass({})\n        \
@@ -1664,7 +1494,7 @@ fn hidden_children_probe(
                                        {}\n                                       \
                                        AND NOT pg_catalog.has_column_privilege(pc.oid, con.confkey[k.ord], 'SELECT')))))))",
         value_literal(&parent),
-        parent_reads.join("\n                                   AND "),
+        parent_reads,
         gone_keys(names)
     );
     Ok(Probe::new(
@@ -1695,11 +1525,10 @@ fn hidden_children_probe(
                                   OR (NOT EXISTS (SELECT 1 {KEY_COLUMNS}\n   \
                                         AND NOT pg_catalog.has_column_privilege(con.conrelid, c.attnum, 'SELECT'))\n   \
                                       AND {row_keys}))))\n                 \
-                {}){}{parent_side})",
+                {}){parent_side})",
                 "pg_catalog.pg_constraint",
                 value_literal(&parent),
-                gone_keys(names),
-                planned
+                gone_keys(names)
             ))
         ),
     ))
@@ -1851,773 +1680,6 @@ fn unprobeable_probe(
             arms.join("\n                     OR "),
         ),
     )))
-}
-
-/// The count and the refusal for every key this plan adds, asked from the
-/// plan alone (DECISIONS 345).
-///
-/// A planned key is absent from the baseline catalog. A key added before
-/// this delete needs its planned definition here; a key added later is
-/// checked by its own constraint probe, after this delete's effects.
-/// The first answer (335) was a synthetic `pg_constraint`
-/// row beside the stored ones, so that every rule for a catalog row would
-/// reach it. Five rounds of review found what a catalog row cannot say — a
-/// column this plan adds, one it retypes, a child it creates, a survivor the
-/// plan leaves holding the deleted row's tuple — and each took this path
-/// until every planned key did. What follows is the first of those.
-///
-/// **A column the database does not have holds a reference the moment it is
-/// added.** `ADD COLUMN … DEFAULT 'old'` backfills every stored row with the
-/// default — **measured on 18.6**, and in the plan's own order:
-///
-/// ```text
-/// ALTER TABLE child ADD COLUMN parent text DEFAULT 'old';
-/// SELECT parent FROM child;                                  -- 'old', every row
-/// DELETE FROM parent WHERE code = 'old';                     -- succeeded
-/// ALTER TABLE child ADD FOREIGN KEY (parent) REFERENCES parent(code);
-///   ERROR 23503: Key (parent)=(old) is not present in table "parent"
-/// ```
-///
-/// The synthetic row had no attnum to be built from, the probe counted
-/// nothing, and the delete went through. So the question is asked from the
-/// plan: every stored row of the
-/// child holds the default in the new column and its stored cell in every
-/// other column of the key, and the count is of the rows whose tuple, spelled
-/// that way, is the deleted row's. `DEFAULT NULL`, or no default on a built-in
-/// type, is a NULL in the tuple and references nothing (`MATCH SIMPLE`,
-/// DECISIONS 334) — the engine says so, `p.code = (NULL)` being UNKNOWN, and no branch here repeats
-/// it. The rows this plan itself moves are the same exclusions and arrivals
-/// the catalog keys get, spelled statically because the key's columns are
-/// known here (DECISIONS 336).
-///
-/// **And the referenced side is backfilled the same way.** A key into a column
-/// the plan adds to the *parent* names, in the deleted row, the value that
-/// column is added with — the same value every other parent row now holds.
-/// So a child matching it references the deleted row and every survivor
-/// alike, and the engine accepts the delete as long as one survivor holds the
-/// tuple — **measured**: with one parent row left the key is added, with none
-/// it fails with 23503. The count therefore subtracts the rows a parent row
-/// this plan does not delete still satisfies (DECISIONS 337). The unique key
-/// the planned foreign key needs on that column is the plan's problem, not
-/// the probe's: an `ADD UNIQUE` that fails on two survivors fails loudly.
-///
-/// The refusal beside it is DECISIONS 124's: a default the probe cannot
-/// evaluate, backfilled into every stored row on either side or written by
-/// one of the plan's rows to a column of the key, may be the deleted row's
-/// key, and nothing can say so before it runs. Counted as rows — the ones the
-/// default reaches — for the reason `unprobeable_probe` gives.
-///
-/// `ONLY` by `relkind`, as the count over catalog keys does: the key is not
-/// inherited, and a partitioned child is scanned whole (DECISIONS 334).
-fn planned_key_probes(
-    table: &TableName,
-    key: &RowKey,
-    stored: &ColumnRef,
-    names: &AsStored,
-    keys: &[Added],
-) -> Result<Vec<Probe>, DialectError> {
-    let parent = qualified(&stored.table)?;
-    let parent_key = quote(stored.name.raw())?;
-    let parent_row = format!(
-        "SELECT 1 FROM {parent} AS p WHERE p.{parent_key} = {}",
-        value_literal(key.as_str())
-    );
-    let is_null = |sql: &str| crate::rows::unwrapped(sql).eq_ignore_ascii_case("null");
-    let mut out = Vec::new();
-    for a in keys.iter().filter(|a| a.parent == *table) {
-        // A child this plan creates is named as the plan names it, and holds
-        // no stored rows: only its arrivals are counted (DECISIONS 343).
-        let created = names.view().created(&a.child);
-        let stored_child = if created {
-            a.child.clone()
-        } else {
-            match names.view().table(&a.child) {
-                Some(t) => t,
-                None => continue,
-            }
-        };
-        let child_sql = qualified(&stored_child)?;
-        // Share the projection with `rows_after` and the NOT NULL probe: no
-        // column DEFAULT can still run a domain's own DEFAULT (DEC-1523.1).
-        let backfill = |column: &ColumnRef| -> Option<Option<String>> {
-            names.columns_added.get(column).map(backfill_of)
-        };
-        // The key, column by column: the child's column in the plan's name,
-        // the parent side as SQL over an alias of the parent row, and the
-        // child side every stored row holds. `None` on either side is a
-        // backfill no probe can evaluate.
-        type Side = Box<dyn Fn(&str) -> Option<String>>;
-        // (child column, referenced column, parent side, child side)
-        let mut columns: Vec<(ColumnName, ColumnName, Side, Option<String>)> = Vec::new();
-        let mut unprobeable_backfill = Vec::new();
-        // The child columns of the key every stored row already holds, as
-        // SQL over `ch`: a NULL there is a tuple that references nothing,
-        // whatever backfill the other columns get (DECISIONS 348).
-        let mut stored_sides: Vec<String> = Vec::new();
-        // Per referenced column this plan compares as a stored column: the
-        // SQL that spells its collation clause from the catalog, and the mark
-        // that stands for it in a body the engine assembles (DECISIONS 353).
-        let mut clauses: Vec<String> = Vec::new();
-        let mut collated: BTreeMap<ColumnName, usize> = BTreeMap::new();
-        // Rows `raise_guard` names as ones this key's own columns cannot
-        // safely compare through their `CAST` — excluded, not blanked to
-        // `NULL`, because a `NULL` already means something else here
-        // (DECISIONS 449, `converted`'s own doc comment). One list per
-        // alias: the child's own stored row (`ch`), the specific parent row
-        // this key's probe asks about by primary key (`p`), and every
-        // surviving parent row a comparison might match against (`q`).
-        let mut child_guards: Vec<String> = Vec::new();
-        let mut parent_guards_p: Vec<String> = Vec::new();
-        let mut parent_guards_q: Vec<String> = Vec::new();
-        for (c, r) in a.columns.iter().zip(&a.referenced) {
-            let Some(stored_r) = names.column(&a.parent.column(r)) else {
-                continue;
-            };
-            let stored_c = if created {
-                a.child.column(c)
-            } else {
-                match names.column(&a.child.column(c)) {
-                    Some(r) => r,
-                    None => continue,
-                }
-            };
-            let parent_side: Side = match backfill(&a.parent.column(r)) {
-                Some(held) => {
-                    if held.is_none() {
-                        unprobeable_backfill.push(described_backfill(
-                            r.raw(),
-                            &a.parent,
-                            names.columns_added.get(&a.parent.column(r)),
-                        ));
-                    }
-                    Box::new(move |_alias: &str| held.clone())
-                }
-                None => {
-                    // Spelled once per alias the tuple uses, so that the
-                    // closure owns what it needs.
-                    let column = a.parent.column(r);
-                    let quoted = quote(stored_r.name.raw())?;
-                    let (p_raw, q_raw) = (format!("p.{quoted}"), format!("q.{quoted}"));
-                    // A narrowing here builds a `CAST`, and the row it would
-                    // raise on is excluded below rather than compared, on
-                    // whichever alias the row belongs to (DECISIONS 449).
-                    //
-                    // That exclusion is a conjunct of the same `WHERE` clause
-                    // as the `CAST` beside it, and a conjunct is not a
-                    // barrier: the engine orders the quals of one clause by
-                    // cost, so the cheaper `CAST` can be evaluated first and
-                    // raise on a row the guard was there to keep it away from.
-                    // **Measured on 18.6**, with the guard written first and
-                    // made the costlier of the two: `Filter: (((c)::integer =
-                    // 7) AND (NOT pricey(c)))` — reordered — and the query
-                    // raised `integer out of range`. So the `CAST` is reached
-                    // only through a `CASE` whose condition is the guard,
-                    // which is the documented way to force the order, and the
-                    // same query then answers rather than raising. The row
-                    // exclusion stays a separate term: a guarded row must be
-                    // *absent* from the comparison, not merely compare as
-                    // NULL, which is a value that already means something else
-                    // here (DECISIONS 516).
-                    let (guard_p, guard_q) = (
-                        names.raise_guard(&column, &p_raw),
-                        names.raise_guard(&column, &q_raw),
-                    );
-                    let barrier = |guard: Option<&String>, cast: String| match guard {
-                        Some(g) => format!("CASE WHEN NOT ({g}) THEN {cast} END"),
-                        None => cast,
-                    };
-                    let (p, q) = (
-                        barrier(guard_p.as_ref(), names.converted(&column, p_raw.clone())),
-                        barrier(guard_q.as_ref(), names.converted(&column, q_raw.clone())),
-                    );
-                    if let Some(g) = guard_p {
-                        parent_guards_p.push(g);
-                    }
-                    if let Some(g) = guard_q {
-                        parent_guards_q.push(g);
-                    }
-                    // A column this plan retypes carries its collation into
-                    // the new type only where that type has one.
-                    let still_collatable = match names.retyped.get(&column) {
-                        Some(to) => format!(
-                            " AND (SELECT t.typcollation <> 0 FROM pg_catalog.pg_type t \
-                             WHERE t.oid = pg_catalog.to_regtype({}))",
-                            value_literal(
-                                &crate::types::normalize(to)
-                                    .unwrap_or_else(|_| to.clone())
-                                    .raw()
-                                    .to_string()
-                            )
-                        ),
-                        None => String::new(),
-                    };
-                    collated.insert(r.clone(), clauses.len());
-                    clauses.push(collation_clause(
-                        &value_literal(&parent),
-                        &value_literal(stored_r.name.raw()),
-                        &still_collatable,
-                    ));
-                    Box::new(move |alias: &str| {
-                        Some(if alias == "q" { q.clone() } else { p.clone() })
-                    })
-                }
-            };
-            let held = match backfill(&a.child.column(c)) {
-                Some(held) => {
-                    if held.is_none() {
-                        unprobeable_backfill.push(described_backfill(
-                            c.raw(),
-                            &a.child,
-                            names.columns_added.get(&a.child.column(c)),
-                        ));
-                    }
-                    held
-                }
-                None => {
-                    // Same rule, on the child side of the key.
-                    let raw = format!("ch.{}", quote(stored_c.name.raw())?);
-                    let side = names.converted(&a.child.column(c), raw.clone());
-                    stored_sides.push(side.clone());
-                    if let Some(g) = names.raise_guard(&a.child.column(c), &raw) {
-                        child_guards.push(g);
-                    }
-                    Some(side)
-                }
-            };
-            columns.push((c.clone(), r.clone(), parent_side, held));
-        }
-        // A NULL on either side of any column: the tuple references nothing,
-        // whatever the other columns hold. Through `unwrapped`, because a
-        // declared `NULL::text` is a NULL too (DECISIONS 337).
-        let backfill_null = columns.iter().any(|(_, _, parent_side, held)| {
-            parent_side("p").as_deref().is_some_and(is_null) || held.as_deref().is_some_and(is_null)
-        });
-        // Per row this plan writes, whether its tuple *as written* holds a
-        // NULL: the cell it spells, or the backfill where it spells none.
-        // Not the table-wide answer above — a row may spell a value into a
-        // column whose backfill is NULL, and that row's tuple then holds
-        // none, whatever every stored row holds (DECISIONS 347).
-        let parent_null = columns
-            .iter()
-            .any(|(_, _, parent_side, _)| parent_side("p").as_deref().is_some_and(is_null));
-        let parent_unprobeable = columns
-            .iter()
-            .any(|(_, _, parent_side, _)| parent_side("p").is_none());
-        let tuple_null = |sides: &dyn Fn(&str) -> Option<Option<String>>| -> bool {
-            parent_null
-                || columns.iter().any(|(c, _, _, held)| match sides(c.raw()) {
-                    Some(Some(sql)) => is_null(&sql),
-                    Some(None) => false,
-                    None => held.as_deref().is_some_and(is_null),
-                })
-        };
-        // The parent rows this plan itself writes before the delete, as the
-        // survivor check has to see them (DECISIONS 338): per referenced
-        // column, the rows an update sets it in and what it is set to, and
-        // per inserted row what it holds in every referenced column.
-        let parent_moved = names.moved.get(table);
-        let parent_updates: BTreeMap<&ColumnName, Vec<(String, Option<String>)>> = parent_moved
-            .map(|m| {
-                let mut out: BTreeMap<&ColumnName, Vec<(String, Option<String>)>> = BTreeMap::new();
-                for (row_key, set) in &m.updated {
-                    for (column, after) in set {
-                        if a.referenced.contains(column) {
-                            out.entry(column)
-                                .or_default()
-                                .push((value_literal(row_key.as_str()), after.clone()));
-                        }
-                    }
-                }
-                out
-            })
-            .unwrap_or_default();
-        // ` AND <parent side> = <child side>` for each column of the key, a
-        // NULL where a side is not one the probe can compare — which decides
-        // the tuple only when no other column already does. Under the alias
-        // of a surviving parent row, the value an update of this plan leaves
-        // in it; the deleted row's own updates do not outlive it.
-        let tuple = |alias: &str, sides: &dyn Fn(&str) -> Option<String>| -> String {
-            columns
-                .iter()
-                .map(|(c, r, parent_side, held)| {
-                    let stored = parent_side(alias).unwrap_or_else(|| "NULL".to_owned());
-                    let parent_value = match parent_updates.get(r) {
-                        Some(rows) if alias == "q" => {
-                            let whens: Vec<String> = rows
-                                .iter()
-                                .map(|(row, after)| {
-                                    format!(
-                                        "WHEN {row} THEN {}",
-                                        after.clone().map_or_else(
-                                            || "NULL".to_owned(),
-                                            |sql| names.typed(&a.parent.column(r), sql)
-                                        )
-                                    )
-                                })
-                                .collect();
-                            format!(
-                                "CASE {alias}.{parent_key} {} ELSE {stored} END",
-                                whens.join(" ")
-                            )
-                        }
-                        _ => stored,
-                    };
-                    let spelled = sides(c.raw()).map(|sql| names.typed(&a.child.column(c), sql));
-                    // Two stored columns, and the engine's own check compares
-                    // them under the referenced one's collation, which the
-                    // mark stands for (DECISIONS 353). A literal takes the
-                    // column's collation on its own.
-                    let mark = match (&spelled, held, collated.get(r)) {
-                        (None, Some(h), Some(i)) if stored_sides.iter().any(|s| s == h) => {
-                            format!("{COLLATION_MARK}{i}{COLLATION_MARK}")
-                        }
-                        _ => String::new(),
-                    };
-                    format!(
-                        " AND {parent_value}{mark} = {}",
-                        spelled
-                            .or_else(|| held.clone())
-                            .unwrap_or_else(|| "NULL".to_owned())
-                    )
-                })
-                .collect()
-        };
-        // Where the referenced side is backfilled, every parent row holds the
-        // same value there; where it is retyped, two parent rows may hold
-        // one converted value. Either way a child that matches the deleted
-        // row may match a parent row this plan leaves in place: it is
-        // referencing that one, and the engine takes the delete. The
-        // survivors are the stored rows the plan does not delete, as its
-        // updates leave them, and the rows it inserts on the parent
-        // (DECISIONS 337, 338, 341).
-        let survivors = {
-            let deleted: Vec<String> = parent_moved
-                .map(|m| {
-                    m.deleted
-                        .iter()
-                        .map(|k| value_literal(k.as_str()))
-                        .collect()
-                })
-                .unwrap_or_default();
-            let gone = if deleted.is_empty() {
-                String::new()
-            } else {
-                format!(" AND q.{parent_key} NOT IN ({})", deleted.join(", "))
-            };
-            // An inserted parent row is a constant tuple: what the insert
-            // spells or leaves to a known default, the backfill in a
-            // planned column, and nothing the probe can ask about
-            // anywhere else — such a row is not a survivor it can see.
-            let mut inserted = Vec::new();
-            for set in parent_moved
-                .map(|m| m.inserted.values())
-                .into_iter()
-                .flatten()
-            {
-                let mut all = Vec::new();
-                for (_, r, parent_side, _) in &columns {
-                    let value = match set.get(r) {
-                        Some(sql) => Some(names.typed(&a.parent.column(r), sql.clone())),
-                        None if names.columns_added.contains_key(&a.parent.column(r)) => {
-                            parent_side("q")
-                        }
-                        None => None,
-                    };
-                    all.push(value);
-                }
-                if all.iter().all(Option::is_some) {
-                    inserted.push(all.into_iter().flatten().collect::<Vec<_>>());
-                }
-            }
-            (gone, inserted)
-        };
-        // A parent row this key's own columns cannot cast is excluded from
-        // matching as this row (`p`) or as any surviving row (`q`) — not
-        // blanked to `NULL`: a parent row that silently stopped matching
-        // every child would over-count every child that pointed at it
-        // (DECISIONS 449), and it is caught instead by that column's own
-        // `AlterColumnType` conversion probe, over the whole parent table,
-        // whether or not this specific row is the one a delete targets — the
-        // `ALTER` this key's probe is asked about runs before the delete,
-        // so every stored row still has to survive that earlier conversion.
-        let excluded_p: String = parent_guards_p
-            .iter()
-            .map(|g| format!(" AND NOT ({g})"))
-            .collect();
-        let excluded_q: String = parent_guards_q
-            .iter()
-            .map(|g| format!(" AND NOT ({g})"))
-            .collect();
-        let references = |sides: &dyn Fn(&str) -> Option<String>| {
-            let survivor = {
-                let (gone, inserted) = &survivors;
-                {
-                    let mut terms = vec![format!(
-                        "EXISTS (SELECT 1 FROM {parent} AS q WHERE true{gone}{excluded_q}{})",
-                        tuple("q", sides)
-                    )];
-                    for row in inserted {
-                        let matched: Vec<String> = columns
-                            .iter()
-                            .zip(row)
-                            .map(|((c, r, _, held), value)| {
-                                // The inserted value is a literal, and so may
-                                // be the child's side: two literals compare
-                                // under the database's collation, not the
-                                // referenced column's, which under a
-                                // case-insensitive one calls `a` and `A`
-                                // two values the engine's own check calls
-                                // one. The mark stands for the referenced
-                                // column's collation here as between two
-                                // stored columns (DECISIONS 353, 366).
-                                let mark = collated
-                                    .get(r)
-                                    .map(|i| format!("{COLLATION_MARK}{i}{COLLATION_MARK}"))
-                                    .unwrap_or_default();
-                                format!(
-                                    "{value}{mark} = {}",
-                                    sides(c.raw())
-                                        .map(|sql| names.typed(&a.child.column(c), sql))
-                                        .or_else(|| held.clone())
-                                        .unwrap_or_else(|| "NULL".to_owned())
-                                )
-                            })
-                            .collect();
-                        terms.push(format!("({})", matched.join(" AND ")));
-                    }
-                    format!(" AND NOT ({})", terms.join(" OR "))
-                }
-            };
-            format!(
-                "(EXISTS ({parent_row}{excluded_p}{}){survivor})",
-                tuple("p", sides)
-            )
-        };
-        // The row this key's own columns cannot cast, on the child's own
-        // side, is excluded from the *stored* match only — the count this
-        // plan's own writes (`references` used with a `sides` override) is
-        // a different question, about a value the plan spells, not one a
-        // row already holds, so it is untouched here.
-        let excluded_ch: String = child_guards
-            .iter()
-            .map(|g| format!(" AND NOT ({g})"))
-            .collect();
-        let as_backfilled = format!("({}){excluded_ch}", references(&|_| None));
-        // The count over the stored rows, `ONLY` unless partitioned, assembled
-        // by the engine because `relkind` is the engine's to say — and, where
-        // a body carries a collation mark, because the collation is too.
-        // The text of `body` as the engine will concatenate it: its literal
-        // pieces, and in place of each mark the clause that reads the
-        // collation from the catalog.
-        let spliced = |body: &str| -> Vec<String> { pieces_of(body, &clauses) };
-        // One integer term of the count, assembled by the engine where it
-        // carries a mark — a row this plan inserts, compared with a parent
-        // row it inserts under the referenced column's collation (DECISIONS
-        // 366) — and as it is where it does not, so that a probe with no
-        // collation to ask about stays readable.
-        let evaluated = |term: &str| -> String { assembled_count(term, &clauses) };
-        let stored_rows = |body: &str| stored_count(&child_sql, spliced(body));
-
-        let moved = names.moved.get(&a.child);
-        let key_sql = match moved {
-            Some(m) => Some(format!(
-                "ch.{}",
-                quote(
-                    names
-                        .column(&a.child.column(&m.key_column))
-                        .map(|r| r.name)
-                        .unwrap_or_else(|| m.key_column.clone())
-                        .raw()
-                )?
-            )),
-            None => None,
-        };
-        // Rows this plan deletes from the child are gone whatever they hold.
-        let mut surviving = String::new();
-        let mut narrowing = String::new();
-        let mut arrivals = String::new();
-        let mut refused: BTreeMap<String, BTreeSet<String>> = BTreeMap::new();
-        let mut arriving: BTreeSet<String> = BTreeSet::new();
-        // Stored rows this plan rewrites in a column of the key are counted
-        // as written — refused, arriving, or narrowed — never as stored.
-        let mut rewritten = String::new();
-        if let (Some(m), Some(key_sql)) = (moved, &key_sql) {
-            if !m.deleted.is_empty() {
-                let list: Vec<String> = m
-                    .deleted
-                    .iter()
-                    .map(|k| value_literal(k.as_str()))
-                    .collect();
-                surviving = format!(" AND {key_sql} NOT IN ({})", list.join(", "));
-            }
-            let in_key = |column: &ColumnName| a.columns.iter().any(|c| c == column);
-            let rewriting: Vec<String> = m
-                .updated
-                .iter()
-                .filter(|(_, set)| set.keys().any(&in_key))
-                .map(|(k, _)| value_literal(k.as_str()))
-                .collect();
-            if !rewriting.is_empty() {
-                rewritten = format!(" AND {key_sql} NOT IN ({})", rewriting.join(", "));
-            }
-            for (row_key, set) in &m.updated {
-                if !set.keys().any(&in_key) {
-                    continue;
-                }
-                let row = value_literal(row_key.as_str());
-                let after = references(&|c| set.get(c).cloned().flatten());
-                // The cell the update writes; else a NULL it leaves the row
-                // holding (DECISIONS 349); else the column's backfill.
-                let held_null = m.held_null.get(row_key);
-                let written_null = tuple_null(&|c| {
-                    set.get(c).cloned().or_else(|| {
-                        held_null
-                            .is_some_and(|h| h.contains(c))
-                            .then(|| Some("NULL".to_owned()))
-                    })
-                });
-                let uncomparable: Vec<&ColumnName> = set
-                    .iter()
-                    .filter(|(c, sql)| in_key(c) && sql.is_none())
-                    .map(|(c, _)| c)
-                    .collect();
-                if !uncomparable.is_empty() && !written_null {
-                    // Counted as it stands, and refused: the row's tuple after
-                    // the update is one no probe can compare.
-                    for c in uncomparable {
-                        refused
-                            .entry(c.shown().to_string())
-                            .or_default()
-                            .insert(row_key.to_string());
-                    }
-                    continue;
-                }
-                // Its tuple after the update, against a parent backfill the
-                // probe cannot evaluate, may be the deleted row's.
-                if parent_unprobeable && !written_null {
-                    arriving.insert(row_key.to_string());
-                    continue;
-                }
-                narrowing.push_str(&format!(" AND NOT ({key_sql} = {row} AND NOT {after})"));
-                arrivals.push_str(&format!(
-                    " + {}",
-                    stored_rows(&format!(
-                        "{key_sql} = {row} AND NOT {as_backfilled} AND {after}"
-                    ))
-                ));
-            }
-            for (row_key, set) in &m.inserted {
-                // A stored column the insert leaves alone is not one the probe
-                // can ask about (DECISIONS 117); a planned one holds its
-                // default.
-                let written_null = tuple_null(&|c| set.get(c).cloned().map(Some));
-                // A column of the key the insert neither spells nor leaves
-                // to a default the plan carries — every other column is in
-                // the insert's `types` — is one the engine assigns, an
-                // identity, and its value may be the deleted row's key
-                // (DECISIONS 343).
-                let assigned: Vec<&ColumnName> = columns
-                    .iter()
-                    .map(|(c, _, _, _)| c)
-                    .filter(|c| {
-                        !set.contains_key(*c)
-                            && !names.columns_added.contains_key(&a.child.column(*c))
-                            && !m
-                                .unprobeable
-                                .get(*c)
-                                .is_some_and(|rows| rows.contains(row_key))
-                    })
-                    .collect();
-                if !assigned.is_empty() && !written_null {
-                    for c in assigned {
-                        refused
-                            .entry(format!("{c} (left to the engine to assign)", c = c.shown(),))
-                            .or_default()
-                            .insert(row_key.to_string());
-                    }
-                    continue;
-                }
-                let left_unprobeable: Vec<&ColumnName> = m
-                    .unprobeable
-                    .iter()
-                    .filter(|(c, rows)| in_key(c) && rows.contains(row_key))
-                    .map(|(c, _)| c)
-                    .collect();
-                if !left_unprobeable.is_empty() && !written_null {
-                    for c in left_unprobeable {
-                        refused
-                            .entry(c.shown().to_string())
-                            .or_default()
-                            .insert(row_key.to_string());
-                    }
-                    continue;
-                }
-                // A row arriving against a parent backfill the probe cannot
-                // evaluate may be arriving on the deleted row: refused with
-                // the stored rows that backfill reaches, unless its own
-                // tuple holds a NULL (DECISIONS 345, 347).
-                if parent_unprobeable && !written_null {
-                    arriving.insert(row_key.to_string());
-                    continue;
-                }
-                arrivals.push_str(&format!(
-                    " + {}",
-                    evaluated(&format!(
-                        "(CASE WHEN {} THEN 1 ELSE 0 END)",
-                        references(&|c| set.get(c).cloned())
-                    ))
-                ));
-            }
-        }
-        // Named only where a guard actually excludes something — DECISIONS
-        // 449: this count now excludes rows whose own retyped column cannot
-        // be cast, and a reader comparing two runs of this same probe needs
-        // to know the number can move for a reason this description states
-        // rather than one it silently omits (issue #253's own "say so in
-        // the description" requirement, unsatisfiable while a whole-key
-        // skip existed and satisfiable now that it does not).
-        let guard_note = if child_guards.is_empty()
-            && parent_guards_p.is_empty()
-            && parent_guards_q.is_empty()
-        {
-            String::new()
-        } else {
-            // Deliberately not the phrase the conversion probe's own
-            // description uses ("cannot become") — a caller matching
-            // probes by a description substring, as this crate's own
-            // tests do, must still find exactly one probe per fact.
-            "; excludes a row this narrowing's own conversion would \
-                 refuse -- the `AlterColumnType` change's conversion probe \
-                 counts and names that row instead"
-                .to_owned()
-        };
-        out.push(Probe::new(
-            format!(
-                "rows of {} that reference {table} row `{key}` through the foreign key this plan \
-                 adds on a column it also adds, whose default is what every stored row will hold \
-                 there; the key cannot be added once the row is gone{guard_note}",
-                a.child.shown(),
-                table = table.shown(),
-                key = pbps_model::escape::Escaped(key.as_str()),
-            ),
-            format!(
-                "SELECT {} AS n;",
-                saturated_count(&format!(
-                    "{}{arrivals}",
-                    if created {
-                        "0".to_owned()
-                    } else {
-                        stored_rows(&format!("{as_backfilled}{surviving}{narrowing}"))
-                    }
-                ))
-            ),
-        ));
-        // A backfill no probe can evaluate reaches every stored row the plan
-        // does not delete or rewrite — unless another column of the key
-        // backfills NULL, or the row itself holds a NULL in a stored column
-        // of the key: that tuple references nothing however the backfill
-        // evaluates (DECISIONS 348).
-        let mut terms = Vec::new();
-        if !unprobeable_backfill.is_empty() && !backfill_null {
-            let holding: String = stored_sides
-                .iter()
-                .map(|side| format!(" AND ({side}) IS NOT NULL"))
-                .collect();
-            terms.push(if created {
-                "0::int".to_owned()
-            } else {
-                stored_rows(&format!("true{surviving}{rewritten}{holding}"))
-            });
-        }
-        if !arriving.is_empty() {
-            terms.push(format!("{}::int", arriving.len()));
-        }
-        if !refused.is_empty() {
-            let n = refused.values().flatten().collect::<BTreeSet<_>>().len();
-            terms.push(format!("{n}::int"));
-        }
-        if terms.is_empty() {
-            continue;
-        }
-        let mut described: Vec<String> = unprobeable_backfill
-            .iter()
-            .filter(|_| !backfill_null)
-            .cloned()
-            .collect();
-        for (column, rows) in &refused {
-            let listed: Vec<String> = rows
-                .iter()
-                .map(|r| format!("`{r}`", r = pbps_model::escape::Escaped(&r.to_string()),))
-                .collect();
-            described.push(format!(
-                "{column} (row{} {})",
-                if listed.len() == 1 { "" } else { "s" },
-                listed.join(", ")
-            ));
-        }
-        if !arriving.is_empty() {
-            let listed: Vec<String> = arriving
-                .iter()
-                .map(|r| format!("`{r}`", r = pbps_model::escape::Escaped(&r.to_string()),))
-                .collect();
-            described.push(format!(
-                "row{} {} of {} written against that backfill",
-                if listed.len() == 1 { "" } else { "s" },
-                listed.join(", "),
-                a.child.shown()
-            ));
-        }
-        out.push(Probe::new(
-            format!(
-                "column(s) of the foreign key this plan adds from {} into {table} that hold a \
-                 default the probe cannot evaluate, which may be row `{key}` being deleted: {}; \
-                 spell the value",
-                a.child.shown(),
-                described.join(", "),
-                table = table.shown(),
-                key = pbps_model::escape::Escaped(key.as_str()),
-            ),
-            format!("SELECT {} AS n;", saturated_count(&terms.join(" + "))),
-        ));
-    }
-    // A mark stands for a collation only inside a body the engine assembles;
-    // as text in a statement it is a syntax error the runner would read as
-    // unchecked (DECISIONS 353).
-    if let Some(p) = out.iter().find(|p| p.sql.contains(COLLATION_MARK)) {
-        return Err(DialectError::Invalid {
-            dialect: crate::types::DIALECT,
-            message: format!(
-                "a collation mark reached a probe as text -- a comparison of two stored columns \
-                 outside the engine-assembled count: {}",
-                p.description
-            ),
-        });
-    }
-    Ok(out)
-}
-
-/// How a backfill no probe can evaluate is named in the refusal: the value
-/// the identity sequence hands every stored row, or the default expression.
-fn described_backfill(column: &str, table: &TableName, added: Option<&AddedColumn>) -> String {
-    if added.is_some_and(|a| a.serial) {
-        format!(
-            "{column} of {table} (its `serial` sequence, assigned to every stored row)",
-            table = table.shown(),
-            column = pbps_model::escape::Escaped(column),
-        )
-    } else if added.is_some_and(|a| a.identity) {
-        format!(
-            "{column} of {table} (its identity, assigned to every stored row)",
-            table = table.shown(),
-            column = pbps_model::escape::Escaped(column),
-        )
-    } else {
-        format!(
-            "{column} of {table} (its default, backfilled into every stored row)",
-            table = table.shown(),
-            column = pbps_model::escape::Escaped(column),
-        )
-    }
 }
 
 /// Which rows the statement a probe is built for will meet.
@@ -3035,8 +2097,7 @@ fn rows_after(
 /// What every stored row of a table holds in a column this plan adds, once the
 /// `ADD COLUMN` has run: `None` for a backfill no probe can evaluate.
 ///
-/// The same three answers [`planned_key_probes`] reads, spelled once: an
-/// identity hands every stored row a value from a sequence, an expression
+/// Three answers: an identity hands every stored row a value from a sequence, an expression
 /// default has no value until it runs, and a literal is compared through the
 /// column's declared type — two spellings of one `date` are one value to the
 /// engine and two strings to a comparison of unknown literals (DECISIONS 339).
@@ -3705,47 +2766,6 @@ pub(crate) fn probes(
                 }
             }
         }
-        if let Change::Constraint(ConstraintChange::AddForeignKey {
-            table,
-            name,
-            constraint,
-        }) = &p.change
-        {
-            // Validation belongs to this key's statement. A preceding delete
-            // cannot see the future key, while its earlier row/column changes
-            // must still inform the key's backfill and survivor checks.
-            let added = Added::of(table, name, constraint);
-            let keys = std::slice::from_ref(&added);
-            for (_, event) in facts.before(step).events() {
-                let Event::DeleteRow {
-                    table,
-                    key_column,
-                    key,
-                    ..
-                } = event
-                else {
-                    continue;
-                };
-                if *table != added.parent {
-                    continue;
-                }
-                let Some(stored) = names.column(&table.column(key_column)) else {
-                    continue;
-                };
-                match hidden_children_probe(table, key, &stored, &names, keys) {
-                    Ok(probe) => out.push(probe),
-                    Err(error) => {
-                        unchecked.push(Unchecked::for_change(&p.change, error.to_string()))
-                    }
-                }
-                match planned_key_probes(table, key, &stored, &names, keys) {
-                    Ok(probes) => out.extend(probes),
-                    Err(error) => {
-                        unchecked.push(Unchecked::for_change(&p.change, error.to_string()))
-                    }
-                }
-            }
-        }
         if let Change::Row(RowChange::DeleteRow {
             table,
             key_column,
@@ -3785,12 +2805,8 @@ pub(crate) fn probes(
             }
             // Then whether that count could be complete at all, before the
             // refusals about what the plan itself writes.
-            match hidden_children_probe(table, key, &stored, &names, &names.added) {
+            match hidden_children_probe(table, key, &stored, &names) {
                 Ok(hidden) => out.push(hidden),
-                Err(error) => unchecked.push(Unchecked::for_change(&p.change, error.to_string())),
-            }
-            match planned_key_probes(table, key, &stored, &names, &names.added) {
-                Ok(planned) => out.extend(planned),
                 Err(error) => unchecked.push(Unchecked::for_change(&p.change, error.to_string())),
             }
             for (child, moved) in &names.moved {
@@ -7532,11 +6548,10 @@ mod tests {
     }
 
     #[test]
-    fn a_key_this_plan_adds_on_a_column_it_adds_gets_its_own_probes() {
+    fn a_key_this_plan_adds_on_a_column_it_adds_is_not_read_by_the_delete_probes() {
         let child: TableName = "app.child".parse().expect("a table name");
         let parent: TableName = "app.status".parse().expect("a table name");
-        let mut column = pbps_model::Column::new("text".parse().expect("a type"));
-        column.value_source = pbps_model::ValueSource::Default("'old'".to_owned());
+        let column = pbps_model::Column::new("text".parse().expect("a type"));
         let key = pbps_model::ForeignKey {
             columns: vec!["status".into()],
             references_table: parent.clone(),
@@ -7560,11 +6575,12 @@ mod tests {
                 deleting("app.status", "old"),
             ])
         };
-        let asked = probes(&plan(column.clone()));
-        // Five: the orphan count and collation compatibility, then the three
-        // the delete asks — the count, whether it could be complete, and the
-        // key this plan adds over a column it also adds.
-        assert_eq!(asked.len(), 5, "{asked:#?}");
+        let asked = probes(&plan(column));
+        // Four: the orphan count and collation compatibility, then the two
+        // the delete asks — the count and whether it could be complete. The
+        // key this plan adds is `plan`'s to refuse beside a delete
+        // (DEC-3439.1), and no probe here asks about it.
+        assert_eq!(asked.len(), 4, "{asked:#?}");
         assert!(
             asked[0]
                 .description
@@ -7572,383 +6588,23 @@ mod tests {
             "{asked:#?}"
         );
         assert!(asked[1].description.contains("incompatible collations"));
-        let asked = asked[2..].to_vec();
-        // Every probe answers in the runner's width, and a count past it
-        // is the width's maximum rather than an out-of-range error the
-        // runner would read as unchecked (DECISIONS 342, 343).
-        for p in &asked {
-            assert!(
-                p.sql.contains("2147483647)::int AS n;") || p.sql.contains("2147483647)::int"),
-                "{}",
-                p.sql
-            );
-        }
-        // And every read of the catalog's keys asks whether the delete
-        // action will run in this session (DECISIONS 344).
-        for p in asked.iter().take(2) {
+        for p in &asked[2..] {
+            // Every probe answers in the runner's width, and a count past it
+            // is the width's maximum rather than an out-of-range error the
+            // runner would read as unchecked (DECISIONS 342, 343).
+            assert!(p.sql.contains("2147483647)::int"), "{}", p.sql);
+            // And every read of the catalog's keys asks whether the delete
+            // action will run in this session (DECISIONS 344).
             assert!(p.sql.contains("t.tgconstraint = con.oid"), "{}", p.sql);
+            assert!(!p.sql.contains("app\".\"child"), "{}", p.sql);
         }
-        assert!(
-            asked[1].sql.contains("to_regclass(E'\"app\".\"child\"')"),
-            "the hidden-children refusal names the child: {}",
-            asked[1].sql
-        );
-        let planned = &asked[2];
-        assert!(
-            planned.description.contains("on a column it also adds"),
-            "{planned:#?}"
-        );
-        assert!(
-            planned
-                .sql
-                .contains("AND p.\"code\" = CAST((''old'') AS text))"),
-            "the backfilled default is the child side: {}",
-            planned.sql
-        );
-        assert!(
-            planned
-                .sql
-                .contains("CASE WHEN cl.relkind = 'p' THEN '' ELSE 'ONLY ' END"),
-            "{}",
-            planned.sql
-        );
-        // A default no probe can evaluate is refused, counted as the rows it
-        // reaches.
-        column.value_source = pbps_model::ValueSource::Default("lower('OLD')".to_owned());
-        let asked = probes(&plan(column.clone()));
-        assert_eq!(asked.len(), 5, "{asked:#?}");
-        assert!(
-            asked[4].description.contains("cannot evaluate")
-                && asked[4]
-                    .description
-                    .contains("status of app.child (its default, backfilled"),
-            "{asked:#?}"
-        );
-        // And with no default every stored row holds NULL there, which the
-        // engine is left to say references nothing: the count is still asked,
-        // the refusal is not.
-        column.value_source = pbps_model::ValueSource::None;
-        let asked = probes(&plan(column));
-        assert_eq!(asked.len(), 5, "{asked:#?}");
-        assert!(
-            asked[4].sql.contains("AND p.\"code\" = NULL"),
-            "{}",
-            asked[4].sql
-        );
-        // The key's own orphan count is still asked, and every stored row
-        // holds NULL in the column it spans — a tuple that references nothing
-        // under MATCH SIMPLE, so the count excludes them rather than calling
-        // each one an orphan.
+        // Every stored row holds NULL in the column the key spans where the
+        // column is added with no default — a tuple that references nothing
+        // under MATCH SIMPLE, so the orphan count excludes them.
         assert!(
             asked[0].sql.contains("r.k0 IS NOT NULL"),
             "{}",
             asked[0].sql
-        );
-    }
-
-    /// DECISIONS 449's rule, applied at `AsStored::converted`/`raise_guard`'s
-    /// own site: a key this plan adds over a column it *narrows* still gets
-    /// its own probe — a whole-key skip loses the check for every table
-    /// whose rows happen to fit, not only the rare one that does not (issue
-    /// #253's finding, on review). What changes is what the probe counts:
-    /// `converted` still builds a plain `CAST`, and the probe's own `WHERE`
-    /// excludes, with an `AND NOT (...)`, any row `types::cannot_become`
-    /// names as one that `CAST` would raise on — never blanked to `NULL`,
-    /// which already means something else in this same query (`converted`'s
-    /// own doc comment). That excluded row is not silently dropped: it is
-    /// counted and named by the `AlterColumnType` change's own conversion
-    /// probe, which runs beside this one and is what DECISIONS 392's "no
-    /// probe needed here" premise actually relies on, true per row rather
-    /// than per column.
-    ///
-    /// The positive half matters as much: a key over a column this plan
-    /// *widens* still gets its own probe, carrying a plain `CAST` and no
-    /// exclusion — nothing here can raise, so there is nothing to exclude.
-    #[test]
-    fn a_key_this_plan_adds_on_a_column_it_narrows_gets_its_own_probe_with_a_guarded_cast() {
-        let child: TableName = "app.child".parse().expect("a table name");
-        let parent: TableName = "app.status".parse().expect("a table name");
-        let key = pbps_model::ForeignKey {
-            columns: vec!["status".into()],
-            references_table: parent.clone(),
-            references_columns: vec!["code".into()],
-            on_delete: pbps_model::ReferentialAction::NoAction,
-            on_update: pbps_model::ReferentialAction::NoAction,
-        };
-        let retype = |from: &str, to: &str| {
-            Change::Column(ColumnChange::AlterColumnType {
-                uid: pbps_model::Uid::generate(pbps_model::UidKind::Column),
-                column: child.column("status"),
-                from: from.parse().expect("a type"),
-                to: to.parse().expect("a type"),
-                from_nullable: true,
-                to_nullable: true,
-                through_external_partitions: false,
-                from_collation: None,
-                to_collation: None,
-                using: None,
-            })
-        };
-        let plan = |retype_change: Change| {
-            set(vec![
-                retype_change,
-                Change::Constraint(ConstraintChange::AddForeignKey {
-                    table: child.clone(),
-                    name: "child_status_fkey".into(),
-                    constraint: Box::new(key.clone()),
-                }),
-                deleting("app.status", "old"),
-            ])
-        };
-        // The unique tail of the description `planned_key_probes` gives the
-        // count over this key — present only where that count is built.
-        let has_its_own_probe = "the key cannot be added once the row is gone";
-
-        for (from, to, max) in [
-            ("bigint", "integer", 2147483647_i64),
-            ("bigint", "smallint", 32767),
-            ("integer", "smallint", 32767),
-        ] {
-            let narrowed = probes(&plan(retype(from, to)));
-            let min = -max - 1;
-            assert!(
-                narrowed
-                    .iter()
-                    .any(|p| p.description.contains("cannot become")
-                        && p.sql
-                            .contains(&format!("\"status\" > {max} OR \"status\" < {min}"))),
-                "{from} -> {to}: {narrowed:#?}"
-            );
-            assert!(
-                narrowed
-                    .iter()
-                    .any(|p| p.description.contains(has_its_own_probe)
-                        && p.sql.contains(&format!("CAST(ch.\"status\" AS {to})"))
-                        && p.sql.contains(&format!(
-                            "AND NOT (ch.\"status\" > {max} OR ch.\"status\" < {min})"
-                        ))
-                        && p.description.contains("excludes a row")),
-                "{from} -> {to}: {narrowed:#?}"
-            );
-        }
-
-        // `text` into `varchar(3)` is a narrowing (measured, DECISIONS 387):
-        // a value over three characters raises rather than truncating.
-        let narrowed = probes(&plan(retype("text", "varchar(3)")));
-        assert!(
-            narrowed
-                .iter()
-                .any(|p| p.description.contains("cannot become") && p.sql.contains("length(rtrim")),
-            "the ALTER's own conversion probe still runs and still counts \
-             the offending rows by name: {narrowed:#?}"
-        );
-        assert!(
-            narrowed
-                .iter()
-                .any(|p| p.description.contains(has_its_own_probe)),
-            "a narrowing key still gets its own probe — a whole-key skip \
-             would lose the check for every row that fits: {narrowed:#?}"
-        );
-        assert!(
-            narrowed
-                .iter()
-                .any(|p| p.description.contains(has_its_own_probe)
-                    && p.sql
-                        .contains("CAST(ch.\"status\" AS character varying(3))")
-                    && p.sql.contains("AND NOT (length(rtrim(")),
-            "the row a raising `CAST` would hit is excluded from this \
-             probe's own count — not attempted, not blanked to `NULL` — so \
-             this probe never raises on it: {narrowed:#?}"
-        );
-        // The description says so: a reader comparing two runs of this
-        // count needs to know it can move for a reason other than the data
-        // changing (issue #253's own "say so in the description" line).
-        assert!(
-            narrowed
-                .iter()
-                .any(|p| p.description.contains(has_its_own_probe)
-                    && p.description
-                        .contains("excludes a row this narrowing's own conversion would refuse")),
-            "a guarded probe names the exclusion in its own description: \
-             {narrowed:#?}"
-        );
-
-        // `varchar(3)` into `text` is the reverse and safe — nothing a
-        // `varchar(3)` can hold is too wide for `text`.
-        let widened = probes(&plan(retype("varchar(3)", "text")));
-        assert!(
-            widened
-                .iter()
-                .any(|p| p.description.contains(has_its_own_probe)
-                    && p.sql.contains("CAST(ch.\"status\" AS text)")),
-            "a widening still gets its own probe, carrying the CAST: \
-             {widened:#?}"
-        );
-        // And says nothing about an exclusion it does not make — nothing
-        // here can raise, so nothing is excluded.
-        assert!(
-            widened
-                .iter()
-                .any(|p| p.description.contains(has_its_own_probe))
-                && widened
-                    .iter()
-                    .all(|p| !p.description.contains("excludes a row")),
-            "an unguarded probe's description carries no exclusion note: \
-             {widened:#?}"
-        );
-    }
-
-    /// The guard on the **parent** side of the key is reached before the
-    /// `CAST` it protects, because it is the condition of the `CASE` the
-    /// `CAST` sits in — not merely a conjunct written beside it (issue #435).
-    ///
-    /// `AND NOT (<guard>)` and `CAST(p.<column> AS …)` are two quals of one
-    /// `WHERE` clause, and the engine orders those by cost. **Measured on
-    /// 18.6**, with the guard written first and made the costlier of the two,
-    /// the plan came back as `Filter: (((c)::integer = 7) AND (NOT
-    /// pricey(c)))` — reordered — and the query raised `integer out of
-    /// range`; through the `CASE` the same query answers. This repo has been
-    /// bitten by the same class before, where a cast was folded to planning
-    /// time ahead of its `pg_input_is_valid` guard and needed an `OFFSET 0`
-    /// fence (DECISIONS 324).
-    ///
-    /// The exclusion stays beside it: a guarded row must be absent from the
-    /// comparison, not merely compare as `NULL` (DECISIONS 449, 516).
-    #[test]
-    fn a_narrowed_parent_column_is_cast_only_inside_the_guard_that_protects_it() {
-        let child: TableName = "app.child".parse().expect("a table name");
-        let parent: TableName = "app.status".parse().expect("a table name");
-        let key = pbps_model::ForeignKey {
-            columns: vec!["status".into()],
-            references_table: parent.clone(),
-            references_columns: vec!["code".into()],
-            on_delete: pbps_model::ReferentialAction::NoAction,
-            on_update: pbps_model::ReferentialAction::NoAction,
-        };
-        let widening_key = key.clone();
-        // The referenced column narrows, which is the case the child-side
-        // test above does not reach: the guard then lands on `p` and `q`.
-        let narrowed = probes(&set(vec![
-            Change::Column(ColumnChange::AlterColumnType {
-                uid: pbps_model::Uid::generate(pbps_model::UidKind::Column),
-                column: parent.column("code"),
-                from: "bigint".parse().expect("a type"),
-                to: "integer".parse().expect("a type"),
-                from_nullable: true,
-                to_nullable: true,
-                through_external_partitions: false,
-                from_collation: None,
-                to_collation: None,
-                using: None,
-            }),
-            Change::Constraint(ConstraintChange::AddForeignKey {
-                table: child.clone(),
-                name: "child_status_fkey".into(),
-                constraint: Box::new(key),
-            }),
-            deleting("app.status", "old"),
-        ]));
-        let guard = |alias: &str| {
-            format!("{alias}.\"code\" > 2147483647 OR {alias}.\"code\" < -2147483648")
-        };
-        // This key's own count, and only it. The orphan probe beside it casts
-        // the same column in a subquery's target list behind an `OFFSET 0`
-        // fence, which is the other answer to the same hazard and the one
-        // DECISIONS 324 already records.
-        let own: Vec<&Probe> = narrowed
-            .iter()
-            .filter(|p| {
-                p.description
-                    .contains("the key cannot be added once the row is gone")
-            })
-            .collect();
-        assert!(!own.is_empty(), "{narrowed:#?}");
-        for alias in ["p", "q"] {
-            let cast = format!("CAST({alias}.\"code\" AS integer)");
-            assert!(
-                own.iter().any(|p| p
-                    .sql
-                    .contains(&format!("CASE WHEN NOT ({}) THEN {cast} END", guard(alias)))),
-                "{alias}: the cast is reached only through the guard: {own:#?}"
-            );
-            // And nowhere else. A second, unguarded spelling would be the
-            // whole defect wearing a barrier somewhere else in the query.
-            for probe in &own {
-                for (at, _) in probe.sql.match_indices(&cast) {
-                    assert!(
-                        probe.sql[..at].ends_with("THEN "),
-                        "{alias}: an unguarded cast at {at}: {}",
-                        probe.sql
-                    );
-                }
-            }
-            // The row exclusion is still its own term: excluded, not NULL.
-            assert!(
-                own.iter()
-                    .any(|p| p.sql.contains(&format!("AND NOT ({})", guard(alias)))),
-                "{alias}: the exclusion must remain: {own:#?}"
-            );
-        }
-        // The negative: a column this plan *widens* carries no guard, so it
-        // carries no `CASE` either — the barrier appears where the raise can.
-        //
-        // The key travels with it. Without an `AddForeignKey` there is no
-        // parent-side cast at all, and "no `CASE` anywhere" would then be
-        // true of a probe that was never built — a negative that holds
-        // whatever the barrier does.
-        let widened = probes(&set(vec![
-            Change::Column(ColumnChange::AlterColumnType {
-                uid: pbps_model::Uid::generate(pbps_model::UidKind::Column),
-                column: parent.column("code"),
-                from: "integer".parse().expect("a type"),
-                to: "bigint".parse().expect("a type"),
-                from_nullable: true,
-                to_nullable: true,
-                through_external_partitions: false,
-                from_collation: None,
-                to_collation: None,
-                using: None,
-            }),
-            Change::Constraint(ConstraintChange::AddForeignKey {
-                table: child.clone(),
-                name: "child_status_fkey".into(),
-                constraint: Box::new(widening_key),
-            }),
-            deleting("app.status", "old"),
-        ]));
-        let widened_own: Vec<&Probe> = widened
-            .iter()
-            .filter(|p| {
-                p.description
-                    .contains("the key cannot be added once the row is gone")
-            })
-            .collect();
-        assert!(
-            widened_own
-                .iter()
-                .any(|p| p.sql.contains("CAST(p.\"code\" AS bigint)")),
-            "the branch is reached: this probe does build a parent-side \
-             cast: {widened:#?}"
-        );
-        // And it carries no barrier: the mirror of the check above, so that
-        // a `CASE` with any condition at all would be caught here rather
-        // than only one spelled over this column.
-        for probe in &widened_own {
-            for (at, _) in probe.sql.match_indices("CAST(p.\"code\" AS bigint)") {
-                assert!(
-                    !probe.sql[..at].ends_with("THEN "),
-                    "a widening has nothing to guard against, at {at}: {}",
-                    probe.sql
-                );
-            }
-        }
-        // And the fenced neighbour is left as it was: this change is about
-        // the one shape that had no barrier at all.
-        assert!(
-            narrowed.iter().any(
-                |p| p.sql.contains("OFFSET 0") && p.sql.contains("CAST(p.\"code\" AS integer)")
-            ),
-            "the orphan probe keeps its own fence: {narrowed:#?}"
         );
     }
 
@@ -8088,8 +6744,8 @@ mod tests {
 
     /// Probe intermediates stay wide until the final clamp (#591). Run on
     /// both pinned majors through the real generated expressions: an
-    /// engine-assembled count above int4 (and above bigint), and a stored
-    /// count plus an arrival that together pass int4. Each must decode as
+    /// engine-assembled count above int4 (and above bigint), and a count
+    /// plus an arrival that together pass int4. Each must decode as
     /// the clamped i32 rather than fail with 22003, and ordinary and zero
     /// counts must come back unchanged.
     #[tokio::test]
@@ -8104,8 +6760,6 @@ mod tests {
                 &clauses,
             )
         };
-        let table = "pg_temp.pbps_591";
-        let stored = stored_count(table, vec![value_literal("ch.k > 0")]);
         let cases = [
             (saturated_count(&assembled("2147483648::bigint")), i32::MAX),
             (
@@ -8115,23 +6769,17 @@ mod tests {
             (saturated_count(&assembled("7::bigint")), 7),
             (saturated_count(&assembled("0::bigint")), 0),
             (
-                saturated_count(&format!("{stored} + {}::int", i32::MAX)),
+                saturated_count(&format!("{} + {}::int", assembled("2::bigint"), i32::MAX)),
                 i32::MAX,
             ),
-            (saturated_count(&format!("{stored} + 1::int")), 3),
             (
-                saturated_count(&format!("{stored} + {}", assembled("2147483647::bigint"))),
-                i32::MAX,
+                saturated_count(&format!("{} + 1::int", assembled("2::bigint"))),
+                3,
             ),
         ];
         for variable in ["PBPS_TEST_PG_DB", "PBPS_TEST_PG_OLD_DB"] {
             let server = std::env::var(variable).expect(variable);
             let mut conn = Conn::connect(Driver::Postgres, &server).await.unwrap();
-            conn.execute(&format!(
-                "CREATE TEMP TABLE pbps_591(k int); INSERT INTO {table} VALUES (0), (1), (2)"
-            ))
-            .await
-            .unwrap();
             for (expression, expected) in &cases {
                 let sql = format!("SELECT {expression} AS n");
                 let rows = conn
@@ -8144,12 +6792,6 @@ mod tests {
                     "{variable}: {sql}"
                 );
             }
-            let empty = stored_count(table, vec![value_literal("false")]);
-            let rows = conn
-                .query(&format!("SELECT {} AS n", saturated_count(&empty)))
-                .await
-                .unwrap();
-            assert_eq!(rows[0].try_get::<i32>("n").unwrap(), Some(0), "{variable}");
         }
     }
 }
