@@ -1983,6 +1983,28 @@ mod tests {
         }
     }
 
+    /// What the `on_apply_attempt` hook is given for a failure of the lock that
+    /// SQLite states a cause for: the sentence stays whole behind the note that
+    /// the engine's own words are not recorded (DECISIONS 455, DEC-3502.6).
+    #[test]
+    fn a_named_sqlite_refusal_keeps_its_sentence_behind_the_redaction_note() {
+        let named = pbps_db::sqlite::name_failure(
+            DbError::Driver {
+                diagnostic: None,
+                message: "attempt to write a readonly database".to_owned(),
+                code: Some("1544".to_owned()),
+            },
+            "`app.db`",
+        );
+        let sentence = named.to_string();
+        assert!(sentence.contains("(code 1544)"), "{sentence}");
+        let failed = anyhow::Error::new(LedgerError::Db(named));
+        assert_eq!(
+            ledger_safe_reason(&failed),
+            format!("the driver reported code 1544; its message is not recorded here: {sentence}")
+        );
+    }
+
     /// The shape `execute_statements` and `apply_staged_under_lock` build
     /// today: this tool's own `.context()` sentence naming the emitted
     /// statement (safe — it is the plan's own SQL, not server-echoed data) on

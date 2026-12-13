@@ -6740,12 +6740,14 @@ with exactly that message, or the connection did for a write-ahead database.
 The probe is removed, and nothing is predicted in its place. `name_failure`
 (`pbps-db`) names a cause only where SQLite's own source states one for the
 code: 1544, a journal that could not be made because its directory is not
-writable, and 1032, a database file no longer where it was opened. Every other
-error keeps the engine's words, under a frame that gives the code and the
-database path, plain `SQLITE_READONLY` (8) included: what made a database
-read-only, or raised an I/O error, is not told by it. It is applied where the
-first write and the first read happen: the lock (ledger creation, the lock's
-row, the commit) and the connection.
+writable, and 1032, a database file no longer where it was opened. Every error
+keeps the engine's words and code under pbps's frame, so a caller reads the code
+without parsing a message, and a redacted record (DECISIONS 455) opens with its
+note and keeps the frame whole. For every other code the frame gives the code
+and the database path, plain `SQLITE_READONLY` (8) included: what made a
+database read-only, or raised an I/O error, is not told by it. It is applied
+where the first write and the first read happen: the lock (ledger creation, the
+lock's row, the commit) and the connection.
 
 Measured on the bundled SQLite 3.54.1. In a write-protected directory: 1544 at
 the write under a rollback journal, and at the first read of a write-ahead

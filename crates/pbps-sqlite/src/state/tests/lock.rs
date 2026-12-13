@@ -770,14 +770,14 @@ fn a_write_protected_directory_is_named_by_the_lock_and_nothing_is_written() {
         let refused = lock(fresh.connection(), HOLDER);
         let open_transaction = fresh.connection().in_transaction();
         unprotect(&dir);
-        match refused {
-            Err(LedgerError::Db(DbError::Refused(message))) => {
-                assert!(message.contains("write-protected"), "{message}");
-                assert!(message.contains("(code 1544)"), "{message}");
-                assert!(message.contains("`/"), "the file's path: {message}");
-            }
-            other => panic!("expected the write-protected refusal: {other:?}"),
-        }
+        let Err(LedgerError::Db(error)) = &refused else {
+            panic!("expected the write-protected refusal: {refused:?}");
+        };
+        assert_eq!(error.server_error_code().as_deref(), Some("1544"));
+        let message = error.to_string();
+        assert!(message.contains("write-protected"), "{message}");
+        assert!(message.contains("(code 1544)"), "{message}");
+        assert!(message.contains("`/"), "the file's path: {message}");
         assert!(!open_transaction, "nothing left open");
         assert_eq!(std::fs::read(fresh.path()).expect("bytes"), before);
         // Negative: the same file in a writable directory is locked.
@@ -798,9 +798,11 @@ fn a_database_moved_after_it_was_opened_is_named_by_the_lock() {
     std::fs::rename(&path, &moved).expect("moved away");
     let refused = lock(fresh.connection(), HOLDER);
     std::fs::rename(&moved, &path).expect("moved back");
-    let Err(LedgerError::Db(DbError::Refused(message))) = &refused else {
+    let Err(LedgerError::Db(error)) = &refused else {
         panic!("expected the moved-file refusal: {refused:?}");
     };
+    assert_eq!(error.server_error_code().as_deref(), Some("1032"));
+    let message = error.to_string();
     assert!(message.contains("moved or replaced"), "{message}");
     assert!(message.contains("(code 1032)"), "{message}");
     // Negative: where it was opened again, the same connection locks it.

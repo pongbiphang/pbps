@@ -1349,10 +1349,11 @@ const READONLY_DIRECTORY: &str = "1544";
 const DBMOVED: &str = "1032";
 
 /// SQLite's error about the database at `place`, with a cause named only where
-/// the extended code states it (SPEC §7.5, DEC-3502.6). Every other code keeps
-/// the engine's words, under a frame that says the code and the place: what
-/// `attempt to write a readonly database` or an I/O error came from is not
-/// known here. That frame goes directly over the engine's error, so that an
+/// the extended code states it (SPEC §7.5, DEC-3502.6). Every code keeps the
+/// engine's error underneath, so its code stays readable without parsing a
+/// message, under a frame that says the code and the place: what `attempt to
+/// write a readonly database` or an I/O error came from is not known here for
+/// any other code. That frame goes directly over the engine's error, so that an
 /// explanation already given, a busy database's among them, stays first. An
 /// error with no code is this tool's own and is left alone.
 #[must_use]
@@ -1363,17 +1364,18 @@ pub fn name_failure(error: DbError, place: &str) -> DbError {
     let Some(code) = error.server_error_code() else {
         return error;
     };
-    match code.as_str() {
-        READONLY_DIRECTORY => DbError::Refused(format!(
+    let frame = match code.as_str() {
+        READONLY_DIRECTORY => format!(
             "SQLite can open {place} but cannot write it (code {code}): the directory that \
              holds the file is write-protected, so the journal beside it cannot be made"
-        )),
-        DBMOVED => DbError::Refused(format!(
+        ),
+        DBMOVED => format!(
             "SQLite cannot write {place} (code {code}): the database file was moved or replaced \
              after it was opened; check the path and run again"
-        )),
-        _ => error.context(format!("SQLite reported code {code} on {place}")),
-    }
+        ),
+        _ => format!("SQLite reported code {code} on {place}"),
+    };
+    error.context(frame)
 }
 
 fn driver_error(error: rusqlite::Error) -> DbError {
@@ -1529,6 +1531,7 @@ mod tests {
         let opened = Connection::open(&path, OpenMode::ExistingOnly);
         set(0o755);
         let error = opened.expect_err("the shared memory cannot be made");
+        assert_eq!(error.server_error_code().as_deref(), Some("1544"));
         let text = chain(&error);
         assert!(text.contains("write-protected"), "{text}");
         assert!(text.contains("(code 1544)"), "{text}");
@@ -1547,12 +1550,13 @@ mod tests {
         };
         for (code, cause) in [("1544", "write-protected"), ("1032", "moved or replaced")] {
             let named = name_failure(driver(Some(code)), "`app.db`");
-            let DbError::Refused(message) = &named else {
-                panic!("{code}: {named:?}");
-            };
+            // The code is read from the error, not from the sentence.
+            assert_eq!(named.server_error_code().as_deref(), Some(code));
+            let message = chain(&named);
             for part in [cause, "`app.db`", &format!("(code {code})")] {
                 assert!(message.contains(part), "{code}: {message}");
             }
+            assert!(message.ends_with(": the engine's words"), "{message}");
         }
         // Negative: every other code, the other read-only ones included, keeps
         // the engine's words and code, and gains only the code and the place.
