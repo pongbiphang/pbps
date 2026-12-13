@@ -157,10 +157,16 @@ pub fn complete(dialect: &str) {
             success(&d, &batch);
         } else {
             // DEC-403.1: an old annotation may be absorbed, but a current CLI
-            // rename that no longer changes identity is an unused decision.
+            // rename that no longer changes identity is an unused decision. The
+            // command now says so in its own words before the resolver can: the new
+            // name is recorded and nothing is called the old one (DEC-3325.8).
             let repeat = d.run(&batch);
             assert_eq!(code(&repeat), 2, "{}{}", stdout(&repeat), stderr(&repeat));
-            assert!(stderr(&repeat).contains("matches nothing"));
+            assert!(
+                stderr(&repeat).contains("is already recorded"),
+                "{}",
+                stderr(&repeat)
+            );
         }
         assert_eq!(ids(&d), recorded);
         success(&d, &["plan", "--check"]);

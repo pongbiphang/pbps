@@ -179,7 +179,7 @@ pub fn convert_role(src: &SourceFile, dto: RoleDto) -> Result<LoadedRole, Vec<Lo
     // is a legal principal name, the emitter quotes it, and `pull` writes
     // it back as it is — refusing it here made a freshly pulled project
     // fail to load.
-    if name.raw().trim().is_empty() {
+    if pbps_model::name::is_blank(name.raw()) {
         errs.push(LoadError::semantic(
             src,
             to_span(&dto.role.defined),
@@ -192,7 +192,7 @@ pub fn convert_role(src: &SourceFile, dto: RoleDto) -> Result<LoadedRole, Vec<Lo
         // The same, for the same reason: this names a role the database has,
         // and a trimmed one asks it to rename a principal that is not there.
         let from = from.value.clone();
-        if !name.raw().trim().is_empty() {
+        if !pbps_model::name::is_blank(name.raw()) {
             intents.push(Intent::RenameRole {
                 from,
                 to: name.clone(),

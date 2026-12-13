@@ -193,8 +193,29 @@ impl Report<()> {
     }
 }
 
+/// What an answered prompt left to edit, for the plan that restarts after it: one
+/// place every `plan` report is built from adds it, so a restart or an early exit (a
+/// conversion asked, a blocker, a stale tree, a failed step) cannot forget it.
+static CARRIED: std::sync::Mutex<Vec<Finding>> = std::sync::Mutex::new(Vec::new());
+
+/// Adds to what every later `plan` report of this process starts with.
+pub fn carry(findings: Vec<Finding>) {
+    CARRIED
+        .lock()
+        .unwrap_or_else(std::sync::PoisonError::into_inner)
+        .extend(findings);
+}
+
 impl<T: Serialize> Report<T> {
     pub fn new(command: &'static str, findings: Vec<Finding>, data: Option<T>) -> Self {
+        let findings = if command == "plan" {
+            let carried = CARRIED
+                .lock()
+                .unwrap_or_else(std::sync::PoisonError::into_inner);
+            carried.iter().cloned().chain(findings).collect()
+        } else {
+            findings
+        };
         let failed = findings.iter().any(|f| f.severity == Severity::Error);
         Self {
             schema_version: SCHEMA_VERSION,
@@ -309,6 +330,18 @@ pub fn or_unanswerable_beside<T>(
     or_unanswerable_with(command, json, step, |e| failure_findings(e, id, warnings))
 }
 
+/// Declarations that failed to load, as the findings each would be.
+#[derive(Debug)]
+pub struct LoadProblems(pub Vec<Finding>);
+
+impl std::fmt::Display for LoadProblems {
+    fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+        write!(f, "the declarations have {} problem(s)", self.0.len())
+    }
+}
+
+impl std::error::Error for LoadProblems {}
+
 pub(crate) fn failure_findings(
     error: &anyhow::Error,
     id: &str,
@@ -318,6 +351,9 @@ pub(crate) fn failure_findings(
     // display text, and keep the warnings after every individual refusal.
     let mut findings = match error.downcast_ref::<crate::Unexpressible>() {
         Some(errors) => errors.findings(),
+        None if error.is::<LoadProblems>() => error
+            .downcast_ref::<LoadProblems>()
+            .map_or_else(Vec::new, |problems| problems.0.clone()),
         // The assertion's own finding keeps its id and location (#2401).
         None => match error.downcast_ref::<crate::plan_assert::Unanswerable>() {
             Some(unanswerable) => vec![unanswerable.0.clone()],

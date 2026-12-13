@@ -875,6 +875,26 @@ fn identity_intents_after_an_approval_are_ordinary_and_a_withdrawal_restores_the
         renamed.table_uid(&"app.p2".parse().unwrap()),
         Some(&leaf_uid)
     );
+    // The command does not write a partition's key, a rebuilt one's either: with the
+    // declaration untouched it is refused as any partition's is, and nothing changes.
+    let before = (
+        std::fs::read(d.dir.join("schema/app.t.yml")).unwrap(),
+        crate::idtree::snapshot(&path),
+    );
+    let refused = d.run(&["rename-table", "app.p2", "app.p3"]);
+    assert_eq!(code(&refused), 2, "{}", stderr(&refused));
+    assert!(
+        stderr(&refused).contains("`app.p2` is a partition"),
+        "{}",
+        stderr(&refused)
+    );
+    assert_eq!(
+        (
+            std::fs::read(d.dir.join("schema/app.t.yml")).unwrap(),
+            crate::idtree::snapshot(&path)
+        ),
+        before
+    );
     // The declarations moved on after the approval: refused by name, with the
     // command that re-approves.
     let stale = d.run(&["plan", "--no-dev", "--since", source.trim()]);

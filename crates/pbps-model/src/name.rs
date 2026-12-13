@@ -9,6 +9,16 @@ use schemars::JsonSchema;
 use std::fmt;
 use std::str::FromStr;
 
+/// Whether `raw` holds no name at all: nothing but whitespace.
+///
+/// The one question every place that refuses a blank name asks, the loader of a
+/// role and `rename` alike, so that they cannot disagree. It only asks: a name
+/// that is padded but not blank keeps its bytes, as SQL Server stores them
+/// (DECISIONS 177).
+pub fn is_blank(raw: &str) -> bool {
+    raw.trim().is_empty()
+}
+
 /// One column's original identifier, without implicit human rendering.
 ///
 /// Serialization and identity retain the original bytes (SPEC §4.3). Choose

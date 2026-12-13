@@ -435,7 +435,7 @@ pub fn effective_grants(
 pub fn check(schema: &crate::schema::Schema) -> Vec<String> {
     let mut problems = Vec::new();
     for (name, role) in &schema.roles {
-        if name.raw().trim().is_empty() {
+        if crate::name::is_blank(name.raw()) {
             problems.push("a role must have a name".to_owned());
         }
         for (target, permissions) in &role.grants {

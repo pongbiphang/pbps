@@ -28,7 +28,7 @@ from its implementation.
 | Exactly reviewed output | Bind one immutable input manifest, resulting tree, parent, intent, commit message and destination to one server-side candidate. |
 | Commit, push and MR workflow | Create a fresh named output branch, push that exact commit to one destination, then display the result and hosting link. |
 | Preserve unrelated user work | Compose never writes source declarations, ids, HEAD, the source branch or the user's index, including during preview and recovery. It may add Git objects, its private records and its new output ref. |
-| Synchronize the source checkout | Removed. The edited declarations and old ids remain there. The result page must explain this before confirmation and after publication. |
+| Synchronize the source checkout | Removed. The user's own edits and the old ids remain there; what a rename changes in the declarations (its key, the names it carries) and the new ids exist only in the candidate. The result page must explain this before confirmation and after publication. |
 | Later editor changes | A preview is a frozen candidate. Later edits are excluded; Refresh creates a new candidate and requires new confirmation. |
 | Concurrent Git operations | Refuse observed collisions and use a prepared create transaction. Preserve a foreign ref or unreadable state; never guess that publication failed. This is not a lock on every other checkout or editor. |
 | Recover after interruption | Reconcile the operation's exact commit and output ref. There are no source-file exchanges, source-index installs or source-HEAD rollback to recover. |
