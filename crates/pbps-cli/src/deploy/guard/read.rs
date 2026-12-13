@@ -138,7 +138,7 @@ pub(in crate::deploy) struct Staged<'a>(Plan<'a>, Option<&'a Step<'a>>, Rc<Plann
 
 impl<'a> Staged<'a> {
     pub(in crate::deploy) fn new(plan: Plan<'a>) -> anyhow::Result<Self> {
-        let logical = crate::logical_changes(plan.changes);
+        let logical = pbps_diff::order::logical_changes(plan.changes);
         anyhow::ensure!(
             logical == 1,
             "a staged guard requires exactly one logical change; this plan has {logical}"

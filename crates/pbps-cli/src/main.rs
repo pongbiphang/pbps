@@ -6537,247 +6537,6 @@ pub(crate) fn emitter<'a, D: emission::Engine>(
     }
 }
 
-/// How many changes `--staged` sees, which is not how many entries the plan
-/// holds.
-///
-/// A `PublicExecution` is not a change anybody chose: the differ appends one
-/// to every routine the plan creates or rebuilds (DECISIONS 517), so counting
-/// it separately would make a single routine two changes and refuse a staged
-/// creation that was legal before the decision existed. It belongs to that
-/// create the way the statement it renders belongs to the `CREATE`, so it is
-/// counted with it.
-///
-/// Only where the plan really does carry that create. A decision naming a
-/// routine no change in this plan builds has nothing to be a companion of,
-/// and counting it on its own is then the honest answer.
-pub(crate) fn logical_changes(cs: &pbps_model::ChangeSet) -> usize {
-    let mut built = std::collections::BTreeSet::new();
-    for planned in &cs.changes {
-        // `if let` rather than a match with a wildcard: no other change
-        // brings a routine into being, so there is no list to enumerate and
-        // none to keep up to date.
-        let id = if let pbps_model::Change::Module(pbps_model::ModuleChange::CreateModule {
-            id,
-            ..
-        }) = &planned.change
-        {
-            id
-        } else if let pbps_model::Change::Module(pbps_model::ModuleChange::AlterModule {
-            id, ..
-        }) = &planned.change
-        {
-            id
-        } else {
-            continue;
-        };
-        if let pbps_model::ModuleId::Routine(routine) = id {
-            built.insert(routine);
-        }
-    }
-    // The steps of one enum's rebuild are one change: a staged plan runs them
-    // statement by statement and resumes among them (DEC-1635.7). The
-    // defaults, checks, keys and modules it drops and restores are counted as
-    // the changes they are, so a rebuild with any is a transactional apply.
-    // The comments a rebuild writes on what it made anew are part of it
-    // (DEC-2729.4).
-    let remade: std::collections::BTreeSet<_> = cs
-        .changes
-        .iter()
-        .filter_map(|planned| {
-            if let pbps_model::Change::TypeValue(pbps_model::TypeValueChange::EnumRebuild {
-                uid,
-                ..
-            }) = &planned.change
-            {
-                Some(uid)
-            } else {
-                None
-            }
-        })
-        .collect();
-    let mut rebuilt = std::collections::BTreeSet::new();
-    cs.changes
-        .iter()
-        .filter(|planned| {
-            if let pbps_model::Change::Permission(pbps_model::GrantChange::PublicExecution {
-                routine,
-                ..
-            }) = &planned.change
-            {
-                !built.contains(routine)
-            } else if let pbps_model::Change::TypeValue(
-                pbps_model::TypeValueChange::EnumRebuild { uid, .. },
-            ) = &planned.change
-            {
-                rebuilt.insert(uid)
-            } else if let pbps_model::Change::TableProperty(
-                pbps_model::TablePropertyChange::SetComment { target, .. },
-            ) = &planned.change
-                && target.type_name().is_some()
-            {
-                !remade.contains(target.uid())
-            } else {
-                true
-            }
-        })
-        .count()
-}
-
-/// Every `PublicExecution` matched to the module change it belongs to, and
-/// every routine this plan brings into being matched to a decision.
-///
-/// # Why the origin is checked rather than believed
-///
-/// `RoutineOrigin` decides whether closing a routine to `PUBLIC` is gated:
-/// nobody held `EXECUTE` on an object that did not exist a statement earlier,
-/// so a fresh create carries no risk, while a rebuild carries `revoke`
-/// (DECISIONS 517). Re-deriving the risks in [`validate_saved_plan`] cannot
-/// catch an edit to it — the derivation reads the very field that was edited,
-/// agrees with itself, and an artifact saying `created` over a rebuild
-/// performs an ungated revocation on a routine somebody was using. This is
-/// the one input to a risk that the file itself supplies.
-///
-/// The plan already says which it is: a routine whose module change is an
-/// `AlterModule`, or whose `CreateModule` is accompanied by a `DropModule` of
-/// the same identity — the shape a changed kind takes (ADR-0009 §1) — existed
-/// before this plan. One that no change in the plan brings into being has no
-/// companion at all, and is refused rather than guessed at.
-///
-/// # Why the other direction is checked too
-///
-/// Deleting the decision is the cheaper attack, and it leaves nothing
-/// inconsistent behind: the `CreateModule` still derives the risks it always
-/// did, so every other check here passes and the routine is created holding
-/// the engine's default — which `verify` cannot report, because what `PUBLIC`
-/// holds is never compared (DECISIONS 371). An absence is not evidence of a
-/// decision, and on this engine there is no such thing as a routine the plan
-/// has no opinion about, so the absence is the finding.
-///
-/// Asked of the dialect rather than assumed, twice over: only an engine whose
-/// `CREATE` hands a routine to `PUBLIC` has a decision to make, and only one
-/// that rebuilds modules makes an `AlterModule` another `CREATE`.
-#[cfg(test)]
-fn public_execution_decisions_match_their_modules(
-    cs: &pbps_model::ChangeSet,
-    dialect: &dyn Dialect,
-) -> anyhow::Result<()> {
-    use pbps_model::GrantChange;
-    use pbps_model::ModuleChange;
-    use pbps_model::{Change, ModuleId, RoutineOrigin};
-
-    let routine_of = |change: &Change| -> Option<(u8, pbps_model::RoutineId)> {
-        // `if let` rather than a match with a wildcard: these are the three
-        // changes that decide whether an object is there afterwards, and a
-        // list of all the rest would need maintaining for nothing.
-        let (rank, id) = if let Change::Module(ModuleChange::CreateModule { id, .. }) = change {
-            (0u8, id)
-        } else if let Change::Module(ModuleChange::AlterModule { id, .. }) = change {
-            (1, id)
-        } else if let Change::Module(ModuleChange::DropModule { id, .. }) = change {
-            (2, id)
-        } else {
-            return None;
-        };
-        match id {
-            ModuleId::Routine(routine) => Some((rank, routine.clone())),
-            ModuleId::Named(_) | ModuleId::Trigger { .. } => None,
-        }
-    };
-
-    let mut created = std::collections::BTreeSet::new();
-    let mut altered = std::collections::BTreeSet::new();
-    let mut dropped = std::collections::BTreeSet::new();
-    for planned in &cs.changes {
-        match routine_of(&planned.change) {
-            Some((0, routine)) => created.insert(routine),
-            Some((1, routine)) => altered.insert(routine),
-            Some((_, routine)) => dropped.insert(routine),
-            None => continue,
-        };
-    }
-    // A create whose identity this plan also drops is a changed kind, which
-    // is a rebuild however the two statements are spelled.
-    let origin_of = |routine: &pbps_model::RoutineId| -> Option<RoutineOrigin> {
-        if altered.contains(routine) || (created.contains(routine) && dropped.contains(routine)) {
-            Some(RoutineOrigin::Rebuilt)
-        } else if created.contains(routine) {
-            Some(RoutineOrigin::Created)
-        } else {
-            None
-        }
-    };
-
-    let mut decided: std::collections::BTreeMap<&pbps_model::RoutineId, usize> =
-        std::collections::BTreeMap::new();
-    for (index, planned) in cs.changes.iter().enumerate() {
-        let Change::Permission(GrantChange::PublicExecution {
-            routine, origin, ..
-        }) = &planned.change
-        else {
-            continue;
-        };
-        if let Some(first) = decided.insert(routine, index) {
-            bail!(
-                "changes {} and {} both decide `PUBLIC` execution on `{}`; a plan settles \
-                 that once.\n\
-                 The artifact was edited or produced by a broken planner; regenerate it with \
-                 `pbps plan --db`.",
-                first + 1,
-                index + 1,
-                routine.shown()
-            );
-        }
-        let derived = origin_of(routine);
-        if derived != Some(*origin) {
-            bail!(
-                "change {} decides `PUBLIC` execution on `{}` as `{}`, which the rest of \
-                 the plan does not bear out ({}).\n\
-                 The artifact was edited or produced by a broken planner; regenerate it with \
-                 `pbps plan --db`.",
-                index + 1,
-                routine.shown(),
-                match origin {
-                    RoutineOrigin::Created => "created",
-                    RoutineOrigin::Rebuilt => "rebuilt",
-                },
-                match derived {
-                    Some(RoutineOrigin::Rebuilt) => "this plan rebuilds that routine",
-                    Some(RoutineOrigin::Created) => "this plan creates that routine",
-                    None => "no change in this plan creates or rebuilds it",
-                }
-            );
-        }
-    }
-
-    if !dialect.creates_public_executable_routines() {
-        return Ok(());
-    }
-    let mut owed: Vec<&pbps_model::RoutineId> = created.iter().collect();
-    if dialect.rebuilds_modules() {
-        owed.extend(altered.iter());
-    }
-    let silent: Vec<String> = owed
-        .into_iter()
-        .filter(|routine| !decided.contains_key(routine))
-        .map(|routine| routine.shown().to_string())
-        .collect();
-    if !silent.is_empty() {
-        bail!(
-            "this plan brings {} into being on an engine whose `CREATE` hands a routine to \
-             `PUBLIC`, and settles nothing about that: {}.\n\
-             The artifact was edited or produced by a broken planner; regenerate it with \
-             `pbps plan --db`.",
-            if silent.len() == 1 {
-                "1 routine".to_owned()
-            } else {
-                format!("{} routines", silent.len())
-            },
-            silent.join(", ")
-        );
-    }
-    Ok(())
-}
-
 /// Validates the parts of a saved artifact that must not be trusted merely
 /// because they deserialize.
 ///
@@ -7541,7 +7300,7 @@ mod tests {
         let mut cs = pbps_model::ChangeSet::default();
         cs.changes.push(pbps_model::PlannedChange::new(create()));
         assert!(
-            public_execution_decisions_match_their_modules(
+            pbps_diff::order::public_execution_decisions_match_their_modules(
                 &cs,
                 dialect_for(DialectName::Mssql).as_ref()
             )
@@ -7552,7 +7311,7 @@ mod tests {
             RoutineOrigin::Rebuilt,
         )));
         assert!(
-            public_execution_decisions_match_their_modules(
+            pbps_diff::order::public_execution_decisions_match_their_modules(
                 &cs,
                 dialect_for(DialectName::Mssql).as_ref()
             )
@@ -7653,11 +7412,13 @@ mod tests {
         })
     }
 
-    fn pg_verdict(changes: Vec<pbps_model::Change>) -> anyhow::Result<()> {
+    fn pg_verdict(
+        changes: Vec<pbps_model::Change>,
+    ) -> Result<(), pbps_diff::order::AdmissionError> {
         let mut cs = pbps_model::ChangeSet::default();
         cs.changes
             .extend(changes.into_iter().map(pbps_model::PlannedChange::new));
-        public_execution_decisions_match_their_modules(
+        pbps_diff::order::public_execution_decisions_match_their_modules(
             &cs,
             dialect_for(DialectName::Postgres).as_ref(),
         )

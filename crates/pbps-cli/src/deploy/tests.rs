@@ -7067,7 +7067,7 @@ fn a_routines_public_decision_is_counted_with_the_create_it_belongs_to() {
         let mut cs = ChangeSet::default();
         cs.changes
             .extend(changes.into_iter().map(PlannedChange::new));
-        crate::logical_changes(&cs)
+        pbps_diff::order::logical_changes(&cs)
     };
 
     for access in [PublicAccess::Kept, PublicAccess::Revoked] {
@@ -7156,7 +7156,7 @@ fn a_rebuilds_steps_are_one_logical_change_and_its_companions_are_not() {
         ]
     };
     let count = |changes: Vec<Change>| {
-        crate::logical_changes(&ChangeSet {
+        pbps_diff::order::logical_changes(&ChangeSet {
             changes: changes.into_iter().map(PlannedChange::new).collect(),
         })
     };

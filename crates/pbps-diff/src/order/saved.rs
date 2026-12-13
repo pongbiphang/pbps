@@ -264,6 +264,19 @@ pub(super) fn rebuild_is_well_formed(
         }
 }
 
+/// How many changes `--staged` sees, which is not how many entries the plan
+/// holds.
+///
+/// A `PublicExecution` is not a change anybody chose: the differ appends one
+/// to every routine the plan creates or rebuilds (DECISIONS 517), so counting
+/// it separately would make a single routine two changes and refuse a staged
+/// creation that was legal before the decision existed. It belongs to that
+/// create the way the statement it renders belongs to the `CREATE`, so it is
+/// counted with it.
+///
+/// Only where the plan really does carry that create. A decision naming a
+/// routine no change in this plan builds has nothing to be a companion of,
+/// and counting it on its own is then the honest answer.
 pub fn logical_changes(cs: &pbps_model::ChangeSet) -> usize {
     let mut built = std::collections::BTreeSet::new();
     for planned in &cs.changes {
@@ -289,8 +302,11 @@ pub fn logical_changes(cs: &pbps_model::ChangeSet) -> usize {
         }
     }
     // The steps of one enum's rebuild are one change: a staged plan runs them
-    // statement by statement and resumes among them (DEC-1635.7). So are the
-    // comments it writes on what the rebuild made anew (DEC-2729.4).
+    // statement by statement and resumes among them (DEC-1635.7). The
+    // defaults, checks, keys and modules it drops and restores are counted as
+    // the changes they are, so a rebuild with any is a transactional apply.
+    // The comments a rebuild writes on what it made anew are part of it
+    // (DEC-2729.4).
     let remade: std::collections::BTreeSet<_> = cs
         .changes
         .iter()
@@ -334,7 +350,40 @@ pub fn logical_changes(cs: &pbps_model::ChangeSet) -> usize {
         .count()
 }
 
-fn public_execution_decisions_match_their_modules(
+/// Every `PublicExecution` matched to the module change it belongs to, and
+/// every routine this plan brings into being matched to a decision.
+///
+/// # Why the origin is checked rather than believed
+///
+/// `RoutineOrigin` decides whether closing a routine to `PUBLIC` is gated:
+/// nobody held `EXECUTE` on an object that did not exist a statement earlier,
+/// so a fresh create carries no risk, while a rebuild carries `revoke`
+/// (DECISIONS 517). Re-deriving the risks in [`validate_saved_plan`] cannot
+/// catch an edit to it — the derivation reads the very field that was edited,
+/// agrees with itself, and an artifact saying `created` over a rebuild
+/// performs an ungated revocation on a routine somebody was using. This is
+/// the one input to a risk that the file itself supplies.
+///
+/// The plan already says which it is: a routine whose module change is an
+/// `AlterModule`, or whose `CreateModule` is accompanied by a `DropModule` of
+/// the same identity — the shape a changed kind takes (ADR-0009 §1) — existed
+/// before this plan. One that no change in the plan brings into being has no
+/// companion at all, and is refused rather than guessed at.
+///
+/// # Why the other direction is checked too
+///
+/// Deleting the decision is the cheaper attack, and it leaves nothing
+/// inconsistent behind: the `CreateModule` still derives the risks it always
+/// did, so every other check here passes and the routine is created holding
+/// the engine's default — which `verify` cannot report, because what `PUBLIC`
+/// holds is never compared (DECISIONS 371). An absence is not evidence of a
+/// decision, and on this engine there is no such thing as a routine the plan
+/// has no opinion about, so the absence is the finding.
+///
+/// Asked of the dialect rather than assumed, twice over: only an engine whose
+/// `CREATE` hands a routine to `PUBLIC` has a decision to make, and only one
+/// that rebuilds modules makes an `AlterModule` another `CREATE`.
+pub fn public_execution_decisions_match_their_modules(
     cs: &pbps_model::ChangeSet,
     dialect: &(impl Dialect + ?Sized),
 ) -> Result<(), AdmissionError> {

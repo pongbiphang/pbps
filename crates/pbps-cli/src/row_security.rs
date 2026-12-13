@@ -807,7 +807,7 @@ mod transition_tests {
             );
             pbps_diff::order::validate_saved_plan(&wire, &pg).unwrap();
             let staged = wire.staged();
-            assert_eq!(crate::logical_changes(&staged.changes), 1);
+            assert_eq!(pbps_diff::order::logical_changes(&staged.changes), 1);
             let checksum = staged.wire_fingerprint();
             let loaded = serde_json::from_slice(&serde_json::to_vec(&staged).unwrap()).unwrap();
             let error =
@@ -852,7 +852,7 @@ mod transition_tests {
             ids,
         )
         .staged();
-        assert_eq!(crate::logical_changes(&staged.changes), 1);
+        assert_eq!(pbps_diff::order::logical_changes(&staged.changes), 1);
         let loaded = serde_json::from_slice(&serde_json::to_vec(&staged).unwrap()).unwrap();
         let error = pbps_diff::order::admit(
             loaded,
