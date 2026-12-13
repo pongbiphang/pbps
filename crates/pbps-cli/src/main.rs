@@ -6246,6 +6246,8 @@ fn cmd_plan(
                 ids: &res.ids,
             },
             &cs.changes,
+            // No target, so names are compared as written.
+            &[],
             &report::describe_planned,
         );
         if !refused_deletes.is_empty() {

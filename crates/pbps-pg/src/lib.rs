@@ -5711,6 +5711,7 @@ mod tests {
                 before,
                 after,
                 &plan.changes,
+                &[],
                 &|p| format!("{:?}", p.change),
             );
             if refused.is_empty() {

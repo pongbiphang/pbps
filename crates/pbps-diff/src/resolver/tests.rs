@@ -4529,6 +4529,7 @@ mod generated_surface_coverage {
                     before,
                     after,
                     &ordered.changes.changes,
+                    &[],
                     &|p| serde_json::to_string(&p.change).unwrap(),
                 );
                 (ordered, refused)

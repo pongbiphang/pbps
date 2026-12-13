@@ -77,6 +77,10 @@ const CORE_PLAN: &[(&str, &str)] = &[
         "schema_spellings",
         "same reason as `misspelt`: how the database spells a schema",
     ),
+    (
+        "table_names_alike",
+        "an engine never asked must not read as one where no two spellings are a table",
+    ),
 ];
 
 /// Whether a trait item exists only in the test build: `Ok(true)` under exactly

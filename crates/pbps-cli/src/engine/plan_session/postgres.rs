@@ -307,6 +307,15 @@ impl PlanSession for pbps_pg::Postgres {
         pbps_pg::catalog::schema_spellings(conn, names).await
     }
 
+    /// None: every identifier is quoted, so two spellings are two tables.
+    async fn table_names_alike(
+        &self,
+        _conn: &mut Conn,
+        _names: &[TableName],
+    ) -> Result<Vec<(TableName, TableName)>, DbError> {
+        Ok(Vec::new())
+    }
+
     /// Preserve the concrete selected engine while observing the same capability.
     async fn planning_dialect(&self, conn: &mut Conn) -> anyhow::Result<Self> {
         Ok(crate::emission::Engine::with_planning_version(

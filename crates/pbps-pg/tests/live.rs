@@ -23042,10 +23042,13 @@ fn refused_as_plan_refuses(
         &Postgres::new(),
         &pbps_model::Hints::default(),
     )?;
-    let refused =
-        pbps_diff::refuse_deletes_beside_reference_changes(before, after, &plan.changes, &|p| {
-            format!("{:?}", p.change)
-        });
+    let refused = pbps_diff::refuse_deletes_beside_reference_changes(
+        before,
+        after,
+        &plan.changes,
+        &[],
+        &|p| format!("{:?}", p.change),
+    );
     if refused.is_empty() {
         Ok(())
     } else {

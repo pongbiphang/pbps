@@ -7,12 +7,17 @@
 //! reference another is never complete. It refuses more than it must, on
 //! purpose.
 //!
+//! A key names its parent as it was written, and a target may read two
+//! spellings as one table. A connected plan asks it which
+//! ([`delete_refusal_names`]); offline, names are compared as written.
+//!
 //! This is a question about a plan that is applied, so the read-only comparisons
 //! (`verify`, `state diff`, `diff --db`) do not ask it: two plans applied one
 //! after the other read as one difference there, and it is not a fault.
 
 use super::*;
 use pbps_model::{ObjectLocalName, TypeRef, Uid};
+use std::borrow::Cow;
 
 /// How many refused steps a refusal spells out before it counts the rest.
 const SHOWN: usize = 5;
@@ -95,21 +100,27 @@ impl<'a> Half<'a> {
 
 impl<'a> Families<'a> {
     /// One pass over both schemas' keys and partition parents, then the names.
-    fn of(base: Side<'a>, declared: Side<'a>, deleted: &BTreeSet<&'a TableName>) -> Self {
+    /// `now` is each name the declared side may write for a deleted table.
+    fn of(
+        base: Side<'a>,
+        declared: Side<'a>,
+        now: &Deleted<'a>,
+        alike: &'a [(TableName, TableName)],
+    ) -> Self {
         let halves = [Half::of(base, declared), Half::of(declared, base)];
         // A deleted table goes by its declared name in the plan, and by the
         // name the base side gives it in the base schema's keys.
-        let mut was: BTreeMap<&TableName, &TableName> = BTreeMap::new();
-        for &table in deleted {
-            was.insert(
-                halves[1].tables.0.get(table).copied().unwrap_or(table),
-                table,
-            );
-        }
-        let now = deleted.iter().map(|&table| (table, table)).collect();
+        let mut was: Deleted = now
+            .values()
+            .map(|&table| {
+                let held = halves[1].tables.0.get(table).copied().unwrap_or(table);
+                (held, table)
+            })
+            .collect();
+        also_spelled(&mut was, alike);
 
         let mut holders: Vec<(&TableName, &TableName, &ObjectLocalName, usize)> = Vec::new();
-        for (side, (half, into)) in halves.iter().zip([&was, &now]).enumerate() {
+        for (side, (half, into)) in halves.iter().zip([&was, now]).enumerate() {
             for (name, table) in &half.schema.tables {
                 for (key, held) in &table.foreign_keys {
                     if let Some(&deleted) = into.get(&held.references_table) {
@@ -200,23 +211,24 @@ fn key_into(key: &ObjectLocalName, table: &TableName) -> String {
     format!("foreign key {} into {}", key.shown(), table.shown())
 }
 
-/// One refusal per table `plan` deletes rows of and changes the references to.
-///
-/// Ask it once, of the finished list: the plan as it will run. The differ is not
-/// the last to add steps (a release and a restoration around a rebuilt module
-/// or a rebound default come later), and a list asked before them is not the
-/// plan.
-///
-/// `listed` is the line the plan lists a step by, which names what it does and
-/// to what. The refusal names each step it refuses by that line.
-pub fn refuse_deletes_beside_reference_changes(
-    base: Side<'_>,
-    declared: Side<'_>,
-    plan: &[PlannedChange],
-    listed: &dyn Fn(&PlannedChange) -> String,
-) -> Vec<DiffError> {
-    let deleted: BTreeSet<&TableName> = plan
-        .iter()
+/// Each name that stands for a deleted table, to the table's name in the plan.
+type Deleted<'a> = BTreeMap<&'a TableName, &'a TableName>;
+
+/// Adds to `names` the other spellings the target reads as one of them. `alike`
+/// pairs every two spellings it reads as one name, so one pass finds them all.
+fn also_spelled<'a>(names: &mut Deleted<'a>, alike: &'a [(TableName, TableName)]) {
+    for (a, b) in alike {
+        for (one, other) in [(a, b), (b, a)] {
+            if let Some(&table) = names.get(one) {
+                names.entry(other).or_insert(table);
+            }
+        }
+    }
+}
+
+/// The tables `plan` deletes rows of.
+fn deleted_tables(plan: &[PlannedChange]) -> BTreeSet<&TableName> {
+    plan.iter()
         .filter_map(|p| {
             if let Change::Row(RowChange::DeleteRow { table, .. }) = &p.change {
                 Some(table)
@@ -224,50 +236,123 @@ pub fn refuse_deletes_beside_reference_changes(
                 None
             }
         })
-        .collect();
+        .collect()
+}
+
+/// The key a step adds, and the name it writes for its parent.
+fn added_key(change: &Change) -> Option<(&ObjectLocalName, &TableName)> {
+    if let Change::Constraint(ConstraintChange::AddForeignKey {
+        name, constraint, ..
+    }) = change
+    {
+        Some((name, &constraint.references_table))
+    } else {
+        None
+    }
+}
+
+/// The names a connected plan asks its target about, so that the refusal below
+/// follows a key that spells a deleted table another way: the deleted tables,
+/// under both sides' names, and each parent a key writes that is no declared
+/// table's name. Empty when there is nothing to ask.
+pub fn delete_refusal_names(
+    base: Side<'_>,
+    declared: Side<'_>,
+    plan: &[PlannedChange],
+) -> Vec<TableName> {
+    let deleted = deleted_tables(plan);
     if deleted.is_empty() {
         return Vec::new();
     }
+    let held = [base.schema, declared.schema]
+        .into_iter()
+        .flat_map(|schema| schema.tables.values())
+        .flat_map(|table| table.foreign_keys.values())
+        .map(|key| &key.references_table);
+    let added = plan.iter().filter_map(|p| Some(added_key(&p.change)?.1));
+    let other: BTreeSet<&TableName> = held
+        .chain(added)
+        .filter(|name| !declared.schema.tables.contains_key(name))
+        .collect();
+    if other.is_empty() {
+        return Vec::new();
+    }
+    let was = Renames::of(&declared.ids.tables, &base.ids.tables);
+    let names: BTreeSet<&TableName> = deleted
+        .iter()
+        .flat_map(|&table| was.both(table))
+        .chain(other)
+        .collect();
+    names.into_iter().cloned().collect()
+}
+
+/// One refusal per table `plan` deletes rows of and changes the references to.
+///
+/// Ask it once, of the finished list: the plan as it will run. The differ is not
+/// the last to add steps (a release and a restoration around a rebuilt module
+/// or a rebound default come later), and a list asked before them is not the
+/// plan.
+///
+/// `alike` pairs the spellings the target reads as one table name, among
+/// [`delete_refusal_names`]; a plan with no target passes none. `listed` is the
+/// line the plan lists a step by, which names what it does and to what. The
+/// refusal names each step it refuses by that line.
+pub fn refuse_deletes_beside_reference_changes(
+    base: Side<'_>,
+    declared: Side<'_>,
+    plan: &[PlannedChange],
+    alike: &[(TableName, TableName)],
+    listed: &dyn Fn(&PlannedChange) -> String,
+) -> Vec<DiffError> {
+    let deleted = deleted_tables(plan);
+    if deleted.is_empty() {
+        return Vec::new();
+    }
+    let mut now: Deleted = deleted.iter().map(|&table| (table, table)).collect();
+    also_spelled(&mut now, alike);
     // Built at the first schema step: a plan of row changes reads neither
     // schema.
     let mut families = None;
-    let mut refused: BTreeMap<&TableName, Vec<String>> = BTreeMap::new();
+    // For each table, the steps it names and how many it only counts.
+    let mut refused: BTreeMap<&TableName, (Vec<String>, usize)> = BTreeMap::new();
     for p in plan {
         if matches!(p.change, Change::Row(_)) {
             continue;
         }
-        let families = families.get_or_insert_with(|| Families::of(base, declared, &deleted));
-        let mut why_of: BTreeMap<&TableName, String> = BTreeMap::new();
+        let families = families.get_or_insert_with(|| Families::of(base, declared, &now, alike));
+        let mut why_of: BTreeMap<&TableName, Cow<str>> = BTreeMap::new();
         // A key into a deleted table, whoever takes it.
-        if let Change::Constraint(ConstraintChange::AddForeignKey {
-            name, constraint, ..
-        }) = &p.change
-            && let Some(&into) = deleted.get(&constraint.references_table)
+        if let Some((key, parent)) = added_key(&p.change)
+            && let Some(&into) = now.get(parent)
         {
-            why_of.insert(into, format!("it is {}", key_into(name, into)));
+            why_of.insert(into, format!("it is {}", key_into(key, into)).into());
         }
         let of_table = p.change.table().and_then(|name| families.tables.get(name));
         let of_type = type_of(&p.change).and_then(|name| families.types.get(name));
         for (&deleted, why) in of_table.into_iter().chain(of_type).flatten() {
-            why_of.entry(deleted).or_insert_with(|| why.clone());
+            why_of.entry(deleted).or_insert_with(|| why.as_str().into());
         }
-        // The plan lists a table's step under the table, so the line itself
-        // need not name it.
-        let line = match p.change.table() {
-            Some(table) => format!("{}: {}", table.shown(), listed(p)),
-            None => listed(p),
-        };
+        // Rendered at most once, and only for a table that will show it.
+        let mut line = None;
         for (deleted, why) in why_of {
-            let what = refused.entry(deleted).or_default();
+            let (what, more) = refused.entry(deleted).or_default();
+            if what.len() == SHOWN {
+                *more += 1;
+                continue;
+            }
+            // The plan lists a table's step under the table, so the line
+            // itself need not name it.
+            let line = line.get_or_insert_with(|| match p.change.table() {
+                Some(table) => format!("{}: {}", table.shown(), listed(p)),
+                None => listed(p),
+            });
             what.push(format!("{line} ({why})"));
         }
     }
     refused
         .into_iter()
-        .map(|(table, mut what)| {
-            let more = what.len().saturating_sub(SHOWN);
+        .map(|(table, (mut what, more))| {
             if more > 0 {
-                what.truncate(SHOWN);
                 what.push(format!("and {more} more"));
             }
             DiffError::DeleteBesideReferenceChange {

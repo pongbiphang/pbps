@@ -1074,6 +1074,14 @@ makes a plan do to a family table is a step of the final plan and counts there.
 A name stands for the object on both sides: each family table and type is held
 under its base name and its declared one, so a rename hides nothing.
 
+A key writes its parent's name, and a target may read two spellings as one
+table. `plan --db` asks the target which of them it reads as one (SQL Server,
+under its catalog collation, as #1625 asks of a history; PostgreSQL quotes every
+name, so none). Offline `plan` compares names as written, as #1625's offline
+check does. On a case-insensitive database such a key does not apply anyway:
+`apply` reads the parent's own spelling back and rolls back. The refusal is made
+at `plan` all the same, since the rule promises it there.
+
 The rule replaced a list of the ways a step can change which rows reference the
 deleted ones (keys, referencing columns, default sources, partition moves).
 Each review found another: the DEFAULT partition's rows moving when a sibling is

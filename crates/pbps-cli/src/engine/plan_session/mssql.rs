@@ -399,6 +399,15 @@ impl PlanSession for pbps_mssql::Mssql {
         pbps_mssql::catalog::schema_spellings(conn, names).await
     }
 
+    /// Under the catalog collation, which only the database can apply.
+    async fn table_names_alike(
+        &self,
+        conn: &mut Conn,
+        names: &[TableName],
+    ) -> Result<Vec<(TableName, TableName)>, DbError> {
+        pbps_mssql::catalog::object_names_alike(conn, names).await
+    }
+
     /// Nothing in SQL Server's pure steps depends on what the server reports.
     async fn planning_dialect(&self, _conn: &mut Conn) -> anyhow::Result<Self> {
         Ok(*self)

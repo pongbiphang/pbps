@@ -137,7 +137,7 @@ fn planned(
     let plan = crate::diff(before, after, &MinimalDialect, &Default::default())?;
     // As both `plan` paths ask it, of the list they ended with.
     let refused =
-        super::refuse_deletes_beside_reference_changes(before, after, &plan.changes, &listed);
+        super::refuse_deletes_beside_reference_changes(before, after, &plan.changes, &[], &listed);
     if refused.is_empty() {
         Ok(plan)
     } else {
@@ -185,7 +185,7 @@ fn added(base: &Schema, declared: &Schema, change: Change) -> Vec<String> {
     let side = |schema| Side { schema, ids: &ids };
     let mut plan = planned(base, declared, &[]).unwrap().changes.clone();
     plan.push(PlannedChange::new(change));
-    refuse_deletes_beside_reference_changes(side(base), side(declared), &plan, &listed)
+    refuse_deletes_beside_reference_changes(side(base), side(declared), &plan, &[], &listed)
         .into_iter()
         .flat_map(|error| {
             let DiffError::DeleteBesideReferenceChange { what, .. } = error else {
@@ -360,6 +360,7 @@ fn steps(declared: Schema, listed: &dyn Fn(&PlannedChange) -> String) -> Vec<Str
         side(&base),
         side(&declared),
         &plan.changes,
+        &[],
         listed,
     );
     let [DiffError::DeleteBesideReferenceChange { what, .. }] = errors.as_slice() else {
@@ -387,9 +388,134 @@ fn a_refusal_of_many_steps_counts_the_rest() {
     let all = steps(indexed(world(), 5), &listed);
     assert_eq!(all.len(), 5, "{all:?}");
     assert!(!all.iter().any(|step| step.contains("more")), "{all:?}");
-    let capped = steps(indexed(world(), 7), &listed);
+    // Only what is shown is rendered.
+    let rendered = std::cell::Cell::new(0);
+    let capped = steps(indexed(world(), 7), &|p| {
+        rendered.set(rendered.get() + 1);
+        listed(p)
+    });
     assert_eq!(capped.len(), 6, "{capped:?}");
     assert_eq!(capped[5], "and 2 more");
+    assert_eq!(rendered.get(), 5);
+}
+
+/// The pairs a target that folds case gives for `names`.
+fn folded(names: &[TableName]) -> Vec<(TableName, TableName)> {
+    let fold = |n: &TableName| (n.schema.to_lowercase(), n.name.to_lowercase());
+    let mut pairs = Vec::new();
+    for (at, a) in names.iter().enumerate() {
+        for b in &names[at + 1..] {
+            if fold(a) == fold(b) {
+                pairs.push((a.clone(), b.clone()));
+            }
+        }
+    }
+    pairs
+}
+
+/// The names asked about and, with what the target answers, the refused steps
+/// of a delete beside `declared`.
+fn asked_and_refused(
+    base: &Schema,
+    declared: Schema,
+    answer: fn(&[TableName]) -> Vec<(TableName, TableName)>,
+) -> (Vec<TableName>, Vec<String>) {
+    let ids = ids_of(base);
+    let side = |schema| Side { schema, ids: &ids };
+    let declared = without_closed(declared);
+    let plan = crate::diff(
+        side(base),
+        side(&declared),
+        &MinimalDialect,
+        &Default::default(),
+    )
+    .unwrap();
+    let names = super::delete_refusal_names(side(base), side(&declared), &plan.changes);
+    let what = refuse_deletes_beside_reference_changes(
+        side(base),
+        side(&declared),
+        &plan.changes,
+        &answer(&names),
+        &listed,
+    )
+    .into_iter()
+    .flat_map(|e| {
+        let DiffError::DeleteBesideReferenceChange { what, .. } = e else {
+            panic!("{e:?}");
+        };
+        what
+    })
+    .collect();
+    (names, what)
+}
+
+/// `world` with `dbo.other` holding a second key that writes its parent as
+/// `parent`, and an index on its column.
+fn keyed_to(parent: TableName) -> Schema {
+    let mut s = world();
+    let other = at(&mut s, "dbo.other");
+    let mut key = other.foreign_keys["fk_kind"].clone();
+    key.references_table = parent;
+    other.foreign_keys.insert("fk_late".into(), key);
+    other.indexes.insert(
+        "ix_kind".into(),
+        Index {
+            columns: vec![pbps_model::IndexColumn::column("kind")],
+            unique: false,
+            include: Vec::new(),
+            filter: None,
+            method: Default::default(),
+            storage_parameters: Default::default(),
+            filegroup: None,
+        },
+    );
+    s
+}
+
+#[test]
+fn a_key_that_spells_the_deleted_table_another_way_is_followed_where_the_target_folds_it() {
+    let variant = TableName::new("dbo", "Status");
+    // The key is added, so its table is in the family too.
+    let (names, what) = asked_and_refused(&world(), keyed_to(variant.clone()), folded);
+    assert!(names.contains(&variant), "{names:?}");
+    assert!(
+        names.contains(&TableName::new("dbo", "status")),
+        "{names:?}"
+    );
+    assert!(
+        what.iter().any(|step| step
+            == "dbo.other: add_foreign_key fk_late (it is foreign key fk_late into dbo.status)"),
+        "{what:?}"
+    );
+    assert!(
+        what.iter()
+            .any(|step| step.starts_with("dbo.other: add_index ix_kind (")),
+        "{what:?}"
+    );
+    // The base schema's key is followed too: only it says the table held one.
+    let (_, dropped) = asked_and_refused(&keyed_to(variant.clone()), world(), folded);
+    assert!(
+        dropped
+            .iter()
+            .any(|step| step.starts_with("dbo.other: drop_index ix_kind (")),
+        "{dropped:?}"
+    );
+    // Told of no pair, the two spellings are two tables.
+    let (_, apart) = asked_and_refused(&world(), keyed_to(variant), |_| Vec::new());
+    assert!(apart.is_empty(), "{apart:?}");
+}
+
+#[test]
+fn a_target_is_asked_only_when_a_key_writes_a_name_no_declared_table_has() {
+    let (names, _) = asked_and_refused(&world(), world(), folded);
+    assert!(names.is_empty(), "{names:?}");
+    // No delete, nothing to ask, whatever the keys write.
+    let base = world();
+    let declared = keyed_to(TableName::new("dbo", "Status"));
+    let ids = ids_of(&base);
+    let side = |schema| Side { schema, ids: &ids };
+    let names = super::delete_refusal_names(side(&base), side(&declared), &[]);
+    assert!(names.is_empty(), "{names:?}");
 }
 
 #[test]

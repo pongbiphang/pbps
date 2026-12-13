@@ -317,6 +317,17 @@ pub(crate) trait PlanSession: Features {
         names: &BTreeSet<String>,
     ) -> Result<BTreeMap<String, Option<String>>, DbError>;
 
+    /// The pairs of `names` the database reads as one table name, each once,
+    /// for the delete refusal to follow a key that spells a deleted table
+    /// another way (DEC-3439.1). Required, for the same reason as
+    /// [`Self::misspelt`]: an engine that was never asked must not answer that
+    /// there are none.
+    async fn table_names_alike(
+        &self,
+        conn: &mut Conn,
+        names: &[TableName],
+    ) -> Result<Vec<(TableName, TableName)>, DbError>;
+
     /// Adds to `hints` the facts about the target that planning a type or an
     /// extension change needs and the differ cannot see (DEC-1635.7,
     /// DEC-1635.9, #2447).

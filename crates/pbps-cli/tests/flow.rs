@@ -3118,6 +3118,70 @@ fn a_key_to_a_case_variant_of_a_history_is_refused_under_the_collation() {
     assert!(!stderr(&o).contains("13565"), "{}", stderr(&o));
 }
 
+/// A key that writes its parent under a case variant of a table's name is a
+/// key into that table on a case-insensitive database, and `plan --db` refuses
+/// it beside a delete of the table's rows (DEC-3439.1). On a case-sensitive
+/// database the variant is another table, and the same revision is planned.
+#[test]
+#[ignore = "needs a live SQL Server; set PBPS_TEST_DB (see scripts/live-tests.sh)"]
+fn a_key_to_a_case_variant_of_a_deleted_table_is_refused_under_the_collation() {
+    let server = std::env::var("PBPS_TEST_DB").expect("PBPS_TEST_DB is not set");
+    let plan = |slug: &str, collation: &str| {
+        let own = OwnDatabase::collated(&server, &slug.replace('-', "_"), collation);
+        let d = Demo::new(slug);
+        let parent = |rows: &str| {
+            std::fs::write(
+                d.dir.join("schema/dbo.Parent.yml"),
+                format!(
+                    "table: dbo.Parent\ncolumns:\n  code: {{type: int, nullable: false}}\n\
+                     primary_key: {{name: pk_parent, columns: [code]}}\n\
+                     data:\n  mode: exact\n  rows:\n{rows}"
+                ),
+            )
+            .unwrap();
+        };
+        let child = |key: &str| {
+            d.table(&format!(
+                "table: dbo.t\ncolumns:\n  parent_code: {{type: int}}\n{key}"
+            ));
+        };
+        parent("    \"1\": {}\n    \"2\": {}\n");
+        child("");
+        assert_eq!(code(&d.run(&["plan"])), 0);
+        d.commit();
+        let o = d.run(&["bootstrap", "--db", own.connection()]);
+        assert_eq!(code(&o), 0, "{}{}", stdout(&o), stderr(&o));
+        // The table the case-sensitive database has under the variant.
+        if collation.contains("_CS_") {
+            on_server(
+                own.connection(),
+                "CREATE TABLE dbo.parent (code int NOT NULL CONSTRAINT pk_lower PRIMARY KEY);",
+            );
+        }
+        parent("    \"1\": {}\n");
+        child(
+            "foreign_keys:\n  fk_t_parent:\n    columns: [parent_code]\n    \
+             references: dbo.parent(code)\n",
+        );
+        d.run(&["plan", "--db", own.connection()])
+    };
+
+    let o = plan("variant-delete-ci", "Latin1_General_100_CI_AS");
+    let said = format!("{}{}", stdout(&o), stderr(&o));
+    assert_ne!(code(&o), 0, "{said}");
+    for words in [
+        "deletes rows of dbo.Parent and also changes the schema of what references it",
+        "dbo.t: + foreign key fk_t_parent (it is foreign key fk_t_parent into dbo.Parent)",
+    ] {
+        assert!(said.contains(words), "{words}: {said}");
+    }
+
+    let o = plan("variant-delete-cs", "Latin1_General_100_CS_AS");
+    assert_eq!(code(&o), 0, "{}{}", stdout(&o), stderr(&o));
+    assert!(stdout(&o).contains("fk_t_parent"), "{}", stdout(&o));
+    assert!(stdout(&o).contains("- row 2"), "{}", stdout(&o));
+}
+
 /// #1684: `bootstrap --sql --db` writes its script only as the build's last
 /// step, once every refusal has passed (one after the build is pinned in
 /// `flow_pg`'s definer test). Written first, it replaced the file with a script the same
