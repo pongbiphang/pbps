@@ -93,12 +93,13 @@ const ITEM_WITH_FEE: &str = "table: a.item\ncolumns:\n  id: {type: integer, null
 #[ignore = "needs live PostgreSQL 16 and 18"]
 fn a_deployer_without_usage_is_refused_only_by_a_statement_that_names_the_type() {
     servers(|admin, tag| {
-        for (lack, setup, refusal, grant) in [
+        for (lack, setup, refusal, grant, revoke) in [
             (
                 "schema",
                 "",
                 "permission denied for schema ext",
                 "GRANT USAGE ON SCHEMA ext",
+                "REVOKE USAGE ON SCHEMA ext",
             ),
             (
                 "type",
@@ -106,6 +107,7 @@ fn a_deployer_without_usage_is_refused_only_by_a_statement_that_names_the_type()
                  REVOKE USAGE ON DOMAIN ext.money2 FROM PUBLIC",
                 "permission denied for type ext.money2",
                 "GRANT USAGE ON DOMAIN ext.money2",
+                "REVOKE USAGE ON DOMAIN ext.money2",
             ),
         ] {
             let deployer = Deployer::new(admin, &format!("usage_{lack}_{tag}"));
@@ -168,22 +170,30 @@ fn a_deployer_without_usage_is_refused_only_by_a_statement_that_names_the_type()
             succeeds(approved_apply(&d, &deploying, &path, &[]));
             assert_eq!(text_of(connection, columns), "1");
 
-            // An expression that names the type is bound just before it runs,
-            // and that refusal says which schema the role may not use. A cast
-            // asks for nothing on the type itself.
-            if lack == "type" {
-                continue;
-            }
-            on_server(
-                connection,
-                &format!("REVOKE USAGE ON SCHEMA ext FROM {role}"),
-            );
+            // A stored expression that casts to the type needs the same rights
+            // as a column of it; only a query that casts does not. `plan` says
+            // it cannot bind the expression and leaves it to `apply`, which
+            // binds it just before the statement. Both keep the engine's
+            // sentence.
+            on_server(connection, &format!("{revoke} FROM {role}"));
             declare(
                 &d,
                 "a.item.yml",
                 &format!("{ITEM_WITH_FEE}checks:\n  ck_cast: price > 0::ext.money2\n"),
             );
-            planned(&d, &deploying, &path);
+            succeeds(d.run(&["plan"]));
+            d.commit();
+            let planning = d.run(&["plan", "--db", &deploying, "--out", path.to_str().unwrap()]);
+            assert_eq!(code(&planning), 0, "{}", said(&planning));
+            let unbound = format!(
+                "the CHECK `ck_cast` of a.item cannot be bound at plan time (SQLSTATE 42501: \
+                 {refusal}), so they are judged at apply only"
+            );
+            assert!(
+                said(&planning).contains(&unbound),
+                "{tag}: {}",
+                said(&planning)
+            );
             let allow = ["--allow", "constraint"];
             let refused = approved_apply(&d, &deploying, &path, &allow);
             assert_ne!(code(&refused), 0, "{}", said(&refused));
@@ -196,7 +206,7 @@ fn a_deployer_without_usage_is_refused_only_by_a_statement_that_names_the_type()
             }
             let checks = "SELECT count(*)::text FROM pg_constraint WHERE conname = 'ck_cast'";
             assert_eq!(text_of(connection, checks), "0");
-            on_server(connection, &format!("GRANT USAGE ON SCHEMA ext TO {role}"));
+            on_server(connection, &format!("{grant} TO {role}"));
             succeeds(approved_apply(&d, &deploying, &path, &allow));
             assert_eq!(text_of(connection, checks), "1");
         }
