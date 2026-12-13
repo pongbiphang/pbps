@@ -437,11 +437,16 @@ fn retained2354_arrays_domains_chains_and_type_moves_preserve_bound_values() {
 fn retained2354_collations_floats_arguments_and_unavailable_scratch_rebuild() {
     for server in servers() {
         for (i, before, after) in [
-            // Toward `"C"`: a resolved plan that newly names a collation
-            // such as `"POSIX"` fails with an internal evidence error
-            // (#3515). Either way the bound trees differ.
+            // Both directions: one plan newly names `"POSIX"`, which a
+            // resolved plan reads from the target (#3515); the other newly
+            // names `"C"`. Either way the bound trees differ.
             (
                 0,
+                "m <> 'sad' AND ('a' COLLATE \"C\") < ('z' COLLATE \"C\")",
+                "m <> 'blue' AND ('a' COLLATE \"POSIX\") < ('z' COLLATE \"POSIX\")",
+            ),
+            (
+                3,
                 "m <> 'sad' AND ('a' COLLATE \"POSIX\") < ('z' COLLATE \"POSIX\")",
                 "m <> 'blue' AND ('a' COLLATE \"C\") < ('z' COLLATE \"C\")",
             ),
