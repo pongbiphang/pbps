@@ -11,6 +11,7 @@ pub(in super::super) fn finish_sort(
     declared: Side<'_>,
     dialect: &(impl Dialect + ?Sized),
     renames: Renames,
+    rebuilding: bool,
     mut errs: Vec<DiffError>,
 ) -> Diffed {
     for cycle in crate::order::rename_order::order(&mut planned, base, &renames, dialect) {
@@ -27,7 +28,7 @@ pub(in super::super) fn finish_sort(
     }
     // Only a plan nothing has refused: a refused one may hold names no order can
     // be read from, and its own reason is the one to say.
-    if errs.is_empty() {
+    if rebuilding && errs.is_empty() {
         let (placed, unordered) =
             super::super::rebuild_fold::place(planned, base, declared, dialect);
         planned = placed;

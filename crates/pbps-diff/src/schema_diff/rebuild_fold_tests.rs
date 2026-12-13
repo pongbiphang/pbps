@@ -648,7 +648,8 @@ fn a_rebuild_over_the_same_columns_is_planned() {
 
 /// A plan that asks for no rebuild is read by a pass only where reading it is
 /// how the pass learns that, and then once: columns added across many tables pay
-/// for nothing else, offline and on an engine that rebuilds no table (#2950).
+/// for nothing else, offline and on an engine that rebuilds no table. With no
+/// head, nothing looks for a rebuild's parts (#2950).
 #[test]
 fn a_plan_with_no_rebuild_is_read_at_most_once_by_each_pass() {
     let tables: Vec<String> = (0..20).map(|at| format!("t{at}")).collect();
@@ -678,11 +679,11 @@ fn a_plan_with_no_rebuild_is_read_at_most_once_by_each_pass() {
         )
     };
     let ages: Vec<_> = tables.iter().map(|t| (t.as_str(), 1)).collect();
-    // With no facts, the passes that cannot know without reading the plan:
-    // `gather`, `place`, `check_blocks` and `refuse_beside_columns`. With facts,
-    // `add_heads` too, which asks them which tables need a rebuild.
+    // With no facts, only `refuse_beside_columns` cannot know without reading
+    // the plan. With facts, `add_heads` too, which asks them which tables need a
+    // rebuild.
     let mut planned = Vec::new();
-    for (hints, passes) in [(Hints::default(), 4), (facts(&ages), 5)] {
+    for (hints, passes) in [(Hints::default(), 1), (facts(&ages), 2)] {
         CHANGES_READ.set(0);
         let (from, to) = sides();
         let diffed = crate::diff(from, to, &MinimalDialect, &hints).expect("plans");
@@ -694,4 +695,11 @@ fn a_plan_with_no_rebuild_is_read_at_most_once_by_each_pass() {
     let (from, to) = sides();
     assert!(unplanned_rebuilds(from, to, &MinimalDialect, &planned).is_empty());
     assert_eq!(CHANGES_READ.get(), planned.len());
+    // A comparison makes no refusal of a plan, so with no facts it reads nothing
+    // for a rebuild.
+    CHANGES_READ.set(0);
+    let (from, to) = sides();
+    let compared = crate::diff_partial(from, to, &MinimalDialect, &Hints::default());
+    assert_eq!(compared.changes.changes.len(), planned.len());
+    assert_eq!(CHANGES_READ.get(), 0);
 }

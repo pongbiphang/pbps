@@ -1561,20 +1561,46 @@ fn a_key_to_the_table_that_the_model_does_not_hold_refuses_its_rebuild() {
     );
 }
 
-/// A table under the name of a rename's middle step is not read, and the key it
-/// holds names its parent all the same.
+/// The reader reads not every table, and each holds keys as any other does: one
+/// under the name of a rename's middle step, one under a name of this tool's
+/// ledger, and one SQLite takes for a virtual table's shadow table by its name.
+/// A rebuild of the parent is refused when planned, and when run where the
+/// primary key changes under a key that names no column. Negative: a key of the
+/// same table to another one stops neither.
 #[test]
 fn a_key_held_by_a_table_the_reader_does_not_read_refuses_the_rebuild() {
-    let held = format!("{}u1", crate::names::RENAME_PREFIX);
-    let mut db = database(&format!(
-        "PRAGMA foreign_keys = OFF; CREATE TABLE t(a integer PRIMARY KEY); \
-         CREATE TABLE \"{held}\"(p integer REFERENCES t(a))"
-    ));
-    let c = db.connection();
-    let why = refusal_to_plan(c, &name("t"), &StoredLayout::default(), 10)
-        .expect("reads")
-        .expect("a key names it");
-    assert!(why.contains("has a foreign key to it"), "{why}");
+    let step = format!("{}u1", crate::names::RENAME_PREFIX);
+    let shadow = "; CREATE VIRTUAL TABLE docs USING fts5(body, content='')";
+    let table = "CREATE TABLE t(a integer PRIMARY KEY, b text); \
+                 CREATE TABLE other(a integer PRIMARY KEY)";
+    let mut changes = planned(table);
+    changes.key_changes = true;
+    for (child, after) in [
+        (step.as_str(), ""),
+        ("__pbps_state", ""),
+        ("docs_content", shadow),
+    ] {
+        let holding = |references: &str| {
+            format!("{table}; CREATE TABLE \"{child}\"(p integer REFERENCES {references}){after}")
+        };
+        let mut db = database(&["PRAGMA foreign_keys = OFF; ", &holding("t(a)")].concat());
+        let c = db.connection();
+        let why = refusal_to_plan(c, &name("t"), &StoredLayout::default(), 10)
+            .expect("reads")
+            .expect("a key names it");
+        let words = format!("the table `{child}` has a foreign key to it, on its column `p`");
+        assert!(why.contains(&words), "{child}: {why}");
+        lost(&holding("t"), &changes, &format!("`{child}`"));
+
+        let mut db = database(&["PRAGMA foreign_keys = OFF; ", &holding("other(a)")].concat());
+        assert_eq!(
+            refusal_to_plan(db.connection(), &name("t"), &StoredLayout::default(), 10)
+                .expect("reads"),
+            None,
+            "{child}"
+        );
+        assert_eq!(checked(&holding("other"), &changes), Ok(()), "{child}");
+    }
 }
 
 /// A catalog that cannot be read is an error, never `no key` and never

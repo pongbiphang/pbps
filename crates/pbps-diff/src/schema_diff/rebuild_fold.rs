@@ -34,9 +34,11 @@ fn read<I: Iterator>(changes: I) -> impl Iterator<Item = I::Item> {
     })
 }
 
-/// Adds the head of each rebuild the changes ask for. The parts stay where they
-/// are; [`gather`] moves them behind it once the plan is sorted. `identity` is
-/// the differ's own index of the declarations' identities.
+/// Adds the head of each rebuild the changes ask for, and says whether it added
+/// one: only then is there a part for [`gather`], [`place`] or [`check_blocks`]
+/// to see to. The parts stay where they are; [`gather`] moves them behind their
+/// head once the plan is sorted. `identity` is the differ's own index of the
+/// declarations' identities.
 pub(super) fn add_heads(
     base: Side<'_>,
     declared: Side<'_>,
@@ -44,19 +46,20 @@ pub(super) fn add_heads(
     dialect: &(impl Dialect + ?Sized),
     hints: &Hints,
     changes: &mut Vec<Change>,
-) {
+) -> bool {
     // A head is written from the facts read of the database. With none, as
     // offline and on an engine that rebuilds no table, no change is read.
     if hints.rebuilds.is_empty() {
-        return;
+        return false;
     }
     let asked: Vec<_> = asked(dialect, changes.iter())
         .into_keys()
         .cloned()
         .collect();
     if asked.is_empty() {
-        return;
+        return false;
     }
+    let before = changes.len();
     // Read once, for each table to look itself up in.
     let moving: BTreeSet<TableName> = read(changes.iter()).filter_map(moved).cloned().collect();
     for name in asked {
@@ -91,6 +94,7 @@ pub(super) fn add_heads(
             rowid,
         }));
     }
+    changes.len() > before
 }
 
 /// The tables `changes` hold a change of that the dialect has no statement for,

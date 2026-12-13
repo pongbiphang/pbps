@@ -3502,7 +3502,11 @@ In the planning transaction, for the tables the plan really rebuilds: a foreign
 key in or out by the two schemas (`Dialect::table_rebuild_refusals`), then, from
 one `rebuild::Snapshot` of the catalog for all of them, what the table holds
 that a rebuild would lose, a trigger the plan does not drop, a foreign key to it
-that the model leaves out (a `DEFERRABLE` one), and the row cap. A plan so reads
+that the model leaves out (a `DEFERRABLE` one, or one of a table the reader does
+not read), and the row cap. Keys are asked of every table `sqlite_schema` lists:
+SQLite takes a table standing under a virtual table's shadow name for that
+table's, by the name alone, with defensive mode on too, and its keys stay
+(measured on 3.54.1). A plan so reads
 the catalog twice, for the facts and for these, whatever the number of tables.
 The precheck does not ask about keys: what runs a rebuild handles them.
 

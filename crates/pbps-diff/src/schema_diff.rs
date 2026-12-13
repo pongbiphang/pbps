@@ -821,7 +821,7 @@ pub(crate) fn diff_partial_rebuilding(
         changes.extend(comments);
     }
     crate::order::drop_parameter_changes_of_rebuilt_indexes(&mut changes, |c| c);
-    rebuild_fold::add_heads(
+    let rebuilding = rebuild_fold::add_heads(
         base,
         declared,
         &index.declared,
@@ -857,9 +857,16 @@ pub(crate) fn diff_partial_rebuilding(
     // (#1908). The cache keeps equal keys in their original order, as the
     // stable sort did, so the order is the same.
     crate::order::normalization::sort_draft(&mut planned, |p| facts.key(p));
-    let planned = rebuild_fold::gather(planned, dialect, hints);
-    let mut diffed = finish_sort(planned, base, declared, dialect, renames, errs);
-    rebuild_fold::check_blocks(&diffed.changes.changes, dialect, &mut diffed.errors);
+    // Only a plan given a head has parts to move, to place or to check.
+    let planned = if rebuilding {
+        rebuild_fold::gather(planned, dialect, hints)
+    } else {
+        planned
+    };
+    let mut diffed = finish_sort(planned, base, declared, dialect, renames, rebuilding, errs);
+    if rebuilding {
+        rebuild_fold::check_blocks(&diffed.changes.changes, dialect, &mut diffed.errors);
+    }
     say_why(
         given,
         declared.schema,
