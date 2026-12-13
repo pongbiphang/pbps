@@ -64,8 +64,8 @@ fn provided(fact: &PartEffect<'_>) -> Option<Surface> {
 /// Whether a step rewrites `surface` in place: one statement lets the old
 /// binding go and binds anew, with no teardown in between. That is the
 /// model's `Rewritten`: a generated column's new expression, a partition's own
-/// default from one expression to another, and a module edit on an engine
-/// that does not rebuild modules (DEC-3222.1).
+/// default from one expression to another, and a module edit that replaces
+/// the module in place (DEC-3222.1, DEC-3438.1).
 fn rewrites(parts: &[PartEffect<'_>], surface: &Surface) -> bool {
     parts
         .iter()
@@ -1546,7 +1546,7 @@ mod departure {
     }
 
     /// A partition's own default rewritten from one expression to another, or
-    /// a module edited in place on an engine that does not rebuild modules,
+    /// a module edited in place (an `AlterModule` whose edit is `Replace`),
     /// lets its old binding go in its one step, so the drop of the routine it
     /// leaves follows it, and nothing puts it after that drop (#3222 review,
     /// finding 1). The same default set where the partition had none is a
@@ -1583,6 +1583,7 @@ mod departure {
         let edit = Change::Module(ModuleChange::AlterModule {
             id: "app.v".parse().unwrap(),
             module: module(view),
+            edit: pbps_model::ModuleEdit::Replace,
         });
         let on_view = [observed(routine("app.v"))];
         let found = edges(vec![edit, drop_routine()], &on_view);
