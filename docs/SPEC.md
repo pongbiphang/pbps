@@ -3520,8 +3520,10 @@ change of the key alone can make it one. Each replaces every row's rowid with
 the column's value and refuses a row where that is NULL or no integer, so it is
 gated as `narrowing` on the rebuild and by `change.narrowing-on-data`, and the
 rebuild's line says so (DEC-2950.35). A column that stops being the rowid keeps
-its values and the rows their rowids; it no longer numbers a new row, which the
-line says too.
+its values, and it no longer numbers a new row, which the line says too. The
+rows keep their rowids as well, unless another column becomes the rowid: where
+the key moves from one `integer` column to another, each row's rowid becomes the
+new key's value.
 
 The plan is refused by name, and nothing is written:
 

@@ -81,8 +81,9 @@ pub(super) fn add_heads(
 }
 
 /// The tables `changes` hold a change of that the dialect has no statement for,
-/// each with the first such change. Nothing of the schema is read for it.
-fn asked<'c>(
+/// each with the first such change. Nothing of the schema is read for it, so an
+/// offline plan and a connected one answer alike.
+pub(crate) fn asked<'c>(
     dialect: &(impl Dialect + ?Sized),
     changes: impl Iterator<Item = &'c Change>,
 ) -> BTreeMap<&'c TableName, &'c Change> {

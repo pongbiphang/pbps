@@ -1428,8 +1428,9 @@ pub struct RowidColumns {
     /// value it holds. Under the name the rebuild finds it by, after the plan's
     /// renames.
     pub taken: Option<ColumnName>,
-    /// The column that stops being the rowid: its values and the rows' rowids are
-    /// kept, and a new row is no longer numbered by it.
+    /// The column that stops being the rowid: its values are kept, and a new row
+    /// is no longer numbered by it. The rows keep their rowids only where no
+    /// other column is `taken`.
     pub given_up: Option<ColumnName>,
 }
 

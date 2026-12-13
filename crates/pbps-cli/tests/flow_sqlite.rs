@@ -2108,6 +2108,95 @@ fn a_replaced_column_keeps_the_key_index_and_check_that_name_it() {
     );
 }
 
+/// Offline, the drop and add a rebuild performs meet no rule about `ALTER
+/// TABLE`: the plan records the identities and is refused for needing the
+/// database, so `plan --db` has what it reads. Negative: where `ADD COLUMN`
+/// takes the new column, the sole column is still refused by the last-column
+/// rule.
+#[test]
+fn an_offline_plan_of_a_replaced_column_reaches_the_rebuild_refusal() {
+    let id = "  id: {type: integer, nullable: false}\n";
+    let plain = "  k: {type: text}\n";
+    let stamped = "  k: {type: text, default: CURRENT_TIMESTAMP}\n";
+    let other = "  b: {type: text, default: CURRENT_TIMESTAMP}\n";
+    let key = "primary_key: [id]\n";
+    let sole = |columns: &str| format!("columns:\n{columns}");
+    let held = |columns: &str, holder: &str| format!("columns:\n{id}{columns}{key}{holder}");
+    let index = "indexes:\n  ix_k: {columns: [k]}\n";
+    let check = "checks:\n  ck_k: k <> 'never'\n";
+    // The stand-in keeps a table of one column from being left with none.
+    let stand_in = sole("  z: {type: text}\n");
+    for (tag, was, without, now, rebuilt) in [
+        ("sole", sole(plain), &stand_in, sole(stamped), true),
+        ("renamed", sole(plain), &stand_in, sole(other), true),
+        (
+            "index",
+            held(plain, index),
+            &held("", ""),
+            held(stamped, index),
+            true,
+        ),
+        (
+            "check",
+            held(plain, check),
+            &held("", ""),
+            held(stamped, check),
+            true,
+        ),
+        ("in-place", sole(plain), &stand_in, sole(plain), false),
+    ] {
+        let p = SqliteProject::new(&format!("offline-replaced-{tag}"));
+        let git = |args: &[&str]| {
+            let out = Command::new("git")
+                .args(["-c", "user.name=t", "-c", "user.email=t@example.com"])
+                .args(["-c", "commit.gpgsign=false"])
+                .args(args)
+                .current_dir(&p.root)
+                .output()
+                .unwrap();
+            assert!(out.status.success(), "git {args:?}: {}", stderr(&out));
+        };
+        let run = |args: &[&str]| {
+            let out = p.pbps(args);
+            assert_eq!(code(&out), 0, "{tag} {args:?}: {}", stderr(&out));
+        };
+        p.write_schema("main.t.yml", &format!("table: main.t\n{was}"));
+        run(&["plan"]);
+        run(&["bootstrap", "--db", p.db_str(), "--create"]);
+        git(&["init", "-q"]);
+        git(&["add", "-A"]);
+        git(&["commit", "-q", "-m", "deployed"]);
+        p.write_schema("main.t.yml", &format!("table: main.t\n{without}"));
+        run(&["drop", "main.t.k", "--reason", "for a while"]);
+        run(&["plan"]);
+        p.write_schema("main.t.yml", &format!("table: main.t\n{now}"));
+        if without == &stand_in {
+            run(&["drop", "main.t.z", "--reason", "a stand-in"]);
+        }
+        let preview = p.dir.join("preview.plan.json");
+        let out = p.pbps(&["plan", "--out", preview.to_str().unwrap()]);
+        let said = format!("{}\n{}", stdout(&out), stderr(&out));
+        assert!(!preview.exists(), "{tag}: {said}");
+        if rebuilt {
+            assert!(
+                said.contains(
+                    "a table rebuild is planned only against a database, and this plan needs \
+                     one of `main.t` (add column)"
+                ),
+                "{tag}: {said}"
+            );
+            // Refused as out of date, had the offline run not written them.
+            let (_, said) = planned(&p, "connected.plan.json", &[]);
+            assert!(said.contains("rebuild table main.t "), "{tag}: {said}");
+        } else {
+            assert!(
+                said.contains("replaces every one of its columns"),
+                "{tag}: {said}"
+            );
+        }
+    }
+}
+
 const CHILD_OF_ITEMS: &str = "\
 table: main.child
 columns:

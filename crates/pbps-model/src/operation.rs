@@ -477,9 +477,8 @@ pub trait Owners {
         false
     }
 
-    /// Whether the plan rebuilds the table, so that the changes the rebuild
-    /// performs run no statement of their own.
-    fn rebuilds_table(&self, _table: &Uid) -> bool {
+    /// Whether `asks` accepts any change the plan holds of the table `table`.
+    fn any_change_of(&self, _table: &TableName, _asks: &dyn Fn(&Change) -> bool) -> bool {
         false
     }
 
@@ -505,6 +504,7 @@ pub struct PlanOwners<'p> {
     base: IdsIndex<'p>,
     desired: IdsIndex<'p>,
     rebuild: Option<rebuild::Bindings>,
+    by_table: std::sync::OnceLock<BTreeMap<TableName, Vec<&'p Change>>>,
 }
 
 impl<'p> PlanOwners<'p> {
@@ -516,6 +516,7 @@ impl<'p> PlanOwners<'p> {
             base: base.index(),
             desired: desired.index(),
             rebuild: None,
+            by_table: Default::default(),
         }
     }
 
@@ -575,11 +576,21 @@ impl Owners for PlanOwners<'_> {
         self.rebuild.is_some()
     }
 
-    // Scanned, not indexed: asked only of a table that replaces every column.
-    fn rebuilds_table(&self, table: &Uid) -> bool {
-        self.names.changes().iter().any(|p| {
-            matches!(&p.change, Change::Table(TableChange::RebuildTable { uid, .. }) if uid == table)
-        })
+    fn any_change_of(&self, table: &TableName, asks: &dyn Fn(&Change) -> bool) -> bool {
+        // Indexed once, when first asked: every table of a plan may ask.
+        let by_table = self.by_table.get_or_init(|| {
+            let mut by_table: BTreeMap<_, Vec<_>> = BTreeMap::new();
+            for step in self.names.changes() {
+                if let Some(table) = step.change.table() {
+                    by_table
+                        .entry(table.clone())
+                        .or_default()
+                        .push(&step.change);
+                }
+            }
+            by_table
+        });
+        (by_table.get(table)).is_some_and(|changes| changes.iter().any(|change| asks(change)))
     }
 
     fn table(&self, name: &TableName, spelling: Spelling) -> Result<Uid, OwnerError> {

@@ -3543,8 +3543,10 @@ Measured on the bundled library: a column that becomes the rowid, however it
 does, gives each row the column's value as its rowid; a NULL there would be
 numbered, which the precheck refuses, and a value that is no integer fails the
 copy. That is `Narrowing` on the rebuild. A column that stops being the rowid
-keeps its values, and the rows their rowids; only a later insert is no longer
-numbered, which is said and not gated. `change.narrowing-on-data` notes a taken
+keeps its values, and only a later insert is no longer numbered by it, which is
+said and not gated. The rows keep their rowids as well unless another column
+takes the rowid: where the key moves from `k` to `j`, the rowids become `j`'s,
+gated on `j`. `change.narrowing-on-data` notes a taken
 column once, on the rebuild, and never on its retype as well: the retype's words
 say the conversion is unchecked, which is false here. SQLite takes `'007'` and
 `'7.0'` as 7 and `'1e2'` as 100, and refuses `'7.5'` or a word.
@@ -3599,9 +3601,8 @@ about an `ALTER TABLE ... DROP COLUMN` do not apply, and each refused a plan the
 rebuild can run:
 
 - the last-column order and the requirement it states (DEC-2963.1): a rebuilt
-  table drops no column, so the pass leaves the drops a rebuild performs and,
-  where the plan rebuilds the table (`Owners::rebuilds_table`), no order is
-  required;
+  table drops no column, so neither is asked of a table whose changes ask for a
+  rebuild;
 - an index or check that holds the column (DEC-2990.1, DEC-3272.1): the rebuild
   writes it over the column declared under that name. A column dropped for good
   is refused as before;
@@ -3609,6 +3610,12 @@ rebuild can run:
   gives, so a column that key names is not held by the stored one;
 - the rebuild precheck's "the primary key changes": a key over a replaced column
   changes, though it reads the same.
+
+The differ's two are asked of the table's changes
+(`Dialect::needs_table_rebuild`), not of the rebuild it plans: an offline plan
+plans none, and a refusal there that the rebuild would not make sent the user
+between `plan` and `plan --db` with no way on. Offline such a plan now records
+the identities and is refused for needing the database.
 
 A view that reads the replaced column is still refused by the connected check.
 The view would read the new column under the old name without a change of its

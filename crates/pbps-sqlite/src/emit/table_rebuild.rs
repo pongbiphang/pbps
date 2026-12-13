@@ -7,6 +7,8 @@
 //! foldable changes of its table that follow it with nothing between. A part
 //! writes no statement, and its rebuild writes them all.
 
+use std::collections::BTreeSet;
+
 use pbps_dialect::{Created, DialectError, NewKey, RebuildCheck, RebuildSequence, WrittenTable};
 use pbps_model::{
     Change, ColumnChange, ColumnName, ConstraintChange, DropGuard, IndexChange, ModuleChange,
@@ -346,7 +348,8 @@ pub(crate) fn emit(changes: &[PlannedChange], head: usize) -> Sql {
         )));
     }
 
-    let added: Vec<&ColumnName> = parts(changes, head, name)
+    // A set: each column of a wide table and of its key asks it.
+    let added: BTreeSet<&ColumnName> = parts(changes, head, name)
         .filter_map(|planned| {
             if let Change::Column(ColumnChange::AddColumn { name, .. }) = &planned.change {
                 Some(name)

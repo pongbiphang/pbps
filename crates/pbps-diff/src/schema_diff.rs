@@ -134,6 +134,7 @@ use partitions::refusals::refuse_partition_changes;
 use partitions::refusals::{refuse_own_parts_of_dropped_columns, refuse_owns_after_copies};
 pub use partitions::rehearsal::{AdditionQuestion, Question, Questions, candidates, questions};
 use partitions::rehearsal::{leave_to_engine, record_additions, say_skipped};
+pub(crate) use rebuild_fold::asked as tables_asking_a_rebuild;
 pub use rebuild_fold::unplanned_rebuilds;
 pub use restoration::restoration_comparison;
 use roles::diff_roles;
@@ -770,25 +771,25 @@ pub(crate) fn diff_partial_rebuilding(
         let Some(before) = base.schema.tables.get(base_name) else {
             continue;
         };
-        let rebuilt = own_changes.iter().any(|c| dialect.needs_table_rebuild(c))
-            && index
-                .declared
-                .table_uid(table)
-                .is_some_and(|uid| hints.rebuilds.contains_key(uid));
+        // A rebuild writes what holds a column over the one declared under its
+        // name, so replacing it there drops nothing from under them. Asked of
+        // the changes, not of the rebuild's facts: an offline plan has none, and
+        // has to reach its own refusal of the rebuild. The names are folded once,
+        // since a wide table may drop many.
+        let rebuilt = own_changes.iter().any(|c| dialect.needs_table_rebuild(c));
+        let replacing: BTreeSet<_> = (declared.schema.tables.get(table))
+            .filter(|_| rebuilt)
+            .into_iter()
+            .flat_map(|t| t.columns.keys().map(|c| dialect.fold_ident(c.raw())))
+            .collect();
         hazards.extend(column_hazards(
             table,
             before,
             &renames.apply(before, base_name),
             declared.schema.tables.get(table),
-            // A rebuild writes what holds a column over the one declared under
-            // its name, so replacing it there drops nothing from under them.
             own_changes.into_iter().filter(|change| {
-                !(rebuilt
-                    && matches!(change, Change::Column(ColumnChange::DropColumn { column, .. })
-                    if declared.schema.tables.get(table).is_some_and(|t| {
-                        let dropped = dialect.fold_ident(column.name.raw());
-                        t.columns.keys().any(|c| dialect.fold_ident(c.raw()) == dropped)
-                    })))
+                !matches!(change, Change::Column(ColumnChange::DropColumn { column, .. })
+                    if replacing.contains(&dialect.fold_ident(column.name.raw())))
             }),
             dialect,
             &mut errs,
