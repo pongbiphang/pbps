@@ -1057,9 +1057,13 @@ engine would have had to repeat all of them.
 `plan` now refuses the combination, once, in `pbps-diff`, for every engine:
 
 - a foreign key into the table added, dropped or restated;
-- a referencing column renamed, retyped, recollated, recomputed, filled as it
-  is added, or given a new default or numbering source, whether by the
-  column's own change, by one partition's default, or by its domain's;
+- a referencing column renamed, retyped, recollated, recomputed, or filled as
+  it is added;
+- a change to a default source of a referencing column (its own default or
+  numbering, a partition's override, its domain's default, which includes that
+  of a domain its domain is built on), in either direction, whether or not the
+  column's effective default changes. The rule does not compute which default
+  applies, so it needs no model of the engine's precedence;
 - a partition brought into or taken out of a tree, by attaching or detaching
   it or by creating or dropping it, where it or a table above it holds such a
   key. A sibling's own key is not its key.

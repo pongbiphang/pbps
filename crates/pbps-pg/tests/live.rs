@@ -23095,7 +23095,7 @@ async fn a_delete_beside_a_partition_that_holds_a_key_into_its_table_is_refused(
 
     for (changed, intents, what) in [
         (&dropped, &drop_intent[..], "drops partition"),
-        (&defaulted, &[][..], "a new default"),
+        (&defaulted, &[][..], "changes the default"),
     ] {
         let changed_ids = mint_ids(changed, &ids, intents);
         let diffed = |declared: &Schema| {

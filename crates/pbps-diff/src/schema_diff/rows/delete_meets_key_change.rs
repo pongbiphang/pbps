@@ -4,10 +4,14 @@
 //! The pre-delete probe counts the rows that reference a deleted row over the
 //! keys, columns and partitions as they are stored before the first statement.
 //! A key the plan adds, drops or restates, a referencing column it renames,
-//! converts, fills or re-defaults, and a partition of a table holding such a
-//! key that it brings in or takes out, would make that count an answer about
-//! another schema. Refusing the combination once, here, spares every engine's
-//! probe from simulating it.
+//! converts or fills, a source of such a column's default it changes, and a
+//! partition of a table holding such a key that it brings in or takes out,
+//! would make that count an answer about another schema. Refusing the
+//! combination once, here, spares every engine's probe from simulating it.
+//!
+//! A default is asked about by its sources, not its value: which one applies
+//! is not computed, so a change to any of them is refused, one that another
+//! source overrides included.
 //!
 //! This is a question about a plan that is applied, so the read-only comparisons
 //! (`verify`, `state diff`, `diff --db`) do not ask it: two plans applied one
@@ -16,7 +20,7 @@
 use super::*;
 use crate::identity::type_refs::{TypeIdentity, TypeResolver, TypeSide};
 use pbps_model::plan_names::{At, Holder, PlanNames};
-use pbps_model::{ColumnRef, DomainDelta, DomainHalf, IdsIndex, Uid};
+use pbps_model::{ColumnRef, DomainDelta, DomainHalf, IdsIndex, ManagedType, Uid};
 
 /// What reaches the rows of one table a plan deletes from.
 struct Reach<'a> {
@@ -114,41 +118,26 @@ pub(crate) fn refuse_deletes_beside_reference_changes(
                 }
             }
             Change::Column(change) => note_column(change, &mut reaches),
-            // One partition's own default, or its parent's put back. With
-            // neither, the column is left with none, as for any other column.
+            // One partition's override of a default, set, changed or removed.
             Change::Partition(PartitionChange::SetPartitionDefault {
-                uid,
-                table,
-                column,
-                to,
-                fallback,
-                ..
-            }) if to.is_some() || fallback.is_some() => note_on_named_column(
+                uid, table, column, ..
+            }) => note_on_named_column(
                 &family(uid),
                 column,
-                format!(
-                    "gives column {} a new default",
-                    table.column(column).shown()
-                ),
+                changed_default(&table.column(column)),
                 &mut reaches,
             ),
-            // A domain's default is the default of each column of that domain
-            // that has none of its own. The half that loosens carries it.
+            // A domain's default, set, changed or removed, for each column of
+            // that domain. The half that loosens carries it.
             Change::TypeValue(TypeValueChange::AlterDomain {
                 uid,
                 from,
                 to,
                 half: DomainHalf::Loosen,
                 ..
-            }) if DomainDelta::of(from, to)
-                .is_some_and(|delta| matches!(delta.default, Some(Some(_)))) =>
-            {
-                for (uid, column) in columns_taking_the_default(declared, &after, uid) {
-                    note_on_column(
-                        uid,
-                        format!("gives column {} a new default", column.shown()),
-                        &mut reaches,
-                    );
+            }) if DomainDelta::of(from, to).is_some_and(|delta| delta.default.is_some()) => {
+                for (uid, column) in columns_of_domain(declared, &after, uid) {
+                    note_on_column(uid, changed_default(&column), &mut reaches);
                 }
             }
             Change::TypeValue(TypeValueChange::EnumRebuild {
@@ -242,7 +231,6 @@ pub(crate) fn refuse_deletes_beside_reference_changes(
                 PartitionChange::RebuildPartitionedTable(_)
                 | PartitionChange::CopyTableRows(_)
                 | PartitionChange::AnalyzeTableTree(_)
-                | PartitionChange::SetPartitionDefault { .. }
                 | PartitionChange::SetPartitionNotNull { .. },
             )
             | Change::Constraint(
@@ -297,6 +285,10 @@ pub(crate) fn refuse_deletes_beside_reference_changes(
 
 fn added_key(table: &TableName, name: &pbps_model::ObjectLocalName) -> String {
     format!("adds foreign key {} on {}", name.shown(), table.shown())
+}
+
+fn changed_default(column: &ColumnRef) -> String {
+    format!("changes the default of column {}", column.shown())
 }
 
 /// `name` and the tables it is a partition under, the nearest first.
@@ -384,25 +376,16 @@ fn note_named_keys<'a>(
     }
 }
 
-/// The declared columns whose default is the domain `domain`'s: those of that
-/// type itself, not of an array of it, that declare no default of their own.
-fn columns_taking_the_default<'a>(
+/// The declared columns of the domain `domain`, or of a domain built on it.
+fn columns_of_domain<'a>(
     declared: Side<'a>,
     ids: &IdsIndex<'a>,
     domain: &Uid,
 ) -> Vec<(&'a Uid, ColumnRef)> {
-    let types = TypeResolver::new(declared.ids, declared.ids);
     let mut columns = Vec::new();
     for (name, table) in &declared.schema.tables {
         for (column, spec) in &table.columns {
-            let of_domain = !spec.ty.is_array()
-                && spec.ty.type_ref().is_some_and(|ty| {
-                    matches!(
-                        types.resolve(TypeSide::Desired, ty),
-                        TypeIdentity::Declared(uid) if uid == domain
-                    )
-                });
-            if of_domain && spec.value_source == ValueSource::None {
+            if of_domain(declared, &spec.ty, domain) {
                 let column = name.column(column);
                 if let Some(uid) = ids.column_uid(&column) {
                     columns.push((uid, column));
@@ -411,6 +394,36 @@ fn columns_taking_the_default<'a>(
         }
     }
     columns
+}
+
+/// Whether `ty` is the domain `domain`, itself or through the domains it is
+/// built on. An array takes no default from its element type.
+fn of_domain(declared: Side<'_>, ty: &ColumnType, domain: &Uid) -> bool {
+    let types = TypeResolver::new(declared.ids, declared.ids);
+    let mut seen = BTreeSet::new();
+    let mut next = Some(ty);
+    while let Some(ty) = next.filter(|ty| !ty.is_array()) {
+        let Some(TypeIdentity::Declared(uid)) = ty
+            .type_ref()
+            .map(|name| types.resolve(TypeSide::Desired, name))
+        else {
+            return false;
+        };
+        if uid == domain {
+            return true;
+        }
+        if !seen.insert(uid) {
+            return false;
+        }
+        let definition = types
+            .name(TypeSide::Desired, uid)
+            .and_then(|name| declared.schema.types.get(name));
+        next = match definition {
+            Some(ManagedType::Domain { base, .. }) => Some(base),
+            Some(ManagedType::Enum { .. }) | None => None,
+        };
+    }
+    false
 }
 
 /// What a column change does to a referencing column, where it does anything to
@@ -435,21 +448,8 @@ fn note_column(change: &ColumnChange, reaches: &mut BTreeMap<&Uid, Reach<'_>>) {
         ColumnChange::AlterColumnType { uid, column, .. } => {
             (uid, format!("retypes column {}", column.shown()))
         }
-        ColumnChange::AlterColumnDefault {
-            uid,
-            column,
-            to: Some(_),
-            ..
-        } => (
-            uid,
-            format!("gives column {} a new default", column.shown()),
-        ),
-        ColumnChange::AlterColumnNumbering {
-            uid, column, to, ..
-        } if *to != ValueSource::None => (
-            uid,
-            format!("gives column {} a new default", column.shown()),
-        ),
+        ColumnChange::AlterColumnDefault { uid, column, .. }
+        | ColumnChange::AlterColumnNumbering { uid, column, .. } => (uid, changed_default(column)),
         ColumnChange::AlterColumnExpression { uid, column, .. } => {
             (uid, format!("recomputes column {}", column.shown()))
         }
@@ -463,8 +463,6 @@ fn note_column(change: &ColumnChange, reaches: &mut BTreeMap<&Uid, Reach<'_>>) {
             format!("adds and fills column {}", table.column(name).shown()),
         ),
         ColumnChange::AddColumn { .. }
-        | ColumnChange::AlterColumnDefault { .. }
-        | ColumnChange::AlterColumnNumbering { .. }
         // A dropped column takes its key with it, and that drop is named.
         | ColumnChange::DropColumn { .. }
         | ColumnChange::AlterColumnNullability { .. }

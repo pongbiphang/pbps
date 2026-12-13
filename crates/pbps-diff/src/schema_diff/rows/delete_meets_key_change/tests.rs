@@ -192,14 +192,57 @@ fn a_change_to_a_referencing_column_is_refused_beside_the_delete() {
     col(&mut recollated, "dbo.ticket", "status").collation = Some(Collation::new("other"));
     refused_only_beside_the_delete(&world(), recollated, "retypes column dbo.ticket.status");
 
-    let mut defaulted = world();
-    col(&mut defaulted, "dbo.ticket", "status").value_source =
-        ValueSource::Default("'open'".into());
-    refused_only_beside_the_delete(
-        &world(),
-        defaulted,
-        "gives column dbo.ticket.status a new default",
+    // A default set, changed or removed.
+    let what = "changes the default of column dbo.ticket.status";
+    let defaulted = |value: &str| {
+        let mut s = world();
+        col(&mut s, "dbo.ticket", "status").value_source = ValueSource::Default(value.into());
+        s
+    };
+    refused_only_beside_the_delete(&world(), defaulted("'open'"), what);
+    refused_only_beside_the_delete(&defaulted("'closed'"), defaulted("'open'"), what);
+    refused_only_beside_the_delete(&defaulted("'open'"), world(), what);
+}
+
+/// The stand-in dialect plans no numbering change, so the step is put on a
+/// plan it did produce.
+#[test]
+fn a_numbering_source_taken_from_a_referencing_column_is_refused_beside_the_delete() {
+    let base = world();
+    let declared = without_closed(world());
+    let plan = planned(&base, &declared, &[]).unwrap();
+    let ctx = Context {
+        operator: "test".into(),
+        today: "2026-12-13".into(),
+    };
+    let ids = crate::resolve(&base, &Default::default(), &[], &ctx)
+        .unwrap()
+        .ids;
+    let side = |schema| Side { schema, ids: &ids };
+    let ask = |table: &str, column: &str| {
+        let column = table_name(table).column(ColumnName::from(column));
+        let mut changed = plan.changes.clone();
+        changed.push(PlannedChange::new(Change::Column(
+            ColumnChange::AlterColumnNumbering {
+                uid: ids.index().column_uid(&column).unwrap().clone(),
+                column,
+                ty: "varchar(20)".parse().unwrap(),
+                from: ValueSource::Sequence(pbps_model::OwnedSequence::serial()),
+                to: ValueSource::None,
+            },
+        )));
+        refuse_deletes_beside_reference_changes(side(&base), side(&declared), &changed, &[])
+    };
+    let said = ask("dbo.ticket", "status");
+    assert!(
+        matches!(
+            said.as_slice(),
+            [DiffError::DeleteBesideReferenceChange { what, .. }]
+                if what == &["changes the default of column dbo.ticket.status"]
+        ),
+        "{said:?}"
     );
+    assert_eq!(ask("dbo.ticket", "note"), []);
 }
 
 /// A renamed column is the same column, followed by its identity.
@@ -288,11 +331,11 @@ fn changes_that_reach_no_row_of_the_table_are_planned_beside_its_delete() {
     at(&mut unrelated, "dbo.other").foreign_keys.clear();
     planned(&world(), &without_closed(unrelated), &[]).unwrap();
 
-    // A referencing column that only loses its default holds what it held.
-    let mut defaulted = world();
-    col(&mut defaulted, "dbo.ticket", "status").value_source =
-        ValueSource::Default("'open'".into());
-    planned(&defaulted, &without_closed(world()), &[]).unwrap();
+    // A default of a column no key into the table holds, set or removed.
+    let mut noted = world();
+    col(&mut noted, "dbo.ticket", "note").value_source = ValueSource::Default("1".into());
+    planned(&world(), &without_closed(noted.clone()), &[]).unwrap();
+    planned(&noted, &without_closed(world()), &[]).unwrap();
 }
 
 /// `dbo.event`, partitioned by `ts`, holds a key into `into`; `dbo.event_1` is
@@ -549,18 +592,20 @@ fn a_created_partition_of_a_referencing_table_is_refused_beside_the_delete() {
     }
 }
 
-/// One partition's own default is the one its own key's SET DEFAULT writes.
+/// A partition's override is a source of its column's default.
 #[test]
 fn a_partitions_default_on_a_referencing_column_is_refused_beside_the_delete() {
-    let what = "gives column dbo.event_1.status a new default";
+    let what = "changes the default of column dbo.event_1.status";
     for holder in ["dbo.event_1", "dbo.event"] {
         let base = with_key(tree(), holder, "dbo.status");
         let defaulted = own_default(base.clone(), "dbo.event_1", "'open'");
         let said = refused(&base, &without_closed(defaulted.clone()), &[], "dbo.status");
         assert!(said.contains(what), "{holder}: {said}");
         planned(&base, &defaulted, &[]).unwrap();
-        // Taken away, with no default above it either, nothing new is written.
-        planned(&defaulted, &without_closed(base.clone()), &[]).unwrap();
+        // Taken away, with no default above it either.
+        let said = refused(&defaulted, &without_closed(base.clone()), &[], "dbo.status");
+        assert!(said.contains(what), "{holder}: {said}");
+        planned(&defaulted, &base, &[]).unwrap();
     }
     // The override removed puts the parent's default back.
     let mut inheriting = with_key(tree(), "dbo.event_1", "dbo.status");
@@ -616,55 +661,107 @@ fn a_tree_of_more_than_two_levels_is_followed_to_its_top() {
     );
 }
 
-#[test]
-fn a_domains_new_default_on_a_referencing_column_is_refused_beside_the_delete() {
-    let domain = |default: Option<&str>| pbps_model::ManagedType::Domain {
-        base: "varchar(20)".parse().unwrap(),
+fn domain(base: &str, default: Option<&str>) -> pbps_model::ManagedType {
+    pbps_model::ManagedType::Domain {
+        base: base.parse().unwrap(),
         not_null: false,
         default: default.map(str::to_owned),
         checks: Default::default(),
         collation: None,
-    };
-    let world_typed = |default: Option<&str>, table: &str, column: &str| {
-        let mut s = world();
-        s.types.insert("dbo.code".parse().unwrap(), domain(default));
-        col(&mut s, table, column).ty = "dbo.code".parse().unwrap();
-        s
-    };
-    let what = "gives column dbo.ticket.status a new default";
-    for (from, to) in [(None, Some("'open'")), (Some("'closed'"), Some("'open'"))] {
+    }
+}
+
+/// `schema` with the domain `dbo.code` as the type of one column.
+fn of_code(mut schema: Schema, default: Option<&str>, table: &str, column: &str) -> Schema {
+    schema
+        .types
+        .insert("dbo.code".parse().unwrap(), domain("varchar(20)", default));
+    col(&mut schema, table, column).ty = "dbo.code".parse().unwrap();
+    schema
+}
+
+const DEFAULTS: [(Option<&str>, Option<&str>); 3] = [
+    (None, Some("'open'")),
+    (Some("'closed'"), Some("'open'")),
+    (Some("'open'"), None),
+];
+
+#[test]
+fn a_domains_default_on_a_referencing_column_is_refused_beside_the_delete() {
+    let what = "changes the default of column dbo.ticket.status";
+    for (from, to) in DEFAULTS {
         refused_only_beside_the_delete(
-            &world_typed(from, "dbo.ticket", "status"),
-            world_typed(to, "dbo.ticket", "status"),
+            &of_code(world(), from, "dbo.ticket", "status"),
+            of_code(world(), to, "dbo.ticket", "status"),
             what,
         );
+        // Refused too where the column's own default is the one that applies.
+        let overridden = |default| {
+            let mut s = of_code(world(), default, "dbo.ticket", "status");
+            col(&mut s, "dbo.ticket", "status").value_source =
+                ValueSource::Default("'closed'".into());
+            s
+        };
+        refused_only_beside_the_delete(&overridden(from), overridden(to), what);
     }
-    // Dropped, the column is left with none.
-    planned(
-        &world_typed(Some("'open'"), "dbo.ticket", "status"),
-        &without_closed(world_typed(None, "dbo.ticket", "status")),
-        &[],
-    )
-    .unwrap();
-    // A column of the domain that no key into the table holds.
-    planned(
-        &world_typed(None, "dbo.other", "kind"),
-        &without_closed(world_typed(Some("'a'"), "dbo.other", "kind")),
-        &[],
-    )
-    .unwrap();
-    // A column with a default of its own does not take the domain's.
-    let overridden = |default| {
-        let mut s = world_typed(default, "dbo.ticket", "status");
-        col(&mut s, "dbo.ticket", "status").value_source = ValueSource::Default("'closed'".into());
+}
+
+#[test]
+fn a_domains_default_under_a_partitions_override_is_refused_beside_the_delete() {
+    for holder in ["dbo.event_1", "dbo.event"] {
+        let overridden = |default| {
+            let keyed = with_key(tree(), holder, "dbo.status");
+            let typed = of_code(keyed, default, "dbo.event", "status");
+            own_default(typed, "dbo.event_1", "'closed'")
+        };
+        refused_only_beside_the_delete(
+            &overridden(None),
+            overridden(Some("'open'")),
+            "changes the default of column dbo.event.status",
+        );
+    }
+}
+
+/// The default of a domain that the column's domain is built on is a source
+/// too, whichever of the two an engine reads.
+#[test]
+fn a_default_under_a_domain_of_a_domain_is_refused_beside_the_delete() {
+    let built = |default| {
+        let mut s = world();
+        s.types
+            .insert("dbo.code".parse().unwrap(), domain("varchar(20)", default));
+        s.types
+            .insert("dbo.narrow".parse().unwrap(), domain("dbo.code", None));
+        col(&mut s, "dbo.ticket", "status").ty = "dbo.narrow".parse().unwrap();
         s
     };
-    planned(
-        &overridden(None),
-        &without_closed(overridden(Some("'open'"))),
-        &[],
-    )
-    .unwrap();
+    refused_only_beside_the_delete(
+        &built(None),
+        built(Some("'open'")),
+        "changes the default of column dbo.ticket.status",
+    );
+}
+
+#[test]
+fn a_domains_default_that_no_referencing_column_uses_is_planned_beside_the_delete() {
+    // A column no key holds, and a column of a key into another table.
+    for (table, column) in [("dbo.ticket", "note"), ("dbo.other", "kind")] {
+        for (from, to) in DEFAULTS {
+            planned(
+                &of_code(world(), from, table, column),
+                &without_closed(of_code(world(), to, table, column)),
+                &[],
+            )
+            .unwrap_or_else(|e| panic!("{table}.{column} {from:?} to {to:?}: {e:?}"));
+        }
+    }
+    // An array takes no default from its element's domain.
+    let listed = |default| {
+        let mut s = of_code(world(), default, "dbo.ticket", "note");
+        col(&mut s, "dbo.ticket", "status").ty = "dbo.code[]".parse().unwrap();
+        s
+    };
+    planned(&listed(None), &without_closed(listed(Some("'open'"))), &[]).unwrap();
 }
 
 #[test]

@@ -2716,13 +2716,16 @@ the declarations *do* move or remove goes through as the declared change it is.
 **A plan that deletes declared rows of a table does not also change what
 references it** (DEC-3439.1). `plan` refuses, naming both, when the same plan
 adds, drops or restates a foreign key into that table; renames, retypes,
-recollates, recomputes, fills or gives a new default to a column of such a key;
-or attaches, detaches, creates or drops a partition that holds such a key,
-its own or its parent's. The remedy is two plans: apply the key, column or
-partition change first, then delete the rows. A key the declarations do not
-hold cannot be seen at plan time. A row that is referenced through such a key
-when its delete runs is not deleted: the statement refuses and its
-transaction rolls back.
+recollates, recomputes or fills a column of such a key; changes a default
+source of such a column (its own default or numbering, a partition's override,
+its domain's default), in either direction, whether or not the column's
+effective default changes; or attaches, detaches, creates or drops a partition
+that holds such a key, its own or its parent's. The rule does not compute which
+default applies, so it needs no model of the engine's precedence. The remedy is
+two plans: apply the key, column or partition change first, then delete the
+rows. A key the declarations do not hold cannot be seen at plan time. A row
+that is referenced through such a key when its delete runs is not deleted: the
+statement refuses and its transaction rolls back.
 
 PostgreSQL row-security changes are transactional only, including a single
 flag change. Both planning and saved-plan admission refuse `--staged`
