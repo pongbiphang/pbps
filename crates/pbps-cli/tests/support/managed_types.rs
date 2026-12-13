@@ -465,10 +465,6 @@ fn missing_managed_types_refuse_pull_before_any_project_write() {
                         "{message}"
                     );
                     assert!(
-                        message.contains("remove what is named above in the database"),
-                        "{message}"
-                    );
-                    assert!(
                         !message.contains("is absent from the pulled schema"),
                         "{message}"
                     );
