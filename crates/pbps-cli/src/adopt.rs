@@ -502,9 +502,13 @@ pub(crate) fn left_out_of_recorded(
                 )
             }
             // A READER's omission only: a table a pass took out is answered from the one
-            // record below, whether or not the pass also wrote a limitation.
+            // record below, whether or not the pass also wrote a limitation. And only of
+            // the whole table: a limitation on a table the pull holds names a part of it
+            // (an index it could not express), which leaves nothing out to refuse, so it
+            // is not carried for the resolver to walk and discard.
             LimitationTarget::Relation(table)
                 if recorded_tables.contains(table)
+                    && !pulled.schema.tables.contains_key(table)
                     && !modules.contains(table)
                     && !taken_out.gone.contains_key(table) =>
             {
@@ -2335,6 +2339,43 @@ mod tests {
             .collect();
         assert_eq!(refused, ["app.found"]);
         assert_eq!(left_out.tables[&"app.found".parse().unwrap()], reason);
+    }
+
+    /// A limitation on a table the pull still holds names a part of it, not the table:
+    /// nothing is left out, so nothing is carried to the resolver (an empty `LeftOut`
+    /// costs nothing downstream). **Negative**: the same limitation on a recorded table
+    /// the pull does not hold is carried with the reader's words.
+    #[test]
+    fn a_limitation_on_a_table_the_pull_holds_leaves_nothing_out() {
+        use pbps_model::ids::IdsFile;
+        let mut pulled = Pulled::default();
+        pulled
+            .schema
+            .tables
+            .insert(TableName::new("app", "held"), table("integer", None));
+        for name in ["held", "absent"] {
+            pulled.limitations.push(Limitation {
+                target: LimitationTarget::Relation(TableName::new("app", name)),
+                detail: "an index it could not express".into(),
+            });
+        }
+        let mut ids = IdsFile::default();
+        for (k, name) in ["app.held", "app.absent"].iter().enumerate() {
+            ids.tables.insert(
+                format!("t_00000{k}").parse().unwrap(),
+                name.parse().unwrap(),
+            );
+        }
+        let left_out = left_out_of_recorded(&pulled, &ids, &TakenOut::default());
+        let carried: Vec<_> = left_out
+            .tables
+            .iter()
+            .map(|(t, why)| (t.shown().to_string(), why.as_str()))
+            .collect();
+        assert_eq!(
+            carried,
+            [("app.absent".to_string(), "an index it could not express")]
+        );
     }
 
     /// Each left-out table is refused with the reason its own pass recorded (DEC-3498.2): a
