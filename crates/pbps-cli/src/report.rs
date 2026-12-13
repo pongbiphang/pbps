@@ -1429,8 +1429,18 @@ fn performed<'a>(
     cs: &'a ChangeSet,
     dialect: &(impl pbps_dialect::Dialect + ?Sized),
 ) -> impl Fn(usize) -> Option<Cow<'static, str>> + 'a {
-    let notes: Vec<Option<Cow<'static, str>>> = dialect
-        .rebuild_heads(&cs.changes)
+    // A plan with no rebuild has nothing to say beside a line, so none of the
+    // two lists as long as the plan is built.
+    let rebuilds = cs
+        .changes
+        .iter()
+        .any(|p| matches!(p.change, Change::Table(TableChange::RebuildTable { .. })));
+    let heads = if rebuilds {
+        dialect.rebuild_heads(&cs.changes)
+    } else {
+        Vec::new()
+    };
+    let notes: Vec<Option<Cow<'static, str>>> = heads
         .into_iter()
         .zip(&cs.changes)
         .map(|(head, p)| {
@@ -1466,7 +1476,7 @@ fn performed<'a>(
             })
         })
         .collect();
-    move |at| notes[at].clone()
+    move |at| notes.get(at).cloned().flatten()
 }
 
 fn listed(
@@ -3129,6 +3139,35 @@ mod tests {
         let names = super::PlanNames::of(&plan.changes, &ids).unwrap();
         let connected = super::plan_for(&plan, &names, sqlite.as_ref());
         assert!(connected.contains(&explained), "{connected}");
+    }
+
+    /// A plan with no rebuild is listed without asking the dialect which changes
+    /// a rebuild performs, which answers with a list as long as the plan.
+    #[test]
+    fn a_plan_with_no_rebuild_asks_for_no_rebuild_heads() {
+        struct NotAsked;
+        impl pbps_dialect::Dialect for NotAsked {
+            fn rebuild_heads(&self, _: &[pbps_model::PlannedChange]) -> Vec<Option<usize>> {
+                panic!("asked about a plan that rebuilds nothing")
+            }
+
+            pbps_dialect::answers_of!(
+                pbps_dialect::MinimalDialect =>
+                name, normalize_type, type_change_risk, fold_ident, quote_ident, lexicon,
+                validate_table, intermediate_tables, transaction_framing, probe_framing
+            );
+        }
+        let table: pbps_model::TableName = "app.t".parse().unwrap();
+        let cs = ChangeSet {
+            changes: vec![PlannedChange::new(Change::Column(
+                pbps_model::ColumnChange::DropColumn {
+                    uid: "c_aaaaaa".parse().unwrap(),
+                    column: table.column("v"),
+                },
+            ))],
+        };
+        let listed = super::changes_for(&cs, &NotAsked);
+        assert!(listed.contains("drop column v"), "{listed}");
     }
 
     /// The put-back line says what the step does, from its strategy, and
