@@ -567,6 +567,43 @@ pub fn authorization_is_rehearsed_and_makes_no_server_principal(server: &str, ki
     );
 }
 
+/// A view whose only change is `schemabinding:` is restated from its
+/// declaration, so the selected resolver settles the plan (DEC-3206.3): the
+/// view binds against what the target holds when it is created again.
+/// Negative: a plan that restates no module needs no resolver.
+pub fn a_schemabinding_only_edit_is_resolved_and_applies(server: &str) {
+    let f = Fixture::new(server, "rehearse-bound", Kind::Server, &Options::default());
+    let need = |f: &Fixture| {
+        let out = f.plan(&["--format", "json"]);
+        assert_eq!(code(&out), 0, "{}", said(&out));
+        let report: serde_json::Value = serde_json::from_str(&stdout(&out))
+            .unwrap_or_else(|e| panic!("not JSON ({e}): {}", said(&out)));
+        report["data"]["resolver_assessment"].clone()
+    };
+    let bound = || {
+        text_on_server(
+            f.target(),
+            "SELECT CAST(OBJECTPROPERTY(OBJECT_ID('dbo.v'), 'IsSchemaBound') AS varchar(1));",
+        )
+    };
+    f.revise_row();
+    let assessment = need(&f);
+    assert_eq!(assessment["need"], "not_needed", "{assessment}");
+    std::fs::write(
+        f.d.dir.join("schema/view.yml"),
+        "view: dbo.v\nschemabinding: true\ndefinition: SELECT id, amount FROM dbo.t\n",
+    )
+    .unwrap();
+    f.d.commit();
+    assert_eq!(bound(), "0");
+    let assessment = need(&f);
+    assert_eq!(assessment["need"], "resolved", "{assessment}");
+    assert_eq!(assessment["rebuilt"], 1, "{assessment}");
+    let applied = f.apply("data-update");
+    assert_eq!(code(&applied), 0, "{}", said(&applied));
+    assert_eq!(bound(), "1");
+}
+
 /// The sessions the dead run's login still has on the scratch instance: until
 /// the server has seen them go, a sweep is right to call the run alive.
 fn sessions_of_run_logins(connection: &str) -> i64 {

@@ -8267,3 +8267,22 @@ also changes the plans no rebuild touches, and nothing orders their halves.
 `an_edit_the_resolved_order_does_not_split_stays_a_single_step`
 (`pbps-diff`), and live by
 `resolver_publishes_in_place_default_edits_without_dropping_their_function`.
+
+<a id="dec-3206-3"></a>
+
+**DEC-3206.3. The assessment asks the differ whether a module is restated
+(#3206).**
+
+**Context.** DEC-3206.1 counts every surface the plan creates or rebuilds.
+Whether a module's declaration changed was a second comparison, of kind and
+definition only. A view whose `schemabinding:`, `indexes:` or `clustered:`
+alone changed is restated by the differ and was `Unaffected` to the
+assessment, so a selected resolver did not run. The base of #3206 answers it
+the same way. Only SQL Server has these options.
+
+**Decision.** The assessment uses `module_delta`'s comparison
+(`module_delta_by`). There is no second one.
+
+**Pinned by** `a_module_restated_for_an_option_alone_asks_the_resolver`
+(`pbps-diff`), and on SQL Server by
+`rehearsal_mssql_resolves_a_schemabinding_only_edit_on_a_server_scratch`.

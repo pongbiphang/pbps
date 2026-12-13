@@ -717,10 +717,11 @@ fn redeclares(
     }
 }
 
-/// Whether the declaration of a module differs, as the differ decides it:
-/// after the dialect's normalization. A layout-only edit is no change there,
-/// so the rebuild an arrival makes of that module is still the candidate
-/// one, a question for the engine (#1526 review).
+/// Whether the declaration of a module differs, by the differ's own
+/// comparison: its kind, its options, or its definition after the dialect's
+/// normalization (DEC-3206.3). A layout-only edit is no change there, so the
+/// rebuild an arrival makes of that module is still the candidate one, a
+/// question for the engine (#1526 review).
 fn declared_differently(
     id: &pbps_model::ModuleId,
     base: crate::Side<'_>,
@@ -729,8 +730,8 @@ fn declared_differently(
 ) -> bool {
     match (base.schema.modules.get(id), desired.schema.modules.get(id)) {
         (Some(was), Some(now)) => {
-            was.kind != now.kind
-                || (engine.normalize)(&was.definition) != (engine.normalize)(&now.definition)
+            crate::schema_diff::module_delta_by(was, now, engine.normalize)
+                != crate::schema_diff::ModuleDelta::Unchanged
         }
         _ => true,
     }
@@ -2096,6 +2097,66 @@ mod tests {
             Answer::Rebuild,
             "{found:?}"
         );
+    }
+
+    /// A module restated for an option alone is built from its declaration
+    /// again, like one whose text changed (DEC-3206.1): what "changed" means
+    /// is the differ's own comparison. Negatives: the declaration as it stands,
+    /// and a description, restate nothing.
+    #[test]
+    fn a_module_restated_for_an_option_alone_asks_the_resolver() {
+        let view_id = Surface::Module("app.v".parse().unwrap());
+        let unique: pbps_model::Index = serde_json::from_value(serde_json::json!({
+            "columns": [{"name": "id", "descending": false}],
+            "unique": true
+        }))
+        .unwrap();
+        let options = |base: &Schema, edit: &dyn Fn(&mut pbps_model::ModuleOptions)| {
+            let mut desired = base.clone();
+            edit(
+                &mut desired
+                    .modules
+                    .get_mut(&"app.v".parse().unwrap())
+                    .unwrap()
+                    .options,
+            );
+            desired
+        };
+        let base = bound();
+        let indexed = options(&base, &|o| {
+            o.schemabinding = true;
+            o.indexes.insert("ux".into(), unique.clone());
+            o.indexes.insert("ix".into(), unique.clone());
+            o.clustered = Some("ux".into());
+        });
+        for (before, after) in [
+            (&base, options(&base, &|o| o.schemabinding = true)),
+            (&indexed, options(&indexed, &|o| o.schemabinding = false)),
+            (
+                &indexed,
+                options(&indexed, &|o| {
+                    o.indexes.retain(|name, _| name.raw() != "ix");
+                }),
+            ),
+            (
+                &indexed,
+                options(&indexed, &|o| o.clustered = Some("ix".into())),
+            ),
+        ] {
+            let found = assessed(before, &after);
+            assert_eq!(found.questions[&view_id], Answer::Rebuild, "{found:?}");
+            assert!(found.requires_resolution());
+        }
+        let mut described = indexed.clone();
+        described
+            .modules
+            .get_mut(&"app.v".parse().unwrap())
+            .unwrap()
+            .description = Some("why".into());
+        for after in [indexed.clone(), described] {
+            let found = assessed(&indexed, &after);
+            assert!(!found.requires_resolution(), "{found:?}");
+        }
     }
 
     /// An index's name leaves the relation namespace with it: a surface

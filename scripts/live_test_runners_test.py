@@ -319,7 +319,7 @@ else:
             self.assertEqual(kill[0][kill[0].index("--expected-tests") + 1], "6")
             rehearsal = [c for c in selected if "rehearsal2379_mssql_cases::" in c]
             self.assertEqual(len(rehearsal), 1)
-            self.assertEqual(rehearsal[0][rehearsal[0].index("--expected-tests") + 1], "12")
+            self.assertEqual(rehearsal[0][rehearsal[0].index("--expected-tests") + 1], "13")
         body = workflow.split("  resolver-mssql:\n")[1].split("  resolver-localdb:\n")[0]
         self.assertIn("source scripts/resolver-mssql-fixtures.sh", body)
         self.assertIn("fail-fast: false", body)

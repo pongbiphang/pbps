@@ -108,6 +108,7 @@ pub use exclusions::retyped_column;
 pub use modules::ModuleDelta;
 use modules::diff_modules;
 pub use modules::module_delta;
+pub(crate) use modules::module_delta_by;
 use modules::module_ranks;
 use modules::names_changing_hands;
 use modules::rebind_modules;

@@ -51,6 +51,18 @@ pub fn module_delta(
     after: &Module,
     dialect: &(impl Dialect + ?Sized),
 ) -> ModuleDelta {
+    module_delta_by(before, after, |definition| {
+        dialect.normalize_definition(definition)
+    })
+}
+
+/// [`module_delta`] for a caller that holds the dialect's normalization and
+/// not the dialect: the resolver's assessment (DEC-3206.3).
+pub(crate) fn module_delta_by(
+    before: &Module,
+    after: &Module,
+    normalize: impl Fn(&str) -> String,
+) -> ModuleDelta {
     // A trigger moved to another table needs no case of its own any
     // more: its table is part of its identity, so the move is a key
     // that is gone and a key that is new, and the two loops here
@@ -59,12 +71,12 @@ pub fn module_delta(
     // cannot turn a view into a procedure.
     if before.kind != after.kind {
         ModuleDelta::Rebuild
-    } else if dialect.normalize_definition(&before.definition)
+    } else if normalize(&before.definition)
         // The definition is compared after the dialect's lightweight
         // normalization, never by understanding it (SPEC §8.2). What
         // survives that is re-stated in full, which is idempotent and
         // keeps the permissions granted on the object.
-        != dialect.normalize_definition(&after.definition)
+        != normalize(&after.definition)
         // The option is part of what the module is: the engine
         // keeps it, refuses changes to what it reads while it
         // holds, and `CREATE OR ALTER` sets it either way.
