@@ -15908,7 +15908,11 @@ fn connected_plan_json_reports_unsupported_online_edition_as_a_finding() {
 
 /// A declared child row the plan does not name stays where it is, and the
 /// parent delete that would take it out is refused — with a retype of both key
-/// endpoints in the same plan, and without (issue #502).
+/// endpoints in the same revision, and without (issue #502).
+///
+/// With the retype there is no plan at all: a delete beside a change to what
+/// references the deleted row is refused at plan time, whatever the child's
+/// declaration says about it (DEC-3439.1).
 ///
 /// The review that prompted this proposed restoring unchanged foreign keys
 /// before the DML so that `ON DELETE CASCADE` could remove an unchanged child.
@@ -16011,6 +16015,37 @@ fn a_declared_child_row_survives_a_parent_delete_with_and_without_a_retype() {
         d.commit();
         let plan = d.dir.join("plan.json");
         let o = d.run(&["plan", "--db", &connection, "--out", plan.to_str().unwrap()]);
+        let rows = |sql: &str| {
+            rt.block_on(async {
+                let mut c = connect_live(&connection).await.expect("connect");
+                let r = c.query(sql).await.expect(sql);
+                r[0].try_get_at::<i32>(0).unwrap().unwrap()
+            })
+        };
+        if retyped {
+            let out = format!("{}{}", stdout(&o), stderr(&o));
+            assert_ne!(code(&o), 0, "cell {cell}: there is no such plan: {out}");
+            for words in [
+                "deletes rows of dbo.parent and also changes what references it",
+                "retypes column dbo.child.parent_code",
+                "apply the key or column change in a plan of its own first, then delete the rows \
+                 in a second plan",
+            ] {
+                assert!(out.contains(words), "cell {cell}: {words}: {out}");
+            }
+            // Nothing is written: no plan file, and the database is still what
+            // bootstrap recorded, both rows included.
+            assert!(!plan.exists(), "cell {cell}: {out}");
+            let v = d.run(&["verify", "--db", &connection]);
+            assert_eq!(code(&v), 0, "cell {cell}: {}{}", stdout(&v), stderr(&v));
+            assert_eq!(rows("SELECT COUNT(*) FROM dbo.parent;"), 2, "cell {cell}");
+            assert_eq!(
+                rows("SELECT COUNT(*) FROM dbo.child WHERE parent_code = 1;"),
+                1,
+                "cell {cell}: the child row must be untouched"
+            );
+            continue;
+        }
         assert_eq!(code(&o), 0, "cell {cell}: {}{}", stdout(&o), stderr(&o));
         let o = d.run(&[
             "apply",
@@ -16027,13 +16062,6 @@ fn a_declared_child_row_survives_a_parent_delete_with_and_without_a_retype() {
             "data-update,data-delete,destructive,constraint,narrowing,not-null,rename",
         ]);
         let out = format!("{}{}", stdout(&o), stderr(&o));
-        let rows = |sql: &str| {
-            rt.block_on(async {
-                let mut c = connect_live(&connection).await.expect("connect");
-                let r = c.query(sql).await.expect(sql);
-                r[0].try_get_at::<i32>(0).unwrap().unwrap()
-            })
-        };
         match child {
             Child::Unchanged => {
                 assert_ne!(
@@ -16043,13 +16071,9 @@ fn a_declared_child_row_survives_a_parent_delete_with_and_without_a_retype() {
                 );
                 // And it is refused over the row that would be orphaned,
                 // before any user data moves: both rows are where bootstrap
-                // left them. The two plans refuse in different words — the
-                // pre-delete count for the ordinary one, the rebuilt key's
-                // own check when the endpoints are retyped — and naming both
-                // is the point of the matrix.
+                // left them.
                 assert!(
-                    out.contains("still reference dbo.parent row `1`")
-                        || out.contains("no matching parent"),
+                    out.contains("still reference dbo.parent row `1`"),
                     "cell {cell}: the refusal must name the row it protects: {out}"
                 );
                 assert!(
