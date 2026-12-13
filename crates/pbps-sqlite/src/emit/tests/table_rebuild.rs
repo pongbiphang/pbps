@@ -644,27 +644,7 @@ fn counted(changes: &[PlannedChange], mode: PlanMode) -> Result<usize, DialectEr
 #[test]
 fn a_plan_of_rebuilds_is_not_read_again_for_each_part_or_table() {
     use table_rebuild::{HEAD_WALKS, WHOLE_PLAN_CHECKS};
-    let of = |table: &str| {
-        let mut before = table_of_three();
-        let after = before.clone();
-        before.columns.values_mut().for_each(|c| c.ty = ty("text"));
-        let mut parts = vec![rebuild_of(
-            table,
-            &before,
-            &after,
-            StoredLayout::by_name(&before),
-            false,
-        )];
-        for column in ["a", "b", "c"] {
-            let mut part = retype(column, "text", "integer");
-            if let Change::Column(ColumnChange::AlterColumnType { column, .. }) = &mut part.change {
-                column.table = tn(table);
-            }
-            parts.push(part);
-        }
-        parts
-    };
-    let changes = [of("t"), of("u")].concat();
+    let changes = [block("t"), block("u")].concat();
     let set = pbps_model::ChangeSet {
         changes: changes.clone(),
     };
@@ -681,6 +661,57 @@ fn a_plan_of_rebuilds_is_not_read_again_for_each_part_or_table() {
         changes: changes[1..4].to_vec(),
     };
     crate::catalog::inventory::refusals_from_the_plan(&headless).expect_err("no rebuild");
+}
+
+/// A rebuild of `table` that retypes each of its three columns.
+fn block(table: &str) -> Vec<PlannedChange> {
+    let mut before = table_of_three();
+    let after = before.clone();
+    before.columns.values_mut().for_each(|c| c.ty = ty("text"));
+    let layout = StoredLayout::by_name(&before);
+    let mut parts = vec![rebuild_of(table, &before, &after, layout, false)];
+    for column in ["a", "b", "c"] {
+        let mut part = retype(column, "text", "integer");
+        if let Change::Column(ColumnChange::AlterColumnType { column, .. }) = &mut part.change {
+            column.table = tn(table);
+        }
+        parts.push(part);
+    }
+    parts
+}
+
+/// Each rebuild asks whether its table has a renamed column, of the changes
+/// ahead of the first rebuild and of no other: none of them, in a plan that
+/// renames nothing. Negative: where there are renames, each table still finds
+/// its own and no other's.
+#[test]
+fn a_column_rename_is_searched_for_only_ahead_of_the_first_rebuild() {
+    use table_rebuild::RENAMES_SEARCHED;
+    let rename = |table: &str| {
+        PlannedChange::new(Change::Column(ColumnChange::RenameColumn {
+            uid: uid(UidKind::Column, table),
+            table: tn(table),
+            from: "was".into(),
+            to: "a".into(),
+            table_was: None,
+        }))
+    };
+    let asked = |changes: &[PlannedChange]| {
+        let read = RENAMES_SEARCHED.with(std::cell::Cell::get);
+        let flags: Vec<bool> = emitted(changes)
+            .expect("emits")
+            .iter()
+            .filter_map(|statement| statement.rebuild.as_ref().map(|check| check.renamed))
+            .collect();
+        (flags, RENAMES_SEARCHED.with(std::cell::Cell::get) - read)
+    };
+    let blocks = [block("t"), block("u")].concat();
+
+    assert_eq!(asked(&blocks), (vec![false, false], 0));
+    let both = [vec![rename("t"), rename("u")], blocks.clone()].concat();
+    assert_eq!(asked(&both), (vec![true, true], 3));
+    let second = [vec![rename("u")], blocks].concat();
+    assert_eq!(asked(&second), (vec![false, true], 2));
 }
 
 fn table_of_three() -> Table {

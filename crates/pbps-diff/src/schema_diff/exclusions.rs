@@ -247,9 +247,11 @@ pub(super) fn column_hazards<'a>(
     stated
 }
 
-/// A rebuild writes kept checks and predicates again from their text, which a
-/// rename does not rewrite: the old name there binds to no column, or to the one
-/// that takes it. Refused (DEC-2950.40).
+/// A rebuild writes kept checks and predicates again from their declared text,
+/// and only the engine knows what a word of it names once a column has a new
+/// name. So the text is not read: in a plan that renames a column of the table,
+/// each kept check, and each kept index that has a predicate or a key that is
+/// not a column, is refused (DEC-2950.40).
 pub(super) fn refuse_texts_over_renamed_columns(
     name: &TableName,
     before: &Table,
@@ -257,47 +259,47 @@ pub(super) fn refuse_texts_over_renamed_columns(
     dialect: &(impl Dialect + ?Sized),
     errs: &mut Vec<DiffError>,
 ) {
+    let renamed = changes.iter().find_map(|change| {
+        if let Change::Column(ColumnChange::RenameColumn { from, to, .. }) = change
+            && dialect.fold_ident(from.raw()) != dialect.fold_ident(to.raw())
+        {
+            Some((from.shown(), to.shown()))
+        } else {
+            None
+        }
+    });
+    let Some((old, new)) = renamed else {
+        return;
+    };
+    let reason = |object: &str| {
+        format!(
+            "column `{old}` is renamed to `{new}` in the plan that rebuilds its table, and the \
+             rebuild would write the {object} again from its declared text, which may be read \
+             differently once the column has its new name; rename the column in a plan of its \
+             own first, writing the text as the rename leaves it, then make the change that \
+             needs the rebuild (#3540)"
+        )
+    };
     let released = Released::of(name, changes.iter().copied());
-    for change in changes {
-        let Change::Column(ColumnChange::RenameColumn { from, to, .. }) = change else {
-            continue;
-        };
-        if dialect.fold_ident(from.raw()) == dialect.fold_ident(to.raw()) {
-            continue;
+    for key in before.checks.keys() {
+        if !released.checks.contains(key) {
+            let (table, name, reason) = (name.clone(), key.clone(), reason("check"));
+            errs.push(DiffError::CheckRefused {
+                table,
+                name,
+                reason,
+            });
         }
-        let (old, new) = (from.shown(), to.shown());
-        let reason = |object: &str| {
-            format!(
-                "column `{old}` is renamed to `{new}` while the {object} still reads the old name, \
-                 which the rebuild would write again; write the new name there in the same plan"
-            )
-        };
-        for (key, check) in &before.checks {
-            if !released.checks.contains(key)
-                && dialect.generation_may_read_column(&check.expression, from)
-            {
-                let (table, name, reason) = (name.clone(), key.clone(), reason("check"));
-                errs.push(DiffError::CheckRefused {
-                    table,
-                    name,
-                    reason,
-                });
-            }
-        }
-        for (key, index) in &before.indexes {
-            // A key that is a column is renamed with it; only text is not.
-            let texts = index.columns.iter().map(|c| &c.key);
-            let texts = texts.filter(|key| key.column().is_none());
-            if !released.indexes.contains(key)
-                && holds_column(texts, &[], index.filter.as_deref(), from, dialect)
-            {
-                let (table, name, reason) = (name.clone(), key.clone(), reason("index"));
-                errs.push(DiffError::IndexRefused {
-                    table,
-                    name,
-                    reason,
-                });
-            }
+    }
+    for (key, index) in &before.indexes {
+        let text = index.filter.is_some() || index.columns.iter().any(|c| c.key.column().is_none());
+        if text && !released.indexes.contains(key) {
+            let (table, name, reason) = (name.clone(), key.clone(), reason("index"));
+            errs.push(DiffError::IndexRefused {
+                table,
+                name,
+                reason,
+            });
         }
     }
 }

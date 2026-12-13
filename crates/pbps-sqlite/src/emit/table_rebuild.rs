@@ -229,6 +229,8 @@ thread_local! {
     pub(crate) static HEAD_WALKS: std::cell::Cell<usize> = const { std::cell::Cell::new(0) };
     /// How often it checked every rebuild of a plan.
     pub(crate) static WHOLE_PLAN_CHECKS: std::cell::Cell<usize> = const { std::cell::Cell::new(0) };
+    /// How many changes the searches for a column rename read.
+    pub(crate) static RENAMES_SEARCHED: std::cell::Cell<usize> = const { std::cell::Cell::new(0) };
 }
 
 /// The position of the rebuild the change at `position` is a part of.
@@ -453,10 +455,18 @@ pub(crate) fn emit(changes: &[PlannedChange], head: usize) -> Sql {
         table: name.clone(),
         columns: before.columns.keys().cloned().collect(),
         layout: (**stored).clone(),
-        renamed: changes[..head].iter().any(|planned| {
-            matches!(&planned.change, Change::Column(ColumnChange::RenameColumn { table, .. })
-                if is_of(Some(table), name))
-        }),
+        // The order puts column renames ahead of every rebuild, so the search
+        // ends at the first one. A rename it missed would leave the layout
+        // compared by name, which only refuses more.
+        renamed: changes
+            .iter()
+            .take_while(|planned| rebuilt(&planned.change).is_none())
+            .any(|planned| {
+                #[cfg(test)]
+                RENAMES_SEARCHED.with(|count| count.set(count.get() + 1));
+                matches!(&planned.change, Change::Column(ColumnChange::RenameColumn { table, .. })
+                    if is_of(Some(table), name))
+            }),
         statistics: *statistics,
         max_rows: *max_rows,
         // A key column replaced under its name is another key, whatever it reads as.

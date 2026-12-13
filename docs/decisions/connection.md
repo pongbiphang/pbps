@@ -3638,23 +3638,32 @@ a renamed table that is rebuilt and for no other.
 
 <a id="dec-2950-40"></a>
 
-**DEC-2950.40. A rebuild refuses declared text that still reads a renamed column's old name (#2950).**
+**DEC-2950.40. A plan that rebuilds a table and renames its column keeps no check or expression of the table (#2950).**
 A rebuild writes checks and partial-index predicates again from the
-declarations, and a rename rewrites only the text the file stores. pbps never
-rewrites SQL text (DEC-3325.1), so a plan that renames `a` to `z` and keeps
-`CHECK ("a" > 0)` would write a check over no column, which SQLite reads as the
-string `"a"` and which accepts `z = -1` (measured; unquoted and bracketed
-spellings fail in the rehearsal instead). The plan showed no constraint change.
+declarations. A rename rewrites only the text the file stores, and pbps never
+rewrites SQL text (DEC-3325.1). What a word of the declared text names can
+change with the rename, so the rebuild could write another constraint than the
+one that was there, and the plan would list no constraint change.
 
-So DEC-3272.1's refusal by name covers it: where the plan rebuilds a table and
-renames a column of it, a check or predicate the plan keeps that may read the
-old name, by the same scan, is refused until it writes the new name. It is
-refused too where another column takes the old name, since the kept text would
-move to it. A rename that changes only the case keeps the binding and is not
-asked. Defaults cannot name a column, and SQLite declarations hold no generated
-column or expression key.
+So the plan is refused where it rebuilds a table, renames a column of it, and
+keeps any check, or any index with a predicate or a key that is not a column.
+The text is not read. Scanning it for the old name (DEC-3272.1's test) was tried
+and is wrong in both directions, each measured:
 
-Not asked: a check or predicate the plan drops or adds, which the plan states,
-and which SQLite reads the same whether a rebuild or `ADD CONSTRAINT` writes it.
-Nor a rename with no rebuild: the file's own rename rewrites the text, and the
-apply's read-back finds it differs from the declaration and rolls back.
+- `CHECK ("a" > 0)` and a rename of `a` to `z`: `"a"` is no column any more, so
+  SQLite reads it as the string `'a'` and accepts `z = -1`.
+- `CHECK (status <> "blocked")` and a rename of `a` to `blocked`: the old name
+  is nowhere in it, and the word that was a string now names the column.
+- `CHECK (length(b) > 0)` and a rename of a column `length`: the word is the
+  function, which the rename leaves alone, and the scan refused a good plan.
+
+Only the engine knows what a token binds to; asking it in a scratch schema is
+#3540, and narrows this refusal. A rename that changes only the case changes no
+binding. A check or predicate the plan drops or adds is stated by the plan and
+written against the declared columns.
+
+The remedy is two plans: the rename alone, with each text written as the rename
+leaves it, then the change that needs the rebuild. Measured for all three cases
+above, and for a partial index: both apply and the constraint still holds. A
+rename alone with the text left as it was is not silent: the apply's read-back
+finds it differs from what the file stores and rolls back.

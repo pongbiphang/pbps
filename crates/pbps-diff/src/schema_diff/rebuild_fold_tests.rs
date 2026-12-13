@@ -283,6 +283,27 @@ fn a_renamed_column_stays_in_place_before_the_rebuild() {
     assert_eq!(names(after), ["a", "z"]);
 }
 
+/// SQLite's emitter looks for a table's column renames no further than the
+/// first rebuild, so every table's come ahead of every rebuild.
+#[test]
+fn every_column_rename_comes_ahead_of_every_rebuild() {
+    let columns: Declared<'_> = &[("a", "int", "a"), ("b", "int", "b")];
+    let after: Declared<'_> = &[("a", "bigint", "a"), ("z", "int", "b")];
+    let base = side(&[("x", columns), ("y", columns)]);
+    let declared = side(&[("x", after), ("y", after)]);
+    assert_eq!(
+        steps(&plan(&base, &declared, &facts(&[("x", 9), ("y", 3)]))),
+        [
+            "rename column x",
+            "rename column y",
+            "rebuild table y",
+            "alter column type y",
+            "rebuild table x",
+            "alter column type x"
+        ]
+    );
+}
+
 /// A rename onto the name of a column the same plan drops would run before the
 /// drop, which is inside the rebuild.
 #[test]
@@ -398,4 +419,66 @@ fn a_table_rename_chain_beside_a_rebuild_is_planned() {
             "alter column type u"
         ]
     );
+}
+
+/// What a rebuild writes again from text is kept only where no column of the
+/// table takes a new name, and the text is not read to decide it
+/// (DEC-2950.40). Negative: an index over columns alone, the same plan with no
+/// rename, and texts the plan replaces.
+#[test]
+fn a_rebuild_beside_a_column_rename_refuses_every_kept_text() {
+    // `b` is the column renamed; no text here names it.
+    let side_of = |column_name: &str, a: &str, text: &str| {
+        let mut side = side(&[("t", &[("a", a, "a"), (column_name, "int", "b")])]);
+        let t = side.0.tables.get_mut(&name("t")).unwrap();
+        t.checks.insert(
+            "ck".into(),
+            CheckConstraint {
+                expression: text.into(),
+            },
+        );
+        for (index, filter) in [("plain", None), ("partial", Some(text.to_owned()))] {
+            t.indexes.insert(
+                index.into(),
+                pbps_model::Index {
+                    columns: vec![IndexColumn {
+                        key: IndexKey::Column(column_name.into()),
+                        descending: false,
+                        opclass: None,
+                        collation: None,
+                        opclass_parameters: Default::default(),
+                    }],
+                    include: Vec::new(),
+                    unique: false,
+                    filter,
+                    method: Default::default(),
+                    storage_parameters: Default::default(),
+                    filegroup: None,
+                },
+            );
+        }
+        side
+    };
+    let base = side_of("b", "int", "a > 0");
+    let refused = |declared: &(Schema, IdsFile)| -> Vec<String> {
+        plan(&base, declared, &facts(&[("t", 1)]))
+            .errors
+            .iter()
+            .map(|error| {
+                if let DiffError::CheckRefused { name, .. } = error {
+                    format!("check {}", name.shown())
+                } else if let DiffError::IndexRefused { name, .. } = error {
+                    format!("index {}", name.shown())
+                } else {
+                    panic!("{error:?}")
+                }
+            })
+            .collect()
+    };
+    assert_eq!(
+        refused(&side_of("z", "bigint", "a > 0")),
+        ["check ck", "index partial"]
+    );
+    assert!(refused(&side_of("b", "bigint", "a > 0")).is_empty());
+    assert!(refused(&side_of("z", "bigint", "a > 1")).is_empty());
 }
