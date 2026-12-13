@@ -2720,8 +2720,8 @@ recollates, fills or gives a new default to a column of such a key; or attaches
 or detaches a partition that holds one. The remedy is two plans: apply the key
 or column change first, then delete the rows. A key the declarations do not
 hold cannot be seen at plan time. A row that is referenced through such a key
-when its delete runs is not deleted: the statement refuses and nothing is
-applied.
+when its delete runs is not deleted: the statement refuses and its
+transaction rolls back.
 
 PostgreSQL row-security changes are transactional only, including a single
 flag change. Both planning and saved-plan admission refuse `--staged`
