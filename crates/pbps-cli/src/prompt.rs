@@ -81,6 +81,7 @@ pub fn offers_carrying_rename(blockers: &[Blocker]) -> bool {
         | Blocker::IdentityReplaced { .. }
         | Blocker::UnrepresentableName { .. }
         | Blocker::MissingType { .. }
+        | Blocker::MissingTable { .. }
         | Blocker::MoveNotBesideDefault { .. } => false,
     })
 }
