@@ -23032,6 +23032,111 @@ async fn a_key_over_a_converted_column_never_lets_its_delete_through() {
     conn.drop().await;
 }
 
+/// A partition takes its parent's foreign key with it, and may hold one of its
+/// own, without any step naming the key. `plan` refuses a delete beside the
+/// statements that move either (DEC-3439.1).
+#[tokio::test]
+#[ignore = "needs a live PostgreSQL; set PBPS_TEST_PG_DB (see scripts/live-tests-pg.sh)"]
+async fn a_delete_beside_a_partition_that_holds_a_key_into_its_table_is_refused() {
+    let mut conn = TestDb::create("pull_data_partition_key").await;
+    let s = data_schema("partition_key");
+    fresh(&mut conn, &s).await;
+    conn.execute(&format!(
+        "CREATE TABLE {s}.p (code text PRIMARY KEY);
+         CREATE TABLE {s}.ev (ts integer, status text REFERENCES {s}.p)
+             PARTITION BY RANGE (ts);
+         CREATE TABLE {s}.ev_1 PARTITION OF {s}.ev FOR VALUES FROM (0) TO (10);
+         CREATE TABLE {s}.ev_2 PARTITION OF {s}.ev FOR VALUES FROM (10) TO (20);
+         CREATE TABLE {s}.log (ts integer, status text) PARTITION BY RANGE (ts);
+         CREATE TABLE {s}.log_1 PARTITION OF {s}.log FOR VALUES FROM (0) TO (10);
+         ALTER TABLE {s}.log_1 ADD CONSTRAINT log_1_status
+             FOREIGN KEY (status) REFERENCES {s}.p;
+         INSERT INTO {s}.p VALUES ('closed'), ('open');"
+    ))
+    .await
+    .expect("the fixture");
+    let name = |table: &str| TableName::new(&s, table);
+    let mut p = Table::default();
+    p.columns
+        .insert("code".into(), Column::new(ty("text")).not_null());
+    p.primary_key = Some(PrimaryKey {
+        name: None,
+        columns: vec!["code".into()],
+        storage_parameters: Default::default(),
+        filegroup: None,
+    });
+    with_data(
+        &mut p,
+        DataMode::Exact,
+        &[("closed", row(&[])), ("open", row(&[]))],
+    );
+    let mut scoping = Schema::default();
+    scoping.tables.insert(name("p"), p);
+    let seen = connected_base(&mut conn, &scoping, &s).await;
+    let ids = mint_ids(&seen, &IdsFile::default(), &[]);
+    let pg = Postgres::new();
+
+    let mut dropped = seen.clone();
+    dropped.tables.remove(&name("ev_2")).expect("ev_2");
+    let drop_intent = [Intent::DropTable {
+        table: name("ev_2"),
+        reason: "retired".parse().expect("a reason"),
+    }];
+    let mut defaulted = seen.clone();
+    defaulted
+        .tables
+        .get_mut(&name("log_1"))
+        .and_then(|t| t.partition_of.as_mut())
+        .expect("log_1 is a partition")
+        .columns
+        .entry("status".into())
+        .or_default()
+        .default = Some("'open'::text".into());
+
+    for (changed, intents, what) in [
+        (&dropped, &drop_intent[..], "drops partition"),
+        (&defaulted, &[][..], "a new default"),
+    ] {
+        let changed_ids = mint_ids(changed, &ids, intents);
+        let diffed = |declared: &Schema| {
+            pbps_diff::diff(
+                pbps_diff::Side {
+                    schema: &seen,
+                    ids: &ids,
+                },
+                pbps_diff::Side {
+                    schema: declared,
+                    ids: &changed_ids,
+                },
+                &pg,
+                &pbps_model::Hints::default(),
+            )
+        };
+        diffed(changed).unwrap_or_else(|e| panic!("{what} alone: {e:?}"));
+        let mut beside = changed.clone();
+        beside
+            .tables
+            .get_mut(&name("p"))
+            .and_then(|t| t.data.as_mut())
+            .expect("p's rows")
+            .rows
+            .remove(&RowKey::from("closed"));
+        let errors = diffed(&beside).expect_err(what);
+        assert!(
+            matches!(
+                errors.as_slice(),
+                [pbps_diff::DiffError::DeleteBesideReferenceChange { what: named, .. }]
+                    if named.iter().any(|n| n.contains(what))
+            ),
+            "{what}: {errors:?}"
+        );
+    }
+    conn.execute(&format!("DROP SCHEMA {s} CASCADE"))
+        .await
+        .expect("drop");
+    conn.drop().await;
+}
+
 fn narrowing_projection_change(column: &str, from: &str, to: &str) -> pbps_model::Change {
     pbps_model::Change::Column(pbps_model::ColumnChange::AlterColumnType {
         uid: "c_aaaaaa".parse().unwrap(),

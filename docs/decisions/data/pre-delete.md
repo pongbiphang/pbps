@@ -1058,8 +1058,11 @@ engine would have had to repeat all of them.
 
 - a foreign key into the table added, dropped or restated;
 - a referencing column renamed, retyped, recollated, recomputed, filled as it
-  is added, or given a new default or numbering source;
-- an attach or a detach of a table that holds such a key, or under one.
+  is added, or given a new default or numbering source, whether by the
+  column's own change, by one partition's default, or by its domain's;
+- a partition brought into or taken out of a tree, by attaching or detaching
+  it or by creating or dropping it, where it or a table above it holds such a
+  key. A sibling's own key is not its key.
 
 Columns and tables are followed by identity, so a rename hides nothing. The
 remedy is two plans: apply the key or column change first, then delete the

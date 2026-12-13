@@ -2716,9 +2716,10 @@ the declarations *do* move or remove goes through as the declared change it is.
 **A plan that deletes declared rows of a table does not also change what
 references it** (DEC-3439.1). `plan` refuses, naming both, when the same plan
 adds, drops or restates a foreign key into that table; renames, retypes,
-recollates, fills or gives a new default to a column of such a key; or attaches
-or detaches a partition that holds one. The remedy is two plans: apply the key
-or column change first, then delete the rows. A key the declarations do not
+recollates, recomputes, fills or gives a new default to a column of such a key;
+or attaches, detaches, creates or drops a partition that holds such a key,
+its own or its parent's. The remedy is two plans: apply the key, column or
+partition change first, then delete the rows. A key the declarations do not
 hold cannot be seen at plan time. A row that is referenced through such a key
 when its delete runs is not deleted: the statement refuses and its
 transaction rolls back.

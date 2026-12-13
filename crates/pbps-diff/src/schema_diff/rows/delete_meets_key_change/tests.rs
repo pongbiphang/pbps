@@ -397,3 +397,304 @@ fn a_key_a_resolver_puts_back_is_refused_beside_the_delete() {
     );
     assert_eq!(ask(&back("dbo.other", "fk_kind", "dbo.kind", "kind")), []);
 }
+
+fn range(from: &str, to: &str) -> PartitionBound {
+    PartitionBound::Range {
+        from: vec![pbps_model::BoundDatum::Value(from.into())],
+        to: vec![pbps_model::BoundDatum::Value(to.into())],
+    }
+}
+
+fn partition_under(parent: &str, bound: PartitionBound) -> Table {
+    Table {
+        partition_of: Some(PartitionOf {
+            parent: table_name(parent),
+            bound,
+            columns: Default::default(),
+        }),
+        ..Default::default()
+    }
+}
+
+fn by_ts() -> Option<PartitionBy> {
+    Some(PartitionBy {
+        external: false,
+        columns: vec!["ts".into()],
+        strategy: Default::default(),
+    })
+}
+
+/// `dbo.event`, partitioned by `ts`, with two range partitions and no key of
+/// its own.
+fn tree() -> Schema {
+    let mut s = world();
+    let mut parent = table(&[("ts", "int"), ("status", "varchar(20)")]);
+    parent.partition_by = by_ts();
+    s.tables.insert(table_name("dbo.event"), parent);
+    s.tables.insert(
+        table_name("dbo.event_1"),
+        partition_under("dbo.event", range("0", "10")),
+    );
+    s.tables.insert(
+        table_name("dbo.event_2"),
+        partition_under("dbo.event", range("10", "20")),
+    );
+    s
+}
+
+fn with_key(mut s: Schema, holder: &str, into: &str) -> Schema {
+    at(&mut s, holder)
+        .foreign_keys
+        .insert(format!("fk_{holder}").as_str().into(), key("status", into));
+    s
+}
+
+fn own_default(mut s: Schema, partition: &str, default: &str) -> Schema {
+    at(&mut s, partition)
+        .partition_of
+        .as_mut()
+        .unwrap()
+        .columns
+        .entry("status".into())
+        .or_default()
+        .default = Some(default.into());
+    s
+}
+
+fn without(mut s: Schema, name: &str) -> Schema {
+    s.tables.remove(&table_name(name));
+    s
+}
+
+fn dropping(name: &str) -> [Intent; 1] {
+    [Intent::DropTable {
+        table: table_name(name),
+        reason: "retired".parse().unwrap(),
+    }]
+}
+
+/// The inherited key leaves with the partition, and no step names it.
+#[test]
+fn a_dropped_partition_of_a_referencing_table_is_refused_beside_the_delete() {
+    let base = with_key(tree(), "dbo.event", "dbo.status");
+    let dropped = without(base.clone(), "dbo.event_2");
+    let intents = dropping("dbo.event_2");
+    let said = refused(
+        &base,
+        &without_closed(dropped.clone()),
+        &intents,
+        "dbo.status",
+    );
+    assert!(
+        said.contains("drops partition dbo.event_2 of dbo.event"),
+        "{said}"
+    );
+    planned(&base, &dropped, &intents).unwrap();
+
+    let elsewhere = with_key(tree(), "dbo.event", "dbo.kind");
+    let dropped = without(elsewhere.clone(), "dbo.event_2");
+    planned(&elsewhere, &without_closed(dropped), &intents).unwrap();
+
+    // A sibling's own key is not this partition's.
+    let sibling = with_key(tree(), "dbo.event_1", "dbo.status");
+    let dropped = without(sibling.clone(), "dbo.event_2");
+    planned(&sibling, &without_closed(dropped), &intents).unwrap();
+}
+
+/// A partition created under a parent holding a key takes a copy of it, and a
+/// range made beside a standing DEFAULT is attached to take one.
+#[test]
+fn a_created_partition_of_a_referencing_table_is_refused_beside_the_delete() {
+    for bound in [range("20", "30"), PartitionBound::Default] {
+        for beside_default in [false, true] {
+            if beside_default && bound == PartitionBound::Default {
+                continue;
+            }
+            let mut base = tree();
+            if beside_default {
+                base.tables.insert(
+                    table_name("dbo.event_rest"),
+                    partition_under("dbo.event", PartitionBound::Default),
+                );
+            }
+            let mut created = base.clone();
+            created.tables.insert(
+                table_name("dbo.event_3"),
+                partition_under("dbo.event", bound.clone()),
+            );
+            let keyed = |s: &Schema, into| with_key(s.clone(), "dbo.event", into);
+            let said = refused(
+                &keyed(&base, "dbo.status"),
+                &without_closed(keyed(&created, "dbo.status")),
+                &[],
+                "dbo.status",
+            );
+            assert!(
+                said.contains("creates partition dbo.event_3 of dbo.event"),
+                "{said}"
+            );
+            planned(
+                &keyed(&base, "dbo.status"),
+                &keyed(&created, "dbo.status"),
+                &[],
+            )
+            .unwrap();
+            planned(
+                &keyed(&base, "dbo.kind"),
+                &without_closed(keyed(&created, "dbo.kind")),
+                &[],
+            )
+            .unwrap();
+        }
+    }
+}
+
+/// One partition's own default is the one its own key's SET DEFAULT writes.
+#[test]
+fn a_partitions_default_on_a_referencing_column_is_refused_beside_the_delete() {
+    let what = "gives column dbo.event_1.status a new default";
+    for holder in ["dbo.event_1", "dbo.event"] {
+        let base = with_key(tree(), holder, "dbo.status");
+        let defaulted = own_default(base.clone(), "dbo.event_1", "'open'");
+        let said = refused(&base, &without_closed(defaulted.clone()), &[], "dbo.status");
+        assert!(said.contains(what), "{holder}: {said}");
+        planned(&base, &defaulted, &[]).unwrap();
+        // Taken away, with no default above it either, nothing new is written.
+        planned(&defaulted, &without_closed(base.clone()), &[]).unwrap();
+    }
+    // The override removed puts the parent's default back.
+    let mut inheriting = with_key(tree(), "dbo.event_1", "dbo.status");
+    col(&mut inheriting, "dbo.event", "status").value_source =
+        ValueSource::Default("'open'".into());
+    let overriding = own_default(inheriting.clone(), "dbo.event_1", "'closed'");
+    let said = refused(
+        &overriding,
+        &without_closed(inheriting.clone()),
+        &[],
+        "dbo.status",
+    );
+    assert!(said.contains(what), "{said}");
+
+    // A sibling's key, or a key elsewhere, is not reached.
+    for base in [
+        with_key(tree(), "dbo.event_2", "dbo.status"),
+        with_key(tree(), "dbo.event_1", "dbo.kind"),
+    ] {
+        let defaulted = own_default(base.clone(), "dbo.event_1", "'open'");
+        planned(&base, &without_closed(defaulted), &[]).unwrap();
+    }
+}
+
+/// A partition under a partition: its keys, columns and moves are those of
+/// every table above it.
+#[test]
+fn a_tree_of_more_than_two_levels_is_followed_to_its_top() {
+    let mut deep = tree();
+    at(&mut deep, "dbo.event_1").partition_by = by_ts();
+    deep.tables.insert(
+        table_name("dbo.event_1a"),
+        partition_under("dbo.event_1", range("0", "5")),
+    );
+
+    // A key on the lowest table names a column only the top one owns.
+    let base = with_key(deep.clone(), "dbo.event_1a", "dbo.status");
+    let mut retyped = base.clone();
+    col(&mut retyped, "dbo.event", "status").ty = "varchar(40)".parse().unwrap();
+    refused_only_beside_the_delete(&base, retyped, "retypes column dbo.event.status");
+
+    // A key on the top table is copied to a partition two levels down.
+    let base = with_key(deep, "dbo.event", "dbo.status");
+    let mut grown = base.clone();
+    grown.tables.insert(
+        table_name("dbo.event_1b"),
+        partition_under("dbo.event_1", range("5", "10")),
+    );
+    refused_only_beside_the_delete(
+        &base,
+        grown,
+        "creates partition dbo.event_1b of dbo.event_1",
+    );
+}
+
+#[test]
+fn a_domains_new_default_on_a_referencing_column_is_refused_beside_the_delete() {
+    let domain = |default: Option<&str>| pbps_model::ManagedType::Domain {
+        base: "varchar(20)".parse().unwrap(),
+        not_null: false,
+        default: default.map(str::to_owned),
+        checks: Default::default(),
+        collation: None,
+    };
+    let world_typed = |default: Option<&str>, table: &str, column: &str| {
+        let mut s = world();
+        s.types.insert("dbo.code".parse().unwrap(), domain(default));
+        col(&mut s, table, column).ty = "dbo.code".parse().unwrap();
+        s
+    };
+    let what = "gives column dbo.ticket.status a new default";
+    for (from, to) in [(None, Some("'open'")), (Some("'closed'"), Some("'open'"))] {
+        refused_only_beside_the_delete(
+            &world_typed(from, "dbo.ticket", "status"),
+            world_typed(to, "dbo.ticket", "status"),
+            what,
+        );
+    }
+    // Dropped, the column is left with none.
+    planned(
+        &world_typed(Some("'open'"), "dbo.ticket", "status"),
+        &without_closed(world_typed(None, "dbo.ticket", "status")),
+        &[],
+    )
+    .unwrap();
+    // A column of the domain that no key into the table holds.
+    planned(
+        &world_typed(None, "dbo.other", "kind"),
+        &without_closed(world_typed(Some("'a'"), "dbo.other", "kind")),
+        &[],
+    )
+    .unwrap();
+    // A column with a default of its own does not take the domain's.
+    let overridden = |default| {
+        let mut s = world_typed(default, "dbo.ticket", "status");
+        col(&mut s, "dbo.ticket", "status").value_source = ValueSource::Default("'closed'".into());
+        s
+    };
+    planned(
+        &overridden(None),
+        &without_closed(overridden(Some("'open'"))),
+        &[],
+    )
+    .unwrap();
+}
+
+#[test]
+fn a_redefined_computed_referencing_column_is_refused_beside_the_delete() {
+    let computed = |expression: &str, keyed: &str| {
+        let mut s = world();
+        let ticket = at(&mut s, "dbo.ticket");
+        ticket.computed.insert(
+            "state".into(),
+            pbps_model::ComputedColumn {
+                expression: expression.into(),
+                persisted: true,
+                not_null: false,
+            },
+        );
+        ticket
+            .foreign_keys
+            .insert("fk_state".into(), key("state", keyed));
+        s
+    };
+    refused_only_beside_the_delete(
+        &computed("lower([status])", "dbo.status"),
+        computed("upper([status])", "dbo.status"),
+        "recomputes column dbo.ticket.state",
+    );
+    // The same redefinition under a key into another table.
+    planned(
+        &computed("lower([status])", "dbo.kind"),
+        &without_closed(computed("upper([status])", "dbo.kind")),
+        &[],
+    )
+    .unwrap();
+}
