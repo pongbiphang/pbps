@@ -4,7 +4,9 @@
 //! engine recorded where the caller read them (DEC-2987.1). No SQL is parsed
 //! and no catalog is asked here: the facts arrive as data.
 
-use super::prepare::{forward, invalidates, names_object, step_owners, surfaces, table_of};
+use super::prepare::{
+    forward, invalidates, names_object, parent_column_uid, step_owners, surfaces, table_of,
+};
 use pbps_model::module::Lexis;
 use pbps_model::resolver::{
     Ancestor, CandidateName, CatalogName, DependencyEdge, DependencyFacts, EngineNamedRelation,
@@ -387,13 +389,18 @@ fn classify(
     let mut carried = BTreeSet::new();
     let mut matched = BTreeSet::new();
     for surface in surfaces(base.schema, engine.filter_binds) {
-        let kept = forward(&surface, &base_names, desired.ids);
+        let kept = forward(&surface, base.schema, &base_names, desired.ids);
         if !after.contains(&kept) {
             continue;
         }
         matched.insert(kept.clone());
         let table = table_of(&surface).and_then(|t| base_names.table_uid(t));
-        let gone = replaced(&surface, &kept, &base_names, &desired_names);
+        let gone = replaced(
+            &surface,
+            &kept,
+            (base.schema, &base_names),
+            (desired.schema, &desired_names),
+        );
         let rebuilt = gone
             || ordinary
                 .changes
@@ -684,11 +691,24 @@ fn surface_texts<'a>(
 /// surface is created from the declaration, so it is a rebuild, not a kept
 /// surface (#1526 review). Only recorded UIDs that differ prove it; a UID
 /// either side lacks proves nothing, and the surface stays a question.
-fn replaced(surface: &Surface, kept: &Surface, from: &IdsIndex<'_>, to: &IdsIndex<'_>) -> bool {
+///
+/// A partition's own default is its parent column's override, so two of them
+/// under one spelling are compared by that column's UID. An attach or a detach
+/// moves a default between the two kinds, and there nothing is proven.
+fn replaced(
+    surface: &Surface,
+    kept: &Surface,
+    (base, from): (&Schema, &IdsIndex<'_>),
+    (desired, to): (&Schema, &IdsIndex<'_>),
+) -> bool {
     let differ = |a: Option<&pbps_model::Uid>, b: Option<&pbps_model::Uid>| matches!((a, b), (Some(a), Some(b)) if a != b);
     match (surface, kept) {
         (Surface::Default(before), Surface::Default(after)) => {
             differ(from.column_uid(before), to.column_uid(after))
+                || differ(
+                    parent_column_uid(before, base, from),
+                    parent_column_uid(after, desired, to),
+                )
         }
         (Surface::Check { table: before, .. }, Surface::Check { table: after, .. })
         | (Surface::Index { table: before, .. }, Surface::Index { table: after, .. }) => {
@@ -2156,6 +2176,250 @@ mod tests {
         for after in [indexed.clone(), described] {
             let found = assessed(&indexed, &after);
             assert!(!found.requires_resolution(), "{found:?}");
+        }
+    }
+
+    /// The plan of a change with the renames and drops a human recorded.
+    fn recorded(
+        base: &Schema,
+        desired: &Schema,
+        intents: &[pbps_model::Intent],
+    ) -> (Assessment, Option<FactsNeeded>) {
+        let base_ids = ids(base, &IdsFile::default());
+        let desired_ids = crate::resolve(
+            desired,
+            &base_ids,
+            intents,
+            &crate::Context {
+                operator: "3206".into(),
+                today: "2026-12-13".into(),
+            },
+        )
+        .unwrap()
+        .ids;
+        let base = crate::Side {
+            schema: base,
+            ids: &base_ids,
+        };
+        let desired = crate::Side {
+            schema: desired,
+            ids: &desired_ids,
+        };
+        let ordinary = crate::diff(base, desired, &MinimalDialect, &Hints::default()).unwrap();
+        (
+            assess(base, desired, &ordinary, &MinimalDialect),
+            needed_facts(base, desired, &ordinary, &MinimalDialect),
+        )
+    }
+
+    /// A partitioned `parent` with `columns` beside its key, and one partition
+    /// `app.ev_1` with a default of its own on each of `own`.
+    fn overridden(parent: &str, columns: &[&str], own: &[(&str, &str)]) -> Schema {
+        let mut schema = Schema::default();
+        let mut table = Table::default();
+        for column in std::iter::once("id").chain(columns.iter().copied()) {
+            table
+                .columns
+                .insert(column.into(), Column::new("int".parse().unwrap()));
+        }
+        table.partition_by = Some(pbps_model::PartitionBy {
+            external: false,
+            columns: vec!["id".into()],
+            strategy: Default::default(),
+        });
+        schema.tables.insert(parent.parse().unwrap(), table);
+        let partition = Table {
+            partition_of: Some(pbps_model::PartitionOf {
+                parent: parent.parse().unwrap(),
+                bound: pbps_model::PartitionBound::Default,
+                columns: own
+                    .iter()
+                    .map(|(column, default)| {
+                        let own = pbps_model::PartitionColumn {
+                            default: Some((*default).to_owned()),
+                            not_null: false,
+                        };
+                        ((*column).into(), own)
+                    })
+                    .collect(),
+            }),
+            ..Table::default()
+        };
+        schema.tables.insert("app.ev_1".parse().unwrap(), partition);
+        schema
+    }
+
+    fn rename(table: &str, from: &str, to: &str) -> pbps_model::Intent {
+        pbps_model::Intent::RenameColumn {
+            table: table.parse().unwrap(),
+            from: from.into(),
+            to: to.into(),
+        }
+    }
+
+    fn default_of_column(column: &str) -> Surface {
+        Surface::Default(column.parse().unwrap())
+    }
+
+    /// A partition declares no column, so its own default follows its
+    /// parent's column through a rename, of the column or of the parent: the
+    /// engine carries it and the plan creates nothing. Negative: one the plan
+    /// also rewrites, and one it adds, are built from the declaration.
+    #[test]
+    fn a_partitions_own_default_follows_its_parents_renamed_column() {
+        let base = overridden("app.ev", &["a"], &[("a", "app.f(1)")]);
+        let renamed = |own: &[(&str, &str)]| overridden("app.ev", &["b"], own);
+        let carried = renamed(&[("b", "app.f(1)")]);
+        let both = [
+            pbps_model::Intent::RenameTable {
+                from: "app.ev".parse().unwrap(),
+                to: "app.events".parse().unwrap(),
+            },
+            rename("app.events", "a", "b"),
+        ];
+        for (desired, intents) in [
+            (&carried, vec![rename("app.ev", "a", "b")]),
+            (
+                &overridden("app.events", &["b"], &[("b", "app.f(1)")]),
+                both.to_vec(),
+            ),
+        ] {
+            let (found, _) = recorded(&base, desired, &intents);
+            assert_eq!(found.count(Answer::Rebuild), 0, "{found:?}");
+            assert_eq!(
+                found.questions.keys().collect::<Vec<_>>(),
+                [&default_of_column("app.ev_1.b")],
+                "{found:?}"
+            );
+        }
+        let (found, _) = recorded(
+            &base,
+            &renamed(&[("b", "app.f(2)")]),
+            &[rename("app.ev", "a", "b")],
+        );
+        assert_eq!(
+            found.questions[&default_of_column("app.ev_1.b")],
+            Answer::Rebuild,
+            "{found:?}"
+        );
+        let (found, _) = recorded(
+            &overridden("app.ev", &["a"], &[]),
+            &carried,
+            &[rename("app.ev", "a", "b")],
+        );
+        assert_eq!(
+            found.questions[&default_of_column("app.ev_1.b")],
+            Answer::Rebuild,
+            "{found:?}"
+        );
+    }
+
+    /// An override dropped with its column is not the object a rename brings
+    /// to that column's name: only the survivor's facts are read
+    /// (DEC-3154.1).
+    #[test]
+    fn an_override_dropped_with_its_column_leaves_the_one_renamed_onto_its_name() {
+        let base = overridden(
+            "app.ev",
+            &["a", "z"],
+            &[("a", "app.f(1)"), ("z", "app.f(2)")],
+        );
+        let desired = overridden("app.ev", &["z"], &[("z", "app.f(1)")]);
+        // Two revisions, one plan: one drops `z`, the next renames `a` to it,
+        // and the environment planned here saw neither.
+        let step = |schema: &Schema, from: &IdsFile, intent: pbps_model::Intent| {
+            crate::resolve(
+                schema,
+                from,
+                &[intent],
+                &crate::Context {
+                    operator: "3206".into(),
+                    today: "2026-12-13".into(),
+                },
+            )
+            .unwrap()
+            .ids
+        };
+        let base_ids = ids(&base, &IdsFile::default());
+        let dropped = step(
+            &overridden("app.ev", &["a"], &[("a", "app.f(1)")]),
+            &base_ids,
+            pbps_model::Intent::DropColumn {
+                column: "app.ev.z".parse().unwrap(),
+                reason: "3206".parse().unwrap(),
+            },
+        );
+        let desired_ids = step(&desired, &dropped, rename("app.ev", "a", "z"));
+        let base = crate::Side {
+            schema: &base,
+            ids: &base_ids,
+        };
+        let desired = crate::Side {
+            schema: &desired,
+            ids: &desired_ids,
+        };
+        let ordinary = crate::diff(base, desired, &MinimalDialect, &Hints::default()).unwrap();
+        let needed = needed_facts(base, desired, &ordinary, &MinimalDialect);
+        assert_eq!(
+            needed.map(|n| n.surfaces),
+            Some(BTreeSet::from([default_of_column("app.ev_1.a")]))
+        );
+    }
+
+    /// What an engine carries through a rename is the surface it was: a
+    /// default on a renamed column, and a default, a check and an expression
+    /// index on a renamed table. None is created again.
+    #[test]
+    fn a_renamed_column_or_table_carries_what_binds_on_it() {
+        let table = |name: &str, column: &str| {
+            let mut table = Table::default();
+            table
+                .columns
+                .insert("id".into(), Column::new("int".parse().unwrap()));
+            let mut n = Column::new("int".parse().unwrap());
+            n.value_source = pbps_model::ValueSource::Default("0".into());
+            table.columns.insert(column.into(), n);
+            table.checks.insert(
+                "ck".into(),
+                CheckConstraint {
+                    expression: "id >= 0".into(),
+                },
+            );
+            table.indexes.insert(
+                "ix".into(),
+                serde_json::from_value(serde_json::json!({
+                    "columns": [{"expression": "app.f(id)", "descending": false}],
+                    "unique": false
+                }))
+                .unwrap(),
+            );
+            let mut schema = Schema::default();
+            schema.tables.insert(name.parse().unwrap(), table);
+            schema
+        };
+        let base = table("app.t", "n");
+        let moved = pbps_model::Intent::RenameTable {
+            from: "app.t".parse().unwrap(),
+            to: "app.u".parse().unwrap(),
+        };
+        for (desired, intent, name) in [
+            (table("app.t", "m"), rename("app.t", "n", "m"), "app.t"),
+            (table("app.u", "n"), moved, "app.u"),
+        ] {
+            let (found, _) = recorded(&base, &desired, &[intent]);
+            assert_eq!(found.count(Answer::Rebuild), 0, "{found:?}");
+            assert_eq!(found.questions.len(), 3, "{found:?}");
+            let held: pbps_model::TableName = name.parse().unwrap();
+            assert!(
+                found.questions.contains_key(&Surface::Check {
+                    table: held.clone(),
+                    name: "ck".into()
+                }) && found.questions.contains_key(&Surface::Index {
+                    table: held,
+                    name: "ix".into()
+                }),
+                "{found:?}"
+            );
         }
     }
 

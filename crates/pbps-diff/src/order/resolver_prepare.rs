@@ -12,7 +12,8 @@ use pbps_model::part_effects::{DefaultChange, Effect, Part as DependencyPart, Pa
 use pbps_model::plan_names::PlanNames;
 use pbps_model::resolver::{Surface, SurfaceResolution};
 use pbps_model::{
-    Change, ChangeSet, IdsFile, IdsIndex, PlannedChange, Schema, TableName, Uid, ValueSource,
+    Change, ChangeSet, ColumnRef, IdsFile, IdsIndex, PlannedChange, Schema, TableName, Uid,
+    ValueSource,
 };
 use std::collections::BTreeSet;
 
@@ -53,7 +54,16 @@ pub(crate) fn coverage(
     let base_names = base.ids.index();
     let before: BTreeSet<_> = opening
         .iter()
-        .map(|surface| removal_spelling(surface, &base_names, desired.ids, &opening, &after))
+        .map(|surface| {
+            removal_spelling(
+                surface,
+                base.schema,
+                &base_names,
+                desired.ids,
+                &opening,
+                &after,
+            )
+        })
         .collect();
     let expected: BTreeSet<_> = before.union(&after).cloned().collect();
     let actual: BTreeSet<_> = observations.iter().map(|o| o.surface.clone()).collect();
@@ -82,6 +92,7 @@ pub(crate) fn coverage(
 /// and two removals are never collapsed onto one spelling.
 pub(crate) fn removal_spelling(
     surface: &Surface,
+    base: &Schema,
     base_names: &IdsIndex<'_>,
     desired_ids: &IdsFile,
     before: &BTreeSet<Surface>,
@@ -90,7 +101,7 @@ pub(crate) fn removal_spelling(
     if after.contains(surface) {
         return surface.clone();
     }
-    let named = forward(surface, base_names, desired_ids);
+    let named = forward(surface, base, base_names, desired_ids);
     if after.contains(&named) || (&named != surface && before.contains(&named)) {
         surface.clone()
     } else {
@@ -173,7 +184,7 @@ pub(crate) fn rebuilds(
     ordinary: &ChangeSet,
     observations: &[SurfaceResolution],
     rebuilds_modules: bool,
-    before_ids: &IdsFile,
+    base: crate::Side<'_>,
     after_ids: &IdsFile,
 ) -> Result<BTreeSet<Surface>, Error> {
     // The ordinary slice does not change during fixed-point propagation.
@@ -184,8 +195,9 @@ pub(crate) fn rebuilds(
         .iter()
         .map(|p| crate::resolver::part_effects(&p.change))
         .collect();
-    let steps = step_owners(ordinary, before_ids, after_ids)?;
-    let before_names = before_ids.index();
+    let steps = step_owners(ordinary, base.ids, after_ids)?;
+    let before_names = base.ids.index();
+    let closing_name = |surface: &Surface| forward(surface, base.schema, &before_names, after_ids);
     let desired_for = |o: &SurfaceResolution| {
         // A dropped table has no closing name, so `forward` leaves its
         // surface a spelling another table can take. That table's object is
@@ -196,7 +208,7 @@ pub(crate) fn rebuilds(
         {
             return None;
         }
-        let surface = forward(&o.surface, &before_names, after_ids);
+        let surface = closing_name(&o.surface);
         observations
             .iter()
             .find(|d| d.surface == surface)
@@ -204,13 +216,13 @@ pub(crate) fn rebuilds(
     };
     let mut result: BTreeSet<_> = observations.iter().filter(|o| {
         matches!((&o.current, desired_for(o)), (Some(a), Some(b)) if a.bindings != b.bindings)
-    }).map(|o| forward(&o.surface, &before_names, after_ids)).collect();
+    }).map(|o| closing_name(&o.surface)).collect();
     loop {
         let before = result.len();
         for o in observations {
             if let (Some(current), Some(_)) = (&o.current, desired_for(o))
                 && current.managed_inputs.iter().any(|input| {
-                    let closing = forward(input, &before_names, after_ids);
+                    let closing = closing_name(input);
                     let table = table_of(input).and_then(|t| before_names.table_uid(t));
                     result.contains(&closing)
                         || ordinary.changes.iter().zip(&parts).zip(&steps).any(|((p, facts), step)| {
@@ -219,7 +231,7 @@ pub(crate) fn rebuilds(
                                     (Change::Module(ModuleChange::AlterModule { id, .. }), Surface::Module(m)) if id == m))
                         })
                 }) {
-                result.insert(forward(&o.surface, &before_names, after_ids));
+                result.insert(closing_name(&o.surface));
             }
         }
         if result.len() == before {
@@ -228,18 +240,39 @@ pub(crate) fn rebuilds(
     }
 }
 
+/// The identity of the parent column that a partition's own default
+/// overrides. A partition declares no column, so no identity is recorded
+/// under its name: the differ follows the parent's, and so does everything
+/// that matches the override across a rename (DEC-3206.4).
+pub(crate) fn parent_column_uid<'a>(
+    column: &ColumnRef,
+    schema: &Schema,
+    names: &IdsIndex<'a>,
+) -> Option<&'a Uid> {
+    let of = schema.tables.get(&column.table)?.partition_of.as_ref()?;
+    names.column_uid(&of.parent.column(column.name.clone()))
+}
+
 /// Only recorded identities move a surface between names. A namespace/name
 /// resemblance is never a rename decision. Reversing the maps gives teardown
 /// its pre-rename address while creation retains the approved final address.
 ///
 /// `from` is indexed by the caller, once for all the surfaces it asks about
-/// (#1870).
-pub(crate) fn forward(surface: &Surface, from: &IdsIndex<'_>, to: &IdsFile) -> Surface {
-    let column = |c: &pbps_model::ColumnRef| {
-        from.column_uid(c)
-            .and_then(|uid| to.columns.get(uid))
-            .cloned()
-            .unwrap_or_else(|| c.clone())
+/// (#1870), and `from_schema` is the schema those identities name.
+pub(crate) fn forward(
+    surface: &Surface,
+    from_schema: &Schema,
+    from: &IdsIndex<'_>,
+    to: &IdsFile,
+) -> Surface {
+    let column = |c: &ColumnRef| {
+        match from.column_uid(c) {
+            Some(uid) => to.columns.get(uid).cloned(),
+            None => parent_column_uid(c, from_schema, from)
+                .and_then(|uid| to.columns.get(uid))
+                .map(|parent| from.resolved_in(&c.table, to).column(parent.name.clone())),
+        }
+        .unwrap_or_else(|| c.clone())
     };
     match surface {
         Surface::Table(t) => Surface::Table(from.resolved_in(t, to)),
@@ -505,7 +538,7 @@ pub(crate) fn changes(
         // A rebinding is a logical change of its own: no change of the
         // ordinary plan asks for it, the evidence does (DEC-1498.1).
         let rebinding = || Source::Rebinding(surface.clone());
-        let previous = forward(surface, &names, before_ids);
+        let previous = forward(surface, desired, &names, before_ids);
         let pair = match surface {
             Surface::Default(column)
                 if desired

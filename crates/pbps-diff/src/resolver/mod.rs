@@ -36,7 +36,7 @@ use pbps_model::operation::{ModuleEdits, Operations, Origin, OwnerError, PlanOwn
 #[cfg(test)]
 use pbps_model::resolver::OrderReason;
 use pbps_model::resolver::{Surface, SurfaceResolution};
-use pbps_model::{ChangeSet, IdsFile};
+use pbps_model::{ChangeSet, IdsFile, Schema};
 use std::collections::BTreeSet;
 
 #[derive(Debug, Clone, PartialEq, Eq, thiserror::Error)]
@@ -65,9 +65,10 @@ pub enum Error {
 /// plan removes it. The producer and [`plan`]'s coverage check share it.
 ///
 /// `base_names` is the base identity file's index, built once by a caller
-/// that asks about every surface (#1870).
+/// that asks about every surface (#1870), and `base` the schema it names.
 pub fn removal_spelling(
     surface: &Surface,
+    base: &Schema,
     base_names: &pbps_model::IdsIndex<'_>,
     desired_ids: &IdsFile,
     base_surfaces: &BTreeSet<Surface>,
@@ -75,6 +76,7 @@ pub fn removal_spelling(
 ) -> Surface {
     prepare::removal_spelling(
         surface,
+        base,
         base_names,
         desired_ids,
         base_surfaces,
@@ -411,7 +413,7 @@ fn prepare(
         &ordinary,
         resolution,
         dialect.rebuilds_modules(),
-        base.ids,
+        base,
         desired.ids,
     )?;
     let modules = rebuilds

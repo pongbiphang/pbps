@@ -8286,3 +8286,37 @@ the same way. Only SQL Server has these options.
 **Pinned by** `a_module_restated_for_an_option_alone_asks_the_resolver`
 (`pbps-diff`), and on SQL Server by
 `rehearsal_mssql_resolves_a_schemabinding_only_edit_on_a_server_scratch`.
+
+<a id="dec-3206-4"></a>
+
+**DEC-3206.4. A partition's own default follows its parent's column through a
+rename (#3206).**
+
+**Context.** A partition declares no column, so no identity is recorded for its
+own default. A rename of the parent's column left the override unmatched.
+Measured on 16 with a resolver selected, on a rename that rewrites nothing:
+beside a routine only the target holds, planning was refused for a surface the
+plan does not create; beside a declared overload the call prefers, the override
+was not rebuilt and `apply` refused the changed binding after its last
+statement.
+
+**Decision.**
+
+- A partition's own default is identified by the partition and its parent
+  column's UID, as `diff_partition_columns` follows it. The one mapping of a
+  surface across a plan's renames (`forward`) applies this, so the assessment,
+  the coverage check, the rebuild pairing and the order's edges agree.
+- A removed override is therefore spelled as its removal is, after the renames,
+  as a column's own default is.
+- An attach or a detach moves a default between a column of its own and an
+  override. The two identities are not compared there.
+
+**Rejected.** Matching the override in the assessment alone. The resolved plan
+would still not rebuild it after a rename.
+
+**Pinned by** `a_partitions_own_default_follows_its_parents_renamed_column`,
+`an_override_dropped_with_its_column_leaves_the_one_renamed_onto_its_name` and
+`a_renamed_column_or_table_carries_what_binds_on_it` (`pbps-diff`), and live on
+16 and 18 by
+`a_renamed_parent_column_carries_a_partitions_default_in_an_ordinary_plan` and
+`a_renamed_parent_column_rebinds_a_partitions_default_to_an_arriving_overload`.

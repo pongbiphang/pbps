@@ -2863,7 +2863,10 @@ mod generated_surface_coverage {
                 },
                 &observations,
                 false,
-                &before,
+                crate::Side {
+                    schema: &base,
+                    ids: &before,
+                },
                 &after,
             )
             .unwrap()
@@ -4883,8 +4886,9 @@ mod generated_surface_coverage {
         let e = before_ids.column_uid(&t.column("e")).unwrap().clone();
         after_ids.columns.get_mut(&e).unwrap().name = "f".into();
         after_ids.columns.get_mut(&d).unwrap().name = "e".into();
+        // Spelled as the removal is, through both renames (DEC-3206.4).
         let removed = SurfaceResolution {
-            surface: Surface::Default(p.column("d")),
+            surface: Surface::Default(p.column("e")),
             current: Some(bound("pg_attrdef", "app.p.d", &[], "f")),
             desired: None,
         };

@@ -566,8 +566,10 @@ mod default_rebuild_matrix {
         let mut f = fixture(
             tree("app.t", &["k", "d", "e"], "app.p", &[("d", "app.f(1)")]),
             tree("app.t", &["k", "e", "f"], "app.p", &[]),
+            // A removed override is spelled as its removal is, through the
+            // parent column's renames, as a column's own default is.
             vec![SurfaceResolution {
-                surface: Surface::Default(p.column("d")),
+                surface: Surface::Default(p.column("e")),
                 current: Some(bound("pg_attrdef", "app.p.d", &[], "f")),
                 desired: None,
             }],

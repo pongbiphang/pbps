@@ -106,7 +106,14 @@ pub(super) fn from_sides<D: super::PlanningDialect>(
         base.schema,
         desired.schema,
         &|surface, before, after| {
-            pbps_diff::resolver::removal_spelling(surface, &base_names, desired.ids, before, after)
+            pbps_diff::resolver::removal_spelling(
+                surface,
+                base.schema,
+                &base_names,
+                desired.ids,
+                before,
+                after,
+            )
         },
         opening,
         compiled,

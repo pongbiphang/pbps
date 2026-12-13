@@ -30,8 +30,8 @@ pub(super) const OVERLOAD: &str = "CREATE FUNCTION app.f(integer) RETURNS intege
     IMMUTABLE RETURN $1 + 100";
 
 /// [`OVERLOAD`] as a declaration, in the spelling a pull writes.
-const OVERLOAD_FILE: &str = "schema/app.f%28integer%29.function.yml";
-const OVERLOAD_DECLARATION: &str = "function: app.f(integer)\npublic_execute: true\n\n\
+pub(super) const OVERLOAD_FILE: &str = "schema/app.f%28integer%29.function.yml";
+pub(super) const OVERLOAD_DECLARATION: &str = "function: app.f(integer)\npublic_execute: true\n\n\
     definition: |-\n  (integer)\n   RETURNS integer\n   LANGUAGE sql\n   IMMUTABLE\n  \
     RETURN ($1 + 100)\n";
 
