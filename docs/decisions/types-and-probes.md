@@ -5179,7 +5179,8 @@ routines the review admits, so the plan shows and pins them (rule 4 roots join
 plan that replaces the routine it uses would be refused for the routine it is
 about to fix, and the same predicate decides at apply. (2) Apply binds them again
 before the pre-flight probes, which evaluate these expressions over the stored
-rows; if any is not admitted yet, the probes are skipped with the notice, not run.
+rows; if any is not admitted or cannot be bound yet, every probe of the plan is
+skipped with the notice, not run, and none is run later.
 (3) Apply binds each change's expressions just before the statement that
 introduces them (`Statement::introduces`, set on the change's first statement),
 in the apply's own transaction, when everything the plan created earlier exists.

@@ -588,6 +588,24 @@ fn a_column_named_like_a_binder_helper_does_not_refuse_an_unrelated_expression_c
     }
 }
 
+/// The notice where an expression cannot be judged: the probes are skipped, not
+/// deferred, and the source review has no part in it.
+fn assert_probes_skipped(version: u32, shown: &str) {
+    assert!(
+        shown.contains(
+            "Pre-flight: no data probe ran, because an expression cannot be judged yet: it cannot \
+             be bound yet, or it calls a routine that is not admitted yet. The probes are skipped, \
+             not deferred: only the expression is judged, just before its statement, and the rest \
+             is left to the checks the engine and the statements themselves make during the apply."
+        ),
+        "PG{version}: {shown}"
+    );
+    assert!(
+        !shown.contains("unchecked until source review"),
+        "PG{version}: {shown}"
+    );
+}
+
 /// A pre-flight probe evaluates the new CHECK over the stored rows, so the
 /// routine it calls must have been judged first. When the expression cannot be
 /// bound before its statement (here an event trigger refuses the binding
@@ -640,10 +658,7 @@ fn a_check_that_cannot_be_bound_is_not_evaluated_by_the_preflight_probe() {
             !shown.contains("the probe ran the routine"),
             "PG{version}: the probe ran the routine: {shown}"
         );
-        assert!(
-            shown.contains("unchecked until source review"),
-            "PG{version}: {shown}"
-        );
+        assert_probes_skipped(version, &shown);
     }
 }
 
@@ -878,10 +893,7 @@ fn a_filtered_unique_index_that_cannot_be_bound_is_not_evaluated_by_the_prefligh
             !shown.contains("the probe ran the routine"),
             "PG{version}: the probe ran the routine: {shown}"
         );
-        assert!(
-            shown.contains("unchecked until source review"),
-            "PG{version}: {shown}"
-        );
+        assert_probes_skipped(version, &shown);
     }
 }
 

@@ -84,20 +84,29 @@ pub(crate) async fn run_probes_observed(
     // The expressions the plan gives a table are evaluated by the probes too, so
     // they are judged first. One that is not admitted yet, or cannot be bound
     // before the plan creates what it uses, is left to the check just before its
-    // statement; the probes that would run it are skipped, not run unjudged.
+    // statement, and every probe of the plan is skipped with it, not run
+    // unjudged.
     let table_unjudged = pbps_cli::with_plan_dialect!(&selected, |session| {
         table_expressions::table_sites(session, conn, admission, names.changes()).await
     });
-    if table_unjudged || admission.relied_since(mark) {
-        // Plan time, and a conversion or requirement is admitted only by the
-        // review: no probe evaluates it before the human has read the source.
-        // Apply runs every probe after the approval (DEC-2563.2).
-        services::notice(
-            progress,
-            "apply.preflight",
-            "Pre-flight: the probes are unchecked until source review, because an expression cannot be judged yet: it calls a routine that only `pin_type_routines` admits or that is not admitted yet, or it cannot be bound yet; apply judges it before its statement and checks them."
-                .to_owned(),
-        );
+    // Two notices, because the two skips end differently. An unjudged
+    // expression can be met at apply, after the approval: nothing runs the
+    // skipped probes later. A reliance on the review alone is met only at plan
+    // time: no probe evaluates the expression before the human has read the
+    // source, and apply runs the probes after the approval (DEC-2563.2).
+    let skipped = if table_unjudged {
+        Some(
+            "Pre-flight: no data probe ran, because an expression cannot be judged yet: it cannot be bound yet, or it calls a routine that is not admitted yet. The probes are skipped, not deferred: only the expression is judged, just before its statement, and the rest is left to the checks the engine and the statements themselves make during the apply.",
+        )
+    } else if admission.relied_since(mark) {
+        Some(
+            "Pre-flight: the probes are unchecked until source review, because an expression, conversion or requirement calls a routine that only `pin_type_routines` admits; apply runs them after the approval.",
+        )
+    } else {
+        None
+    };
+    if let Some(message) = skipped {
+        services::notice(progress, "apply.preflight", message.to_owned());
         return Ok(());
     }
     let mut failures = Vec::new();

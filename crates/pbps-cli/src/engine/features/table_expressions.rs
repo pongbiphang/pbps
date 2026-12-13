@@ -23,7 +23,7 @@ pub(crate) trait Feature<E: crate::emission::Engine + PlanningDialect> {
     ///
     /// An expression that is not admitted yet, or cannot be bound before the
     /// plan creates what it uses, is left to the check just before its
-    /// statement; the probes that would run it are skipped, not run unjudged.
+    /// statement; the caller then skips every probe of the plan.
     async fn table_sites(
         dialect: &E,
         conn: &mut Conn,
