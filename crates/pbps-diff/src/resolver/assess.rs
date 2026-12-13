@@ -718,9 +718,10 @@ fn replaced(
     }
 }
 
-/// Whether this change rebuilds a module because its declaration says so. A
+/// Whether this change rebuilds a surface because its declaration says so. A
 /// module rebuilt with an unchanged declaration is ADR-0013's candidate
-/// rebuild, which is the question itself, not its answer.
+/// rebuild, which is the question itself, not its answer. A computed column
+/// has no in-place form, so a changed one is added again (DEC-3206.5).
 #[allow(clippy::wildcard_enum_match_arm)]
 fn redeclares(
     change: &Change,
@@ -733,6 +734,10 @@ fn redeclares(
         (Change::Module(ModuleChange::AlterModule { id, .. }), Surface::Module(m)) => {
             id == m && declared_differently(id, base, desired, engine)
         }
+        (
+            Change::Column(ColumnChange::AddComputedColumn { table, name, .. }),
+            Surface::Default(column),
+        ) => table.column(name) == *column,
         _ => false,
     }
 }
@@ -2421,6 +2426,131 @@ mod tests {
                 "{found:?}"
             );
         }
+    }
+
+    /// A table with a computed column over `computed` and a generated one over
+    /// `generated`. The first is SQL Server's and has no identity of its own;
+    /// the second is a column and has one.
+    fn expressions(name: &str, computed: &str, generated: &str) -> Schema {
+        let mut table = Table::default();
+        table
+            .columns
+            .insert("id".into(), Column::new("int".parse().unwrap()));
+        let mut g = Column::new("int".parse().unwrap());
+        g.value_source = pbps_model::ValueSource::Generated(pbps_model::Generated {
+            expression: generated.into(),
+            stored: true,
+        });
+        table.columns.insert("g".into(), g);
+        table.computed.insert(
+            "c".into(),
+            pbps_model::ComputedColumn {
+                expression: computed.into(),
+                persisted: false,
+                not_null: false,
+            },
+        );
+        let mut schema = Schema::default();
+        schema.tables.insert(name.parse().unwrap(), table);
+        schema
+    }
+
+    fn moved_table(from: &str, to: &str) -> pbps_model::Intent {
+        pbps_model::Intent::RenameTable {
+            from: from.parse().unwrap(),
+            to: to.parse().unwrap(),
+        }
+    }
+
+    /// A computed column has no UID, so a rename of its table carries it by
+    /// the table's: the plan builds nothing (#3206). Negative: one whose
+    /// expression the plan changes, with or without the rename, is built from
+    /// the declaration, and so is one the plan adds under the new name.
+    #[test]
+    fn a_renamed_table_carries_its_computed_and_generated_columns() {
+        let base = expressions("app.t", "app.f(id)", "app.f(id)");
+        let intent = [moved_table("app.t", "app.u")];
+        let (found, _) = recorded(
+            &base,
+            &expressions("app.u", "app.f(id)", "app.f(id)"),
+            &intent,
+        );
+        assert_eq!(found.count(Answer::Rebuild), 0, "{found:?}");
+        assert_eq!(
+            found.questions.keys().collect::<Vec<_>>(),
+            [&default_of_column("app.u.c"), &default_of_column("app.u.g")],
+            "{found:?}"
+        );
+        for (desired, intents, rebuilt) in [
+            (
+                expressions("app.u", "app.f(id + 1)", "app.f(id)"),
+                &intent[..],
+                "app.u.c",
+            ),
+            (
+                expressions("app.u", "app.f(id)", "app.f(id + 1)"),
+                &intent[..],
+                "app.u.g",
+            ),
+            (
+                expressions("app.t", "app.f(id + 1)", "app.f(id)"),
+                &[],
+                "app.t.c",
+            ),
+        ] {
+            let (found, _) = recorded(&base, &desired, intents);
+            assert_eq!(found.count(Answer::Rebuild), 1, "{found:?}");
+            assert_eq!(
+                found.questions[&default_of_column(rebuilt)],
+                Answer::Rebuild,
+                "{found:?}"
+            );
+        }
+        let mut added = expressions("app.u", "app.f(id)", "app.f(id)");
+        let table = added.tables.get_mut(&"app.u".parse().unwrap()).unwrap();
+        let another = table.computed[&pbps_model::ColumnName::from("c")].clone();
+        table.computed.insert("d".into(), another);
+        let (found, _) = recorded(&base, &added, &intent);
+        assert_eq!(found.count(Answer::Rebuild), 1, "{found:?}");
+        assert_eq!(
+            found.questions[&default_of_column("app.u.d")],
+            Answer::Rebuild,
+            "{found:?}"
+        );
+    }
+
+    /// A trigger's identity holds its table's name, so the differ drops it and
+    /// creates it under the new one: the plan does build it, unlike a column,
+    /// a CHECK or an index the rename carries (#3206).
+    #[test]
+    fn a_renamed_tables_trigger_is_created_again_and_counted() {
+        let triggered = |on: &str| {
+            let mut table = Table::default();
+            table
+                .columns
+                .insert("id".into(), Column::new("int".parse().unwrap()));
+            let mut schema = Schema::default();
+            schema.tables.insert(on.parse().unwrap(), table);
+            schema.modules.insert(
+                pbps_model::ModuleId::Trigger {
+                    on: on.parse().unwrap(),
+                    name: "audit".into(),
+                },
+                Module {
+                    kind: ModuleKind::Trigger,
+                    description: None,
+                    definition: "AFTER INSERT AS SELECT 1".into(),
+                    options: Default::default(),
+                },
+            );
+            schema
+        };
+        let (found, _) = recorded(
+            &triggered("app.t"),
+            &triggered("app.u"),
+            &[moved_table("app.t", "app.u")],
+        );
+        assert_eq!(found.count(Answer::Rebuild), 1, "{found:?}");
     }
 
     /// An index's name leaves the relation namespace with it: a surface

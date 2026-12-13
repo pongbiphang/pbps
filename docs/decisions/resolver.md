@@ -8320,3 +8320,46 @@ would still not rebuild it after a rename.
 16 and 18 by
 `a_renamed_parent_column_carries_a_partitions_default_in_an_ordinary_plan` and
 `a_renamed_parent_column_rebinds_a_partitions_default_to_an_arriving_overload`.
+
+<a id="dec-3206-5"></a>
+
+**DEC-3206.5. A computed column follows its table through a rename, and it is
+rebuilt only where the plan restates it (#3206).**
+
+**Context.** A computed column has no identity of its own, and its table no
+partition parent, so a table rename left its surface under the old name. The
+assessment read the closing surface as new and counted it rebuilt for a plan
+that only renames the table. A PostgreSQL generated column is a column with a
+UID and was not affected.
+
+Pairing the two surfaces sends a computed column to places that had assumed a
+UID or an in-place form, and it has neither:
+
+- Measured on SQL Server 17: across a plain table rename its bindings differ,
+  because the identity of each column it reads holds the table's name. Planning
+  then failed with `resolver rebuild has no declared identity or definition`.
+- A changed expression was not answered `Rebuild`, and where its bindings
+  moved, with or without a rename, planning failed the same way.
+
+**Decision.**
+
+- A column surface with no UID follows its table's UID and keeps its local
+  name, in the one mapping of a surface across renames (`forward`).
+- The resolver plan does not compare the bindings of a computed column across a
+  rename of its table. The engine holds it bound by object, and there is no
+  in-place form to rebuild it through.
+- One the plan adds again is `Answer::Rebuild`, and the resolver plan adds no
+  rebuild of its own to it.
+- A computed column of a table that is not renamed, whose bindings move while
+  the plan does not restate it, is still refused at planning, as before.
+
+**Rejected.** Rewriting the old table name inside each binding before comparing.
+The identities are each engine's own, and nothing here could act on a
+difference that remained.
+
+**Pinned by**
+`a_renamed_table_carries_its_computed_and_generated_columns`,
+`a_renamed_tables_trigger_is_created_again_and_counted` and
+`a_restated_computed_column_needs_no_rebuild_of_its_own` (`pbps-diff`), and on
+SQL Server by
+`rehearsal_mssql_carries_a_renamed_tables_computed_column_on_a_server_scratch`.

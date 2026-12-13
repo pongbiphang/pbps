@@ -429,7 +429,7 @@ jobs:
           # The connected rehearsal of a SQL Server plan, on a server scratch and on
           # a Docker one (#2379): the primary is the target, the second instance
           # the server scratch, and the fixtures name the image.
-          python3 scripts/live-shards.py ci --allow-empty --output .resolver-mssql --expected-tests 13 "${{ matrix.shard }}/3" \
+          python3 scripts/live-shards.py ci --allow-empty --output .resolver-mssql --expected-tests 14 "${{ matrix.shard }}/3" \
             test --profile live-test -p pbps-cli --test flow -- --ignored rehearsal2379_mssql_cases::
           python3 scripts/live-shards.py ci --allow-empty --output .resolver-mssql "${{ matrix.shard }}/3" \
             test --profile live-test -p pbps-cli --test flow -- --ignored trace2488::

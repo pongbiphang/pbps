@@ -6992,3 +6992,156 @@ fn a_proven_module_is_left_out_of_the_text_candidates_and_of_no_other_rebuild() 
     // Negative: the caller's own rebuild of the proven module is still made.
     assert_eq!(rebuilt(&proven, &BTreeSet::from([kept.clone()])), both);
 }
+
+/// A computed column has no UID, so a table rename pairs it by the table's.
+/// Bindings that move with its expression ask for no rebuild of their own:
+/// the ordinary plan drops and adds the column, which binds it anew, and ones
+/// that differ only by the renamed table's name ask for none either (#3206).
+/// Negative: bindings that move under a column the plan leaves standing, on a
+/// table it does not rename, are still refused.
+#[test]
+fn a_restated_computed_column_needs_no_rebuild_of_its_own() {
+    use pbps_model::resolver::{Binding, BoundSurface, ObjectIdentity, SurfaceResolution};
+    use pbps_model::{Hints, IdsFile, Module, ModuleId, ModuleKind, Schema, Table};
+    let identity = |name: &str| ObjectIdentity {
+        class: "fixture".into(),
+        name: vec![name.into()],
+        signature: vec![],
+    };
+    // As SQL Server spells them: a column's identity holds its table's name.
+    let bound = |object: &str, targets: &[&str]| BoundSurface {
+        object: identity(object),
+        bindings: targets
+            .iter()
+            .map(|target| Binding {
+                node: "reference".into(),
+                path: vec![],
+                target: identity(target),
+            })
+            .collect(),
+        managed_inputs: BTreeSet::new(),
+    };
+    let schema = |name: &str, expression: &str| {
+        let mut table = Table::default();
+        table
+            .columns
+            .insert("id".into(), pbps_model::Column::new("int".parse().unwrap()));
+        table.computed.insert(
+            "c".into(),
+            pbps_model::ComputedColumn {
+                expression: expression.into(),
+                persisted: false,
+                not_null: false,
+            },
+        );
+        let mut schema = Schema::default();
+        schema.tables.insert(name.parse().unwrap(), table);
+        for function in ["app.f(integer)", "app.g(integer)"] {
+            schema.modules.insert(
+                function.parse::<ModuleId>().unwrap(),
+                Module {
+                    kind: ModuleKind::Function,
+                    description: None,
+                    definition: "(integer) RETURNS integer RETURN $1".into(),
+                    options: Default::default(),
+                },
+            );
+        }
+        schema
+    };
+    for (name, expression, callee) in [
+        ("app.t", "app.g(id)", "app.g"),
+        ("app.u", "app.g(id)", "app.g"),
+        ("app.u", "app.f(id)", "app.f"),
+        ("app.t", "app.f(id)", "app.g"),
+    ] {
+        let base = schema("app.t", "app.f(id)");
+        let desired = schema(name, expression);
+        let renamed = name != "app.t";
+        let restated = expression != "app.f(id)";
+        let before_ids = ids(&base, &IdsFile::default());
+        let intents = renamed.then(|| pbps_model::Intent::RenameTable {
+            from: "app.t".parse().unwrap(),
+            to: name.parse().unwrap(),
+        });
+        let after_ids = crate::resolve(
+            &desired,
+            &before_ids,
+            intents.as_slice(),
+            &crate::Context {
+                operator: "3206".into(),
+                today: "2026-12-13".into(),
+            },
+        )
+        .unwrap()
+        .ids;
+        let at = |table: &str| Surface::Default(format!("{table}.c").parse().unwrap());
+        let current = Some(bound("column", &["app.f", "app.t.id"]));
+        let read = format!("{name}.id");
+        let closing = Some(bound("column", &[callee, &read]));
+        let mut observations: Vec<_> = if renamed {
+            vec![
+                SurfaceResolution {
+                    surface: at("app.t"),
+                    current,
+                    desired: None,
+                },
+                SurfaceResolution {
+                    surface: at(name),
+                    current: None,
+                    desired: closing,
+                },
+            ]
+        } else {
+            vec![SurfaceResolution {
+                surface: at(name),
+                current,
+                desired: closing,
+            }]
+        };
+        for function in ["app.f(integer)", "app.g(integer)"] {
+            observations.push(SurfaceResolution {
+                surface: Surface::Module(function.parse().unwrap()),
+                current: Some(bound(function, &[])),
+                desired: Some(bound(function, &[])),
+            });
+        }
+        let planned = super::plan(
+            crate::Side {
+                schema: &base,
+                ids: &before_ids,
+            },
+            crate::Side {
+                schema: &desired,
+                ids: &after_ids,
+            },
+            &Hints::default(),
+            &observations,
+            &pbps_dialect::MinimalDialect,
+        );
+        if !renamed && !restated && callee != "app.f" {
+            assert!(
+                matches!(planned, Err(Error::Definition(_))),
+                "{name} {expression}"
+            );
+            continue;
+        }
+        let ordered = planned.unwrap_or_else(|e| panic!("{name} {expression}: {e:?}"));
+        let steps = &ordered.changes.changes().changes;
+        let added = steps
+            .iter()
+            .filter(|p| {
+                matches!(
+                    p.change,
+                    Change::Column(ColumnChange::AddComputedColumn { .. })
+                )
+            })
+            .count();
+        assert_eq!(added, usize::from(restated), "{steps:?}");
+        assert_eq!(
+            steps.len(),
+            usize::from(renamed) + 2 * usize::from(restated),
+            "{steps:?}"
+        );
+    }
+}

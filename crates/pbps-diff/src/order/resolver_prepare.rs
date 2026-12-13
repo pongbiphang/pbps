@@ -214,8 +214,17 @@ pub(crate) fn rebuilds(
             .find(|d| d.surface == surface)
             .and_then(|d| d.desired.as_ref())
     };
+    // A binding spells the table of the column it reads, so across a table
+    // rename a computed column's two sides differ by the name alone, while the
+    // engine holds it bound by object. It has no in-place form to rebuild
+    // through either (DEC-3206.5).
+    let renamed_computed = |surface: &Surface| {
+        matches!(surface, Surface::Default(c) if base.schema.tables.get(&c.table).is_some_and(|t| t.computed.contains_key(&c.name)))
+            && closing_name(surface) != *surface
+    };
     let mut result: BTreeSet<_> = observations.iter().filter(|o| {
-        matches!((&o.current, desired_for(o)), (Some(a), Some(b)) if a.bindings != b.bindings)
+        !renamed_computed(&o.surface)
+            && matches!((&o.current, desired_for(o)), (Some(a), Some(b)) if a.bindings != b.bindings)
     }).map(|o| closing_name(&o.surface)).collect();
     loop {
         let before = result.len();
@@ -268,9 +277,15 @@ pub(crate) fn forward(
     let column = |c: &ColumnRef| {
         match from.column_uid(c) {
             Some(uid) => to.columns.get(uid).cloned(),
-            None => parent_column_uid(c, from_schema, from)
-                .and_then(|uid| to.columns.get(uid))
-                .map(|parent| from.resolved_in(&c.table, to).column(parent.name.clone())),
+            // No identity of its own: it follows its table's, under the name
+            // it has there. A partition's own default takes the name its
+            // parent's column has afterwards (DEC-3206.4); a computed column
+            // keeps its own, which nothing renames (DEC-3206.5).
+            None => match parent_column_uid(c, from_schema, from) {
+                Some(uid) => to.columns.get(uid).map(|parent| parent.name.clone()),
+                None => Some(c.name.clone()),
+            }
+            .map(|name| from.resolved_in(&c.table, to).column(name)),
         }
         .unwrap_or_else(|| c.clone())
     };
@@ -556,6 +571,14 @@ pub(crate) fn changes(
                 }
             }
             Surface::Default(column) => {
+                // A computed column has no UID and no in-place form: one the
+                // ordinary plan restates is dropped and added there, which
+                // binds it anew (DEC-3206.5).
+                if changes.iter().any(|(_, p)| {
+                    matches!(&p.change, Change::Column(ColumnChange::AddComputedColumn { table, name, .. }) if table.column(name) == *column)
+                }) {
+                    continue;
+                }
                 let Surface::Default(before_column) = &previous else {
                     unreachable!("surface kind is preserved")
                 };
