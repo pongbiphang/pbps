@@ -2321,8 +2321,8 @@ then asked for `drop-table`, because `DropTableNeedsReason` permits publication.
 Measured on PostgreSQL 18 on master for the kinds that already existed, so the hole
 was not this PR's alone.
 
-- **One path.** Every place that leaves a table out records it in `Remedies::gone`, with why
-  and whether the user NAMED its parent (`Remedies::leave_out`, called by
+- **One path.** Every place that leaves a table out records it in `TakenOut::gone`, with why
+  and whether the user NAMED its parent (`TakenOut::leave_out`, called by
   `adopt::note_left_out_table` and by the loop that hands partitions over), and also a
   `LimitationTarget::Relation` limitation for the warnings and the limitation list; a type
   left out is a `LimitationTarget::Type` one, with each transitively omitted domain. A
@@ -2350,62 +2350,21 @@ was not this PR's alone.
   and never `Relation`, so a `Relation` limitation there is a table's, and its single
   object namespace means the table and a module cannot both hold the name. A routine or
   trigger is in no relation namespace and hides nothing.
-- **The words, and the remedy that belongs to the reason.** The blocker says the object
-  exists in the database and was left out because of the reason, that its identity remains
-  recorded so pull will not publish its absence, and what unblocks the next pull. That last
-  part depends on the REASON, so it is recorded with it, where the reason is recorded
-  (`adopt::note_left_out_table` takes a typed `LeftOutRemedy`, kept in `adopt::Remedies` and
-  carried by `LeftOut` into `Blocker::MissingTable`), and never read back out of the reason's
-  text (review of #3511, rounds 3, 4 and 5 found the first three wordings false for a case
-  each). The claims each sentence makes, and what makes each true:
-  - `ChangeDatabase`, "pull reads the database, not the declarations, so editing them does not
-    help: remove what is named above in the database, then run the same pull again". True for
-    every reason that reaches it: a reason is a fact about the database (a reader sees only the
-    catalog; `validate` reads the pulled schema alone; pg_partman's template exists because the
-    parent is maintained). Measured on PostgreSQL 18: editing the declarations and `pbps intent
-    --drop-table` leave the same pull refusing, `pbps.yml` has no ignore rule, and changing the
-    database lets the pull succeed. "What is named above" and not "that condition", because a
-    reason can join several conditions. "The same pull", because the blocker exists only where
-    identities are recorded and the pull then needs `--force` and its target.
-  - `ManageExtensions(names)`, "Add `--extension a --extension b` to the same pull command, or
-    declare the extension in the project: that needs no change to the database, and takes the
-    table back unless another reason still leaves it out, which the next refusal names". It does
-    not print a whole command: `pbps pull --extension x` alone is refused where identities are
-    recorded (no `--force`, no target), so the flags are added to what the user ran. The leave-out
-    warning above it ("To manage it: pbps pull --extension x") predates this decision and is
-    the right line for a first pull; it is unchanged, one warning per provider. The set holds
-    every distinct provider of the table's columns in name order (a table with two providers
-    needed both flags, and a retry with one was refused again), and a partition inherits its
-    parent's set. It does not promise success: once the providers are managed the table is read
-    again and a later pass can still leave it out (a refused type, say), whose refusal then says
-    so with its own remedy. Measured: the flag and a declared extension each take a table back
-    with no change to the database.
-  - **One retry (rounds 8 and 9).** The identity refusal comes before the overwrite
-    refusal, deliberately (an unforced `pull` on a project with a recorded type reaches it;
-    one without is refused for the overwrite before it connects). A pull that would
-    overwrite is therefore short of `--force` whichever remedy is taken. That is said ONCE,
-    in one sentence after the whole refusal ("Whichever you choose, the next pull also needs
-    --force: this project already has declarations."), by `pull_blockers(list, needs_force)`
-    and only for a pull without `--force`; the remedies read exactly as for a forced pull,
-    and a remedy added later is covered. Round 8 wove `--force` into each alternative and round 9 found the declaration
-    alternative without it: a fact that holds for every alternative is stated outside them.
-    Measured on PostgreSQL 18: the flag, the declared extension and the database fix each
-    end at "pull would overwrite them" unforced and succeed with `--force`. The other
-    commands' blockers say nothing of it. The pull's other sentences that name a bare
-    `pbps pull --extension x` (the leave-out warning and the closing "To manage one" line)
-    are the base's text for a first pull and are not changed here.
-  | where the reason is recorded | answer |
-  |---|---|
-  | `leave_out_unmanaged_providers`, a column of an unmanaged package's type | `ManageExtensions` (measured) |
-  | a partition of such a table, left out with it | the parent's, whole set inherited |
-  | pg_partman's template table, in `hand_over_external_partitions` | `ChangeDatabase` (measured: `--extension pg_partman` does not restore it; ending pg_partman's maintenance of the parent does) |
-  | a table with a column of a type `validate` refuses (`leave_out_refused_types`) | `ChangeDatabase` (measured, round 3) |
-  | a table whose declaration `validate` refuses | `ChangeDatabase`: `validate` reads the pulled schema alone |
-  | a partitioned parent left out for its partition `validate` refuses | `ChangeDatabase`, the same reading |
-  | a partition of a parent left out for any of those | the parent's |
-  | a reader's limitation on the table itself | `ChangeDatabase`, for every one: a reader sees only the catalog (no flag or declaration reaches it), so its reasons are facts about the database; measured for a table that inherits (`--extension` changes nothing, `NO INHERIT` lets the pull succeed) |
-  A table with no recorded remedy is a reader's. A type has only the database answer (the
-  one type pass is `validate`'s). The blocker speaks of no drop and offers no drop command.
+- **The words: the cause, and no way to retry (round 13 of #3511).** The blocker says the
+  object exists in the database and was left out because of the reason each pass already
+  records, and that its identity remains recorded so pull will not publish its absence. It
+  says nothing of how to retry: no flag to add, no command, no "then run the same pull
+  again", no mention of `--force`. Rounds 3, 4, 5, 8, 9, 11 and 13 each found a retry
+  sentence false on one path (the database fix, the extension flags, `--force`, a
+  hand-over of partitions, a recorded type "removed" and so dropped); the right retry
+  depends on the reason AND on the command the user ran AND on what is recorded, and a
+  sentence that cannot be right on every path is worse than none. How to retry is not said
+  here (design issue to be numbered by the coordinator: #NNNN). The pull-time WARNING
+  "To manage it: pbps pull --extension x" is the base's text (DEC-2447.12) and is
+  unchanged. The blocker speaks of no drop and offers no drop command.
+  Measured on PostgreSQL 18, and still pinned as behaviour (not as a sentence): the same pull
+  succeeds once the condition is gone from the database, and a managed provider (by flag or by
+  declaration) takes a table left out for it back.
 - **What hangs off it.** The pull refuses whole, so a trigger, partition or grant of a
   left-out managed table is not published as a deletion either; the live test has a
   trigger on the table. For the same reason no foreign key dangles here: nothing is
@@ -2421,9 +2380,8 @@ was not this PR's alone.
   them in a plan of their own first), not a hidden table: `hand_over_external_partitions`
   records those partitions as `requested`, which `left_out_of_recorded` does not refuse, and
   the pull asks for `drop-table` with its reason. A parent found only in pg_partman's
-  catalog is NOT requested: its recorded partitions are refused whole, with the remedy
-  `LeftOutRemedy::HandOverPartitions` ("Add --partitions-external <parent> to the same pull
-  command"), since nobody said they leave the project. Writers of `gone`, each unrequested
+  catalog is NOT requested: its recorded partitions are refused whole, since nobody said
+  they leave the project. Writers of `gone`, each unrequested
   but the named loop: providers, pg_partman's template, the types' tables, tables `validate`
   refuses, the tree of a refused partition, orphan partitions, and the partitions of an
   external parent (requested iff the parent was named).
@@ -2435,8 +2393,7 @@ was not this PR's alone.
   `a_recorded_partition_handed_to_an_external_manager_still_asks_for_its_drop_reason`
   (the exception's negative), the live
   `a_recorded_table_left_out_for_an_unmanaged_extension_is_restored_by_managing_it` (the
-  opt-in remedy, by flag and by declaration), the unit `each_left_out_table_carries_the_remedy_of_its_reason`
-  and `the_remedy_of_a_left_out_table_is_the_one_its_reason_recorded`, the live
+  retry by flag and by declaration), the unit `each_left_out_table_carries_the_reason_its_pass_recorded`, the live
   `a_recorded_table_replaced_by_a_view_of_its_name_is_dropped_and_not_read_as_left_out`
   (a materialized view, and a held view with a column default) and the live
   `a_recorded_table_or_type_that_is_left_out_is_refused_whole_and_not_read_as_absent`
@@ -2456,18 +2413,21 @@ round 7 measured the consequence on PostgreSQL 18: `baseline` recorded the key a
 `plan --db` proposed `- foreign key c_pid_fkey` on a live constraint nobody asked to drop.
 The reader's own omission is consistent because the reader drops the key in every read.
 So the rule: **a foreign key from a table that stays to a table an adoption pass left out is
-KEPT as the database holds it, and the pull says so**, one warning and one limitation on the
+KEPT as the database holds it, and the pull says so**, one notice and one limitation on the
 table that stays, naming the key and the left-out table and saying the declarations cannot
 be built on an empty database until that table can be declared. The warning says why the
-table was left out itself, from the reason recorded where it was taken out (`Remedies::gone`
+table was left out itself, from the reason recorded where it was taken out (`TakenOut::gone`
 maps each table to it), since not every table has a warning of its own (a pg_partman
 template or a partition handed over by request has a notice at most). Measured: a key to a
 partition handed over by `--partitions-external` never reaches this pass, as the reader drops
 it first in its own words. Nothing re-states the key, so the sentence cannot print it wrongly (its
 referential actions, say). `name_keys_to_left_out_tables` is the one place, after the last
 pass that takes a table out, beside the triggers and grants of the same kind.
+A kept key is a NOTICE (`onboarding_notices`), not a warning, so the summary of a pull, which
+counts the warnings as what "could not be expressed and was left out", does not count it
+(round 13 of #3511): a table left out with two incoming keys is one omission and two notices.
 - **Only the tables the passes took out.** They are recorded where a table is taken out
-  (`Remedies::gone`, filled by `Remedies::leave_out`, which every pass must call and which
+  (`TakenOut::gone`, filled by `TakenOut::leave_out`, which every pass must call and which
   is also the record the refusal of a recorded identity answers from (DEC-3498.2)); a snapshot of the names on entry would miss the passes that run before the
   function holding the call. A key the reader kept to a table it never handed over is none
   of this pass's: measured, the readers keep none (PostgreSQL reads every non-system schema
@@ -2490,6 +2450,6 @@ pass that takes a table out, beside the triggers and grants of the same kind.
   over it is written as it is: pull never writes `depends_on` for a table.
 - **Pinned by** the unit `a_foreign_key_to_a_table_an_adoption_pass_leaves_out_is_kept_and_named`
   (each way a table is taken out; the key to a table that stays and one to a table no pass
-  took out are not mentioned) and the live
-  `a_foreign_key_to_a_table_that_is_left_out_is_kept_and_named` (through `validate`,
-  `baseline`, `plan --db` and a second `pull`, for both sites).
+  took out are not mentioned), `a_kept_key_is_a_notice_and_never_an_omission` (the count) and
+  the live `a_foreign_key_to_a_table_that_is_left_out_is_kept_and_named` (through `validate`,
+  `baseline`, `plan --db` and a second `pull`, for both sites, and the summary's count).

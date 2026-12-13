@@ -31,6 +31,14 @@ fn files(d: &Demo) -> BTreeSet<String> {
         .collect()
 }
 
+/// The refusal itself: what follows its heading, without the warnings the pull prints before it
+/// (the base's own "To manage it: pbps pull --extension x" among them).
+fn refusal(text: &str) -> &str {
+    text.split_once("pull could not mint identities")
+        .unwrap_or_else(|| panic!("no refusal: {text}"))
+        .1
+}
+
 fn closing(out: &Output) -> String {
     stdout(out)
         .lines()
@@ -235,6 +243,10 @@ fn a_recorded_table_or_type_that_is_left_out_is_refused_whole_and_not_read_as_ab
             "{text}"
         );
         assert!(!text.contains("is absent"), "{text}");
+        // The cause only: how to retry is not said (DEC-3498.2).
+        for recipe in ["--force", "--extension", "same pull", "pull again"] {
+            assert!(!refusal(&text).contains(recipe), "{recipe}: {text}");
+        }
         assert_eq!(snapshot(&d), before, "nothing is published: {text}");
         (own, d)
     };
@@ -242,12 +254,9 @@ fn a_recorded_table_or_type_that_is_left_out_is_refused_whole_and_not_read_as_ab
         "pull-type3498-hidden-a",
         table,
         "ALTER TABLE app.t ADD COLUMN b bit(3)",
-        &[
-            "table `app.t` exists in the database and was left out of the pull",
-            "Pull reads the database, not the declarations, so editing them does not help: remove what is named above in the database, then run the same pull again",
-        ],
+        &["table `app.t` exists in the database and was left out of the pull"],
     );
-    // The sentence is true: with the condition gone from the database the same pull succeeds.
+    // The refusal is about the database: with the condition gone the same pull succeeds.
     on_server(own.connection(), "ALTER TABLE app.t DROP COLUMN b");
     let out = d.run(&["pull", "--force", "--db", own.connection()]);
     assert_eq!(code(&out), 0, "{}", said(&out));
@@ -373,21 +382,18 @@ fn a_recorded_table_replaced_by_a_view_of_its_name_is_dropped_and_not_read_as_le
     );
 }
 
-/// What unblocks a refused pull belongs to the REASON (DEC-3498.2). A recorded table that gains
-/// columns of installed but unmanaged extensions' types is left out for that, and the same pull
-/// is refused with the opt-in remedy: the flags are to be ADDED to the pull the user ran (the
-/// printed words are followed literally here: the same command, `--force` and target kept, plus
-/// the flags), never a bare command, and "change the database" is not said; declarations and
-/// identity files byte-equal. With every provider named, the retry takes the table back; so does
-/// a declaration of each; neither changes the database. With only one of two managed, the retry
-/// is refused again and names the other. **Negative**: a table left out for a fact about the
-/// database (the neighbouring test) is told to change the database, never to manage an extension.
+/// A recorded table that gains columns of installed but unmanaged extensions' types is left out
+/// for that, and the same pull is refused with the cause only (DEC-3498.2): no flag or command
+/// is said, declarations and identity files byte-equal. The retry still works when the user
+/// manages the provider, by the flag or by a declaration: neither changes the database. With
+/// only one of two providers managed the retry is refused again, for the other. **Negative**:
+/// the refusal says no flag.
 #[test]
 #[ignore = "needs a live PostgreSQL; set PBPS_TEST_PG_DB (see scripts/live-tests-pg.sh)"]
 fn a_recorded_table_left_out_for_an_unmanaged_extension_is_restored_by_managing_it() {
     let server = server();
     // A recorded table with a column of each extension's type, then refused.
-    let refused = |label: &str, columns: &str, flags: &str| {
+    let refused = |label: &str, columns: &str| {
         let own = OwnDatabase::new(&server, label);
         let connection = own.connection().to_owned();
         on_server(
@@ -408,26 +414,18 @@ fn a_recorded_table_left_out_for_an_unmanaged_extension_is_restored_by_managing_
         assert_eq!(code(&out), 1, "{label}: {text}");
         assert!(
             text.contains("table `app.t` exists in the database and was left out of the pull")
-                && text.contains(&format!("Add {flags} to the same pull command")),
+                && text.contains("an unmanaged extension provides"),
             "{label}: {text}"
         );
         assert!(
-            !text.contains("pbps pull --extension citext --extension"),
-            "no bare command: {text}"
-        );
-        assert!(
-            !text.contains("remove what is named above in the database"),
+            !refusal(&text).contains("--extension") && !refusal(&text).contains("same pull"),
             "{text}"
         );
         assert_eq!(snapshot(&d), before, "nothing is published: {text}");
         (own, d, connection)
     };
-    // One provider: the same command plus the flag.
-    let (_own, d, connection) = refused(
-        "pull-type3498-ext-flag",
-        "ADD c public.citext",
-        "--extension citext",
-    );
+    // One provider: the flag takes the table back.
+    let (_own, d, connection) = refused("pull-type3498-ext-flag", "ADD c public.citext");
     let out = d.run(&[
         "pull",
         "--force",
@@ -438,11 +436,7 @@ fn a_recorded_table_left_out_for_an_unmanaged_extension_is_restored_by_managing_
     ]);
     assert_eq!(code(&out), 0, "{}", said(&out));
     // A declared extension, no flag.
-    let (_own, d, connection) = refused(
-        "pull-type3498-ext-declared",
-        "ADD c public.citext",
-        "--extension citext",
-    );
+    let (_own, d, connection) = refused("pull-type3498-ext-declared", "ADD c public.citext");
     std::fs::write(
         d.dir.join("schema").join("citext.yml"),
         "extension: citext\nschema: public\nversion: '1.4'\n",
@@ -450,11 +444,10 @@ fn a_recorded_table_left_out_for_an_unmanaged_extension_is_restored_by_managing_
     .unwrap();
     let out = d.run(&["pull", "--force", "--db", &connection]);
     assert_eq!(code(&out), 0, "{}", said(&out));
-    // Two providers: all flags are said together; one alone is refused again and names the other.
+    // Two providers: one alone is refused again, for the other.
     let (_own, d, connection) = refused(
         "pull-type3498-ext-two",
         "ADD c public.citext, ADD h public.hstore",
-        "--extension citext --extension hstore",
     );
     let out = d.run(&[
         "pull",
@@ -466,10 +459,7 @@ fn a_recorded_table_left_out_for_an_unmanaged_extension_is_restored_by_managing_
     ]);
     let text = said(&out);
     assert_eq!(code(&out), 1, "{text}");
-    assert!(
-        text.contains("Add --extension hstore to the same pull command"),
-        "{text}"
-    );
+    assert!(text.contains("`public.hstore`"), "{text}");
     let out = d.run(&[
         "pull",
         "--force",
@@ -487,8 +477,8 @@ fn a_recorded_table_left_out_for_an_unmanaged_extension_is_restored_by_managing_
 /// database holds them (#3498 rounds 6 and 7, DEC-3498.3): the pull is an adoption decision
 /// of its own, and `baseline` and `plan` read the catalog again, so a key taken out of the
 /// child here would be recorded by the baseline and dropped by the next plan. So the child is
-/// written WITH the key, and the pull names it (one warning, the key and the left-out table,
-/// no recreation text); the project loads and passes `validate`, adopted it plans NOTHING (no
+/// written WITH the key, and the pull names it (one notice per key, naming the left-out table,
+/// no recreation text, and counted by the summary as no omission); the project loads and passes `validate`, adopted it plans NOTHING (no
 /// drop and no add of the key), and pulled again it is the same project, no identity minted.
 /// For a refused domain and for an unmanaged extension's type. **Negative**: a key to a table
 /// that stays is not mentioned.
@@ -517,6 +507,7 @@ fn a_foreign_key_to_a_table_that_is_left_out_is_kept_and_named() {
                 "CREATE TABLE app.p (id integer PRIMARY KEY, {parent_column}); \
                  CREATE TABLE app.keep (id integer PRIMARY KEY); \
                  CREATE TABLE app.c (id integer PRIMARY KEY, pid integer REFERENCES app.p(id)); \
+                 CREATE TABLE app.c2 (id integer PRIMARY KEY, pid integer REFERENCES app.p(id)); \
                  CREATE TABLE app.c_keep (id integer PRIMARY KEY, kid integer REFERENCES app.keep(id))"
             ),
         );
@@ -535,6 +526,22 @@ fn a_foreign_key_to_a_table_that_is_left_out_is_kept_and_named() {
             "{label}: {text}"
         );
         assert!(!text.contains("c_keep_kid_fkey"), "{label}: {text}");
+        // Two keys are kept to the table, and the summary counts what was left out: every
+        // warning printed but the notices of the kept keys.
+        let warned: Vec<_> = text
+            .lines()
+            .filter(|line| line.starts_with("warning: "))
+            .collect();
+        let keys = warned
+            .iter()
+            .filter(|line| line.starts_with("warning: foreign key"))
+            .count();
+        assert_eq!(keys, 2, "{label}: {text}");
+        let counted = warned.len() - keys;
+        assert!(
+            text.contains(&format!("{counted} thing(s) could not be expressed")),
+            "{label}: {counted}: {text}"
+        );
         let schema = d.dir.join("schema");
         let child = std::fs::read_to_string(schema.join("app.c.yml")).unwrap();
         assert!(child.contains("references: app.p(id)"), "{label}: {child}");
@@ -576,104 +583,6 @@ fn a_foreign_key_to_a_table_that_is_left_out_is_kept_and_named() {
             String::from_utf8_lossy(&status.stdout)
         );
     }
-}
-
-/// The retry a left-out table's remedy names must be ONE retry (rounds 8 and 9 of #3511). An
-/// UNFORCED `pull` on a project with recorded identities reaches the identity refusal before the
-/// overwrite refusal, so whichever remedy is taken (the flag, the declared extension, a change
-/// to the database) the next unforced pull ends at the overwrite refusal. The message says so
-/// ONCE, for every alternative; each alternative followed literally plus `--force` succeeds, and
-/// without it is refused for the overwrite. **Negative**: a pull that already has `--force` is
-/// not told to add it.
-#[test]
-#[ignore = "needs a live PostgreSQL; set PBPS_TEST_PG_DB (see scripts/live-tests-pg.sh)"]
-fn an_unforced_pull_refused_for_a_left_out_table_names_force_in_its_remedy() {
-    let server = server();
-    // A recorded project that holds a recorded TYPE, as an unforced pull then reaches the
-    // identity refusal first; then `change` makes the table's trouble.
-    let refused = |label: &str, change: &str, force: bool| {
-        let own = OwnDatabase::new(&server, label);
-        let connection = own.connection().to_owned();
-        on_server(
-            &connection,
-            "CREATE SCHEMA app; CREATE TYPE app.mood AS ENUM ('a', 'b'); \
-             CREATE TABLE app.base (id integer); CREATE TABLE app.t (id integer PRIMARY KEY)",
-        );
-        let d = managed(label, &connection);
-        on_server(&connection, change);
-        let before = snapshot(&d);
-        let mut args = vec!["pull", "--db", &connection];
-        if force {
-            args.push("--force");
-        }
-        let out = d.run(&args);
-        let text = said(&out);
-        assert_eq!(code(&out), 1, "{label}: {text}");
-        assert!(
-            text.contains("pull could not mint identities"),
-            "{label}: {text}"
-        );
-        assert_eq!(
-            snapshot(&d),
-            before,
-            "{label}: nothing is published: {text}"
-        );
-        (own, d, connection, text)
-    };
-    let sentence = "Whichever you choose, the next pull also needs --force";
-    let overwrite = "pull would overwrite them";
-    // The extension to manage, by the flag: unforced it ends at the overwrite refusal.
-    let citext = "CREATE EXTENSION citext SCHEMA public; ALTER TABLE app.t ADD c public.citext";
-    let (_own, d, connection, text) = refused("pull-type3498-force-ext", citext, false);
-    assert!(
-        text.contains("Add --extension citext to the same pull command") && text.contains(sentence),
-        "{text}"
-    );
-    let out = d.run(&["pull", "--db", &connection, "--extension", "citext"]);
-    assert!(said(&out).contains(overwrite), "{}", said(&out));
-    let out = d.run(&[
-        "pull",
-        "--db",
-        &connection,
-        "--force",
-        "--extension",
-        "citext",
-    ]);
-    assert_eq!(code(&out), 0, "{}", said(&out));
-    // The extension to manage, by declaring it: the same.
-    let (_own, d, connection, text) = refused("pull-type3498-force-decl", citext, false);
-    assert!(text.contains(sentence), "{text}");
-    std::fs::write(
-        d.dir.join("schema").join("citext.yml"),
-        "extension: citext\nschema: public\nversion: '1.4'\n",
-    )
-    .unwrap();
-    let out = d.run(&["pull", "--db", &connection]);
-    assert!(said(&out).contains(overwrite), "{}", said(&out));
-    let out = d.run(&["pull", "--db", &connection, "--force"]);
-    assert_eq!(code(&out), 0, "{}", said(&out));
-    // A fact of the database to change.
-    let inherit = "ALTER TABLE app.t INHERIT app.base";
-    let (_own, d, connection, text) = refused("pull-type3498-force-db", inherit, false);
-    assert!(
-        text.contains("then run the same pull again") && text.contains(sentence),
-        "{text}"
-    );
-    on_server(&connection, "ALTER TABLE app.t NO INHERIT app.base");
-    let out = d.run(&["pull", "--db", &connection]);
-    assert!(said(&out).contains(overwrite), "{}", said(&out));
-    let out = d.run(&["pull", "--db", &connection, "--force"]);
-    assert_eq!(code(&out), 0, "{}", said(&out));
-    // Negative: a forced pull is not told to add what it has.
-    let (_own, _d, _connection, text) = refused("pull-type3498-force-neg-ext", citext, true);
-    assert!(
-        text.contains("Add --extension citext to the same pull command"),
-        "{text}"
-    );
-    assert!(!text.contains("--force"), "{text}");
-    let (_own, _d, _connection, text) = refused("pull-type3498-force-neg-db", inherit, true);
-    assert!(text.contains("then run the same pull again"), "{text}");
-    assert!(!text.contains("--force"), "{text}");
 }
 
 /// A key to a partition handed over by `--partitions-external` never reaches the kept-key
@@ -755,7 +664,7 @@ fn a_recorded_partition_that_pg_partman_starts_to_maintain_is_refused_and_a_name
     assert!(
         text.contains("pull could not mint identities")
             && text.contains("table `app.ev_2020` exists in the database and was left out")
-            && text.contains("Add --partitions-external app.ev to the same pull command"),
+            && !text.contains("--partitions-external"),
         "{text}"
     );
     assert!(!text.contains("a drop must record why"), "{text}");

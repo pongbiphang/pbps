@@ -2094,8 +2094,8 @@ fn cmd_pull(
     // project already said: it reads the environment's `url_env` variable,
     // which is the one thing here that depends on the machine.
     let target = target.resolve(project)?;
-    // What each leave-out needs before pull can take its table back, recorded with its reason.
-    let mut remedies = adopt::Remedies::default();
+    // Every table a leave-out pass takes out, with its reason (DEC-3498.2).
+    let mut taken_out = adopt::TakenOut::default();
     let mut pulled = db::runtime()?.block_on(async {
         let mut conn = db::connect(&target).await?;
         let mut pulled =
@@ -2111,15 +2111,15 @@ fn cmd_pull(
             &mut conn,
             &mut pulled,
             &partitions_external,
-            &mut remedies,
+            &mut taken_out,
         )
         .await?;
         let read_before: std::collections::BTreeSet<TableName> =
             pulled.schema.tables.keys().cloned().collect();
         // Before the validate leave-out, so what hangs off such a table (its
         // triggers, a role's grants) goes through that one cleanup.
-        adopt::leave_out_unmanaged_providers(&mut pulled, &extension_scope, &mut remedies);
-        adopt::leave_out_what_validate_refuses(&mut pulled, dialect.as_ref(), &mut remedies);
+        adopt::leave_out_unmanaged_providers(&mut pulled, &extension_scope, &mut taken_out);
+        adopt::leave_out_what_validate_refuses(&mut pulled, dialect.as_ref(), &mut taken_out);
         adopt::leave_out_cluster_roles_without_grants(&mut pulled, dialect.as_ref());
         // `--data`: the table's rows become a `data: exact` block (ADR-0004),
         // in the engine's own spelling — which is the spelling a declaration
@@ -2247,7 +2247,7 @@ fn cmd_pull(
 
     let ids = existing_ids.clone().unwrap_or_default();
     // What the pull left out of a recorded name, with its reason: hidden, not absent.
-    let left_out = adopt::left_out_of_recorded(&pulled, &ids, &remedies);
+    let left_out = adopt::left_out_of_recorded(&pulled, &ids, &taken_out);
     let resolution =
         pbps_diff::resolve_pulled(&pulled.schema, &ids, &left_out, &context(project.root())?);
     if let Err(blockers) = &resolution {
@@ -2266,7 +2266,7 @@ fn cmd_pull(
         }) {
             bail!(
                 "pull could not mint identities:\n{}",
-                report::pull_blockers(blockers, would_overwrite)
+                report::blockers(blockers)
             );
         }
     }

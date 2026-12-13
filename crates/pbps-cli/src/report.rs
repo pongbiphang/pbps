@@ -147,22 +147,6 @@ pub fn blockers_with_intents(list: &[Blocker], supplied: &[Intent]) -> String {
     out
 }
 
-/// The blockers of a `pull`, which knows what no other command does: whether the pull that ran
-/// is still short of `--force` (it would overwrite declarations). The identity refusal comes
-/// first, deliberately, so whatever remedy is taken, the retry is refused for the overwrite
-/// unless it has `--force`. That is one fact about the whole refusal, said once after it,
-/// not woven into each remedy (rounds 8 and 9 of #3511).
-pub fn pull_blockers(list: &[Blocker], needs_force: bool) -> String {
-    let mut out = blockers(list);
-    if needs_force {
-        out.push_str(
-            "\nWhichever you choose, the next pull also needs --force: this project already has \
-             declarations.\n",
-        );
-    }
-    out
-}
-
 /// Keep the complete remedy in one finding rather than copying a growing batch
 /// into every blocker. The individual finding IDs retain their meaning.
 pub fn blocker_findings(list: &[Blocker]) -> Vec<crate::output::Finding> {
@@ -927,50 +911,13 @@ pub fn blocker_finding(b: &Blocker) -> crate::output::Finding {
 }
 
 /// A table or type the database has and the pull left out: said as that, never as a drop,
-/// with the one thing that unblocks the next pull, which depends on the REASON and arrives
-/// with it (DEC-3498.2). Pull reads the database, not the declarations, so editing them, or
-/// recording an intent or a drop, changes nothing (each measured: the same pull refuses
-/// again); a database fact is cured in the database. A table left out because its providers
-/// are not managed is cured by managing them: the flags are ADDED to the pull the user ran,
-/// since a bare `pbps pull --extension x` is refused where identities are recorded (it
-/// needs `--force` and the target), and it is not promised to succeed, since a second reason
-/// can still leave the table out once its providers are managed.
-fn left_out_text(kind: &str, name: &str, why: &str, remedy: &pbps_diff::LeftOutRemedy) -> String {
-    let remedy = match remedy {
-        pbps_diff::LeftOutRemedy::ChangeDatabase => {
-            "Pull reads the database, not the declarations, so editing them does not help: \
-             remove what is named above in the database, then run the same pull again"
-                .to_owned()
-        }
-        pbps_diff::LeftOutRemedy::HandOverPartitions(parent) => {
-            let argument = shell_arg(&parent.raw().to_string())
-                .unwrap_or_else(|| placeholder("partitioned parent"));
-            format!(
-                "Add --partitions-external {argument} to the same pull command: its partitions \
-                 are then handed to the tool that makes them, and each one the project records \
-                 asks for a drop reason, as a recorded partition does"
-            )
-        }
-        pbps_diff::LeftOutRemedy::ManageExtensions(extensions) => {
-            let flags = extensions
-                .iter()
-                .map(|extension| {
-                    let argument =
-                        shell_arg(extension).unwrap_or_else(|| placeholder("extension name"));
-                    format!("--extension {argument}")
-                })
-                .collect::<Vec<_>>()
-                .join(" ");
-            format!(
-                "Add {flags} to the same pull command, or declare the extension in the \
-                 project: that needs no change to the database, and takes the table back \
-                 unless another reason still leaves it out, which the next refusal names"
-            )
-        }
-    };
+/// with the reason the pass that left it out recorded (DEC-3498.2). How to retry is not said
+/// here: it depends on the reason and on the command the user ran, and a sentence that is
+/// wrong on one path is worse than none (rounds 3 to 13 of #3511).
+fn left_out_text(kind: &str, name: &str, why: &str) -> String {
     format!(
         "  {kind} `{name}` exists in the database and was left out of the pull: {why}. Its \
-         identity remains recorded, so pull will not publish its absence. {remedy}\n"
+         identity remains recorded, so pull will not publish its absence.\n"
     )
 }
 
@@ -1012,12 +959,7 @@ fn one_blocker(b: &Blocker) -> String {
             name,
             unrepresentable,
         } => match unrepresentable {
-            Some(detail) => left_out_text(
-                "type",
-                &name.shown().to_string(),
-                detail,
-                &Default::default(),
-            ),
+            Some(detail) => left_out_text("type", &name.shown().to_string(), detail),
             None => format!(
                 "  type `{name}` is absent from the pulled schema; its identity remains \
                      recorded; pull cannot record a drop without explicit human intent\n",
@@ -1027,8 +969,7 @@ fn one_blocker(b: &Blocker) -> String {
         Blocker::MissingTable {
             name,
             unrepresentable,
-            remedy,
-        } => left_out_text("table", &name.shown().to_string(), unrepresentable, remedy),
+        } => left_out_text("table", &name.shown().to_string(), unrepresentable),
         Blocker::ProvisionalTableIdentity { from, to, blocker } => format!(
             "  if {from} -> {to} is what you meant (provisional table identity):\n{}",
             one_blocker(blocker),
@@ -4446,107 +4387,15 @@ mod tests {
         assert!(finding.message.contains("a.b"), "{finding:?}");
     }
 
-    /// The database remedy, as the blocker says it.
-    const DATABASE_REMEDY: &str = "Pull reads the database, not the declarations, so editing \
-         them does not help: remove what is named above in the database, then run the same pull \
-         again";
-
-    /// A pull that would overwrite declarations is refused for that after the identity refusal,
-    /// so the retry needs `--force` whichever remedy is taken: said ONCE, in a sentence of its
-    /// own after the alternatives, not woven into each (rounds 8 and 9 of #3511). A pull that
-    /// already has it is not told to add it.
-    #[test]
-    fn a_pull_that_still_needs_force_says_so_once_for_every_remedy() {
-        use pbps_diff::LeftOutRemedy;
-        let said = |remedy: LeftOutRemedy, needs_force: bool| {
-            pull_blockers(
-                &[Blocker::MissingTable {
-                    name: "app.t".parse().unwrap(),
-                    unrepresentable: "column `c` is of the type `public.citext`".into(),
-                    remedy,
-                }],
-                needs_force,
-            )
-        };
-        let opt_in = LeftOutRemedy::ManageExtensions(vec!["citext".into(), "hstore".into()]);
-        let sentence = "Whichever you choose, the next pull also needs --force";
-        for remedy in [opt_in.clone(), LeftOutRemedy::ChangeDatabase] {
-            let text = said(remedy.clone(), true);
-            assert_eq!(text.matches("--force").count(), 1, "{text}");
-            assert!(text.contains(sentence), "{text}");
-            // The remedy itself reads exactly as for a forced pull.
-            let plain = said(remedy, false);
-            assert!(text.starts_with(plain.trim_end()), "{text}\n{plain}");
-        }
-        assert!(
-            said(opt_in.clone(), true)
-                .contains("Add --extension citext --extension hstore to the same pull")
-        );
-        // Negative: a pull that has `--force` says nothing of it, and the other commands'
-        // renderings (no pull) are unchanged.
-        for text in [
-            said(opt_in, false),
-            said(LeftOutRemedy::ChangeDatabase, false),
-            blockers(&[Blocker::MissingTable {
-                name: "app.t".parse().unwrap(),
-                unrepresentable: "x".into(),
-                remedy: LeftOutRemedy::ChangeDatabase,
-            }]),
-        ] {
-            assert!(!text.contains("--force"), "{text}");
-        }
-    }
-
-    /// The remedy belongs to the reason: a table left out because its provider is not managed
-    /// is told to manage it, with the command the leave-out warning names, and not to change
-    /// the database; every other reason keeps the database remedy.
-    #[test]
-    fn the_remedy_of_a_left_out_table_is_the_one_its_reason_recorded() {
-        use pbps_diff::LeftOutRemedy;
-        let said = |remedy: LeftOutRemedy| {
-            blocker_finding(&Blocker::MissingTable {
-                name: "app.t".parse().unwrap(),
-                unrepresentable: "column `c` is of the type `public.citext`".into(),
-                remedy,
-            })
-            .message
-        };
-        let database = said(LeftOutRemedy::ChangeDatabase);
-        assert!(database.contains(DATABASE_REMEDY), "{database}");
-        assert!(!database.contains("--extension"), "{database}");
-        // One provider: the flag is added to the user's own command, never printed alone.
-        let opt_in = said(LeftOutRemedy::ManageExtensions(vec!["citext".into()]));
-        assert!(
-            opt_in.contains("Add --extension citext to the same pull command"),
-            "{opt_in}"
-        );
-        assert!(opt_in.contains("declare the extension"), "{opt_in}");
-        assert!(!opt_in.contains("pbps pull"), "no bare command: {opt_in}");
-        assert!(!opt_in.contains(DATABASE_REMEDY), "{opt_in}");
-        // It does not promise the pull then succeeds: another reason may remain.
-        assert!(
-            opt_in.contains("unless another reason still leaves it out"),
-            "{opt_in}"
-        );
-        // Several providers: every flag together, in the order recorded.
-        let two = said(LeftOutRemedy::ManageExtensions(vec![
-            "citext".into(),
-            "hstore".into(),
-        ]));
-        assert!(
-            two.contains("Add --extension citext --extension hstore to the same pull command"),
-            "{two}"
-        );
-    }
-
     /// A recorded table the pull left out exists: its blocker says so with the reason, offers no
-    /// drop, and has no remedy command (DEC-3498.2).
+    /// drop, and says nothing of how to retry: that depends on the reason and on the command the
+    /// user ran, and a sentence wrong on one path is worse than none (DEC-3498.2). **Negative**:
+    /// no flag, command or instruction appears.
     #[test]
     fn a_left_out_table_is_said_to_exist_and_is_not_offered_a_drop() {
         let blocker = Blocker::MissingTable {
             name: "app.t".parse().unwrap(),
             unrepresentable: "column `b` is of the type `app.d_bit`, which was left out".into(),
-            remedy: Default::default(),
         };
         let finding = blocker_finding(&blocker);
         assert_eq!(finding.id, "identity.missing-table");
@@ -4557,8 +4406,17 @@ mod tests {
         );
         assert!(finding.message.contains("app.d_bit"), "{finding:?}");
         assert!(!finding.message.contains("drop"), "{finding:?}");
-        assert!(finding.message.contains(DATABASE_REMEDY), "{finding:?}");
-        assert!(!finding.message.contains("Declare it"), "{finding:?}");
+        for recipe in [
+            "--force",
+            "--extension",
+            "--partitions-external",
+            "same pull",
+            "pull again",
+            "remove what",
+            "Declare it",
+        ] {
+            assert!(!finding.message.contains(recipe), "{recipe}: {finding:?}");
+        }
         assert!(finding.remedy.is_none());
     }
 
@@ -4583,8 +4441,6 @@ mod tests {
                 finding.message.contains("exists in the database"),
                 detail.is_some()
             );
-            // The same words for a table and a type, and none for an absence.
-            assert_eq!(finding.message.contains(DATABASE_REMEDY), detail.is_some());
             if let Some(detail) = detail {
                 assert!(finding.message.contains(&detail));
             }

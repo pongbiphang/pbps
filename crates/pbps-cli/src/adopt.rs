@@ -21,7 +21,6 @@ use std::sync::atomic::{AtomicU64, Ordering};
 use anyhow::Context as _;
 use pbps_db::catalog::{Limitation, LimitationTarget, Pulled, Unexpressible, UnmanagedModule};
 use pbps_dialect::Dialect;
-use pbps_diff::LeftOutRemedy;
 use pbps_model::{ModuleId, ModuleKind, Role, Schema, TableName};
 
 use crate::declaration_file;
@@ -126,67 +125,47 @@ pub(crate) fn select_extensions(
 pub(crate) fn leave_out_unmanaged_providers(
     pulled: &mut Pulled,
     managed: &BTreeSet<pbps_model::ObjectLocalName>,
-    remedies: &mut Remedies,
+    taken_out: &mut TakenOut,
 ) {
-    // Per table, each distinct provider with the first column that needs it: the retry has to
-    // manage every one of them, so all are collected, not the first found.
-    // Each table with its (column, type, extension) triples.
-    type Found = Vec<(String, String, String)>;
-    let mut left: Vec<(TableName, Found)> = Vec::new();
+    let mut left: Vec<(TableName, String, String, String)> = Vec::new();
     // No type an extension provides: no column walk to learn it.
     let tables = pulled.schema.tables.iter();
     for (name, table) in tables.filter(|_| !pulled.provided_types.is_empty()) {
-        let mut found: Vec<(String, String, String)> = Vec::new();
         for (column, spec) in &table.columns {
             if let Some(reference) = spec.ty.type_ref()
                 && let Some(extension) = pulled.provided_types.get(reference)
                 && !managed.contains(extension)
-                && !found.iter().any(|(_, _, held)| held == extension.raw())
             {
-                found.push((
+                left.push((
+                    name.clone(),
                     column.shown().to_string(),
                     reference.shown().to_string(),
                     extension.raw().to_owned(),
                 ));
+                break;
             }
-        }
-        if !found.is_empty() {
-            left.push((name.clone(), found));
         }
     }
     leave_out_unmanaged_classes(pulled, managed);
-    for (name, found) in left {
+    for (name, column, ty, extension) in left {
         pulled.schema.tables.remove(&name);
-        let mut extensions: Vec<String> = found.iter().map(|(_, _, e)| e.clone()).collect();
-        extensions.sort();
         note_left_out_table(
             &mut pulled.limitations,
-            remedies,
+            taken_out,
             &name,
-            &found
-                .iter()
-                .map(|(column, ty, _)| {
-                    format!(
-                        "column `{column}` is of the type `{ty}`, which an unmanaged extension \
-                         provides"
-                    )
-                })
-                .collect::<Vec<_>>()
-                .join("; "),
-            // Opting the providers in takes it back, with no change to the database.
-            LeftOutRemedy::ManageExtensions(extensions),
+            &format!(
+                "column `{column}` is of the type `{ty}`, which an unmanaged extension provides"
+            ),
         );
-        for (column, ty, extension) in found {
-            let argument = crate::report::shell_arg(&extension)
-                .unwrap_or_else(|| crate::report::placeholder("extension name"));
-            pulled.warnings.push(format!(
-                "table `{table}` was left out: column `{column}` is of the type `{ty}`, which \
-                 the extension `{extension}` provides and this project does not manage. To \
-                 manage it: pbps pull --extension {argument}",
-                table = name.shown(),
-                extension = pbps_model::escape::Escaped(&extension),
-            ));
-        }
+        let argument = crate::report::shell_arg(&extension)
+            .unwrap_or_else(|| crate::report::placeholder("extension name"));
+        pulled.warnings.push(format!(
+            "table `{table}` was left out: column `{column}` is of the type `{ty}`, which the \
+             extension `{extension}` provides and this project does not manage. To manage it: \
+             pbps pull --extension {argument}",
+            table = name.shown(),
+            extension = pbps_model::escape::Escaped(&extension),
+        ));
     }
 }
 
@@ -305,7 +284,7 @@ pub(crate) async fn hand_over_external_partitions(
     conn: &mut pbps_db::Conn,
     pulled: &mut Pulled,
     named: &[pbps_model::TableName],
-    remedies: &mut Remedies,
+    taken_out: &mut TakenOut,
 ) -> anyhow::Result<()> {
     use std::collections::BTreeMap;
 
@@ -340,12 +319,9 @@ pub(crate) async fn hand_over_external_partitions(
         {
             note_left_out_table(
                 &mut pulled.limitations,
-                remedies,
+                taken_out,
                 template,
                 "it is pg_partman's template table",
-                // Measured: `--extension pg_partman` does not restore it; the database fact
-                // (pg_partman maintains the parent) has to go.
-                LeftOutRemedy::ChangeDatabase,
             );
             pulled.onboarding_notices.push(format!(
                 "table `{template}` was left out: it is pg_partman's template for `{}`",
@@ -407,8 +383,7 @@ pub(crate) async fn hand_over_external_partitions(
                 "it is a partition of `{}`, whose partitions are external ({why})",
                 name.shown()
             );
-            let remedy = LeftOutRemedy::HandOverPartitions(name.clone());
-            remedies.leave_out(partition, &why, remedy, named.contains(name));
+            taken_out.leave_out(partition, &why, named.contains(name));
         }
         if let Some(by) = pulled
             .schema
@@ -446,16 +421,15 @@ pub(crate) async fn hand_over_external_partitions(
 /// decision to be recorded (DEC-1533.1), not a table hidden from the pull.
 fn note_left_out_table(
     limitations: &mut Vec<Limitation>,
-    remedies: &mut Remedies,
+    taken_out: &mut TakenOut,
     name: &TableName,
     why: &str,
-    remedy: LeftOutRemedy,
 ) {
     limitations.push(Limitation {
         target: LimitationTarget::Relation(name.clone()),
         detail: why.to_owned(),
     });
-    remedies.leave_out(name, why, remedy, false);
+    taken_out.leave_out(name, why, false);
 }
 
 /// Why a pass took a table out of the pull, and whether the user asked for it by name.
@@ -469,33 +443,25 @@ struct Gone {
     requested: bool,
 }
 
-/// What lets a pull take back each table the passes left out, recorded WITH the reason at the
-/// site that records it (DEC-3498.2): never read back out of the reason's text. A table with
-/// no entry was left out by a reader, which sees only the catalog and so can only say a fact
-/// about the database; it takes the database remedy.
+/// Every table an adoption pass took out of the pull, with why, recorded at the site that
+/// records it (DEC-3498.2): never read back out of the reason's text. What
+/// [`name_keys_to_left_out_tables`] and the refusal of a recorded identity both answer from, so
+/// a key to a table the READER did not hand over is never this pass's to judge. Filled by
+/// [`note_left_out_table`] and the loop that takes partitions out by request. The reason is
+/// carried because not every table has a warning of its own, so the key's warning says it
+/// itself.
 #[derive(Debug, Default)]
-pub(crate) struct Remedies {
-    by_table: BTreeMap<TableName, LeftOutRemedy>,
-    /// Every table an adoption pass took out of the pull, with why: what
-    /// [`name_keys_to_left_out_tables`] answers for, so a key to a table the READER did not
-    /// hand over is never this pass's to judge. Filled by [`note_left_out_table`] and the
-    /// loop that takes partitions out by request. The reason is carried because not every
-    /// table has a warning of its own, so the key's warning says it itself.
+pub(crate) struct TakenOut {
     gone: BTreeMap<TableName, Gone>,
 }
 
-impl Remedies {
+impl TakenOut {
     /// The ONE record of a table a pass took out: what the refusal of a recorded identity of
     /// it (DEC-3498.2) and the key warning both answer from, so no pass has to remember to
     /// feed two places.
-    fn leave_out(&mut self, name: &TableName, why: &str, remedy: LeftOutRemedy, requested: bool) {
+    fn leave_out(&mut self, name: &TableName, why: &str, requested: bool) {
         let why = why.to_owned();
         self.gone.insert(name.clone(), Gone { why, requested });
-        self.by_table.insert(name.clone(), remedy);
-    }
-
-    fn of(&self, name: &TableName) -> LeftOutRemedy {
-        self.by_table.get(name).cloned().unwrap_or_default()
     }
 }
 
@@ -505,12 +471,12 @@ impl Remedies {
 pub(crate) fn left_out_of_recorded(
     pulled: &Pulled,
     ids: &pbps_model::ids::IdsFile,
-    remedies: &Remedies,
+    taken_out: &TakenOut,
 ) -> pbps_diff::LeftOut {
     // Nothing recorded to refuse (a fresh adoption), or nothing left out to refuse it for
     // (the ordinary repeat pull): no index is built for either.
     if (ids.types.is_empty() && ids.tables.is_empty())
-        || (pulled.limitations.is_empty() && remedies.gone.is_empty())
+        || (pulled.limitations.is_empty() && taken_out.gone.is_empty())
     {
         return pbps_diff::LeftOut::default();
     }
@@ -540,11 +506,8 @@ pub(crate) fn left_out_of_recorded(
             LimitationTarget::Relation(table)
                 if recorded_tables.contains(table)
                     && !modules.contains(table)
-                    && !remedies.gone.contains_key(table) =>
+                    && !taken_out.gone.contains_key(table) =>
             {
-                left_out
-                    .table_remedies
-                    .insert(table.clone(), remedies.of(table));
                 (
                     left_out.tables.entry(table.clone()).or_default(),
                     &limitation.detail,
@@ -562,12 +525,9 @@ pub(crate) fn left_out_of_recorded(
         why.push_str(detail);
     }
     // Every table a pass took out, except the ones the user handed over by name.
-    for (table, gone) in &remedies.gone {
+    for (table, gone) in &taken_out.gone {
         if !gone.requested && recorded_tables.contains(table) && !modules.contains(table) {
             left_out.tables.insert(table.clone(), gone.why.clone());
-            left_out
-                .table_remedies
-                .insert(table.clone(), remedies.of(table));
         }
     }
     left_out
@@ -606,7 +566,7 @@ fn module_names(pulled: &Pulled) -> BTreeSet<TableName> {
 /// after this one take what hung off it (a partition, a trigger, a role's grants).
 /// Writing the dependents with a type that is not declared would be refused by the
 /// staged check, and so would the whole pull.
-fn leave_out_refused_types(pulled: &mut Pulled, dialect: &dyn Dialect, remedies: &mut Remedies) {
+fn leave_out_refused_types(pulled: &mut Pulled, dialect: &dyn Dialect, taken_out: &mut TakenOut) {
     let schema = &mut pulled.schema;
     // Each type left out, with what made it so.
     let mut gone = BTreeMap::new();
@@ -690,14 +650,7 @@ fn leave_out_refused_types(pulled: &mut Pulled, dialect: &dyn Dialect, remedies:
     }
     for (name, why) in left {
         schema.tables.remove(&name);
-        // What needs a type `validate` refuses: only the database can change that.
-        note_left_out_table(
-            &mut pulled.limitations,
-            remedies,
-            &name,
-            &why,
-            LeftOutRemedy::ChangeDatabase,
-        );
+        note_left_out_table(&mut pulled.limitations, taken_out, &name, &why);
         pulled
             .warnings
             .push(format!("table `{}` was left out: {why}", name.shown()));
@@ -721,7 +674,7 @@ fn leave_out_refused_types(pulled: &mut Pulled, dialect: &dyn Dialect, remedies:
 pub(crate) fn leave_out_what_validate_refuses(
     pulled: &mut Pulled,
     dialect: &dyn Dialect,
-    remedies: &mut Remedies,
+    taken_out: &mut TakenOut,
 ) {
     let schema = &mut pulled.schema;
     // No `..`: a new kind must say here whether `validate` can refuse it (#2878). Witness
@@ -739,7 +692,7 @@ pub(crate) fn leave_out_what_validate_refuses(
         // A type's comment goes with its type (below).
         type_descriptions: _,
     } = &*schema;
-    leave_out_refused_types(pulled, dialect, remedies);
+    leave_out_refused_types(pulled, dialect, taken_out);
     let schema = &mut pulled.schema;
 
     let refused: Vec<_> = schema
@@ -753,16 +706,14 @@ pub(crate) fn leave_out_what_validate_refuses(
         .collect();
     for (name, why) in refused {
         schema.tables.remove(&name);
-        // `validate` reads the pulled schema alone: a refusal is a fact about the database.
         note_left_out_table(
             &mut pulled.limitations,
-            remedies,
+            taken_out,
             &name,
             &format!(
                 "`pbps validate` refuses its declaration — {}",
                 why.join("; ")
             ),
-            LeftOutRemedy::ChangeDatabase,
         );
         pulled.warnings.push(format!(
             "table `{name}` was left out: `pbps validate` refuses its declaration — {}",
@@ -807,10 +758,9 @@ pub(crate) fn leave_out_what_validate_refuses(
         if schema.tables.remove(&parent).is_some() {
             note_left_out_table(
                 &mut pulled.limitations,
-                remedies,
+                taken_out,
                 &parent,
                 &format!("`pbps validate` refuses its partition `{}`", name.shown()),
-                LeftOutRemedy::ChangeDatabase,
             );
             pulled.warnings.push(format!(
                 "table `{parent}` was left out with its partitions: `pbps validate` refuses its \
@@ -841,17 +791,14 @@ pub(crate) fn leave_out_what_validate_refuses(
         .collect();
     for (name, parent) in orphans {
         schema.tables.remove(&name);
-        // It goes with its parent, so it needs what its parent needs.
-        let remedy = remedies.of(&parent);
         note_left_out_table(
             &mut pulled.limitations,
-            remedies,
+            taken_out,
             &name,
             &format!(
                 "it is a partition of `{}`, which was left out",
                 parent.shown()
             ),
-            remedy,
         );
         pulled.warnings.push(format!(
             "table `{name}` was left out: it is a partition of `{parent}`, which was left out",
@@ -862,7 +809,7 @@ pub(crate) fn leave_out_what_validate_refuses(
 
     // Every table is out that will be: what hangs off one is settled once, here, whichever
     // pass took it (a pass before this function, or one above).
-    name_keys_to_left_out_tables(pulled, remedies);
+    name_keys_to_left_out_tables(pulled, taken_out);
     let schema = &mut pulled.schema;
 
     let refused: Vec<_> = schema
@@ -948,21 +895,21 @@ pub(crate) fn leave_out_what_validate_refuses(
 /// drops the key in every read. So the key stays, and the pull says what follows from it.
 ///
 /// Only keys to the tables the passes took out, recorded where a table is taken out
-/// (`remedies.gone`), not read off the schema: a key the reader kept to a table it never
+/// (`taken_out.gone`), not read off the schema: a key the reader kept to a table it never
 /// handed over is none of this pass's. The record is one a pass makes anyway to refuse a
 /// recorded identity of the table (DEC-3498.2), so a future pass is covered by recording its
 /// reason; a snapshot of the names on entry would miss the passes before the one holding this
 /// call. After the last pass that takes a table out, beside the triggers and grants of the
 /// same kind.
-fn name_keys_to_left_out_tables(pulled: &mut Pulled, remedies: &Remedies) {
-    if remedies.gone.is_empty() {
+fn name_keys_to_left_out_tables(pulled: &mut Pulled, taken_out: &TakenOut) {
+    if taken_out.gone.is_empty() {
         return;
     }
     let mut named = Vec::new();
     for (name, table) in &pulled.schema.tables {
         for (key, foreign) in &table.foreign_keys {
             let target = &foreign.references_table;
-            if let Some(Gone { why, .. }) = remedies.gone.get(target)
+            if let Some(Gone { why, .. }) = taken_out.gone.get(target)
                 && !pulled.schema.tables.contains_key(target)
             {
                 named.push((
@@ -980,14 +927,14 @@ fn name_keys_to_left_out_tables(pulled: &mut Pulled, remedies: &Remedies) {
             }
         }
     }
+    // A notice, not a warning: the key is KEPT, so nothing was left out for it, and the summary
+    // counts what could not be expressed (the table itself was counted, once, by its pass).
     for (name, detail) in named {
-        let target = Some(LimitationTarget::Relation(name));
-        pbps_db::pull::record_limitation(
-            &mut pulled.warnings,
-            &mut pulled.limitations,
-            target,
+        pulled.onboarding_notices.push(detail.clone());
+        pulled.limitations.push(Limitation {
+            target: LimitationTarget::Relation(name),
             detail,
-        );
+        });
     }
 }
 
@@ -1559,7 +1506,7 @@ mod tests {
             .provided_types
             .insert(citext.clone(), "citext".into());
         // The package is not managed: both tables of its type go.
-        leave_out_unmanaged_providers(&mut pulled, &BTreeSet::new(), &mut Remedies::default());
+        leave_out_unmanaged_providers(&mut pulled, &BTreeSet::new(), &mut TakenOut::default());
         assert_eq!(pulled.schema.tables.len(), 1);
         assert!(
             pulled
@@ -1593,7 +1540,7 @@ mod tests {
         leave_out_unmanaged_providers(
             &mut managed,
             &BTreeSet::from(["citext".into()]),
-            &mut Remedies::default(),
+            &mut TakenOut::default(),
         );
         assert_eq!(managed.schema.tables.len(), 1);
         assert!(managed.warnings.is_empty());
@@ -1638,7 +1585,7 @@ mod tests {
             pulled
         };
         let mut pulled = build();
-        leave_out_unmanaged_providers(&mut pulled, &BTreeSet::new(), &mut Remedies::default());
+        leave_out_unmanaged_providers(&mut pulled, &BTreeSet::new(), &mut TakenOut::default());
         let table = &pulled.schema.tables[&docs];
         assert!(
             !table.indexes.contains_key("docs_trgm") && table.indexes.contains_key("docs_plain")
@@ -1655,7 +1602,7 @@ mod tests {
         leave_out_unmanaged_providers(
             &mut managed,
             &BTreeSet::from(["pg_trgm".into()]),
-            &mut Remedies::default(),
+            &mut TakenOut::default(),
         );
         assert_eq!(managed.schema.tables[&docs].indexes.len(), 2);
         assert!(managed.warnings.is_empty());
@@ -1715,7 +1662,7 @@ mod tests {
         leave_out_unmanaged_providers(
             &mut one,
             &BTreeSet::from(["pg_trgm".into()]),
-            &mut Remedies::default(),
+            &mut TakenOut::default(),
         );
         let held = &one.schema.tables[&docs];
         assert!(held.indexes.is_empty() && held.exclude.is_empty());
@@ -1729,7 +1676,7 @@ mod tests {
         );
         // Neither managed: every package is named.
         let mut none = build();
-        leave_out_unmanaged_providers(&mut none, &BTreeSet::new(), &mut Remedies::default());
+        leave_out_unmanaged_providers(&mut none, &BTreeSet::new(), &mut TakenOut::default());
         assert!(
             none.warnings
                 .iter()
@@ -1742,7 +1689,7 @@ mod tests {
         leave_out_unmanaged_providers(
             &mut both,
             &BTreeSet::from(["btree_gin".into(), "pg_trgm".into()]),
-            &mut Remedies::default(),
+            &mut TakenOut::default(),
         );
         let held = &both.schema.tables[&docs];
         assert!(held.indexes.contains_key("both") && held.exclude.contains_key("ex"));
@@ -1921,7 +1868,7 @@ mod tests {
         leave_out_what_validate_refuses(
             &mut pulled,
             &pbps_sqlite::dialect::Sqlite::default(),
-            &mut Remedies::default(),
+            &mut TakenOut::default(),
         );
         let names: Vec<&str> = pulled.schema.modules.keys().map(|id| id.name()).collect();
         assert_eq!(names, ["kept"]);
@@ -1957,7 +1904,7 @@ mod tests {
             leave_out_what_validate_refuses(
                 &mut pulled,
                 &pbps_mssql::Mssql,
-                &mut Remedies::default(),
+                &mut TakenOut::default(),
             );
             assert!(pulled.schema.tables.is_empty());
             assert_eq!(
@@ -1999,7 +1946,7 @@ mod tests {
                 .insert(TableName::new("app", name), table("smallint", Some(at)));
         }
 
-        leave_out_what_validate_refuses(&mut pulled, pg().as_ref(), &mut Remedies::default());
+        leave_out_what_validate_refuses(&mut pulled, pg().as_ref(), &mut TakenOut::default());
 
         let kept: Vec<String> = pulled
             .schema
@@ -2045,7 +1992,7 @@ mod tests {
             .schema
             .sequences
             .insert("app.stride".parse().unwrap(), sequence("smallint", 40_000));
-        leave_out_what_validate_refuses(&mut pulled, pg().as_ref(), &mut Remedies::default());
+        leave_out_what_validate_refuses(&mut pulled, pg().as_ref(), &mut TakenOut::default());
         let kept: Vec<String> = pulled
             .schema
             .sequences
@@ -2090,7 +2037,7 @@ mod tests {
                     },
                 );
             }
-            leave_out_what_validate_refuses(&mut pulled, pg().as_ref(), &mut Remedies::default());
+            leave_out_what_validate_refuses(&mut pulled, pg().as_ref(), &mut TakenOut::default());
             assert_eq!(
                 pulled.schema.tables.len(),
                 usize::from(declared),
@@ -2138,7 +2085,7 @@ mod tests {
             .schema
             .types
             .insert("app.keep".parse().unwrap(), domain("integer"));
-        leave_out_what_validate_refuses(&mut pulled, pg().as_ref(), &mut Remedies::default());
+        leave_out_what_validate_refuses(&mut pulled, pg().as_ref(), &mut TakenOut::default());
         let kept: Vec<_> = pulled
             .schema
             .types
@@ -2213,7 +2160,7 @@ mod tests {
                 definition: "()".into(),
             },
         );
-        let left_out = left_out_of_recorded(&pulled, &ids, &Remedies::default());
+        let left_out = left_out_of_recorded(&pulled, &ids, &TakenOut::default());
         let hidden: Vec<_> = left_out
             .tables
             .keys()
@@ -2278,7 +2225,7 @@ mod tests {
             pulled
         };
         let mut pulled = build(true);
-        leave_out_what_validate_refuses(&mut pulled, pg().as_ref(), &mut Remedies::default());
+        leave_out_what_validate_refuses(&mut pulled, pg().as_ref(), &mut TakenOut::default());
         let kept = |p: &Pulled| -> Vec<String> {
             p.schema
                 .types
@@ -2342,7 +2289,7 @@ mod tests {
         // Negative: where every type is fine nothing is left out or said.
         let mut clean = build(false);
         let before = clean.schema.clone();
-        leave_out_what_validate_refuses(&mut clean, pg().as_ref(), &mut Remedies::default());
+        leave_out_what_validate_refuses(&mut clean, pg().as_ref(), &mut TakenOut::default());
         assert_eq!(clean.schema, before);
         assert!(clean.warnings.is_empty(), "{:?}", clean.warnings);
         assert!(clean.limitations.is_empty());
@@ -2356,20 +2303,13 @@ mod tests {
     #[test]
     fn a_recorded_table_a_pass_took_out_is_refused_unless_the_user_named_its_parent() {
         use pbps_model::ids::IdsFile;
-        let mut remedies = Remedies::default();
-        let parent: TableName = "app.ev".parse().unwrap();
+        let mut taken_out = TakenOut::default();
         let reason = "it is a partition of `app.ev`, whose partitions are external (x)";
-        let found = LeftOutRemedy::HandOverPartitions(parent.clone());
         // No limitation is written for any of them: the record alone decides.
-        remedies.leave_out(&"app.found".parse().unwrap(), reason, found.clone(), false);
-        remedies.leave_out(&"app.named".parse().unwrap(), reason, found.clone(), true);
-        remedies.leave_out(
-            &"app.unrecorded".parse().unwrap(),
-            reason,
-            found.clone(),
-            false,
-        );
-        remedies.leave_out(&"app.view".parse().unwrap(), reason, found.clone(), false);
+        taken_out.leave_out(&"app.found".parse().unwrap(), reason, false);
+        taken_out.leave_out(&"app.named".parse().unwrap(), reason, true);
+        taken_out.leave_out(&"app.unrecorded".parse().unwrap(), reason, false);
+        taken_out.leave_out(&"app.view".parse().unwrap(), reason, false);
         let mut pulled = Pulled::default();
         pulled.schema.modules.insert(
             ModuleId::Named("app.view".parse().unwrap()),
@@ -2387,7 +2327,7 @@ mod tests {
                 name.parse().unwrap(),
             );
         }
-        let left_out = left_out_of_recorded(&pulled, &ids, &remedies);
+        let left_out = left_out_of_recorded(&pulled, &ids, &taken_out);
         let refused: Vec<_> = left_out
             .tables
             .keys()
@@ -2395,31 +2335,22 @@ mod tests {
             .collect();
         assert_eq!(refused, ["app.found"]);
         assert_eq!(left_out.tables[&"app.found".parse().unwrap()], reason);
-        assert_eq!(
-            left_out.table_remedies[&"app.found".parse().unwrap()],
-            found
-        );
     }
 
-    /// What lets a pull take a left-out table back belongs to the reason, and arrives with it
-    /// (DEC-3498.2): a table left out because its provider is not managed is cured by managing
-    /// it (and so are its partitions, which go with it and need what it needs); a table
-    /// `validate` refuses and one a reader left out are cured in the database. **Negative**: the
-    /// table of a managed provider is left out by nothing.
+    /// Each left-out table is refused with the reason its own pass recorded (DEC-3498.2): a
+    /// table whose provider is not managed says so, its partition says it went with it, one
+    /// `validate` refuses says that, and a reader's own omission keeps the reader's words.
+    /// **Negative**: the table of a managed provider is left out by nothing.
     #[test]
-    fn each_left_out_table_carries_the_remedy_of_its_reason() {
+    fn each_left_out_table_carries_the_reason_its_pass_recorded() {
         use pbps_model::{Column, ColumnType, Table, TypeRef, ids::IdsFile};
         let citext: TypeRef = "ext.citext".parse().unwrap();
         let mut pulled = Pulled::default();
         let mut parent = table("integer", None);
-        // Two providers, and a second column of the first: each provider once, in name order.
-        let hstore: TypeRef = "ext.hstore".parse().unwrap();
-        for (column, ty) in [("c", &citext), ("d", &hstore), ("e", &citext)] {
-            parent.columns.insert(
-                column.into(),
-                Column::new(ColumnType::reference(ty.clone())),
-            );
-        }
+        parent.columns.insert(
+            "c".into(),
+            Column::new(ColumnType::reference(citext.clone())),
+        );
         parent.partition_by = Some(pbps_model::PartitionBy {
             external: false,
             columns: vec!["id".into()],
@@ -2445,7 +2376,6 @@ mod tests {
             .tables
             .insert(TableName::new("$user", "mine"), table("integer", None));
         pulled.provided_types.insert(citext, "citext".into());
-        pulled.provided_types.insert(hstore, "hstore".into());
         // A reader's own limitation on a table it left out of the schema.
         pulled.limitations.push(Limitation {
             target: LimitationTarget::Relation(TableName::new("app", "inherits")),
@@ -2461,32 +2391,27 @@ mod tests {
                 name.parse().unwrap(),
             );
         }
-        let mut remedies = Remedies::default();
-        leave_out_unmanaged_providers(&mut pulled, &BTreeSet::new(), &mut remedies);
-        leave_out_what_validate_refuses(&mut pulled, pg().as_ref(), &mut remedies);
-        let left_out = left_out_of_recorded(&pulled, &ids, &remedies);
-        let remedy = |name: &str| {
+        let mut taken_out = TakenOut::default();
+        leave_out_unmanaged_providers(&mut pulled, &BTreeSet::new(), &mut taken_out);
+        leave_out_what_validate_refuses(&mut pulled, pg().as_ref(), &mut taken_out);
+        let left_out = left_out_of_recorded(&pulled, &ids, &taken_out);
+        let why = |name: &str| {
             left_out
-                .table_remedies
+                .tables
                 .get(&name.parse::<TableName>().unwrap())
                 .cloned()
                 .unwrap_or_else(|| panic!("`{name}` is not left out: {:?}", left_out.tables))
         };
-        let opt_in = LeftOutRemedy::ManageExtensions(vec!["citext".into(), "hstore".into()]);
-        assert_eq!(remedy("app.uses"), opt_in);
-        // One warning per provider, each naming its own flag; the reason lists both columns.
-        let warned = pulled.warnings.join("\n");
-        assert!(warned.contains("column `c`") && warned.contains("pbps pull --extension citext"));
-        assert!(warned.contains("column `d`") && warned.contains("pbps pull --extension hstore"));
-        assert!(!warned.contains("column `e`"), "{warned}");
-        assert_eq!(
-            remedy("app.uses_rest"),
-            opt_in,
-            "a partition needs what its parent needs"
+        assert!(
+            why("app.uses").contains("column `c`"),
+            "{}",
+            why("app.uses")
         );
-        assert_eq!(remedy("$user.mine"), LeftOutRemedy::ChangeDatabase);
-        assert_eq!(remedy("app.inherits"), LeftOutRemedy::ChangeDatabase);
-        // Negative: with the provider managed the table is not left out, so there is no remedy.
+        assert!(why("app.uses").contains("unmanaged extension"));
+        assert!(why("app.uses_rest").contains("a partition of `app.uses`, which was left out"));
+        assert!(why("$user.mine").contains("`pbps validate` refuses its declaration"));
+        assert_eq!(why("app.inherits"), "a table that inherits from another");
+        // Negative: with the provider managed the table is not left out.
         let mut managed = Pulled::default();
         managed.schema.tables.insert(
             TableName::new("app", "uses"),
@@ -2502,11 +2427,11 @@ mod tests {
         managed
             .provided_types
             .insert("ext.citext".parse().unwrap(), "citext".into());
-        let mut remedies = Remedies::default();
+        let mut taken_out = TakenOut::default();
         leave_out_unmanaged_providers(
             &mut managed,
             &BTreeSet::from(["citext".into()]),
-            &mut remedies,
+            &mut taken_out,
         );
         assert!(
             managed
@@ -2515,8 +2440,8 @@ mod tests {
                 .contains_key(&TableName::new("app", "uses"))
         );
         assert!(
-            left_out_of_recorded(&managed, &ids, &remedies)
-                .table_remedies
+            left_out_of_recorded(&managed, &ids, &taken_out)
+                .tables
                 .is_empty()
         );
     }
@@ -2550,7 +2475,7 @@ mod tests {
             );
         }
 
-        leave_out_what_validate_refuses(&mut pulled, pg().as_ref(), &mut Remedies::default());
+        leave_out_what_validate_refuses(&mut pulled, pg().as_ref(), &mut TakenOut::default());
 
         let kept: Vec<String> = pulled
             .schema
@@ -2693,9 +2618,9 @@ mod tests {
         };
         for at in ["provider", "type", "declaration", "partition"] {
             let mut pulled = site(at);
-            let remedies = &mut Remedies::default();
-            leave_out_unmanaged_providers(&mut pulled, &BTreeSet::new(), remedies);
-            leave_out_what_validate_refuses(&mut pulled, pg().as_ref(), remedies);
+            let taken_out = &mut TakenOut::default();
+            leave_out_unmanaged_providers(&mut pulled, &BTreeSet::new(), taken_out);
+            leave_out_what_validate_refuses(&mut pulled, pg().as_ref(), taken_out);
             let tables = &pulled.schema.tables;
             assert!(!tables.contains_key(&TableName::new("app", "p")), "{at}");
             assert_eq!(
@@ -2703,7 +2628,14 @@ mod tests {
                 1,
                 "{at}: the key of the child is kept as the database holds it"
             );
-            let warned = pulled.warnings.join("\n");
+            // A notice, not a warning: a kept key is not an omission, and the summary counts
+            // the warnings (the table, once, by its own pass; never one per key).
+            let warned = pulled.onboarding_notices.join("\n");
+            assert!(
+                !pulled.warnings.iter().any(|w| w.contains("fk_pid")),
+                "{at}: {:?}",
+                pulled.warnings
+            );
             // The warning says WHY the table was left out itself: not every table has a
             // warning of its own (a partition handed over by request has none).
             let reason = match at {
@@ -2747,6 +2679,78 @@ mod tests {
             );
             assert!(!warned.contains("other.far"), "{at}: {warned}");
         }
+    }
+
+    /// What the pull's summary counts as left out is the warnings, so a kept key must not be
+    /// one: a table left out with two incoming keys is ONE omission and two notices (round 13 of
+    /// #3511). **Negative**: omissions with no key to them are counted one each, as before.
+    #[test]
+    fn a_kept_key_is_a_notice_and_never_an_omission() {
+        use pbps_model::{Column, ColumnType, ForeignKey};
+        let citext: pbps_model::TypeRef = "ext.citext".parse().unwrap();
+        let referring = |to: &str| {
+            let mut t = table("integer", None);
+            t.columns
+                .insert("pid".into(), Column::new("integer".parse().unwrap()));
+            t.foreign_keys.insert(
+                "fk_pid".into(),
+                ForeignKey {
+                    columns: vec!["pid".into()],
+                    references_table: to.parse().unwrap(),
+                    references_columns: vec!["id".into()],
+                    on_delete: Default::default(),
+                    on_update: Default::default(),
+                },
+            );
+            t
+        };
+        let mut pulled = Pulled::default();
+        pulled
+            .provided_types
+            .insert(citext.clone(), "citext".into());
+        for name in ["p", "q"] {
+            let mut t = table("integer", None);
+            t.columns.insert(
+                "c".into(),
+                Column::new(ColumnType::reference(citext.clone())),
+            );
+            pulled.schema.tables.insert(TableName::new("app", name), t);
+        }
+        for name in ["c1", "c2"] {
+            pulled
+                .schema
+                .tables
+                .insert(TableName::new("app", name), referring("app.p"));
+        }
+        let mut taken_out = TakenOut::default();
+        leave_out_unmanaged_providers(&mut pulled, &BTreeSet::new(), &mut taken_out);
+        leave_out_what_validate_refuses(&mut pulled, pg().as_ref(), &mut taken_out);
+        // Two tables left out: two omissions. Two keys kept to one of them: two notices.
+        assert_eq!(pulled.warnings.len(), 2, "{:?}", pulled.warnings);
+        assert_eq!(
+            pulled.onboarding_notices.len(),
+            2,
+            "{:?}",
+            pulled.onboarding_notices
+        );
+        assert!(
+            pulled
+                .onboarding_notices
+                .iter()
+                .all(|n| n.contains("fk_pid"))
+        );
+        // Negative: with no key to a left-out table, nothing is noticed and each omission counts.
+        let mut plain = Pulled::default();
+        plain.provided_types.insert(citext.clone(), "citext".into());
+        let mut t = table("integer", None);
+        t.columns
+            .insert("c".into(), Column::new(ColumnType::reference(citext)));
+        plain.schema.tables.insert(TableName::new("app", "p"), t);
+        let mut taken_out = TakenOut::default();
+        leave_out_unmanaged_providers(&mut plain, &BTreeSet::new(), &mut taken_out);
+        leave_out_what_validate_refuses(&mut plain, pg().as_ref(), &mut taken_out);
+        assert_eq!(plain.warnings.len(), 1);
+        assert!(plain.onboarding_notices.is_empty());
     }
 
     /// A partition whose own checks or indexes validation refuses takes its
@@ -2799,7 +2803,7 @@ mod tests {
             s.tables.insert(TableName::new("app", name), partition);
         }
 
-        leave_out_what_validate_refuses(&mut pulled, pg().as_ref(), &mut Remedies::default());
+        leave_out_what_validate_refuses(&mut pulled, pg().as_ref(), &mut TakenOut::default());
 
         let kept: Vec<String> = pulled
             .schema
@@ -2859,7 +2863,7 @@ mod tests {
             });
         }
 
-        leave_out_what_validate_refuses(&mut pulled, pg().as_ref(), &mut Remedies::default());
+        leave_out_what_validate_refuses(&mut pulled, pg().as_ref(), &mut TakenOut::default());
 
         let kept: Vec<String> = pulled
             .schema
@@ -2908,7 +2912,7 @@ mod tests {
             ]),
         );
 
-        leave_out_what_validate_refuses(&mut pulled, pg().as_ref(), &mut Remedies::default());
+        leave_out_what_validate_refuses(&mut pulled, pg().as_ref(), &mut TakenOut::default());
 
         let kept: Vec<String> = pulled.schema.roles["reader"]
             .grants
@@ -2954,7 +2958,7 @@ mod tests {
         s.roles
             .insert("app_reader".into(), role(&[("dbo.t", Permission::Select)]));
 
-        leave_out_what_validate_refuses(&mut pulled, &pbps_mssql::Mssql, &mut Remedies::default());
+        leave_out_what_validate_refuses(&mut pulled, &pbps_mssql::Mssql, &mut TakenOut::default());
 
         assert!(pulled.schema.roles.contains_key("app_reader"));
         assert!(!pulled.schema.roles.contains_key("db_owner"));
@@ -3008,7 +3012,7 @@ mod tests {
         s.modules
             .insert("app.t.audit".parse().unwrap(), on("app.t"));
 
-        leave_out_what_validate_refuses(&mut pulled, pg().as_ref(), &mut Remedies::default());
+        leave_out_what_validate_refuses(&mut pulled, pg().as_ref(), &mut TakenOut::default());
 
         let mut kept: Vec<String> = pulled
             .schema
@@ -3045,7 +3049,7 @@ mod tests {
                 ("app.marker_only", Permission::SerialSequences),
             ]),
         );
-        leave_out_what_validate_refuses(&mut pulled, pg().as_ref(), &mut Remedies::default());
+        leave_out_what_validate_refuses(&mut pulled, pg().as_ref(), &mut TakenOut::default());
         assert!(
             pulled.unexpressible.is_empty(),
             "{:?}",
@@ -3082,7 +3086,7 @@ mod tests {
             ]),
         );
         let before = pulled.clone();
-        leave_out_what_validate_refuses(&mut pulled, pg().as_ref(), &mut Remedies::default());
+        leave_out_what_validate_refuses(&mut pulled, pg().as_ref(), &mut TakenOut::default());
         assert_eq!(pulled, before);
     }
 

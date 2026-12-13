@@ -219,7 +219,7 @@ pub fn cmd_init(root: &Path, args: &InitArgs) -> anyhow::Result<()> {
             })?;
                 // One record for every leave-out of this adoption: what a later pass answers for
                 // (the keys to a table an earlier one took out) is read from it.
-                let mut remedies = crate::adopt::Remedies::default();
+                let mut taken_out = crate::adopt::TakenOut::default();
                 let mut pulled = db::runtime()?.block_on(async {
                     let mut conn =
                         pbps_db::Conn::connect(db::driver_for(config.dialect), &connection).await?;
@@ -227,13 +227,12 @@ pub fn cmd_init(root: &Path, args: &InitArgs) -> anyhow::Result<()> {
                         crate::engine::introspect(&mut conn, crate::engine::Read::Snapshot).await?;
                     // As `pull` does without its flag: pg_partman's parents
                     // are declared with external partitions (#1533).
-                    // `init` has no recorded identity to protect, so what each leave-out
-                    // needs is not asked here.
+                    // `init` has no recorded identity to protect, so nothing here is refused.
                     crate::adopt::hand_over_external_partitions(
                         &mut conn,
                         &mut pulled,
                         &[],
-                        &mut remedies,
+                        &mut taken_out,
                     )
                     .await?;
                     Ok::<_, anyhow::Error>(pulled)
@@ -248,12 +247,12 @@ pub fn cmd_init(root: &Path, args: &InitArgs) -> anyhow::Result<()> {
                 crate::adopt::leave_out_unmanaged_providers(
                     &mut pulled,
                     &Default::default(),
-                    &mut remedies,
+                    &mut taken_out,
                 );
                 crate::adopt::leave_out_what_validate_refuses(
                     &mut pulled,
                     crate::dialect_for(config.dialect).as_ref(),
-                    &mut remedies,
+                    &mut taken_out,
                 );
                 crate::adopt::leave_out_cluster_roles_without_grants(
                     &mut pulled,
