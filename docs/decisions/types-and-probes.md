@@ -6708,18 +6708,13 @@ with its update and move twins (`pbps-pg`).
 Under DEC-3443.1. The reads of referenced types, operator classes and operators,
 and the guard `bootstrap` writes, refused a role without `USAGE`. So an account
 short of it on one type could plan nothing, a change that names no such type
-included. Those terms are removed. A statement that needs the missing right
-fails with the engine's `permission denied for schema` or `for type`. A column
-of the type needs `USAGE` on the type and on its schema, and so does a stored
-expression that casts to it: a CHECK, a DEFAULT, a view or a function body. A
-query that only casts needs the schema's alone. Measured with psql on 16.15 and
-18.6: with the schema's `USAGE` held and the type's revoked, a casting query and
-a CHECK without the cast ran, while the column, the CHECK with the cast, the
-DEFAULT, the view and the function body were each refused `for type`; without
-the schema's, the query was refused too. `deploy_rights3502` pins the column
-and a CHECK that casts, each without the schema's right and without the type's.
-A transactional apply rolls back whole, and a staged one keeps the steps
-committed before it (DEC-3443.1).
+included. Those terms are removed. A statement that needs a right the role lacks
+fails with the engine's `permission denied for schema` or `for type`. Which
+statement needs which right is the engine's to say, and this entry does not
+restate it; the measurements are on #3502. `deploy_rights3502` pins a column of
+the type and a CHECK that casts to it, each refused without the schema's right
+and without the type's, and applied once it is granted. What stands after a
+refusal is DEC-3443.1's.
 
 An expression that names the type is bound before its statement. There the
 engine's `42501` leaves the plan's probes unrun, as any binding that waits does,

@@ -1431,11 +1431,8 @@ never applyable (apply refuses a preview, and a create with no pin). The planner
 package and the fact, a version the target does not list, a fixed control
 schema other than the declared one, a prerequisite neither declared with a pin
 nor installed, a missing schema and a package that is already installed. Whether
-the role may install it is not asked (DEC-3502.2): the engine refuses the
-statement at `apply`, and the transaction rolls back (a superuser always may;
-any other role needs `CREATE` on the database for a `trusted` package and cannot
-install an untrusted one that asks for a superuser; measured on PostgreSQL 16
-and 18). The rehearsal's scratch
+the role may install it is not asked: the engine refuses the statement at
+`apply`, and what stands is DEC-3443.1's (DEC-3502.2). The rehearsal's scratch
 reads the members the install script left (the manifest of DEC-2447.4), and the
 plan seals one manifest per create in `extension_pins`, covered by the
 checksum. `apply` re-asks the same questions under the lock, runs the statement
@@ -1465,7 +1462,7 @@ the update, and the versions the engine reports it walks
 (`pg_extension_update_paths`), in plan format 63. A version with no path, one the
 package does not list as installable and a prerequisite that is neither declared
 nor installed are refused by name before a plan exists. Whether the role may
-update the package is the engine's to say at `apply`, rolled back (DEC-3502.2).
+update the package is the engine's to say at `apply` (DEC-3502.2, DEC-3443.1).
 `apply` checks the same under the lock, then in the statement's own
 transaction vets the manifest and the path before it and, after it, the pinned
 result and that every object outside the package that depended on it is still
@@ -1490,9 +1487,8 @@ scratch that holds the package where the target does, and sealed in plan format
 64 with the same pin as an update (the manifest before and after, no versions).
 A package that is not relocatable, a missing destination, and a destination name
 an object holds that the plan does not drop are refused by name before a plan
-exists. The role's ownership of the package and of every member (a trusted
-install leaves its members to the superuser) and its `CREATE` on the destination
-are asked by the engine at `apply`, rolled back (DEC-3502.2). A managed module the plan drops that holds such a name is a handover, and the move
+exists. What the role may do to the package and
+the destination is the engine's to say at `apply` (DEC-3502.2, DEC-3443.1). A managed module the plan drops that holds such a name is a handover, and the move
 waits for it. Beside a version change the update runs first and the move starts
 from the version it leaves; that needs the target version to be relocatable, or
 the plan is refused with the two-plan remedy. The apply checks as an update does,
@@ -1523,9 +1519,9 @@ delete (`DEPENDS ON EXTENSION` marks). An outside object or a dependent that
 blocks the drop is carried only where the same plan drops that module, which the
 drop then waits for; a package another package requires is dropped only together
 with it and after it. Everything else is refused by name with the remedy. The
-class is `destructive` and gated. The engine asks at `apply` that the role own
-the package (superuser, owner, or a member inheriting its privileges), and pbps
-does not ask before (DEC-3502.2). `apply` vets the manifest and the
+class is `destructive` and gated. Whether the role may drop
+the package is the engine's to say at `apply`, and pbps does not ask before
+(DEC-3502.2, DEC-3443.1). `apply` vets the manifest and the
 reach before the statement, proves afterwards that the package and everything
 reachable are gone, and rolls back on any difference. The plan is sealed in plan
 format 61. A drop is planned only against a database, and a rehearsal is not
@@ -2719,9 +2715,9 @@ the declarations *do* move or remove goes through as the declared change it is.
 
 PostgreSQL row-security changes are transactional only, including a single
 flag change. Both planning and saved-plan admission refuse `--staged`
-(DEC-1173.3). The engine asks that the role own the table, or inherit its
-owner's privileges, and pbps does not ask before it (DEC-3502.1): a role that
-does not is refused at the statement by `apply`, and the transaction rolls back.
+(DEC-1173.3). Whether the role may change them is the engine's to say at
+the statement, and pbps does not ask before it (DEC-3502.1). The change being
+transactional, a refusal rolls the whole plan back.
 
 A stale policy or flag state fails the baseline checksum before DDL. Unreadable
 policy metadata refuses the read; it never means that no policies exist.
