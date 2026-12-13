@@ -23407,6 +23407,25 @@ mod public_execution {
             .collect()
     }
 
+    /// `PublicExecutes` on an engine that replaces its modules.
+    #[derive(Debug, Clone, Copy, Default)]
+    struct ReplacesPublicly;
+
+    impl pbps_dialect::Dialect for ReplacesPublicly {
+        fn name(&self) -> &'static str {
+            "replaces-publicly"
+        }
+        fn module_edit(&self) -> pbps_model::ModuleEdit {
+            pbps_model::ModuleEdit::Replace
+        }
+        pbps_dialect::answers_of!(
+            PublicExecutes =>
+            creates_public_executable_routines, quote_ident, intermediate_tables,
+            normalize_type, type_change_risk, fold_ident, lexicon, validate_table,
+            transaction_framing, probe_framing
+        );
+    }
+
     /// The decision follows each change's own edit: a replaced routine keeps
     /// its access, so a plan neither writes an answer about `PUBLIC` for it
     /// nor owes one, whatever the engine does by default.
@@ -23447,11 +23466,12 @@ mod public_execution {
             .collect();
         assert_eq!(decided, ["app.g(integer)"]);
 
-        // The reader of a saved plan asks the same of the same change.
-        let admit = |edit| {
+        // The reader of a saved plan asks the same of the same change, on the
+        // engine whose own edit it is: admission refuses any other first.
+        let admit = |dialect: &dyn Dialect, edit| {
             let plan = pbps_model::SavedPlan::new(
                 pbps_model::PlanOrigin::Database,
-                "public-executes",
+                dialect.name(),
                 "2026-12-13T00:00:00Z",
                 pbps_model::PlanBaseline {
                     time_zone: None,
@@ -23467,10 +23487,11 @@ mod public_execution {
                 },
                 Default::default(),
             );
-            crate::order::validate_saved_plan(&plan, &PublicExecutes)
+            crate::order::validate_saved_plan(&plan, dialect)
         };
-        admit(ModuleEdit::Replace).expect("a replaced routine owes nothing");
-        let refusal = admit(ModuleEdit::Rebuild).expect_err("a rebuilt routine owes a decision");
+        admit(&ReplacesPublicly, ModuleEdit::Replace).expect("a replaced routine owes nothing");
+        let refusal = admit(&PublicExecutes, ModuleEdit::Rebuild)
+            .expect_err("a rebuilt routine owes a decision");
         assert!(
             refusal.to_string().contains("settles nothing about that"),
             "{refusal}"

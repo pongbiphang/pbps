@@ -3795,7 +3795,8 @@ pub trait Dialect {
     ///
     /// A decision about one change reads that change's `edit`. This is asked
     /// only where no change holds the answer: by the differ, which builds the
-    /// change, and by the scheduler choosing the route of a whole plan.
+    /// change, and by the scheduler choosing the route of a whole plan; and by
+    /// saved-plan admission, which checks the answer a file holds.
     fn module_edit(&self) -> pbps_model::ModuleEdit {
         pbps_model::ModuleEdit::Replace
     }
