@@ -351,11 +351,22 @@ SELECT TOP (0) state_version, tables_count, modules_count, staged_completed, sta
 /// failed statement, the denial this function reads as "the columns are
 /// there" included, takes the transaction with it and would leave the insert
 /// that follows running outside it.
+///
+/// A table without the columns is asked its spelling before it is called the
+/// ledger's. In a case-insensitive database the probe's name resolves to a
+/// project's own `dbo.__PBPS_STATE` (#894), which has no reason to carry the
+/// columns; called a state table that lacks them, it would be the table
+/// `doctor` tells the operator to save the rows of and drop. The spelling's
+/// refusal is the answer there, for [`lock`] and for `doctor` alike. Asked
+/// only on this path, so a ledger that fits costs no second statement.
 async fn state_shape(conn: &mut Conn) -> Result<StateShape, DbError> {
     match conn.query(PROBE_PROJECTED).await {
         Ok(_) => Ok(StateShape::Fits),
         Err(e) => match e.server_error_code().as_deref() {
-            Some(INVALID_COLUMN_NAME) => Ok(StateShape::LacksProjected),
+            Some(INVALID_COLUMN_NAME) => {
+                refuse_misspelt_ledger(conn).await?;
+                Ok(StateShape::LacksProjected)
+            }
             Some(INVALID_OBJECT_NAME) => Ok(StateShape::Absent),
             Some(SELECT_DENIED_ON_OBJECT | SELECT_DENIED_ON_COLUMN) => Ok(StateShape::Fits),
             _ => Err(e),
@@ -392,6 +403,11 @@ fn unprojected_is_refused(shape: StateShape) -> Result<(), DbError> {
 /// never calls a ledger ready that the next write refuses. It is the only
 /// difference this engine looks for: its ledger lives in `dbo`, and the check
 /// PostgreSQL makes of who made the tables (#313) is not asked here.
+///
+/// A project's table that the collation folds onto the name is an `Err`, the
+/// spelling's own refusal: nothing about the ledger was established, so
+/// `doctor` reports the check as not made, with that sentence, and never
+/// lists the project's table as a ledger to drop.
 pub async fn ledger_problems(conn: &mut Conn) -> Result<Vec<String>, DbError> {
     Ok(match state_shape(conn).await? {
         StateShape::LacksProjected => vec![format!(

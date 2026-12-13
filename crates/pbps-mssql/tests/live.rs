@@ -5383,6 +5383,73 @@ async fn a_project_table_the_collation_folds_onto_an_ordinary_ledger_name_is_ref
     db.drop().await;
 }
 
+/// #894 for a table that is not shaped like the ledger. A project's own
+/// `dbo.__PBPS_STATE` has no reason to carry the projected columns, and the
+/// shape question, which `lock` and `doctor` ask before anything else, meets it
+/// first. Both answer with the spelling's refusal, which says to rename the
+/// table; neither calls it a state table that lacks columns, which `doctor`
+/// would tell the operator to save the rows of and drop (DEC-3406.3). Nothing
+/// is written and no ledger table is created beside it.
+///
+/// The negative case: the same table under the ledger's exact spelling is the
+/// shape's to refuse and to report, and nothing says it is misspelt.
+#[tokio::test]
+#[ignore = "needs a live SQL Server; run scripts/live-tests.sh"]
+async fn a_folded_project_table_without_the_projected_columns_is_refused_for_its_spelling() {
+    use pbps_mssql::state;
+    const COLLISION: &str = "dbo.__pbps_state resolves to `dbo.__PBPS_STATE`";
+    let lacks = pbps_db::ledger::state_lacks_projected_columns(state::STATE_TABLE);
+
+    let mut db = TestDb::create("ledger_folded3528").await;
+    db.conn
+        .execute(
+            "CREATE TABLE dbo.__PBPS_STATE (id INT NOT NULL PRIMARY KEY, mine NVARCHAR(20) NULL);
+             INSERT INTO dbo.__PBPS_STATE (id, mine) VALUES (1, N'row');",
+        )
+        .await
+        .expect("the project's table");
+    let locked = state::lock(&mut db.conn, "live-test")
+        .await
+        .expect_err("lock through a folded occupant")
+        .to_string();
+    let reported = state::ledger_problems(&mut db.conn)
+        .await
+        .expect_err("the check is not made of a table that is not the ledger")
+        .to_string();
+    for (what, said) in [("lock", &locked), ("ledger_problems", &reported)] {
+        assert!(
+            said.contains(COLLISION) && said.contains("Rename that table"),
+            "{what}: {said}"
+        );
+        assert!(!said.contains("lacks at least one"), "{what}: {said}");
+    }
+    assert_eq!(rows_in(&mut db.conn, "dbo.__PBPS_STATE").await, 1);
+    assert_eq!(
+        rows_in(&mut db.conn, "sys.tables WHERE name LIKE N'[_][_]pbps[_]%'").await,
+        1,
+        "a ledger table was created beside the project's"
+    );
+    db.drop().await;
+
+    let mut db = TestDb::create("ledger_exact3528").await;
+    db.conn
+        .execute("CREATE TABLE dbo.__pbps_state (id INT NOT NULL PRIMARY KEY);")
+        .await
+        .unwrap();
+    let locked = state::lock(&mut db.conn, "live-test")
+        .await
+        .expect_err("lock on a state table without the columns")
+        .to_string();
+    assert_eq!(locked, lacks);
+    let reported = state::ledger_problems(&mut db.conn).await.expect("asked");
+    assert_eq!(reported.len(), 1, "{reported:?}");
+    assert!(
+        reported[0].contains("lacks at least one") && !reported[0].contains("resolves to"),
+        "{reported:?}"
+    );
+    db.drop().await;
+}
+
 /// #894's negative control: on a case-sensitive database `dbo.__PBPS_STATE` is
 /// a different table, `OBJECT_ID` is exact, and the ledger is created and
 /// written beside it as usual.

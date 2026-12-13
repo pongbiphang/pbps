@@ -13787,6 +13787,45 @@ fn each_command_meets_a_state_table_without_the_projected_columns_at_its_own_sta
     assert!(stdout(&o).contains("baseline"), "{}", stdout(&o));
 }
 
+/// A project's own `dbo.__PBPS_STATE`, which a case-insensitive database
+/// resolves the ledger's name to (#894), is not a ledger to repair. `doctor`
+/// says the ledger check was not made and why, in the words that say to
+/// rename the table; it does not report the project's table as a state table
+/// that lacks columns, whose remedy is to drop it (DEC-3406.3).
+#[test]
+#[ignore = "needs a live SQL Server; set PBPS_TEST_DB (see scripts/live-tests.sh)"]
+fn doctor_names_a_folded_project_table_as_a_collision_not_as_a_ledger_to_drop() {
+    let server = std::env::var("PBPS_TEST_DB").expect("PBPS_TEST_DB is not set");
+    let own = OwnDatabase::new(&server, "folded3528");
+    let connection = own.connection();
+    let d = Demo::new("folded3528");
+    d.table(ONE_COLUMN);
+    assert_eq!(code(&d.run(&["plan"])), 0);
+    d.commit();
+    on_server(
+        connection,
+        "CREATE TABLE dbo.__PBPS_STATE (id INT NOT NULL PRIMARY KEY);",
+    );
+
+    let o = d.run(&["doctor", "--db", connection]);
+    let said = format!("{}{}", stdout(&o), stderr(&o));
+    assert_ne!(code(&o), 0, "{said}");
+    for text in [
+        "could not be checked against the ones pbps creates",
+        "dbo.__pbps_state resolves to `dbo.__PBPS_STATE`",
+        "Rename that table",
+    ] {
+        assert!(said.contains(text), "missing {text:?}: {said}");
+    }
+    for text in [
+        "not the ones pbps creates",
+        "lacks at least one of the columns",
+        "drop them",
+    ] {
+        assert!(!said.contains(text), "said {text:?}: {said}");
+    }
+}
+
 /// A real ledger comes back newest first, with the fields a timeline is drawn
 /// from, and the envelope matches the published schema.
 #[test]
