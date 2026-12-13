@@ -3790,8 +3790,11 @@ pub trait Dialect {
     /// the object arrives with no ACL at all, so a grant that would otherwise
     /// read as unchanged has to be written into the plan again (#248). SQLite
     /// keeps the default too: its view edit is a drop and a create inside one
-    /// operation, and nothing there is bound to a view's identity, so it is
-    /// ordered as a replacement.
+    /// operation, ordered as a replacement because no grant, comment or
+    /// dependent identity is bound to a view. That is an ordering answer, not a
+    /// promise that SQLite keeps what is attached: an `INSTEAD OF` trigger goes
+    /// with its view, and the SQLite inventory puts a declared one back and
+    /// refuses an undeclared one (DEC-3438.1).
     ///
     /// A decision about one change reads that change's `edit`. This is asked
     /// only where no change holds the answer: by the differ, which builds the
