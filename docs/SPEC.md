@@ -2713,6 +2713,16 @@ same plan, because a row no declaration names must stay unchanged (7.6) and a
 cascade through a restored key would change it (DECISIONS 55 and 73). A child
 the declarations *do* move or remove goes through as the declared change it is.
 
+**A plan that deletes declared rows of a table does not also change what
+references it** (DEC-3439.1). `plan` refuses, naming both, when the same plan
+adds, drops or restates a foreign key into that table; renames, retypes,
+recollates, fills or gives a new default to a column of such a key; or attaches
+or detaches a partition that holds one. The remedy is two plans: apply the key
+or column change first, then delete the rows. A key the declarations do not
+hold cannot be seen at plan time. A row that is referenced through such a key
+when its delete runs is not deleted: the statement refuses and nothing is
+applied.
+
 PostgreSQL row-security changes are transactional only, including a single
 flag change. Both planning and saved-plan admission refuse `--staged`
 (DEC-1173.3). Whether the role may change them is the engine's to say at

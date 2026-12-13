@@ -463,6 +463,13 @@ fn prepare(
         &ordinary.changes,
         &rebound,
     );
+    let mut refused = refused;
+    refused.extend(crate::schema_diff::refuse_deletes_beside_reference_changes(
+        base,
+        desired,
+        &ordinary.changes,
+        &prepared.changes.changes,
+    ));
     if !refused.is_empty() {
         return Err(Error::Diff(
             refused.into_iter().map(|e| e.to_string()).collect(),

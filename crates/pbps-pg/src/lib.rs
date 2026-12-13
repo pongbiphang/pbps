@@ -5829,7 +5829,8 @@ mod tests {
             &referencing(exact(shaped("integer", true, &["a", "c"]))),
         )
         .expect("the key is added after the rows");
-        // Nor a key this plan adds to a table it has.
+        // A key this plan adds to a table it has is refused beside the delete
+        // before the identity question arises (DEC-3439.1).
         let mut unkeyed = held_r.clone();
         unkeyed
             .tables
@@ -5837,11 +5838,18 @@ mod tests {
             .unwrap()
             .foreign_keys
             .clear();
-        planned(
+        let errors = planned(
             &unkeyed,
             &referencing(exact(shaped("integer", true, &["a", "c"]))),
         )
-        .expect("the key is added after the rows");
+        .unwrap_err();
+        assert!(
+            matches!(
+                errors.as_slice(),
+                [pbps_diff::DiffError::DeleteBesideReferenceChange { .. }]
+            ),
+            "{errors:?}"
+        );
         // Negative: inserting without deleting keeps both in class 9, where
         // the referencing rows follow, and plans.
         let mut kept = held_r.clone();

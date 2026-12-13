@@ -1043,3 +1043,39 @@ already probes the projected child and parent after the plan's row changes
 one orphan counted by that probe; deleting the child or setting its reference
 to NULL leaves none. Applying those three plans agrees. The pre-delete count
 need not duplicate that planned-key check.
+
+<a id="dec-3439-1"></a>
+
+**DEC-3439.1. A plan that deletes rows of a table and changes what references
+it is refused; the probe counts stored rows only (#3439).** The count the
+pre-delete probe gives is over the keys and columns as they stand before the
+first statement. It used to simulate the rest of the plan to stay true: keys
+the plan adds and drops, columns it adds, retypes and recollates, and the
+parent rows that survive. Each rule was found one review at a time, and a third
+engine would have had to repeat all of them.
+
+`plan` now refuses the combination, once, in `pbps-diff`, for every engine:
+
+- a foreign key into the table added, dropped or restated;
+- a referencing column renamed, retyped, recollated, recomputed, filled as it
+  is added, or given a new default or numbering source;
+- an attach or a detach of a table that holds such a key, or under one.
+
+Columns and tables are followed by identity, so a rename hides nothing. The
+remedy is two plans: apply the key or column change first, then delete the
+rows. A resolver's plan is asked again about the keys it puts back. `verify`,
+`state diff` and `diff --db` do not ask: two plans applied in turn are one
+difference to them, and no fault.
+
+What the probe still does: count the stored rows, leave out and add the rows
+the plan itself writes, and refuse an incomplete count. The delete's own guard
+is unchanged.
+
+**A key the declarations do not hold** is not in the differ's sight. The
+delete's own guard counts the rows referencing the deleted row when it runs, so
+such a key refuses the delete there and the transaction rolls back. It is not a
+pre-flight refusal: the count before the first statement reads the stored cells,
+and a column the plan converts can move a value onto the deleted row's after it.
+
+On PostgreSQL, the simulation terms it makes unreachable are removed in the
+next PR; SQL Server's are removed after that, behind the same refusal.

@@ -816,7 +816,7 @@ one class and the dependents a class cannot see.
 | Foreign key → the key it references | fixed | rank inside class 2 | ✓ |
 | Constraint, index or key drop → `DropColumn`, `RenameColumn` (S) | fixed | class 2 before 3 and 5 | ✓ DECISIONS 474 |
 | Inbound foreign key → `DropTable` | fixed | class 2 before 6 | ✓ |
-| `DropForeignKey` or `DropTable` of a child → `DeleteRow` of its parent | fixed | class 2 or 6 before 12; the pre-delete probe leaves the removed key or table out | ✓ DECISIONS 128 |
+| `DropForeignKey` or `DropTable` of a child → `DeleteRow` of its parent | refused | the two are not planned together | ✓ DEC-3439.1 |
 | `DropTable` of a partition → `CreateTable` of a partition over its range | fixed | class 6 before 7; the new range's pre-flight count leaves the dropped partition's rows out | ✓ DEC-1171.1 |
 | `DropTable` → `DetachPartition` claiming a name the dropped table's index or key holds | fixed | (6, 1) before (6, 2) | ✓ DEC-1544.1 |
 | `DetachPartition` → `CreateTable` of a partition over its range | fixed | class 6 before 7; the new range's pre-flight count leaves the detached partition's rows out | ✓ DEC-1544.1 |

@@ -582,4 +582,27 @@ pub enum DiffError {
         pbps_model::escape::Escaped(.reason),
     )]
     StaleNamesUnanswered { reason: String },
+
+    /// A plan that deletes rows of a table and also changes what references
+    /// it (DEC-3439.1). The pre-delete probe counts the referencing rows over
+    /// the keys and columns as they are stored before the first statement, so
+    /// the two go in separate plans. `what` names each change, in plan order.
+    #[error(
+        "this plan deletes rows of {table} and also changes what references it: it {}. The rows \
+         a delete reaches are counted through the keys and columns as they are stored before the \
+         plan runs, so apply the key or column change in a plan of its own first, then delete \
+         the rows in a second plan (DEC-3439.1)",
+        what.join("; "),
+        table = .table.shown(),
+    )]
+    DeleteBesideReferenceChange { table: TableName, what: Vec<String> },
+
+    /// Whether the plan changes what references a table it deletes rows from
+    /// could not be asked (DEC-3439.1). No answer is not "nothing does".
+    #[error(
+        "whether this plan changes what references the rows it deletes could not be asked: {} \
+         (DEC-3439.1)",
+        pbps_model::escape::Escaped(.reason),
+    )]
+    DeleteReachUnanswered { reason: String },
 }
