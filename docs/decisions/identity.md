@@ -2441,3 +2441,16 @@ its table's rename: allowed, composed; the same rename given twice: one rename; 
 new names: the first is made and the other is the identity resolver's, as before. The
 read-back collision check of round 5 stays the judge of what is allowed. `rename.meets` is a
 new id because `rename.new-exists` says the name exists, which is false here.
+
+<a id="dec-3325-10"></a>
+
+**DEC-3325.10. A partition whose key was changed by hand is recorded; only the command's own
+write of a partition's key is refused (#3503, merge group).** Round 6 refused both forms,
+on the ground that a partition's rename cannot be planned. That ground is true of a plan
+(DEC-1690.1 refuses it there) and not of a baseline: a partition renamed in the database is
+followed by changing its key under the parent's `partitions:` and recording the rename, and
+the baseline then finds the recorded partition under its new name (#1852, whose live test
+does exactly this and failed in the merge group). So the edited-first form records, as it
+did before this change; `rename.partition` is said only where the command would have to
+write the key itself, which it does not do for a partition. The rebuilt-partition exception
+of round 6 goes with the refusal it was an exception to.

@@ -2080,8 +2080,9 @@ which has no identity: change its key, no command is needed),
 `rename.already-recorded` (the rename was recorded before: nothing is written, and
 the names of a recorded rename are not carried), `rename.unknown` (the one that
 calls the name a probable typo), `rename.same-name`, `rename.new-name` (a blank
-name, or a column name with a dot), `rename.partition` (a partition cannot be
-changed yet, so the rename could not be planned) and `rename.meets` (two renames of
+name, or a column name with a dot), `rename.partition` (the command does not
+write a partition's key, since a partition cannot be changed yet; a partition whose key
+was changed by hand first is recorded, as before) and `rename.meets` (two renames of
 one batch move different keys to one new name, which each alone finds unused: the
 batch is decided as a whole, DEC-3325.9; the same rename given twice is one rename). A name the identity resolver
 alone can judge keeps its wording. A rename of a type or a text search object is

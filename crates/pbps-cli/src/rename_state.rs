@@ -87,9 +87,11 @@ pub(crate) struct Facts {
     pub new_recorded: bool,
     pub same_name: bool,
     pub new_name_ok: bool,
-    /// The name the files declare, whichever side of the rename that is (the old one, or the
-    /// new one when the key was edited first), is a partition's, which pbps can create and
-    /// not change.
+    /// The table the command would rename in the files is a partition, whose key it does
+    /// not write (pbps can create a partition and not change one). Never so for a table
+    /// whose key the user changed already: recording that rename is what follows a
+    /// partition renamed in the database, which a baseline then adopts (#1852), and a plan
+    /// that would have to rename it refuses by its own rule (DEC-1690.1).
     pub is_partition: bool,
 }
 
@@ -313,11 +315,6 @@ struct Held<'a> {
     /// names the new table, while the identity files still hold the old one, and
     /// the files hold it too when the command makes the rename.
     table_was: BTreeMap<&'a TableName, &'a TableName>,
-    /// The tables an approved rebuild replaces its source with (`pbps rebuild-table`), by
-    /// identity. Such a partition is created anew by the rebuild, so a rename of it that
-    /// the user made in the declaration is one that can be planned, unlike any other
-    /// partition's (DEC-2298.12).
-    rebuilt: BTreeSet<&'a pbps_model::Uid>,
 }
 
 /// Where a table is declared.
@@ -353,11 +350,6 @@ impl<'a> Held<'a> {
             tables: BTreeMap::new(),
             roles: BTreeMap::new(),
             table_was: BTreeMap::new(),
-            rebuilt: ids
-                .rebuilds
-                .values()
-                .flat_map(|rebuild| rebuild.replacement.tables.keys())
-                .collect(),
         };
         for (index, input) in staged.iter().enumerate() {
             match &input.loaded {
@@ -422,16 +414,9 @@ impl<'a> Held<'a> {
                         new_recorded: self.ids.table_uid(to).is_some(),
                         same_name: from == to,
                         new_name_ok: !pbps_model::name::is_blank(&to.name),
-                        is_partition: old
-                            .or(self.tables.get(to).copied())
-                            .is_some_and(|held| held.partition)
-                            // Only where the user changed the key already: the command
-                            // does not write a partition's key, whoever replaces it.
-                            && !(old.is_none()
-                                && self
-                                    .ids
-                                    .table_uid(from)
-                                    .is_some_and(|uid| self.rebuilt.contains(uid))),
+                        // Of the old name only: with the key changed already the
+                        // command writes no key, and the rename is recorded.
+                        is_partition: old.is_some_and(|held| held.partition),
                     },
                     file: old.or(self.tables.get(to).copied()).map(|held| held.file),
                     new_file: self.tables.get(to).map(|held| held.file),
@@ -781,7 +766,7 @@ mod tests {
         let mut partition = facts(true, false, true, false);
         partition.is_partition = true;
         assert_eq!(decide(partition), Err(Why::Partition));
-        // And one whose key was edited first, asked of the name the files declare.
+        // A column of a partition whose key was edited first is asked the same.
         let mut edited = facts(false, true, true, false);
         edited.is_partition = true;
         assert_eq!(decide(edited), Err(Why::Partition));

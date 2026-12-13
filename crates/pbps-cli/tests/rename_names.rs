@@ -713,11 +713,12 @@ fn a_partition_rename_is_refused_before_any_file_changes() {
     p.ok(&["validate"]);
 }
 
-/// The partition fact is asked of the name the files declare: the user who changed the
-/// partition's key in the parent's `partitions:` map first and then ran the command is
-/// refused as the one who did not, with every file as it was (round 6).
+/// A partition whose key the user changed first is recorded, not refused: the command
+/// writes no key there, and recording the rename is what follows a partition renamed in
+/// the database until a baseline adopts it (#1852). **Negative**: the same rename with the
+/// declaration untouched is refused above, where the command would have to write the key.
 #[test]
-fn a_partition_whose_key_was_edited_first_is_refused_like_one_that_was_not() {
+fn a_partition_whose_key_was_edited_first_is_recorded() {
     let p = Project::new(POSTGRES);
     p.write(
         "app.ev.yml",
@@ -727,11 +728,10 @@ fn a_partition_whose_key_was_edited_first_is_refused_like_one_that_was_not() {
     );
     p.record();
     p.edit("app.ev.yml", "  ev_2026_11:", "  ev_2026_p:");
-    refused(
-        &p,
-        &["rename-table", "app.ev_2026_11", "app.ev_2026_p"],
-        "`app.ev_2026_11` is a partition. pbps can create one but not change it yet",
-    );
+    let declared = p.read("app.ev.yml");
+    p.ok(&["rename-table", "app.ev_2026_11", "app.ev_2026_p"]);
+    assert_eq!(p.read("app.ev.yml"), declared, "the command wrote the file");
+    p.ok(&["validate"]);
 }
 
 /// The other shape fact of a rename, a computed column (which has no identity), is asked in
