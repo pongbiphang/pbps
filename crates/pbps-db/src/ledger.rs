@@ -383,6 +383,8 @@ pub fn holder_application_name(locked_by: &str) -> Option<String> {
 ///
 /// The remedy is to drop the table and not to rename it: the constraint and
 /// index names stay with a renamed table and would refuse the new one.
+/// It says where the target goes because `baseline` refuses a call without
+/// one, and names the selector only: a connection string is never printed.
 #[must_use]
 pub fn unreadable_ledger(table: &str) -> String {
     format!(
@@ -390,7 +392,8 @@ pub fn unreadable_ledger(table: &str) -> String {
          (state_version, tables_count, modules_count, staged_completed, staged_total). \
          It was left as it was found.\n\
          If its history matters, save its rows first. Then drop the table and record the \
-         database again with `pbps baseline --reason ...`."
+         database again with `pbps baseline --reason ...`, \
+         on the target this command was given (`--env` or `--db`)."
     )
 }
 
@@ -457,6 +460,21 @@ mod tests {
             ci_job: Some("GitHub Actions run 99 attempt 2"),
             application_name: Box::leak(application_name.to_owned().into_boxed_str()),
         }
+    }
+
+    /// The remedy has to be a command the operator can run: `baseline` refuses
+    /// a call with neither `--env` nor `--db`, so the text says the target goes
+    /// with it, by selector and never by a connection string.
+    #[test]
+    fn the_unreadable_ledger_remedy_says_where_the_target_goes() {
+        let said = unreadable_ledger("public.__pbps_state");
+        assert!(
+            said.starts_with("public.__pbps_state is a ledger this build cannot read"),
+            "{said}"
+        );
+        assert!(said.contains("`pbps baseline --reason ...`"), "{said}");
+        assert!(said.contains("(`--env` or `--db`)"), "{said}");
+        assert!(!said.contains("://"), "{said}");
     }
 
     /// #1188: the row names the process, not only the person, and the
