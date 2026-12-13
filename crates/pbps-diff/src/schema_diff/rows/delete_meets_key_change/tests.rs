@@ -764,6 +764,36 @@ fn a_domains_default_that_no_referencing_column_uses_is_planned_beside_the_delet
     planned(&listed(None), &without_closed(listed(Some("'open'"))), &[]).unwrap();
 }
 
+/// Several domains change at once: each referencing column is named once,
+/// by the domains on its own type's chain.
+#[test]
+fn only_the_referencing_columns_of_the_changed_domains_are_named() {
+    let typed = |code, other| {
+        let mut s = of_code(world(), code, "dbo.ticket", "status");
+        s.types
+            .insert("dbo.note".parse().unwrap(), domain("int", other));
+        col(&mut s, "dbo.ticket", "note").ty = "dbo.note".parse().unwrap();
+        s
+    };
+    let changed = typed(Some("'open'"), Some("1"));
+    let errors = planned(&typed(None, None), &without_closed(changed), &[]).unwrap_err();
+    assert!(
+        matches!(
+            errors.as_slice(),
+            [DiffError::DeleteBesideReferenceChange { what, .. }]
+                if what == &["changes the default of column dbo.ticket.status"]
+        ),
+        "{errors:?}"
+    );
+    // Negative: only the domain no key column has changes.
+    planned(
+        &typed(None, None),
+        &without_closed(typed(None, Some("1"))),
+        &[],
+    )
+    .unwrap();
+}
+
 #[test]
 fn a_redefined_computed_referencing_column_is_refused_beside_the_delete() {
     let computed = |expression: &str, keyed: &str| {

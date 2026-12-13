@@ -5692,10 +5692,20 @@ mod tests {
             let ids = pbps_diff::resolve(base, &IdsFile::default(), &[], &context)
                 .unwrap()
                 .ids;
-            let side = |schema| pbps_diff::Side { schema, ids: &ids };
+            // As `plan` does: a table only the declarations hold has its own
+            // identity, so its create and its keys are planned.
+            let declared_ids = pbps_diff::resolve(declared, &ids, &[], &context)
+                .unwrap()
+                .ids;
             pbps_diff::diff(
-                side(base),
-                side(declared),
+                pbps_diff::Side {
+                    schema: base,
+                    ids: &ids,
+                },
+                pbps_diff::Side {
+                    schema: declared,
+                    ids: &declared_ids,
+                },
                 &super::Postgres::new(),
                 &Hints::default(),
             )
@@ -5822,11 +5832,26 @@ mod tests {
             ),
             "{errors:?}"
         );
-        // Negative: a referencing table this plan creates gets its key in
-        // class 13, after every row, so nothing refuses its rows.
-        planned(
+        // A referencing table this plan creates brings a key into the table,
+        // so it is refused beside the delete (DEC-3439.1).
+        let errors = planned(
             &held,
             &referencing(exact(shaped("integer", true, &["a", "c"]))),
+        )
+        .unwrap_err();
+        assert!(
+            matches!(
+                errors.as_slice(),
+                [pbps_diff::DiffError::DeleteBesideReferenceChange { what, .. }]
+                    if what == &["adds foreign key r_t on app.r"]
+            ),
+            "{errors:?}"
+        );
+        // Negative: with no delete, the new table's key comes in class 13,
+        // after every row, so nothing refuses its rows.
+        planned(
+            &held,
+            &referencing(exact(shaped("integer", true, &["a", "b", "c"]))),
         )
         .expect("the key is added after the rows");
         // A key this plan adds to a table it has is refused beside the delete

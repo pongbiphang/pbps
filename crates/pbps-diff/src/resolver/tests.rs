@@ -4434,6 +4434,107 @@ mod generated_surface_coverage {
         ordered.proof.validate(&ordered.changes).unwrap();
     }
 
+    /// A default rebound with its text unchanged has no step until the plan
+    /// is prepared. Its release and restoration are a change to a default
+    /// source of the column all the same (DEC-3439.1).
+    #[test]
+    fn a_rebound_default_of_a_referencing_column_is_refused_beside_the_delete() {
+        use pbps_model::{DataMode, ForeignKey, PrimaryKey, Row, RowKey, TableData};
+        let lookup = |rows: &[&str]| {
+            let mut code = Column::new("int".parse().unwrap());
+            code.nullable = false;
+            Table {
+                columns: [("code".into(), code)].into(),
+                primary_key: Some(PrimaryKey {
+                    name: None,
+                    columns: vec!["code".into()],
+                    storage_parameters: Default::default(),
+                    filegroup: None,
+                }),
+                data: Some(TableData {
+                    mode: DataMode::Exact,
+                    rows: rows
+                        .iter()
+                        .map(|key| (RowKey::from(*key), Row::default()))
+                        .collect(),
+                }),
+                ..Default::default()
+            }
+        };
+        let keyed = |mut schema: Schema, holder: &str, rows: &[&str]| {
+            schema
+                .tables
+                .get_mut(&holder.parse().unwrap())
+                .unwrap()
+                .foreign_keys
+                .insert(
+                    "d_l".into(),
+                    ForeignKey {
+                        columns: vec!["d".into()],
+                        references_table: "app.l".parse().unwrap(),
+                        references_columns: vec!["code".into()],
+                        on_delete: Default::default(),
+                        on_update: Default::default(),
+                    },
+                );
+            schema.tables.insert("app.l".parse().unwrap(), lookup(rows));
+            schema
+        };
+        // A partition's own default, under a key of its own and under its
+        // parent's, and a column's default.
+        let cases = [
+            (
+                partitioned(Some("0"), Some("app.f(1)")),
+                "app.p",
+                vec![keeps("app.t"), rebinds("app.p")],
+                "app.p.d",
+            ),
+            (
+                partitioned(Some("0"), Some("app.f(1)")),
+                "app.t",
+                vec![keeps("app.t"), rebinds("app.p")],
+                "app.p.d",
+            ),
+            (
+                partitioned(Some("app.f(0)"), None),
+                "app.t",
+                vec![rebinds("app.t")],
+                "app.t.d",
+            ),
+        ];
+        for (schema, holder, observations, column) in cases {
+            let base = keyed(schema.clone(), holder, &["1", "2"]);
+            let before_ids = ids(&base, &IdsFile::default());
+            let plan = |rows: &[&str]| {
+                let desired = keyed(schema.clone(), holder, rows);
+                super::plan(
+                    crate::Side {
+                        schema: &base,
+                        ids: &before_ids,
+                    },
+                    crate::Side {
+                        schema: &desired,
+                        ids: &before_ids,
+                    },
+                    &Hints::default(),
+                    &observations,
+                    &pbps_dialect::MinimalDialect,
+                )
+            };
+            let Err(Error::Diff(errors)) = plan(&["1"]) else {
+                panic!("{holder} {column}: the delete must be refused");
+            };
+            let said = errors.join("; ");
+            assert!(
+                said.contains(&format!("changes the default of column {column}")),
+                "{said}"
+            );
+            // Negative: the same rebinding with no row deleted.
+            let ordered = plan(&["1", "2"]).unwrap();
+            assert!(!ordered.changes.changes.is_empty());
+        }
+    }
+
     /// #1610: when a parent's default and a partition's own both rebind, the
     /// partition's restoration follows the parent's. The engine recurses the
     /// parent's `SET DEFAULT` over every partition's own default, so the

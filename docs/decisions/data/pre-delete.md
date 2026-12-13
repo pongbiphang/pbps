@@ -1070,9 +1070,10 @@ engine would have had to repeat all of them.
 
 Columns and tables are followed by identity, so a rename hides nothing. The
 remedy is two plans: apply the key or column change first, then delete the
-rows. A resolver's plan is asked again about the keys it puts back. `verify`,
-`state diff` and `diff --db` do not ask: two plans applied in turn are one
-difference to them, and no fault.
+rows. The steps a resolver prepares are judged by the same rules, so a default
+it releases and restores because its binding changed, with its text unchanged,
+is refused too. `verify`, `state diff` and `diff --db` do not ask: two plans
+applied in turn are one difference to them, and no fault.
 
 What the probe still does: count the stored rows, leave out and add the rows
 the plan itself writes, and refuse an incomplete count. The delete's own guard

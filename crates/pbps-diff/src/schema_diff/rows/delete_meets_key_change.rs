@@ -18,7 +18,6 @@
 //! after the other read as one difference there, and it is not a fault.
 
 use super::*;
-use crate::identity::type_refs::{TypeIdentity, TypeResolver, TypeSide};
 use pbps_model::plan_names::{At, Holder, PlanNames};
 use pbps_model::{ColumnRef, DomainDelta, DomainHalf, IdsIndex, ManagedType, Uid};
 
@@ -47,14 +46,15 @@ impl Reach<'_> {
 
 /// One refusal per table `plan` deletes rows of and changes the references to.
 ///
-/// `plan` is the differ's ordered list. `rebound` holds the steps a resolver
-/// puts back on it afterwards, of which only an added key can matter: a key it
-/// drops it adds again.
+/// `plan` is the differ's ordered list. `prepared` is the list a resolver makes
+/// of it, which is empty without one: the same steps, some split, and a release
+/// and a restoration for each default, check or index whose binding changed
+/// with its text unchanged. Both are judged by the same rules.
 pub(crate) fn refuse_deletes_beside_reference_changes(
     base: Side<'_>,
     declared: Side<'_>,
     plan: &[PlannedChange],
-    rebound: &[PlannedChange],
+    prepared: &[PlannedChange],
 ) -> Vec<DiffError> {
     let deleted: BTreeSet<&TableName> = plan
         .iter()
@@ -102,8 +102,15 @@ pub(crate) fn refuse_deletes_beside_reference_changes(
     note_named_keys(declared.schema, &after, &mut reaches);
     let family = |uid: &Uid| family(uid, [(base, &before), (declared, &after)]);
 
-    for (step, p) in plan.iter().enumerate() {
-        match &p.change {
+    // Only the differ's steps have a place in `plan`'s name history.
+    let planned = plan
+        .iter()
+        .enumerate()
+        .map(|(step, p)| (Some(step), &p.change));
+    let added = prepared.iter().map(|p| (None, &p.change));
+    let mut domains: BTreeSet<&Uid> = BTreeSet::new();
+    for (step, change) in planned.chain(added) {
+        match change {
             Change::Column(
                 ColumnChange::AddComputedColumn { table, name, .. }
                 | ColumnChange::DropComputedColumn { table, name, .. },
@@ -127,8 +134,9 @@ pub(crate) fn refuse_deletes_beside_reference_changes(
                 changed_default(&table.column(column)),
                 &mut reaches,
             ),
-            // A domain's default, set, changed or removed, for each column of
-            // that domain. The half that loosens carries it.
+            // A domain's default, set, changed or removed. Its columns are
+            // looked for once, after every step is read. The half that loosens
+            // carries it.
             Change::TypeValue(TypeValueChange::AlterDomain {
                 uid,
                 from,
@@ -136,9 +144,7 @@ pub(crate) fn refuse_deletes_beside_reference_changes(
                 half: DomainHalf::Loosen,
                 ..
             }) if DomainDelta::of(from, to).is_some_and(|delta| delta.default.is_some()) => {
-                for (uid, column) in columns_of_domain(declared, &after, uid) {
-                    note_on_column(uid, changed_default(&column), &mut reaches);
-                }
+                domains.insert(uid);
             }
             Change::TypeValue(TypeValueChange::EnumRebuild {
                 step:
@@ -164,6 +170,11 @@ pub(crate) fn refuse_deletes_beside_reference_changes(
                 }
             }
             Change::Constraint(ConstraintChange::DropForeignKey { table, name }) => {
+                // A key a resolver's list drops is the differ's own, judged at
+                // its place, or one it adds again, judged by that add.
+                let Some(step) = step else {
+                    continue;
+                };
                 // The key the base holds under the identity that has this name
                 // at this step: a table dropped and another renamed into its
                 // name may each hold a key called `name`.
@@ -259,18 +270,8 @@ pub(crate) fn refuse_deletes_beside_reference_changes(
             | Change::Search(_) => {}
         }
     }
-    for p in rebound {
-        if let Change::Constraint(ConstraintChange::AddForeignKey {
-            table,
-            name,
-            constraint,
-        }) = &p.change
-            && let Some(reach) = after
-                .table_uid(&constraint.references_table)
-                .and_then(|uid| reaches.get_mut(uid))
-        {
-            reach.note(added_key(table, name));
-        }
+    if !domains.is_empty() {
+        note_domain_defaults(declared, &after, &domains, &mut reaches);
     }
 
     reaches
@@ -376,49 +377,57 @@ fn note_named_keys<'a>(
     }
 }
 
-/// The declared columns of the domain `domain`, or of a domain built on it.
-fn columns_of_domain<'a>(
-    declared: Side<'a>,
-    ids: &IdsIndex<'a>,
-    domain: &Uid,
-) -> Vec<(&'a Uid, ColumnRef)> {
-    let mut columns = Vec::new();
-    for (name, table) in &declared.schema.tables {
-        for (column, spec) in &table.columns {
-            if of_domain(declared, &spec.ty, domain) {
-                let column = name.column(column);
-                if let Some(uid) = ids.column_uid(&column) {
-                    columns.push((uid, column));
-                }
-            }
+/// Notes each referencing column whose type is one of `domains`. Only those
+/// columns are walked: a domain's other columns reach no deleted row.
+fn note_domain_defaults(
+    declared: Side<'_>,
+    ids: &IdsIndex<'_>,
+    domains: &BTreeSet<&Uid>,
+    reaches: &mut BTreeMap<&Uid, Reach<'_>>,
+) {
+    let referencing: BTreeSet<&Uid> = reaches
+        .values()
+        .flat_map(|reach| reach.columns.iter().copied())
+        .collect();
+    for uid in referencing {
+        let Some(column) = declared.ids.columns.get(uid) else {
+            continue;
+        };
+        let Some(spec) = declared
+            .schema
+            .tables
+            .get(&column.table)
+            .and_then(|table| table.columns.get(&column.name))
+        else {
+            continue;
+        };
+        if of_domain(declared.schema, ids, &spec.ty, domains) {
+            note_on_column(uid, changed_default(column), reaches);
         }
     }
-    columns
 }
 
-/// Whether `ty` is the domain `domain`, itself or through the domains it is
-/// built on. An array takes no default from its element type.
-fn of_domain(declared: Side<'_>, ty: &ColumnType, domain: &Uid) -> bool {
-    let types = TypeResolver::new(declared.ids, declared.ids);
-    let mut seen = BTreeSet::new();
+/// Whether `ty` is one of `domains`, itself or through the domains it is built
+/// on. An array takes no default from its element type.
+fn of_domain(
+    declared: &Schema,
+    ids: &IdsIndex<'_>,
+    ty: &ColumnType,
+    domains: &BTreeSet<&Uid>,
+) -> bool {
     let mut next = Some(ty);
-    while let Some(ty) = next.filter(|ty| !ty.is_array()) {
-        let Some(TypeIdentity::Declared(uid)) = ty
-            .type_ref()
-            .map(|name| types.resolve(TypeSide::Desired, name))
+    // A chain longer than the types there are repeats one.
+    for _ in 0..=declared.types.len() {
+        let Some(name) = next
+            .filter(|ty| !ty.is_array())
+            .and_then(ColumnType::type_ref)
         else {
             return false;
         };
-        if uid == domain {
+        if ids.type_uid(name).is_some_and(|uid| domains.contains(uid)) {
             return true;
         }
-        if !seen.insert(uid) {
-            return false;
-        }
-        let definition = types
-            .name(TypeSide::Desired, uid)
-            .and_then(|name| declared.schema.types.get(name));
-        next = match definition {
+        next = match declared.types.get(name) {
             Some(ManagedType::Domain { base, .. }) => Some(base),
             Some(ManagedType::Enum { .. }) | None => None,
         };
