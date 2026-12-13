@@ -7,7 +7,7 @@
 //! foldable changes of its table that follow it with nothing between. A part
 //! writes no statement, and its rebuild writes them all.
 
-use std::collections::{BTreeMap, BTreeSet};
+use std::collections::BTreeMap;
 
 use pbps_dialect::{Created, DialectError, NewKey, RebuildCheck, RebuildSequence, WrittenTable};
 use pbps_model::{
@@ -270,23 +270,16 @@ pub(crate) fn heads(changes: &[PlannedChange]) -> Vec<Option<usize>> {
         .collect()
 }
 
-/// Refuses a plan that rebuilds a table twice, holds a change of a rebuilt
-/// table apart from its rebuild, or says of a rebuild other than its changes do
-/// whether a column of the table is renamed. A change apart, written on its
-/// own, would act on the table before the copy or after, which is not the plan
-/// that was reviewed; and a rename said of a table that has none would leave the
-/// order of its unnamed constraints compared by place.
+/// Refuses a plan that rebuilds a table twice, or holds a change of a rebuilt
+/// table apart from its rebuild: written on its own, it would act on the table
+/// before the copy or after, which is not the plan that was reviewed.
 fn each_rebuild_stands_whole(changes: &[PlannedChange]) -> Result<(), DialectError> {
     #[cfg(test)]
     WHOLE_PLAN_CHECKS.with(|count| count.set(count.get() + 1));
     // A table's two names as SQLite compares them, to its rebuild.
     let folded = |t: &TableName| (t.schema.to_ascii_lowercase(), t.name.to_ascii_lowercase());
     let mut rebuilds = BTreeMap::new();
-    let mut renames = BTreeSet::new();
     for (at, planned) in changes.iter().enumerate() {
-        if let Change::Column(ColumnChange::RenameColumn { table, .. }) = &planned.change {
-            renames.insert(folded(table));
-        }
         if let Some(name) = rebuilt(&planned.change)
             && rebuilds.insert(folded(name), (at, name)).is_some()
         {
@@ -302,17 +295,6 @@ fn each_rebuild_stands_whole(changes: &[PlannedChange]) -> Result<(), DialectErr
             return Err(invalid(format!(
                 "a change of `{}` stands apart from the rebuild of that table; the changes a \
                  rebuild performs follow it with nothing between",
-                name.shown()
-            )));
-        }
-    }
-    for (table, &(at, name)) in &rebuilds {
-        if let Change::Table(TableChange::RebuildTable { renamed, .. }) = &changes[at].change
-            && *renamed != renames.contains(table)
-        {
-            return Err(invalid(format!(
-                "the rebuild of `{}`: the plan does not say whether a column of the table is \
-                 renamed as its changes do",
                 name.shown()
             )));
         }
@@ -382,7 +364,6 @@ pub(crate) fn emit(changes: &[PlannedChange], head: usize) -> Sql {
         statistics,
         max_rows,
         rowid,
-        renamed,
     }) = &changes[head].change
     else {
         return Err(invalid("this change is not a table rebuild".to_owned()));
@@ -399,15 +380,14 @@ pub(crate) fn emit(changes: &[PlannedChange], head: usize) -> Sql {
     }
     let made = replayed(before, parts(changes, head, name))
         .map_err(|why| invalid(format!("the rebuild of `{shown}`: {why}")))?;
-    if compared(&made) != compared(after) {
+    if undescribed(&made) != undescribed(after) {
         return Err(invalid(format!(
             "the rebuild of `{shown}`: the changes that follow it do not make the whole difference \
              between the table as it stands and as it is declared"
         )));
     }
 
-    // A set: each column of a wide table and of its key asks it.
-    let added: BTreeSet<&ColumnName> = parts(changes, head, name)
+    let added: Vec<&ColumnName> = parts(changes, head, name)
         .filter_map(|planned| {
             if let Change::Column(ColumnChange::AddColumn { name, .. }) = &planned.change {
                 Some(name)
@@ -416,14 +396,8 @@ pub(crate) fn emit(changes: &[PlannedChange], head: usize) -> Sql {
             }
         })
         .collect();
-    // The risk gate reads the plan's statement, so it is held to the tables and
-    // to the parts, which say which columns are new.
-    let stated = RowidColumns::between(alias(before), alias(after), |column| {
-        before.columns.contains_key(column)
-            && after.columns.contains_key(column)
-            && !added.contains(&column)
-    });
-    if *rowid != stated {
+    // The risk gate reads the plan's statement, so it is held to the tables.
+    if *rowid != RowidColumns::between(alias(before), alias(after)) {
         return Err(invalid(format!(
             "the rebuild of `{shown}`: the plan does not say which column is the rowid as the two \
              tables make it"
@@ -486,12 +460,9 @@ pub(crate) fn emit(changes: &[PlannedChange], head: usize) -> Sql {
         table: name.clone(),
         columns: before.columns.keys().cloned().collect(),
         layout: (**stored).clone(),
-        renamed: *renamed,
         statistics: *statistics,
         max_rows: *max_rows,
-        // A key column replaced under its name is another key, whatever it reads as.
-        key_changes: key_columns(before) != key_columns(after)
-            || key_columns(after).is_some_and(|key| key.iter().any(|c| added.contains(&c))),
+        key_changes: key_columns(before) != key_columns(after),
         sequence: first.then(|| sequence(changes)),
         new_key,
     });
@@ -647,18 +618,11 @@ fn key_columns(table: &Table) -> Option<&[ColumnName]> {
     table.primary_key.as_ref().map(|key| &key.columns[..])
 }
 
-/// `table` as the replay compares it: without what a rebuild does not write,
-/// and every type in this engine's one spelling. The head's tables carry that
-/// spelling, while a part carries what its change was made from (an added
-/// column's is as declared), so both sides take it here, whatever the part.
-fn compared(table: &Table) -> Table {
+fn undescribed(table: &Table) -> Table {
     let mut table = table.clone();
     table.description = None;
     for column in table.columns.values_mut() {
         column.description = None;
-        if let Ok(normal) = types::normalize(&column.ty) {
-            column.ty = normal;
-        }
     }
     table
 }

@@ -334,11 +334,6 @@ macro_rules! answers_of {
             $crate::Dialect::rowid_column(&$b, table)
         }
     };
-    (@one $b:expr, names_the_rowid) => {
-        fn names_the_rowid(&self, column: &$crate::__t::model::ColumnName) -> bool {
-            $crate::Dialect::names_the_rowid(&$b, column)
-        }
-    };
     (@one $b:expr, rebuild_performs) => {
         fn rebuild_performs(&self, change: &$crate::__t::Change) -> bool {
             $crate::Dialect::rebuild_performs(&$b, change)
@@ -350,7 +345,7 @@ macro_rules! answers_of {
         }
     };
     (@one $b:expr, table_rebuild_refusals) => {
-        fn table_rebuild_refusals(&self, base: &$crate::__t::model::Schema, declared: &$crate::__t::model::Schema, asked: &[(&$crate::__t::TableName, &$crate::__t::TableName)]) -> ::std::vec::Vec<::std::option::Option<::std::string::String>> {
+        fn table_rebuild_refusals(&self, base: &$crate::__t::model::Schema, declared: &$crate::__t::model::Schema, asked: &[&$crate::__t::TableName]) -> ::std::vec::Vec<::std::option::Option<::std::string::String>> {
             $crate::Dialect::table_rebuild_refusals(&$b, base, declared, asked)
         }
     };
@@ -537,7 +532,6 @@ mod tests {
         rebuilds_tables,
         needs_table_rebuild,
         rowid_column,
-        names_the_rowid,
         rebuild_performs,
         rebuild_heads,
         table_rebuild_refusals,

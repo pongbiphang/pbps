@@ -190,10 +190,6 @@ impl Dialect for Sqlite {
         crate::emit::table_rebuild::alias(table)
     }
 
-    fn names_the_rowid(&self, column: &pbps_model::ColumnName) -> bool {
-        crate::emit::is_rowid_name(column.raw())
-    }
-
     fn needs_table_rebuild(&self, change: &pbps_model::Change) -> bool {
         crate::emit::need::reason(change).is_some()
     }
@@ -210,7 +206,7 @@ impl Dialect for Sqlite {
         &self,
         base: &pbps_model::Schema,
         declared: &pbps_model::Schema,
-        asked: &[(&TableName, &TableName)],
+        asked: &[&TableName],
     ) -> Vec<Option<String>> {
         crate::rebuild::foreign_key_refusals(base, declared, asked)
     }

@@ -3473,20 +3473,15 @@ of 200 bytes 42 against 71 ms without an index, 4,000,000 narrow rows 14 against
 
 **DEC-2950.33. The differ plans one rebuild per table from facts read before it (#2950).**
 The plan session reads the facts (DEC-3291.5) of every table that stands in both
-schemas by identity and differs, or holds a column the recorded state has no
-identity for (a column replaced under its own definition leaves the two shapes
-equal), before the differ, and hands them in
+schemas by identity and differs, before the differ, and hands them in
 `Hints::rebuilds`. That over-approximates the tables rebuilt, at the cost of one
 reading of the catalog; a second diff to learn them first was rejected.
 
 After the comparison, a table where `Dialect::needs_table_rebuild` names a change
-and which has facts gets one `RebuildTable`. `before` is the base as the plan's
-column renames leave it, since those stay statements before the rebuild;
-`after` is the declaration. Both carry the types in the engine's one spelling,
-and an unnamed declared primary key takes the stored name. A part carries what
-its change was made from, an added column's type as declared, so the emitter
-compares the replayed parts and `after` in that spelling on both sides. A rename onto the name
-of a column the same rebuild drops is refused: the drop runs after the rename.
+and which has facts gets one `RebuildTable`, unless the plan moves its name or
+columns (DEC-2950.42). `before` is the base and `after` the declaration, both
+with the types in the engine's one spelling, as the parts carry them, and an
+unnamed declared primary key takes the stored name.
 
 The parts are gathered behind their head after the sort, not by sort keys of
 their own: each change keeps one key, and the parts keep the order the sort gave
@@ -3511,10 +3506,6 @@ that the model leaves out (a `DEFERRABLE` one), and the row cap. A plan so reads
 the catalog twice, for the facts and for these, whatever the number of tables.
 The precheck does not ask about keys: what runs a rebuild handles them.
 
-The drop check reads the stored catalog, where a key the plan removes still
-stands. A primary key changes only by a rebuild, which writes the declared one,
-so a column of a key the plan changes is not held by it.
-
 A retype's risk is its types' (`Dialect::type_change_risk`), and its plan line says the
 copy converts by affinity, unchecked. What a column that becomes the rowid risks
 is DEC-2950.35.
@@ -3531,8 +3522,7 @@ retype's two types missed a change of the key alone, and called a respelling
 into the rowid harmless. So the differ asks the engine for the rowid column of
 `before` and of `after` (`Dialect::rowid_column`) and records on the head
 (`RebuildTable::rowid`) the column that becomes the rowid and the one that stops
-being it, where each stands through the plan by identity: a column added under
-the name of a dropped one holds nothing to become a rowid, and is neither. The
+being it. The
 risk gate, `change.narrowing-on-data`, `change.expand-contract` and the plan's
 lines read it, and what the copy does to a retyped column is said in one place
 (`RowidColumns::conversion`). The emitter refuses a head whose statement is not
@@ -3551,25 +3541,6 @@ column once, on the rebuild, and never on its retype as well: the retype's words
 say the conversion is unchecked, which is false here. SQLite takes `'007'` and
 `'7.0'` as 7 and `'1e2'` as 100, and refuses `'7.5'` or a word.
 
-
-<a id="dec-2950-36"></a>
-
-**DEC-2950.36. Under a column rename, an unnamed constraint is compared by its place (#2950).**
-The reader names an unnamed `UNIQUE`, `CHECK` or foreign key after a digest of
-its text (`catalog::assemble`). `RENAME COLUMN` rewrites that text before the
-rebuild runs, so the precheck found a name the plan had never seen and refused
-a sound plan, at every planning. A declaration cannot name such a constraint,
-so a rebuild always drops it and only its place matters. Where the plan renames
-a column of the table (`RebuildCheck::renamed`), the precheck compares unnamed
-constraints by place; named ones, and every plan without such a rename, are
-compared by name as before. A table rename changes no digest: none holds the
-table's own name, and a check that names its own table is not rebuilt.
-
-Given up: between planning and applying, two unnamed constraints of one kind
-swapped in the file, in a plan that also renames a column, would not be seen.
-
-Computing the names SQLite will give was rejected: only SQLite knows how it
-rewrites an expression.
 
 <a id="dec-2950-37"></a>
 
@@ -3592,107 +3563,33 @@ by the tables' names. Dropping the parts out of their blocks into statements of
 their own was rejected: the emitter writes a rebuilt table from its declaration,
 indexes and all.
 
-<a id="dec-2950-38"></a>
+<a id="dec-2950-42"></a>
 
-**DEC-2950.38. A column replaced under its name is another column, and a rebuild runs none of the statements the in-place rules are about (#2950).**
-The differ goes by identity: such a replacement is a drop and an add, while the
-two tables can read the same. Where the table is rebuilt, four rules that ask
-about an `ALTER TABLE ... DROP COLUMN` do not apply, and each refused a plan the
-rebuild can run:
+**DEC-2950.42. A rebuild is planned only where the plan keeps its table's name and columns (#2950).**
+A plan that holds a change needing a rebuild, and also adds, drops or renames a
+column of that table or renames the table, is refused by name, offline and
+connected alike (`rebuild_fold::refuse_beside_columns`). It is said of a plan
+and never of a comparison, which writes nothing.
 
-- the last-column order and the requirement it states (DEC-2963.1): a rebuilt
-  table drops no column, so neither is asked of a table whose changes ask for a
-  rebuild;
-- an index or check that holds the column (DEC-2990.1, DEC-3272.1): the rebuild
-  writes it over the column declared under that name. A column dropped for good
-  is refused as before;
-- the connected check's primary key: the rebuild writes the key the declaration
-  gives, so a column that key names is not held by the stored one;
-- the rebuild precheck's "the primary key changes": a key over a replaced column
-  changes, though it reads the same.
+Why. A rebuild writes the whole table again from the declared text, so what that
+text binds moves with any name or column the same plan moves, and SQLite reports
+nothing: a renamed or dropped name can leave a quoted word to be read as a
+string, and an added one can capture a string or keyword that spells it. Review
+of #3514 found this over and over: 16 of its 29 findings came from these
+shapes, and 4 of the 5 that gave a wrong result with no error. Each fix refused
+one more narrow case, and the next review found its neighbour.
 
-The differ's two are asked of the table's changes
-(`Dialect::needs_table_rebuild`), not of the rebuild it plans: an offline plan
-plans none, and a refusal there that the rebuild would not make sent the user
-between `plan` and `plan --db` with no way on. Offline such a plan now records
-the identities and is refused for needing the database.
+What the user does instead. Where the column or name change stands in place by
+itself, the refusal says to make two plans, the column change first, since what
+else the plan adds may name the new column or the new name; a rename is planned
+with each kept check and predicate written as it leaves them. A column of a key
+is dropped after its constraint; a new column is
+added before the constraint that holds it; a column `ADD COLUMN` does not take
+as declared is added nullable with no default and changed in the next plan,
+which leaves NULL in the rows already there; a column replaced under its name is
+dropped and then added. A name of the rowid and a table's only column replaced
+under its name have no such route, and the refusal says so.
 
-A view that reads the replaced column is still refused by the connected check.
-The view would read the new column under the old name without a change of its
-own, and that was not decided here.
+The excluded shapes are follow-up work under #2950. Planning them in one rebuild
+needs the engine asked what each kept text binds (#3540).
 
-<a id="dec-2950-39"></a>
-
-**DEC-2950.39. A rebuild does not count statistics that a drop of its plan takes first (#2950).**
-The flag of DEC-3291.4 is what `sqlite_stat1` holds under the table's name when
-the rebuild runs, which is what the rebuild's own `DROP TABLE` would take. A
-plan can drop an analyzed `dst` and rename `src` over it: the drop removes the
-rows under `dst`, and the rename moves none there. Asked of the database as it
-stands, the plan pinned the dropped table's rows, and the precheck refused it on
-every run. So the facts leave out the rows under the stored name of a table the
-plan drops, matched by exact spelling as `DROP TABLE` matches them.
-
-The statistics of `src` stay under `src`, as after any rename (DEC-3291.4).
-Gathering them under the new name was rejected: it would reverse that limit for
-a renamed table that is rebuilt and for no other.
-
-<a id="dec-2950-40"></a>
-
-**DEC-2950.40. A rebuild keeps no check or expression where a column is renamed or takes a name of the rowid (#2950).**
-A rebuild writes checks and partial-index predicates again from the
-declarations. A rename rewrites only the text the file stores, and pbps never
-rewrites SQL text (DEC-3325.1). What a word of the declared text names can
-change with the rename, so the rebuild could write another constraint than the
-one that was there, and the plan would list no constraint change.
-
-So the plan is refused where it rebuilds a table, renames a column of it, and
-keeps any check, or any index with a predicate or a key that is not a column.
-The text is not read. Scanning it for the old name (DEC-3272.1's test) was tried
-and is wrong in both directions, each measured:
-
-- `CHECK ("a" > 0)` and a rename of `a` to `z`: `"a"` is no column any more, so
-  SQLite reads it as the string `'a'` and accepts `z = -1`.
-- `CHECK (status <> "blocked")` and a rename of `a` to `blocked`: the old name
-  is nowhere in it, and the word that was a string now names the column.
-- `CHECK (length(b) > 0)` and a rename of a column `length`: the word is the
-  function, which the rename leaves alone, and the scan refused a good plan.
-
-Only the engine knows what a token binds to; asking it in a scratch schema is
-#3540, and narrows this refusal. A rename that changes only the case changes no
-binding. A check or predicate the plan drops or adds is stated by the plan and
-written against the declared columns.
-
-The remedy is two plans: the rename alone, with each text written as the rename
-leaves it, then the change that needs the rebuild. Measured for all three cases
-above, and for a partial index: both apply and the constraint still holds. A
-rename alone with the text left as it was is not silent: the apply's read-back
-finds it differs from what the file stores and rolls back.
-
-A column added under `rowid`, `_rowid_` or `oid` is refused in the same way.
-SQLite's `ADD COLUMN` refuses those names, so only a rebuild adds one, and it
-writes `CHECK (rowid > 0)` again beside a column `rowid`: the check then reads
-the column, NULL, and accepts `_rowid_ = -1` (measured). There is no two-plan
-remedy; it is another name, or the constraint's text changed in the same plan.
-
-Measured and left on purpose: an added column also captures a quoted string or
-a keyword that spells its name, as `CHECK (status <> "blocked")` beside a new
-`blocked` and `CHECK (v <> TRUE)` beside a new `true`. SQLite's own `ADD COLUMN`
-does that in place, with no rebuild and before rebuilds were planned, so
-refusing the rebuild's shapes would protect nobody: it is a case for #3540's
-check, in-place additions included.
-
-<a id="dec-2950-41"></a>
-
-**DEC-2950.41. Whether a rebuilt table has a renamed column is stated on the rebuild (#2950).**
-The run compares an unnamed constraint by its place alone where the plan has
-renamed a column of the table (`RebuildCheck::renamed`). The emitter is asked
-one position at a time, so it had to search the plan for that rename at every
-rebuild, which grows with the square of the tables renamed and rebuilt
-together. The differ holds every change at once and records the answer on the
-head (`RebuildTable::renamed`), as it does the rowid (DEC-2950.35). The field
-has no default.
-
-The emitter refuses a head that says other than the plan's changes, in the one
-pass it makes over a plan's rebuilds. A `true` with no rename would compare
-unnamed constraints by place and miss that two had changed order; a `false`
-with one would only refuse more.

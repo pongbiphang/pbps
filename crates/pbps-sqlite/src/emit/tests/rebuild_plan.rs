@@ -4,7 +4,7 @@
 
 use super::*;
 use pbps_model::{
-    ColumnChange, ColumnName, Index, IndexColumn, IndexKey, PrimaryKey, RebuildFacts, TableChange,
+    ColumnName, Index, IndexColumn, IndexKey, PrimaryKey, RebuildFacts, TableChange,
     UniqueConstraint, ValueSource,
 };
 
@@ -120,34 +120,6 @@ fn a_retype_or_a_default_edit_rebuilds_the_table_and_keeps_its_rows() {
 }
 
 #[test]
-fn a_column_no_add_column_statement_takes_is_added_by_a_rebuild() {
-    let edits: [(&str, Edit); 2] = [
-        ("a default that is not constant", |s| {
-            let mut c = col("text");
-            c.value_source = ValueSource::Default("CURRENT_TIMESTAMP".into());
-            t(s).columns.insert("c".into(), c);
-        }),
-        ("a column named rowid", |s| {
-            t(s).columns.insert("rowid".into(), col("text"));
-        }),
-    ];
-    for (what, edit) in edits {
-        let mut out = applied(PLAIN, &[], edit);
-        assert_eq!(out.rebuilt(), ["t"], "{what}");
-        out.assert_declared();
-        assert_eq!(out.rows(KEPT), kept(), "{what}");
-    }
-    // NOT NULL with no default takes a table with no rows to fill.
-    let mut out = applied("CREATE TABLE t(a integer)", &[], |s| {
-        let mut c = col("text");
-        c.nullable = false;
-        t(s).columns.insert("c".into(), c);
-    });
-    assert_eq!(out.rebuilt(), ["t"]);
-    out.assert_declared();
-}
-
-#[test]
 fn a_constraint_is_added_and_dropped_by_a_rebuild() {
     const HELD: &str = "CREATE TABLE p(id integer PRIMARY KEY);
         CREATE TABLE t(id integer NOT NULL, a integer, b text, \
@@ -221,52 +193,28 @@ fn an_unnamed_constraint_is_dropped_by_a_rebuild() {
     assert_eq!(out.rows("SELECT ifnull(a, ''), b FROM t"), [["", "x"]]);
 }
 
+/// Several changes of one table are one rebuild, which writes them all.
 #[test]
-fn a_column_of_a_key_is_dropped_by_a_rebuild() {
+fn the_changes_of_one_table_are_one_rebuild() {
     let mut out = applied(
-        "CREATE TABLE t(a integer NOT NULL, b integer NOT NULL, c text, PRIMARY KEY (a, b));
-         INSERT INTO t VALUES (1, 2, 'x')",
+        "CREATE TABLE t(id integer PRIMARY KEY, a integer, b text);
+         CREATE INDEX i_old ON t(b);
+         INSERT INTO t VALUES (7, 2, 'x')",
         &[],
-        |s| {
-            t(s).columns.shift_remove(&ColumnName::from("b"));
-            t(s).primary_key.as_mut().expect("held").columns = vec!["a".into()];
-        },
-    );
-    assert_eq!(out.rebuilt(), ["t"]);
-    out.assert_declared();
-    assert_eq!(out.rows("SELECT a, c FROM t"), [["1", "x"]]);
-}
-
-/// Several changes of one table are one rebuild: a column rename stays a
-/// statement of its own before it, and everything else is written by it.
-#[test]
-fn the_changes_of_one_table_are_one_rebuild_after_its_column_renames() {
-    let mut out = applied(
-        "CREATE TABLE t(id integer PRIMARY KEY, a integer, b text, gone text);
-         CREATE INDEX i_old ON t(gone);
-         INSERT INTO t VALUES (7, 2, 'x', 'g')",
-        &[("t.z", "t.b")],
         |s| {
             let table = t(s);
             table.indexes.clear();
-            table.columns.shift_remove(&ColumnName::from("gone"));
-            let b = table
-                .columns
-                .shift_remove(&ColumnName::from("b"))
-                .expect("b");
-            table.columns.insert("z".into(), b);
-            table.columns.insert("c".into(), col("integer"));
             table.checks.insert(
                 "ck".into(),
                 pbps_model::CheckConstraint {
-                    expression: "c IS NULL OR z <> ''".into(),
+                    expression: "a IS NULL OR b <> ''".into(),
                 },
             );
             table.indexes.insert(
                 "i_new".into(),
                 Index {
                     columns: vec![IndexColumn {
-                        key: IndexKey::Column("c".into()),
+                        key: IndexKey::Column("a".into()),
                         descending: false,
                         opclass: None,
                         collation: None,
@@ -284,51 +232,8 @@ fn the_changes_of_one_table_are_one_rebuild_after_its_column_renames() {
         },
     );
     assert_eq!(out.rebuilt(), ["t"]);
-    assert!(
-        matches!(
-            out.plan[0].change,
-            Change::Column(ColumnChange::RenameColumn { .. })
-        ),
-        "{:#?}",
-        out.plan
-    );
     out.assert_declared();
-    assert_eq!(out.rows("SELECT id, a, z FROM t"), [["7", "2", "x"]]);
-}
-
-/// The column that is renamed and retyped at once: the rename runs first, so the
-/// rebuild and its part both know the column by its new name.
-#[test]
-fn a_column_renamed_and_retyped_is_known_by_its_new_name_to_the_rebuild() {
-    let mut out = applied(PLAIN, &[("t.z", "t.a")], |s| {
-        let mut a = t(s)
-            .columns
-            .shift_remove(&ColumnName::from("a"))
-            .expect("a");
-        a.ty = ty("text");
-        t(s).columns.insert("z".into(), a);
-    });
-    assert_eq!(out.rebuilt(), ["t"]);
-    let retyped = out
-        .plan
-        .iter()
-        .find_map(|p| {
-            if let Change::Column(ColumnChange::AlterColumnType { column, .. }) = &p.change {
-                Some(column.name.clone())
-            } else {
-                None
-            }
-        })
-        .expect("a retype");
-    assert_eq!(retyped, ColumnName::from("z"));
-    // The rebuild writes the columns in the order the rename left them, which
-    // is the old one.
-    let order = out.rows("SELECT name FROM pragma_table_info('t')");
-    assert_eq!(order, [["id"], ["z"], ["b"]]);
-    assert_eq!(
-        out.rows("SELECT id, ifnull(z, ''), typeof(z) FROM t ORDER BY id"),
-        [["7", "2", "text"], ["9", "", "null"]]
-    );
+    assert_eq!(out.rows("SELECT id, a, b FROM t"), [["7", "2", "x"]]);
 }
 
 /// A declaration that leaves the key unnamed asks for no change of its name, so
@@ -478,23 +383,6 @@ fn a_column_that_becomes_the_rowid_is_gated_on_the_rebuild_whatever_made_it_one(
         };
         assert_eq!(stored, expected.map(|v| vec![v.to_owned()]), "{what}");
     }
-}
-
-/// The head carries every type in the engine's one spelling and an added column
-/// carries its declared one, which the rebuild takes for the same type.
-#[test]
-fn a_column_added_under_another_spelling_is_part_of_the_rebuild() {
-    let mut out = applied(PLAIN, &[], |s| {
-        column(s, "a").value_source = ValueSource::Default("5".into());
-        t(s).columns
-            .insert("c".into(), col("character varying(10)"));
-        t(s).columns.insert("d".into(), col("double precision"));
-    });
-    assert_eq!(out.rebuilt(), ["t"]);
-    assert_eq!(
-        out.rows("SELECT type FROM pragma_table_info('t') WHERE name IN ('c', 'd')"),
-        [["varchar(10)"], ["double"]]
-    );
 }
 
 /// What a statement does is left to it, facts or not. SQLite adds and drops a

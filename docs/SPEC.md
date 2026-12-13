@@ -3507,8 +3507,8 @@ SQLite has no statement for a column's type or default, for a key, or for some
 column additions and constraint drops. `plan --db` (or `--env`) writes them as
 one `rebuild table` step per table: every row is copied into the table as it is
 declared, and the changes the step performs are listed under it as its parts,
-each with its own risk classes, beside the step's `table-rebuild`. A column
-rename stays a statement of its own before it.
+each with its own risk classes, beside the step's `table-rebuild`. A rebuild
+keeps the table's name and columns.
 
 The copy converts values by SQLite's type affinity and checks none, which the
 plan line says. A change of length alone moves no value, since SQLite enforces
@@ -3536,14 +3536,17 @@ The plan is refused by name, and no plan file is written:
   holds, or anything else in its stored text that a rebuild would not write
   back;
 - for a table with more rows than the cap on the step, 1,000,000;
-- where the plan also renames a column of the table (a change of case aside)
-  and keeps any check of it, or any partial index: the rebuild writes their
-  declared text, and what a word in it names can change with the rename. Rename
-  in a plan of its own first (DEC-2950.40). Offline too;
-- where the plan adds a column named `rowid`, `_rowid_` or `oid` to a table that
-  keeps a check or a partial index, which a rebuild alone can add: give the
-  column another name, or change the text in the same plan (DEC-2950.40).
-  Offline too.
+- where the plan also adds, drops or renames a column of the table, or renames
+  the table: a rebuild is planned only where the table keeps its name and its
+  columns (DEC-2950.42). Offline too. Where the column change stands in place by
+  itself, make two plans, the column change first, with each kept check and
+  predicate written as a rename leaves it; a column of a key is dropped after
+  its constraint. Where the column change itself needs a rebuild,
+  that one is not built yet: a new column is added before the constraint that
+  holds it, or added nullable with no default and changed in the next plan, and
+  a column replaced under its name is dropped, then added. A column named
+  `rowid`, `_rowid_` or `oid` cannot be added or dropped beside a rebuild or
+  by one.
 
 A trigger on a table the plan only changes in place refuses nothing.
 

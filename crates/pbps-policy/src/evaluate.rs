@@ -1285,7 +1285,6 @@ mod tests {
         let said = |name: TableName| {
             let head = PlannedChange::new(Change::Table(TableChange::RebuildTable {
                 rowid: Default::default(),
-                renamed: false,
                 uid: "t_aaaaaa".parse().unwrap(),
                 name,
                 before: Box::default(),
@@ -1331,7 +1330,6 @@ mod tests {
                     taken: taken.cloned(),
                     given_up: given_up.cloned(),
                 },
-                renamed: false,
             }))
         };
         let found = |changes: Vec<PlannedChange>, rule: &str| {

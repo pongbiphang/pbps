@@ -3,9 +3,14 @@
 
 use super::*;
 use pbps_dialect::MinimalDialect;
-use pbps_model::{CheckConstraint, IndexColumn, IndexKey, RebuildFacts, StoredLayout, UidKind};
+use pbps_model::{
+    CheckConstraint, ConstraintChange, IndexColumn, IndexKey, RebuildFacts, StoredLayout, UidKind,
+    ValueSource,
+};
 
-/// Rebuilds for a retype. A rebuild performs every column, constraint and index
+/// Rebuilds for what SQLite does, as far as these tables go: a retype, a new
+/// default, a key or unique constraint, a check this tool named, and a column no
+/// statement adds or drops. A rebuild performs every column, constraint and index
 /// change but a rename.
 struct Rebuilds;
 
@@ -23,11 +28,27 @@ impl Dialect for Rebuilds {
     }
 
     fn needs_table_rebuild(&self, change: &Change) -> bool {
-        matches!(change, Change::Column(ColumnChange::AlterColumnType { .. }))
-    }
-
-    fn names_the_rowid(&self, column: &ColumnName) -> bool {
-        column.raw() == "rowid"
+        if let Change::Column(ColumnChange::AddColumn { name, column, .. }) = change {
+            return name.raw() == "rowid"
+                || matches!(&column.value_source, ValueSource::Default(text) if text == "now()")
+                || (!column.nullable && column.value_source == ValueSource::None);
+        }
+        if let Change::Column(ColumnChange::DropColumn { column, .. }) = change {
+            return column.name.raw() == "rowid";
+        }
+        if let Change::Constraint(ConstraintChange::DropCheck { name, .. }) = change {
+            return name.raw().starts_with("unnamed_");
+        }
+        matches!(
+            change,
+            Change::Column(
+                ColumnChange::AlterColumnType { .. } | ColumnChange::AlterColumnDefault { .. }
+            ) | Change::Constraint(
+                ConstraintChange::SetPrimaryKey { .. }
+                    | ConstraintChange::AddUnique { .. }
+                    | ConstraintChange::DropUnique { .. }
+            )
+        )
     }
 
     fn rebuild_performs(&self, change: &Change) -> bool {
@@ -169,6 +190,16 @@ fn a_table_that_needs_a_rebuild_gets_one_with_its_changes_behind_it() {
             expression: "b > 0".into(),
         },
     );
+    base.0
+        .tables
+        .get_mut(&name("t"))
+        .unwrap()
+        .columns
+        .insert("c".into(), column("int"));
+    base.1.columns.insert(
+        Uid::derived(UidKind::Column, "t.c", 0),
+        name("t").column("c"),
+    );
     let mut declared = side(&[(
         "t",
         &[("a", "bigint", "a"), ("b", "int", "b"), ("c", "int", "c")],
@@ -200,14 +231,13 @@ fn a_table_that_needs_a_rebuild_gets_one_with_its_changes_behind_it() {
     );
     let planned = steps(&plan(&base, &declared, &facts(&[("t", 1)])));
     assert_eq!(planned[0], "rebuild table t", "{planned:?}");
-    // A drop, which the sort runs before the rebuild, comes behind it; then the
-    // add of a column before the retype, and both before what names the new
-    // column: the order the sort gave the parts is the order they replay in.
+    // A drop, which the sort runs before the rebuild, comes behind it, and the
+    // adds after the retype: the order the sort gave the parts is the order they
+    // replay in.
     assert_eq!(
         planned[1..],
         [
             "drop check t",
-            "add column t",
             "alter column type t",
             "add check t",
             "add index t"
@@ -258,76 +288,6 @@ fn rebuilds_run_oldest_table_first_whatever_their_names() {
     assert_eq!(
         steps(&plan(&base, &declared, &facts(&[("x", 3), ("y", 9)])))[0],
         "rebuild table x"
-    );
-}
-
-/// The rebuild carries the table as the column renames leave it, and they stay
-/// in place before it: its `before` names what the copy will find.
-#[test]
-fn a_renamed_column_stays_in_place_before_the_rebuild() {
-    let base = side(&[("t", &[("a", "int", "a"), ("b", "int", "b")])]);
-    let declared = side(&[("t", &[("a", "bigint", "a"), ("z", "int", "b")])]);
-    let diffed = plan(&base, &declared, &facts(&[("t", 1)]));
-    assert_eq!(
-        steps(&diffed),
-        ["rename column t", "rebuild table t", "alter column type t"]
-    );
-    let Change::Table(TableChange::RebuildTable { before, after, .. }) =
-        &diffed.changes.changes[1].change
-    else {
-        panic!("no rebuild");
-    };
-    let names = |t: &Table| {
-        t.columns
-            .keys()
-            .map(|c| c.shown().to_string())
-            .collect::<Vec<_>>()
-    };
-    assert_eq!(names(before), ["a", "z"]);
-    assert_eq!(names(after), ["a", "z"]);
-}
-
-/// Each head says whether its own table has a renamed column, which its
-/// emitter takes from there and does not search for.
-#[test]
-fn a_rebuild_says_whether_its_table_has_a_renamed_column() {
-    let columns: Declared<'_> = &[("a", "int", "a"), ("b", "int", "b")];
-    let retyped: Declared<'_> = &[("a", "bigint", "a"), ("b", "int", "b")];
-    let renamed: Declared<'_> = &[("a", "bigint", "a"), ("z", "int", "b")];
-    let base = side(&[("x", columns), ("y", columns)]);
-    let declared = side(&[("x", renamed), ("y", retyped)]);
-    let said: Vec<(String, bool)> = plan(&base, &declared, &facts(&[("x", 9), ("y", 3)]))
-        .changes
-        .changes
-        .iter()
-        .filter_map(|planned| {
-            if let Change::Table(TableChange::RebuildTable { name, renamed, .. }) = &planned.change
-            {
-                Some((name.name.clone(), *renamed))
-            } else {
-                None
-            }
-        })
-        .collect();
-    assert_eq!(said, [("y".to_owned(), false), ("x".to_owned(), true)]);
-}
-
-/// A rename onto the name of a column the same plan drops would run before the
-/// drop, which is inside the rebuild.
-#[test]
-fn a_rename_onto_a_column_the_rebuild_drops_is_refused() {
-    let base = side(&[(
-        "t",
-        &[("a", "int", "a"), ("b", "int", "b"), ("c", "int", "c")],
-    )]);
-    let declared = side(&[("t", &[("a", "bigint", "a"), ("c", "int", "b")])]);
-    let diffed = plan(&base, &declared, &facts(&[("t", 1)]));
-    assert_eq!(
-        diffed.errors,
-        [DiffError::RebuildAfterRename {
-            table: name("t"),
-            column: "c".into()
-        }]
     );
 }
 
@@ -429,84 +389,244 @@ fn a_table_rename_chain_beside_a_rebuild_is_planned() {
     );
 }
 
-/// What a rebuild writes again from text is kept only where no column of the
-/// table takes a new name or a name of the rowid, and the text is not read to
-/// decide it (DEC-2950.40). Negative: an index over columns alone, the same plan
-/// with neither, and texts the plan replaces.
-#[test]
-fn a_rebuild_beside_a_rename_or_a_rowid_name_refuses_every_kept_text() {
-    // `b` is the column renamed; no text here names it.
-    let side_of = |column_name: &str, a: &str, text: &str| {
-        let mut side = side(&[("t", &[("a", a, "a"), (column_name, "int", "b")])]);
-        let t = side.0.tables.get_mut(&name("t")).unwrap();
-        t.checks.insert(
-            "ck".into(),
-            CheckConstraint {
-                expression: text.into(),
-            },
-        );
-        for (index, filter) in [("plain", None), ("partial", Some(text.to_owned()))] {
-            t.indexes.insert(
-                index.into(),
-                pbps_model::Index {
-                    columns: vec![IndexColumn {
-                        key: IndexKey::Column(column_name.into()),
-                        descending: false,
-                        opclass: None,
-                        collation: None,
-                        opclass_parameters: Default::default(),
-                    }],
-                    include: Vec::new(),
-                    unique: false,
-                    filter,
-                    method: Default::default(),
-                    storage_parameters: Default::default(),
-                    filegroup: None,
-                },
-            );
-        }
-        side
-    };
-    let base = side_of("b", "int", "a > 0");
-    let refused = |declared: &(Schema, IdsFile)| -> Vec<String> {
-        plan(&base, declared, &facts(&[("t", 1)]))
-            .errors
-            .iter()
-            .map(|error| {
-                if let DiffError::CheckRefused { name, .. } = error {
-                    format!("check {}", name.shown())
-                } else if let DiffError::IndexRefused { name, .. } = error {
-                    format!("index {}", name.shown())
-                } else {
-                    panic!("{error:?}")
-                }
-            })
-            .collect()
-    };
-    assert_eq!(
-        refused(&side_of("z", "bigint", "a > 0")),
-        ["check ck", "index partial"]
-    );
-    assert!(refused(&side_of("b", "bigint", "a > 0")).is_empty());
-    assert!(refused(&side_of("z", "bigint", "a > 1")).is_empty());
+/// The columns of `t` as each row below starts from: `a`, and `b`, which a
+/// unique constraint may hold.
+const AB: Declared<'static> = &[("a", "int", "a"), ("b", "int", "b")];
+const RETYPED: Declared<'static> = &[("a", "bigint", "a"), ("b", "int", "b")];
 
-    // A column added under a name of the rowid is the same question. Negative:
-    // one under another name is not.
-    let added = |column_name: &str| {
-        let mut declared = side_of("b", "bigint", "a > 0");
-        let t = declared.0.tables.get_mut(&name("t")).unwrap();
-        t.columns.insert(column_name.into(), column("int"));
-        declared.1.columns.insert(
-            Uid::derived(UidKind::Column, "t.added", 0),
-            name("t").column(column_name),
-        );
+fn edited(columns: Declared<'_>, edit: impl FnOnce(&mut Table)) -> (Schema, IdsFile) {
+    let mut side = side(&[("t", columns)]);
+    edit(side.0.tables.get_mut(&name("t")).unwrap());
+    side
+}
+
+fn unique(table: &mut Table, column: &str) {
+    table.unique.insert(
+        "uq".into(),
+        pbps_model::UniqueConstraint {
+            columns: vec![column.into()],
+            storage_parameters: Default::default(),
+            filegroup: None,
+        },
+    );
+}
+
+/// Why `declared` is refused over `base`, with facts of the database and
+/// without them.
+fn refused(base: &(Schema, IdsFile), declared: &(Schema, IdsFile), table: &str) -> String {
+    let said = |hints: &Hints| -> String {
+        let side = |of: &'_ (Schema, IdsFile)| (of.0.clone(), of.1.clone());
+        let (base, declared) = (side(base), side(declared));
+        let Err(errors) = crate::diff(
+            Side {
+                schema: &base.0,
+                ids: &base.1,
+            },
+            Side {
+                schema: &declared.0,
+                ids: &declared.1,
+            },
+            &Rebuilds,
+            hints,
+        ) else {
+            panic!("planned");
+        };
+        match &errors[..] {
+            [DiffError::RebuildBesideColumns { table: of, why }] if *of == name(table) => {
+                why.clone()
+            }
+            other => panic!("{other:?}"),
+        }
+    };
+    let connected = said(&facts(&[("t", 1)]));
+    assert_eq!(said(&Hints::default()), connected, "an offline plan");
+    connected
+}
+
+/// A rebuild is planned only where the table keeps its name and its columns, and
+/// each other plan is refused with what to do (DEC-2950.42).
+#[test]
+fn a_change_of_name_or_column_beside_a_rebuild_is_refused_with_the_way_round_it() {
+    let plain = edited(AB, |_| {});
+    let held = edited(AB, |t| unique(t, "b"));
+    let first = |said: &str, needing: &str| {
+        format!(
+            "the plan would {said}, beside what needs the table rebuilt ({needing}), and a \
+             rebuild is planned only where the table keeps its name and its columns; make two \
+             plans, the column change first, then the rest"
+        )
+    };
+    let not_built = |said: &str, route: &str| {
+        format!(
+            "the plan would {said}, and the table rebuild that would write that is not built \
+             yet: {route}"
+        )
+    };
+    let c = |edit: fn(&mut Column)| {
+        let mut declared = side(&[(
+            "t",
+            &[("a", "int", "a"), ("b", "int", "b"), ("c", "int", "c")],
+        )]);
+        let columns = &mut declared.0.tables.get_mut(&name("t")).unwrap().columns;
+        edit(columns.get_mut(&ColumnName::from("c")).unwrap());
         declared
     };
-    assert_eq!(refused(&added("rowid")), ["check ck", "index partial"]);
-    assert!(refused(&added("c")).is_empty());
-    // An offline plan, which has no facts of the database, refuses alike.
-    for declared in [added("rowid"), side_of("z", "bigint", "a > 0")] {
-        let offline = plan(&base, &declared, &Hints::default());
-        assert_eq!(offline.errors.len(), 2, "{:?}", offline.errors);
+
+    let added = side(&[(
+        "t",
+        &[("a", "bigint", "a"), ("b", "int", "b"), ("c", "int", "c")],
+    )]);
+    assert_eq!(
+        refused(&plain, &added, "t"),
+        first("add the column `c`", "alter column type")
+    );
+    let dropped = side(&[("t", &[("a", "bigint", "a")])]);
+    assert_eq!(
+        refused(&plain, &dropped, "t"),
+        first("drop the column `b`", "alter column type")
+    );
+    let renamed = side(&[("t", &[("a", "bigint", "a"), ("z", "int", "b")])]);
+    assert_eq!(
+        refused(&plain, &renamed, "t"),
+        first("rename the column `b` to `z`", "alter column type")
+    );
+    let mut moved = side(&[("u", RETYPED)]);
+    let t = Uid::derived(UidKind::Table, "t", 0);
+    moved.1.tables.retain(|_, _| false);
+    moved.1.tables.insert(t, name("u"));
+    moved.1.columns = plain.1.columns.clone();
+    for column in moved.1.columns.values_mut() {
+        column.table = name("u");
     }
+    assert_eq!(
+        refused(&plain, &moved, "u"),
+        first("rename the table from `app.t`", "alter column type")
+    );
+
+    // A key's column goes with its constraint, and a new one comes before it.
+    let without = side(&[("t", &[("a", "int", "a")])]);
+    assert_eq!(
+        refused(&held, &without, "t"),
+        not_built(
+            "drop the column `b`",
+            "make two plans: drop the constraint that holds `b` first, then the column"
+        )
+    );
+    let mut keyed = c(|_| {});
+    unique(keyed.0.tables.get_mut(&name("t")).unwrap(), "c");
+    assert_eq!(
+        refused(&plain, &keyed, "t"),
+        not_built(
+            "add the column `c`",
+            "make two plans: the column `c` first, then the constraint that holds it"
+        )
+    );
+    // A column no statement adds as declared.
+    let later = "add `c` nullable and with no default in one plan, and change it in the next; \
+                 the rows already there keep NULL";
+    for declared in [
+        c(|c| c.value_source = ValueSource::Default("now()".into())),
+        c(|c| c.nullable = false),
+    ] {
+        assert_eq!(
+            refused(&plain, &declared, "t"),
+            not_built("add the column `c`", later)
+        );
+    }
+    let rowid = side(&[(
+        "t",
+        &[("a", "int", "a"), ("b", "int", "b"), ("rowid", "int", "r")],
+    )]);
+    assert_eq!(
+        refused(&plain, &rowid, "t"),
+        not_built(
+            "add the column `rowid`",
+            "no statement adds a column named `rowid`, so give it another name"
+        )
+    );
+    assert_eq!(
+        refused(&rowid, &plain, "t"),
+        not_built(
+            "drop the column `rowid`",
+            "no statement drops a column named `rowid`"
+        )
+    );
+    // Replaced under its name: another identity.
+    let replaced = side(&[("t", &[("a", "bigint", "a"), ("b", "int", "again")])]);
+    assert_eq!(
+        refused(&plain, &replaced, "t"),
+        not_built(
+            "drop the column `b`, add the column `b`",
+            "make two plans: drop `b` first, then add it"
+        )
+    );
+    let only = side(&[("t", &[("a", "int", "a")])]);
+    let mut again = side(&[("t", &[("a", "int", "again")])]);
+    again.0.tables.get_mut(&name("t")).unwrap().columns[0].value_source =
+        ValueSource::Default("now()".into());
+    assert_eq!(
+        refused(&only, &again, "t"),
+        not_built(
+            "drop the column `a`, add the column `a`",
+            "`a` is the table's only column, so no plan can drop it first"
+        )
+    );
+    // A constraint the rebuild removes may name the column, so it goes first.
+    let checked = edited(AB, |t| {
+        t.checks.insert(
+            "unnamed_ck".into(),
+            CheckConstraint {
+                expression: "b > 0".into(),
+            },
+        );
+    });
+    let said = refused(&checked, &without, "t");
+    assert!(
+        said.ends_with("make two plans, the other changes first, then the column change"),
+        "{said}"
+    );
+}
+
+/// What leaves the name and the columns standing is rebuilt as before, so is a
+/// rebuild beside another table's new column; and a comparison, which plans
+/// nothing, refuses neither.
+#[test]
+fn a_rebuild_over_the_same_columns_is_planned() {
+    let base = edited(AB, |t| unique(t, "a"));
+    let nullable = edited(AB, |t| {
+        unique(t, "a");
+        t.columns[1].nullable = false;
+        t.columns[0].ty = "bigint".parse().unwrap();
+    });
+    let defaulted = edited(AB, |t| {
+        unique(t, "a");
+        t.columns[1].value_source = ValueSource::Default("1".into());
+    });
+    let rekeyed = edited(AB, |t| unique(t, "b"));
+    let unkeyed = edited(AB, |_| {});
+    let retyped = edited(RETYPED, |t| unique(t, "a"));
+    for declared in [retyped, nullable, defaulted, rekeyed, unkeyed] {
+        let planned = steps(&plan(&base, &declared, &facts(&[("t", 1)])));
+        assert_eq!(planned[0], "rebuild table t", "{planned:?}");
+    }
+
+    let columns: Declared<'_> = &[("a", "int", "a")];
+    let two = side(&[("t", columns), ("u", columns)]);
+    let beside = side(&[
+        ("t", &[("a", "bigint", "a")]),
+        ("u", &[("a", "int", "a"), ("c", "int", "c")]),
+    ]);
+    let planned = steps(&plan(&two, &beside, &facts(&[("t", 1), ("u", 2)])));
+    assert!(planned.contains(&"add column u".to_owned()), "{planned:?}");
+    assert!(
+        planned.contains(&"rebuild table t".to_owned()),
+        "{planned:?}"
+    );
+
+    let added = side(&[(
+        "t",
+        &[("a", "bigint", "a"), ("b", "int", "b"), ("c", "int", "c")],
+    )]);
+    let compared = plan(&edited(AB, |_| {}), &added, &Hints::default());
+    assert_eq!(compared.errors, []);
 }

@@ -987,7 +987,6 @@ indexes:
         rowid: pbps_model::RowidColumns::between(
             pbps_dialect::Dialect::rowid_column(&dialect, &before),
             pbps_dialect::Dialect::rowid_column(&dialect, &after),
-            |column| before.columns.contains_key(column),
         ),
         uid,
         name: table.clone(),
@@ -996,7 +995,6 @@ indexes:
         layout: Box::new(order),
         statistics: false,
         max_rows: pbps_model::DEFAULT_REBUILD_MAX_ROWS,
-        renamed: false,
     });
     plan.changes
         .changes

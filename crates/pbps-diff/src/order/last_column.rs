@@ -50,19 +50,12 @@ pub(crate) fn order(
     }
     // The tables with a column drop: the baseline's name of each, from the
     // dropped column's identity, and the declared one the drop carries.
-    // A rebuild writes its table whole, so the drops of a table whose changes
-    // ask for one are no statement to put in an order (DEC-2950.38).
-    let rebuilt =
-        crate::schema_diff::tables_asking_a_rebuild(dialect, planned.iter().map(|p| &p.change));
     let tables: BTreeSet<(TableName, TableName)> = planned
         .iter()
         .filter_map(|p| {
             let Change::Column(ColumnChange::DropColumn { uid, column }) = &p.change else {
                 return None;
             };
-            if rebuilt.contains_key(&column.table) {
-                return None;
-            }
             Some((
                 base.ids.columns.get(uid)?.table.clone(),
                 column.table.clone(),

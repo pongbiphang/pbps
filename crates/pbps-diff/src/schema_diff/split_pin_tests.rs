@@ -1221,9 +1221,9 @@ fn every_refusal() -> Vec<DiffError> {
         DiffError::StaleNamesUnanswered {
             reason: "out of memory".into(),
         },
-        DiffError::RebuildAfterRename {
+        DiffError::RebuildBesideColumns {
             table: t(),
-            column: "c".into(),
+            why: "why".into(),
         },
         DiffError::RebuildSplit {
             table: t(),
@@ -1433,10 +1433,9 @@ fn pinned(error: &DiffError) -> (usize, &'static str) {
             47,
             r#"whether a kept trigger would still name something this plan removes could not be asked: out of memory (DEC-3171.1)"#,
         ),
-        DiffError::RebuildAfterRename { .. } => (
-            51,
-            r#"the rebuild of `app.t`: the column `c` is renamed to the name of a column this plan drops, and the drop is part of the rebuild, which runs after the rename. Drop that column in a plan of its own first (DEC-2950.33)"#,
-        ),
+        DiffError::RebuildBesideColumns { .. } => {
+            (51, r#"the rebuild of `app.t`: why (DEC-2950.42)"#)
+        }
         DiffError::RebuildSplit { .. } => (
             52,
             r#"the add check on `app.t` does not stand with that table's rebuild in the plan's order. Make that change in a plan of its own (DEC-2950.33)"#,

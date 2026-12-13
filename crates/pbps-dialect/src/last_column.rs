@@ -228,21 +228,10 @@ pub fn requirements(
         (before.schema, &base_ids, was),
         (after.schema, &declared_ids, now),
     ) {
-        let waits = if follower {
-            follows.contains(uid)
-        } else {
-            drop == *uid
-        };
-        // A table whose changes ask for a rebuild drops no column by a
-        // statement: nothing is waited for. Asked last, of the few steps that
-        // would wait.
-        if !waits || owners.any_change_of(column, &|c| dialect.needs_table_rebuild(c)) {
-            return Ok(fx);
-        }
-        if !follower {
+        if !follower && drop == *uid {
             fx.requires
                 .push(Requirement::Is(column_key(&add), Incarnation::Final));
-        } else {
+        } else if follower && follows.contains(uid) {
             // An IDENTITY add beside the IDENTITY drop is refused by the
             // engine, and the name of the other is taken until it goes.
             fx.requires.push(Requirement::Absent(column_key(&drop)));

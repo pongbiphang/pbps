@@ -268,7 +268,6 @@ mod tests {
         now(conn.execute("CREATE TABLE t (a)")).expect("table");
         let mut statement = pbps_dialect::Statement::new("DROP TABLE main.t");
         statement.rebuild = Some(pbps_dialect::RebuildCheck {
-            renamed: false,
             table: TableName::new("main", "t"),
             columns: vec!["a".into()],
             layout: Default::default(),

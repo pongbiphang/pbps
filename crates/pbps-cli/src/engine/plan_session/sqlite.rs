@@ -61,22 +61,14 @@ fn refuse_rebuilds(
     let mut dropped_triggers = Vec::new();
     for planned in &changes.changes {
         if let Change::Table(TableChange::RebuildTable {
-            uid,
             name,
             layout,
             max_rows,
             ..
         }) = &planned.change
         {
-            // The planning read is of the table as it stands, under its old
-            // name.
-            let from = frame.base.ids.tables.get(uid).with_context(|| {
-                format!(
-                    "the rebuild of `{}`: the recorded state has no such table",
-                    name.shown()
-                )
-            })?;
-            rebuilds.push((from, name, layout, *max_rows));
+            // Under its one name: a plan that renames it holds no rebuild of it.
+            rebuilds.push((name, layout, *max_rows));
         } else if let Change::Module(ModuleChange::DropModule {
             id: pbps_model::ModuleId::Trigger { name, .. },
             ..
@@ -88,22 +80,19 @@ fn refuse_rebuilds(
     if rebuilds.is_empty() {
         return Ok(());
     }
-    let asked: Vec<_> = rebuilds
-        .iter()
-        .map(|(from, name, ..)| (*from, *name))
-        .collect();
+    let asked: Vec<_> = rebuilds.iter().map(|(name, ..)| *name).collect();
     let mut keys = dialect
         .table_rebuild_refusals(frame.base.schema, frame.declared.schema, &asked)
         .into_iter();
     let snapshot = pbps_sqlite::rebuild::Snapshot::read(c)?.without_triggers(&dropped_triggers);
-    for (from, name, layout, max_rows) in rebuilds {
+    for (name, layout, max_rows) in rebuilds {
         // A table with no answer is not one that nothing stops.
         let key = keys
             .next()
             .context("the foreign keys of a rebuilt table were not judged")?;
         let why = match key {
             Some(why) => Some(why),
-            None => snapshot.refusal_to_plan(c, from, layout, max_rows)?,
+            None => snapshot.refusal_to_plan(c, name, layout, max_rows)?,
         };
         if let Some(why) = why {
             anyhow::bail!(
@@ -453,22 +442,13 @@ impl PlanSession for Sqlite {
     ) -> anyhow::Result<()> {
         defaults::rebuild_hints(self.name(), base, declared)?;
         features::type_rebuilds::read_type_hints(self, conn, base, recorded_ids, hints).await?;
-        // The differ goes by identity: a column replaced under its own name and
-        // definition leaves the two tables equal and is still a drop and an add.
-        // Such a column is one the recorded state has no identity for.
-        let replaced: BTreeSet<&TableName> = resolved_ids
-            .columns
-            .iter()
-            .filter(|(uid, _)| !recorded_ids.columns.contains_key(*uid))
-            .map(|(_, column)| &column.table)
-            .collect();
         let differing: Vec<_> = recorded_ids
             .tables
             .iter()
             .filter_map(|(uid, from)| {
                 let to = resolved_ids.tables.get(uid)?;
                 let (was, is) = (base.tables.get(from)?, declared.tables.get(to)?);
-                (was != is || replaced.contains(to)).then_some((uid, from, to))
+                (was != is).then_some((uid, from, to))
             })
             .collect();
         if differing.is_empty() {
@@ -478,18 +458,9 @@ impl PlanSession for Sqlite {
             .iter()
             .map(|(_, from, to)| (from.name.as_str(), to.name.as_str()))
             .collect();
-        // A table the plan drops takes its statistics with it, and a rename may
-        // then bring a rebuilt table to its name.
-        let dropped: Vec<&str> = recorded_ids
-            .tables
-            .iter()
-            .filter(|(uid, _)| !resolved_ids.tables.contains_key(*uid))
-            .map(|(_, table)| table.name.as_str())
-            .collect();
         // One transaction of its own: the planning one opens after the differ.
         conn.begin(&pbps_sqlite::READ).await?;
-        let read =
-            sqlite_conn(conn).and_then(|c| pbps_sqlite::rebuild::baselines(c, &asked, &dropped));
+        let read = sqlite_conn(conn).and_then(|c| pbps_sqlite::rebuild::baselines(c, &asked));
         let ended = conn.rollback(&pbps_sqlite::READ).await;
         let read = read?;
         ended?;
@@ -1171,7 +1142,6 @@ mod tests {
             changes: vec![
                 PlannedChange::new(pbps_model::Change::Table(TableChange::RebuildTable {
                     rowid: Default::default(),
-                    renamed: false,
                     uid: uid(UidKind::Table, 0),
                     name: name.clone(),
                     before: Box::new(before),

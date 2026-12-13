@@ -520,7 +520,6 @@ mod tests {
     fn sqlite_refuses_a_table_rebuild_staged_and_takes_it_transactional() {
         let rebuilt = change_set([Change::Table(pbps_model::TableChange::RebuildTable {
             rowid: Default::default(),
-            renamed: false,
             uid: "t_000001".parse().expect("a uid"),
             name: pbps_model::TableName::new("main", "t"),
             before: Box::default(),

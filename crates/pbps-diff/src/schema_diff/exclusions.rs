@@ -247,88 +247,6 @@ pub(super) fn column_hazards<'a>(
     stated
 }
 
-/// A rebuild writes kept checks and predicates again from their declared text,
-/// and only the engine knows what a word of it names once the table's columns
-/// have other names. So the text is not read: where the plan renames a column of
-/// the table, or adds one under a name of the rowid, each kept check, and each
-/// kept index that has a predicate or a key that is not a column, is refused
-/// (DEC-2950.40).
-pub(super) fn refuse_texts_a_rebuild_would_rebind(
-    name: &TableName,
-    before: &Table,
-    changes: &[&Change],
-    dialect: &(impl Dialect + ?Sized),
-    errs: &mut Vec<DiffError>,
-) {
-    enum Why<'a> {
-        Renamed(&'a ColumnName, &'a ColumnName),
-        Rowid(&'a ColumnName),
-    }
-    let renamed = changes.iter().find_map(|change| {
-        if let Change::Column(ColumnChange::RenameColumn { from, to, .. }) = change
-            && dialect.fold_ident(from.raw()) != dialect.fold_ident(to.raw())
-        {
-            Some(Why::Renamed(from, to))
-        } else {
-            None
-        }
-    });
-    let added = || {
-        changes.iter().find_map(|change| {
-            if let Change::Column(ColumnChange::AddColumn { name, .. }) = change
-                && dialect.names_the_rowid(name)
-            {
-                Some(Why::Rowid(name))
-            } else {
-                None
-            }
-        })
-    };
-    let Some(why) = renamed.or_else(added) else {
-        return;
-    };
-    let reason = |object: &str| match why {
-        Why::Renamed(from, to) => format!(
-            "column `{}` is renamed to `{}` in the plan that rebuilds its table, and the rebuild \
-             would write the {object} again from its declared text, which may be read \
-             differently once the column has its new name; rename the column in a plan of its \
-             own first, writing the text as the rename leaves it, then make the change that \
-             needs the rebuild (#3540)",
-            from.shown(),
-            to.shown()
-        ),
-        Why::Rowid(column) => format!(
-            "column `{}` is added under a name of the rowid, which only a rebuild can do, and \
-             the rebuild would write the {object} again from its declared text, where a word \
-             that reads the rowid by that name would read the new column instead; give the \
-             column another name, or change the {object}'s text in the same plan (#3540)",
-            column.shown()
-        ),
-    };
-    let released = Released::of(name, changes.iter().copied());
-    for key in before.checks.keys() {
-        if !released.checks.contains(key) {
-            let (table, name, reason) = (name.clone(), key.clone(), reason("check"));
-            errs.push(DiffError::CheckRefused {
-                table,
-                name,
-                reason,
-            });
-        }
-    }
-    for (key, index) in &before.indexes {
-        let text = index.filter.is_some() || index.columns.iter().any(|c| c.key.column().is_none());
-        if text && !released.indexes.contains(key) {
-            let (table, name, reason) = (name.clone(), key.clone(), reason("index"));
-            errs.push(DiffError::IndexRefused {
-                table,
-                name,
-                reason,
-            });
-        }
-    }
-}
-
 /// The objects of one table that a plan's changes drop, by kind: a pure drop and
 /// a replacement's drop half alike. Built once from the table's changes, so each
 /// holder of each dropped column is a lookup and not another search of the list
@@ -447,25 +365,20 @@ pub fn retyped_column(change: &Change) -> Option<&ColumnRef> {
     }
 }
 
-/// The tables whose kept objects the plan has anything to ask of, each with all
-/// of its changes: those of `standing` (declared name to base name) that the
-/// plan drops, retypes or renames a column of, or adds one to under a name of
-/// the rowid. Gathered in one pass over the list, so a plan with none asks no
-/// table and costs one scan.
+/// The tables [`column_hazards`] has anything to ask of, each with all of its
+/// changes: those of `standing` (declared name to base name) that the plan drops
+/// or retypes a column of. Gathered in one pass over the list, so a plan with
+/// neither asks no table and costs one scan.
 pub(super) fn asked_tables<'a>(
     changes: &'a [Change],
     standing: &BTreeMap<TableName, TableName>,
-    dialect: &(impl Dialect + ?Sized),
 ) -> BTreeMap<&'a TableName, Vec<&'a Change>> {
-    let asks = |c: &Change| {
-        use ColumnChange::{AddColumn, DropColumn, RenameColumn};
-        matches!(c, Change::Column(DropColumn { .. } | RenameColumn { .. }))
-            || matches!(c, Change::Column(AddColumn { name, .. }) if dialect.names_the_rowid(name))
-            || retyped_column(c).is_some()
+    let drops_or_retypes = |c: &Change| {
+        matches!(c, Change::Column(ColumnChange::DropColumn { .. })) || retyped_column(c).is_some()
     };
     let asked: BTreeSet<&TableName> = changes
         .iter()
-        .filter(|c| asks(c))
+        .filter(|c| drops_or_retypes(c))
         .filter_map(Change::table)
         .filter(|t| standing.contains_key(*t))
         .collect();

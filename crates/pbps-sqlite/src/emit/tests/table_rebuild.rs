@@ -65,7 +65,6 @@ fn rebuild_of(
         rowid: pbps_model::RowidColumns::between(
             table_rebuild::alias(before),
             table_rebuild::alias(after),
-            |column| before.columns.contains_key(column) && after.columns.contains_key(column),
         ),
         uid: uid(UidKind::Table, table),
         name: tn(table),
@@ -74,7 +73,6 @@ fn rebuild_of(
         layout: Box::new(layout),
         statistics,
         max_rows: pbps_model::DEFAULT_REBUILD_MAX_ROWS,
-        renamed: false,
     }))
 }
 
@@ -296,12 +294,6 @@ fn the_copy_list_names_the_alias_key_or_a_free_rowid_never_both() {
         copy(&plain, vec![set_key(None, Some(key("a")))], &text_key),
         ("rowid, \"a\"".to_owned(), None, true)
     );
-
-    // A key column replaced under its own definition is another key, though the
-    // two tables read the same. Negative: another column replaced moves no key.
-    let swapped = |name, column: Column| vec![drop_column(name), add_column(name, column)];
-    assert!(copy(&text_key, swapped("a", required("text")), &text_key).2);
-    assert!(!copy(&keyed, swapped("a", col("text")), &keyed).2);
 }
 
 /// The declaration says the column is the rowid from now on. Without such a key
@@ -449,7 +441,7 @@ fn a_change_the_rebuild_performs_is_refused_anywhere_but_behind_it() {
         to: "a".into(),
         table_was: None,
     }));
-    let out = emitted(&[rename, renaming(head.clone()), part.clone()]).expect("emits");
+    let out = emitted(&[rename, head.clone(), part.clone()]).expect("emits");
     assert!(out[0].sql.starts_with("ALTER TABLE"), "{}", out[0].sql);
 
     let words = refused(&[head.clone(), part, head]);
@@ -679,65 +671,6 @@ fn block(table: &str) -> Vec<PlannedChange> {
         parts.push(part);
     }
     parts
-}
-
-/// A rebuild's head, saying that the plan renames a column of its table.
-fn renaming(mut head: PlannedChange) -> PlannedChange {
-    let Change::Table(TableChange::RebuildTable { renamed, .. }) = &mut head.change else {
-        panic!("no rebuild");
-    };
-    *renamed = true;
-    head
-}
-
-/// A rebuild's head says whether the plan renames a column of its table, so no
-/// head searches the plan for the rename: each reads back only to the rebuild
-/// before it, and all of them together read the plan once. Negative: a head
-/// that says other than the plan's changes is refused, both ways.
-#[test]
-fn a_head_says_whether_its_table_has_a_renamed_column_and_none_searches_for_it() {
-    use table_rebuild::READ_BACK;
-    let rename = |table: &str| {
-        PlannedChange::new(Change::Column(ColumnChange::RenameColumn {
-            uid: uid(UidKind::Column, table),
-            table: tn(table),
-            from: "was".into(),
-            to: "a".into(),
-            table_was: None,
-        }))
-    };
-    let renamed_block = |table: &str| {
-        let mut block = block(table);
-        block[0] = renaming(block[0].clone());
-        block
-    };
-    let flags = |changes: &[PlannedChange]| -> Vec<bool> {
-        emitted(changes)
-            .expect("emits")
-            .iter()
-            .filter_map(|statement| statement.rebuild.as_ref().map(|check| check.renamed))
-            .collect()
-    };
-
-    const TABLES: [&str; 8] = ["t", "u", "v", "w", "x", "y", "z", "q"];
-    let mut changes: Vec<_> = TABLES.iter().map(|t| rename(t)).collect();
-    changes.extend(TABLES.iter().flat_map(|t| renamed_block(t)));
-    let read = READ_BACK.with(std::cell::Cell::get);
-    assert_eq!(flags(&changes), [true; 8]);
-    // The first rebuild reads the eight renames ahead of it, and each later one
-    // the three parts and the head of the rebuild before it.
-    assert_eq!(READ_BACK.with(std::cell::Cell::get) - read, 8 + 7 * 4);
-
-    let one = [vec![rename("u")], block("t"), renamed_block("u")].concat();
-    assert_eq!(flags(&one), [false, true]);
-    for said_wrong in [
-        [vec![rename("t")], block("t")].concat(),
-        renamed_block("t"),
-        [vec![rename("t")], block("t"), renamed_block("u")].concat(),
-    ] {
-        let words = refused(&said_wrong);
-        assert!(words.contains("renamed as its changes do"), "{words}");
-    }
 }
 
 fn table_of_three() -> Table {
@@ -1845,17 +1778,4 @@ fn a_rebuild_that_misstates_the_rowid_is_not_written() {
         said.contains("does not say which column is the rowid"),
         "{said}"
     );
-}
-
-/// A part's type is taken in the engine's spelling, as the head's are, and a
-/// part of another type is still a difference.
-#[test]
-fn a_part_that_spells_a_type_another_way_is_taken_and_another_type_is_not() {
-    let before = table(&[("a", col("integer"))]);
-    let mut after = before.clone();
-    after.columns.insert("c".into(), col("varchar(10)"));
-    let plan = |spelled: &str| [rebuild(&before, &after), add_column("c", col(spelled))];
-    emitted(&plan("character varying(10)")).expect("one type");
-    let said = refused(&plan("character varying(20)"));
-    assert!(said.contains("do not make the whole difference"), "{said}");
 }

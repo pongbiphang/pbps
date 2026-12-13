@@ -209,19 +209,17 @@ pub fn baseline(
     table: &str,
     runs_as: &str,
 ) -> Result<Option<RebuildBaseline>, DbError> {
-    Ok(baselines(c, &[(table, runs_as)], &[])?.remove(0))
+    Ok(baselines(c, &[(table, runs_as)])?.remove(0))
 }
 
 /// [`baseline`] of several tables from one reading of the catalog, in the order
 /// asked: each is `(table, runs_as)`. What a plan reads for every table it
-/// rebuilds costs one pass over the catalog, not one for each. `dropped` names
-/// the tables the plan drops.
+/// rebuilds costs one pass over the catalog, not one for each.
 pub fn baselines(
     c: &Connection,
     asked: &[(&str, &str)],
-    dropped: &[&str],
 ) -> Result<Vec<Option<RebuildBaseline>>, DbError> {
-    let snapshot = Snapshot::read(c)?.dropping(dropped);
+    let snapshot = Snapshot::read(c)?;
     asked
         .iter()
         .map(|(table, runs_as)| snapshot.baseline(c, table, runs_as))
@@ -254,8 +252,6 @@ pub struct Snapshot {
     /// The names `sqlite_stat1` holds rows under, as written. Read when first
     /// asked: it has no index to ask one name of.
     statistics: OnceCell<HashSet<String>>,
-    /// The tables the plan drops, under their stored names.
-    dropped: HashSet<String>,
 }
 
 impl Snapshot {
@@ -288,18 +284,7 @@ impl Snapshot {
             triggers,
             named: OnceCell::new(),
             statistics: OnceCell::new(),
-            dropped: HashSet::new(),
         })
-    }
-
-    /// Marks the tables the plan drops. `DROP TABLE` takes the statistics rows
-    /// under its table's stored name, and it runs before a rename of the plan
-    /// brings another table to that name (DEC-2950.39).
-    fn dropping(mut self, dropped: &[&str]) -> Self {
-        let stored = dropped.iter().filter_map(|table| self.stored(table));
-        let stored = stored.map(|table| table.name.clone()).collect();
-        self.dropped = stored;
-        self
     }
 
     /// Forgets the triggers the plan drops: each is gone before a rebuild's
@@ -342,7 +327,7 @@ impl Snapshot {
         })?;
         Ok(Some(RebuildBaseline {
             layout,
-            statistics: !self.dropped.contains(runs_as) && self.statistics(c)?.contains(runs_as),
+            statistics: self.statistics(c)?.contains(runs_as),
             age: *age,
         }))
     }
@@ -554,39 +539,8 @@ fn has_statistics(c: &Connection, name: &str) -> Result<bool, DbError> {
     Ok(!rows.is_empty())
 }
 
-/// `layout` with each unnamed constraint under one name, so that only its place
-/// tells it from another.
-fn by_place(layout: &StoredLayout) -> StoredLayout {
-    let any = |name: &ObjectLocalName| {
-        if names::is_synthetic(name.raw()) {
-            ObjectLocalName::new(names::UNNAMED_PREFIX)
-        } else {
-            name.clone()
-        }
-    };
-    StoredLayout {
-        keys: layout
-            .keys
-            .iter()
-            .map(|key| match key.unique() {
-                None => StoredKey::Primary,
-                Some(name) => StoredKey::Unique(any(name)),
-            })
-            .collect(),
-        checks: layout.checks.iter().map(any).collect(),
-        foreign_keys: layout.foreign_keys.iter().map(any).collect(),
-        indexes: layout.indexes.clone(),
-    }
-}
-
 /// Why the order the database holds the table's parts in is not the plan's.
-/// `renamed` is [`RebuildCheck::renamed`].
-fn moved(planned: &StoredLayout, held: &StoredLayout, renamed: bool) -> Option<String> {
-    let (planned, held) = if renamed {
-        (&by_place(planned), &by_place(held))
-    } else {
-        (planned, held)
-    };
+fn moved(planned: &StoredLayout, held: &StoredLayout) -> Option<String> {
     let keys = |keys: &[StoredKey]| {
         let shown: Vec<String> = keys
             .iter()
@@ -620,8 +574,8 @@ fn moved(planned: &StoredLayout, held: &StoredLayout, renamed: bool) -> Option<S
 }
 
 /// Why each table with a foreign key to or from it is not rebuilt yet, from the
-/// two schemas alone: each pair of `asked` is a table of `base` and the same one
-/// of `declared`. Each schema is read once, however many tables are asked.
+/// two schemas alone: each of `asked` is a table of both. Each schema is read
+/// once, however many tables are asked.
 ///
 /// What a key in or out brings (the order of two keys to one parent, the key
 /// that moves with a parent's, a child's checks: DEC-2950.27, DEC-3291.3) is the
@@ -630,13 +584,13 @@ fn moved(planned: &StoredLayout, held: &StoredLayout, renamed: bool) -> Option<S
 pub fn foreign_key_refusals(
     base: &pbps_model::Schema,
     declared: &pbps_model::Schema,
-    asked: &[(&TableName, &TableName)],
+    asked: &[&TableName],
 ) -> Vec<Option<String>> {
     let base = Referencing::of(base);
     let declared = Referencing::of(declared);
     asked
         .iter()
-        .map(|(from, to)| base.refusal(from).or_else(|| declared.refusal(to)))
+        .map(|table| base.refusal(table).or_else(|| declared.refusal(table)))
         .collect()
 }
 
@@ -877,7 +831,7 @@ pub fn precheck(c: &Connection, check: &RebuildCheck) -> Result<(), DbError> {
     let Some((name, held)) = stored_layout(c, table)? else {
         return refuse("the database has no such table".to_owned());
     };
-    if let Some(why) = moved(&check.layout, &held, check.renamed) {
+    if let Some(why) = moved(&check.layout, &held) {
         return refuse(why);
     }
     // Both ways: statistics gained would be lost in silence, and gathering them

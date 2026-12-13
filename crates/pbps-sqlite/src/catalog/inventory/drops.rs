@@ -204,8 +204,6 @@ struct State<'a> {
     views: Vec<(String, Option<String>)>,
     triggers: Vec<(&'a SchemaEntry, &'a str)>,
     dropped_indexes: BTreeSet<(String, String)>,
-    /// The tables whose key this plan changes, and the key columns it rebuilds.
-    rekeyed: BTreeSet<(String, Option<String>)>,
 }
 
 /// Evaluates catalog drop blockers for every table, column and index drop in
@@ -258,27 +256,6 @@ pub fn drop_blockers(
             EntryKind::Table | EntryKind::Index => {}
         }
     }
-    // Only a table rebuild changes a primary key, and `refuse_from` has seen
-    // that this plan holds it. The rebuild writes the key of its `after`, so the
-    // stored one holds back neither a key column of a table whose key changes nor
-    // one that key names, replaced under its name: asked before the walk.
-    let mut rekeyed = BTreeSet::new();
-    for (index, p) in changes.iter().enumerate() {
-        let (table, columns) =
-            if let Change::Constraint(KC::SetPrimaryKey { table, .. }) = &p.change {
-                (table, vec![None])
-            } else if let Change::Table(TableChange::RebuildTable { name, after, .. }) = &p.change {
-                let key = after.primary_key.iter().flat_map(|key| &key.columns);
-                let folded = key.map(|c| Some(ident::fold(c.raw()).into_owned()));
-                (name, folded.collect())
-            } else {
-                continue;
-            };
-        if let Some(t) = stored_main(sources, table, index) {
-            let t = ident::fold(&t).into_owned();
-            rekeyed.extend(columns.into_iter().map(|column| (t.clone(), column)));
-        }
-    }
     let mut state = State {
         inv: inventory,
         sources,
@@ -286,7 +263,6 @@ pub fn drop_blockers(
         views,
         triggers,
         dropped_indexes: BTreeSet::new(),
-        rekeyed,
     };
     let mut reports = Vec::new();
     for (index, p) in changes.iter().enumerate() {
@@ -301,15 +277,6 @@ pub fn drop_blockers(
         state.apply_step(index, &p.change);
     }
     Ok(reports)
-}
-
-/// The name in `main` that the database holds `table` under as the change at
-/// `index` is reached, or `None` where it holds none.
-fn stored_main(sources: &PhysicalSources<'_>, table: &TableName, index: usize) -> Option<String> {
-    match sources.table_source(table, At::Before(index)) {
-        Source::Stored(s) if ident::same(&s.schema, crate::validate::SCHEMA) => Some(s.name),
-        Source::Stored(_) | Source::Created { .. } | Source::Retired | Source::Unavailable => None,
-    }
 }
 
 impl<'a> State<'a> {
@@ -406,7 +373,12 @@ impl<'a> State<'a> {
     }
 
     fn apply_step(&mut self, index: usize, change: &Change) {
-        let stored_main = |t: &TableName| stored_main(self.sources, t, index);
+        let stored_main = |t: &TableName| match self.sources.table_source(t, At::Before(index)) {
+            Source::Stored(s) if ident::same(&s.schema, crate::validate::SCHEMA) => Some(s.name),
+            Source::Stored(_) | Source::Created { .. } | Source::Retired | Source::Unavailable => {
+                None
+            }
+        };
         if let Change::Table(TableChange::DropTable { name, .. }) = change
             && let Some(t) = stored_main(name)
         {
@@ -584,11 +556,7 @@ impl<'a> State<'a> {
     fn check_column(&self, tname: &str, col: &ColumnEntry) -> BTreeSet<String> {
         let (cname, t, c) = (col.name.as_str(), Escaped(tname), Escaped(&col.name));
         let mut blocking = BTreeSet::new();
-        let freed = |column| {
-            let table = ident::fold(tname).into_owned();
-            self.rekeyed.contains(&(table, column))
-        };
-        if col.pk > 0 && !freed(None) && !freed(Some(ident::fold(cname).into_owned())) {
+        if col.pk > 0 {
             blocking.insert(format!(
                 "primary key on table `main.{t}` includes column `{c}`"
             ));

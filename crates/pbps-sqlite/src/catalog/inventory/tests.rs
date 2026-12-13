@@ -2050,7 +2050,6 @@ fn drop_blockers_refuses_rebuild_changes_absent_targets_and_unreadable_or_missin
 fn rebuild_of(table: &str) -> Change {
     Change::Table(TableChange::RebuildTable {
         rowid: Default::default(),
-        renamed: false,
         uid: uid(UidKind::Table, &format!("main.{table}")),
         name: TableName::new("main", table),
         before: Box::default(),
@@ -2176,13 +2175,10 @@ fn a_part_that_needs_a_rebuild_is_not_refused_and_the_same_change_alone_is() {
     assert!(refused.to_string().contains("numbering"), "{refused}");
 }
 
-/// A rebuild writes the table with the key the declaration gives, so the key it
-/// removes holds no column back, whichever of the two changes comes first.
-/// Negative: without a change of the key the column is still held, and so is an
-/// index a foreign key relies on, though the plan replaces it (no plan rebuilds
-/// a table with foreign keys yet).
+/// What the column and index checks still refuse inside a rebuild that also
+/// removes or replaces the thing they name. Nothing plans a rebuild yet.
 #[test]
-fn a_rebuild_frees_the_column_of_a_key_it_removes_and_no_other() {
+fn a_rebuild_does_not_yet_free_its_own_key_column_or_replaced_unique_index() {
     use pbps_model::ConstraintChange;
 
     let mut db = Fresh::file();
@@ -2206,18 +2202,11 @@ fn a_rebuild_frees_the_column_of_a_key_it_removes_and_no_other() {
         to: None,
         nonclustered: false,
     });
-    for changes in [
-        vec![rebuild_of("t"), key.clone(), drop_col("t", "id")],
-        vec![rebuild_of("t"), drop_col("t", "id"), key],
-    ] {
-        let reports = drop_eval(c, &stored, &stored_ids, changes).expect("reports");
-        assert!(reports[0].blocking.is_empty(), "{reports:#?}");
-    }
     let reports = drop_eval(
         c,
         &stored,
         &stored_ids,
-        vec![rebuild_of("t"), drop_col("t", "id")],
+        vec![rebuild_of("t"), key, drop_col("t", "id")],
     )
     .expect("reports");
     assert!(

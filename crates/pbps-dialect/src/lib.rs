@@ -484,11 +484,6 @@ pub struct RebuildCheck {
     /// order has moved would be written in another. Its index names are also
     /// the indexes the plan knows: any other is gone with the table.
     pub layout: pbps_model::StoredLayout,
-    /// The plan renames a column of the table ahead of this, so SQLite's text
-    /// of an unnamed constraint over it no longer says what it did when
-    /// `layout` was read, and nor does the name derived from that text. Each
-    /// unnamed constraint is then compared by its place alone.
-    pub renamed: bool,
     /// The database holds statistics for the table, which the statements then
     /// gather again.
     pub statistics: bool,
@@ -3827,13 +3822,6 @@ pub trait Dialect {
         None
     }
 
-    /// Whether a column under this name takes one of the names the engine gives
-    /// each row's own number, so that text reading the number by it reads the
-    /// column instead. `false`, the default.
-    fn names_the_rowid(&self, _column: &pbps_model::ColumnName) -> bool {
-        false
-    }
-
     /// Whether a rebuild of its table performs `change`, as a part of it that
     /// writes no statement of its own where it stands behind the rebuild. The
     /// differ asks it to put every such change of a rebuilt table there. The
@@ -3853,16 +3841,16 @@ pub trait Dialect {
     }
 
     /// Why each table that needs a rebuild cannot have one yet, judged from the
-    /// two schemas alone: each pair of `asked` is a table of `base` and the same
-    /// one of `declared`. `None`, the default, where nothing stops it. One
-    /// answer for each pair, asked together so that each schema is read once.
+    /// two schemas alone: each of `asked` is a table of both. `None`, the
+    /// default, where nothing stops it. One answer for each table, asked
+    /// together so that each schema is read once.
     /// The plan is refused with the answer instead of planning what the engine
     /// could not carry out.
     fn table_rebuild_refusals(
         &self,
         _base: &pbps_model::Schema,
         _declared: &pbps_model::Schema,
-        asked: &[(&TableName, &TableName)],
+        asked: &[&TableName],
     ) -> Vec<Option<String>> {
         vec![None; asked.len()]
     }

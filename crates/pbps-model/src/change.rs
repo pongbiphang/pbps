@@ -1412,12 +1412,6 @@ pub enum TableChange {
         /// rows is read from here by the risk gate, the plan rules and the
         /// plan's lines, so that none of them judges it from a column's types.
         rowid: RowidColumns,
-        /// The plan renames a column of the table, so SQLite spells anew the
-        /// text of an unnamed constraint over it, and the name derived from
-        /// that text: the run compares those by their place. Said by the
-        /// differ, which holds every change, and the emitter refuses a plan
-        /// whose changes say otherwise. No default, as the fields above.
-        renamed: bool,
     },
 }
 
@@ -1431,8 +1425,7 @@ pub enum TableChange {
 #[serde(deny_unknown_fields)]
 pub struct RowidColumns {
     /// The column that becomes the rowid: each row's rowid is replaced by the
-    /// value it holds. Under the name the rebuild finds it by, after the plan's
-    /// renames.
+    /// value it holds.
     pub taken: Option<ColumnName>,
     /// The column that stops being the rowid: its values are kept, and a new row
     /// is no longer numbered by it. The rows keep their rowids only where no
@@ -1441,16 +1434,14 @@ pub struct RowidColumns {
 }
 
 impl RowidColumns {
-    /// Where the rowid goes from `was` to `is`, of the columns that `stay`.
-    pub fn between(
-        was: Option<&ColumnName>,
-        is: Option<&ColumnName>,
-        stays: impl Fn(&ColumnName) -> bool,
-    ) -> Self {
-        let moved = |column: &&ColumnName| was != is && stays(column);
+    /// Where the rowid goes from `was` to `is`.
+    pub fn between(was: Option<&ColumnName>, is: Option<&ColumnName>) -> Self {
+        if was == is {
+            return Self::default();
+        }
         Self {
-            taken: is.filter(moved).cloned(),
-            given_up: was.filter(moved).cloned(),
+            taken: is.cloned(),
+            given_up: was.cloned(),
         }
     }
 
@@ -5043,7 +5034,6 @@ mod tests {
         let table = TableName::new("main", "t");
         let rebuild = Change::Table(TableChange::RebuildTable {
             rowid: Default::default(),
-            renamed: false,
             uid: "t_aaaaaa".parse().unwrap(),
             name: table.clone(),
             before: Box::default(),

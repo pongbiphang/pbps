@@ -179,7 +179,6 @@ mod tests {
     fn marked() -> Statement {
         let mut statement = Statement::new("SELECT 1");
         statement.rebuild = Some(pbps_dialect::RebuildCheck {
-            renamed: false,
             table: pbps_model::TableName::new("main", "t"),
             columns: Vec::new(),
             layout: Default::default(),

@@ -715,7 +715,6 @@ fn a_table_rebuild_runs_after_the_renames_and_before_a_table_is_dropped() {
     let uid: pbps_model::Uid = "t_000001".parse().unwrap();
     let rebuild = Change::Table(TableChange::RebuildTable {
         rowid: Default::default(),
-        renamed: false,
         uid: uid.clone(),
         name: name.clone(),
         before: Box::default(),
@@ -4550,15 +4549,15 @@ fn only_a_table_whose_column_is_dropped_or_retyped_is_asked_for_its_holders() {
     };
     // Negative: indexes dropped on both tables and no column change ask no table.
     let changes = [index(&one), index(&two)];
-    assert!(asked_tables(&changes, &standing, &MinimalDialect).is_empty());
+    assert!(asked_tables(&changes, &standing).is_empty());
     // A drop asks its table, with that table's changes alone.
     let changes = [index(&one), index(&two), drop(&two)];
-    let asked = asked_tables(&changes, &standing, &MinimalDialect);
+    let asked = asked_tables(&changes, &standing);
     assert_eq!(asked.keys().copied().collect::<Vec<_>>(), [&two]);
     assert_eq!(asked[&two].len(), 2);
     // Negative: a table the standing map does not hold is not asked.
     let other: TableName = "app.other".parse().unwrap();
-    assert!(asked_tables(&[drop(&other)], &standing, &MinimalDialect).is_empty());
+    assert!(asked_tables(&[drop(&other)], &standing).is_empty());
 }
 
 /// What a table's changes release is gathered once, by kind: a drop of an index, a

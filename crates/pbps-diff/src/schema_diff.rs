@@ -105,7 +105,6 @@ use exclusions::diff_exclusions;
 pub use exclusions::holds_key_with_equality;
 pub use exclusions::may_adopt_exclusion;
 use exclusions::refuse_holders_of_dropped_column;
-use exclusions::refuse_texts_a_rebuild_would_rebind;
 pub use exclusions::retyped_column;
 pub use modules::ModuleDelta;
 use modules::diff_modules;
@@ -135,7 +134,6 @@ use partitions::refusals::refuse_partition_changes;
 use partitions::refusals::{refuse_own_parts_of_dropped_columns, refuse_owns_after_copies};
 pub use partitions::rehearsal::{AdditionQuestion, Question, Questions, candidates, questions};
 use partitions::rehearsal::{leave_to_engine, record_additions, say_skipped};
-pub(crate) use rebuild_fold::asked as tables_asking_a_rebuild;
 pub use rebuild_fold::unplanned_rebuilds;
 pub use restoration::restoration_comparison;
 use roles::diff_roles;
@@ -375,6 +373,13 @@ pub(crate) fn rebuilding_by(
     let mut d = diff_partial_rebuilding(
         base, declared, dialect, hints, also, rebinding, purpose, screen, read_back,
     );
+    // Said of a plan and not by `diff_partial`, whose callers compare.
+    d.errors.extend(rebuild_fold::refuse_beside_columns(
+        base,
+        declared,
+        dialect,
+        &d.changes.changes,
+    ));
     // Only an extended input takes the general route, and only then can an
     // annotation edge discharge a refusal that a module-only plan keeps: a
     // module-only plan never builds the contract, which needs the identity of
@@ -762,40 +767,22 @@ pub(crate) fn diff_partial_rebuilding(
     // declared parameters (#1483 review).
     // Every change is in: whichever pass produced a retype or a drop of a held
     // column is seen, not only the table loop's.
-    // Only a table the plan drops, retypes or renames a column of, or adds one
-    // to under a name of the rowid, is read, so a plan with none clones no
-    // definition and asks nothing (DEC-3272.1).
+    // Only a table the plan drops or retypes a column of is read, so a plan with
+    // none clones no definition and asks nothing (DEC-3272.1).
     let mut hazards = Vec::new();
-    for (table, own_changes) in asked_tables(&changes, &standing, dialect) {
+    for (table, own_changes) in asked_tables(&changes, &standing) {
         let Some(base_name) = standing.get(table) else {
             continue;
         };
         let Some(before) = base.schema.tables.get(base_name) else {
             continue;
         };
-        // A rebuild writes what holds a column over the one declared under its
-        // name, so replacing it there drops nothing from under them. Asked of
-        // the changes, not of the rebuild's facts: an offline plan has none, and
-        // has to reach its own refusal of the rebuild. The names are folded once,
-        // since a wide table may drop many.
-        let rebuilt = own_changes.iter().any(|c| dialect.needs_table_rebuild(c));
-        let replacing: BTreeSet<_> = (declared.schema.tables.get(table))
-            .filter(|_| rebuilt)
-            .into_iter()
-            .flat_map(|t| t.columns.keys().map(|c| dialect.fold_ident(c.raw())))
-            .collect();
-        if rebuilt {
-            refuse_texts_a_rebuild_would_rebind(table, before, &own_changes, dialect, &mut errs);
-        }
         hazards.extend(column_hazards(
             table,
             before,
             &renames.apply(before, base_name),
             declared.schema.tables.get(table),
-            own_changes.into_iter().filter(|change| {
-                !matches!(change, Change::Column(ColumnChange::DropColumn { column, .. })
-                    if replacing.contains(&dialect.fold_ident(column.name.raw())))
-            }),
+            own_changes,
             dialect,
             &mut errs,
         ));
@@ -836,15 +823,14 @@ pub(crate) fn diff_partial_rebuilding(
         changes.extend(comments);
     }
     crate::order::drop_parameter_changes_of_rebuilt_indexes(&mut changes, |c| c);
-    errs.extend(rebuild_fold::add_heads(
+    rebuild_fold::add_heads(
         base,
         declared,
         &index.declared,
-        &renames,
         dialect,
         hints,
         &mut changes,
-    ));
+    );
     let mut planned: Vec<PlannedChange> = changes.into_iter().map(PlannedChange::new).collect();
     for p in &mut planned {
         // Attached here, not looked up at emit time: the plan file is the

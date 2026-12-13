@@ -776,9 +776,10 @@ is not read is left out with it.
   change, that an undeclared trigger stands in the way of.
 - **Written by a table rebuild**, planned against a database only (SPEC 9,
   DEC-2950.33): changes SQLite's `ALTER TABLE` cannot express (a column's type or
-  default, a primary key or unique constraint, a column it cannot add, the drop
-  of an unnamed constraint). Refused by name for a table with a foreign key in or
-  out, until the cross-table slice of #2950.
+  default, a primary key or unique constraint, the drop of an unnamed
+  constraint). Refused by name beside a column added, dropped or renamed, or the
+  table renamed (DEC-2950.42), and for a table with a foreign key in or out,
+  until the cross-table slice of #2950.
 - **Named by pull as properties of held tables:** `STRICT`, `WITHOUT ROWID`,
   `AUTOINCREMENT`, column collations, generated columns; constraints or indexes
   with conflict clauses, key collations, key directions on constraints,

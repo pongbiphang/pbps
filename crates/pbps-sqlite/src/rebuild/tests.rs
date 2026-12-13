@@ -16,11 +16,10 @@ use crate::tests::{Fresh, refusal};
 /// [`foreign_key_refusals`] of one table.
 fn foreign_key_refusal(
     base: &pbps_model::Schema,
-    from: &TableName,
     declared: &pbps_model::Schema,
-    to: &TableName,
+    table: &TableName,
 ) -> Option<String> {
-    foreign_key_refusals(base, declared, &[(from, to)]).remove(0)
+    foreign_key_refusals(base, declared, &[table]).remove(0)
 }
 
 /// [`Snapshot::refusal_to_plan`] of a catalog read for this one question.
@@ -404,7 +403,6 @@ fn mark() -> RebuildCheck {
         table: TableName::new("main", "t"),
         columns: vec!["a".into(), "b".into()],
         layout: StoredLayout::default(),
-        renamed: false,
         statistics: false,
         max_rows: pbps_model::DEFAULT_REBUILD_MAX_ROWS,
         key_changes: false,
@@ -447,38 +445,6 @@ const PLAIN: &str = "CREATE TABLE t(a integer, b text)";
 #[test]
 fn a_table_that_holds_nothing_a_rebuild_would_lose_passes() {
     assert_eq!(checked(PLAIN, &mark()), Ok(()));
-}
-
-/// Under a rename of one of its columns an unnamed constraint is known by its
-/// place, since the name derived from its text no longer matches. Negative:
-/// without a rename it is compared by name, and under one a named constraint
-/// that moved, or a count that did, is still refused.
-#[test]
-fn a_rename_leaves_unnamed_constraints_compared_by_their_place() {
-    let check = RebuildCheck {
-        columns: vec!["z".into(), "b".into()],
-        ..planned(
-            "CREATE TABLE t(a integer, b text, UNIQUE (a), CONSTRAINT u UNIQUE (b), CHECK (a > 0))",
-        )
-    };
-    let now =
-        "CREATE TABLE t(z integer, b text, UNIQUE (z), CONSTRAINT u UNIQUE (b), CHECK (z > 0))";
-    lost(now, &check, "its keys, in the order");
-    let renamed = RebuildCheck {
-        renamed: true,
-        ..check
-    };
-    assert_eq!(checked(now, &renamed), Ok(()));
-    lost(
-        "CREATE TABLE t(z integer, b text, CONSTRAINT u UNIQUE (b), UNIQUE (z), CHECK (z > 0))",
-        &renamed,
-        "its keys, in the order",
-    );
-    lost(
-        "CREATE TABLE t(z integer, b text, UNIQUE (z), CONSTRAINT u UNIQUE (b))",
-        &renamed,
-        "its checks, in the order",
-    );
 }
 
 /// With enforcement on, dropping the table deletes the rows that cascade.
@@ -1405,7 +1371,6 @@ fn several_tables_are_read_alike_and_aged_by_when_they_were_made() {
             ("ghost", "ghost"),
             ("MID", "mid"),
         ],
-        &[],
     )
     .expect("reads");
     assert_eq!(all.len(), 4);
@@ -1416,33 +1381,8 @@ fn several_tables_are_read_alike_and_aged_by_when_they_were_made() {
         assert_eq!(&baseline(c, asked, asked).expect("reads"), found, "{asked}");
     }
     // Negative: the statistics are asked under the name the rebuild runs as.
-    let under_new_name = baselines(c, &[("mid", "renamed")], &[]).expect("reads");
+    let under_new_name = baselines(c, &[("mid", "renamed")]).expect("reads");
     assert!(!under_new_name[0].as_ref().expect("there").statistics);
-}
-
-/// `DROP TABLE` takes the statistics rows under the stored name of its table,
-/// so a table the plan drops first leaves none to one that runs under that name.
-/// Negative: the drop of another table takes none, nor does that of a table
-/// stored in another spelling of the name.
-#[test]
-fn statistics_a_planned_drop_takes_are_not_the_rebuilt_tables() {
-    let mut db = database(
-        "CREATE TABLE a(x); CREATE TABLE b(y); CREATE TABLE c(z); \
-         INSERT INTO a VALUES (1); ANALYZE",
-    );
-    // `b` runs as `a`, the name `ANALYZE` wrote rows under.
-    let pinned = |c: &Connection, dropped: &[&str]| {
-        let read = baselines(c, &[("b", "a")], dropped).expect("reads");
-        read[0].as_ref().expect("a table").statistics
-    };
-    assert!(pinned(db.connection(), &[]));
-    assert!(!pinned(db.connection(), &["a"]));
-    assert!(pinned(db.connection(), &["c"]));
-    // A rename leaves the rows under `a`, which the drop of `A` keeps.
-    db.connection()
-        .execute_batch("ALTER TABLE a RENAME TO moved; CREATE TABLE A(v)")
-        .expect("renames");
-    assert!(pinned(db.connection(), &["a"]));
 }
 
 /// One table that is not read fails the whole ask: it is never an absent one.
@@ -1452,8 +1392,7 @@ fn one_table_that_is_not_read_refuses_the_whole_reading() {
         "CREATE TABLE ok(a); \
          CREATE TABLE bad(a, CONSTRAINT c CHECK (a > 0), CONSTRAINT c CHECK (a < 9))",
     );
-    let error =
-        baselines(db.connection(), &[("ok", "ok"), ("bad", "bad")], &[]).expect_err("unread");
+    let error = baselines(db.connection(), &[("ok", "ok"), ("bad", "bad")]).expect_err("unread");
     assert!(error.to_string().contains("cannot be read"), "{error}");
 }
 
@@ -1479,51 +1418,35 @@ fn a_table_with_a_foreign_key_in_or_out_is_refused_and_one_without_is_not() {
          CREATE TABLE s(id integer PRIMARY KEY, up integer REFERENCES s(id)); \
          CREATE TABLE loose(a integer)",
     );
-    let refusal =
-        |from: &str, to: &str| foreign_key_refusal(&keyed, &name(from), &keyed, &name(to));
-    let out = refusal("c", "c").expect("a key out");
+    let refusal = |table: &str| foreign_key_refusal(&keyed, &keyed, &name(table));
+    let out = refusal("c").expect("a key out");
     assert!(out.contains("`to_p`") && out.contains("`main.p`"), "{out}");
-    let into = refusal("p", "p").expect("a key in");
+    let into = refusal("p").expect("a key in");
     assert!(
         into.contains("`main.c`") && into.contains("to it"),
         "{into}"
     );
-    assert!(refusal("s", "s").is_some(), "a key to itself");
-    assert_eq!(refusal("loose", "loose"), None);
-    // The base side is read under the base's name, the declared under its own.
-    let renamed =
-        schema_of("CREATE TABLE q(id integer PRIMARY KEY); CREATE TABLE loose(a integer)");
-    assert!(foreign_key_refusal(&keyed, &name("p"), &renamed, &name("q")).is_some());
-    assert_eq!(
-        foreign_key_refusal(&renamed, &name("q"), &renamed, &name("q")),
-        None
-    );
+    assert!(refusal("s").is_some(), "a key to itself");
+    assert_eq!(refusal("loose"), None);
+    // Either side's keys count: the recorded one's alone, and the declared one's.
+    let unkeyed =
+        schema_of("CREATE TABLE p(id integer PRIMARY KEY); CREATE TABLE loose(a integer)");
+    assert!(foreign_key_refusal(&keyed, &unkeyed, &name("p")).is_some());
+    assert!(foreign_key_refusal(&unkeyed, &keyed, &name("p")).is_some());
+    assert_eq!(foreign_key_refusal(&unkeyed, &unkeyed, &name("p")), None);
     // Case is not a difference to SQLite: a key to `p` names the table `P`.
     assert!(
-        foreign_key_refusal(&keyed, &name("loose"), &keyed, &name("P")).is_some(),
+        refusal("P").is_some(),
         "a key names its table whatever the case"
     );
-    // The same of the owner: `c` has a key out and none in, asked as `C` on
-    // both sides, and `p` is not `c` for being nearly it.
-    let out = refusal("C", "C").expect("a key out, under another case");
+    // The same of the owner: `c` has a key out and none in, asked as `C`, and
+    // `p` is not `c` for being nearly it.
+    let out = refusal("C").expect("a key out, under another case");
     assert!(out.contains("`to_p`") && out.contains("`main.p`"), "{out}");
-    let other_schema = foreign_key_refusal(
-        &keyed,
-        &pbps_model::TableName::new("aux", "c"),
-        &keyed,
-        &pbps_model::TableName::new("aux", "c"),
-    );
+    let other_schema = foreign_key_refusal(&keyed, &keyed, &pbps_model::TableName::new("aux", "c"));
     assert_eq!(other_schema, None, "another schema's `c` is not `main.c`");
-    assert_eq!(
-        refusal("cc", "cc"),
-        None,
-        "a name that differs by more than case"
-    );
-    assert_eq!(
-        refusal("loose", "LOOSE"),
-        None,
-        "a table with none either way"
-    );
+    assert_eq!(refusal("cc"), None, "a name that differs by more than case");
+    assert_eq!(refusal("LOOSE"), None, "a table with none either way");
 }
 
 /// Planning refuses for what the precheck refuses for, in its words; a table

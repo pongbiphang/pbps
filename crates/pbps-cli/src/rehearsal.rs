@@ -777,7 +777,6 @@ mod table_rebuild_tests {
             conn.execute("CREATE TABLE t (a)").await.expect("a table");
             let mut statement = Statement::new("CREATE TABLE u (b)");
             statement.rebuild = Some(pbps_dialect::RebuildCheck {
-                renamed: false,
                 table: pbps_model::TableName::new("main", "t"),
                 columns: vec!["a".into()],
                 layout: Default::default(),
