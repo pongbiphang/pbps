@@ -2229,3 +2229,38 @@ held table brought every index with it.
   `parts_over_columns_name_the_packages_that_provide_what_they_use`. A chain or a
   swap of renames is pinned in
   `a_constraint_name_a_standing_index_holds_is_refused_where_the_engine_refuses_it`.
+
+<a id="dec-3530-1"></a>
+
+**DEC-3530.1. An index in a non-default tablespace is named on its table, as
+the table's own placement is (#3530).**
+
+DEC-2445.1 named a table's `reltablespace` and read no index's. Measured on
+PostgreSQL 16 and 18 before the change, with a plain index, the two behind a
+primary key and a unique constraint, and a partitioned index with its
+partition's clone, all in a tablespace and their tables in the default: `pull`
+said only that the cluster holds a tablespace the model does not, `plan --db`
+reported `No changes.` and `verify` no drift. A plan that dropped and created
+any one of them put it in the default tablespace and applied with no word of
+it. A rebuild the engine does itself, under a column retype, kept the
+placement.
+
+- **One reading and one note.** The table and index queries select the same two
+  columns through one fragment, and `introspect` notes the table and every
+  index on it in one place, so each is refused by the gate DEC-2445.1 uses.
+  Zero is the database's default, said by no clause or by name, and a nonzero
+  placement with no readable name is an error.
+- **Every index on the table**, whether or not the declarations hold it: the
+  one behind a constraint, and a partition's clone, which no declaration writes
+  and which its parent's rebuild moves.
+- **An index left out for an unmanaged package** (DEC-3286.1) is named too.
+  The note is taken at the catalog read, before that cut, as any other fact
+  about such an index is. Refusing only the plans that would move a placement
+  is the design of #3529, not this.
+
+Pinned by `an_index_placement_is_read_as_a_tables_is` and
+`every_index_in_a_tablespace_is_named_on_its_table` (unit), and live on 16 and
+18 by `an_index_moved_to_a_tablespace_is_named_by_pull_plan_and_verify`,
+`a_plan_that_would_rebuild_an_index_in_a_tablespace_is_refused_by_name`,
+`an_index_built_in_a_tablespace_refuses_the_baseline` and
+`an_index_in_the_default_tablespace_stays_silent`.

@@ -668,7 +668,7 @@ major is supported.
   - table inheritance;
   - typed tables (`OF` a composite);
   - TOAST reloptions;
-  - a table in a non-default tablespace (#2445);
+  - a table, or an index on it, in a non-default tablespace (#2445, #3530);
   - a partition key over an expression;
   - sub-partitioned trees;
   - row security on a partitioned table.

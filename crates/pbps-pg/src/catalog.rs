@@ -196,12 +196,23 @@ fn not_one_of_our_tables() -> String {
     format!("(c.relkind <> 'r' OR {})", not_one_of_ours())
 }
 
+/// The two columns [`tablespace`] reads, for the relation aliased `relation`:
+/// a table or an index, which record their placement the same way.
+fn tablespace_columns(relation: &str) -> String {
+    format!(
+        "{relation}.reltablespace::int8 AS tablespace_oid,
+            (SELECT sp.spcname FROM pg_catalog.pg_tablespace sp
+              WHERE sp.oid = {relation}.reltablespace) AS tablespace"
+    )
+}
+
 /// Structurally representable ordinary tables, including row security,
 /// and every member of a supported partition tree.
 fn tables_query() -> String {
     let not_one_of_ours = not_one_of_ours();
     let not_an_extensions = not_an_extensions("c.oid", "pg_class");
     let held_tree = partition_tree_table();
+    let tablespace = tablespace_columns("c");
     format!(
         "SELECT c.oid::int8 AS oid, n.nspname AS schema_name, c.relname AS table_name,
             CASE WHEN c.relkind = 'p'
@@ -227,9 +238,7 @@ fn tables_query() -> String {
             c.relreplident::text AS replica_identity,
             COALESCE((SELECT x.indexrelid::int8 FROM pg_catalog.pg_index x
                        WHERE x.indrelid = c.oid AND x.indisreplident), 0) AS identity_index,
-            c.reltablespace::int8 AS tablespace_oid,
-            (SELECT sp.spcname FROM pg_catalog.pg_tablespace sp
-              WHERE sp.oid = c.reltablespace) AS tablespace,
+            {tablespace},
             c.relpersistence::text AS persistence,
             c.relrowsecurity AS row_security,
             c.relforcerowsecurity AS force_row_security,
@@ -1065,6 +1074,7 @@ fn constraints_query() -> String {
 /// `INCLUDE` payload, which is why it is shorter than `indkey` on an index that
 /// has one.
 fn indexes_query() -> String {
+    let tablespace = tablespace_columns("ic");
     format!(
         "SELECT i.indexrelid::int8 AS oid, i.indrelid::int8 AS table_oid, ic.relname AS name,
             i.indisunique AS is_unique, i.indisprimary AS is_primary,
@@ -1079,6 +1089,7 @@ fn indexes_query() -> String {
               AS attached,
             am.amname AS method,
             COALESCE(ic.reloptions, '{{}}'::text[]) AS reloptions,
+            {tablespace},
             (SELECT COALESCE(pg_catalog.json_agg(
                       CASE WHEN am.amname IN ('gist', 'gin') AND EXISTS (
                              SELECT 1 FROM pg_catalog.pg_depend d
@@ -1845,12 +1856,7 @@ fn decode_batch(batch: &CatalogBatch) -> Result<CatalogRead, DbError> {
             },
             reloptions: strings(row, "reloptions")?,
             toast_reloptions: strings(row, "toast_reloptions")?,
-            tablespace: if number(row, "tablespace_oid")? == 0 {
-                None
-            } else {
-                // A nonzero oid without its name is unreadable, never default.
-                Some(text(row, "tablespace")?)
-            },
+            tablespace: tablespace(row)?,
             unlogged: text(row, "persistence")? == "u",
             // Present on every row, `null` on all but a partitioned parent:
             // a row without the field is a malformed read, not an ordinary
@@ -2064,6 +2070,7 @@ fn decode_batch(batch: &CatalogBatch) -> Result<CatalogRead, DbError> {
             key_class_extensions: strings(row, "key_class_extensions")?,
             attached: flag(row, "attached")?,
             reloptions: strings(row, "reloptions")?,
+            tablespace: tablespace(row)?,
         });
     }
     for row in batch.get("modules").ok_or_else(|| missing("modules"))? {
@@ -3188,6 +3195,16 @@ impl CatalogFields for serde_json::Value {
     }
     fn boolean(&self, column: &str) -> Result<Option<bool>, DbError> {
         json_field(self, column, serde_json::Value::as_bool)
+    }
+}
+
+/// A relation's placement: `reltablespace` zero is the database's default and no
+/// placement. A nonzero oid without its name is unreadable, never default.
+fn tablespace(row: &impl CatalogFields) -> Result<Option<String>, DbError> {
+    if number(row, "tablespace_oid")? == 0 {
+        Ok(None)
+    } else {
+        text(row, "tablespace").map(Some)
     }
 }
 
@@ -6244,6 +6261,44 @@ mod tests {
                 .as_deref(),
             Some("custom_space")
         );
+    }
+
+    #[test]
+    fn an_index_placement_is_read_as_a_tables_is() {
+        let mut row = serde_json::json!({
+            "oid": 2, "table_oid": 1, "name": "i", "is_unique": false, "is_primary": false,
+            "is_exclusion": false, "is_valid": true, "nulls_not_distinct": false,
+            "key_count": 1, "keys": "1", "options": "0", "filter": null,
+            "has_expressions": false, "method": "btree", "key_classes": [""],
+            "key_texts": [""], "key_collations": [""], "key_options": [""],
+            "key_class_extensions": [""], "attached": false, "reloptions": [],
+            "tablespace_oid": 0, "tablespace": null,
+        });
+        let mut batch = empty_catalog_batch();
+        batch.insert("indexes".into(), vec![row.clone()]);
+        assert!(
+            decode_batch(&batch).unwrap().0.indexes[0]
+                .tablespace
+                .is_none()
+        );
+        row["tablespace_oid"] = 42.into();
+        for name in [serde_json::Value::Null, serde_json::json!(42)] {
+            row["tablespace"] = name;
+            batch.insert("indexes".into(), vec![row.clone()]);
+            assert!(decode_batch(&batch).is_err());
+        }
+        row["tablespace"] = "custom_space".into();
+        batch.insert("indexes".into(), vec![row.clone()]);
+        assert_eq!(
+            decode_batch(&batch).unwrap().0.indexes[0]
+                .tablespace
+                .as_deref(),
+            Some("custom_space")
+        );
+        // A row that does not say is not one in the default tablespace.
+        row.as_object_mut().unwrap().remove("tablespace_oid");
+        batch.insert("indexes".into(), vec![row]);
+        assert!(decode_batch(&batch).is_err());
     }
 
     #[test]
