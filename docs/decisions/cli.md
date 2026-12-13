@@ -566,8 +566,9 @@ how to add an entry here.
     the five columns is refused by name, a row with no `state_version` is
     carried as unreadable without asking for its `state_json`, and the chunked
     fallback, the shape probe and `Unreadable::Denied` are gone. The
-    steady-state rule still holds, now for every row: `state list`'s timeline
-    never reads `state_json`.
+    steady-state rule still holds on SQL Server and PostgreSQL, now for every
+    row: `state list`'s timeline never reads `state_json`. SQLite reads it for
+    a row with no `state_version` alone (DEC-2950.12).
 
 <a id="decision-465"></a>
 
