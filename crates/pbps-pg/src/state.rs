@@ -42,7 +42,6 @@ use pbps_db::ledger::flow::{
 };
 use pbps_db::ledger::{
     LOCK_TABLE_NAME, LedgerEntry, LedgerError, LockInfo, STATE_TABLE_NAME, TimelineEntry,
-    unreadable_ledger,
 };
 use pbps_db::{Conn, DbError, Row};
 use pbps_model::StateSnapshot;
@@ -304,20 +303,18 @@ const INSERT_LOCK: &str =
 
 const DELETE_LOCK: &str = "DELETE FROM ONLY public.__pbps_lock WHERE id = 1";
 
-/// The cheapest statement that resolves the ledger, its projected columns and
-/// the permission to read them without returning a row. See [`is_initialized`]
-/// for why it is a statement at all. It names the projected columns so that a
-/// table without them is refused here, `42703`, with no probe of its own
-/// (DEC-3406.3).
-const PROBE_STATE: &str = "SELECT state_version, tables_count, modules_count, staged_completed, staged_total \
-     FROM ONLY public.__pbps_state LIMIT 0";
+/// The cheapest statement that resolves the ledger and checks the permission to
+/// read it without returning a row. See [`is_initialized`] for why it is a
+/// statement at all.
+const PROBE_STATE: &str = "SELECT 1 AS present FROM ONLY public.__pbps_state LIMIT 0";
 
-/// What [`PROBE_STATE`] asked before it named the columns: is the table there,
-/// and may this role read any of it. Sent only after `42501` to
-/// [`PROBE_STATE`], for a role granted some columns and not the projected ones
-/// (**measured on 18.6**: `GRANT SELECT (id, applied_at, state_json)` answers
-/// this statement and `42501` to that one).
-const PROBE_PRESENCE: &str = "SELECT 1 AS present FROM ONLY public.__pbps_state LIMIT 0";
+/// Names the projected columns and nothing else of the table, returning no
+/// row. The shared flow asks it only after the timeline's read failed on a
+/// missing column, to say whether those are the columns that are missing
+/// (DEC-3406.3).
+const PROBE_PROJECTED: &str = "\
+SELECT state_version, tables_count, modules_count, staged_completed, staged_total \
+FROM ONLY public.__pbps_state LIMIT 0";
 
 /// Whether both tables are already there, asked of the catalog.
 ///
@@ -364,7 +361,7 @@ fn ledger_is_there() -> String {
 static LEDGER: LazyLock<LedgerSpec> = LazyLock::new(|| LedgerSpec {
     dialect: crate::types::DIALECT,
     probe_state: PROBE_STATE.into(),
-    probe_presence: PROBE_PRESENCE.into(),
+    probe_projected: PROBE_PROJECTED.into(),
     select_latest: select_latest().into(),
     select_by_id: select_by_id().into(),
     select_history: select_history().into(),
@@ -387,7 +384,6 @@ static LEDGER: LazyLock<LedgerSpec> = LazyLock::new(|| LedgerSpec {
     held_lock: HeldLock::ChangesNoRow,
     missing_table: UNDEFINED_TABLE,
     missing_column: UNDEFINED_COLUMN,
-    select_denied: INSUFFICIENT_PRIVILEGE,
     state_table: STATE_TABLE,
     savepoint: Some(Savepoint {
         take: SAVEPOINT,
@@ -494,8 +490,7 @@ pub async fn ensure_tables(conn: &mut Conn) -> Result<(), DbError> {
     // Ordinary tables of the right names are not yet the ledger pbps made: an
     // untrusted role with CREATE on the schema could have made them first and
     // attached code the deployment account would run on its next write
-    // (issue #313). Refused before any caller's INSERT or DELETE, and so is
-    // an earlier build's ledger (DEC-3406.3).
+    // (issue #313). Refused before any caller's INSERT or DELETE.
     refuse_an_untrusted_ledger(conn).await
 }
 
@@ -603,32 +598,13 @@ async fn confirm_ledger_relations(conn: &mut Conn) -> Result<(), DbError> {
 /// refused `CREATE TRIGGER` with `permission denied for schema public`, so it
 /// cannot change the ledger and is no reason to refuse it.
 ///
-/// A state table that is the recipe without some of the projected columns, and
-/// has no other difference, is not reported: there is nothing in it to repair
-/// by hand, and every command that reads or writes it refuses it as a ledger
-/// this build cannot read (DEC-3406.3).
+/// A state table without some of the projected columns differs like any
+/// other: each missing column is one line, and nothing adds it (DEC-3406.3).
 ///
 /// Read-only and world-readable catalogs only, so `doctor` can ask it of the
 /// least-privileged account SPEC §8.1 describes. A ledger that is not there
 /// yet has no problems: absent is [`ensure_tables`]' business.
 pub async fn ledger_problems(conn: &mut Conn) -> Result<Vec<String>, DbError> {
-    Ok(match ledger_fit(conn).await? {
-        LedgerFit::Unprojected => Vec::new(),
-        LedgerFit::Differences(problems) => problems,
-    })
-}
-
-/// How the two ledger tables compare with the recipe.
-pub(crate) enum LedgerFit {
-    /// The state table is the recipe without one or more of the projected
-    /// columns and nothing else differs: a ledger this build cannot read
-    /// (DEC-3406.3).
-    Unprojected,
-    /// Every other difference; empty for a ledger this build writes to.
-    Differences(Vec<String>),
-}
-
-async fn ledger_fit(conn: &mut Conn) -> Result<LedgerFit, DbError> {
     // Under the catalog reader's canonical settings, not the session's: the
     // facts are deparsed text, and a setting the deployment role carries —
     // measured, `quote_all_identifiers = on` renders `PRIMARY KEY ("id")` —
@@ -641,13 +617,16 @@ async fn ledger_fit(conn: &mut Conn) -> Result<LedgerFit, DbError> {
         Some(row) => text(row, "me")?,
         None => return Err(DbError::BadRow("current_user returned no row".into())),
     };
-    ledger_fit_from_facts(&rows, &me)
+    ledger_problems_from_facts(&rows, &me)
 }
 
 /// Compare the same complete recipe for ordinary writes and resolver reads.
 /// Callers own the snapshot and canonical rendering scope; this comparison
 /// performs no transaction, migration, grant or other database operation.
-pub(crate) fn ledger_fit_from_facts(rows: &[Row], account: &str) -> Result<LedgerFit, DbError> {
+pub(crate) fn ledger_problems_from_facts(
+    rows: &[Row],
+    account: &str,
+) -> Result<Vec<String>, DbError> {
     let me = quoted_ident(account);
     let mut state = std::collections::BTreeSet::new();
     let mut lock = std::collections::BTreeSet::new();
@@ -690,24 +669,14 @@ pub(crate) fn ledger_fit_from_facts(rows: &[Row], account: &str) -> Result<Ledge
             table.insert(fact);
         }
     }
-    let mut unprojected = false;
     if !state.is_empty() {
-        let full: std::collections::BTreeSet<String> =
+        let recipe: std::collections::BTreeSet<String> =
             STATE_RECIPE.iter().map(|f| (*f).to_owned()).collect();
-        let rest: std::collections::BTreeSet<String> = STATE_RECIPE
-            .iter()
-            .filter(|f| {
-                !PROJECTED_COLUMNS
-                    .iter()
-                    .any(|c| f.starts_with(&format!("column {c} ")))
-            })
-            .map(|f| (*f).to_owned())
-            .collect();
-        if state != full {
-            unprojected = state.is_subset(&full) && rest.is_subset(&state);
-            if !unprojected {
-                problems.extend(differences(STATE_TABLE_NAME, &state, &full));
-            }
+        // The whole recipe, the projected columns included: a table without
+        // one of them is a table of another shape, and its missing columns
+        // are differences like any other (DEC-3406.3).
+        if state != recipe {
+            problems.extend(differences(STATE_TABLE_NAME, &state, &recipe));
         }
     }
     if !lock.is_empty() {
@@ -717,11 +686,7 @@ pub(crate) fn ledger_fit_from_facts(rows: &[Row], account: &str) -> Result<Ledge
             problems.extend(differences(LOCK_TABLE_NAME, &lock, &recipe));
         }
     }
-    Ok(if unprojected && problems.is_empty() {
-        LedgerFit::Unprojected
-    } else {
-        LedgerFit::Differences(problems)
-    })
+    Ok(problems)
 }
 
 /// One line per fact the table holds that the recipe does not, and per recipe
@@ -741,19 +706,17 @@ fn differences(
 }
 
 /// Refuses, with [`untrusted_ledger_message`], when [`ledger_problems`] finds
-/// anything, and an earlier build's ledger as one this build cannot read: the
-/// one gate in front of every statement that writes to the
+/// anything: the one gate in front of every statement that writes to the
 /// ledger. [`ensure_tables`] asks it for `record` and `lock`; [`prune`] and
 /// [`unlock`] ask it before their DELETE (#396), because a DELETE fires a
 /// trigger and follows a view exactly as an INSERT does, and a stale lock is
 /// cleared under the same account that would run whatever is attached.
 async fn refuse_an_untrusted_ledger(conn: &mut Conn) -> Result<(), DbError> {
-    match ledger_fit(conn).await? {
-        LedgerFit::Unprojected => Err(DbError::Refused(unreadable_ledger(STATE_TABLE))),
-        LedgerFit::Differences(problems) if problems.is_empty() => Ok(()),
-        LedgerFit::Differences(problems) => {
-            Err(DbError::Refused(untrusted_ledger_message(&problems)))
-        }
+    let problems = ledger_problems(conn).await?;
+    if problems.is_empty() {
+        Ok(())
+    } else {
+        Err(DbError::Refused(untrusted_ledger_message(&problems)))
     }
 }
 
@@ -772,22 +735,13 @@ pub fn untrusted_ledger_message(problems: &[String]) -> String {
          The ledger tables are not the ones pbps creates, so this account will not write to \
          them: a trigger, rule, policy or expression on them would run with its privileges, \
          and a table of another shape does not keep what the ledger promises. \
-         If they were made by pbps and changed by hand, restore them; otherwise drop them and \
-         let pbps create its own, and keep CREATE on schema {LEDGER_SCHEMA} away from \
-         untrusted roles.",
+         If this build of pbps made them and they were changed by hand, restore them. \
+         Otherwise, whether another build of pbps made them or someone else did, save any \
+         rows you still need, drop them and let pbps create its own, and keep CREATE on \
+         schema {LEDGER_SCHEMA} away from untrusted roles.",
         problems.join(";\n")
     )
 }
-
-/// The columns of `__pbps_state` that project the recorded state for the
-/// timeline (DECISIONS 435).
-const PROJECTED_COLUMNS: [&str; 5] = [
-    "state_version",
-    "tables_count",
-    "modules_count",
-    "staged_completed",
-    "staged_total",
-];
 
 /// [`CREATE_STATE`]'s catalog projection, as [`ledger_facts`] spells it.
 /// Measured on 18.6 and 16.15: identical on both, apart from the `NOT NULL`
@@ -1289,11 +1243,6 @@ const UNDEFINED_TABLE: &str = "42P01";
 /// `undefined_column`: the relation is there and has no such column.
 const UNDEFINED_COLUMN: &str = "42703";
 
-/// `insufficient_privilege`, as [`PROBE_STATE`] meets it: the columns
-/// resolved, or the answer would have been [`UNDEFINED_COLUMN`], and this role
-/// may not read all of them, or any. [`PROBE_PRESENCE`] tells which.
-const INSUFFICIENT_PRIVILEGE: &str = "42501";
-
 /// `duplicate_table` and `unique_violation`: what a concurrent creator leaves
 /// behind. See [`ensure_tables`].
 const DUPLICATE_TABLE: &str = "42P07";
@@ -1378,7 +1327,7 @@ mod tests {
     #[test]
     fn the_spec_carries_this_engines_statements_and_binds_every_value() {
         assert_eq!(LEDGER.probe_state, PROBE_STATE);
-        assert_eq!(LEDGER.probe_presence, PROBE_PRESENCE);
+        assert_eq!(LEDGER.probe_projected, PROBE_PROJECTED);
         assert_eq!(LEDGER.select_latest, select_latest());
         assert_eq!(LEDGER.select_history, select_history());
         assert_eq!(LEDGER.select_lock, select_lock());
@@ -1391,7 +1340,6 @@ mod tests {
         assert_eq!(LEDGER.delete_lock, DELETE_LOCK);
         assert_eq!(LEDGER.missing_table, "42P01");
         assert_eq!(LEDGER.missing_column, "42703");
-        assert_eq!(LEDGER.select_denied, "42501");
         assert_eq!(LEDGER.state_table, STATE_TABLE);
         assert_eq!(LEDGER.row_limit, RowLimit::I64);
         assert_eq!(LEDGER.operator_clip, (ClipUnit::Characters, 128));
@@ -1402,7 +1350,7 @@ mod tests {
         }
 
         assert_eq!(slots(&LEDGER.probe_state), 0);
-        assert_eq!(slots(&LEDGER.probe_presence), 0);
+        assert_eq!(slots(&LEDGER.probe_projected), 0);
         assert_eq!(slots(&LEDGER.select_latest), 0);
         assert_eq!(slots(&LEDGER.select_lock), 0);
         assert_eq!(slots(&LEDGER.select_by_id), 1);
@@ -1506,17 +1454,25 @@ mod tests {
         assert!(cut.chars().all(|c| c == '😀'));
     }
 
-    /// A table without a projected column is refused by the probe itself, so
-    /// the probe has to name every one of them (DEC-3406.3).
+    /// The presence question names no projected column: a role granted only
+    /// the snapshot's columns has a ledger, and a table without the projected
+    /// ones is refused by the statements that need them and by the recipe
+    /// check, each column a recipe fact of its own (DEC-3406.3).
     #[test]
-    fn the_probe_names_every_projected_column() {
-        for column in PROJECTED_COLUMNS {
-            assert!(PROBE_STATE.contains(column), "{column}: {PROBE_STATE}");
+    fn the_probe_names_no_projected_column_and_the_recipe_holds_each() {
+        for column in [
+            "state_version",
+            "tables_count",
+            "modules_count",
+            "staged_completed",
+            "staged_total",
+        ] {
+            assert!(!PROBE_STATE.contains(column), "{column}: {PROBE_STATE}");
             assert!(CREATE_STATE.contains(column), "{column}: {CREATE_STATE}");
-            // The fallback is for a role that may not read them.
+            assert!(select_timeline().contains(column), "{column}");
             assert!(
-                !PROBE_PRESENCE.contains(column),
-                "{column}: {PROBE_PRESENCE}"
+                STATE_RECIPE.contains(&format!("column {column} integer").as_str()),
+                "{column}"
             );
         }
     }

@@ -36,9 +36,9 @@ pub(super) async fn read(
         .try_get::<&str>("me")
         .map_err(|_| Failure::Incomplete)?
         .ok_or(Failure::Incomplete)?;
-    let fit =
-        crate::state::ledger_fit_from_facts(&facts, account).map_err(|_| Failure::Incomplete)?;
-    if !matches!(fit, crate::state::LedgerFit::Differences(problems) if problems.is_empty()) {
+    let problems = crate::state::ledger_problems_from_facts(&facts, account)
+        .map_err(|_| Failure::Incomplete)?;
+    if !problems.is_empty() {
         // Recipe differences may contain private defaults or role names.
         // The capture boundary reports the failed qualification, never SQL.
         return Err(Failure::Coverage(super::Uncovered::class(

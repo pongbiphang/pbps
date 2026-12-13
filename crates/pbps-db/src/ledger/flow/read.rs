@@ -12,7 +12,7 @@ use super::{
 };
 use crate::ledger::{
     LedgerEntry, LedgerError, LockInfo, StateRevision, StoredEntry, TimelineEntry,
-    unreadable_ledger,
+    state_lacks_projected_columns,
 };
 use crate::{Conn, DbError, Param, Row};
 
@@ -45,35 +45,21 @@ async fn rows_unless_missing(
     }
 }
 
-/// Whether this database has a ledger at all. A ledger whose state table lacks
-/// the projected columns is neither answer: it is refused by name
-/// (DEC-3406.3).
+/// Whether this database has a ledger at all.
 ///
 /// Every read of an entry has to ask first: querying a table that does not
 /// exist fails with the engine's "no such table", which tells the user nothing
 /// about what to do. The answer they need is "run baseline or bootstrap", and
 /// only this distinction can produce it. Each engine's own `is_initialized`
 /// records why the question is a statement and not a catalog lookup there.
+///
+/// It asks nothing about the table's columns. Which columns a read needs is
+/// that read's own question, answered where its statement is sent
+/// (DEC-3406.3).
 pub async fn is_initialized(conn: &mut Conn, spec: &LedgerSpec) -> Result<bool, DbError> {
-    match rows_unless_missing(conn, spec, &spec.probe_state).await {
-        Err(e) if spec.is_missing_column(&e) => {
-            Err(DbError::Refused(unreadable_ledger(spec.state_table)))
-        }
-        // Both engines resolve a statement's names before they check a
-        // permission (measured: a table without the columns answers "no such
-        // column" even to a role that holds nothing on it). So the columns
-        // are there, and this session may not read all of them. Which columns
-        // a read needs is that read's own question: `entry` reads three, none
-        // of them projected. What is asked here is only whether there is a
-        // ledger this session can read at all, as it was before the probe
-        // named the columns. One more statement, on this path alone.
-        Err(e) if spec.is_select_denied(&e) => {
-            Ok(rows_unless_missing(conn, spec, &spec.probe_presence)
-                .await?
-                .is_some())
-        }
-        rows => Ok(rows?.is_some()),
-    }
+    Ok(rows_unless_missing(conn, spec, &spec.probe_state)
+        .await?
+        .is_some())
 }
 
 pub(super) async fn require_initialized(
@@ -198,9 +184,15 @@ pub async fn timeline(
     limit: u32,
 ) -> Result<Vec<TimelineEntry>, LedgerError> {
     require_initialized(conn, spec).await?;
-    let rows = conn
+    // The one read that names the projected columns, and so the one read
+    // that refuses a state table without them (DEC-3406.3).
+    let rows = match conn
         .query_with(&spec.select_timeline, &[spec.row_limit.param(limit)])
-        .await?;
+        .await
+    {
+        Ok(rows) => rows,
+        Err(e) => return Err(without_projected_columns(conn, spec, e).await.into()),
+    };
     rows.iter()
         .map(|row| {
             let r = projected_row(row)?;
@@ -216,6 +208,35 @@ pub async fn timeline(
             })
         })
         .collect()
+}
+
+/// What the failure of a statement that names the projected columns is
+/// reported as.
+///
+/// A state table without them is there, so "no ledger" would be false, and
+/// the engine's "no such column" names neither the ledger nor what was done
+/// to it: that failure becomes one sentence that names the table. Only that
+/// failure. The engine's code is the same for every column, so the projected
+/// ones are asked for by themselves before the sentence says they are what is
+/// missing; a table that lost another column, and every other failure, stays
+/// the failure it is (DEC-3406.3).
+///
+/// Asked after the failure and never before the statement: the ordinary path
+/// sends nothing for it.
+pub(super) async fn without_projected_columns(
+    conn: &mut Conn,
+    spec: &LedgerSpec,
+    e: DbError,
+) -> DbError {
+    if !spec.is_missing_column(&e) {
+        return e;
+    }
+    match conn.query(&spec.probe_projected).await {
+        Err(probe) if spec.is_missing_column(&probe) => {
+            DbError::Refused(state_lacks_projected_columns(spec.state_table))
+        }
+        _ => e,
+    }
 }
 
 /// Who holds the deployment lock, if anyone.

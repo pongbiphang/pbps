@@ -377,23 +377,27 @@ pub fn holder_application_name(locked_by: &str) -> Option<String> {
     serde_json::from_str::<String>(quoted).ok()
 }
 
-/// What every command says about a state table that lacks the projected
-/// columns (DEC-3406.3): a table this build cannot read, which is neither an
-/// absent ledger nor an empty one. `table` is the engine's own qualified name.
+/// The columns of the state table that project each recorded state for the
+/// timeline (DECISIONS 435), as a message lists them.
+pub const PROJECTED_COLUMNS: &str =
+    "state_version, tables_count, modules_count, staged_completed, staged_total";
+
+/// What a statement that names the projected columns says about a state
+/// table without them (DEC-3406.3). `table` is the engine's own qualified
+/// name.
 ///
-/// The remedy is to drop the table and not to rename it: the constraint and
-/// index names stay with a renamed table and would refuse the new one.
-/// It says where the target goes because `baseline` refuses a call without
-/// one, and names the selector only: a connection string is never printed.
+/// It says what was observed and no more. Who made the table is not known
+/// from a missing column, so the sentence does not say, and it tells nobody
+/// to drop anything: `doctor` reports the ledger's differences, with the
+/// remedy for each case.
 #[must_use]
-pub fn unreadable_ledger(table: &str) -> String {
+pub fn state_lacks_projected_columns(table: &str) -> String {
     format!(
-        "{table} is a ledger this build cannot read: it lacks columns this build records \
-         (state_version, tables_count, modules_count, staged_completed, staged_total). \
-         It was left as it was found.\n\
-         If its history matters, save its rows first. Then drop the table and record the \
-         database again with `pbps baseline --reason ...`, \
-         on the target this command was given (`--env` or `--db`)."
+        "this build cannot read {table} as its ledger: the table lacks at least one of the \
+         columns this build keeps beside each snapshot ({PROJECTED_COLUMNS}). It was left \
+         as it was found.\n\
+         `pbps doctor` on the same target (`--env` or `--db`) reports how the ledger tables \
+         differ from the ones pbps creates."
     )
 }
 
@@ -462,19 +466,32 @@ mod tests {
         }
     }
 
-    /// The remedy has to be a command the operator can run: `baseline` refuses
-    /// a call with neither `--env` nor `--db`, so the text says the target goes
-    /// with it, by selector and never by a connection string.
+    /// The sentence says what was observed: the table, the columns asked for,
+    /// that nothing was changed, and where the differences are listed. It
+    /// claims nothing about who made the table and tells nobody to drop it:
+    /// a missing column is no evidence of either.
     #[test]
-    fn the_unreadable_ledger_remedy_says_where_the_target_goes() {
-        let said = unreadable_ledger("public.__pbps_state");
+    fn the_missing_columns_sentence_names_the_table_and_no_origin() {
+        let said = state_lacks_projected_columns("public.__pbps_state");
         assert!(
-            said.starts_with("public.__pbps_state is a ledger this build cannot read"),
+            said.starts_with("this build cannot read public.__pbps_state as its ledger"),
             "{said}"
         );
-        assert!(said.contains("`pbps baseline --reason ...`"), "{said}");
+        for column in [
+            "state_version",
+            "tables_count",
+            "modules_count",
+            "staged_completed",
+            "staged_total",
+        ] {
+            assert!(said.contains(column), "{column}: {said}");
+        }
+        assert!(said.contains("It was left as it was found."), "{said}");
+        assert!(said.contains("`pbps doctor`"), "{said}");
         assert!(said.contains("(`--env` or `--db`)"), "{said}");
-        assert!(!said.contains("://"), "{said}");
+        for claim in ["drop", "baseline", "earlier", "older", "://"] {
+            assert!(!said.contains(claim), "{claim}: {said}");
+        }
     }
 
     /// #1188: the row names the process, not only the person, and the

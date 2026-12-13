@@ -17,7 +17,10 @@
 use std::borrow::Cow;
 
 use pbps_db::ledger::flow::{self, ClipUnit, HeldLock, LedgerSpec, LedgerSteps, RowLimit};
-use pbps_db::ledger::{LedgerEntry, LedgerError, LockInfo, TimelineEntry};
+use pbps_db::ledger::{
+    LedgerEntry, LedgerError, LockInfo, PROJECTED_COLUMNS, TimelineEntry,
+    state_lacks_projected_columns,
+};
 use pbps_db::{Conn, DbError};
 use pbps_model::StateSnapshot;
 
@@ -299,61 +302,117 @@ END CATCH;"
     )
 }
 
-/// Creates the ledger and lock tables if they are not there yet, and refuses a
-/// state table without the projected columns.
+/// Creates the ledger and lock tables if they are not there yet.
 ///
 /// The creates run under [`serialized`], so two pipelines reaching an empty
 /// database at once both succeed (#898).
+///
+/// It asks nothing about a state table that is already there: `IF OBJECT_ID`
+/// skips it whatever its columns. [`lock`] asks, before any work, and
+/// [`record`]'s own insert names the columns (DEC-3406.3).
 pub async fn ensure_tables(conn: &mut Conn) -> Result<(), DbError> {
     refuse_misspelt_ledger(conn).await?;
     conn.execute(&serialized(&format!("{CREATE_STATE}\n{CREATE_LOCK}")))
-        .await?;
-    // `IF OBJECT_ID` skips an earlier build's state table. Asked here so that
-    // `lock` refuses it before an apply runs a statement, and not only
-    // `record` after them all (DEC-3406.3).
-    created_state_is_there(flow::is_initialized(conn, &LEDGER).await?)
+        .await
 }
 
-/// What [`ensure_tables`] makes of its own probe. The table was created, or
-/// found, one statement earlier; a probe that says it is absent now means
-/// another session dropped it in between. That is not a ledger to go on with:
-/// `lock` would take the lock table's row and report an apply as protected
-/// whose record has nowhere to go.
-fn created_state_is_there(present: bool) -> Result<(), DbError> {
-    if present {
-        return Ok(());
-    }
-    Err(DbError::Refused(format!(
-        "{STATE_TABLE} was there a moment ago and is gone: another session dropped it while \
-         this command was preparing the ledger. Nothing was recorded. Find what drops the \
-         ledger before running the command again."
-    )))
+/// What the state table is to a statement that names the projected columns.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+enum StateShape {
+    /// The table is there with the columns.
+    Fits,
+    /// The table is there and at least one of the columns is not.
+    LacksProjected,
+    /// There is no state table.
+    Absent,
 }
 
-/// The cheapest statement that resolves the ledger, its projected columns and
-/// the permission to read them without returning a row. See [`is_initialized`]
-/// for why it is a statement at all. It names the projected columns so that a
-/// table without them is refused here, Msg 207, with no probe of its own
-/// (DEC-3406.3).
+/// Names the projected columns and returns no row: [`state_shape`]'s one
+/// statement.
+const PROBE_PROJECTED: &str = "\
+SELECT TOP (0) state_version, tables_count, modules_count, staged_completed, staged_total
+  FROM dbo.__pbps_state;";
+
+/// Asks [`PROBE_PROJECTED`] what the state table is to this build's writes
+/// and its timeline (DEC-3406.3).
 ///
-/// Columns, not a bare `1`: **measured** against the pinned server, once any
+/// A statement and not the catalog, for the reason [`is_initialized`] gives:
+/// `COL_LENGTH` and `sys.columns` answer nothing for a table this login may
+/// not see, which would read as columns that are missing.
+///
+/// A denial counts as "fits". **Measured** against the pinned server, a
+/// statement's names are resolved before its permissions are checked: a table
+/// without the columns answers Msg 207 even to a login with no right on it,
+/// so Msg 229 or 230 proves the columns are there. Whether this login may
+/// write is the write's own question.
+///
+/// Never asked inside a caller's transaction, which is why [`record`] does
+/// not ask it: the apply's transaction runs under `XACT_ABORT ON`, where a
+/// failed statement, the denial this function reads as "the columns are
+/// there" included, takes the transaction with it and would leave the insert
+/// that follows running outside it.
+async fn state_shape(conn: &mut Conn) -> Result<StateShape, DbError> {
+    match conn.query(PROBE_PROJECTED).await {
+        Ok(_) => Ok(StateShape::Fits),
+        Err(e) => match e.server_error_code().as_deref() {
+            Some(INVALID_COLUMN_NAME) => Ok(StateShape::LacksProjected),
+            Some(INVALID_OBJECT_NAME) => Ok(StateShape::Absent),
+            Some(SELECT_DENIED_ON_OBJECT | SELECT_DENIED_ON_COLUMN) => Ok(StateShape::Fits),
+            _ => Err(e),
+        },
+    }
+}
+
+/// Refuses a state table without the projected columns, with the sentence the
+/// statements that name them give. An absent table is nothing to refuse: the
+/// caller creates it, or answers for it.
+///
+/// Asked by [`lock`], so that an apply is refused before it runs a statement
+/// and not by `record`'s insert after them all, and before the deletes of
+/// `prune` and `unlock`, which name no projected column and would go through
+/// (DEC-3406.3).
+async fn refuse_an_unprojected_state(conn: &mut Conn) -> Result<(), DbError> {
+    unprojected_is_refused(state_shape(conn).await?)
+}
+
+fn unprojected_is_refused(shape: StateShape) -> Result<(), DbError> {
+    match shape {
+        StateShape::Fits | StateShape::Absent => Ok(()),
+        StateShape::LacksProjected => {
+            Err(DbError::Refused(state_lacks_projected_columns(STATE_TABLE)))
+        }
+    }
+}
+
+/// How the ledger's tables differ from the ones pbps creates, for `doctor`:
+/// one line when the state table lacks the projected columns, and nothing
+/// otherwise (DEC-3406.3).
+///
+/// The same question [`lock`] asks, through the same function, so `doctor`
+/// never calls a ledger ready that the next write refuses. It is the only
+/// difference this engine looks for: its ledger lives in `dbo`, and the check
+/// PostgreSQL makes of who made the tables (#313) is not asked here.
+pub async fn ledger_problems(conn: &mut Conn) -> Result<Vec<String>, DbError> {
+    Ok(match state_shape(conn).await? {
+        StateShape::LacksProjected => vec![format!(
+            "{STATE_TABLE} lacks at least one of the columns {PROJECTED_COLUMNS}"
+        )],
+        StateShape::Fits | StateShape::Absent => Vec::new(),
+    })
+}
+
+/// The cheapest statement that resolves the ledger and checks the permission to
+/// read it without returning a row. See [`is_initialized`] for why it is a
+/// statement at all.
+///
+/// `id`, not a bare `1`: **measured** against the pinned server, once any
 /// column of a table carries a column-level `DENY`, `SELECT TOP (0) 1 AS
 /// present FROM t` — naming no column at all — is refused with the same Msg
 /// 230 a query naming the denied column would get, even though it reads
-/// nothing. Naming real columns (issue #103's sharp test denies only
-/// `state_json`) is what keeps this probe answering the question it exists to
-/// answer rather than "is every column of this table readable".
-const PROBE_STATE: &str = "\
-SELECT TOP (0) id, state_version, tables_count, modules_count, staged_completed, staged_total
-  FROM dbo.__pbps_state;";
-
-/// What [`PROBE_STATE`] asked before it named the projected columns: is the
-/// table there, and may this login read it at all. Sent only after Msg 230 to
-/// [`PROBE_STATE`], for a login granted some columns and not the projected
-/// ones (**measured**: `GRANT SELECT ON dbo.__pbps_state (id, applied_at,
-/// state_json)` answers this statement and 230 to that one). `id`, not a bare
-/// `1`, for the reason above.
-const PROBE_PRESENCE: &str = "SELECT TOP (0) id AS present FROM dbo.__pbps_state;";
+/// nothing. Naming a real, always-granted column (issue #103's sharp test
+/// denies only `state_json`) is what keeps this probe answering the question
+/// it exists to answer rather than "is every column of this table readable".
+const PROBE_STATE: &str = "SELECT TOP (0) id AS present FROM dbo.__pbps_state;";
 
 /// This engine's ledger, as the shared flow reads it (DEC-2988.1).
 ///
@@ -362,7 +421,7 @@ const PROBE_PRESENCE: &str = "SELECT TOP (0) id AS present FROM dbo.__pbps_state
 static LEDGER: LedgerSpec = LedgerSpec {
     dialect: crate::types::DIALECT,
     probe_state: Cow::Borrowed(PROBE_STATE),
-    probe_presence: Cow::Borrowed(PROBE_PRESENCE),
+    probe_projected: Cow::Borrowed(PROBE_PROJECTED),
     select_latest: Cow::Borrowed(SELECT_LATEST),
     select_by_id: Cow::Borrowed(SELECT_BY_ID),
     select_history: Cow::Borrowed(SELECT_HISTORY),
@@ -385,7 +444,6 @@ static LEDGER: LedgerSpec = LedgerSpec {
     held_lock: HeldLock::FailsTheInsert,
     missing_table: INVALID_OBJECT_NAME,
     missing_column: INVALID_COLUMN_NAME,
-    select_denied: SELECT_DENIED_ON_COLUMN,
     state_table: STATE_TABLE,
     savepoint: None,
     session_lookup,
@@ -400,7 +458,12 @@ impl LedgerSteps for Steps {
     }
 
     async fn refuse_untrusted(conn: &mut Conn) -> Result<(), DbError> {
-        refuse_misspelt_ledger(conn).await
+        refuse_misspelt_ledger(conn).await?;
+        // The deletes of `prune` and `unlock` name no projected column and
+        // would go through. They are refused like every other write, so that
+        // no command writes to a state table `doctor` reports as not pbps's
+        // (DEC-3406.3). An absent table is the flow's own answer.
+        refuse_an_unprojected_state(conn).await
     }
 }
 
@@ -502,7 +565,12 @@ pub async fn prune(conn: &mut Conn, keep: u32) -> Result<u64, LedgerError> {
 /// The insert is the gate, not a read before it: a check-then-insert would
 /// let two pipelines through the check together. The read only happens after
 /// the insert has already failed, and then only to name the holder.
+///
+/// A state table without the projected columns is refused first: the lock is
+/// the first write of every command that changes the database, so the
+/// command stops before it runs a statement (DEC-3406.3).
 pub async fn lock(conn: &mut Conn, holder: &str) -> Result<(), LedgerError> {
+    refuse_an_unprojected_state(conn).await?;
     flow::lock::<Steps>(conn, &LEDGER, holder).await
 }
 
@@ -531,10 +599,13 @@ const INVALID_OBJECT_NAME: &str = "208";
 /// column.
 const INVALID_COLUMN_NAME: &str = "207";
 
+/// SQL Server's "SELECT permission was denied on the object": the table is
+/// there and this login has no right on it. See [`INVALID_OBJECT_NAME`].
+const SELECT_DENIED_ON_OBJECT: &str = "229";
+
 /// SQL Server's "SELECT permission was denied on the column", **measured**
-/// against the pinned server: Msg 230, for a column that is there. A login
-/// with nothing on the table gets 229 instead, which stays the failure it is;
-/// 230 to [`PROBE_STATE`] is a login granted some of the columns only.
+/// against the pinned server: Msg 230, for a column that is there, to a login
+/// granted some of the table's columns only.
 const SELECT_DENIED_ON_COLUMN: &str = "230";
 
 /// Releases the lock. `false` means it was not held.
@@ -677,7 +748,7 @@ mod tests {
     #[test]
     fn the_spec_carries_this_engines_statements_and_binds_every_value() {
         assert_eq!(LEDGER.probe_state, PROBE_STATE);
-        assert_eq!(LEDGER.probe_presence, PROBE_PRESENCE);
+        assert_eq!(LEDGER.probe_projected, PROBE_PROJECTED);
         assert_eq!(LEDGER.select_latest, SELECT_LATEST);
         assert_eq!(LEDGER.select_history, SELECT_HISTORY);
         assert_eq!(LEDGER.select_lock, SELECT_LOCK);
@@ -690,7 +761,6 @@ mod tests {
         assert_eq!(LEDGER.delete_lock, DELETE_LOCK);
         assert_eq!(LEDGER.missing_table, "208");
         assert_eq!(LEDGER.missing_column, "207");
-        assert_eq!(LEDGER.select_denied, "230");
         assert_eq!(LEDGER.state_table, STATE_TABLE);
         assert_eq!(LEDGER.row_limit, RowLimit::SaturatingI32);
         assert_eq!(LEDGER.operator_clip, (ClipUnit::Utf16Units, 128));
@@ -700,7 +770,7 @@ mod tests {
         );
 
         assert_eq!(slots(&LEDGER.probe_state), 0);
-        assert_eq!(slots(&LEDGER.probe_presence), 0);
+        assert_eq!(slots(&LEDGER.probe_projected), 0);
         assert_eq!(slots(&LEDGER.select_latest), 0);
         assert_eq!(slots(&LEDGER.select_lock), 0);
         assert_eq!(slots(&LEDGER.select_by_id), 1);
@@ -791,38 +861,35 @@ mod tests {
         );
     }
 
-    /// A table without a projected column is refused by the probe itself, so
-    /// the probe has to name every one of them (DEC-3406.3).
+    /// The presence question names no projected column: a login granted only
+    /// the snapshot's columns has a ledger. The statements that need the
+    /// columns name every one, and so does the question asked about them
+    /// (DEC-3406.3).
     #[test]
-    fn the_probe_names_every_projected_column() {
-        for column in [
-            "state_version",
-            "tables_count",
-            "modules_count",
-            "staged_completed",
-            "staged_total",
-        ] {
-            assert!(PROBE_STATE.contains(column), "{column}: {PROBE_STATE}");
+    fn the_probe_names_no_projected_column_and_the_shape_question_names_each() {
+        for column in PROJECTED_COLUMNS.split(", ") {
+            assert!(!PROBE_STATE.contains(column), "{column}: {PROBE_STATE}");
+            assert!(PROBE_PROJECTED.contains(column), "{column}");
             assert!(CREATE_STATE.contains(column), "{column}: {CREATE_STATE}");
-            // The fallback is for a login that may not read them.
-            assert!(
-                !PROBE_PRESENCE.contains(column),
-                "{column}: {PROBE_PRESENCE}"
-            );
+            assert!(SELECT_TIMELINE.contains(column), "{column}");
+            assert!(INSERT_STATE_STAGED.contains(column), "{column}");
         }
+        assert_eq!(PROJECTED_COLUMNS.split(", ").count(), 5);
     }
 
-    /// `ensure_tables` ends on its own probe, and "absent" there is a table
-    /// dropped under it: a refusal that names the table, never a ledger to
-    /// lock and apply against.
+    /// Only a state table without the projected columns is refused, with the
+    /// sentence the statements that name them give: it names the table and
+    /// claims nothing about who made it. One that fits is written to, and an
+    /// absent one is the caller's to create or to answer for.
     #[test]
-    fn a_state_table_gone_after_its_create_is_refused_not_passed() {
-        assert!(created_state_is_there(true).is_ok());
-        let gone = created_state_is_there(false).expect_err("absent is not created");
-        let DbError::Refused(message) = &gone else {
-            panic!("a refusal, not a driver failure: {gone:?}");
+    fn only_a_state_table_without_the_projected_columns_is_refused() {
+        let refused = unprojected_is_refused(StateShape::LacksProjected)
+            .expect_err("a table of another shape is not written through");
+        let DbError::Refused(message) = &refused else {
+            panic!("a refusal, not a driver failure: {refused:?}");
         };
-        assert!(message.starts_with(STATE_TABLE), "{message}");
-        assert!(message.contains("Nothing was recorded"), "{message}");
+        assert_eq!(message, &state_lacks_projected_columns(STATE_TABLE));
+        assert!(unprojected_is_refused(StateShape::Fits).is_ok());
+        assert!(unprojected_is_refused(StateShape::Absent).is_ok());
     }
 }

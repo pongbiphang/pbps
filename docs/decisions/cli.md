@@ -563,9 +563,10 @@ how to add an entry here.
     Superseded by DEC-3406.1 (#3406): `OLDEST_READABLE_VERSION` is gone; the projected path's version gate admits `CURRENT_VERSION` only.
 
     Superseded by DEC-3406.3 (#3406): no ledger is migrated, a table without
-    the five columns is refused by name, a row with no `state_version` is
-    carried as unreadable without asking for its `state_json`, and the chunked
-    fallback, the shape probe and `Unreadable::Denied` are gone. The
+    the five columns is refused by the statements that need them, a row with
+    no `state_version` is carried as unreadable without asking for its
+    `state_json`, and the chunked fallback, the hook that chose between two
+    timeline queries and `Unreadable::Denied` are gone. The
     steady-state rule still holds on SQL Server and PostgreSQL, now for every
     row: `state list`'s timeline never reads `state_json`. SQLite reads it for
     a row with no `state_version` alone (DEC-2950.12).

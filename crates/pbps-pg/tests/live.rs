@@ -12587,9 +12587,10 @@ async fn a_ledger_this_role_may_not_read_is_not_an_uninitialized_one() {
 
 /// A snapshot read names three columns, and those are what it asks of a role.
 /// One granted them and none of the projected columns has a ledger and reads
-/// an entry by id; the probe that names the projected columns must not make
-/// its ledger an unreadable one or an absent one. The read that does name them
-/// is the engine's own refusal (DEC-3406.3).
+/// an entry by id: the presence question names no projected column. The read
+/// that does name them is the engine's own denial, never the sentence about a
+/// table without them; that sentence is for a column that is not there, and
+/// names resolve before permissions (DEC-3406.3).
 #[tokio::test]
 #[ignore = "needs a live PostgreSQL; set PBPS_TEST_PG_DB (see scripts/live-tests-pg.sh)"]
 async fn a_role_granted_only_the_snapshot_columns_reads_an_entry() {
@@ -12627,13 +12628,13 @@ async fn a_role_granted_only_the_snapshot_columns_reads_an_entry() {
     assert_eq!(entry.id, id);
     assert!(entry.read().is_ok(), "the recorded state reads back");
 
-    // The read that names the projected columns: the engine's refusal, and
-    // not "a ledger this build cannot read", whose remedy is to drop it.
-    let refusal = pbps_db::ledger::unreadable_ledger(state::STATE_TABLE);
+    // The read that names the projected columns: the engine's denial, and
+    // not the sentence about a table without them. The columns are there.
+    let lacks = pbps_db::ledger::state_lacks_projected_columns(state::STATE_TABLE);
     let timeline = state::timeline(&mut theirs, 10)
         .await
         .expect_err("the timeline names columns this role may not read");
-    assert_ne!(timeline.to_string(), refusal);
+    assert_ne!(timeline.to_string(), lacks);
     assert!(
         matches!(&timeline, LedgerError::Db(e) if sqlstate(e) == "42501"),
         "{timeline:?}"
@@ -12649,8 +12650,9 @@ async fn a_role_granted_only_the_snapshot_columns_reads_an_entry() {
         .expect_err("a ledger this role may not read at all is not an absent one");
     assert_eq!(sqlstate(&hidden), "42501", "{hidden:?}");
 
-    // And the second question never hides an earlier build's table: names
-    // resolve before permissions, so that one is still refused by name.
+    // A column that is not there is that to this role too: names resolve
+    // before permissions, so its timeline says the sentence, and its ledger
+    // is still a ledger.
     db.conn
         .execute(&format!(
             "GRANT SELECT {columns} TO {role}; ALTER TABLE {} DROP COLUMN staged_total",
@@ -12658,10 +12660,15 @@ async fn a_role_granted_only_the_snapshot_columns_reads_an_entry() {
         ))
         .await
         .expect("grant again and drop a projected column");
-    let unreadable = state::is_initialized(&mut theirs)
+    assert!(
+        state::is_initialized(&mut theirs)
+            .await
+            .expect("the presence question names no projected column")
+    );
+    let timeline = state::timeline(&mut theirs, 10)
         .await
-        .expect_err("a table without a projected column is refused for every role");
-    assert_eq!(unreadable.to_string(), refusal);
+        .expect_err("the timeline names a column that is not there");
+    assert_eq!(timeline.to_string(), lacks);
 
     db.drop().await;
 }
@@ -36207,18 +36214,23 @@ async fn an_inheriting_table_is_neither_read_nor_pruned_as_the_ledger() {
     db.drop().await;
 }
 
-/// A `__pbps_state` without the projected columns is a ledger this build cannot
-/// read. Every read and write of it says so by name, so it is never an absent
-/// ledger, an empty one, someone else's table or a raw error about a column,
-/// and the table is left as it was found (DEC-3406.3). All five columns gone is
-/// an earlier build's table; one gone is refused the same way (#841).
+/// A `__pbps_state` without the projected columns is a table of another shape.
+/// Every write refuses it as it refuses any table that is not the recipe,
+/// naming each missing column, and `ledger_problems` gives `doctor` the same
+/// lines. The timeline, the one read that names those columns, refuses it
+/// with a sentence that names the table, so it is never a raw error about a
+/// column, an absent ledger or an empty one. A read that names none of the
+/// columns answers as it does on any ledger, and the table is left as it was
+/// found (DEC-3406.3). All five columns gone or one gone, the same (#841). A
+/// table that lost another column is not this: the timeline's failure stays
+/// the engine's own.
 #[tokio::test]
 #[ignore = "needs a live PostgreSQL; set PBPS_TEST_PG_DB (see scripts/live-tests-pg.sh)"]
-async fn a_ledger_without_the_projected_columns_is_refused_by_name() {
+async fn a_state_table_without_the_projected_columns_is_refused_where_they_are_needed() {
     const SHAPE: &str = "SELECT count(*)::int FROM pg_catalog.pg_attribute
           WHERE attrelid = 'public.__pbps_state'::regclass AND attnum > 0 AND NOT attisdropped";
     let mut db = TestDb::create("unprojected3406").await;
-    let refusal = pbps_db::ledger::unreadable_ledger(state::STATE_TABLE);
+    let lacks = pbps_db::ledger::state_lacks_projected_columns(state::STATE_TABLE);
     for dropped in [
         &[
             "state_version",
@@ -36238,6 +36250,11 @@ async fn a_ledger_without_the_projected_columns_is_refused_by_name() {
                 .await
                 .unwrap();
         }
+        // The positive case: the table as this build made it has no problem.
+        assert_eq!(
+            state::ledger_problems(&mut db.conn).await.unwrap(),
+            Vec::<String>::new()
+        );
         let clauses: Vec<String> = dropped.iter().map(|c| format!("DROP COLUMN {c}")).collect();
         db.conn
             .execute(&format!(
@@ -36248,53 +36265,33 @@ async fn a_ledger_without_the_projected_columns_is_refused_by_name() {
             .unwrap();
         let columns = number(&mut db.conn, SHAPE).await;
 
-        // Inside a caller's transaction, which the refusal must leave usable.
-        db.conn.execute("BEGIN").await.unwrap();
-        let in_a_transaction = state::timeline(&mut db.conn, 10).await;
-        assert_eq!(number(&mut db.conn, "SELECT 1").await, 1);
-        db.conn.execute("COMMIT").await.unwrap();
+        // One line for each missing column, and no other difference.
+        let problems = state::ledger_problems(&mut db.conn).await.unwrap();
+        assert_eq!(problems.len(), dropped.len(), "{problems:?}");
+        for column in dropped {
+            let line = format!("{} lacks column {column} integer", state::STATE_TABLE);
+            assert!(problems.contains(&line), "{line}: {problems:?}");
+        }
+        let untrusted = state::untrusted_ledger_message(&problems);
+        assert!(
+            untrusted.contains("another build of pbps made them"),
+            "{untrusted}"
+        );
 
         let conn = &mut db.conn;
-        let answers: [(&str, Result<(), String>); 11] = [
-            (
-                "timeline in a transaction",
-                in_a_transaction.map(drop).map_err(|e| e.to_string()),
-            ),
-            (
-                "is_initialized",
-                state::is_initialized(conn)
-                    .await
-                    .map(drop)
-                    .map_err(|e| e.to_string()),
-            ),
-            (
-                "latest",
-                state::latest(conn)
-                    .await
-                    .map(drop)
-                    .map_err(|e| e.to_string()),
-            ),
-            (
-                "entry",
-                state::entry(conn, None)
-                    .await
-                    .map(drop)
-                    .map_err(|e| e.to_string()),
-            ),
-            (
-                "history",
-                state::history(conn, 10)
-                    .await
-                    .map(drop)
-                    .map_err(|e| e.to_string()),
-            ),
-            (
-                "timeline",
-                state::timeline(conn, 10)
-                    .await
-                    .map(drop)
-                    .map_err(|e| e.to_string()),
-            ),
+        // The reads that name none of the columns: this build's own rows.
+        assert!(state::is_initialized(conn).await.expect("it is there"));
+        let latest = state::latest(conn).await.expect("latest").expect("a row");
+        let by_id = state::entry(conn, Some(latest.id)).await.expect("entry");
+        assert_eq!(by_id.map(|e| e.id), Some(latest.id), "{dropped:?}");
+        assert_eq!(state::history(conn, 10).await.expect("history").len(), 2);
+
+        let timeline = state::timeline(conn, 10)
+            .await
+            .expect_err("the timeline names the columns");
+        assert_eq!(timeline.to_string(), lacks, "without {dropped:?}");
+
+        let writes: [(&str, Result<(), String>); 5] = [
             (
                 "ensure_tables",
                 state::ensure_tables(conn).await.map_err(|e| e.to_string()),
@@ -36327,17 +36324,13 @@ async fn a_ledger_without_the_projected_columns_is_refused_by_name() {
                     .map_err(|e| e.to_string()),
             ),
         ];
-        for (call, answer) in answers {
-            assert_eq!(answer, Err(refusal.clone()), "{call}, without {dropped:?}");
+        for (call, answer) in writes {
+            assert_eq!(
+                answer,
+                Err(untrusted.clone()),
+                "{call}, without {dropped:?}"
+            );
         }
-        // `doctor`'s trust check has nothing to repair by hand here: the read
-        // above is what says it.
-        assert!(
-            state::ledger_problems(&mut db.conn)
-                .await
-                .unwrap()
-                .is_empty()
-        );
         assert_eq!(number(&mut db.conn, SHAPE).await, columns, "{dropped:?}");
         assert_eq!(
             number(
@@ -36348,6 +36341,29 @@ async fn a_ledger_without_the_projected_columns_is_refused_by_name() {
             2
         );
     }
+
+    // The negative case: a table that lost a column the sentence does not
+    // name. The engine's code is the same, and the sentence is not said.
+    db.conn
+        .execute("DROP TABLE IF EXISTS public.__pbps_state, public.__pbps_lock")
+        .await
+        .unwrap();
+    state::record(&mut db.conn, &snapshot(StateKind::Baseline))
+        .await
+        .unwrap();
+    db.conn
+        .execute("ALTER TABLE public.__pbps_state DROP COLUMN reason")
+        .await
+        .unwrap();
+    let other = state::timeline(&mut db.conn, 10)
+        .await
+        .expect_err("the timeline names the column");
+    assert!(
+        matches!(&other, pbps_db::LedgerError::Db(e)
+            if e.server_error_code().as_deref() == Some("42703")),
+        "{other:?}"
+    );
+    assert_ne!(other.to_string(), lacks);
     db.drop().await;
 }
 

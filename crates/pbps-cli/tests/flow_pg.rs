@@ -17530,13 +17530,16 @@ fn doctor_examines_a_postgres_environment() {
     assert_eq!(code(&o), 2, "{}{}", stdout(&o), stderr(&o));
 }
 
-/// A `__pbps_state` without the projected columns is a ledger this build cannot
-/// read: every command that meets it says so by name, none reads it as a
-/// database with no ledger or as one that is not pbps's, and the table keeps
-/// its shape and its row (DEC-3406.3).
+/// A `__pbps_state` without the projected columns is met by each command at
+/// its own statement. A command that writes to the ledger refuses before any
+/// work, `state list` refuses its one read that names the columns, and both
+/// name the table; `doctor` reports it; none reads it as a database with no
+/// ledger. `plan` names none of the columns and reads the recorded state as
+/// it does on any ledger. The table keeps its shape and its row, and what the
+/// refusal says to do works (DEC-3406.3).
 #[test]
 #[ignore = "needs a live PostgreSQL; set PBPS_TEST_PG_DB (see scripts/live-tests-pg.sh)"]
-fn every_command_refuses_a_ledger_without_the_projected_columns_by_name() {
+fn each_command_meets_a_state_table_without_the_projected_columns_at_its_own_statement() {
     let server = server();
     let own = OwnDatabase::new(&server, "unprojected3406");
     let connection = own.connection();
@@ -17560,34 +17563,62 @@ fn every_command_refuses_a_ledger_without_the_projected_columns_by_name() {
         "ALTER TABLE public.__pbps_state DROP COLUMN state_version, DROP COLUMN tables_count, DROP COLUMN modules_count, DROP COLUMN staged_completed, DROP COLUMN staged_total",
     );
 
-    let refusal = pbps_db::ledger::unreadable_ledger("public.__pbps_state");
-    let refusal = refusal.lines().next().expect("a first line");
-    let commands: [&[&str]; 7] = [
-        &["state", "list", "--db", connection],
-        &["state", "prune", "--db", connection, "--keep", "1"],
-        &["plan", "--db", connection],
-        &[
-            "apply",
-            "--db",
-            connection,
-            "--plan",
-            plan,
-            "--checksum",
-            &checksum,
-        ],
-        &["baseline", "--db", connection, "--reason", "again"],
-        &["bootstrap", "--db", connection],
-        &["doctor", "--db", connection],
+    let lacks = pbps_db::ledger::state_lacks_projected_columns("public.__pbps_state");
+    let lacks = lacks.lines().next().expect("a first line");
+    // What a write says, and what `doctor` reports.
+    let write: &[&str] = &[
+        "not the ones pbps creates",
+        "public.__pbps_state lacks column state_version integer",
+        "public.__pbps_state lacks column staged_total integer",
     ];
-    for args in commands {
+    let reported: &[&str] = &[
+        "not the ones pbps creates",
+        "public.__pbps_state lacks column state_version integer",
+    ];
+    let refused: [(&[&str], &[&str]); 7] = [
+        (&["state", "list", "--db", connection], &[lacks]),
+        (
+            &["state", "prune", "--db", connection, "--keep", "1"],
+            write,
+        ),
+        (
+            &[
+                "apply",
+                "--db",
+                connection,
+                "--plan",
+                plan,
+                "--checksum",
+                &checksum,
+            ],
+            write,
+        ),
+        (
+            &["baseline", "--db", connection, "--reason", "again"],
+            write,
+        ),
+        (&["bootstrap", "--db", connection], write),
+        (&["unlock", "--db", connection], write),
+        (&["doctor", "--db", connection], reported),
+    ];
+    // Every command is asked before any is judged, so one run shows them all.
+    let mut wrong = Vec::new();
+    for (args, expected) in refused {
         let o = d.run(args);
         let said = format!("{}{}", stdout(&o), stderr(&o));
-        assert_ne!(code(&o), 0, "{args:?}: {said}");
-        assert!(said.contains(refusal), "{args:?}: {said}");
-        for other in ["no pbps ledger", "not the ones pbps creates"] {
-            assert!(!said.contains(other), "{args:?}: {said}");
+        let names_it = expected.iter().all(|text| said.contains(text));
+        if code(&o) == 0 || !names_it || said.contains("no pbps ledger") {
+            wrong.push(format!("{args:?} ({}): {said}", code(&o)));
         }
     }
+    // The command that names none of the columns: the recorded state is this
+    // build's, and it is read.
+    let o = d.run(&["plan", "--db", connection]);
+    let said = format!("{}{}", stdout(&o), stderr(&o));
+    if code(&o) != 0 || said.contains("__pbps_state") {
+        wrong.push(format!("plan ({}): {said}", code(&o)));
+    }
+    assert!(wrong.is_empty(), "{}", wrong.join("\n----\n"));
     on_server(
         connection,
         "DO $$ BEGIN
@@ -17598,7 +17629,8 @@ fn every_command_refuses_a_ledger_without_the_projected_columns_by_name() {
              THEN RAISE EXCEPTION 'the ledger''s rows changed'; END IF;
          END $$",
     );
-    // What the refusal says to do, and it works: drop the old table, record again.
+    // What the refusal and `doctor` say to do, and it works: drop the table,
+    // record again.
     on_server(connection, "DROP TABLE public.__pbps_state");
     let o = d.run(&["baseline", "--db", connection, "--reason", "again"]);
     assert_eq!(code(&o), 0, "{}{}", stdout(&o), stderr(&o));

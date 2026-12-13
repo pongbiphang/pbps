@@ -3023,8 +3023,9 @@ answer `state_version`, a table count, a module count and staged progress
 without transferring or parsing the whole snapshot for every row it lists
 (DECISIONS 435). On SQL Server and PostgreSQL `state list` never reads
 `state_json`: a row with no `state_version` is listed as one this build cannot
-read, and a `__pbps_state` without these columns is refused by name by every
-command that reads or writes it, and left as it was found (DEC-3406.3). SQLite,
+read. A `__pbps_state` without these columns is refused by `state list` and
+by every command that writes to the ledger, reported by `doctor`, and left as
+it was found (DEC-3406.3). SQLite,
 whose ledger was created with the columns, reads `state_json` for a row with no
 `state_version` alone, in the timeline's one statement (DEC-2950.12).
 

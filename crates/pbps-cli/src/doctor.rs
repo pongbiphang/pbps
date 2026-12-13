@@ -1035,9 +1035,10 @@ fn env_findings(
                 ),
             )
             .remedy(
-                "if pbps made them and they were changed by hand, restore them; otherwise drop \
-                 them and let pbps create its own, and keep CREATE on the ledger's schema away \
-                 from untrusted roles",
+                "if this build of pbps made them and they were changed by hand, restore them; \
+                 otherwise, whether another build of pbps made them or someone else did, save \
+                 any rows you still need, drop them and let pbps create its own, and keep \
+                 CREATE on the ledger's schema away from untrusted roles",
             ),
         ),
         // Unanswerable: nothing about the tables was established, so nothing

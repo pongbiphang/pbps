@@ -187,12 +187,9 @@ impl Engine for MssqlEngine {
 
     fn ledger_problems<'a>(
         &'a self,
-        _conn: &'a mut Conn,
+        conn: &'a mut Conn,
     ) -> EngineFuture<'a, Result<Vec<String>, DbError>> {
-        // SQL Server's ledger lives in `dbo`, and whether it needs the check
-        // PostgreSQL makes (#313) is not this question's to settle, so it
-        // reports none: an answer of this engine, not a default.
-        Box::pin(async { Ok(Vec::new()) })
+        Box::pin(crate::state::ledger_problems(conn))
     }
 
     fn absent_schemas<'a>(

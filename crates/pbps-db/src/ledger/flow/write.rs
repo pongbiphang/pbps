@@ -7,7 +7,7 @@
 
 use pbps_model::StateSnapshot;
 
-use super::read::require_initialized;
+use super::read::{require_initialized, without_projected_columns};
 use super::spec::HeldLock;
 use super::{
     LedgerSpec, LedgerSteps, Recoverable, bounded_operator, lock_holder, number, ordinary_params,
@@ -45,7 +45,13 @@ pub async fn record<S: LedgerSteps>(
     } else {
         &spec.insert_state_not_staged
     };
-    let rows = conn.query_with(sql, &params).await?;
+    let rows = match conn.query_with(sql, &params).await {
+        Ok(rows) => rows,
+        // The insert names the projected columns. Where the engine's own
+        // check has not already refused a state table without them, this
+        // statement is what meets it (DEC-3406.3).
+        Err(e) => return Err(without_projected_columns(conn, spec, e).await.into()),
+    };
     match rows.first() {
         Some(row) => Ok(number(row, "id")?),
         None => Err(LedgerError::Db(DbError::BadRow(
