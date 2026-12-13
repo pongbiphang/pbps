@@ -16,7 +16,7 @@
 //! as they are ([`refuse_beside_columns`], DEC-2950.42).
 
 use super::*;
-use pbps_model::{Column, DEFAULT_REBUILD_MAX_ROWS, RowidColumns, ValueSource};
+use pbps_model::{Column, DEFAULT_REBUILD_MAX_ROWS, RowidColumns};
 
 /// Adds the head of each rebuild the changes ask for. The parts stay where they
 /// are; [`gather`] moves them behind it once the plan is sorted. `identity` is
@@ -148,23 +148,18 @@ fn moved(change: &Change) -> Option<&TableName> {
 /// A rebuild writes the whole table again from the declared text, so what that
 /// text binds moves with any name or column the same plan moves, and SQLite says
 /// nothing of it. It is planned only where they stand, and each other plan is
-/// refused with the plans that make the same difference (DEC-2950.42).
+/// refused (DEC-2950.42).
 ///
-/// Asked of the changes and the two schemas alone, so that an offline plan and a
-/// connected one answer alike; and of a plan, never of a comparison, which
-/// writes nothing.
+/// Asked of the changes alone, so that an offline plan and a connected one
+/// answer alike; and of a plan, never of a comparison, which writes nothing.
 pub(super) fn refuse_beside_columns(
-    base: Side<'_>,
-    declared: Side<'_>,
     dialect: &(impl Dialect + ?Sized),
     planned: &[PlannedChange],
 ) -> Vec<DiffError> {
     let changes = || planned.iter().map(|p| &p.change);
     let asked = asked(dialect, changes());
-    if asked.is_empty() {
-        return Vec::new();
-    }
-    // Of each table something asks a rebuild of: what moves, and the rest.
+    // Of each table something asks a rebuild of: what moves, and the rest. Only
+    // a table that stands has anything that moves.
     let mut tables: BTreeMap<&TableName, (Vec<&Change>, Vec<&Change>)> = BTreeMap::new();
     for change in changes() {
         let moving = moved(change);
@@ -175,108 +170,27 @@ pub(super) fn refuse_beside_columns(
             if moving.is_some() { moves } else { rest }.push(change);
         }
     }
-    tables.retain(|_, (moves, _)| !moves.is_empty());
-    if tables.is_empty() {
-        return Vec::new();
-    }
-    let identity = declared.ids.index();
     tables
         .into_iter()
-        .filter_map(|(table, (moves, rest))| {
-            let (_, base_name) = standing(base, &identity, table)?;
-            Some(DiffError::RebuildBesideColumns {
-                table: table.clone(),
-                why: why_beside(base.schema.tables.get(base_name), &moves, &rest, dialect),
-            })
+        .filter(|(_, (moves, _))| !moves.is_empty())
+        .map(|(table, (moves, rest))| DiffError::RebuildBesideColumns {
+            table: table.clone(),
+            why: why_beside(&moves, &rest, dialect),
         })
         .collect()
 }
 
-/// What `moves` are, and the plans that make the same difference. Where a column
-/// change can be made only by a rebuild, or only beside one, that rebuild is not
-/// built; otherwise the plan is two.
-fn why_beside(
-    stood: Option<&Table>,
-    moves: &[&Change],
-    rest: &[&Change],
-    dialect: &(impl Dialect + ?Sized),
-) -> String {
-    let fold = |column: &ColumnName| dialect.fold_ident(column.raw()).into_owned();
-    let mut added = BTreeSet::new();
-    let mut dropped = BTreeSet::new();
-    for change in moves {
-        if let Change::Column(ColumnChange::AddColumn { name, .. }) = change {
-            added.insert(fold(name));
-        } else if let Change::Column(ColumnChange::DropColumn { column, .. }) = change {
-            dropped.insert(fold(&column.name));
-        }
-    }
-    // The columns a key or a unique constraint of this plan takes, and the ones
-    // that one holds already.
-    let mut taken = BTreeSet::new();
-    for change in rest {
-        if let Change::Constraint(ConstraintChange::AddUnique { constraint, .. }) = change {
-            taken.extend(constraint.columns.iter().map(fold));
-        } else if let Change::Constraint(ConstraintChange::SetPrimaryKey {
-            to: Some(key), ..
-        }) = change
-        {
-            taken.extend(key.columns.iter().map(fold));
-        }
-    }
-    let held: BTreeSet<_> = stood
-        .into_iter()
-        .flat_map(|table| {
-            let key = table.primary_key.iter().flat_map(|key| &key.columns);
-            key.chain(table.unique.values().flat_map(|u| &u.columns))
-        })
-        .map(fold)
-        .collect();
-
-    // Nothing can stand where a table's only column is replaced.
-    let sole = stood.is_some_and(|table| table.columns.len() == 1);
+/// What `moves` are, and why no rebuild is planned over them. No other plan is
+/// promised: whether one runs depends on the rows, on what holds a column and on
+/// what a rebuild is refused for, which that plan is asked when it is made
+/// (DEC-2950.42).
+fn why_beside(moves: &[&Change], rest: &[&Change], dialect: &(impl Dialect + ?Sized)) -> String {
     let mut said = Vec::new();
-    let mut routes = Vec::new();
     for change in moves {
         if let Change::Column(ColumnChange::AddColumn { name, .. }) = change {
-            let shown = name.shown();
-            said.push(format!("add the column `{shown}`"));
-            if sole && dropped.contains(&fold(name)) {
-                continue;
-            }
-            if dialect.needs_table_rebuild(change) {
-                routes.push(if dialect.needs_table_rebuild(&bare(change)) {
-                    format!("no statement adds a column named `{shown}`, so give it another name")
-                } else {
-                    format!(
-                        "add `{shown}` nullable and with no default in one plan, and change it in \
-                         the next; the rows already there keep NULL"
-                    )
-                });
-            } else if taken.contains(&fold(name)) && !dropped.contains(&fold(name)) {
-                routes.push(format!(
-                    "make two plans: the column `{shown}` first, then the constraint that holds it"
-                ));
-            }
+            said.push(format!("add the column `{}`", name.shown()));
         } else if let Change::Column(ColumnChange::DropColumn { column, .. }) = change {
-            let shown = column.name.shown();
-            said.push(format!("drop the column `{shown}`"));
-            if dialect.needs_table_rebuild(change) {
-                routes.push(format!("no statement drops a column named `{shown}`"));
-                continue;
-            }
-            if held.contains(&fold(&column.name)) {
-                routes.push(format!(
-                    "make two plans: drop the constraint that holds `{shown}` first, then the column"
-                ));
-            }
-            if added.contains(&fold(&column.name)) {
-                routes.push(if sole {
-                    format!("`{shown}` is the table's only column, so no plan can drop it first")
-                } else {
-                    format!("make two plans: drop `{shown}` first, then add it")
-                });
-            }
+            said.push(format!("drop the column `{}`", column.name.shown()));
         } else if let Change::Column(ColumnChange::RenameColumn { from, to, .. }) = change {
             said.push(format!(
                 "rename the column `{}` to `{}`",
@@ -288,11 +202,13 @@ fn why_beside(
         }
     }
     let said = said.join(", ");
-    if !routes.is_empty() {
+    if moves
+        .iter()
+        .any(|change| dialect.needs_table_rebuild(change))
+    {
         return format!(
-            "the plan would {said}, and the table rebuild that would write that is not built yet: \
-             {}",
-            routes.join("; ")
+            "the plan would {said}, and the table rebuild that would write that is not built yet \
+             (#3544)"
         );
     }
     let mut needing: Vec<String> = Vec::new();
@@ -302,32 +218,13 @@ fn why_beside(
             needing.push(words);
         }
     }
-    // A constraint the rebuild removes may hold the column the plan drops.
-    let removes = rest.iter().any(|change| {
-        dialect.needs_table_rebuild(change) && matches!(change, Change::Constraint(_))
-    });
-    let order = if removes && !dropped.is_empty() {
-        "the other changes first, then the column change"
-    } else {
-        // Never the other way round: what else the plan adds may name the new
-        // column or the new name.
-        "the column change first, then the rest"
-    };
     format!(
         "the plan would {said}, beside what needs the table rebuilt ({}), and a rebuild is planned \
-         only where the table keeps its name and its columns; make two plans, {order}",
+         only where the table keeps its name and its columns; make the column or name change and \
+         the other changes in separate plans; each plan is checked when it is made, and may itself \
+         be refused (#3544)",
         needing.join(", ")
     )
-}
-
-/// `change`, an added column, with nothing asked of the rows already there.
-fn bare(change: &Change) -> Change {
-    let mut bare = change.clone();
-    if let Change::Column(ColumnChange::AddColumn { column, .. }) = &mut bare {
-        column.nullable = true;
-        column.value_source = ValueSource::None;
-    }
-    bare
 }
 
 /// `table` as a rebuild carries it: every type in the spelling the changes use,

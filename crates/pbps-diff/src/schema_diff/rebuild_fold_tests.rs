@@ -47,6 +47,7 @@ impl Dialect for Rebuilds {
                 ConstraintChange::SetPrimaryKey { .. }
                     | ConstraintChange::AddUnique { .. }
                     | ConstraintChange::DropUnique { .. }
+                    | ConstraintChange::AddForeignKey { .. }
             )
         )
     }
@@ -444,22 +445,25 @@ fn refused(base: &(Schema, IdsFile), declared: &(Schema, IdsFile), table: &str) 
 }
 
 /// A rebuild is planned only where the table keeps its name and its columns, and
-/// each other plan is refused with what to do (DEC-2950.42).
+/// each other plan is refused by what it would do and what needs the rebuild,
+/// with no route named (DEC-2950.42).
 #[test]
-fn a_change_of_name_or_column_beside_a_rebuild_is_refused_with_the_way_round_it() {
+fn a_change_of_name_or_column_beside_a_rebuild_is_refused_by_name() {
     let plain = edited(AB, |_| {});
     let held = edited(AB, |t| unique(t, "b"));
-    let first = |said: &str, needing: &str| {
+    let separate = |said: &str, needing: &str| {
         format!(
             "the plan would {said}, beside what needs the table rebuilt ({needing}), and a \
-             rebuild is planned only where the table keeps its name and its columns; make two \
-             plans, the column change first, then the rest"
+             rebuild is planned only where the table keeps its name and its columns; make the \
+             column or name change and the other changes in separate plans; each plan is \
+             checked when it is made, and may itself be refused (#3544)"
         )
     };
-    let not_built = |said: &str, route: &str| {
+    // The add or drop is itself what only a rebuild makes.
+    let not_built = |said: &str| {
         format!(
             "the plan would {said}, and the table rebuild that would write that is not built \
-             yet: {route}"
+             yet (#3544)"
         )
     };
     let c = |edit: fn(&mut Column)| {
@@ -478,17 +482,17 @@ fn a_change_of_name_or_column_beside_a_rebuild_is_refused_with_the_way_round_it(
     )]);
     assert_eq!(
         refused(&plain, &added, "t"),
-        first("add the column `c`", "alter column type")
+        separate("add the column `c`", "alter column type")
     );
     let dropped = side(&[("t", &[("a", "bigint", "a")])]);
     assert_eq!(
         refused(&plain, &dropped, "t"),
-        first("drop the column `b`", "alter column type")
+        separate("drop the column `b`", "alter column type")
     );
     let renamed = side(&[("t", &[("a", "bigint", "a"), ("z", "int", "b")])]);
     assert_eq!(
         refused(&plain, &renamed, "t"),
-        first("rename the column `b` to `z`", "alter column type")
+        separate("rename the column `b` to `z`", "alter column type")
     );
     let mut moved = side(&[("u", RETYPED)]);
     let t = Uid::derived(UidKind::Table, "t", 0);
@@ -500,90 +504,101 @@ fn a_change_of_name_or_column_beside_a_rebuild_is_refused_with_the_way_round_it(
     }
     assert_eq!(
         refused(&plain, &moved, "u"),
-        first("rename the table from `app.t`", "alter column type")
+        separate("rename the table from `app.t`", "alter column type")
     );
 
-    // A key's column goes with its constraint, and a new one comes before it.
+    // A key's column with its constraint, and a new column with one.
     let without = side(&[("t", &[("a", "int", "a")])]);
     assert_eq!(
         refused(&held, &without, "t"),
-        not_built(
-            "drop the column `b`",
-            "make two plans: drop the constraint that holds `b` first, then the column"
-        )
+        separate("drop the column `b`", "drop unique")
     );
     let mut keyed = c(|_| {});
     unique(keyed.0.tables.get_mut(&name("t")).unwrap(), "c");
     assert_eq!(
         refused(&plain, &keyed, "t"),
-        not_built(
-            "add the column `c`",
-            "make two plans: the column `c` first, then the constraint that holds it"
-        )
+        separate("add the column `c`", "add unique")
     );
-    // A column no statement adds as declared.
-    let later = "add `c` nullable and with no default in one plan, and change it in the next; \
-                 the rows already there keep NULL";
+    // A named check holds the dropped column, and its drop asks no rebuild.
+    let check = |name: &str| {
+        let name: pbps_model::ObjectLocalName = name.into();
+        edited(AB, |t| {
+            t.checks.insert(
+                name,
+                CheckConstraint {
+                    expression: "b > 0".into(),
+                },
+            );
+        })
+    };
+    let retyped = side(&[("t", &[("a", "bigint", "a")])]);
+    assert_eq!(
+        refused(&check("ck"), &retyped, "t"),
+        separate("drop the column `b`", "alter column type")
+    );
+    // One whose drop only a rebuild makes.
+    assert_eq!(
+        refused(&check("unnamed_ck"), &without, "t"),
+        separate("drop the column `b`", "drop check")
+    );
+    // A foreign key on the new column, which no rebuild takes yet.
+    let mut referring = c(|_| {});
+    referring
+        .0
+        .tables
+        .get_mut(&name("t"))
+        .unwrap()
+        .foreign_keys
+        .insert(
+            "fk".into(),
+            pbps_model::ForeignKey {
+                columns: vec!["c".into()],
+                references_table: name("t"),
+                references_columns: vec!["a".into()],
+                on_delete: Default::default(),
+                on_update: Default::default(),
+            },
+        );
+    assert_eq!(
+        refused(&plain, &referring, "t"),
+        separate("add the column `c`", "add foreign key")
+    );
+    // A column no statement adds or drops as declared.
     for declared in [
         c(|c| c.value_source = ValueSource::Default("now()".into())),
         c(|c| c.nullable = false),
     ] {
         assert_eq!(
             refused(&plain, &declared, "t"),
-            not_built("add the column `c`", later)
+            not_built("add the column `c`")
         );
     }
+    let mut required = added.0.clone();
+    required.tables.get_mut(&name("t")).unwrap().columns[2].nullable = false;
+    assert_eq!(
+        refused(&plain, &(required, added.1.clone()), "t"),
+        not_built("add the column `c`")
+    );
     let rowid = side(&[(
         "t",
         &[("a", "int", "a"), ("b", "int", "b"), ("rowid", "int", "r")],
     )]);
     assert_eq!(
         refused(&plain, &rowid, "t"),
-        not_built(
-            "add the column `rowid`",
-            "no statement adds a column named `rowid`, so give it another name"
-        )
+        not_built("add the column `rowid`")
     );
     assert_eq!(
         refused(&rowid, &plain, "t"),
-        not_built(
-            "drop the column `rowid`",
-            "no statement drops a column named `rowid`"
-        )
+        not_built("drop the column `rowid`")
     );
     // Replaced under its name: another identity.
     let replaced = side(&[("t", &[("a", "bigint", "a"), ("b", "int", "again")])]);
     assert_eq!(
         refused(&plain, &replaced, "t"),
-        not_built(
+        separate(
             "drop the column `b`, add the column `b`",
-            "make two plans: drop `b` first, then add it"
+            "alter column type"
         )
-    );
-    let only = side(&[("t", &[("a", "int", "a")])]);
-    let mut again = side(&[("t", &[("a", "int", "again")])]);
-    again.0.tables.get_mut(&name("t")).unwrap().columns[0].value_source =
-        ValueSource::Default("now()".into());
-    assert_eq!(
-        refused(&only, &again, "t"),
-        not_built(
-            "drop the column `a`, add the column `a`",
-            "`a` is the table's only column, so no plan can drop it first"
-        )
-    );
-    // A constraint the rebuild removes may name the column, so it goes first.
-    let checked = edited(AB, |t| {
-        t.checks.insert(
-            "unnamed_ck".into(),
-            CheckConstraint {
-                expression: "b > 0".into(),
-            },
-        );
-    });
-    let said = refused(&checked, &without, "t");
-    assert!(
-        said.ends_with("make two plans, the other changes first, then the column change"),
-        "{said}"
     );
 }
 

@@ -3579,17 +3579,20 @@ of #3514 found this over and over: 16 of its 29 findings came from these
 shapes, and 4 of the 5 that gave a wrong result with no error. Each fix refused
 one more narrow case, and the next review found its neighbour.
 
-What the user does instead. Where the column or name change stands in place by
-itself, the refusal says to make two plans, the column change first, since what
-else the plan adds may name the new column or the new name; a rename is planned
-with each kept check and predicate written as it leaves them. A column of a key
-is dropped after its constraint; a new column is
-added before the constraint that holds it; a column `ADD COLUMN` does not take
-as declared is added nullable with no default and changed in the next plan,
-which leaves NULL in the rows already there; a column replaced under its name is
-dropped and then added. A name of the rowid and a table's only column replaced
-under its name have no such route, and the refusal says so.
+What the refusal says. It names the table, what the plan would add, drop or
+rename, and what needs the rebuild, and asks for the two sides in separate
+plans. Where the add or drop can itself be made only by a rebuild (a column
+`ADD COLUMN` does not take as declared, a name of the rowid), it says that is
+not built yet.
 
-The excluded shapes are follow-up work under #2950. Planning them in one rebuild
-needs the engine asked what each kept text binds (#3540).
+It names no route and no order. Review round 14 found three that the refusal
+offered and that failed: a column added nullable and tightened in a later plan
+cannot be filled for the rows already there; "the column change first" fails
+where a named check still holds the dropped column; "then the rest" led to a
+rebuild for a foreign key, which is refused. Whether a plan runs depends on the
+rows, on what holds a column and on what a rebuild is refused for, which that
+plan is asked when it is made, and the message says so.
+
+The excluded shapes are follow-up work under #2950, held by #3544. Planning them
+in one rebuild needs the engine asked what each kept text binds (#3540).
 

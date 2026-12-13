@@ -375,8 +375,6 @@ pub(crate) fn rebuilding_by(
     );
     // Said of a plan and not by `diff_partial`, whose callers compare.
     d.errors.extend(rebuild_fold::refuse_beside_columns(
-        base,
-        declared,
         dialect,
         &d.changes.changes,
     ));

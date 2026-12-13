@@ -3538,15 +3538,12 @@ The plan is refused by name, and no plan file is written:
 - for a table with more rows than the cap on the step, 1,000,000;
 - where the plan also adds, drops or renames a column of the table, or renames
   the table: a rebuild is planned only where the table keeps its name and its
-  columns (DEC-2950.42). Offline too. Where the column change stands in place by
-  itself, make two plans, the column change first, with each kept check and
-  predicate written as a rename leaves it; a column of a key is dropped after
-  its constraint. Where the column change itself needs a rebuild,
-  that one is not built yet: a new column is added before the constraint that
-  holds it, or added nullable with no default and changed in the next plan, and
-  a column replaced under its name is dropped, then added. A column named
-  `rowid`, `_rowid_` or `oid` cannot be added or dropped beside a rebuild or
-  by one.
+  columns (DEC-2950.42). Offline too. The refusal asks for the column or name
+  change and the other changes in separate plans, and promises nothing about
+  them: each is checked when it is made, and may itself be refused (#3544).
+  Where the add or drop can itself be made only by a rebuild, as a column
+  `ADD COLUMN` does not take as declared or one named `rowid`, `_rowid_` or
+  `oid`, it says that rebuild is not built yet.
 
 A trigger on a table the plan only changes in place refuses nothing.
 

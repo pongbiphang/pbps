@@ -1953,8 +1953,8 @@ fn refused_against_the_database(p: &SqliteProject, words: &str) {
     assert!(!file.exists(), "{words}");
 }
 
-/// One of the two plans a refusal names: planned, applied, verified and
-/// committed.
+/// One of two plans that make a refused difference: planned, applied, verified
+/// and committed.
 fn one_plan(p: &SqliteProject, file: &str, allow: &str) {
     // Records the identities of what is declared anew. Where the plan needs a
     // rebuild this preview is refused, after it has written them.
@@ -1969,11 +1969,23 @@ fn dropped(p: &SqliteProject, object: &str) {
     assert_eq!(code(&out), 0, "{}", stderr(&out));
 }
 
-const COLUMN_FIRST: &str = "make two plans, the column change first, then the rest (DEC-2950.42)";
+/// What every refusal beside a column or name change ends with, but where the
+/// change is itself what only a rebuild makes. It promises no other plan.
+const SEPARATE: &str = "and a rebuild is planned only where the table keeps its name and its \
+                        columns; make the column or name change and the other changes in \
+                        separate plans; each plan is checked when it is made, and may itself be \
+                        refused (#3544) (DEC-2950.42)";
 
-/// A rebuild is planned only where the table keeps its name and its columns. A
-/// column change that stands in place by itself is planned apart, and first
-/// (DEC-2950.42).
+fn not_built(said: &str) -> String {
+    format!(
+        "the plan would {said}, and the table rebuild that would write that is not built yet \
+         (#3544) (DEC-2950.42)"
+    )
+}
+
+/// A rebuild is planned only where the table keeps its name and its columns
+/// (DEC-2950.42). Here two plans make the same difference, which the refusal
+/// does not promise.
 #[test]
 fn a_column_or_name_change_beside_a_rebuild_is_refused_and_two_plans_make_it() {
     let retyped = "  a: {type: text}\n  b: {type: text}\n";
@@ -1990,7 +2002,7 @@ fn a_column_or_name_change_beside_a_rebuild_is_refused_and_two_plans_make_it() {
         "the plan would add the column `c`, beside what needs the table rebuilt (alter column \
          type), and a rebuild is planned only where the table keeps its name and its columns",
     );
-    refused_beside(&p, COLUMN_FIRST);
+    refused_beside(&p, SEPARATE);
     declare(&p, &[("t", column, "")], &[]);
     one_plan(&p, "column.plan.json", "");
     declare(&p, &[("t", added, "")], &[]);
@@ -2008,7 +2020,7 @@ fn a_column_or_name_change_beside_a_rebuild_is_refused_and_two_plans_make_it() {
         &p,
         "the plan would rename the column `b` to `z`, beside what needs the table rebuilt",
     );
-    refused_beside(&p, COLUMN_FIRST);
+    refused_beside(&p, SEPARATE);
     let p = a_and_b("two-rename-apply", "");
     let alone = "  a: {type: integer}\n  z: {type: text}\n";
     declare(&p, &[("t", alone, "")], &[("main.t.b", "z")]);
@@ -2036,30 +2048,25 @@ fn a_column_or_name_change_beside_a_rebuild_is_refused_and_two_plans_make_it() {
     );
 }
 
-/// Where the column change can be made only by a rebuild, or only beside one,
-/// that rebuild is not built, and the refusal names the plans that are.
+/// No refusal names a route: a drop that a constraint holds, a column with a
+/// constraint of its own, and one only a rebuild adds are each refused by what
+/// they would do.
 #[test]
-fn a_column_change_only_a_rebuild_makes_is_refused_with_the_way_round_it() {
+fn a_refusal_beside_a_column_change_promises_no_route() {
     let both = "  a: {type: integer}\n  b: {type: text}\n";
-    let not_built = |said: &str, route: &str| {
-        format!(
-            "the plan would {said}, and the table rebuild that would write that is not built \
-             yet: {route}"
-        )
+    let retyped = "  a: {type: text}\n  b: {type: text}\n";
+    let c = "  a: {type: integer}\n  b: {type: text}\n  c: {type: text}\n";
+    let said_beside = |p: &SqliteProject, said: &str| {
+        refused_beside(p, &format!("the plan would {said}, beside what needs"));
+        refused_beside(p, SEPARATE);
     };
 
-    // A key's column: the constraint first, then the column.
+    // A key's column. Two plans make it, the constraint first.
     let unique = "unique:\n  uq: [b]\n";
     let p = a_and_b("route-held", unique);
     declare(&p, &[("t", "  a: {type: integer}\n", "")], &[]);
     dropped(&p, "main.t.b");
-    refused_beside(
-        &p,
-        &not_built(
-            "drop the column `b`",
-            "make two plans: drop the constraint that holds `b` first, then the column",
-        ),
-    );
+    said_beside(&p, "drop the column `b`");
     let p = a_and_b("route-held-apply", unique);
     declare(&p, &[("t", both, "")], &[]);
     one_plan(&p, "constraint.plan.json", "destructive,table-rebuild");
@@ -2067,36 +2074,50 @@ fn a_column_change_only_a_rebuild_makes_is_refused_with_the_way_round_it() {
     dropped(&p, "main.t.b");
     one_plan(&p, "column.plan.json", "destructive");
 
-    // A new column with a key on it: the column first.
-    let c = "  a: {type: integer}\n  b: {type: text}\n  c: {type: text}\n";
-    let p = a_and_b("route-new-key", "");
-    declare(&p, &[("t", c, "")], &[]);
-    assert_eq!(code(&p.pbps(&["plan"])), 0);
-    declare(&p, &[("t", c, "unique:\n  uq: [c]\n")], &[]);
-    refused_beside(
-        &p,
-        &not_built(
-            "add the column `c`",
-            "make two plans: the column `c` first, then the constraint that holds it",
-        ),
-    );
+    // A column a named check holds, beside a retype.
+    let p = a_and_b("route-checked", "checks:\n  ck: 'b <> \"\"'\n");
+    declare(&p, &[("t", "  a: {type: text}\n", "")], &[]);
+    dropped(&p, "main.t.b");
+    said_beside(&p, "drop the column `b`");
 
-    // A column `ADD COLUMN` does not take as declared.
-    let later = "add `c` nullable and with no default in one plan, and change it in the next; \
-                 the rows already there keep NULL";
-    for (tag, declared) in [
-        ("route-now", "{type: text, default: CURRENT_TIMESTAMP}"),
-        ("route-required", "{type: text, nullable: false}"),
+    // A new column with a key, and one with a foreign key, on it.
+    for (tag, constraint) in [
+        ("route-new-key", "unique:\n  uq: [c]\n"),
+        (
+            "route-new-reference",
+            "foreign_keys:\n  fk:\n    columns: [c]\n    references: main.t(id)\n",
+        ),
     ] {
         let p = a_and_b(tag, "");
         declare(&p, &[("t", c, "")], &[]);
         assert_eq!(code(&p.pbps(&["plan"])), 0);
-        let as_declared = format!("{both}  c: {declared}\n");
-        declare(&p, &[("t", &as_declared, "")], &[]);
-        refused_beside(&p, &not_built("add the column `c`", later));
+        declare(&p, &[("t", c, constraint)], &[]);
+        said_beside(&p, "add the column `c`");
     }
 
-    // A name of the rowid: no statement adds or drops it, so there is no route.
+    // A column `ADD COLUMN` does not take as declared, alone or beside a retype.
+    for (tag, rest, declared) in [
+        (
+            "route-now",
+            both,
+            "{type: text, default: CURRENT_TIMESTAMP}",
+        ),
+        ("route-required", both, "{type: text, nullable: false}"),
+        (
+            "route-required-retyped",
+            retyped,
+            "{type: text, nullable: false}",
+        ),
+    ] {
+        let p = a_and_b(tag, "");
+        declare(&p, &[("t", c, "")], &[]);
+        assert_eq!(code(&p.pbps(&["plan"])), 0);
+        let as_declared = format!("{rest}  c: {declared}\n");
+        declare(&p, &[("t", &as_declared, "")], &[]);
+        refused_beside(&p, &not_built("add the column `c`"));
+    }
+
+    // A name of the rowid, which no statement adds or drops.
     // Nothing committed: the offline plan has no baseline to refuse against,
     // and records the identity the connected one reads.
     let columns = "  a: {type: integer}\n  b: {type: text}\n";
@@ -2104,13 +2125,7 @@ fn a_column_change_only_a_rebuild_makes_is_refused_with_the_way_round_it() {
     let rowid = format!("{both}  rowid: {{type: integer}}\n");
     declare(&p, &[("t", &rowid, "")], &[]);
     assert_eq!(code(&p.pbps(&["plan"])), 0);
-    refused_against_the_database(
-        &p,
-        &not_built(
-            "add the column `rowid`",
-            "no statement adds a column named `rowid`, so give it another name",
-        ),
-    );
+    refused_against_the_database(&p, &not_built("add the column `rowid`"));
     let p = SqliteProject::new("route-drop-rowid");
     std::fs::File::create(&p.db).unwrap();
     exec_sqlite(
@@ -2124,15 +2139,9 @@ fn a_column_change_only_a_rebuild_makes_is_refused_with_the_way_round_it() {
     committed(&p);
     declare(&p, &[("t", "", "")], &[]);
     dropped(&p, "main.t.rowid");
-    refused_beside(
-        &p,
-        &not_built(
-            "drop the column `rowid`",
-            "no statement drops a column named `rowid`",
-        ),
-    );
+    refused_beside(&p, &not_built("drop the column `rowid`"));
 
-    // Replaced under its name, beside a retype: dropped first, then added.
+    // A column replaced under its name, beside a retype; and a sole one.
     let was = "columns:\n  k: {type: text}\n  j: {type: integer}\n";
     let without = "columns:\n  j: {type: integer}\n";
     let p = replaced_column("route-replaced", was, without, was, "k");
@@ -2140,17 +2149,13 @@ fn a_column_change_only_a_rebuild_makes_is_refused_with_the_way_round_it() {
         "main.t.yml",
         "table: main.t\ncolumns:\n  k: {type: text}\n  j: {type: text}\n",
     );
-    refused_against_the_database(&p, "make two plans: drop `k` first, then add it");
-
-    // A sole column replaced has nothing to stand on in between.
+    refused_against_the_database(&p, "the plan would drop the column `k`, add the column `k`");
+    refused_against_the_database(&p, SEPARATE);
     let was = "columns:\n  k: {type: text}\n";
     let without = "columns:\n  z: {type: text}\n";
     let now = "columns:\n  k: {type: text, default: CURRENT_TIMESTAMP}\n";
     let p = replaced_column("route-sole", was, without, now, "k");
-    refused_against_the_database(
-        &p,
-        "`k` is the table's only column, so no plan can drop it first",
-    );
+    refused_against_the_database(&p, &not_built("drop the column `k`, add the column `k`"));
 }
 
 /// Negatives of the refusals above: over the same names and columns, each
