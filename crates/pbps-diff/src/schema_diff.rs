@@ -105,7 +105,7 @@ use exclusions::diff_exclusions;
 pub use exclusions::holds_key_with_equality;
 pub use exclusions::may_adopt_exclusion;
 use exclusions::refuse_holders_of_dropped_column;
-use exclusions::refuse_texts_over_renamed_columns;
+use exclusions::refuse_texts_a_rebuild_would_rebind;
 pub use exclusions::retyped_column;
 pub use modules::ModuleDelta;
 use modules::diff_modules;
@@ -762,10 +762,11 @@ pub(crate) fn diff_partial_rebuilding(
     // declared parameters (#1483 review).
     // Every change is in: whichever pass produced a retype or a drop of a held
     // column is seen, not only the table loop's.
-    // Only a table the plan drops, retypes or renames a column of is read, so a
-    // plan with none clones no definition and asks nothing (DEC-3272.1).
+    // Only a table the plan drops, retypes or renames a column of, or adds one
+    // to under a name of the rowid, is read, so a plan with none clones no
+    // definition and asks nothing (DEC-3272.1).
     let mut hazards = Vec::new();
-    for (table, own_changes) in asked_tables(&changes, &standing) {
+    for (table, own_changes) in asked_tables(&changes, &standing, dialect) {
         let Some(base_name) = standing.get(table) else {
             continue;
         };
@@ -784,7 +785,7 @@ pub(crate) fn diff_partial_rebuilding(
             .flat_map(|t| t.columns.keys().map(|c| dialect.fold_ident(c.raw())))
             .collect();
         if rebuilt {
-            refuse_texts_over_renamed_columns(table, before, &own_changes, dialect, &mut errs);
+            refuse_texts_a_rebuild_would_rebind(table, before, &own_changes, dialect, &mut errs);
         }
         hazards.extend(column_hazards(
             table,

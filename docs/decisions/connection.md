@@ -3638,7 +3638,7 @@ a renamed table that is rebuilt and for no other.
 
 <a id="dec-2950-40"></a>
 
-**DEC-2950.40. A plan that rebuilds a table and renames its column keeps no check or expression of the table (#2950).**
+**DEC-2950.40. A rebuild keeps no check or expression where a column is renamed or takes a name of the rowid (#2950).**
 A rebuild writes checks and partial-index predicates again from the
 declarations. A rename rewrites only the text the file stores, and pbps never
 rewrites SQL text (DEC-3325.1). What a word of the declared text names can
@@ -3667,3 +3667,32 @@ leaves it, then the change that needs the rebuild. Measured for all three cases
 above, and for a partial index: both apply and the constraint still holds. A
 rename alone with the text left as it was is not silent: the apply's read-back
 finds it differs from what the file stores and rolls back.
+
+A column added under `rowid`, `_rowid_` or `oid` is refused in the same way.
+SQLite's `ADD COLUMN` refuses those names, so only a rebuild adds one, and it
+writes `CHECK (rowid > 0)` again beside a column `rowid`: the check then reads
+the column, NULL, and accepts `_rowid_ = -1` (measured). There is no two-plan
+remedy; it is another name, or the constraint's text changed in the same plan.
+
+Measured and left on purpose: an added column also captures a quoted string or
+a keyword that spells its name, as `CHECK (status <> "blocked")` beside a new
+`blocked` and `CHECK (v <> TRUE)` beside a new `true`. SQLite's own `ADD COLUMN`
+does that in place, with no rebuild and before rebuilds were planned, so
+refusing the rebuild's shapes would protect nobody: it is a case for #3540's
+check, in-place additions included.
+
+<a id="dec-2950-41"></a>
+
+**DEC-2950.41. Whether a rebuilt table has a renamed column is stated on the rebuild (#2950).**
+The run compares an unnamed constraint by its place alone where the plan has
+renamed a column of the table (`RebuildCheck::renamed`). The emitter is asked
+one position at a time, so it had to search the plan for that rename at every
+rebuild, which grows with the square of the tables renamed and rebuilt
+together. The differ holds every change at once and records the answer on the
+head (`RebuildTable::renamed`), as it does the rowid (DEC-2950.35). The field
+has no default.
+
+The emitter refuses a head that says other than the plan's changes, in the one
+pass it makes over a plan's rebuilds. A `true` with no rename would compare
+unnamed constraints by place and miss that two had changed order; a `false`
+with one would only refuse more.

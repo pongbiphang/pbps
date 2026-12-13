@@ -334,6 +334,11 @@ macro_rules! answers_of {
             $crate::Dialect::rowid_column(&$b, table)
         }
     };
+    (@one $b:expr, names_the_rowid) => {
+        fn names_the_rowid(&self, column: &$crate::__t::model::ColumnName) -> bool {
+            $crate::Dialect::names_the_rowid(&$b, column)
+        }
+    };
     (@one $b:expr, rebuild_performs) => {
         fn rebuild_performs(&self, change: &$crate::__t::Change) -> bool {
             $crate::Dialect::rebuild_performs(&$b, change)
@@ -532,6 +537,7 @@ mod tests {
         rebuilds_tables,
         needs_table_rebuild,
         rowid_column,
+        names_the_rowid,
         rebuild_performs,
         rebuild_heads,
         table_rebuild_refusals,

@@ -2325,7 +2325,7 @@ fn declare(p: &SqliteProject, tables: &[(&str, &str, &str)], renames: &[(&str, &
     }
 }
 
-fn refused_beside_a_rename(p: &SqliteProject, words: &[&str]) {
+fn refused_for_kept_text(p: &SqliteProject, words: &[&str]) {
     let file = p.dir.join("refused.plan.json");
     let out = p.pbps(&["plan", "--db", p.db_str(), "--out", file.to_str().unwrap()]);
     let said = stderr(&out);
@@ -2362,7 +2362,7 @@ fn a_rebuild_beside_a_rename_refuses_a_check_that_quotes_the_old_name() {
     let p = built_from("rename-quoted", &[("t", was, &one_check("\"a\" > 0"))]);
     let kept = one_check("\"a\" > 0");
     declare(&p, &[("t", now, &kept)], &[("main.t.a", "z")]);
-    refused_beside_a_rename(&p, &["check `ck`", "column `a` is renamed to `z`"]);
+    refused_for_kept_text(&p, &["check `ck`", "column `a` is renamed to `z`"]);
 
     declare(&p, &[("t", now, &one_check("\"z\" > 0"))], &[]);
     let plan = planned_rebuild(&p, "replaced.plan.json");
@@ -2379,7 +2379,7 @@ fn a_rebuild_beside_a_rename_refuses_a_check_whose_string_the_new_name_takes() {
     let text = one_check("status <> \"blocked\"");
     let p = built_from("rename-captures", &[("t", was, &text)]);
     declare(&p, &[("t", now, &text)], &[("main.t.a", "blocked")]);
-    refused_beside_a_rename(&p, &["check `ck`", "column `a` is renamed to `blocked`"]);
+    refused_for_kept_text(&p, &["check `ck`", "column `a` is renamed to `blocked`"]);
 }
 
 /// A function that shares the renamed column's name is refused too, and the
@@ -2393,7 +2393,7 @@ fn a_rebuild_beside_a_rename_of_a_function_s_namesake_takes_two_plans() {
     let text = one_check("length(b) > 0");
     let p = built_from("rename-function", &[("t", was, &text)]);
     declare(&p, &[("t", now, &text)], &[("main.t.length", "len")]);
-    refused_beside_a_rename(&p, &["check `ck`", "column `length` is renamed to `len`"]);
+    refused_for_kept_text(&p, &["check `ck`", "column `length` is renamed to `len`"]);
 
     declare(&p, &[("t", renamed, &text)], &[]);
     assert_eq!(code(&p.pbps(&["plan"])), 0);
@@ -2416,7 +2416,7 @@ fn a_rebuild_beside_a_rename_refuses_a_predicate_it_would_keep() {
     let kept = one_partial_index("id > 0");
     let p = built_from("rename-predicate", &[("t", was, &kept)]);
     declare(&p, &[("t", now, &kept)], &[("main.t.a", "z")]);
-    refused_beside_a_rename(&p, &["index `ix`", "column `a` is renamed to `z`"]);
+    refused_for_kept_text(&p, &["index `ix`", "column `a` is renamed to `z`"]);
 
     declare(&p, &[("t", now, &one_partial_index("id > 1"))], &[]);
     planned_rebuild(&p, "predicate.plan.json");
@@ -2452,6 +2452,51 @@ fn a_rebuild_beside_a_rename_plans_where_no_text_can_change_its_meaning() {
     let p = built_from("rename-recased", &[("t", was, &text)]);
     declare(&p, &[("t", recased, &text)], &[("main.t.a", "A")]);
     planned_rebuild(&p, "recased.plan.json");
+}
+
+/// Only a rebuild adds a column under a name of the rowid, and a kept check or
+/// predicate that reads the rowid by that name would read the new column. The
+/// text is not read: each kept one refuses the plan (DEC-2950.40). Negative: a
+/// text the plan replaces, a table with none, and a column under another name.
+#[test]
+fn a_rebuild_that_adds_a_name_of_the_rowid_keeps_no_check_or_predicate() {
+    let was = "  b: {type: integer}\n";
+    let with = |name: &str| format!("{was}  {name}: {{type: integer}}\n");
+    let text = one_check("b > 0");
+    for (tag, name, kept, object) in [
+        ("rowid-added", "rowid", &text, "check `ck`"),
+        ("rowid-under-added", "_rowid_", &text, "check `ck`"),
+        ("oid-added", "OID", &text, "check `ck`"),
+        (
+            "rowid-predicate",
+            "rowid",
+            &one_partial_index("b > 0"),
+            "index `ix`",
+        ),
+    ] {
+        let p = built_from(tag, &[("t", was, kept)]);
+        declare(&p, &[("t", &with(name), kept)], &[]);
+        let added = format!("column `{name}` is added under a name of the rowid");
+        // The identities the plan against the database reads.
+        assert_eq!(code(&p.pbps(&["plan"])), 0, "{tag}");
+        refused_for_kept_text(&p, &[object, &added]);
+    }
+
+    let p = built_from("rowid-replaced", &[("t", was, &text)]);
+    declare(&p, &[("t", &with("rowid"), &one_check("b > 1"))], &[]);
+    planned_rebuild(&p, "replaced.plan.json");
+
+    let plain = "indexes:\n  ix: {columns: [b]}\n";
+    let p = built_from("rowid-names-only", &[("t", was, plain)]);
+    declare(&p, &[("t", &with("rowid"), plain)], &[]);
+    let plan = planned_rebuild(&p, "names.plan.json");
+    applies_and_settles(&p, &plan, "table-rebuild");
+
+    // A retype asks the kept check here, so only the name keeps it.
+    let p = built_from("another-name-added", &[("t", was, &text)]);
+    let other = "  b: {type: text}\n  row_id: {type: integer}\n";
+    declare(&p, &[("t", other, &text)], &[]);
+    planned_rebuild(&p, "other.plan.json");
 }
 
 const CHILD_OF_ITEMS: &str = "\
@@ -2920,6 +2965,7 @@ impl HandRebuild {
         let baseline = read_baseline(&self.p.db, table);
         pbps_model::Change::Table(pbps_model::TableChange::RebuildTable {
             rowid: rowid_of(&held, &held),
+            renamed: false,
             uid: uid_of(&self.plan, &name),
             name,
             before: Box::new(held.clone()),
@@ -2975,6 +3021,7 @@ impl HandRebuild {
         let mut plan = self.plan.clone();
         let rebuild = pbps_model::Change::Table(pbps_model::TableChange::RebuildTable {
             rowid: rowid_of(&self.before, &self.after),
+            renamed: false,
             uid: self.uid.clone(),
             name: self.name.clone(),
             before: Box::new(self.before.clone()),
@@ -3201,6 +3248,7 @@ fn a_staged_rebuild_is_refused_before_anything_runs() {
     staged.changes.changes = vec![pbps_model::PlannedChange::new(pbps_model::Change::Table(
         pbps_model::TableChange::RebuildTable {
             rowid: rowid_of(&r.before, &r.before),
+            renamed: false,
             uid: r.uid.clone(),
             name: r.name.clone(),
             before: Box::new(r.before.clone()),

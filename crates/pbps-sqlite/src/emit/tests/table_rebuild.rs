@@ -74,6 +74,7 @@ fn rebuild_of(
         layout: Box::new(layout),
         statistics,
         max_rows: pbps_model::DEFAULT_REBUILD_MAX_ROWS,
+        renamed: false,
     }))
 }
 
@@ -448,7 +449,7 @@ fn a_change_the_rebuild_performs_is_refused_anywhere_but_behind_it() {
         to: "a".into(),
         table_was: None,
     }));
-    let out = emitted(&[rename, head.clone(), part.clone()]).expect("emits");
+    let out = emitted(&[rename, renaming(head.clone()), part.clone()]).expect("emits");
     assert!(out[0].sql.starts_with("ALTER TABLE"), "{}", out[0].sql);
 
     let words = refused(&[head.clone(), part, head]);
@@ -680,13 +681,22 @@ fn block(table: &str) -> Vec<PlannedChange> {
     parts
 }
 
-/// Each rebuild asks whether its table has a renamed column, of the changes
-/// ahead of the first rebuild and of no other: none of them, in a plan that
-/// renames nothing. Negative: where there are renames, each table still finds
-/// its own and no other's.
+/// A rebuild's head, saying that the plan renames a column of its table.
+fn renaming(mut head: PlannedChange) -> PlannedChange {
+    let Change::Table(TableChange::RebuildTable { renamed, .. }) = &mut head.change else {
+        panic!("no rebuild");
+    };
+    *renamed = true;
+    head
+}
+
+/// A rebuild's head says whether the plan renames a column of its table, so no
+/// head searches the plan for the rename: each reads back only to the rebuild
+/// before it, and all of them together read the plan once. Negative: a head
+/// that says other than the plan's changes is refused, both ways.
 #[test]
-fn a_column_rename_is_searched_for_only_ahead_of_the_first_rebuild() {
-    use table_rebuild::RENAMES_SEARCHED;
+fn a_head_says_whether_its_table_has_a_renamed_column_and_none_searches_for_it() {
+    use table_rebuild::READ_BACK;
     let rename = |table: &str| {
         PlannedChange::new(Change::Column(ColumnChange::RenameColumn {
             uid: uid(UidKind::Column, table),
@@ -696,22 +706,38 @@ fn a_column_rename_is_searched_for_only_ahead_of_the_first_rebuild() {
             table_was: None,
         }))
     };
-    let asked = |changes: &[PlannedChange]| {
-        let read = RENAMES_SEARCHED.with(std::cell::Cell::get);
-        let flags: Vec<bool> = emitted(changes)
+    let renamed_block = |table: &str| {
+        let mut block = block(table);
+        block[0] = renaming(block[0].clone());
+        block
+    };
+    let flags = |changes: &[PlannedChange]| -> Vec<bool> {
+        emitted(changes)
             .expect("emits")
             .iter()
             .filter_map(|statement| statement.rebuild.as_ref().map(|check| check.renamed))
-            .collect();
-        (flags, RENAMES_SEARCHED.with(std::cell::Cell::get) - read)
+            .collect()
     };
-    let blocks = [block("t"), block("u")].concat();
 
-    assert_eq!(asked(&blocks), (vec![false, false], 0));
-    let both = [vec![rename("t"), rename("u")], blocks.clone()].concat();
-    assert_eq!(asked(&both), (vec![true, true], 3));
-    let second = [vec![rename("u")], blocks].concat();
-    assert_eq!(asked(&second), (vec![false, true], 2));
+    const TABLES: [&str; 8] = ["t", "u", "v", "w", "x", "y", "z", "q"];
+    let mut changes: Vec<_> = TABLES.iter().map(|t| rename(t)).collect();
+    changes.extend(TABLES.iter().flat_map(|t| renamed_block(t)));
+    let read = READ_BACK.with(std::cell::Cell::get);
+    assert_eq!(flags(&changes), [true; 8]);
+    // The first rebuild reads the eight renames ahead of it, and each later one
+    // the three parts and the head of the rebuild before it.
+    assert_eq!(READ_BACK.with(std::cell::Cell::get) - read, 8 + 7 * 4);
+
+    let one = [vec![rename("u")], block("t"), renamed_block("u")].concat();
+    assert_eq!(flags(&one), [false, true]);
+    for said_wrong in [
+        [vec![rename("t")], block("t")].concat(),
+        renamed_block("t"),
+        [vec![rename("t")], block("t"), renamed_block("u")].concat(),
+    ] {
+        let words = refused(&said_wrong);
+        assert!(words.contains("renamed as its changes do"), "{words}");
+    }
 }
 
 fn table_of_three() -> Table {

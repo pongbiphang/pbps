@@ -26,6 +26,10 @@ impl Dialect for Rebuilds {
         matches!(change, Change::Column(ColumnChange::AlterColumnType { .. }))
     }
 
+    fn names_the_rowid(&self, column: &ColumnName) -> bool {
+        column.raw() == "rowid"
+    }
+
     fn rebuild_performs(&self, change: &Change) -> bool {
         !matches!(change, Change::Column(ColumnChange::RenameColumn { .. }))
             && matches!(
@@ -283,25 +287,29 @@ fn a_renamed_column_stays_in_place_before_the_rebuild() {
     assert_eq!(names(after), ["a", "z"]);
 }
 
-/// SQLite's emitter looks for a table's column renames no further than the
-/// first rebuild, so every table's come ahead of every rebuild.
+/// Each head says whether its own table has a renamed column, which its
+/// emitter takes from there and does not search for.
 #[test]
-fn every_column_rename_comes_ahead_of_every_rebuild() {
+fn a_rebuild_says_whether_its_table_has_a_renamed_column() {
     let columns: Declared<'_> = &[("a", "int", "a"), ("b", "int", "b")];
-    let after: Declared<'_> = &[("a", "bigint", "a"), ("z", "int", "b")];
+    let retyped: Declared<'_> = &[("a", "bigint", "a"), ("b", "int", "b")];
+    let renamed: Declared<'_> = &[("a", "bigint", "a"), ("z", "int", "b")];
     let base = side(&[("x", columns), ("y", columns)]);
-    let declared = side(&[("x", after), ("y", after)]);
-    assert_eq!(
-        steps(&plan(&base, &declared, &facts(&[("x", 9), ("y", 3)]))),
-        [
-            "rename column x",
-            "rename column y",
-            "rebuild table y",
-            "alter column type y",
-            "rebuild table x",
-            "alter column type x"
-        ]
-    );
+    let declared = side(&[("x", renamed), ("y", retyped)]);
+    let said: Vec<(String, bool)> = plan(&base, &declared, &facts(&[("x", 9), ("y", 3)]))
+        .changes
+        .changes
+        .iter()
+        .filter_map(|planned| {
+            if let Change::Table(TableChange::RebuildTable { name, renamed, .. }) = &planned.change
+            {
+                Some((name.name.clone(), *renamed))
+            } else {
+                None
+            }
+        })
+        .collect();
+    assert_eq!(said, [("y".to_owned(), false), ("x".to_owned(), true)]);
 }
 
 /// A rename onto the name of a column the same plan drops would run before the
@@ -422,11 +430,11 @@ fn a_table_rename_chain_beside_a_rebuild_is_planned() {
 }
 
 /// What a rebuild writes again from text is kept only where no column of the
-/// table takes a new name, and the text is not read to decide it
-/// (DEC-2950.40). Negative: an index over columns alone, the same plan with no
-/// rename, and texts the plan replaces.
+/// table takes a new name or a name of the rowid, and the text is not read to
+/// decide it (DEC-2950.40). Negative: an index over columns alone, the same plan
+/// with neither, and texts the plan replaces.
 #[test]
-fn a_rebuild_beside_a_column_rename_refuses_every_kept_text() {
+fn a_rebuild_beside_a_rename_or_a_rowid_name_refuses_every_kept_text() {
     // `b` is the column renamed; no text here names it.
     let side_of = |column_name: &str, a: &str, text: &str| {
         let mut side = side(&[("t", &[("a", a, "a"), (column_name, "int", "b")])]);
@@ -481,4 +489,24 @@ fn a_rebuild_beside_a_column_rename_refuses_every_kept_text() {
     );
     assert!(refused(&side_of("b", "bigint", "a > 0")).is_empty());
     assert!(refused(&side_of("z", "bigint", "a > 1")).is_empty());
+
+    // A column added under a name of the rowid is the same question. Negative:
+    // one under another name is not.
+    let added = |column_name: &str| {
+        let mut declared = side_of("b", "bigint", "a > 0");
+        let t = declared.0.tables.get_mut(&name("t")).unwrap();
+        t.columns.insert(column_name.into(), column("int"));
+        declared.1.columns.insert(
+            Uid::derived(UidKind::Column, "t.added", 0),
+            name("t").column(column_name),
+        );
+        declared
+    };
+    assert_eq!(refused(&added("rowid")), ["check ck", "index partial"]);
+    assert!(refused(&added("c")).is_empty());
+    // An offline plan, which has no facts of the database, refuses alike.
+    for declared in [added("rowid"), side_of("z", "bigint", "a > 0")] {
+        let offline = plan(&base, &declared, &Hints::default());
+        assert_eq!(offline.errors.len(), 2, "{:?}", offline.errors);
+    }
 }

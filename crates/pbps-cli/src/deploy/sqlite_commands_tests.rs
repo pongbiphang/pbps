@@ -996,6 +996,7 @@ indexes:
         layout: Box::new(order),
         statistics: false,
         max_rows: pbps_model::DEFAULT_REBUILD_MAX_ROWS,
+        renamed: false,
     });
     plan.changes
         .changes

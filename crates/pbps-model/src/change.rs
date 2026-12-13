@@ -1412,6 +1412,12 @@ pub enum TableChange {
         /// rows is read from here by the risk gate, the plan rules and the
         /// plan's lines, so that none of them judges it from a column's types.
         rowid: RowidColumns,
+        /// The plan renames a column of the table, so SQLite spells anew the
+        /// text of an unnamed constraint over it, and the name derived from
+        /// that text: the run compares those by their place. Said by the
+        /// differ, which holds every change, and the emitter refuses a plan
+        /// whose changes say otherwise. No default, as the fields above.
+        renamed: bool,
     },
 }
 
@@ -5037,6 +5043,7 @@ mod tests {
         let table = TableName::new("main", "t");
         let rebuild = Change::Table(TableChange::RebuildTable {
             rowid: Default::default(),
+            renamed: false,
             uid: "t_aaaaaa".parse().unwrap(),
             name: table.clone(),
             before: Box::default(),

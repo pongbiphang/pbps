@@ -1171,6 +1171,7 @@ mod tests {
             changes: vec![
                 PlannedChange::new(pbps_model::Change::Table(TableChange::RebuildTable {
                     rowid: Default::default(),
+                    renamed: false,
                     uid: uid(UidKind::Table, 0),
                     name: name.clone(),
                     before: Box::new(before),

@@ -248,37 +248,62 @@ pub(super) fn column_hazards<'a>(
 }
 
 /// A rebuild writes kept checks and predicates again from their declared text,
-/// and only the engine knows what a word of it names once a column has a new
-/// name. So the text is not read: in a plan that renames a column of the table,
-/// each kept check, and each kept index that has a predicate or a key that is
-/// not a column, is refused (DEC-2950.40).
-pub(super) fn refuse_texts_over_renamed_columns(
+/// and only the engine knows what a word of it names once the table's columns
+/// have other names. So the text is not read: where the plan renames a column of
+/// the table, or adds one under a name of the rowid, each kept check, and each
+/// kept index that has a predicate or a key that is not a column, is refused
+/// (DEC-2950.40).
+pub(super) fn refuse_texts_a_rebuild_would_rebind(
     name: &TableName,
     before: &Table,
     changes: &[&Change],
     dialect: &(impl Dialect + ?Sized),
     errs: &mut Vec<DiffError>,
 ) {
+    enum Why<'a> {
+        Renamed(&'a ColumnName, &'a ColumnName),
+        Rowid(&'a ColumnName),
+    }
     let renamed = changes.iter().find_map(|change| {
         if let Change::Column(ColumnChange::RenameColumn { from, to, .. }) = change
             && dialect.fold_ident(from.raw()) != dialect.fold_ident(to.raw())
         {
-            Some((from.shown(), to.shown()))
+            Some(Why::Renamed(from, to))
         } else {
             None
         }
     });
-    let Some((old, new)) = renamed else {
+    let added = || {
+        changes.iter().find_map(|change| {
+            if let Change::Column(ColumnChange::AddColumn { name, .. }) = change
+                && dialect.names_the_rowid(name)
+            {
+                Some(Why::Rowid(name))
+            } else {
+                None
+            }
+        })
+    };
+    let Some(why) = renamed.or_else(added) else {
         return;
     };
-    let reason = |object: &str| {
-        format!(
-            "column `{old}` is renamed to `{new}` in the plan that rebuilds its table, and the \
-             rebuild would write the {object} again from its declared text, which may be read \
+    let reason = |object: &str| match why {
+        Why::Renamed(from, to) => format!(
+            "column `{}` is renamed to `{}` in the plan that rebuilds its table, and the rebuild \
+             would write the {object} again from its declared text, which may be read \
              differently once the column has its new name; rename the column in a plan of its \
              own first, writing the text as the rename leaves it, then make the change that \
-             needs the rebuild (#3540)"
-        )
+             needs the rebuild (#3540)",
+            from.shown(),
+            to.shown()
+        ),
+        Why::Rowid(column) => format!(
+            "column `{}` is added under a name of the rowid, which only a rebuild can do, and \
+             the rebuild would write the {object} again from its declared text, where a word \
+             that reads the rowid by that name would read the new column instead; give the \
+             column another name, or change the {object}'s text in the same plan (#3540)",
+            column.shown()
+        ),
     };
     let released = Released::of(name, changes.iter().copied());
     for key in before.checks.keys() {
@@ -422,17 +447,20 @@ pub fn retyped_column(change: &Change) -> Option<&ColumnRef> {
     }
 }
 
-/// The tables [`column_hazards`] has anything to ask of, each with all of its
-/// changes: those of `standing` (declared name to base name) that the plan
-/// drops, retypes or renames a column of. Gathered in one pass over the list, so
-/// a plan with none asks no table and costs one scan.
+/// The tables whose kept objects the plan has anything to ask of, each with all
+/// of its changes: those of `standing` (declared name to base name) that the
+/// plan drops, retypes or renames a column of, or adds one to under a name of
+/// the rowid. Gathered in one pass over the list, so a plan with none asks no
+/// table and costs one scan.
 pub(super) fn asked_tables<'a>(
     changes: &'a [Change],
     standing: &BTreeMap<TableName, TableName>,
+    dialect: &(impl Dialect + ?Sized),
 ) -> BTreeMap<&'a TableName, Vec<&'a Change>> {
     let asks = |c: &Change| {
-        use ColumnChange::{DropColumn, RenameColumn};
+        use ColumnChange::{AddColumn, DropColumn, RenameColumn};
         matches!(c, Change::Column(DropColumn { .. } | RenameColumn { .. }))
+            || matches!(c, Change::Column(AddColumn { name, .. }) if dialect.names_the_rowid(name))
             || retyped_column(c).is_some()
     };
     let asked: BTreeSet<&TableName> = changes

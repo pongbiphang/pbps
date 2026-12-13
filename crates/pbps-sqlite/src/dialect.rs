@@ -190,6 +190,10 @@ impl Dialect for Sqlite {
         crate::emit::table_rebuild::alias(table)
     }
 
+    fn names_the_rowid(&self, column: &pbps_model::ColumnName) -> bool {
+        crate::emit::is_rowid_name(column.raw())
+    }
+
     fn needs_table_rebuild(&self, change: &pbps_model::Change) -> bool {
         crate::emit::need::reason(change).is_some()
     }

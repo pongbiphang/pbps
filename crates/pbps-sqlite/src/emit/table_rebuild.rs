@@ -229,8 +229,8 @@ thread_local! {
     pub(crate) static HEAD_WALKS: std::cell::Cell<usize> = const { std::cell::Cell::new(0) };
     /// How often it checked every rebuild of a plan.
     pub(crate) static WHOLE_PLAN_CHECKS: std::cell::Cell<usize> = const { std::cell::Cell::new(0) };
-    /// How many changes the searches for a column rename read.
-    pub(crate) static RENAMES_SEARCHED: std::cell::Cell<usize> = const { std::cell::Cell::new(0) };
+    /// How many changes the looks back for an earlier rebuild read.
+    pub(crate) static READ_BACK: std::cell::Cell<usize> = const { std::cell::Cell::new(0) };
 }
 
 /// The position of the rebuild the change at `position` is a part of.
@@ -270,16 +270,23 @@ pub(crate) fn heads(changes: &[PlannedChange]) -> Vec<Option<usize>> {
         .collect()
 }
 
-/// Refuses a plan that rebuilds a table twice, or holds a change of a rebuilt
-/// table apart from its rebuild. Written on its own, such a change would act on
-/// the table before the copy or after, which is not the plan that was reviewed.
+/// Refuses a plan that rebuilds a table twice, holds a change of a rebuilt
+/// table apart from its rebuild, or says of a rebuild other than its changes do
+/// whether a column of the table is renamed. A change apart, written on its
+/// own, would act on the table before the copy or after, which is not the plan
+/// that was reviewed; and a rename said of a table that has none would leave the
+/// order of its unnamed constraints compared by place.
 fn each_rebuild_stands_whole(changes: &[PlannedChange]) -> Result<(), DialectError> {
     #[cfg(test)]
     WHOLE_PLAN_CHECKS.with(|count| count.set(count.get() + 1));
     // A table's two names as SQLite compares them, to its rebuild.
     let folded = |t: &TableName| (t.schema.to_ascii_lowercase(), t.name.to_ascii_lowercase());
     let mut rebuilds = BTreeMap::new();
+    let mut renames = BTreeSet::new();
     for (at, planned) in changes.iter().enumerate() {
+        if let Change::Column(ColumnChange::RenameColumn { table, .. }) = &planned.change {
+            renames.insert(folded(table));
+        }
         if let Some(name) = rebuilt(&planned.change)
             && rebuilds.insert(folded(name), (at, name)).is_some()
         {
@@ -299,7 +306,29 @@ fn each_rebuild_stands_whole(changes: &[PlannedChange]) -> Result<(), DialectErr
             )));
         }
     }
+    for (table, &(at, name)) in &rebuilds {
+        if let Change::Table(TableChange::RebuildTable { renamed, .. }) = &changes[at].change
+            && *renamed != renames.contains(table)
+        {
+            return Err(invalid(format!(
+                "the rebuild of `{}`: the plan does not say whether a column of the table is \
+                 renamed as its changes do",
+                name.shown()
+            )));
+        }
+    }
     Ok(())
+}
+
+/// Whether no rebuild is ahead of the one at `head`. Read backwards: a later
+/// rebuild meets the one before it within that one's changes, so asking it of
+/// every head reads the plan once, whatever stands ahead of the first.
+fn first_rebuild(changes: &[PlannedChange], head: usize) -> bool {
+    !changes[..head].iter().rev().any(|planned| {
+        #[cfg(test)]
+        READ_BACK.with(|count| count.set(count.get() + 1));
+        rebuilt(&planned.change).is_some()
+    })
 }
 
 /// The parts of the rebuild of `table` at `head`.
@@ -353,6 +382,7 @@ pub(crate) fn emit(changes: &[PlannedChange], head: usize) -> Sql {
         statistics,
         max_rows,
         rowid,
+        renamed,
     }) = &changes[head].change
     else {
         return Err(invalid("this change is not a table rebuild".to_owned()));
@@ -363,7 +393,8 @@ pub(crate) fn emit(changes: &[PlannedChange], head: usize) -> Sql {
         .map_err(|why| invalid(format!("the rebuild of `{shown}`: {why}")))?;
     // Asked at the plan's first rebuild, of all of them: every pass over a plan
     // emits that one, and no later one reads the whole plan again.
-    if !changes[..head].iter().any(|p| rebuilt(&p.change).is_some()) {
+    let first = first_rebuild(changes, head);
+    if first {
         each_rebuild_stands_whole(changes)?;
     }
     let made = replayed(before, parts(changes, head, name))
@@ -455,24 +486,13 @@ pub(crate) fn emit(changes: &[PlannedChange], head: usize) -> Sql {
         table: name.clone(),
         columns: before.columns.keys().cloned().collect(),
         layout: (**stored).clone(),
-        // The order puts column renames ahead of every rebuild, so the search
-        // ends at the first one. A rename it missed would leave the layout
-        // compared by name, which only refuses more.
-        renamed: changes
-            .iter()
-            .take_while(|planned| rebuilt(&planned.change).is_none())
-            .any(|planned| {
-                #[cfg(test)]
-                RENAMES_SEARCHED.with(|count| count.set(count.get() + 1));
-                matches!(&planned.change, Change::Column(ColumnChange::RenameColumn { table, .. })
-                    if is_of(Some(table), name))
-            }),
+        renamed: *renamed,
         statistics: *statistics,
         max_rows: *max_rows,
         // A key column replaced under its name is another key, whatever it reads as.
         key_changes: key_columns(before) != key_columns(after)
             || key_columns(after).is_some_and(|key| key.iter().any(|c| added.contains(&c))),
-        sequence: sequence(changes, head),
+        sequence: first.then(|| sequence(changes)),
         new_key,
     });
 
@@ -555,14 +575,8 @@ pub(crate) fn emit(changes: &[PlannedChange], head: usize) -> Sql {
 }
 
 /// What the plan does to the order of the tables and to the keys between them,
-/// for the first of its rebuilds to ask about: `None` for a later one.
-fn sequence(changes: &[PlannedChange], head: usize) -> Option<RebuildSequence> {
-    if changes[..head]
-        .iter()
-        .any(|planned| rebuilt(&planned.change).is_some())
-    {
-        return None;
-    }
+/// for the first of its rebuilds to ask about.
+fn sequence(changes: &[PlannedChange]) -> RebuildSequence {
     let mut found = RebuildSequence {
         rebuilds: Vec::new(),
         creates: Vec::new(),
@@ -614,7 +628,7 @@ fn sequence(changes: &[PlannedChange], head: usize) -> Option<RebuildSequence> {
             });
         }
     }
-    Some(found)
+    found
 }
 
 /// The column that is the table's rowid, if its key is.

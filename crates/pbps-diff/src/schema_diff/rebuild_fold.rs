@@ -32,6 +32,17 @@ pub(super) fn add_heads(
         .into_keys()
         .cloned()
         .collect();
+    // Read once, for each head to look itself up in.
+    let renaming: BTreeSet<TableName> = changes
+        .iter()
+        .filter_map(|change| {
+            if let Change::Column(ColumnChange::RenameColumn { table, .. }) = change {
+                Some(table.clone())
+            } else {
+                None
+            }
+        })
+        .collect();
     for name in asked {
         let Some((uid, base_name)) = standing(base, identity, &name) else {
             continue;
@@ -66,6 +77,7 @@ pub(super) fn add_heads(
                     .is_some_and(|uid| base.ids.columns.contains_key(uid))
             },
         );
+        let renamed = renaming.contains(&name);
         changes.push(Change::Table(TableChange::RebuildTable {
             uid,
             name,
@@ -75,6 +87,7 @@ pub(super) fn add_heads(
             statistics: facts.statistics,
             max_rows: DEFAULT_REBUILD_MAX_ROWS,
             rowid,
+            renamed,
         }));
     }
     errs

@@ -3539,7 +3539,11 @@ The plan is refused by name, and no plan file is written:
 - where the plan also renames a column of the table (a change of case aside)
   and keeps any check of it, or any partial index: the rebuild writes their
   declared text, and what a word in it names can change with the rename. Rename
-  in a plan of its own first (DEC-2950.40). Offline too.
+  in a plan of its own first (DEC-2950.40). Offline too;
+- where the plan adds a column named `rowid`, `_rowid_` or `oid` to a table that
+  keeps a check or a partial index, which a rebuild alone can add: give the
+  column another name, or change the text in the same plan (DEC-2950.40).
+  Offline too.
 
 A trigger on a table the plan only changes in place refuses nothing.
 

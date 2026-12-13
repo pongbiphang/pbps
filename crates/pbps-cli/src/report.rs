@@ -3022,6 +3022,7 @@ mod tests {
         };
         let head = PlannedChange::new(Change::Table(TableChange::RebuildTable {
             rowid: Default::default(),
+            renamed: false,
             uid: "t_aaaaaa".parse().unwrap(),
             name: table.clone(),
             before: Box::default(),

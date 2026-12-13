@@ -114,6 +114,7 @@ fn a_layout_that_misses_adds_or_repeats_a_part_does_not_fit() {
 fn plan(layout: StoredLayout, statistics: bool) -> SavedPlan {
     let rebuild = Change::Table(TableChange::RebuildTable {
         rowid: Default::default(),
+        renamed: false,
         uid: "t_aaaaaa".parse().expect("a uid"),
         name: TableName::new("main", "t"),
         before: Box::new(full()),

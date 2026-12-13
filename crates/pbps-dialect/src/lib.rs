@@ -3827,6 +3827,13 @@ pub trait Dialect {
         None
     }
 
+    /// Whether a column under this name takes one of the names the engine gives
+    /// each row's own number, so that text reading the number by it reads the
+    /// column instead. `false`, the default.
+    fn names_the_rowid(&self, _column: &pbps_model::ColumnName) -> bool {
+        false
+    }
+
     /// Whether a rebuild of its table performs `change`, as a part of it that
     /// writes no statement of its own where it stands behind the rebuild. The
     /// differ asks it to put every such change of a rebuilt table there. The
