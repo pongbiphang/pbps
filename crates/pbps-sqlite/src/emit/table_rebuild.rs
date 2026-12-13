@@ -7,7 +7,7 @@
 //! foldable changes of its table that follow it with nothing between. A part
 //! writes no statement, and its rebuild writes them all.
 
-use std::collections::BTreeSet;
+use std::collections::{BTreeMap, BTreeSet};
 
 use pbps_dialect::{Created, DialectError, NewKey, RebuildCheck, RebuildSequence, WrittenTable};
 use pbps_model::{
@@ -223,11 +223,21 @@ fn is_of(found: Option<&TableName>, table: &TableName) -> bool {
     })
 }
 
+#[cfg(test)]
+thread_local! {
+    /// How often this thread walked back for one change's rebuild.
+    pub(crate) static HEAD_WALKS: std::cell::Cell<usize> = const { std::cell::Cell::new(0) };
+    /// How often it checked every rebuild of a plan.
+    pub(crate) static WHOLE_PLAN_CHECKS: std::cell::Cell<usize> = const { std::cell::Cell::new(0) };
+}
+
 /// The position of the rebuild the change at `position` is a part of.
 ///
 /// The walk back is bounded by the run of foldable changes on one table: it
 /// stops at the first change that is not one of them.
 pub(crate) fn head_of(changes: &[PlannedChange], position: usize) -> Option<usize> {
+    #[cfg(test)]
+    HEAD_WALKS.with(|count| count.set(count.get() + 1));
     let table = foldable(&changes[position].change)?;
     for (at, before) in changes[..position].iter().enumerate().rev() {
         if let Some(name) = rebuilt(&before.change) {
@@ -256,6 +266,38 @@ pub(crate) fn heads(changes: &[PlannedChange]) -> Vec<Option<usize>> {
             current.map(|(head, _)| head)
         })
         .collect()
+}
+
+/// Refuses a plan that rebuilds a table twice, or holds a change of a rebuilt
+/// table apart from its rebuild. Written on its own, such a change would act on
+/// the table before the copy or after, which is not the plan that was reviewed.
+fn each_rebuild_stands_whole(changes: &[PlannedChange]) -> Result<(), DialectError> {
+    #[cfg(test)]
+    WHOLE_PLAN_CHECKS.with(|count| count.set(count.get() + 1));
+    // A table's two names as SQLite compares them, to its rebuild.
+    let folded = |t: &TableName| (t.schema.to_ascii_lowercase(), t.name.to_ascii_lowercase());
+    let mut rebuilds = BTreeMap::new();
+    for (at, planned) in changes.iter().enumerate() {
+        if let Some(name) = rebuilt(&planned.change)
+            && rebuilds.insert(folded(name), (at, name)).is_some()
+        {
+            let shown = name.shown();
+            return Err(invalid(format!("`{shown}` is rebuilt twice in one plan")));
+        }
+    }
+    for (planned, head) in changes.iter().zip(heads(changes)) {
+        let own = foldable(&planned.change).and_then(|t| rebuilds.get(&folded(t)));
+        if let Some(&(at, name)) = own
+            && head != Some(at)
+        {
+            return Err(invalid(format!(
+                "a change of `{}` stands apart from the rebuild of that table; the changes a \
+                 rebuild performs follow it with nothing between",
+                name.shown()
+            )));
+        }
+    }
+    Ok(())
 }
 
 /// The parts of the rebuild of `table` at `head`.
@@ -317,27 +359,10 @@ pub(crate) fn emit(changes: &[PlannedChange], head: usize) -> Sql {
     stored
         .fits(before)
         .map_err(|why| invalid(format!("the rebuild of `{shown}`: {why}")))?;
-    if changes
-        .iter()
-        .filter(|planned| is_of(rebuilt(&planned.change), name))
-        .count()
-        > 1
-    {
-        return Err(invalid(format!("`{shown}` is rebuilt twice in one plan")));
-    }
-    // Written on its own, a change the rebuild performs would act on the table
-    // before the copy or after, which is not the plan that was reviewed. Asked
-    // here, once for each rebuild, so no other change reads the plan for it.
-    let end = head + 1 + parts(changes, head, name).count();
-    if changes
-        .iter()
-        .enumerate()
-        .any(|(at, planned)| !(head..end).contains(&at) && is_of(foldable(&planned.change), name))
-    {
-        return Err(invalid(format!(
-            "a change of `{shown}` stands apart from the rebuild of that table; the changes a \
-             rebuild performs follow it with nothing between"
-        )));
+    // Asked at the plan's first rebuild, of all of them: every pass over a plan
+    // emits that one, and no later one reads the whole plan again.
+    if !changes[..head].iter().any(|p| rebuilt(&p.change).is_some()) {
+        each_rebuild_stands_whole(changes)?;
     }
     let made = replayed(before, parts(changes, head, name))
         .map_err(|why| invalid(format!("the rebuild of `{shown}`: {why}")))?;

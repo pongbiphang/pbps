@@ -247,6 +247,61 @@ pub(super) fn column_hazards<'a>(
     stated
 }
 
+/// A rebuild writes kept checks and predicates again from their text, which a
+/// rename does not rewrite: the old name there binds to no column, or to the one
+/// that takes it. Refused (DEC-2950.40).
+pub(super) fn refuse_texts_over_renamed_columns(
+    name: &TableName,
+    before: &Table,
+    changes: &[&Change],
+    dialect: &(impl Dialect + ?Sized),
+    errs: &mut Vec<DiffError>,
+) {
+    let released = Released::of(name, changes.iter().copied());
+    for change in changes {
+        let Change::Column(ColumnChange::RenameColumn { from, to, .. }) = change else {
+            continue;
+        };
+        if dialect.fold_ident(from.raw()) == dialect.fold_ident(to.raw()) {
+            continue;
+        }
+        let (old, new) = (from.shown(), to.shown());
+        let reason = |object: &str| {
+            format!(
+                "column `{old}` is renamed to `{new}` while the {object} still reads the old name, \
+                 which the rebuild would write again; write the new name there in the same plan"
+            )
+        };
+        for (key, check) in &before.checks {
+            if !released.checks.contains(key)
+                && dialect.generation_may_read_column(&check.expression, from)
+            {
+                let (table, name, reason) = (name.clone(), key.clone(), reason("check"));
+                errs.push(DiffError::CheckRefused {
+                    table,
+                    name,
+                    reason,
+                });
+            }
+        }
+        for (key, index) in &before.indexes {
+            // A key that is a column is renamed with it; only text is not.
+            let texts = index.columns.iter().map(|c| &c.key);
+            let texts = texts.filter(|key| key.column().is_none());
+            if !released.indexes.contains(key)
+                && holds_column(texts, &[], index.filter.as_deref(), from, dialect)
+            {
+                let (table, name, reason) = (name.clone(), key.clone(), reason("index"));
+                errs.push(DiffError::IndexRefused {
+                    table,
+                    name,
+                    reason,
+                });
+            }
+        }
+    }
+}
+
 /// The objects of one table that a plan's changes drop, by kind: a pure drop and
 /// a replacement's drop half alike. Built once from the table's changes, so each
 /// holder of each dropped column is a lookup and not another search of the list
@@ -366,19 +421,21 @@ pub fn retyped_column(change: &Change) -> Option<&ColumnRef> {
 }
 
 /// The tables [`column_hazards`] has anything to ask of, each with all of its
-/// changes: those of `standing` (declared name to base name) that the plan drops
-/// or retypes a column of. Gathered in one pass over the list, so a plan with
-/// neither asks no table and costs one scan.
+/// changes: those of `standing` (declared name to base name) that the plan
+/// drops, retypes or renames a column of. Gathered in one pass over the list, so
+/// a plan with none asks no table and costs one scan.
 pub(super) fn asked_tables<'a>(
     changes: &'a [Change],
     standing: &BTreeMap<TableName, TableName>,
 ) -> BTreeMap<&'a TableName, Vec<&'a Change>> {
-    let drops_or_retypes = |c: &Change| {
-        matches!(c, Change::Column(ColumnChange::DropColumn { .. })) || retyped_column(c).is_some()
+    let asks = |c: &Change| {
+        use ColumnChange::{DropColumn, RenameColumn};
+        matches!(c, Change::Column(DropColumn { .. } | RenameColumn { .. }))
+            || retyped_column(c).is_some()
     };
     let asked: BTreeSet<&TableName> = changes
         .iter()
-        .filter(|c| drops_or_retypes(c))
+        .filter(|c| asks(c))
         .filter_map(Change::table)
         .filter(|t| standing.contains_key(*t))
         .collect();

@@ -637,6 +637,60 @@ fn counted(changes: &[PlannedChange], mode: PlanMode) -> Result<usize, DialectEr
     })
 }
 
+/// A plan of many parts and several rebuilds is read a fixed number of times:
+/// the refusal asked before any catalog read walks back for no part, and an
+/// emission checks the rebuilds whole once. Negative: the parts without their
+/// rebuild are still refused.
+#[test]
+fn a_plan_of_rebuilds_is_not_read_again_for_each_part_or_table() {
+    use table_rebuild::{HEAD_WALKS, WHOLE_PLAN_CHECKS};
+    let of = |table: &str| {
+        let mut before = table_of_three();
+        let after = before.clone();
+        before.columns.values_mut().for_each(|c| c.ty = ty("text"));
+        let mut parts = vec![rebuild_of(
+            table,
+            &before,
+            &after,
+            StoredLayout::by_name(&before),
+            false,
+        )];
+        for column in ["a", "b", "c"] {
+            let mut part = retype(column, "text", "integer");
+            if let Change::Column(ColumnChange::AlterColumnType { column, .. }) = &mut part.change {
+                column.table = tn(table);
+            }
+            parts.push(part);
+        }
+        parts
+    };
+    let changes = [of("t"), of("u")].concat();
+    let set = pbps_model::ChangeSet {
+        changes: changes.clone(),
+    };
+
+    let walks = HEAD_WALKS.with(std::cell::Cell::get);
+    crate::catalog::inventory::refusals_from_the_plan(&set).expect("the rebuild writes each");
+    assert_eq!(HEAD_WALKS.with(std::cell::Cell::get), walks);
+
+    let checks = WHOLE_PLAN_CHECKS.with(std::cell::Cell::get);
+    counted(&changes, PlanMode::Transactional).expect("counted");
+    assert_eq!(WHOLE_PLAN_CHECKS.with(std::cell::Cell::get), checks + 1);
+
+    let headless = pbps_model::ChangeSet {
+        changes: changes[1..4].to_vec(),
+    };
+    crate::catalog::inventory::refusals_from_the_plan(&headless).expect_err("no rebuild");
+}
+
+fn table_of_three() -> Table {
+    table(&[
+        ("a", col("integer")),
+        ("b", col("integer")),
+        ("c", col("integer")),
+    ])
+}
+
 #[test]
 fn a_check_that_qualifies_its_own_table_is_refused_and_an_index_filter_runs() {
     let before = table(&[("a", col("text"))]);

@@ -57,17 +57,12 @@ fn inspected(change: &Change) -> Option<Inspect<'_>> {
 
 /// Why the plan alone refuses the change at `index`, or `None`: no statement
 /// does it in place and a table rebuild writes it, or SQLite has no form of it.
-/// Linear in the plan, with no connection: `created` is the plan's created
-/// tables, collected once by the caller.
-fn plan_refusal(
-    changes: &[pbps_model::PlannedChange],
-    created: &need::Created<'_>,
-    index: usize,
-    change: &Change,
-) -> Option<String> {
+/// With no connection: `created` is the plan's created tables and `part` says
+/// whether a rebuild writes the change, both read once by the caller.
+fn plan_refusal(created: &need::Created<'_>, part: bool, change: &Change) -> Option<String> {
     // The cheap questions first. A key of a table the plan creates is written
     // inside that `CREATE` and asks nothing: one lookup, before any refusal's
-    // words are built and before `head_of` walks back over the keys ahead of it.
+    // words are built.
     // A drop the catalog answers is not the plan's to refuse (a rowid-named
     // column is the emitter's, after the dependency questions).
     if created.hold_the_key(change) || inspected(change).is_some() {
@@ -82,7 +77,7 @@ fn plan_refusal(
     // for that (a column or an index it leaves out is asked about as in place:
     // a `SELECT *` view loses the column and still resolves, DEC-2950.25).
     if let Some(why) = need::reason(change) {
-        return table_rebuild::head_of(changes, index).is_none().then(|| {
+        return (!part).then(|| {
             format!(
                 "SQLite has no statement for this, and the plan holds no table rebuild that \
                  writes it (one is planned only against a database, `pbps plan --db` or \
@@ -100,8 +95,8 @@ fn plan_refusal(
 }
 
 /// What the plan alone refuses, in plan order, or `Ok`: the first of the
-/// changes that no connection is needed to answer. One pass, one lookup and at
-/// most one `head_of` per change. Callers ask it before they build the plan's
+/// changes that no connection is needed to answer. One pass to place the
+/// rebuilds' parts and one lookup per change. Callers ask it before they build the plan's
 /// names or read the catalog, so a plan with a refusal of this kind reads
 /// nothing.
 pub fn refusals_from_the_plan(changes: &ChangeSet) -> Result<(), DbError> {
@@ -110,8 +105,9 @@ pub fn refusals_from_the_plan(changes: &ChangeSet) -> Result<(), DbError> {
 
 fn refuse_from(changes: &[pbps_model::PlannedChange]) -> Result<(), DbError> {
     let created = need::Created::of(changes);
-    for (index, p) in changes.iter().enumerate() {
-        if let Some(why) = plan_refusal(changes, &created, index, &p.change) {
+    let heads = table_rebuild::heads(changes);
+    for (p, head) in changes.iter().zip(heads) {
+        if let Some(why) = plan_refusal(&created, head.is_some(), &p.change) {
             return Err(DbError::Refused(why));
         }
     }

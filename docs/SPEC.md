@@ -3535,7 +3535,10 @@ The plan is refused by name, and no plan file is written:
 - for a table with a trigger the plan does not drop, an index no declaration
   holds, or anything else in its stored text that a rebuild would not write
   back;
-- for a table with more rows than the cap on the step, 1,000,000.
+- for a table with more rows than the cap on the step, 1,000,000;
+- where the plan also renames a column of the table and keeps a check or a
+  partial-index `where` that still reads the old name: the rebuild writes the
+  declared text, which a rename does not rewrite (DEC-2950.40). Offline too.
 
 A trigger on a table the plan only changes in place refuses nothing.
 

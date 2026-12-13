@@ -2278,6 +2278,129 @@ fn a_table_renamed_over_a_dropped_one_is_rebuilt_without_the_dropped_ones_statis
     assert_eq!(names(&p.db, STATS), held);
 }
 
+/// A rebuild writes a check and an index predicate again from the declared
+/// text, which a rename does not rewrite, and a quoted name that is no column
+/// is read as a string: a plan that keeps such text is refused before anything
+/// is planned (DEC-2950.40). Negative: with the new name written, the plan
+/// applies and the check holds; text over another column stands as it is, and a
+/// change of case alone keeps the binding.
+#[test]
+fn a_rebuild_refuses_text_that_still_names_a_renamed_column() {
+    // `columns` are the declarations of everything but `id`.
+    let table = |columns: &str, check: &str, filter: &str| {
+        format!(
+            "table: main.t\ncolumns:\n  id: {{type: integer, nullable: false}}\n{columns}\
+             primary_key: [id]\nchecks:\n  ck: '{check}'\n  other: '\"id\" > 0'\n\
+             indexes:\n  ix: {{columns: [b], where: '{filter}'}}\n"
+        )
+    };
+    let renamed = |tag: &str, declared: &str, to: &str| {
+        let p = SqliteProject::new(tag);
+        let was = "  a: {type: integer}\n  b: {type: text}\n";
+        p.write_schema("main.t.yml", &table(was, "\"a\" > 0", "\"a\" > 1"));
+        assert_eq!(code(&p.pbps(&["plan"])), 0);
+        let boot = p.pbps(&["bootstrap", "--db", p.db_str(), "--create"]);
+        assert_eq!(code(&boot), 0, "{}", stderr(&boot));
+        exec_sqlite(&p.db, "INSERT INTO t VALUES (1, 5, '1')");
+        p.write_schema("main.t.yml", declared);
+        let out = p.pbps(&["rename", "main.t.a", to]);
+        assert_eq!(code(&out), 0, "{}", stderr(&out));
+        p
+    };
+    let refused = |p: &SqliteProject, tag: &str, named: &str| {
+        let file = p.dir.join("refused.plan.json");
+        let out = p.pbps(&["plan", "--db", p.db_str(), "--out", file.to_str().unwrap()]);
+        assert_ne!(code(&out), 0, "{tag}");
+        assert!(!file.exists(), "{tag}");
+        let said = stderr(&out);
+        for words in [named, "column `a` is renamed to `z`", "write the new name"] {
+            assert!(said.contains(words), "{tag}: {said}");
+        }
+        assert!(!said.contains("`other`"), "{tag}: {said}");
+    };
+
+    // A retype asks the first rebuild; the second is asked by a default,
+    // with no column dropped or retyped.
+    let retyped = "  z: {type: integer}\n  b: {type: integer}\n";
+    let defaulted = "  z: {type: integer}\n  b: {type: text, default: \"'n'\"}\n";
+    let p = renamed(
+        "rebuild-keeps-check",
+        &table(retyped, "\"a\" > 0", "\"z\" > 1"),
+        "z",
+    );
+    refused(&p, "a check", "check `ck`");
+    let p = renamed(
+        "rebuild-keeps-filter",
+        &table(defaulted, "\"z\" > 0", "\"a\" > 1"),
+        "z",
+    );
+    refused(&p, "a filter", "index `ix`");
+    // A new column takes the old name: the kept check would move to it.
+    let taken = [retyped, "  a: {type: integer}\n"].concat();
+    p.write_schema("main.t.yml", &table(&taken, "\"a\" > 0", "\"z\" > 1"));
+    assert_eq!(code(&p.pbps(&["plan"])), 0);
+    refused(&p, "a taken name", "check `ck`");
+    // Negative: text the plan replaces is stated, and reads the new column.
+    p.write_schema("main.t.yml", &table(&taken, "\"a\" > 2", "\"a\" > 9"));
+    assert_eq!(code(&p.pbps(&["plan"])), 0);
+    let (_, said) = planned(&p, "replaced.plan.json", &[]);
+    assert!(said.contains("+ check constraint ck"), "{said}");
+
+    let p = renamed(
+        "rebuild-text-follows",
+        &table(retyped, "\"z\" > 0", "\"z\" > 1"),
+        "z",
+    );
+    let (plan, said) = planned(&p, "follows.plan.json", &[]);
+    assert!(said.contains("rebuild table main.t"), "{said}");
+    applies_and_settles(
+        &p,
+        &plan,
+        "constraint,destructive,narrowing,rename,table-rebuild",
+    );
+    let file = pbps_db::sqlite::Connection::open(&p.db, pbps_db::sqlite::OpenMode::ExistingOnly);
+    let held = file
+        .unwrap()
+        .execute_batch("INSERT INTO t (id, z) VALUES (2, -1)")
+        .expect_err("the check holds the renamed column");
+    assert!(held.to_string().contains("ck"), "{held}");
+
+    let recased = "  A: {type: integer}\n  b: {type: integer}\n";
+    let p = renamed(
+        "rebuild-recased-column",
+        &table(recased, "\"a\" > 0", "\"a\" > 1"),
+        "A",
+    );
+    let (_, said) = planned(&p, "recased.plan.json", &[]);
+    assert!(said.contains("rebuild table main.t"), "{said}");
+
+    // `a` moves to `z` and `b` into its name: an index key on `b` is renamed
+    // with its column, and is no text that reads the name `a` left.
+    let chain = |x: &str, y: &str, c: &str| {
+        format!(
+            "table: main.t\ncolumns:\n  id: {{type: integer, nullable: false}}\n  \
+             {x}: {{type: integer}}\n  {y}: {{type: integer}}\n  c: {{type: {c}}}\n\
+             primary_key: [id]\nindexes:\n  ix: {{columns: [{y}]}}\n"
+        )
+    };
+    let p = SqliteProject::new("rebuild-rename-chain");
+    p.write_schema("main.t.yml", &chain("a", "b", "text"));
+    assert_eq!(code(&p.pbps(&["plan"])), 0);
+    let boot = p.pbps(&["bootstrap", "--db", p.db_str(), "--create"]);
+    assert_eq!(code(&boot), 0, "{}", stderr(&boot));
+    for (declared, from, to) in [
+        (chain("z", "b", "text"), "main.t.a", "z"),
+        (chain("z", "a", "integer"), "main.t.b", "a"),
+    ] {
+        p.write_schema("main.t.yml", &declared);
+        let out = p.pbps(&["rename", from, to]);
+        assert_eq!(code(&out), 0, "{}", stderr(&out));
+    }
+    let (plan, said) = planned(&p, "chain.plan.json", &[]);
+    assert!(said.contains("rebuild table main.t"), "{said}");
+    applies_and_settles(&p, &plan, "narrowing,rename,table-rebuild");
+}
+
 const CHILD_OF_ITEMS: &str = "\
 table: main.child
 columns:

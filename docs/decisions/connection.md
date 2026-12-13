@@ -3635,3 +3635,26 @@ plan drops, matched by exact spelling as `DROP TABLE` matches them.
 The statistics of `src` stay under `src`, as after any rename (DEC-3291.4).
 Gathering them under the new name was rejected: it would reverse that limit for
 a renamed table that is rebuilt and for no other.
+
+<a id="dec-2950-40"></a>
+
+**DEC-2950.40. A rebuild refuses declared text that still reads a renamed column's old name (#2950).**
+A rebuild writes checks and partial-index predicates again from the
+declarations, and a rename rewrites only the text the file stores. pbps never
+rewrites SQL text (DEC-3325.1), so a plan that renames `a` to `z` and keeps
+`CHECK ("a" > 0)` would write a check over no column, which SQLite reads as the
+string `"a"` and which accepts `z = -1` (measured; unquoted and bracketed
+spellings fail in the rehearsal instead). The plan showed no constraint change.
+
+So DEC-3272.1's refusal by name covers it: where the plan rebuilds a table and
+renames a column of it, a check or predicate the plan keeps that may read the
+old name, by the same scan, is refused until it writes the new name. It is
+refused too where another column takes the old name, since the kept text would
+move to it. A rename that changes only the case keeps the binding and is not
+asked. Defaults cannot name a column, and SQLite declarations hold no generated
+column or expression key.
+
+Not asked: a check or predicate the plan drops or adds, which the plan states,
+and which SQLite reads the same whether a rebuild or `ADD CONSTRAINT` writes it.
+Nor a rename with no rebuild: the file's own rename rewrites the text, and the
+apply's read-back finds it differs from the declaration and rolls back.
