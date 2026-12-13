@@ -375,15 +375,17 @@ pub(crate) async fn hand_over_external_partitions(
                 }
             }
         }
+        // Recorded like any table a pass takes out; only the ones the user NAMED may leave
+        // a recorded identity without the refusal. One answer and one reason for the
+        // parent, not one for each of its partitions.
+        let requested = named.contains(name);
+        let reason = format!(
+            "it is a partition of `{}`, whose partitions are external ({why})",
+            name.shown()
+        );
         for partition in &partitions {
             pulled.schema.tables.remove(partition);
-            // Recorded like any table a pass takes out; only the ones the user NAMED may leave
-            // a recorded identity without the refusal.
-            let why = format!(
-                "it is a partition of `{}`, whose partitions are external ({why})",
-                name.shown()
-            );
-            taken_out.leave_out(partition, &why, named.contains(name));
+            taken_out.leave_out(partition, &reason, requested);
         }
         if let Some(by) = pulled
             .schema
@@ -466,72 +468,77 @@ impl TakenOut {
 }
 
 /// What the pull left out of a name that has a recorded identity, each with its reason:
-/// hidden, not absent (DEC-3498.2). The names are indexed once, so the cost of a limitation
-/// does not grow with the recorded names.
+/// hidden, not absent (DEC-3498.2). The candidates are found first, by what the pull itself
+/// holds; the recorded names and the module names are indexed only when there is a
+/// candidate to look up, and then once, so neither the ordinary repeat pull nor a
+/// limitation on a table the pull holds (an index it could not express) costs an index.
 pub(crate) fn left_out_of_recorded(
     pulled: &Pulled,
     ids: &pbps_model::ids::IdsFile,
     taken_out: &TakenOut,
 ) -> pbps_diff::LeftOut {
-    // Nothing recorded to refuse (a fresh adoption), or nothing left out to refuse it for
-    // (the ordinary repeat pull): no index is built for either.
-    if (ids.types.is_empty() && ids.tables.is_empty())
-        || (pulled.limitations.is_empty() && taken_out.gone.is_empty())
-    {
-        return pbps_diff::LeftOut::default();
-    }
-    let recorded_types: BTreeMap<(&str, &str), &pbps_model::TypeRef> = ids
-        .types
-        .values()
-        .map(|name| ((name.schema(), name.name()), name))
-        .collect();
-    let recorded_tables: BTreeSet<&TableName> = ids.tables.values().collect();
-    let modules = module_names(pulled);
     let mut left_out = pbps_diff::LeftOut::default();
+    let mut types = Vec::new();
+    let mut tables = Vec::new();
     for limitation in &pulled.limitations {
-        let (why, detail) = match &limitation.target {
-            LimitationTarget::Type(target) => {
-                let Some(name) =
-                    recorded_types.get(&(target.schema.as_str(), target.name.as_str()))
-                else {
-                    continue;
-                };
-                (
-                    left_out.types.entry((*name).clone()).or_default(),
-                    &limitation.detail,
-                )
+        match &limitation.target {
+            LimitationTarget::Type(target) if !ids.types.is_empty() => {
+                types.push((target, &limitation.detail));
             }
             // A READER's omission only: a table a pass took out is answered from the one
             // record below, whether or not the pass also wrote a limitation. And only of
-            // the whole table: a limitation on a table the pull holds names a part of it
-            // (an index it could not express), which leaves nothing out to refuse, so it
-            // is not carried for the resolver to walk and discard.
+            // the whole table: a limitation on a table the pull holds names a part of it,
+            // which leaves nothing out to refuse.
             LimitationTarget::Relation(table)
-                if recorded_tables.contains(table)
+                if !ids.tables.is_empty()
                     && !pulled.schema.tables.contains_key(table)
-                    && !modules.contains(table)
                     && !taken_out.gone.contains_key(table) =>
             {
-                (
-                    left_out.tables.entry(table.clone()).or_default(),
-                    &limitation.detail,
-                )
+                tables.push((table, &limitation.detail));
             }
-            LimitationTarget::Relation(_)
+            LimitationTarget::Type(_)
+            | LimitationTarget::Relation(_)
             | LimitationTarget::Search(_)
             | LimitationTarget::SharedModule(_)
             | LimitationTarget::Module(_)
-            | LimitationTarget::UnnameableModule(_) => continue,
-        };
+            | LimitationTarget::UnnameableModule(_) => {}
+        }
+    }
+    // Every table a pass took out, except the ones the user handed over by name.
+    let gone: Vec<_> = (taken_out.gone.iter())
+        .filter(|(_, gone)| !gone.requested && !ids.tables.is_empty())
+        .collect();
+    let said = |why: &mut String, detail: &str| {
         if !why.is_empty() {
             why.push_str("; ");
         }
         why.push_str(detail);
+    };
+    if !types.is_empty() {
+        let recorded: BTreeMap<(&str, &str), &pbps_model::TypeRef> = ids
+            .types
+            .values()
+            .map(|name| ((name.schema(), name.name()), name))
+            .collect();
+        for (target, detail) in types {
+            if let Some(name) = recorded.get(&(target.schema.as_str(), target.name.as_str())) {
+                said(left_out.types.entry((*name).clone()).or_default(), detail);
+            }
+        }
     }
-    // Every table a pass took out, except the ones the user handed over by name.
-    for (table, gone) in &taken_out.gone {
-        if !gone.requested && recorded_tables.contains(table) && !modules.contains(table) {
-            left_out.tables.insert(table.clone(), gone.why.clone());
+    if !tables.is_empty() || !gone.is_empty() {
+        let recorded: BTreeSet<&TableName> = ids.tables.values().collect();
+        let modules = module_names(pulled);
+        let refused = |table: &TableName| recorded.contains(table) && !modules.contains(table);
+        for (table, detail) in tables {
+            if refused(table) {
+                said(left_out.tables.entry(table.clone()).or_default(), detail);
+            }
+        }
+        for (table, gone) in gone {
+            if refused(table) {
+                left_out.tables.insert(table.clone(), gone.why.clone());
+            }
         }
     }
     left_out
