@@ -6684,15 +6684,18 @@ Under DEC-3443.1. Removed: the role's ownership of a package before its drop,
 update or move; its ownership of every member and its `CREATE` on the
 destination before a move; superuser and database `CREATE` before a create or an
 update. The engine asks each of these at the statement and names what is
-missing, and these plans are transactional.
+missing.
 
 Kept, because none is a right of the role: the package is installed (or not yet,
 for a create), the version is listed, the engine has an update path, a fixed
 control schema, prerequisites, relocatability and a schema that exists.
 
 The cost: the refusal comes at `apply`, after the plan and its rehearsal, and
-not before a plan exists. It leaves the database as it was and one `failed`
-ledger entry.
+not before a plan exists. A transactional apply leaves the database as it was
+and one `failed` ledger entry. A staged apply can carry an extension drop in a
+step of its own (`a_staged_apply_vets_and_confirms_the_drop_in_its_own_transaction`):
+there only the refused step rolls back, and the steps committed before it stay,
+as DEC-3443.1 says of every staged refusal.
 
 Pinned by `a_drop_of_an_extension_the_deployer_does_not_own_is_refused_by_the_engine_at_apply`
 (`flow_pg`) and `the_drop_check_asks_whether_it_is_installed_and_not_who_owns_it`,
@@ -6706,7 +6709,9 @@ Under DEC-3443.1. The reads of referenced types, operator classes and operators,
 and the guard `bootstrap` writes, refused a role without `USAGE`. So an account
 short of it on one type could plan nothing, a change that names no such type
 included. Those terms are removed. A statement that names the type fails with
-the engine's `permission denied for schema` or `for type`, and rolls back.
+the engine's `permission denied for schema` or `for type`. A transactional
+apply rolls back whole, and a staged one keeps the steps committed before it
+(DEC-3443.1).
 
 An expression that names the type is bound before its statement. There the
 engine's `42501` leaves the plan's probes unrun, as any binding that waits does,
