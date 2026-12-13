@@ -3021,10 +3021,12 @@ are read back out of the snapshot at `record` time, never set independently,
 so they cannot come to disagree with it. They exist only so `state list` can
 answer `state_version`, a table count, a module count and staged progress
 without transferring or parsing the whole snapshot for every row it lists
-(DECISIONS 435). `state list` never reads `state_json`: a row with no
-`state_version` is listed as one this build cannot read, and a `__pbps_state`
-without these columns is refused by name by every command that reads or writes
-it, and left as it was found (DEC-3406.3).
+(DECISIONS 435). On SQL Server and PostgreSQL `state list` never reads
+`state_json`: a row with no `state_version` is listed as one this build cannot
+read, and a `__pbps_state` without these columns is refused by name by every
+command that reads or writes it, and left as it was found (DEC-3406.3). SQLite,
+whose ledger was created with the columns, reads `state_json` for a row with no
+`state_version` alone, in the timeline's one statement (DEC-2950.12).
 
 `__pbps_lock` stops two pipelines applying at once.
 
