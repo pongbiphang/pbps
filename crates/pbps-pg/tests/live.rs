@@ -23042,7 +23042,10 @@ fn refused_as_plan_refuses(
         &Postgres::new(),
         &pbps_model::Hints::default(),
     )?;
-    let refused = pbps_diff::refuse_deletes_beside_reference_changes(before, after, &plan.changes);
+    let refused =
+        pbps_diff::refuse_deletes_beside_reference_changes(before, after, &plan.changes, &|p| {
+            format!("{:?}", p.change)
+        });
     if refused.is_empty() {
         Ok(())
     } else {
@@ -23111,8 +23114,8 @@ async fn a_delete_beside_a_partition_that_holds_a_key_into_its_table_is_refused(
         .default = Some("'open'::text".into());
 
     for (changed, intents, what) in [
-        (&dropped, &drop_intent[..], "drops "),
-        (&defaulted, &[][..], "changes column "),
+        (&dropped, &drop_intent[..], "DropTable"),
+        (&defaulted, &[][..], "SetPartitionDefault"),
     ] {
         let changed_ids = mint_ids(changed, &ids, intents);
         let diffed = |declared: &Schema| {

@@ -3739,7 +3739,7 @@ fn a_rebuilt_default_of_a_referencing_column_is_refused_beside_the_parent_delete
     assert_ne!(code(&o), 0, "{said}");
     for words in [
         "deletes rows of app.status and also changes the schema of what references it",
-        "changes column app.ticket.status (",
+        "app.ticket: ~ status default ",
     ] {
         assert!(said.contains(words), "{words}: {said}");
     }

@@ -9338,7 +9338,7 @@ fn an_offline_plan_refuses_a_delete_beside_a_change_to_what_references_it() {
     assert_ne!(code(&o), 0, "{said}");
     for words in [
         "deletes rows of dbo.parent and also changes the schema of what references it",
-        "changes column dbo.t.parent_code",
+        "dbo.t: ~ parent_code type int -> bigint",
     ] {
         assert!(said.contains(words), "{words}: {said}");
     }
@@ -9347,6 +9347,51 @@ fn an_offline_plan_refuses_a_delete_beside_a_change_to_what_references_it() {
     child("int");
     let o = d.run(&["plan"]);
     assert_eq!(code(&o), 0, "{}{}", stdout(&o), stderr(&o));
+}
+
+/// Each refused step is named as the plan lists it, with what it does and to
+/// what, one line a step (DEC-3439.1).
+#[test]
+fn a_refused_delete_names_each_step_beside_it() {
+    let d = Demo::new("refused-delete-steps");
+    let parent = |rows: &str| {
+        std::fs::write(
+            d.dir.join("schema/dbo.parent.yml"),
+            format!(
+                "table: dbo.parent\ncolumns:\n  code: {{type: int, nullable: false}}\n\
+                 primary_key: {{name: pk_parent, columns: [code]}}\n\
+                 data:\n  mode: exact\n  rows:\n{rows}"
+            ),
+        )
+        .unwrap();
+    };
+    let child = |parts: &str| {
+        d.table(&format!(
+            "table: dbo.t\ncolumns:\n  parent_code: {{type: int}}\n  note: {{type: int}}\n\
+             foreign_keys:\n  fk_t_parent:\n    columns: [parent_code]\n    \
+             references: dbo.parent(code)\n{parts}"
+        ));
+    };
+    parent("    \"1\": {}\n    \"2\": {}\n");
+    child("");
+    assert_eq!(code(&d.run(&["plan"])), 0);
+    d.commit();
+
+    parent("    \"1\": {}\n");
+    child(
+        "indexes:\n  ix_note: {columns: [note]}\n  ix_parent: {columns: [parent_code]}\n\
+         checks:\n  ck_note: {expression: note > 0}\n",
+    );
+    let o = d.run(&["plan"]);
+    let said = format!("{}{}", stdout(&o), stderr(&o));
+    assert_ne!(code(&o), 0, "{said}");
+    for words in [
+        "dbo.t: + index ix_note (",
+        "dbo.t: + index ix_parent (",
+        "dbo.t: + check constraint ck_note (",
+    ] {
+        assert!(said.contains(words), "{words}: {said}");
+    }
 }
 
 /// One revision that retypes a column and deletes an undeclared row from the
@@ -16074,7 +16119,7 @@ fn a_declared_child_row_survives_a_parent_delete_with_and_without_a_retype() {
             assert_ne!(code(&o), 0, "cell {cell}: there is no such plan: {out}");
             for words in [
                 "deletes rows of dbo.parent and also changes the schema of what references it",
-                "changes column dbo.child.parent_code",
+                "dbo.child: ~ parent_code type ",
                 "apply those changes in a plan of their own first, then delete the rows in a \
                  second plan",
             ] {

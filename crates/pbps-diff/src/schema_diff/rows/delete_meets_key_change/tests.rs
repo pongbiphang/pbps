@@ -100,6 +100,17 @@ fn col<'a>(s: &'a mut Schema, table: &str, column: &str) -> &'a mut Column {
         .unwrap()
 }
 
+/// A step by its operation and object, as the plan JSON names them. The CLI
+/// passes the line its plan lists.
+fn listed(p: &PlannedChange) -> String {
+    let change = serde_json::to_value(&p.change).unwrap();
+    ["op", "name", "column"]
+        .iter()
+        .filter_map(|key| change[key].as_str())
+        .collect::<Vec<_>>()
+        .join(" ")
+}
+
 fn planned(
     base: &Schema,
     declared: &Schema,
@@ -125,7 +136,8 @@ fn planned(
     };
     let plan = crate::diff(before, after, &MinimalDialect, &Default::default())?;
     // As both `plan` paths ask it, of the list they ended with.
-    let refused = super::refuse_deletes_beside_reference_changes(before, after, &plan.changes);
+    let refused =
+        super::refuse_deletes_beside_reference_changes(before, after, &plan.changes, &listed);
     if refused.is_empty() {
         Ok(plan)
     } else {
@@ -173,7 +185,7 @@ fn added(base: &Schema, declared: &Schema, change: Change) -> Vec<String> {
     let side = |schema| Side { schema, ids: &ids };
     let mut plan = planned(base, declared, &[]).unwrap().changes.clone();
     plan.push(PlannedChange::new(change));
-    refuse_deletes_beside_reference_changes(side(base), side(declared), &plan)
+    refuse_deletes_beside_reference_changes(side(base), side(declared), &plan, &listed)
         .into_iter()
         .flat_map(|error| {
             let DiffError::DeleteBesideReferenceChange { what, .. } = error else {
@@ -240,13 +252,13 @@ fn a_key_added_dropped_or_restated_into_the_table_is_refused_beside_its_delete()
     refused_only_beside_the_delete(
         &without,
         world(),
-        "adds foreign key fk_status on dbo.ticket (it is foreign key fk_status into dbo.status)",
+        "dbo.ticket: add_foreign_key fk_status (it is foreign key fk_status into dbo.status)",
     );
     // Dropped.
     refused_only_beside_the_delete(
         &world(),
         without,
-        "drops foreign key fk_status on dbo.ticket (dbo.ticket holds foreign key fk_status into \
+        "dbo.ticket: drop_foreign_key fk_status (dbo.ticket holds foreign key fk_status into \
          dbo.status)",
     );
     // Restated, which is a drop and an add.
@@ -256,12 +268,12 @@ fn a_key_added_dropped_or_restated_into_the_table_is_refused_beside_its_delete()
         .get_mut(&pbps_model::ObjectLocalName::from("fk_status"))
         .unwrap()
         .on_delete = pbps_model::ReferentialAction::Cascade;
-    refused_only_beside_the_delete(&world(), cascading, "adds foreign key fk_status");
+    refused_only_beside_the_delete(&world(), cascading, "add_foreign_key fk_status");
 }
 
 #[test]
 fn a_change_to_a_referencing_column_is_refused_beside_the_delete() {
-    let what = "changes column dbo.ticket.status";
+    let what = "alter_column_type dbo.ticket.status";
     let mut retyped = world();
     col(&mut retyped, "dbo.ticket", "status").ty = "varchar(40)".parse().unwrap();
     refused_only_beside_the_delete(&world(), retyped, what);
@@ -271,6 +283,7 @@ fn a_change_to_a_referencing_column_is_refused_beside_the_delete() {
     refused_only_beside_the_delete(&world(), recollated, what);
 
     // A default set, changed or removed.
+    let what = "alter_column_default dbo.ticket.status";
     let defaulted = |value: &str| {
         let mut s = world();
         col(&mut s, "dbo.ticket", "status").value_source = ValueSource::Default(value.into());
@@ -298,18 +311,85 @@ fn a_change_that_moves_no_reference_is_refused_beside_the_delete_too() {
             filegroup: None,
         },
     );
-    refused_only_beside_the_delete(&world(), indexed, "changes an index of dbo.ticket");
+    refused_only_beside_the_delete(&world(), indexed, "dbo.ticket: add_index ix_note");
 
     // A column no key holds.
     let mut noted = world();
     col(&mut noted, "dbo.ticket", "note").ty = "bigint".parse().unwrap();
-    refused_only_beside_the_delete(&world(), noted, "changes column dbo.ticket.note");
+    refused_only_beside_the_delete(&world(), noted, "alter_column_type dbo.ticket.note");
 
     let mut grown = world();
     at(&mut grown, "dbo.ticket")
         .columns
         .insert("more".into(), column("int"));
-    refused_only_beside_the_delete(&world(), grown, "changes column dbo.ticket.more");
+    refused_only_beside_the_delete(&world(), grown, "dbo.ticket: add_column more");
+}
+
+fn indexed(mut s: Schema, count: usize) -> Schema {
+    for n in 0..count {
+        at(&mut s, "dbo.ticket").indexes.insert(
+            format!("ix_{n}").as_str().into(),
+            Index {
+                columns: vec![pbps_model::IndexColumn::column("note")],
+                unique: false,
+                include: Vec::new(),
+                filter: None,
+                method: Default::default(),
+                storage_parameters: Default::default(),
+                filegroup: None,
+            },
+        );
+    }
+    s
+}
+
+/// The steps the one refusal of a delete beside `declared` names.
+fn steps(declared: Schema, listed: &dyn Fn(&PlannedChange) -> String) -> Vec<String> {
+    let base = world();
+    let ids = ids_of(&base);
+    let side = |schema| Side { schema, ids: &ids };
+    let declared = without_closed(declared);
+    let plan = crate::diff(
+        side(&base),
+        side(&declared),
+        &MinimalDialect,
+        &Default::default(),
+    )
+    .unwrap();
+    let errors = refuse_deletes_beside_reference_changes(
+        side(&base),
+        side(&declared),
+        &plan.changes,
+        listed,
+    );
+    let [DiffError::DeleteBesideReferenceChange { what, .. }] = errors.as_slice() else {
+        panic!("{errors:?}");
+    };
+    what.clone()
+}
+
+/// A step is counted by being a step, not by how it reads.
+#[test]
+fn each_refused_step_is_named_once() {
+    let why = "(dbo.ticket holds foreign key fk_status into dbo.status)";
+    assert_eq!(
+        steps(indexed(world(), 2), &listed),
+        [
+            format!("dbo.ticket: add_index ix_0 {why}"),
+            format!("dbo.ticket: add_index ix_1 {why}"),
+        ]
+    );
+    assert_eq!(steps(indexed(world(), 2), &|_| "same".into()).len(), 2);
+}
+
+#[test]
+fn a_refusal_of_many_steps_counts_the_rest() {
+    let all = steps(indexed(world(), 5), &listed);
+    assert_eq!(all.len(), 5, "{all:?}");
+    assert!(!all.iter().any(|step| step.contains("more")), "{all:?}");
+    let capped = steps(indexed(world(), 7), &listed);
+    assert_eq!(capped.len(), 6, "{capped:?}");
+    assert_eq!(capped[5], "and 2 more");
 }
 
 #[test]
@@ -342,7 +422,7 @@ fn a_self_referencing_table_is_of_its_own_family() {
     at(&mut grown, "dbo.status")
         .columns
         .insert("label".into(), column("int"));
-    refused_only_beside_the_delete(&base, grown, "changes column dbo.status.label");
+    refused_only_beside_the_delete(&base, grown, "dbo.status: add_column label");
 }
 
 /// The stand-in dialect plans no numbering change, so the step is put on a
@@ -369,8 +449,8 @@ fn a_numbering_source_taken_from_a_referencing_column_is_refused_beside_the_dele
     assert_eq!(
         ask("dbo.ticket", "status"),
         [
-            "changes column dbo.ticket.status (dbo.ticket holds foreign key fk_status into \
-          dbo.status)"
+            "dbo.ticket: alter_column_numbering dbo.ticket.status (dbo.ticket holds foreign key \
+          fk_status into dbo.status)"
         ]
     );
     assert!(ask("dbo.other", "kind").is_empty());
@@ -395,7 +475,7 @@ fn a_key_a_later_pass_adds_is_refused_beside_the_delete() {
     };
     assert_eq!(
         ask("dbo.other", "fk_late", "dbo.status", "kind"),
-        ["adds foreign key fk_late on dbo.other (it is foreign key fk_late into dbo.status)"]
+        ["dbo.other: add_foreign_key fk_late (it is foreign key fk_late into dbo.status)"]
     );
     assert!(ask("dbo.other", "fk_kind", "dbo.kind", "kind").is_empty());
 }
@@ -431,7 +511,7 @@ fn a_renamed_referencing_column_is_refused_beside_the_delete() {
         &intents,
         "dbo.status",
     );
-    assert!(said.contains("changes column dbo.ticket.status"), "{said}");
+    assert!(said.contains("rename_column"), "{said}");
     planned(&world(), &renamed, &intents).unwrap();
 }
 
@@ -457,8 +537,7 @@ fn renamed_tables_are_followed_by_identity() {
     );
     assert!(
         said.contains(
-            "renames dbo.ticket to dbo.issue (dbo.ticket holds foreign key fk_status into \
-             dbo.status)"
+            "dbo.ticket: rename_table (dbo.ticket holds foreign key fk_status into dbo.status)"
         ),
         "{said}"
     );
@@ -477,7 +556,7 @@ fn renamed_tables_are_followed_by_identity() {
         .remove(&RowKey::from("closed"));
     let said = refused(&world(), &deleted, &[intent], "dbo.state");
     assert!(
-        said.contains("drops foreign key fk_status on dbo.ticket"),
+        said.contains("dbo.ticket: drop_foreign_key fk_status"),
         "{said}"
     );
 }
@@ -517,8 +596,8 @@ fn partitioned(into: &str, apart: bool) -> Schema {
 #[test]
 fn an_attach_or_detach_of_a_referencing_table_is_refused_beside_the_delete() {
     for (before, after, what) in [
-        (false, true, "detaches partition dbo.event_1 from dbo.event"),
-        (true, false, "attaches partition dbo.event_1 to dbo.event"),
+        (false, true, "dbo.event_1: detach_partition"),
+        (true, false, "dbo.event_1: attach_partition"),
     ] {
         let base = partitioned("dbo.status", before);
         let said = refused(
@@ -632,8 +711,8 @@ fn a_dropped_partition_of_a_referencing_table_is_refused_beside_the_delete() {
         );
         assert!(
             said.contains(&format!(
-                "drops dbo.event_2 (dbo.event_2 is in the partition tree of {holder}, which \
-                 holds foreign key fk_{holder} into dbo.status)"
+                "dbo.event_2: drop_table dbo.event_2 (dbo.event_2 is in the partition tree of \
+                 {holder}, which holds foreign key fk_{holder} into dbo.status)"
             )),
             "{said}"
         );
@@ -676,7 +755,7 @@ fn a_created_partition_of_a_referencing_tree_is_refused_beside_the_delete() {
             &[],
             "dbo.status",
         );
-        assert!(said.contains("creates dbo.event_3 ("), "{said}");
+        assert!(said.contains("create_table dbo.event_3 ("), "{said}");
         planned(
             &keyed(&base, "dbo.status"),
             &keyed(&created, "dbo.status"),
@@ -695,7 +774,7 @@ fn a_created_partition_of_a_referencing_tree_is_refused_beside_the_delete() {
 /// One partition's override of a default, in a tree holding a key.
 #[test]
 fn a_partitions_default_in_a_referencing_tree_is_refused_beside_the_delete() {
-    let what = "changes column dbo.event_1.status";
+    let what = "dbo.event_1: set_partition_default status";
     for holder in ["dbo.event_1", "dbo.event", "dbo.event_2"] {
         let base = with_key(tree(), holder, "dbo.status");
         let defaulted = own_default(base.clone(), "dbo.event_1", "'open'");
@@ -725,7 +804,7 @@ fn a_tree_of_more_than_two_levels_is_followed_to_its_top() {
     let base = with_key(deep.clone(), "dbo.event_1a", "dbo.status");
     let mut retyped = base.clone();
     col(&mut retyped, "dbo.event", "status").ty = "varchar(40)".parse().unwrap();
-    refused_only_beside_the_delete(&base, retyped, "changes column dbo.event.status");
+    refused_only_beside_the_delete(&base, retyped, "alter_column_type dbo.event.status");
 
     // A key on the top table is copied to a partition two levels down.
     let base = with_key(deep, "dbo.event", "dbo.status");
@@ -734,7 +813,7 @@ fn a_tree_of_more_than_two_levels_is_followed_to_its_top() {
         table_name("dbo.event_1b"),
         partition_under("dbo.event_1", range("5", "10")),
     );
-    refused_only_beside_the_delete(&base, grown, "creates dbo.event_1b (");
+    refused_only_beside_the_delete(&base, grown, "create_table dbo.event_1b (");
 }
 
 fn domain(base: &str, default: Option<&str>) -> pbps_model::ManagedType {
@@ -764,7 +843,7 @@ const DEFAULTS: [(Option<&str>, Option<&str>); 3] = [
 
 #[test]
 fn a_domains_default_on_a_referencing_column_is_refused_beside_the_delete() {
-    let what = "changes type dbo.code (dbo.code is a type used by column dbo.ticket.status)";
+    let what = "alter_domain dbo.code (dbo.code is a type used by column dbo.ticket.status)";
     for (from, to) in DEFAULTS {
         refused_only_beside_the_delete(
             &of_code(world(), from, "dbo.ticket", "status"),
@@ -784,7 +863,7 @@ fn a_domains_default_in_a_referencing_tree_is_refused_beside_the_delete() {
         refused_only_beside_the_delete(
             &typed(None),
             typed(Some("'open'")),
-            "changes type dbo.code (dbo.code is a type used by column dbo.event.status)",
+            "alter_domain dbo.code (dbo.code is a type used by column dbo.event.status)",
         );
     }
 }
@@ -805,7 +884,7 @@ fn a_type_under_a_referencing_tables_column_is_refused_beside_the_delete() {
     refused_only_beside_the_delete(
         &built(None),
         built(Some("'open'")),
-        "changes type dbo.code (",
+        "alter_domain dbo.code (",
     );
 
     // A column no key holds, and an array.
@@ -818,7 +897,7 @@ fn a_type_under_a_referencing_tables_column_is_refused_beside_the_delete() {
         refused_only_beside_the_delete(
             &noted(None),
             noted(Some("'open'")),
-            "changes type dbo.code (dbo.code is a type used by column dbo.ticket.note)",
+            "alter_domain dbo.code (dbo.code is a type used by column dbo.ticket.note)",
         );
     }
 }
@@ -891,7 +970,7 @@ fn a_redefined_computed_column_of_a_referencing_table_is_refused_beside_the_dele
     refused_only_beside_the_delete(
         &computed("lower([status])", "dbo.ticket"),
         computed("upper([status])", "dbo.ticket"),
-        "changes column dbo.ticket.state",
+        "dbo.ticket: add_computed_column state",
     );
     // The same redefinition on a table referencing another one.
     planned(

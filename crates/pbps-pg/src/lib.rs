@@ -5707,8 +5707,12 @@ mod tests {
             };
             let plan = pbps_diff::diff(before, after, &super::Postgres::new(), &Hints::default())?;
             // As `plan` asks it, of the list it ended with.
-            let refused =
-                pbps_diff::refuse_deletes_beside_reference_changes(before, after, &plan.changes);
+            let refused = pbps_diff::refuse_deletes_beside_reference_changes(
+                before,
+                after,
+                &plan.changes,
+                &|p| format!("{:?}", p.change),
+            );
             if refused.is_empty() {
                 Ok(plan)
             } else {
@@ -5848,7 +5852,9 @@ mod tests {
             matches!(
                 errors.as_slice(),
                 [pbps_diff::DiffError::DeleteBesideReferenceChange { what, .. }]
-                    if what.iter().any(|w| w.starts_with("adds foreign key r_t on app.r ("))
+                    if what
+                        .iter()
+                        .any(|w| w.starts_with("app.r: ") && w.contains("AddForeignKey"))
             ),
             "{errors:?}"
         );

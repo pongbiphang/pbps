@@ -14,6 +14,9 @@
 use super::*;
 use pbps_model::{ObjectLocalName, TypeRef, Uid};
 
+/// How many refused steps a refusal spells out before it counts the rest.
+const SHOWN: usize = 5;
+
 /// Each name, to the deleted tables whose reference family it is in, and why.
 type Members<'a, N> = BTreeMap<&'a N, BTreeMap<&'a TableName, String>>;
 
@@ -125,19 +128,20 @@ impl<'a> Families<'a> {
                 why_of.entry(deleted).or_insert_with(|| why.clone());
             }
         }
+        // Every member of a tree already walked: asked before anything is
+        // enumerated, so the walks are linear in the trees however many of
+        // their tables hold a key.
         let mut walked = BTreeSet::new();
         for &(deleted, holder, key, side) in &holders {
             for name in halves[side].tables.both(holder) {
-                for half in &halves {
-                    if !half.schema.tables.contains_key(name) {
+                for (at, half) in halves.iter().enumerate() {
+                    if !half.schema.tables.contains_key(name)
+                        || walked.contains(&(deleted, at, name))
+                    {
                         continue;
                     }
-                    let tree = half.tree(name);
-                    // The root names the tree: one walk for each deleted table.
-                    if !walked.insert((deleted, tree[0], std::ptr::from_ref(half.schema))) {
-                        continue;
-                    }
-                    for member in tree {
+                    for member in half.tree(name) {
+                        walked.insert((deleted, at, member));
                         for member in half.tables.both(member) {
                             let why_of = families.tables.entry(member).or_default();
                             why_of.entry(deleted).or_insert_with(|| {
@@ -202,10 +206,14 @@ fn key_into(key: &ObjectLocalName, table: &TableName) -> String {
 /// the last to add steps (a release and a restoration around a rebuilt module
 /// or a rebound default come later), and a list asked before them is not the
 /// plan.
+///
+/// `listed` is the line the plan lists a step by, which names what it does and
+/// to what. The refusal names each step it refuses by that line.
 pub fn refuse_deletes_beside_reference_changes(
     base: Side<'_>,
     declared: Side<'_>,
     plan: &[PlannedChange],
+    listed: &dyn Fn(&PlannedChange) -> String,
 ) -> Vec<DiffError> {
     let deleted: BTreeSet<&TableName> = plan
         .iter()
@@ -243,20 +251,29 @@ pub fn refuse_deletes_beside_reference_changes(
         for (&deleted, why) in of_table.into_iter().chain(of_type).flatten() {
             why_of.entry(deleted).or_insert_with(|| why.clone());
         }
+        // The plan lists a table's step under the table, so the line itself
+        // need not name it.
+        let line = match p.change.table() {
+            Some(table) => format!("{}: {}", table.shown(), listed(p)),
+            None => listed(p),
+        };
         for (deleted, why) in why_of {
-            // The table as the plan borrows it, not as the families do.
             let what = refused.entry(deleted).or_default();
-            let step = format!("{} ({why})", step(&p.change));
-            if !what.contains(&step) {
-                what.push(step);
-            }
+            what.push(format!("{line} ({why})"));
         }
     }
     refused
         .into_iter()
-        .map(|(table, what)| DiffError::DeleteBesideReferenceChange {
-            table: table.clone(),
-            what,
+        .map(|(table, mut what)| {
+            let more = what.len().saturating_sub(SHOWN);
+            if more > 0 {
+                what.truncate(SHOWN);
+                what.push(format!("and {more} more"));
+            }
+            DiffError::DeleteBesideReferenceChange {
+                table: table.clone(),
+                what,
+            }
         })
         .collect()
 }
@@ -289,93 +306,6 @@ fn type_of(change: &Change) -> Option<&TypeRef> {
         | Change::Role(_)
         | Change::Extension(_)
         | Change::Search(_) => None,
-    }
-}
-
-/// What a step does, in words, for the refusal to name it by.
-fn step(change: &Change) -> String {
-    let subject = match change.table() {
-        Some(table) => table.shown().to_string(),
-        None => pbps_model::escape::Escaped(&change.subject()).to_string(),
-    };
-    let column = match change {
-        Change::Column(
-            ColumnChange::AddColumn { table, name, .. }
-            | ColumnChange::RenameColumn {
-                table, from: name, ..
-            },
-        ) => Some(table.column(name)),
-        Change::Column(
-            ColumnChange::AddComputedColumn { table, name, .. }
-            | ColumnChange::DropComputedColumn { table, name, .. },
-        ) => Some(table.column(name)),
-        Change::Column(
-            ColumnChange::DropColumn { column, .. }
-            | ColumnChange::AlterColumnType { column, .. }
-            | ColumnChange::AlterColumnNullability { column, .. }
-            | ColumnChange::AlterColumnDefault { column, .. }
-            | ColumnChange::AlterColumnExpression { column, .. }
-            | ColumnChange::AlterColumnNumbering { column, .. }
-            | ColumnChange::SetColumnDeprecated { column, .. },
-        )
-        | Change::TypeValue(TypeValueChange::EnumRebuild {
-            step: pbps_model::EnumRebuildStep::Retype { column, .. },
-            ..
-        }) => Some(column.clone()),
-        Change::Partition(
-            PartitionChange::SetPartitionDefault { table, column, .. }
-            | PartitionChange::SetPartitionNotNull { table, column, .. },
-        ) => Some(table.column(column)),
-        Change::Table(_)
-        | Change::TableProperty(_)
-        | Change::Partition(_)
-        | Change::Constraint(_)
-        | Change::Index(_)
-        | Change::Policy(_)
-        | Change::Row(_)
-        | Change::Module(_)
-        | Change::Permission(_)
-        | Change::TypeValue(_)
-        | Change::Role(_)
-        | Change::Type(_)
-        | Change::Extension(_)
-        | Change::Search(_) => None,
-    };
-    if let Some(column) = column {
-        return format!("changes column {}", column.shown());
-    }
-    match change {
-        Change::Table(TableChange::CreateTable { .. }) => format!("creates {subject}"),
-        Change::Table(TableChange::DropTable { .. }) => format!("drops {subject}"),
-        Change::Table(TableChange::RenameTable { to, .. }) => {
-            format!("renames {subject} to {}", to.shown())
-        }
-        Change::Table(TableChange::RebuildTable { .. }) => format!("rebuilds {subject}"),
-        Change::Partition(PartitionChange::AttachPartition { parent, .. }) => {
-            format!("attaches partition {subject} to {}", parent.shown())
-        }
-        Change::Partition(PartitionChange::DetachPartition { parent, .. }) => {
-            format!("detaches partition {subject} from {}", parent.shown())
-        }
-        Change::Constraint(ConstraintChange::AddForeignKey { name, .. }) => {
-            format!("adds foreign key {} on {subject}", name.shown())
-        }
-        Change::Constraint(ConstraintChange::DropForeignKey { name, .. }) => {
-            format!("drops foreign key {} on {subject}", name.shown())
-        }
-        Change::Constraint(_) => format!("changes a constraint of {subject}"),
-        Change::Index(_) => format!("changes an index of {subject}"),
-        Change::Policy(_) => format!("changes row security of {subject}"),
-        Change::TypeValue(_) | Change::Type(_) => format!("changes type {subject}"),
-        Change::TableProperty(_)
-        | Change::Partition(_)
-        | Change::Column(_)
-        | Change::Row(_)
-        | Change::Module(_)
-        | Change::Permission(_)
-        | Change::Role(_)
-        | Change::Extension(_)
-        | Change::Search(_) => format!("changes {subject}"),
     }
 }
 

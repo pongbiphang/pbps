@@ -4529,13 +4529,14 @@ mod generated_surface_coverage {
                     before,
                     after,
                     &ordered.changes.changes,
+                    &|p| serde_json::to_string(&p.change).unwrap(),
                 );
                 (ordered, refused)
             };
             let (_, refused) = plan(&["1"]);
             let said = refused.iter().map(ToString::to_string).collect::<String>();
             assert!(
-                said.contains(&format!("changes column {column} (")),
+                said.contains("_default\"") && said.contains(column.rsplit_once('.').unwrap().0),
                 "{holder} {column}: {said}"
             );
             // Negative: the same rebinding with no row deleted.

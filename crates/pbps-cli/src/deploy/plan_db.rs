@@ -1233,6 +1233,7 @@ pub(super) async fn plan_db_selected(
                 frame.base,
                 frame.declared,
                 &cs.changes().changes,
+                &crate::report::describe_planned,
             );
             if !refused.is_empty() {
                 return Err(crate::Unexpressible(refused).into());

@@ -6246,6 +6246,7 @@ fn cmd_plan(
                 ids: &res.ids,
             },
             &cs.changes,
+            &report::describe_planned,
         );
         if !refused_deletes.is_empty() {
             return Err(report_unexpressible(json, refused_deletes).into());
