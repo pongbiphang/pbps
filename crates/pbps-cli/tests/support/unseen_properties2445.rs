@@ -5,7 +5,7 @@ use super::{
 };
 use std::process::Command;
 
-fn servers(mut check: impl FnMut(&str, &str)) {
+pub(super) fn servers(mut check: impl FnMut(&str, &str)) {
     for (database, container) in [
         ("PBPS_TEST_PG_OLD_DB", "PBPS_TEST_PG_OLD_CONTAINER"),
         ("PBPS_TEST_PG_DB", "PBPS_TEST_PG_CONTAINER"),
@@ -17,7 +17,7 @@ fn servers(mut check: impl FnMut(&str, &str)) {
     }
 }
 
-fn setup(connection: &str) {
+pub(super) fn setup(connection: &str) {
     on_server(
         connection,
         "CREATE SCHEMA app; CREATE TABLE app.t (id integer, txt text, amount numeric); \
@@ -25,7 +25,7 @@ fn setup(connection: &str) {
     );
 }
 
-fn baseline(connection: &str, slug: &str) -> Demo {
+pub(super) fn baseline(connection: &str, slug: &str) -> Demo {
     let d = Demo::new(&format!("properties2445-{slug}"));
     succeeds(d.run(&["pull", "--db", connection]));
     d.commit();
@@ -40,7 +40,7 @@ fn baseline(connection: &str, slug: &str) -> Demo {
     d
 }
 
-fn silent(d: &Demo, connection: &str) {
+pub(super) fn silent(d: &Demo, connection: &str) {
     let fresh = Demo::new("properties2445-default-pull");
     let pull = succeeds(fresh.run(&["pull", "--db", connection]));
     let plan = succeeds(d.run(&["plan", "--db", connection]));
@@ -52,7 +52,7 @@ fn silent(d: &Demo, connection: &str) {
     }
 }
 
-fn named(d: &Demo, connection: &str, expected: &str) {
+pub(super) fn named(d: &Demo, connection: &str, expected: &str) {
     let fresh = Demo::new("properties2445-named-pull");
     let pulled = succeeds(fresh.run(&["pull", "--db", connection]));
     assert!(stderr(&pulled).contains(expected), "{}", stderr(&pulled));
@@ -135,9 +135,34 @@ fn explicit_column_compression_is_named_even_when_it_matches_the_server_default(
     });
 }
 
-struct Tablespace {
+/// A tablespace for one test, dropped with it. It is the cluster's, so declare
+/// it before the database that uses it: that one has to be gone first.
+pub(super) struct Tablespace {
     server: String,
-    name: String,
+    pub(super) name: String,
+}
+impl Tablespace {
+    pub(super) fn create(server: &str, container: &str, slug: &str) -> Self {
+        let directory = format!("/var/lib/postgresql/{slug}");
+        succeeds(
+            Command::new("docker")
+                .args([
+                    "exec", container, "install", "-d", "-o", "postgres", "-g", "postgres",
+                    &directory,
+                ])
+                .output()
+                .unwrap(),
+        );
+        let space = Self {
+            server: server.into(),
+            name: format!("{slug}_{}", std::process::id()),
+        };
+        on_server(
+            server,
+            &format!("CREATE TABLESPACE {} LOCATION '{directory}'", space.name),
+        );
+        space
+    }
 }
 impl Drop for Tablespace {
     fn drop(&mut self) {
@@ -152,24 +177,7 @@ impl Drop for Tablespace {
 #[ignore = "needs live PostgreSQL 16 and 18"]
 fn table_tablespace_is_named_in_pull_and_refused_in_plan() {
     servers(|server, container| {
-        let directory = "/var/lib/postgresql/pbps2445_space";
-        succeeds(
-            Command::new("docker")
-                .args([
-                    "exec", container, "install", "-d", "-o", "postgres", "-g", "postgres",
-                    directory,
-                ])
-                .output()
-                .unwrap(),
-        );
-        let space = Tablespace {
-            server: server.into(),
-            name: format!("pbps2445_space_{}", std::process::id()),
-        };
-        on_server(
-            server,
-            &format!("CREATE TABLESPACE {} LOCATION '{directory}'", space.name),
-        );
+        let space = Tablespace::create(server, container, "pbps2445_space");
         // This database must disappear before the tablespace guard runs.
         let own = OwnDatabase::new(server, "properties2445-tablespace");
         let connection = own.connection();

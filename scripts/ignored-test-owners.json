@@ -3794,6 +3794,10 @@
         "darwin"
       ],
       "cases": [
+        "index_tablespace3530::a_plan_that_would_rebuild_an_index_in_a_tablespace_is_refused_by_name",
+        "index_tablespace3530::an_index_built_in_a_tablespace_refuses_the_baseline",
+        "index_tablespace3530::an_index_in_the_default_tablespace_stays_silent",
+        "index_tablespace3530::an_index_moved_to_a_tablespace_is_named_by_pull_plan_and_verify",
         "unseen_properties2445::a_default_added_to_a_baselined_view_is_named_and_refused",
         "unseen_properties2445::a_view_without_column_defaults_stays_silent",
         "unseen_properties2445::column_storage_equal_to_its_type_default_stays_silent",

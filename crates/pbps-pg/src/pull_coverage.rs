@@ -96,7 +96,7 @@ static TABLES: &[(&str, Rows)] = &[
     ("pg_cast", Rows::All(Named("casts are named by the census"))),
     ("pg_class", Rows::Each(&[
         (&["relname", "relnamespace", "relkind", "relpersistence", "relrowsecurity", "relforcerowsecurity", "relreplident", "relispartition", "relpartbound", "reloptions", "relam", "relacl", "reltoastrelid"], Held(None)),
-        (&["reltablespace"], Named("a table or index in a non-default tablespace (#2445)")),
+        (&["reltablespace"], Named("a table or index in a non-default tablespace (#2445, #3530)")),
         (&["reloftype"], Named("typed tables are named")),
         (&["relhasrules", "relispopulated"], Named("rules and materialized views are named")),
         (&["relowner"], OWNER),

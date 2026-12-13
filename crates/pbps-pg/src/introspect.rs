@@ -411,6 +411,8 @@ pub struct RawIndex {
     /// Attached to an index of a parent (`pg_inherits`): a partition's clone
     /// of its parent's index, which is the parent's to declare (#1577).
     pub attached: bool,
+    /// The non-default tablespace the index is in (DEC-3530.1).
+    pub tablespace: Option<String>,
 }
 
 /// One comment on a table (`subid` 0) or on one of its columns (`subid` the attribute
@@ -990,13 +992,30 @@ pub fn assemble(raw: &RawCatalog) -> Pulled {
         for raw_column in raw_columns {
             column_storage(raw_column, &name, &mut pulled);
         }
-        if let Some(tablespace) = &raw_table.tablespace {
+        // The table's placement and that of every index on it, in one place
+        // (DEC-2445.1, DEC-3530.1): the ones that back a constraint and a
+        // partition's clones too, each of which a rebuild would move.
+        let table_placement = raw_table
+            .tablespace
+            .iter()
+            .map(|space| (format!("table `{}`", name.shown()), space));
+        let index_placements = indexes_by_table
+            .get(&raw_table.oid)
+            .into_iter()
+            .flatten()
+            .filter_map(|i| {
+                // Most indexes sit in the default tablespace: ask that first,
+                // so the label is built only for one that will be named.
+                let space = i.tablespace.as_ref()?;
+                let what = format!("index `{}` on `{}`", i.name.shown(), name.shown());
+                Some((what, space))
+            });
+        for (what, tablespace) in table_placement.chain(index_placements) {
             note(
                 &mut pulled,
                 &name,
                 format!(
-                    "table `{}` uses TABLESPACE `{tablespace}`, which the declarations do not hold",
-                    name.shown()
+                    "{what} uses TABLESPACE `{tablespace}`, which the declarations do not hold"
                 ),
             );
         }
@@ -6606,6 +6625,7 @@ mod tests {
             key_class_extensions: vec![String::new()],
             attached: false,
             reloptions: Vec::new(),
+            tablespace: None,
         }
     }
 
@@ -10196,6 +10216,74 @@ mod tests {
             TableName::new("app", "odd")
         );
         assert_eq!(pulled.warnings.len(), pulled.limitations.len());
+    }
+
+    /// An index's placement is named on the table it is on (DEC-3530.1): the
+    /// ones the declarations hold, the ones behind a constraint, and a
+    /// partition's clone, which no declaration writes and a rebuild moves.
+    #[test]
+    fn every_index_in_a_tablespace_is_named_on_its_table() {
+        let placed = |oid, table_oid, name: &str| {
+            let mut placed = index(oid, table_oid, name);
+            placed.tablespace = Some("space".to_owned());
+            placed
+        };
+        let mut pk = constraint(1, "t_pkey", 'p');
+        pk.columns = vec![1];
+        pk.index_oid = Some(50);
+        let mut backing = placed(50, 1, "t_pkey");
+        backing.unique = true;
+        backing.primary = true;
+        let mut parent = table(2, "p");
+        parent.partition_key = Some(vec!["id".to_owned()]);
+        let mut partition = table(3, "p1");
+        partition.partition_of = Some((2, "FOR VALUES FROM (0) TO (10)".to_owned()));
+        let mut clone = placed(53, 3, "p1_id_idx");
+        clone.attached = true;
+        let mut id = col(1, 1, "id", "integer");
+        id.nullable = false;
+        let mut raw = RawCatalog {
+            tables: vec![table(1, "t"), parent, partition],
+            columns: vec![id, col(2, 1, "id", "integer"), col(3, 1, "id", "integer")],
+            constraints: vec![pk],
+            indexes: vec![
+                backing,
+                placed(51, 1, "t_id_idx"),
+                index(52, 1, "t_stays_idx"),
+                placed(54, 2, "p_id_idx"),
+                clone,
+            ],
+            ..RawCatalog::default()
+        };
+        let mut named: Vec<(TableName, String)> = assemble(&raw)
+            .limitations
+            .into_iter()
+            .map(|l| (l.target.object_name(), l.detail))
+            .collect();
+        let mut expected = [
+            ("p", "p_id_idx"),
+            ("p1", "p1_id_idx"),
+            ("t", "t_id_idx"),
+            ("t", "t_pkey"),
+        ]
+        .map(|(table, index)| {
+            (
+                TableName::new("app", table),
+                format!(
+                    "index `{index}` on `app.{table}` uses TABLESPACE `space`, \
+                     which the declarations do not hold"
+                ),
+            )
+        });
+        named.sort();
+        expected.sort();
+        assert_eq!(named, expected);
+
+        // The default tablespace is no placement.
+        for index in &mut raw.indexes {
+            index.tablespace = None;
+        }
+        assert!(assemble(&raw).limitations.is_empty());
     }
 
     /// A table with nothing on it is a table, not a warning. The negative case
