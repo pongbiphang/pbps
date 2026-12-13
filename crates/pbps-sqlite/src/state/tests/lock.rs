@@ -773,7 +773,8 @@ fn a_write_protected_directory_is_named_by_the_lock_and_nothing_is_written() {
         match refused {
             Err(LedgerError::Db(DbError::Refused(message))) => {
                 assert!(message.contains("write-protected"), "{message}");
-                assert!(message.contains("1544"), "{message}");
+                assert!(message.contains("(code 1544)"), "{message}");
+                assert!(message.contains("`/"), "the file's path: {message}");
             }
             other => panic!("expected the write-protected refusal: {other:?}"),
         }
@@ -785,9 +786,31 @@ fn a_write_protected_directory_is_named_by_the_lock_and_nothing_is_written() {
     }
 }
 
+/// SQLite refuses to write a database whose file is no longer where it was
+/// opened, and says so with a code of its own (DEC-3502.6).
+#[cfg(unix)]
+#[test]
+fn a_database_moved_after_it_was_opened_is_named_by_the_lock() {
+    let mut fresh = Fresh::file();
+    ensure_tables(fresh.connection()).expect("a ledger");
+    let path = fresh.path().to_path_buf();
+    let moved = path.with_extension("moved");
+    std::fs::rename(&path, &moved).expect("moved away");
+    let refused = lock(fresh.connection(), HOLDER);
+    std::fs::rename(&moved, &path).expect("moved back");
+    let Err(LedgerError::Db(DbError::Refused(message))) = &refused else {
+        panic!("expected the moved-file refusal: {refused:?}");
+    };
+    assert!(message.contains("moved or replaced"), "{message}");
+    assert!(message.contains("(code 1032)"), "{message}");
+    // Negative: where it was opened again, the same connection locks it.
+    let taken = lock(fresh.connection(), HOLDER).expect("back in place");
+    assert!(release(fresh.connection(), taken.guard).expect("released"));
+}
+
 /// An empty journal left beside the database makes the engine report an I/O
-/// error. What caused it is not known here, so it is passed on as it is and not
-/// called write protection.
+/// error. Its code does not state a cause, so the engine's words are passed on,
+/// with the code and the file, and not called write protection.
 #[cfg(unix)]
 #[test]
 fn a_leftover_journal_in_a_write_protected_directory_stays_the_engines_io_error() {
@@ -813,5 +836,24 @@ fn a_leftover_journal_in_a_write_protected_directory_stays_the_engines_io_error(
         .expect("the engine's code")
         .parse()
         .expect("a number");
-    assert_eq!(code & 0xff, 10, "SQLITE_IOERR: {code}");
+    assert_eq!(code, 2570, "SQLITE_IOERR_DELETE");
+    let text = std::iter::successors(Some(&error as &dyn std::error::Error), |frame| {
+        frame.source()
+    })
+    .map(ToString::to_string)
+    .collect::<Vec<_>>()
+    .join(": ");
+    assert!(text.contains("code 2570"), "{text}");
+    assert!(
+        text.contains(
+            &fresh
+                .path()
+                .file_name()
+                .unwrap()
+                .to_string_lossy()
+                .into_owned()
+        ),
+        "{text}"
+    );
+    assert!(!text.contains("write-protected"), "{text}");
 }

@@ -71,7 +71,7 @@ use std::path::{Path, PathBuf};
 
 use pbps_db::DbError;
 use pbps_db::ledger::{LOCK_TABLE_NAME, LOCKED_BY_CHARS, LedgerError, LockInfo};
-use pbps_db::sqlite::{Connection, Value, name_write_protection};
+use pbps_db::sqlite::{Connection, Value};
 use pbps_model::escape::Escaped;
 
 use super::LOCK_TABLE;
@@ -465,10 +465,10 @@ pub(crate) fn lock_within(
         }
     });
     // The first writes of a run that changes a database: creating the ledger,
-    // writing the lock's row and committing it. A write-protected directory
-    // fails here, and is named as such (DEC-3502.6).
+    // writing the lock's row and committing it. SQLite's refusal is reported
+    // here with its code and the file (DEC-3502.6).
     taken.map_err(|error| match error {
-        LedgerError::Db(error) => LedgerError::Db(name_write_protection(error)),
+        LedgerError::Db(error) => LedgerError::Db(c.name_failure(error)),
         error @ (LedgerError::NotInitialized
         | LedgerError::Locked(_)
         | LedgerError::BadEntry { .. }) => error,

@@ -489,7 +489,7 @@ impl Connection {
             .map_err(|e| {
                 // The first read of a write-ahead database makes its shared
                 // memory beside it, so a protected directory is met here.
-                name_write_protection(driver_error(e))
+                name_failure(driver_error(e), &format!("`{shown}`"))
                     .context(format!("reading the schema of {shown}"))
             })?;
         Ok(Self {
@@ -877,6 +877,17 @@ impl Connection {
         Err(DbError::BadRow(
             "`PRAGMA database_list` does not list `main`".into(),
         ))
+    }
+
+    /// [`name_failure`], naming the file this connection has `main` open from.
+    #[must_use]
+    pub fn name_failure(&self, error: DbError) -> DbError {
+        let place = match self.main_database_file() {
+            Ok(file) if !file.is_empty() => format!("`{}`", String::from_utf8_lossy(&file)),
+            // Not knowing the name is no reason to lose the error.
+            Ok(_) | Err(_) => "the database".to_owned(),
+        };
+        name_failure(error, &place)
     }
 
     /// Parks one value on this connection, to live exactly as long as it.
@@ -1330,38 +1341,39 @@ fn retry_busy<T>(
 /// A failure the library reported. The code is the extended result code as
 /// decimal text (5 busy, 26 not a database, 787 foreign key), which is what
 /// SQLite documents; a name would hide the number a person looks up.
-/// The primary result code of a write refused because the database is
-/// read-only (`SQLITE_READONLY`), and the extended code of the directory case,
-/// where the journal cannot be made (`SQLITE_READONLY_DIRECTORY`).
-const READONLY: u32 = 8;
-const READONLY_DIRECTORY: u32 = 1544;
+/// The extended codes whose cause SQLite's own source states: a new journal
+/// that could not be made because its directory is not writable
+/// (`SQLITE_READONLY_DIRECTORY`), and a database file that is no longer where
+/// it was opened (`SQLITE_READONLY_DBMOVED`, rollback journal modes only).
+const READONLY_DIRECTORY: &str = "1544";
+const DBMOVED: &str = "1032";
 
-/// Names SQLite's read-only refusal as a write-protected place (SPEC §7.5,
-/// DEC-3502.6). The engine's own words, `attempt to write a readonly database`,
-/// do not say what is protected. Any other error is returned as it is, an I/O
-/// error included: what caused one is not known here.
+/// SQLite's error about the database at `place`, with a cause named only where
+/// the extended code states it (SPEC §7.5, DEC-3502.6). Every other code keeps
+/// the engine's words, under a frame that says the code and the place: what
+/// `attempt to write a readonly database` or an I/O error came from is not
+/// known here. That frame goes directly over the engine's error, so that an
+/// explanation already given, a busy database's among them, stays first. An
+/// error with no code is this tool's own and is left alone.
 #[must_use]
-pub fn name_write_protection(error: DbError) -> DbError {
-    let Some(code) = error
-        .server_error_code()
-        .and_then(|code| code.parse::<u32>().ok())
-    else {
+pub fn name_failure(error: DbError, place: &str) -> DbError {
+    if let DbError::Context { message, source } = error {
+        return name_failure(*source, place).context(message);
+    }
+    let Some(code) = error.server_error_code() else {
         return error;
     };
-    if code & 0xff != READONLY {
-        return error;
+    match code.as_str() {
+        READONLY_DIRECTORY => DbError::Refused(format!(
+            "SQLite can open {place} but cannot write it (code {code}): the directory that \
+             holds the file is write-protected, so the journal beside it cannot be made"
+        )),
+        DBMOVED => DbError::Refused(format!(
+            "SQLite cannot write {place} (code {code}): the database file was moved or replaced \
+             after it was opened; check the path and run again"
+        )),
+        _ => error.context(format!("SQLite reported code {code} on {place}")),
     }
-    DbError::Refused(if code == READONLY_DIRECTORY {
-        format!(
-            "SQLite can open this database but cannot write it (code {code}): the directory \
-             that holds the file is write-protected, so the journal beside it cannot be made"
-        )
-    } else {
-        format!(
-            "SQLite cannot write this database (code {code}): the file or the directory that \
-             holds it is write-protected, or the connection is read-only"
-        )
-    })
 }
 
 fn driver_error(error: rusqlite::Error) -> DbError {
@@ -1519,30 +1531,48 @@ mod tests {
         let error = opened.expect_err("the shared memory cannot be made");
         let text = chain(&error);
         assert!(text.contains("write-protected"), "{text}");
+        assert!(text.contains("(code 1544)"), "{text}");
+        assert!(text.contains("wal.db"), "{text}");
         assert!(text.contains("reading the schema"), "{text}");
         // Negative: writable again, the same file opens.
         Connection::open(&path, OpenMode::ExistingOnly).expect("opens");
     }
 
     #[test]
-    fn only_a_read_only_error_is_named_as_write_protection() {
-        let driver = |code: &str| DbError::Driver {
-            code: Some(code.to_owned()),
+    fn only_a_code_that_states_its_cause_is_reworded() {
+        let driver = |code: Option<&str>| DbError::Driver {
+            code: code.map(str::to_owned),
             message: "the engine's words".into(),
             diagnostic: None,
         };
-        for code in ["8", "1544", "264"] {
-            assert!(
-                matches!(name_write_protection(driver(code)), DbError::Refused(_)),
-                "{code}"
+        for (code, cause) in [("1544", "write-protected"), ("1032", "moved or replaced")] {
+            let named = name_failure(driver(Some(code)), "`app.db`");
+            let DbError::Refused(message) = &named else {
+                panic!("{code}: {named:?}");
+            };
+            for part in [cause, "`app.db`", &format!("(code {code})")] {
+                assert!(message.contains(part), "{code}: {message}");
+            }
+        }
+        // Negative: every other code, the other read-only ones included, keeps
+        // the engine's words and code, and gains only the code and the place.
+        for code in ["8", "264", "520", "10", "2570", "5", "26"] {
+            let kept = name_failure(driver(Some(code)), "`app.db`");
+            assert_eq!(kept.server_error_code().as_deref(), Some(code));
+            assert_eq!(
+                chain(&kept),
+                format!("SQLite reported code {code} on `app.db`: the engine's words")
             );
         }
-        // Negative: an I/O error, a busy database and a file that is not a
-        // database keep the engine's own words and code.
-        for code in ["10", "2570", "5", "26"] {
-            let kept = name_write_protection(driver(code));
-            assert_eq!(kept.server_error_code().as_deref(), Some(code));
-        }
+        // An explanation already given stays first.
+        let explained = name_failure(driver(Some("5")).context("busy"), "`app.db`");
+        assert_eq!(
+            chain(&explained),
+            "busy: SQLite reported code 5 on `app.db`: the engine's words"
+        );
+        // Negative: an error with no code is not SQLite's to annotate.
+        let own = name_failure(driver(None), "`app.db`");
+        assert_eq!(chain(&own), "the engine's words");
     }
 
     #[test]

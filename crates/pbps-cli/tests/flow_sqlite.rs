@@ -4427,14 +4427,14 @@ fn an_apply_in_a_write_protected_directory_is_named_by_the_step_that_meets_it() 
     use std::os::unix::fs::PermissionsExt;
     const NAMED: &str = "write-protected";
     for (tag, wal, journal, expected, at) in [
-        ("protected", false, false, NAMED, "1544"),
+        ("protected", false, false, NAMED, "(code 1544)"),
         ("protected-wal", true, false, NAMED, "reading the schema"),
         (
             "protected-journal",
             false,
             true,
             "disk I/O error",
-            "disk I/O",
+            "SQLite reported code 2570 on",
         ),
     ] {
         let mut p = SqliteProject::new(tag);
@@ -4487,6 +4487,7 @@ fn an_apply_in_a_write_protected_directory_is_named_by_the_step_that_meets_it() 
         let text = stderr(&refused);
         assert!(text.contains(expected), "{tag}: {text}");
         assert!(text.contains(at), "{tag}: {text}");
+        assert!(text.contains("app.db"), "{tag}: {text}");
         assert_eq!(text.contains(NAMED), !journal, "{tag}: {text}");
         let columns = "SELECT name FROM pragma_table_info('items') ORDER BY name";
         assert_eq!(names(&p.db, columns), ["id", "name"], "{tag}");

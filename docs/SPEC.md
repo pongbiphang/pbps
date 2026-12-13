@@ -2779,18 +2779,13 @@ naming each, a connection whose settings change what the statements mean
 `defer_foreign_keys` or `query_only` or `writable_schema` on, or the
 rollback journal off); a library older
 than a release the plan's in-place statements need; a ledger that is not the one
-this tool creates (7.5 above, 8.1). `plan` asks the same. Whether the file can
-be written is not asked ahead (DEC-3502.6): the first write of a run that changes
-a database is the lock's (the ledger's creation, the lock's row and their
-commit), and SQLite's read-only error there is reported naming the
-write-protected directory or file, not as `attempt to write a readonly
-database`. A write-ahead database whose `-wal` or `-shm` file must be made
-in a write-protected directory cannot be read either, and the connection names
-it the same way; while another connection keeps those files open, a read needs
-no new file and succeeds. One case keeps the engine's
-words: an empty journal left beside such a database makes SQLite report `disk
-I/O error`, which does not say that a permission caused it, and pbps does not
-guess. When the project's
+this tool creates (7.5 above, 8.1). `plan` asks the same. Whether a write will
+succeed is not asked ahead (DEC-3502.6); a file SQLite can only open read-only
+is refused at the open. The first write of a run that changes a database is the
+lock's, and SQLite's error there, or at the open's first read, is reported with
+its code and the database path, its cause named only where the code states it: a
+directory in which the journal cannot be made, or a database file moved or
+replaced after it was opened. When the project's
 floor is older than the library that runs the plan it prints a note, not a
 refusal: only the text this tool writes into the file is held to the floor, and
 only for `TRUE` and `FALSE`, so a declared default, check, index filter or view

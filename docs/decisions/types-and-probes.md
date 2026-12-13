@@ -6737,17 +6737,30 @@ readonly database`. Measured, the probe never got there: the lock is taken
 before the pre-flight, and in such a directory the lock row's write failed first
 with exactly that message, or the connection did for a write-ahead database.
 
-The probe is removed. `name_write_protection` (`pbps-db`) turns SQLite's
-read-only result codes (primary 8; 1544 for the directory) into the named
-refusal, and is applied where the first write and the first read happen: the
-lock (ledger creation, the lock's row, the commit) and the connection. Any other
-error keeps the engine's words.
+The probe is removed, and nothing is predicted in its place. `name_failure`
+(`pbps-db`) names a cause only where SQLite's own source states one for the
+code: 1544, a journal that could not be made because its directory is not
+writable, and 1032, a database file no longer where it was opened. Every other
+error keeps the engine's words, under a frame that gives the code and the
+database path, plain `SQLITE_READONLY` (8) included: what made a database
+read-only, or raised an I/O error, is not told by it. It is applied where the
+first write and the first read happen: the lock (ledger creation, the lock's
+row, the commit) and the connection.
 
-Limit: an empty journal left beside the database in a write-protected directory
-makes SQLite report `disk I/O error` (2570), which an I/O fault reports too.
-pbps does not guess which it was.
+Measured on the bundled SQLite 3.54.1. In a write-protected directory: 1544 at
+the write under a rollback journal, and at the first read of a write-ahead
+database with no `-wal` or `-shm`; with those held by another connection, the
+read and the write succeed; with an empty journal left beside the file, 2570 at
+the write. A write-protected file: 8, though pbps refuses it at the open first.
+A file renamed, deleted or replaced after the open: 1032.
 
-Pinned by `an_apply_in_a_write_protected_directory_is_named_by_the_step_that_meets_it`
-(`flow_sqlite`), `a_write_protected_directory_is_named_by_the_lock_and_nothing_is_written`
-(`pbps-sqlite`) and `a_write_ahead_database_in_a_write_protected_directory_is_named_at_the_open`
-(`pbps-db`).
+Limit: SQLite looks for a moved file only under a rollback journal. A
+write-ahead database renamed after the open is written without an error.
+
+Pinned by `only_a_code_that_states_its_cause_is_reworded` and
+`a_write_ahead_database_in_a_write_protected_directory_is_named_at_the_open`
+(`pbps-db`); `a_write_protected_directory_is_named_by_the_lock_and_nothing_is_written`,
+`a_database_moved_after_it_was_opened_is_named_by_the_lock` and
+`a_leftover_journal_in_a_write_protected_directory_stays_the_engines_io_error`
+(`pbps-sqlite`); and `an_apply_in_a_write_protected_directory_is_named_by_the_step_that_meets_it`
+(`flow_sqlite`).
