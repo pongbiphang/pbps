@@ -2339,7 +2339,13 @@ recorded the identity resolved from the first read with no second read at all, s
 same hole was there; it is closed by the same rule: before the write the declarations
 are read once more, on the interactive path only (the texts alone, no more than the
 carry's own second read), and a difference records nothing, prints the same line and
-asks again (`rename_files::record_uncarried`, `Resolved::Reload`). An identity tree
+asks again (`rename_files::record_uncarried`, `Resolved::Reload`). The identity
+files are part of what the question was asked from (round 24): another run that records
+a decision while the person thinks (a drop of the very column) leaves the declarations
+byte for byte the same, and the answer, resolved against the first read of the
+identities and written over them, would undo it. Both paths therefore read the identity
+files once more and compare them with the ones the question was asked from
+(`identities_moved`); a difference is stale like any other. An identity tree
 that cannot be planned (two declarations that map to one identity path) is a refusal
 with its own text, then the commands of 6.4, not an error that leaves `plan`: nothing
 is written at that point.

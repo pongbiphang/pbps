@@ -5502,10 +5502,10 @@ fn resolve_with_intent(
                     // another name — the caller passes it so nothing prints
                     // above a prompt.
                     //
-                    // Only for the declarations the question was asked from: the
+                    // Only for the declarations and identities the question was asked from: the
                     // carry above compared them, and `record_uncarried` does for an
                     // answer that carries nothing (a drop, a type).
-                    if !rename_files::record_uncarried(project, asked, &r.ids, quiet)? {
+                    if !rename_files::record_uncarried(project, ids, asked, &r.ids, quiet)? {
                         say_answers_are_stale(quiet);
                         return Ok(Resolved::Reload);
                     }

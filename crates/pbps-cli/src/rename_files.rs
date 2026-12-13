@@ -464,6 +464,7 @@ pub(crate) fn apply_rewrite(rewrite: Rewrite) -> anyhow::Result<Report> {
 /// `false` means they changed, and nothing was recorded.
 pub(crate) fn record_uncarried(
     project: &Project,
+    ids: &IdsFile,
     asked_from: &[(PathBuf, String)],
     resolved: &IdsFile,
     quiet: bool,
@@ -475,7 +476,7 @@ pub(crate) fn record_uncarried(
         crate::declaration_texts(project).map_err(crate::load_failed),
         Vec::new(),
     )?;
-    if now != asked_from {
+    if now != asked_from || identities_moved(project, ids, quiet)? {
         return Ok(false);
     }
     output::or_unanswerable(
@@ -485,6 +486,21 @@ pub(crate) fn record_uncarried(
         crate::write_ids(project, resolved),
     )?;
     Ok(true)
+}
+
+/// Whether the recorded identities are no longer the ones the question was asked
+/// from. An answer is resolved against that reading and written over the files, so a
+/// decision another run recorded meanwhile (a drop of the very column) would be
+/// overwritten by it; like changed declarations, it makes the answer stale.
+fn identities_moved(project: &Project, asked: &IdsFile, quiet: bool) -> anyhow::Result<bool> {
+    let now = output::or_unanswerable_beside(
+        "plan",
+        quiet,
+        "rename.unstageable",
+        crate::read_ids(project),
+        Vec::new(),
+    )?;
+    Ok(now != *asked)
 }
 
 /// What came of carrying the renames a person answered at the prompt.
@@ -534,7 +550,7 @@ pub(crate) fn carry_answers(
         plan_rewrite(project, ids, answered, Some(asked_from)),
         Vec::new(),
     )?;
-    if rewrite.is_stale() {
+    if rewrite.is_stale() || identities_moved(project, ids, quiet)? {
         return Ok(Carry::Stale);
     }
     if rewrite.is_refused() {
@@ -1496,13 +1512,41 @@ mod tests {
         assert_ne!(resolved, ids);
         std::fs::write(&file, &text).unwrap();
         let before = tree(&project);
-        assert!(!record_uncarried(&project, &asked, &resolved, true).unwrap());
+        assert!(!record_uncarried(&project, &ids, &asked, &resolved, true).unwrap());
         assert_eq!(tree(&project), before);
         assert_eq!(crate::read_ids(&project).unwrap(), ids);
         // Positive: the files as they were asked of record the answer.
         std::fs::write(&file, text.replace("  code:", "  note:")).unwrap();
-        assert!(record_uncarried(&project, &asked, &resolved, true).unwrap());
+        assert!(record_uncarried(&project, &ids, &asked, &resolved, true).unwrap());
         assert_eq!(crate::read_ids(&project).unwrap(), resolved);
+    }
+
+    /// The answer is valid for the recorded identities it was asked from, too. Another
+    /// run that records a drop of the column while the person thinks leaves the
+    /// declarations byte for byte the same; the rename answered must not be carried
+    /// over that decision, nor a second drop recorded over it. **Negative**: with the
+    /// identities as they were asked of, both answers are taken.
+    #[test]
+    fn an_answer_for_identities_that_changed_meanwhile_writes_and_records_nothing() {
+        let project = recorded("stale-ids");
+        let file = project.schema_dir().join("parent.yml");
+        let text = std::fs::read_to_string(&file).unwrap();
+        std::fs::write(&file, text.replace("  code:", "  note:")).unwrap();
+        let (asked, ids, answers, resolved) = answered(&project, "1\n");
+        let (_, _, _, dropped) = answered(&project, "2\ngone\n");
+        assert_ne!(dropped, ids);
+        // Recorded by another run between the question and the answer.
+        crate::write_ids(&project, &dropped).unwrap();
+        let before = tree(&project);
+        let carry = carry_answers(&project, &ids, &asked, &answers, &resolved, true).unwrap();
+        assert!(matches!(carry, Carry::Stale));
+        assert!(!record_uncarried(&project, &ids, &asked, &resolved, true).unwrap());
+        assert_eq!(tree(&project), before);
+        assert_eq!(crate::read_ids(&project).unwrap(), dropped);
+        // Negative: asked of the identities as they are, the rename is carried.
+        crate::write_ids(&project, &ids).unwrap();
+        let carry = carry_answers(&project, &ids, &asked, &answers, &resolved, true).unwrap();
+        assert!(matches!(carry, Carry::Recorded(_)));
     }
 
     /// The answer is valid for the bytes, not for what they mean: a column moved within its
@@ -1521,7 +1565,7 @@ mod tests {
         std::fs::write(&file, format!("# thought about it\n{asked_text}")).unwrap();
         let carry = carry_answers(&project, &ids, &asked, &answers, &resolved, true).unwrap();
         assert!(matches!(carry, Carry::Stale));
-        assert!(!record_uncarried(&project, &asked, &resolved, true).unwrap());
+        assert!(!record_uncarried(&project, &ids, &asked, &resolved, true).unwrap());
         // The two columns swapped, which an ordered map's equality ignores.
         let mut lines: Vec<&str> = asked_text.lines().collect();
         let place = lines
@@ -1530,7 +1574,7 @@ mod tests {
             .unwrap();
         lines.swap(place, place - 1);
         std::fs::write(&file, lines.join("\n") + "\n").unwrap();
-        assert!(!record_uncarried(&project, &asked, &resolved, true).unwrap());
+        assert!(!record_uncarried(&project, &ids, &asked, &resolved, true).unwrap());
         assert!(matches!(
             carry_answers(&project, &ids, &asked, &answers, &resolved, true).unwrap(),
             Carry::Stale
@@ -1538,7 +1582,7 @@ mod tests {
         assert_eq!(crate::read_ids(&project).unwrap(), ids);
         // Positive: the bytes it was asked of record it.
         std::fs::write(&file, &asked_text).unwrap();
-        assert!(record_uncarried(&project, &asked, &resolved, true).unwrap());
+        assert!(record_uncarried(&project, &ids, &asked, &resolved, true).unwrap());
     }
 
     /// The list a rename asks before it writes is the one `validate` asks, and it holds the
