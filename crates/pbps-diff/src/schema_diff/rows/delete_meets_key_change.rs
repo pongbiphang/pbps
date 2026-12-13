@@ -42,6 +42,60 @@ impl Reach<'_> {
     }
 }
 
+/// What the plan's steps are held against: every key into a deleted table, on
+/// either side. Reading it walks both schemas and both identity files, so it is
+/// done at the first step that can touch a key. A plan of row changes has none.
+struct Keys<'a> {
+    before: IdsIndex<'a>,
+    after: IdsIndex<'a>,
+    reaches: BTreeMap<&'a Uid, Reach<'a>>,
+    referencing: Referencing<'a>,
+    /// Whether [`Reach::named`] is filled: only two kinds of step read it.
+    named: bool,
+}
+
+impl<'a> Keys<'a> {
+    fn of(base: Side<'a>, declared: Side<'a>, deleted: &BTreeSet<&'a TableName>) -> Self {
+        let before = base.ids.index();
+        let after = declared.ids.index();
+        let mut reaches: BTreeMap<&Uid, Reach<'_>> = deleted
+            .iter()
+            .filter_map(|&table| {
+                let reach = Reach {
+                    table,
+                    tables: BTreeSet::new(),
+                    named: BTreeSet::new(),
+                    what: Vec::new(),
+                };
+                Some((after.table_uid(table)?, reach))
+            })
+            .collect();
+        let mut referencing = Referencing::new();
+        note_keys(base.schema, &before, &mut reaches, &mut referencing);
+        note_keys(declared.schema, &after, &mut reaches, &mut referencing);
+        Keys {
+            before,
+            after,
+            reaches,
+            referencing,
+            named: false,
+        }
+    }
+
+    /// The declared side's names are the ones the plan's later steps use; a key
+    /// only the base holds is dropped, and that step is named.
+    fn name_columns(&mut self, declared: &'a Schema) {
+        if !self.named {
+            note_named_keys(declared, &self.after, &mut self.reaches);
+            self.named = true;
+        }
+    }
+
+    fn family(&self, uid: &Uid, base: Side<'a>, declared: Side<'a>) -> BTreeSet<&'a Uid> {
+        family(uid, [(base, &self.before), (declared, &self.after)])
+    }
+}
+
 /// One refusal per table `plan` deletes rows of and changes the references to.
 ///
 /// Ask it once, of the finished list: the plan as it will run. The differ is not
@@ -66,39 +120,10 @@ pub fn refuse_deletes_beside_reference_changes(
     if deleted.is_empty() {
         return Vec::new();
     }
-    // The renames are followed by identity, not by name: a table or a column
-    // under a new name, or under a name another one held, is the one its uid
-    // says (DEC-1770.1).
-    let names = match PlanNames::of(plan, declared.ids) {
-        Ok(names) => names,
-        Err(why) => {
-            return vec![DiffError::DeleteReachUnanswered {
-                reason: why.to_string(),
-            }];
-        }
-    };
-    let before = base.ids.index();
-    let after = declared.ids.index();
-    let mut reaches: BTreeMap<&Uid, Reach<'_>> = deleted
-        .into_iter()
-        .filter_map(|table| {
-            let reach = Reach {
-                table,
-                tables: BTreeSet::new(),
-                named: BTreeSet::new(),
-                what: Vec::new(),
-            };
-            Some((after.table_uid(table)?, reach))
-        })
-        .collect();
-    let mut referencing = Referencing::new();
-    note_keys(base.schema, &before, &mut reaches, &mut referencing);
-    note_keys(declared.schema, &after, &mut reaches, &mut referencing);
-    // The declared side's names are the ones the plan's later steps use; a key
-    // only the base holds is dropped, and that step is named.
-    note_named_keys(declared.schema, &after, &mut reaches);
-    let family = |uid: &Uid| family(uid, [(base, &before), (declared, &after)]);
-
+    let mut read = None;
+    // Only a dropped key is traced through the plan's names, and reading them
+    // walks the whole identity file: built at the first such step.
+    let mut names = None;
     let mut domains: BTreeSet<&Uid> = BTreeSet::new();
     for (step, p) in plan.iter().enumerate() {
         match &p.change {
@@ -106,25 +131,36 @@ pub fn refuse_deletes_beside_reference_changes(
                 ColumnChange::AddComputedColumn { table, name, .. }
                 | ColumnChange::DropComputedColumn { table, name, .. },
             ) => {
-                if let Some(uid) = after.table_uid(table) {
+                let keys = read.get_or_insert_with(|| Keys::of(base, declared, &deleted));
+                keys.name_columns(declared.schema);
+                if let Some(uid) = keys.after.table_uid(table) {
+                    let family = keys.family(uid, base, declared);
                     note_on_named_column(
-                        &family(uid),
+                        &family,
                         name,
                         format!("recomputes column {}", table.column(name).shown()),
-                        &mut reaches,
+                        &mut keys.reaches,
                     );
                 }
             }
-            Change::Column(change) => note_column(change, &referencing, &mut reaches),
+            Change::Column(change) => {
+                let keys = read.get_or_insert_with(|| Keys::of(base, declared, &deleted));
+                note_column(change, &keys.referencing, &mut keys.reaches);
+            }
             // One partition's override of a default, set, changed or removed.
             Change::Partition(PartitionChange::SetPartitionDefault {
                 uid, table, column, ..
-            }) => note_on_named_column(
-                &family(uid),
-                column,
-                changed_default(&table.column(column)),
-                &mut reaches,
-            ),
+            }) => {
+                let keys = read.get_or_insert_with(|| Keys::of(base, declared, &deleted));
+                keys.name_columns(declared.schema);
+                let family = keys.family(uid, base, declared);
+                note_on_named_column(
+                    &family,
+                    column,
+                    changed_default(&table.column(column)),
+                    &mut keys.reaches,
+                );
+            }
             // A domain's default, set, changed or removed. Its columns are
             // looked for once, after every step is read. The half that loosens
             // carries it.
@@ -143,25 +179,45 @@ pub fn refuse_deletes_beside_reference_changes(
                         column_uid, column, ..
                     },
                 ..
-            }) => note_on_column(
-                column_uid,
-                format!("retypes column {}", column.shown()),
-                &referencing,
-                &mut reaches,
-            ),
+            }) => {
+                let keys = read.get_or_insert_with(|| Keys::of(base, declared, &deleted));
+                note_on_column(
+                    column_uid,
+                    format!("retypes column {}", column.shown()),
+                    &keys.referencing,
+                    &mut keys.reaches,
+                );
+            }
             Change::Constraint(ConstraintChange::AddForeignKey {
                 table,
                 name,
                 constraint,
             }) => {
-                if let Some(reach) = after
+                let keys = read.get_or_insert_with(|| Keys::of(base, declared, &deleted));
+                if let Some(reach) = keys
+                    .after
                     .table_uid(&constraint.references_table)
-                    .and_then(|uid| reaches.get_mut(uid))
+                    .and_then(|uid| keys.reaches.get_mut(uid))
                 {
                     reach.note(added_key(table, name));
                 }
             }
             Change::Constraint(ConstraintChange::DropForeignKey { table, name }) => {
+                // The renames are followed by identity, not by name: a table
+                // or a column under a new name, or under a name another one
+                // held, is the one its uid says (DEC-1770.1).
+                let names = match &names {
+                    Some(names) => names,
+                    None => match PlanNames::of(plan, declared.ids) {
+                        Ok(built) => names.insert(built),
+                        Err(why) => {
+                            return vec![DiffError::DeleteReachUnanswered {
+                                reason: why.to_string(),
+                            }];
+                        }
+                    },
+                };
+                let keys = read.get_or_insert_with(|| Keys::of(base, declared, &deleted));
                 // The key the base holds under the identity that has this name
                 // at this step: a table dropped and another renamed into its
                 // name may each hold a key called `name`.
@@ -172,8 +228,8 @@ pub fn refuse_deletes_beside_reference_changes(
                     .table_at(child, At::Start)
                     .and_then(|was| base.schema.tables.get(was))
                     .and_then(|was| was.foreign_keys.get(name))
-                    .and_then(|key| before.table_uid(&key.references_table));
-                if let Some(reach) = referenced.and_then(|uid| reaches.get_mut(uid)) {
+                    .and_then(|key| keys.before.table_uid(&key.references_table));
+                if let Some(reach) = referenced.and_then(|uid| keys.reaches.get_mut(uid)) {
                     reach.note(format!(
                         "drops foreign key {} on {}",
                         name.shown(),
@@ -185,34 +241,44 @@ pub fn refuse_deletes_beside_reference_changes(
             // by name, or with the statement that creates or drops it.
             Change::Partition(PartitionChange::AttachPartition {
                 uid, table, parent, ..
-            }) => note_on_partition(
-                &family(uid),
-                format!("attaches partition {} to {}", table.shown(), parent.shown()),
-                &mut reaches,
-            ),
+            }) => {
+                let keys = read.get_or_insert_with(|| Keys::of(base, declared, &deleted));
+                let family = keys.family(uid, base, declared);
+                note_on_partition(
+                    &family,
+                    format!("attaches partition {} to {}", table.shown(), parent.shown()),
+                    &mut keys.reaches,
+                );
+            }
             Change::Partition(PartitionChange::DetachPartition {
                 uid, table, parent, ..
-            }) => note_on_partition(
-                &family(uid),
-                format!(
-                    "detaches partition {} from {}",
-                    table.shown(),
-                    parent.shown()
-                ),
-                &mut reaches,
-            ),
+            }) => {
+                let keys = read.get_or_insert_with(|| Keys::of(base, declared, &deleted));
+                let family = keys.family(uid, base, declared);
+                note_on_partition(
+                    &family,
+                    format!(
+                        "detaches partition {} from {}",
+                        table.shown(),
+                        parent.shown()
+                    ),
+                    &mut keys.reaches,
+                );
+            }
             Change::Table(TableChange::CreateTable {
                 uid, name, table, ..
             }) => {
                 if let Some(of) = &table.partition_of {
+                    let keys = read.get_or_insert_with(|| Keys::of(base, declared, &deleted));
+                    let family = keys.family(uid, base, declared);
                     note_on_partition(
-                        &family(uid),
+                        &family,
                         format!(
                             "creates partition {} of {}",
                             name.shown(),
                             of.parent.shown()
                         ),
-                        &mut reaches,
+                        &mut keys.reaches,
                     );
                 }
             }
@@ -220,11 +286,15 @@ pub fn refuse_deletes_beside_reference_changes(
                 uid,
                 name,
                 detach_from: Some(parent),
-            }) => note_on_partition(
-                &family(uid),
-                format!("drops partition {} of {}", name.shown(), parent.shown()),
-                &mut reaches,
-            ),
+            }) => {
+                let keys = read.get_or_insert_with(|| Keys::of(base, declared, &deleted));
+                let family = keys.family(uid, base, declared);
+                note_on_partition(
+                    &family,
+                    format!("drops partition {} of {}", name.shown(), parent.shown()),
+                    &mut keys.reaches,
+                );
+            }
             Change::Partition(
                 PartitionChange::RebuildPartitionedTable(_)
                 | PartitionChange::CopyTableRows(_)
@@ -258,11 +328,18 @@ pub fn refuse_deletes_beside_reference_changes(
         }
     }
     if !domains.is_empty() {
-        note_domain_defaults(declared, &after, &domains, &referencing, &mut reaches);
+        let keys = read.get_or_insert_with(|| Keys::of(base, declared, &deleted));
+        note_domain_defaults(
+            declared,
+            &keys.after,
+            &domains,
+            &keys.referencing,
+            &mut keys.reaches,
+        );
     }
 
-    reaches
-        .into_values()
+    read.into_iter()
+        .flat_map(|keys| keys.reaches.into_values())
         .filter(|reach| !reach.what.is_empty())
         .map(|reach| DiffError::DeleteBesideReferenceChange {
             table: reach.table.clone(),

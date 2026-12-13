@@ -3,7 +3,7 @@ use crate::identity::Context;
 use pbps_dialect::MinimalDialect;
 use pbps_model::{
     Collation, Column, DataMode, ForeignKey, Intent, PartitionBound, PartitionBy, PartitionOf,
-    PrimaryKey, Row, RowKey, Table, TableData,
+    PrimaryKey, Row, RowKey, Table, TableData, UidKind,
 };
 
 fn table_name(name: &str) -> TableName {
@@ -793,6 +793,63 @@ fn only_the_referencing_columns_of_the_changed_domains_are_named() {
         &[],
     )
     .unwrap();
+}
+
+/// The plan's names are read for a dropped key and nothing else: with an
+/// identity file they refuse, the other steps are still judged, and only a drop
+/// is left unanswered.
+#[test]
+fn the_plans_names_are_read_only_for_a_dropped_key() {
+    let base = world();
+    let ctx = Context {
+        operator: "test".into(),
+        today: "2026-12-13".into(),
+    };
+    let ids = crate::resolve(&base, &Default::default(), &[], &ctx)
+        .unwrap()
+        .ids;
+    let mut clashing = ids.clone();
+    for _ in 0..2 {
+        clashing
+            .tables
+            .insert(Uid::generate(UidKind::Table), "dbo.ghost".parse().unwrap());
+    }
+    assert!(clashing.validate().is_err());
+    let ask = |declared: Schema| {
+        let side = |schema, ids| Side { schema, ids };
+        let plan = crate::diff(
+            side(&base, &ids),
+            side(&declared, &ids),
+            &MinimalDialect,
+            &Default::default(),
+        )
+        .unwrap();
+        refuse_deletes_beside_reference_changes(
+            side(&base, &ids),
+            side(&declared, &clashing),
+            &plan.changes,
+        )
+    };
+    assert_eq!(ask(without_closed(world())), []);
+    let mut retyped = world();
+    col(&mut retyped, "dbo.ticket", "status").ty = "varchar(40)".parse().unwrap();
+    let said = ask(without_closed(retyped));
+    assert!(
+        matches!(
+            said.as_slice(),
+            [DiffError::DeleteBesideReferenceChange { what, .. }]
+                if what == &["retypes column dbo.ticket.status"]
+        ),
+        "{said:?}"
+    );
+    // The negative: a dropped key needs the names, so it is refused unanswered.
+    let mut dropped = world();
+    at(&mut dropped, "dbo.ticket").foreign_keys.clear();
+    let said = ask(without_closed(dropped));
+    assert!(
+        matches!(said.as_slice(), [DiffError::DeleteReachUnanswered { .. }]),
+        "{said:?}"
+    );
 }
 
 #[test]
