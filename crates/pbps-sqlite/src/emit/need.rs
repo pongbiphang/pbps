@@ -152,8 +152,11 @@ pub(super) fn column(change: &ColumnChange) -> Option<String> {
 /// plan cannot know (the maintainer's answer M5: plan the rebuild, and its copy
 /// refuses a table that has rows).
 fn add_column(table: &TableName, name: &ColumnName, column: &Column) -> Option<String> {
-    let shown = format!("{}.{}", table.shown(), name.shown());
+    // Built only where a reason is said: this is asked of every column a plan
+    // adds, and most need no rebuild.
+    let shown = || format!("{}.{}", table.shown(), name.shown());
     if is_rowid_name(name.raw()) {
+        let shown = shown();
         return Some(format!(
             "adding the column `{shown}`: SQLite refuses to add a column named rowid, _rowid_ or oid"
         ));
@@ -168,7 +171,7 @@ fn add_column(table: &TableName, name: &ColumnName, column: &Column) -> Option<S
     };
     let constant = default.as_deref().map(validate::default_constant);
     if let (Some(text), Some(None)) = (&default, &constant) {
-        let text = Escaped(text);
+        let (shown, text) = (shown(), Escaped(text));
         return Some(format!(
             "adding the column `{shown}` with the default `{text}`: ADD COLUMN refuses CURRENT_TIME, CURRENT_DATE, CURRENT_TIMESTAMP and every expression as a default"
         ));
@@ -178,6 +181,7 @@ fn add_column(table: &TableName, name: &ColumnName, column: &Column) -> Option<S
         .and_then(Option::as_ref)
         .is_some_and(|text| !text.eq_ignore_ascii_case("null"));
     (!column.nullable && !valued).then(|| {
+        let shown = shown();
         format!(
             "adding the NOT NULL column `{shown}` without a default: SQLite takes it only on an empty table. Give the column a default if the table has rows"
         )

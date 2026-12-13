@@ -57,29 +57,41 @@ fn refuse_rebuilds(
     frame: Frame<'_>,
 ) -> anyhow::Result<()> {
     use pbps_model::{Change, ModuleChange, TableChange};
-    let mut rebuilds = Vec::new();
-    let mut dropped_triggers = Vec::new();
-    for planned in &changes.changes {
-        if let Change::Table(TableChange::RebuildTable {
-            name,
-            layout,
-            max_rows,
-            ..
-        }) = &planned.change
-        {
-            // Under its one name: a plan that renames it holds no rebuild of it.
-            rebuilds.push((name, layout, *max_rows));
-        } else if let Change::Module(ModuleChange::DropModule {
-            id: pbps_model::ModuleId::Trigger { name, .. },
-            ..
-        }) = &planned.change
-        {
-            dropped_triggers.push(name.as_str());
-        }
-    }
+    // Each under its one name: a plan that renames a table holds no rebuild of
+    // it.
+    let rebuilds: Vec<_> = changes
+        .changes
+        .iter()
+        .filter_map(|planned| {
+            if let Change::Table(TableChange::RebuildTable {
+                name,
+                layout,
+                max_rows,
+                ..
+            }) = &planned.change
+            {
+                return Some((name, layout, *max_rows));
+            }
+            None
+        })
+        .collect();
     if rebuilds.is_empty() {
         return Ok(());
     }
+    let dropped_triggers: Vec<_> = changes
+        .changes
+        .iter()
+        .filter_map(|planned| {
+            if let Change::Module(ModuleChange::DropModule {
+                id: pbps_model::ModuleId::Trigger { name, .. },
+                ..
+            }) = &planned.change
+            {
+                return Some(name.as_str());
+            }
+            None
+        })
+        .collect();
     let asked: Vec<_> = rebuilds.iter().map(|(name, ..)| *name).collect();
     let mut keys = dialect
         .table_rebuild_refusals(frame.base.schema, frame.declared.schema, &asked)

@@ -105,9 +105,18 @@ pub fn refusals_from_the_plan(changes: &ChangeSet) -> Result<(), DbError> {
 
 fn refuse_from(changes: &[pbps_model::PlannedChange]) -> Result<(), DbError> {
     let created = need::Created::of(changes);
-    let heads = table_rebuild::heads(changes);
-    for (p, head) in changes.iter().zip(heads) {
-        if let Some(why) = plan_refusal(&created, head.is_some(), &p.change) {
+    // A plan with no rebuild has no part, and builds no list to say so.
+    let rebuilds = changes
+        .iter()
+        .any(|p| matches!(p.change, Change::Table(TableChange::RebuildTable { .. })));
+    let heads = if rebuilds {
+        table_rebuild::heads(changes)
+    } else {
+        Vec::new()
+    };
+    for (at, p) in changes.iter().enumerate() {
+        let part = heads.get(at).copied().flatten().is_some();
+        if let Some(why) = plan_refusal(&created, part, &p.change) {
             return Err(DbError::Refused(why));
         }
     }

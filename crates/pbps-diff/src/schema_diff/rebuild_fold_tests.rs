@@ -645,3 +645,53 @@ fn a_rebuild_over_the_same_columns_is_planned() {
     let compared = plan(&edited(AB, |_| {}), &added, &Hints::default());
     assert_eq!(compared.errors, []);
 }
+
+/// A plan that asks for no rebuild is read by a pass only where reading it is
+/// how the pass learns that, and then once: columns added across many tables pay
+/// for nothing else, offline and on an engine that rebuilds no table (#2950).
+#[test]
+fn a_plan_with_no_rebuild_is_read_at_most_once_by_each_pass() {
+    let tables: Vec<String> = (0..20).map(|at| format!("t{at}")).collect();
+    let columns: Vec<String> = (0..11).map(|at| format!("c{at}")).collect();
+    let of = |count: usize| {
+        let columns: Vec<_> = columns[..count]
+            .iter()
+            .map(|c| (c.as_str(), "int", c.as_str()))
+            .collect();
+        let tables: Vec<_> = tables
+            .iter()
+            .map(|t| (t.as_str(), columns.as_slice()))
+            .collect();
+        side(&tables)
+    };
+    let (base, declared) = (of(1), of(11));
+    let sides = || {
+        (
+            Side {
+                schema: &base.0,
+                ids: &base.1,
+            },
+            Side {
+                schema: &declared.0,
+                ids: &declared.1,
+            },
+        )
+    };
+    let ages: Vec<_> = tables.iter().map(|t| (t.as_str(), 1)).collect();
+    // With no facts, the passes that cannot know without reading the plan:
+    // `gather`, `place`, `check_blocks` and `refuse_beside_columns`. With facts,
+    // `add_heads` too, which asks them which tables need a rebuild.
+    let mut planned = Vec::new();
+    for (hints, passes) in [(Hints::default(), 4), (facts(&ages), 5)] {
+        CHANGES_READ.set(0);
+        let (from, to) = sides();
+        let diffed = crate::diff(from, to, &MinimalDialect, &hints).expect("plans");
+        planned = diffed.changes.clone();
+        assert_eq!(planned.len(), 200);
+        assert_eq!(CHANGES_READ.get(), passes * planned.len());
+    }
+    CHANGES_READ.set(0);
+    let (from, to) = sides();
+    assert!(unplanned_rebuilds(from, to, &MinimalDialect, &planned).is_empty());
+    assert_eq!(CHANGES_READ.get(), planned.len());
+}

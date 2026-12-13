@@ -18,6 +18,22 @@
 use super::*;
 use pbps_model::{Column, DEFAULT_REBUILD_MAX_ROWS, RowidColumns};
 
+#[cfg(test)]
+thread_local! {
+    /// The changes the passes of this module have read on this thread.
+    static CHANGES_READ: std::cell::Cell<usize> = const { std::cell::Cell::new(0) };
+}
+
+/// `changes` as a pass of this module reads them. Most plans rebuild nothing, so
+/// a pass reads them only where that is how it learns there is nothing to do,
+/// and every pass reads them through here for one count to hold them to that.
+fn read<I: Iterator>(changes: I) -> impl Iterator<Item = I::Item> {
+    changes.inspect(|_| {
+        #[cfg(test)]
+        CHANGES_READ.with(|count| count.set(count.get() + 1));
+    })
+}
+
 /// Adds the head of each rebuild the changes ask for. The parts stay where they
 /// are; [`gather`] moves them behind it once the plan is sorted. `identity` is
 /// the differ's own index of the declarations' identities.
@@ -29,12 +45,20 @@ pub(super) fn add_heads(
     hints: &Hints,
     changes: &mut Vec<Change>,
 ) {
+    // A head is written from the facts read of the database. With none, as
+    // offline and on an engine that rebuilds no table, no change is read.
+    if hints.rebuilds.is_empty() {
+        return;
+    }
     let asked: Vec<_> = asked(dialect, changes.iter())
         .into_keys()
         .cloned()
         .collect();
+    if asked.is_empty() {
+        return;
+    }
     // Read once, for each table to look itself up in.
-    let moving: BTreeSet<TableName> = changes.iter().filter_map(moved).cloned().collect();
+    let moving: BTreeSet<TableName> = read(changes.iter()).filter_map(moved).cloned().collect();
     for name in asked {
         // Refused by `refuse_beside_columns`, where this is a plan.
         if moving.contains(&name) {
@@ -77,7 +101,7 @@ pub(crate) fn asked<'c>(
     changes: impl Iterator<Item = &'c Change>,
 ) -> BTreeMap<&'c TableName, &'c Change> {
     let mut asked = BTreeMap::new();
-    for change in changes {
+    for change in read(changes) {
         if dialect.needs_table_rebuild(change)
             && let Some(table) = change.table()
         {
@@ -109,7 +133,10 @@ pub fn unplanned_rebuilds(
     planned: &[PlannedChange],
 ) -> Vec<(TableName, String)> {
     let mut asked = asked(dialect, planned.iter().map(|p| &p.change));
-    for p in planned {
+    if asked.is_empty() {
+        return Vec::new();
+    }
+    for p in read(planned.iter()) {
         if let Some((_, name)) = head(&p.change) {
             asked.remove(name);
         }
@@ -158,10 +185,13 @@ pub(super) fn refuse_beside_columns(
 ) -> Vec<DiffError> {
     let changes = || planned.iter().map(|p| &p.change);
     let asked = asked(dialect, changes());
+    if asked.is_empty() {
+        return Vec::new();
+    }
     // Of each table something asks a rebuild of: what moves, and the rest. Only
     // a table that stands has anything that moves.
     let mut tables: BTreeMap<&TableName, (Vec<&Change>, Vec<&Change>)> = BTreeMap::new();
-    for change in changes() {
+    for change in read(changes()) {
         let moving = moved(change);
         if let Some(table) = moving.or_else(|| change.table())
             && asked.contains_key(table)
@@ -270,8 +300,7 @@ pub(super) fn gather(
     dialect: &(impl Dialect + ?Sized),
     hints: &Hints,
 ) -> Vec<PlannedChange> {
-    let rebuilt: BTreeMap<TableName, u64> = planned
-        .iter()
+    let rebuilt: BTreeMap<TableName, u64> = read(planned.iter())
         .filter_map(|p| head(&p.change))
         .map(|(uid, name)| {
             let age = hints.rebuilds.get(uid).map_or(u64::MAX, |facts| facts.age);
@@ -324,7 +353,7 @@ pub(super) fn place(
     declared: Side<'_>,
     dialect: &(impl Dialect + ?Sized),
 ) -> (Vec<PlannedChange>, Option<DiffError>) {
-    if !planned.iter().any(|p| head(&p.change).is_some()) {
+    if !read(planned.iter()).any(|p| head(&p.change).is_some()) {
         return (planned, None);
     }
     let names = match crate::order::slots::handovers(
@@ -378,8 +407,7 @@ pub(super) fn check_blocks(
     dialect: &(impl Dialect + ?Sized),
     errs: &mut Vec<DiffError>,
 ) {
-    let rebuilt: BTreeMap<&TableName, usize> = planned
-        .iter()
+    let rebuilt: BTreeMap<&TableName, usize> = read(planned.iter())
         .enumerate()
         .filter_map(|(at, p)| head(&p.change).map(|(_, name)| (name, at)))
         .collect();
