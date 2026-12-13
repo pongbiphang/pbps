@@ -226,8 +226,19 @@ fn also_spelled<'a>(names: &mut Deleted<'a>, alike: &'a [(TableName, TableName)]
     }
 }
 
-/// The tables `plan` deletes rows of.
-fn deleted_tables(plan: &[PlannedChange]) -> BTreeSet<&TableName> {
+/// Whether the rule can refuse `change` beside a delete at all: it is no row
+/// change, and it is on a table or a type. An added key is one on its table.
+fn is_schema_step(change: &Change) -> bool {
+    !matches!(change, Change::Row(_)) && (change.table().is_some() || type_of(change).is_some())
+}
+
+/// The tables the rule has a question about: `plan` deletes rows of them and
+/// holds a schema step. Where there are none, nothing is read, rendered or
+/// asked for the rule.
+fn questioned_tables(plan: &[PlannedChange]) -> BTreeSet<&TableName> {
+    if !plan.iter().any(|p| is_schema_step(&p.change)) {
+        return BTreeSet::new();
+    }
     plan.iter()
         .filter_map(|p| {
             if let Change::Row(RowChange::DeleteRow { table, .. }) = &p.change {
@@ -260,7 +271,7 @@ pub fn delete_refusal_names(
     declared: Side<'_>,
     plan: &[PlannedChange],
 ) -> Vec<TableName> {
-    let deleted = deleted_tables(plan);
+    let deleted = questioned_tables(plan);
     if deleted.is_empty() {
         return Vec::new();
     }
@@ -304,22 +315,16 @@ pub fn refuse_deletes_beside_reference_changes(
     alike: &[(TableName, TableName)],
     listed: &dyn Fn(&PlannedChange) -> String,
 ) -> Vec<DiffError> {
-    let deleted = deleted_tables(plan);
+    let deleted = questioned_tables(plan);
     if deleted.is_empty() {
         return Vec::new();
     }
     let mut now: Deleted = deleted.iter().map(|&table| (table, table)).collect();
     also_spelled(&mut now, alike);
-    // Built at the first schema step: a plan of row changes reads neither
-    // schema.
-    let mut families = None;
+    let families = Families::of(base, declared, &now, alike);
     // For each table, the steps it names and how many it only counts.
     let mut refused: BTreeMap<&TableName, (Vec<String>, usize)> = BTreeMap::new();
-    for p in plan {
-        if matches!(p.change, Change::Row(_)) {
-            continue;
-        }
-        let families = families.get_or_insert_with(|| Families::of(base, declared, &now, alike));
+    for p in plan.iter().filter(|p| is_schema_step(&p.change)) {
         let mut why_of: BTreeMap<&TableName, Cow<str>> = BTreeMap::new();
         // A key into a deleted table, whoever takes it.
         if let Some((key, parent)) = added_key(&p.change)

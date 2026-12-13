@@ -518,6 +518,52 @@ fn a_target_is_asked_only_when_a_key_writes_a_name_no_declared_table_has() {
     assert!(names.is_empty(), "{names:?}");
 }
 
+/// A delete with no schema step beside it is none of the rule's business, so a
+/// key to a table outside the project, which would otherwise be asked about, is
+/// not.
+#[test]
+fn a_delete_with_no_schema_step_asks_the_target_nothing() {
+    let mut base = world();
+    let mut outside = base.tables[&table_name("dbo.other")].foreign_keys["fk_kind"].clone();
+    outside.references_table = table_name("ext.parent");
+    at(&mut base, "dbo.other")
+        .foreign_keys
+        .insert("fk_outside".into(), outside);
+
+    let (names, what) = asked_and_refused(&base, base.clone(), folded);
+    assert!(names.is_empty(), "{names:?}");
+    assert!(what.is_empty(), "{what:?}");
+
+    // A step on no table or type is no schema step here.
+    let ids = ids_of(&base);
+    let side = |schema| Side { schema, ids: &ids };
+    let declared = without_closed(base.clone());
+    let mut plan = crate::diff(
+        side(&base),
+        side(&declared),
+        &MinimalDialect,
+        &Default::default(),
+    )
+    .unwrap()
+    .changes
+    .clone();
+    plan.push(PlannedChange::new(Change::Role(RoleChange::CreateRole {
+        uid: Uid::derived(UidKind::Role, "reader", 0),
+        name: "reader".into(),
+    })));
+    let names = super::delete_refusal_names(side(&base), side(&declared), &plan);
+    assert!(names.is_empty(), "{names:?}");
+
+    // Negative: one step on a family table, and the rule asks and refuses.
+    let (names, what) = asked_and_refused(&base, indexed(base.clone(), 1), folded);
+    assert!(names.contains(&table_name("ext.parent")), "{names:?}");
+    assert!(
+        what.iter()
+            .any(|step| step.starts_with("dbo.ticket: add_index ix_0 (")),
+        "{what:?}"
+    );
+}
+
 #[test]
 fn a_change_outside_every_family_is_planned_beside_the_delete() {
     let mut unrelated = world();

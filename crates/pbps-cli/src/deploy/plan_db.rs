@@ -1234,7 +1234,11 @@ pub(super) async fn plan_db_selected(
                 frame.declared,
                 &cs.changes().changes,
             );
-            let alike = dialect.table_names_alike(&mut conn, &names).await?;
+            let alike = if names.is_empty() {
+                Vec::new()
+            } else {
+                dialect.table_names_alike(&mut conn, &names).await?
+            };
             let refused = pbps_diff::refuse_deletes_beside_reference_changes(
                 frame.base,
                 frame.declared,
