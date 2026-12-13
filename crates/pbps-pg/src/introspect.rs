@@ -1004,8 +1004,11 @@ pub fn assemble(raw: &RawCatalog) -> Pulled {
             .into_iter()
             .flatten()
             .filter_map(|i| {
+                // Most indexes sit in the default tablespace: ask that first,
+                // so the label is built only for one that will be named.
+                let space = i.tablespace.as_ref()?;
                 let what = format!("index `{}` on `{}`", i.name.shown(), name.shown());
-                Some((what, i.tablespace.as_ref()?))
+                Some((what, space))
             });
         for (what, tablespace) in table_placement.chain(index_placements) {
             note(
