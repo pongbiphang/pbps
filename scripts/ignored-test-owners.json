@@ -1144,7 +1144,6 @@
         "pull_type3498::a_recorded_table_replaced_by_a_view_of_its_name_is_dropped_and_not_read_as_left_out",
         "pull_type3498::a_recorded_table_left_out_for_an_unmanaged_extension_is_restored_by_managing_it",
         "pull_type3498::a_foreign_key_to_a_table_that_is_left_out_is_kept_and_named",
-        "pull_type3498::an_unforced_pull_refused_for_a_left_out_table_names_force_in_its_remedy",
         "pull_type3498::a_key_to_a_partition_handed_to_an_external_manager_is_dropped_by_the_reader_not_kept",
         "pull_type3498::a_recorded_partition_that_pg_partman_starts_to_maintain_is_refused_and_a_named_parent_is_handed_over",
         "text_search2728::a_plan_whose_only_object_in_a_schema_is_a_text_search_object_converges_on_the_scratch",

@@ -2359,7 +2359,7 @@ was not this PR's alone.
   hand-over of partitions, a recorded type "removed" and so dropped); the right retry
   depends on the reason AND on the command the user ran AND on what is recorded, and a
   sentence that cannot be right on every path is worse than none. How to retry is not said
-  here (design issue to be numbered by the coordinator: #NNNN). The pull-time WARNING
+  here (design issue #3522). The pull-time WARNING
   "To manage it: pbps pull --extension x" is the base's text (DEC-2447.12) and is
   unchanged. The blocker speaks of no drop and offers no drop command.
   Measured on PostgreSQL 18, and still pinned as behaviour (not as a sentence): the same pull

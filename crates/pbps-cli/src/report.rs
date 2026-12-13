@@ -913,7 +913,7 @@ pub fn blocker_finding(b: &Blocker) -> crate::output::Finding {
 /// A table or type the database has and the pull left out: said as that, never as a drop,
 /// with the reason the pass that left it out recorded (DEC-3498.2). How to retry is not said
 /// here: it depends on the reason and on the command the user ran, and a sentence that is
-/// wrong on one path is worse than none (rounds 3 to 13 of #3511).
+/// wrong on one path is worse than none (#3522).
 fn left_out_text(kind: &str, name: &str, why: &str) -> String {
     format!(
         "  {kind} `{name}` exists in the database and was left out of the pull: {why}. Its \
