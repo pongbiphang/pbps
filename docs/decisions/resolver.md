@@ -8244,3 +8244,26 @@ these plans too:
 `a_surface_the_plan_creates_beside_a_target_only_routine_is_refused_at_plan`,
 `a_surface_the_plan_creates_with_no_stray_routine_is_resolved_and_applies`
 and `a_plan_that_creates_no_surface_that_binds_stays_ordinary`.
+
+<a id="dec-3206-2"></a>
+
+**DEC-3206.2. A rebuilt default's release and restoration are its whole edit.**
+
+Where the evidence says a default's bindings move, the resolver plan releases
+the old value and puts the new one back. A step the ordinary plan holds for
+that default which neither half states leaves the plan, for a column's default
+and a partition's own alike. A column's in-place edit was already split into
+those two steps; a partition's `SetPartitionDefault` was not, so it stayed
+ahead of the pair and the saved plan set the new value twice, the second time
+from a value the first had replaced. A plan resolved for any reason could hold
+that. DEC-3206.1 made every plan that edits a default one.
+
+An edit whose bindings stand gets no pair and stays one step.
+
+**Rejected.** Splitting every in-place partition edit, as a column's is. It
+also changes the plans no rebuild touches, and nothing orders their halves.
+
+**Pinned by** `an_edit_split_into_release_and_restore_leaves_the_plan` and
+`an_edit_the_resolved_order_does_not_split_stays_a_single_step`
+(`pbps-diff`), and live by
+`resolver_publishes_in_place_default_edits_without_dropping_their_function`.

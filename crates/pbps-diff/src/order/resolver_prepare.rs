@@ -721,6 +721,14 @@ pub(crate) fn changes(
                 !(tears_down(&p.change, surface) && same_table(owner(o, &p.change).as_ref(), table))
             });
         }
+        // The pair is the whole of a rebuilt default's edit. A step the
+        // ordinary plan holds for that default which neither half states,
+        // a partition's in-place edit above all, would set the new value a
+        // second time, from a value the first had replaced (DEC-3206.2).
+        changes.retain(|(_, p)| {
+            !edits_default(&p.change, surface, &names)
+                || pair.iter().any(|half| states(half, &p.change))
+        });
         // Every pair is the removal, then the putting back.
         for (half, change) in pair.into_iter().enumerate() {
             let origin = if half == 0 {
@@ -998,6 +1006,25 @@ fn states(stated: &Change, step: &Change) -> bool {
             }),
         ) => a == b && n == m,
         _ => stated == step,
+    }
+}
+
+/// Whether `change` sets the value of the default `surface` names, however it
+/// is spelled: a column's by the column's recorded UID, a partition's own by
+/// its table's, as each change carries it.
+#[allow(clippy::wildcard_enum_match_arm)]
+fn edits_default(change: &Change, surface: &Surface, ids: &IdsIndex<'_>) -> bool {
+    let Surface::Default(at) = surface else {
+        return false;
+    };
+    match change {
+        Change::Column(ColumnChange::AlterColumnDefault { uid, .. }) => {
+            ids.column_uid(at) == Some(uid)
+        }
+        Change::Partition(PartitionChange::SetPartitionDefault { uid, column, .. }) => {
+            ids.table_uid(&at.table) == Some(uid) && *column == at.name
+        }
+        _ => false,
     }
 }
 

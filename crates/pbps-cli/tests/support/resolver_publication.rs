@@ -2174,16 +2174,18 @@ pub fn in_place_default_edits(server: &str, drop_function: bool) {
             [(text("app.f(1)"), None), (None, text("2"))],
             "{saved:?}"
         );
-        // The partition also keeps the declared edit ahead of the two halves.
         assert_eq!(
             steps(true),
-            [
-                (text("app.f(1)"), text("3")),
-                (text("app.f(1)"), None),
-                (None, text("3")),
-            ],
+            [(text("app.f(1)"), None), (None, text("3"))],
             "{saved:?}"
         );
+        // Each step starts from the value the one before it left.
+        for partition in [false, true] {
+            let steps = steps(partition);
+            for pair in steps.windows(2) {
+                assert_eq!(pair[1].0, pair[0].1, "{saved:?}");
+            }
+        }
     }
     successful(run(
         &d,

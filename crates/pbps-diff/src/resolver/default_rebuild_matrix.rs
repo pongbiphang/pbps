@@ -6,6 +6,7 @@ mod default_rebuild_matrix {
     use pbps_model::PartitionChange;
     use pbps_model::TableChange;
     use crate::order::{Constraint, Schedule};
+    use std::collections::BTreeMap;
     use pbps_model::operation::{ModuleEdits, Operations, PlanOwners, Snapshot};
 
     #[derive(Clone, Copy, Debug)]
@@ -623,6 +624,206 @@ mod default_rebuild_matrix {
         )
     }
 
+    /// The declared own default of `app.p.d` changes to one that binds
+    /// something else, under each shape the plan can give its table.
+    fn changed_own(parent: &str, to: &str) -> Fixture {
+        let mut base = partitioned(Some("0"), Some("app.f(1)"));
+        base.modules
+            .insert("app.f(integer)".parse().unwrap(), module("$1"));
+        let mut desired = partitioned(Some(parent), Some(to));
+        desired.modules = base.modules.clone();
+        let parent_default = if parent == "0" {
+            keeps("app.t")
+        } else {
+            rebinds("app.t")
+        };
+        fixture(base, desired, vec![routine(), parent_default, rebinds("app.p")])
+    }
+
+    /// An ordinary column, renamed by the plan that changes its default: the
+    /// declared edit is spelled at the new name, the release at the old one.
+    fn renamed_column_changed_default() -> Fixture {
+        let at: pbps_model::TableName = "app.t".parse().unwrap();
+        let schema = |column: &str, default: &str| {
+            let mut c = Column::new("int".parse().unwrap());
+            c.value_source = pbps_model::ValueSource::Default(default.into());
+            let mut schema = Schema::default();
+            schema.tables.insert(
+                at.clone(),
+                Table {
+                    columns: [(column.into(), c)].into(),
+                    ..Default::default()
+                },
+            );
+            schema
+                .modules
+                .insert("app.f(integer)".parse().unwrap(), module("$1"));
+            schema
+        };
+        let mut f = fixture(
+            schema("d", "app.f(1)"),
+            schema("e", "3"),
+            vec![
+                routine(),
+                // A renamed default is covered at both of its names.
+                SurfaceResolution {
+                    desired: None,
+                    ..rebinds("app.t")
+                },
+                SurfaceResolution {
+                    surface: Surface::Default(at.column("e")),
+                    current: None,
+                    ..rebinds("app.t")
+                },
+            ],
+        );
+        f.after_ids = f.before_ids.clone();
+        let uid = f.before_ids.column_uid(&at.column("d")).unwrap().clone();
+        f.after_ids.columns.get_mut(&uid).unwrap().name = "e".into();
+        f
+    }
+
+    /// The parent's default changes its value and keeps its bindings, so only
+    /// the partition's own is rebuilt, around the parent's ordinary edit.
+    fn parent_value_changed() -> Fixture {
+        let mut f = changed_own("2", "app.f(1)");
+        for r in &mut f.resolution {
+            if r.surface == Surface::Default("app.t.d".parse().unwrap()) {
+                *r = keeps("app.t");
+            }
+        }
+        f
+    }
+
+    /// A table attached with a default other than the one it declares as the
+    /// partition's own. A detach cannot change it: the differ refuses one.
+    fn attach_changed_own() -> Fixture {
+        let mut f = transition(true);
+        let p: pbps_model::TableName = "app.p".parse().unwrap();
+        let table = f.desired.tables.get_mut(&p).unwrap();
+        let of = table.partition_of.as_mut().unwrap();
+        of.columns.get_mut("d").unwrap().default = Some("3".into());
+        f
+    }
+
+    /// The old and new values of the steps on a default of `table`, in the
+    /// order the plan runs them.
+    #[allow(clippy::wildcard_enum_match_arm)]
+    fn default_steps(
+        changes: &[PlannedChange],
+        of: &str,
+    ) -> Vec<(Option<String>, Option<String>)> {
+        let of: pbps_model::TableName = of.parse().unwrap();
+        changes
+            .iter()
+            .filter_map(|planned| match &planned.change {
+                Change::Column(ColumnChange::AlterColumnDefault {
+                    column, from, to, ..
+                }) if column.table == of => Some((from.clone(), to.clone())),
+                Change::Partition(PartitionChange::SetPartitionDefault {
+                    table, from, to, ..
+                }) if *table == of => Some((from.clone(), to.clone())),
+                _ => None,
+            })
+            .collect()
+    }
+
+    /// A release/restore pair replaces the declared edit it splits: keeping
+    /// both sets the new value twice, the second time from a value the first
+    /// already replaced.
+    #[test]
+    fn an_edit_split_into_release_and_restore_leaves_the_plan() {
+        let cases: [(&str, Fixture, &str); 6] = [
+            ("own", changed_own("0", "3"), "app.p"),
+            ("column/renamed", renamed_column_changed_default(), "app.t"),
+            ("own/attach", attach_changed_own(), "app.p"),
+            ("own/parent-changed", changed_own("2", "app.f(1)"), "app.p"),
+            ("own/both-changed", changed_own("2", "3"), "app.p"),
+            ("own/parent-value-changed", parent_value_changed(), "app.p"),
+        ];
+        for (name, f, table) in cases {
+            let before = crate::Side {
+                schema: &f.base,
+                ids: &f.before_ids,
+            };
+            let after = crate::Side {
+                schema: &f.desired,
+                ids: &f.after_ids,
+            };
+            let planned = crate::resolver::plan_operations(
+                before,
+                after,
+                &Hints::default(),
+                &f.resolution,
+                &Candidates,
+            )
+            .unwrap_or_else(|e| panic!("{name}: {e:?}"));
+            let changes = &planned.ordered.changes.changes;
+            assert_default_edits_chain(name, changes, &f.before_ids, &f.after_ids);
+            let new = if name.starts_with("own/parent") {
+                "app.f(1)"
+            } else {
+                "3"
+            };
+            assert_eq!(
+                default_steps(changes, table),
+                [
+                    (Some("app.f(1)".into()), None),
+                    (None, Some(new.into())),
+                ],
+                "{name}: {changes:#?}"
+            );
+            // A parent's `SET DEFAULT` recurses into every partition, so the
+            // partition's own is put back after it (DEC-1687.1).
+            if name.starts_with("own/parent") || name == "own/both-changed" {
+                let restored = |of: &str| {
+                    let of: pbps_model::TableName = of.parse().unwrap();
+                    changes.iter().rposition(|p| {
+                        matches!(&p.change,
+                            Change::Column(ColumnChange::AlterColumnDefault { column, to: Some(_), .. })
+                                if column.table == of)
+                            || matches!(&p.change,
+                                Change::Partition(PartitionChange::SetPartitionDefault { table, to: Some(_), .. })
+                                    if *table == of)
+                    })
+                };
+                assert!(
+                    restored("app.t") < restored("app.p"),
+                    "{name}: {changes:#?}"
+                );
+            }
+        }
+    }
+
+    /// An edit whose bindings stand is not split, so it stays one step.
+    #[test]
+    fn an_edit_the_resolved_order_does_not_split_stays_a_single_step() {
+        let mut f = changed_own("0", "app.f(2)");
+        for r in &mut f.resolution {
+            if r.surface == Surface::Default("app.p.d".parse().unwrap()) {
+                *r = keeps("app.p");
+            }
+        }
+        let planned = crate::resolver::plan_operations(
+            crate::Side {
+                schema: &f.base,
+                ids: &f.before_ids,
+            },
+            crate::Side {
+                schema: &f.desired,
+                ids: &f.after_ids,
+            },
+            &Hints::default(),
+            &f.resolution,
+            &Candidates,
+        )
+        .unwrap();
+        assert_eq!(
+            default_steps(&planned.ordered.changes.changes, "app.p"),
+            [(Some("app.f(1)".into()), Some("app.f(2)".into()))]
+        );
+    }
+
     fn path(edges: impl IntoIterator<Item = (usize, usize)>, from: usize, to: usize) -> bool {
         let edges: Vec<_> = edges.into_iter().collect();
         let mut reached = BTreeSet::from([from]);
@@ -638,6 +839,54 @@ mod default_rebuild_matrix {
             }
         }
         false
+    }
+
+    /// Every step on one default starts from the value the step before it
+    /// left. A table's name is keyed by its recorded UID, and a column by the
+    /// name it has after the plan's renames.
+    #[allow(clippy::wildcard_enum_match_arm)]
+    fn assert_default_edits_chain(
+        case: &str,
+        changes: &[PlannedChange],
+        before_ids: &IdsFile,
+        after_ids: &IdsFile,
+    ) {
+        let table = |name: &pbps_model::TableName| {
+            before_ids
+                .table_uid(name)
+                .or_else(|| after_ids.table_uid(name))
+                .unwrap()
+                .clone()
+        };
+        let column = |t: &pbps_model::TableName, n: &pbps_model::ColumnName| {
+            let at = t.column(n);
+            before_ids
+                .column_uid(&at)
+                .and_then(|uid| after_ids.columns.get(uid))
+                .map_or_else(|| n.clone(), |now| now.name.clone())
+        };
+        let mut left = BTreeMap::new();
+        for planned in changes {
+            let (key, from, to) = match &planned.change {
+                Change::Column(ColumnChange::AlterColumnDefault {
+                    column: at, from, to, ..
+                }) => ((table(&at.table), column(&at.table, &at.name)), from, to),
+                Change::Partition(PartitionChange::SetPartitionDefault {
+                    table: at,
+                    column: name,
+                    from,
+                    to,
+                    ..
+                }) => ((table(at), column(at, name)), from, to),
+                _ => continue,
+            };
+            if let Some(previous) = left.insert(key.clone(), to.clone()) {
+                assert_eq!(
+                    *from, previous,
+                    "{case} {key:?} starts from a value no step left: {changes:#?}"
+                );
+            }
+        }
     }
 
     fn check(case: &Case) {
@@ -700,6 +949,12 @@ mod default_rebuild_matrix {
             .proof
             .validate(&planned.ordered.changes)
             .unwrap();
+        assert_default_edits_chain(
+            case.name,
+            &planned.ordered.changes.changes,
+            &before_ids,
+            &after_ids,
+        );
         for step in &case.absent {
             assert!(
                 !planned
