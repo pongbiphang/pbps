@@ -984,10 +984,11 @@ indexes:
     let order = pbps_model::StoredLayout::by_name(&before);
     let dialect = pbps_sqlite::dialect::Sqlite::default();
     let rebuild = pbps_model::Change::Table(pbps_model::TableChange::RebuildTable {
-        rowid: pbps_model::RowidColumns {
-            before: pbps_dialect::Dialect::rowid_column(&dialect, &before).cloned(),
-            after: pbps_dialect::Dialect::rowid_column(&dialect, &after).cloned(),
-        },
+        rowid: pbps_model::RowidColumns::between(
+            pbps_dialect::Dialect::rowid_column(&dialect, &before),
+            pbps_dialect::Dialect::rowid_column(&dialect, &after),
+            |column| before.columns.contains_key(column),
+        ),
         uid,
         name: table.clone(),
         before: Box::new(before),

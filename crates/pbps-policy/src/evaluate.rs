@@ -9,7 +9,6 @@
 use std::collections::{BTreeMap, BTreeSet};
 
 use pbps_model::ColumnChange;
-use pbps_model::ColumnName;
 use pbps_model::GrantChange;
 use pbps_model::IndexChange;
 use pbps_model::PartitionChange;
@@ -327,7 +326,7 @@ pub fn plan(cs: &ChangeSet, policies: &Policies, ctx: &Context) -> Vec<(usize, F
                     before,
                     rowid,
                     ..
-                }) if rowid.taken(before).is_some() => Some(name),
+                }) if rowid.taken.is_some() => Some(name),
                 // Narrowing, and tightening to NOT NULL: the rule's own words
                 // are "drop **or narrow**", and a column that stops accepting
                 // NULL accepts less than it did — `intrinsic_risks` calls it
@@ -428,39 +427,14 @@ pub fn plan(cs: &ChangeSet, policies: &Policies, ctx: &Context) -> Vec<(usize, F
     }
 
     if let Some(live) = Live::of(policies, rules::CHANGE_NARROWING_ON_DATA, ctx) {
-        // A column that becomes the rowid is noted once, on its rebuild: what a
-        // retype's finding says of the conversion would not be true of it.
-        let taken: BTreeSet<(&TableName, &ColumnName)> = cs
-            .changes
-            .iter()
-            .filter_map(|p| {
-                if let Change::Table(TableChange::RebuildTable {
-                    name,
-                    before,
-                    rowid,
-                    ..
-                }) = &p.change
-                {
-                    rowid.taken(before).map(|column| (name, column))
-                } else {
-                    None
-                }
-            })
-            .collect();
         for (i, p) in cs.changes.iter().enumerate() {
-            if let Change::Table(TableChange::RebuildTable {
-                name,
-                before,
-                rowid,
-                ..
-            }) = &p.change
-                && let Some(column) = rowid.taken(before)
+            if let Change::Table(TableChange::RebuildTable { name, rowid, .. }) = &p.change
+                && let Some(column) = &rowid.taken
             {
                 let message = format!(
                     "{name}.{column}: becomes the rowid of its table, which depends on what is \
-                     already stored: the table rebuild converts the column's value to an integer \
-                     and replaces each row's rowid with it, and refuses a NULL or a value that \
-                     is no integer",
+                     already stored: {conversion}",
+                    conversion = rowid.conversion(column),
                     name = name.shown(),
                     column = column.shown(),
                 );
@@ -475,7 +449,9 @@ pub fn plan(cs: &ChangeSet, policies: &Policies, ctx: &Context) -> Vec<(usize, F
                 ..
             }) = &p.change
                 && p.risks.contains(&RiskClass::Narrowing)
-                && !taken.contains(&(&column.table, &column.name))
+                && rebuilt
+                    .get(&column.table)
+                    .is_none_or(|rowid| rowid.taken.as_ref() != Some(&column.name))
             {
                 let subject = column.table.raw().to_string();
                 // A recorded conversion (#2331) is read over every row by the
@@ -505,12 +481,11 @@ pub fn plan(cs: &ChangeSet, policies: &Policies, ctx: &Context) -> Vec<(usize, F
                         from = from.shown(),
                         to = to.shown(),
                     )
-                } else if rebuilt.contains(&column.table) {
+                } else if let Some(rowid) = rebuilt.get(&column.table) {
                     // No probe asks: the copy takes every value.
                     format!(
-                        "{column}: {from} -> {to} depends on what is already stored; the \
-                         table rebuild converts each value by the column's new type affinity, \
-                         and nothing checks the result",
+                        "{column}: {from} -> {to} depends on what is already stored; {conversion}",
+                        conversion = rowid.conversion(&column.name),
                         column = column.shown(),
                         from = from.shown(),
                         to = to.shown(),
@@ -655,13 +630,13 @@ pub fn parse_window(s: &str) -> Result<Window, String> {
     })
 }
 
-/// The tables the plan rebuilds.
-fn rebuilt(cs: &ChangeSet) -> BTreeSet<&TableName> {
+/// The tables the plan rebuilds, each with what it does to the rowid.
+fn rebuilt(cs: &ChangeSet) -> BTreeMap<&TableName, &pbps_model::RowidColumns> {
     cs.changes
         .iter()
         .filter_map(|p| {
-            if let Change::Table(TableChange::RebuildTable { name, .. }) = &p.change {
-                Some(name)
+            if let Change::Table(TableChange::RebuildTable { name, rowid, .. }) = &p.change {
+                Some((name, rowid))
             } else {
                 None
             }
@@ -825,6 +800,7 @@ mod tests {
 
     use super::*;
     use pbps_model::ColumnChange;
+    use pbps_model::ColumnName;
     use pbps_model::GrantChange;
     use pbps_model::TableChange;
     use pbps_model::TypeValueChange;
@@ -1342,21 +1318,18 @@ mod tests {
     #[test]
     fn a_column_a_rebuild_takes_as_the_rowid_is_narrowed_once() {
         let column = table().column("n");
-        let head = |before: Option<&ColumnName>, after: Option<&ColumnName>| {
-            let mut was = pbps_model::Table::default();
-            was.columns
-                .insert(column.name.clone(), Column::new("integer".parse().unwrap()));
+        let head = |taken: Option<&ColumnName>, given_up: Option<&ColumnName>| {
             PlannedChange::new(Change::Table(TableChange::RebuildTable {
                 uid: "t_aaaaaa".parse().unwrap(),
                 name: table(),
-                before: Box::new(was),
+                before: Box::default(),
                 after: Box::default(),
                 layout: Box::default(),
                 statistics: false,
                 max_rows: 1,
                 rowid: pbps_model::RowidColumns {
-                    before: before.cloned(),
-                    after: after.cloned(),
+                    taken: taken.cloned(),
+                    given_up: given_up.cloned(),
                 },
             }))
         };
@@ -1367,7 +1340,7 @@ mod tests {
                 .map(|(at, f)| (at, f.message))
                 .collect::<Vec<_>>()
         };
-        let taken = head(None, Some(&column.name));
+        let taken = head(Some(&column.name), None);
         let narrowed = found(vec![taken.clone()], "change.narrowing-on-data");
         assert_eq!(narrowed.len(), 1, "{narrowed:?}");
         assert!(narrowed[0].1.contains("becomes the rowid"), "{narrowed:?}");
@@ -1395,7 +1368,7 @@ mod tests {
         assert!(!both[0].1.contains("nothing checks"), "{both:?}");
         // Negative: where the column does not become the rowid, its retype says
         // what it always did.
-        let kept_key = head(Some(&column.name), Some(&column.name));
+        let kept_key = head(None, None);
         let plain = found(vec![kept_key, retype], "change.narrowing-on-data");
         assert_eq!(plain.len(), 1, "{plain:?}");
         assert!(plain[0].1.contains("type affinity"), "{plain:?}");
@@ -1414,10 +1387,7 @@ mod tests {
             found(vec![added.clone(), taken], "change.expand-contract").len(),
             1
         );
-        for kept in [
-            head(Some(&column.name), Some(&column.name)),
-            head(Some(&column.name), None),
-        ] {
+        for kept in [head(None, None), head(None, Some(&column.name))] {
             assert!(found(vec![kept.clone()], "change.narrowing-on-data").is_empty());
             assert!(found(vec![added.clone(), kept], "change.expand-contract").is_empty());
         }

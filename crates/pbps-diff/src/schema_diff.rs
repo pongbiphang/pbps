@@ -770,12 +770,26 @@ pub(crate) fn diff_partial_rebuilding(
         let Some(before) = base.schema.tables.get(base_name) else {
             continue;
         };
+        let rebuilt = own_changes.iter().any(|c| dialect.needs_table_rebuild(c))
+            && index
+                .declared
+                .table_uid(table)
+                .is_some_and(|uid| hints.rebuilds.contains_key(uid));
         hazards.extend(column_hazards(
             table,
             before,
             &renames.apply(before, base_name),
             declared.schema.tables.get(table),
-            own_changes,
+            // A rebuild writes what holds a column over the one declared under
+            // its name, so replacing it there drops nothing from under them.
+            own_changes.into_iter().filter(|change| {
+                !(rebuilt
+                    && matches!(change, Change::Column(ColumnChange::DropColumn { column, .. })
+                    if declared.schema.tables.get(table).is_some_and(|t| {
+                        let dropped = dialect.fold_ident(column.name.raw());
+                        t.columns.keys().any(|c| dialect.fold_ident(c.raw()) == dropped)
+                    })))
+            }),
             dialect,
             &mut errs,
         ));

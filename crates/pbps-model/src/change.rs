@@ -1415,35 +1415,48 @@ pub enum TableChange {
     },
 }
 
-/// The column that is a rebuilt table's rowid before the rebuild and after it,
-/// where one is. A column is that by its type and its key together, so a
-/// change of either alone can move it.
+/// What a rebuild does to the rowid of the columns that stay, where it moves. A
+/// column is the rowid by its type and its key together, so a change of either
+/// alone can move it. A column the plan adds under the name of one it drops is
+/// another column and is in neither: it holds no value yet.
 #[derive(
     Debug, Clone, Default, PartialEq, Eq, serde::Serialize, serde::Deserialize, JsonSchema,
 )]
 #[serde(deny_unknown_fields)]
 pub struct RowidColumns {
-    /// Under the name the rebuild finds it by, after the plan's renames.
-    pub before: Option<ColumnName>,
-    pub after: Option<ColumnName>,
+    /// The column that becomes the rowid: each row's rowid is replaced by the
+    /// value it holds. Under the name the rebuild finds it by, after the plan's
+    /// renames.
+    pub taken: Option<ColumnName>,
+    /// The column that stops being the rowid: its values and the rows' rowids are
+    /// kept, and a new row is no longer numbered by it.
+    pub given_up: Option<ColumnName>,
 }
 
 impl RowidColumns {
-    /// The column of `before` that becomes the rowid: each row's rowid is
-    /// replaced by the value it holds. Not a column the plan adds, which holds
-    /// none yet.
-    pub fn taken<'a>(&'a self, before: &Table) -> Option<&'a ColumnName> {
-        self.after.as_ref().filter(|column| {
-            self.before.as_ref() != Some(*column) && before.columns.contains_key(*column)
-        })
+    /// Where the rowid goes from `was` to `is`, of the columns that `stay`.
+    pub fn between(
+        was: Option<&ColumnName>,
+        is: Option<&ColumnName>,
+        stays: impl Fn(&ColumnName) -> bool,
+    ) -> Self {
+        let moved = |column: &&ColumnName| was != is && stays(column);
+        Self {
+            taken: is.filter(moved).cloned(),
+            given_up: was.filter(moved).cloned(),
+        }
     }
 
-    /// The column that stops being the rowid and stays: its values and the
-    /// rows' rowids are kept, and a new row is no longer numbered by it.
-    pub fn given_up<'a>(&'a self, after: &Table) -> Option<&'a ColumnName> {
-        self.before.as_ref().filter(|column| {
-            self.after.as_ref() != Some(*column) && after.columns.contains_key(*column)
-        })
+    /// What the rebuild's copy does to the stored values of `column` where it
+    /// retypes it, in the words of the plan's lines and of the plan rules.
+    pub fn conversion(&self, column: &ColumnName) -> &'static str {
+        if self.taken.as_ref() == Some(column) {
+            "the table rebuild converts the column's value to an integer and replaces each row's \
+             rowid with it, and refuses a NULL or a value that is no integer"
+        } else {
+            "the table rebuild converts each value by the column's new type affinity, and nothing \
+             checks the result"
+        }
     }
 }
 
@@ -3521,9 +3534,9 @@ Change::Partition(PartitionChange::CopyTableRows(_)) | Change::Partition(Partiti
             // that becomes the rowid replaces every row's, refusing a NULL or
             // a value that is no integer. What the rewrite does to columns and
             // constraints otherwise is classed on the parts that follow it.
-            Change::Table(TableChange::RebuildTable { before, rowid, .. }) => {
+            Change::Table(TableChange::RebuildTable { rowid, .. }) => {
                 r.insert(RiskClass::TableRebuild);
-                if rowid.taken(before).is_some() {
+                if rowid.taken.is_some() {
                     r.insert(RiskClass::Narrowing);
                 }
             }

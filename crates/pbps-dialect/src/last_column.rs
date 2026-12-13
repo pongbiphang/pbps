@@ -227,7 +227,10 @@ pub fn requirements(
         dialect,
         (before.schema, &base_ids, was),
         (after.schema, &declared_ids, now),
-    ) {
+    )
+        // A rebuilt table drops no column by a statement: nothing is waited for.
+        && !owners.rebuilds_table(&table)
+    {
         if !follower && drop == *uid {
             fx.requires
                 .push(Requirement::Is(column_key(&add), Incarnation::Final));

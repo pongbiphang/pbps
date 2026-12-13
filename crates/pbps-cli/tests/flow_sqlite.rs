@@ -1419,8 +1419,8 @@ fn a_retype_is_planned_as_a_table_rebuild_and_applied() {
     p.write_schema("main.items.yml", ITEMS_RETYPED);
     let (plan, said) = planned(&p, "retype.plan.json", &[]);
     assert!(said.contains("rebuild table main.items"), "{said}");
-    let line = "(done by the rebuild above; the copy converts values by SQLite's type affinity, \
-                unchecked)";
+    let line = "(done by the rebuild above; the table rebuild converts each value by the column's \
+                new type affinity, and nothing checks the result)";
     assert!(said.contains(line), "{said}");
     assert!(said.contains("nothing checks the result"), "{said}");
     let explained = p.pbps(&["explain", "--plan", plan.to_str().unwrap()]);
@@ -1711,6 +1711,19 @@ fn the_narrowing_rule_stops_every_way_a_column_becomes_the_rowid() {
             !(stopped && said.contains("no stored value changes")),
             "{tag}: {said}"
         );
+        // Its retype says what the copy checks, not that nothing does.
+        assert!(
+            !(stopped && said.contains("type affinity")),
+            "{tag}: {said}"
+        );
+        assert!(
+            tag != "from-text"
+                || said.contains(
+                    "(done by the rebuild above; the table rebuild converts the column's value to \
+                     an integer"
+                ),
+            "{tag}: {said}"
+        );
         std::fs::write(
             p.root.join("pbps.yml"),
             "dialect: sqlite\npolicies:\n  rules:\n    change.narrowing-on-data: error\n",
@@ -1931,6 +1944,170 @@ fn rebuilds_that_swap_index_names_are_refused_by_name() {
     assert!(!file.exists(), "{said}");
 }
 
+/// A deployed table `main.t` whose `column` the declarations hold under a new
+/// identity: dropped in a revision never deployed, then declared again as
+/// `now`. `without` leaves the column out, and may declare `z` in its place.
+fn replaced_column(tag: &str, was: &str, without: &str, now: &str, column: &str) -> SqliteProject {
+    let p = SqliteProject::new(tag);
+    p.write_schema("main.t.yml", &format!("table: main.t\n{was}"));
+    assert_eq!(code(&p.pbps(&["plan"])), 0);
+    let boot = p.pbps(&["bootstrap", "--db", p.db_str(), "--create"]);
+    assert_eq!(code(&boot), 0, "{}", stderr(&boot));
+    let dropped = |column: &str| {
+        let out = p.pbps(&[
+            "drop",
+            &format!("main.t.{column}"),
+            "--reason",
+            "for a while",
+        ]);
+        assert_eq!(code(&out), 0, "{}", stderr(&out));
+        assert_eq!(code(&p.pbps(&["plan"])), 0);
+    };
+    p.write_schema("main.t.yml", &format!("table: main.t\n{without}"));
+    dropped(column);
+    p.write_schema("main.t.yml", &format!("table: main.t\n{now}"));
+    if without.contains("  z:") {
+        dropped("z");
+    } else {
+        assert_eq!(code(&p.pbps(&["plan"])), 0);
+    }
+    p
+}
+
+/// A table's only column replaced under its own name has no order of `ALTER
+/// TABLE` statements, and needs none where the table is rebuilt. Negative:
+/// where the new column is one `ADD COLUMN` takes, the plan is still refused.
+#[test]
+fn a_sole_column_replaced_under_its_name_is_rebuilt() {
+    let was = "columns:\n  k: {type: text}\n";
+    let stand_in = "columns:\n  z: {type: text}\n";
+    let stamped = "columns:\n  k: {type: text, default: CURRENT_TIMESTAMP}\n";
+    let p = replaced_column("sole-column", was, stand_in, stamped, "k");
+    exec_sqlite(&p.db, "INSERT INTO t VALUES ('then'), ('then')");
+    let (plan, said) = planned(&p, "sole.plan.json", &[]);
+    assert!(said.contains("rebuild table main.t "), "{said}");
+    applies_and_settles(&p, &plan, "table-rebuild,destructive");
+    assert_eq!(
+        names(
+            &p.db,
+            "SELECT CASE k WHEN 'then' THEN 'kept' ELSE 'new' END FROM t"
+        ),
+        ["new", "new"]
+    );
+
+    // Under another name the two have an order of statements, and a rebuild
+    // runs neither.
+    let p = SqliteProject::new("sole-column-renewed");
+    p.write_schema("main.t.yml", &format!("table: main.t\n{was}"));
+    assert_eq!(code(&p.pbps(&["plan"])), 0);
+    let boot = p.pbps(&["bootstrap", "--db", p.db_str(), "--create"]);
+    assert_eq!(code(&boot), 0, "{}", stderr(&boot));
+    p.write_schema(
+        "main.t.yml",
+        "table: main.t\ncolumns:\n  b: {type: text, default: CURRENT_TIMESTAMP}\n",
+    );
+    let out = p.pbps(&["drop", "main.t.k", "--reason", "gone"]);
+    assert_eq!(code(&out), 0, "{}", stderr(&out));
+    let (plan, said) = planned(&p, "renewed.plan.json", &[]);
+    assert!(said.contains("rebuild table main.t "), "{said}");
+    applies_and_settles(&p, &plan, "table-rebuild,destructive");
+
+    let p = replaced_column("sole-column-in-place", was, stand_in, was, "k");
+    let out = p.pbps(&["plan", "--db", p.db_str()]);
+    let said = format!("{}\n{}", stdout(&out), stderr(&out));
+    assert!(
+        code(&out) == 1 && said.contains("replaces every one of its columns"),
+        "{said}"
+    );
+}
+
+/// The rowid moves to or from a column that stands. One added under the name of
+/// a dropped one holds no value to become a rowid, and the dropped one does not
+/// stay: the plan says neither, and asks no narrowing approval for it.
+#[test]
+fn a_column_added_under_a_dropped_ones_name_does_not_inherit_its_rowid() {
+    let id = "  id: {type: integer, nullable: false}\n";
+    let bare = format!("columns:\n{id}primary_key: [id]\n");
+    let text = format!("columns:\n{id}  k: {{type: text}}\nprimary_key: [id]\n");
+    let key = format!("columns:\n{id}  k: {{type: integer, nullable: false}}\nprimary_key: [k]\n");
+    for (tag, was, now, silent) in [
+        ("heir-new", &text, &key, "k becomes the rowid"),
+        ("heir-old", &key, &text, "k stops being the rowid"),
+    ] {
+        let p = replaced_column(tag, was, &bare, now, "k");
+        let (plan, said) = planned(&p, "heir.plan.json", &[]);
+        assert!(said.contains("rebuild table main.t "), "{tag}: {said}");
+        assert!(!said.contains(silent), "{tag}: {said}");
+        applies_and_settles(
+            &p,
+            &plan,
+            "table-rebuild,destructive,constraint,narrowing,not-null",
+        );
+    }
+    // Where the other column stands, the rowid moving to it is still said.
+    let p = replaced_column("heir-standing", &key, &bare, &text, "k");
+    let (_, said) = planned(&p, "standing.plan.json", &[]);
+    assert!(
+        said.contains("id becomes the rowid") && said.contains("[narrowing, table-rebuild]"),
+        "{said}"
+    );
+}
+
+/// A key, an index and a check over a column replaced under its name are written
+/// again over the new one by the rebuild. Negative: a column that is dropped for
+/// good is still refused under a check that names it.
+#[test]
+fn a_replaced_column_keeps_the_key_index_and_check_that_name_it() {
+    let id = "  id: {type: integer, nullable: false}\n";
+    let was = "  k: {type: text, nullable: false}\n";
+    let now = "  k: {type: text, nullable: false, default: CURRENT_TIMESTAMP}\n";
+    for (tag, holder) in [
+        ("key", "primary_key: [k]\n"),
+        (
+            "index",
+            "primary_key: [id]\nindexes:\n  ix_k: {columns: [k]}\n",
+        ),
+        (
+            "check",
+            "primary_key: [id]\nchecks:\n  ck_k: k <> 'never'\n",
+        ),
+    ] {
+        let p = replaced_column(
+            &format!("held-{tag}"),
+            &format!("columns:\n{id}{was}{holder}"),
+            &format!("columns:\n{id}primary_key: [id]\n"),
+            &format!("columns:\n{id}{now}{holder}"),
+            "k",
+        );
+        let (plan, said) = planned(&p, "held.plan.json", &[]);
+        assert!(said.contains("rebuild table main.t "), "{tag}: {said}");
+        applies_and_settles(&p, &plan, "table-rebuild,destructive,constraint");
+    }
+
+    let p = SqliteProject::new("held-dropped");
+    let checked = "primary_key: [id]\nchecks:\n  ck_k: k <> 'never'\n";
+    p.write_schema(
+        "main.t.yml",
+        &format!("table: main.t\ncolumns:\n{id}{was}{checked}"),
+    );
+    assert_eq!(code(&p.pbps(&["plan"])), 0);
+    let boot = p.pbps(&["bootstrap", "--db", p.db_str(), "--create"]);
+    assert_eq!(code(&boot), 0, "{}", stderr(&boot));
+    let stamp = "  stamp: {type: text, default: CURRENT_TIMESTAMP}\n";
+    p.write_schema(
+        "main.t.yml",
+        &format!("table: main.t\ncolumns:\n{id}{stamp}{checked}"),
+    );
+    let out = p.pbps(&["drop", "main.t.k", "--reason", "gone"]);
+    assert_eq!(code(&out), 0, "{}", stderr(&out));
+    let out = p.pbps(&["plan", "--db", p.db_str()]);
+    let said = format!("{}\n{}", stdout(&out), stderr(&out));
+    assert!(
+        code(&out) == 1 && said.contains("dropped while the check holds it"),
+        "{said}"
+    );
+}
+
 const CHILD_OF_ITEMS: &str = "\
 table: main.child
 columns:
@@ -2092,10 +2269,11 @@ const ITEM_ROWS: [&str; 2] = [
 fn rowid_of(before: &pbps_model::Table, after: &pbps_model::Table) -> pbps_model::RowidColumns {
     use pbps_dialect::Dialect as _;
     let dialect = pbps_sqlite::dialect::Sqlite::default();
-    pbps_model::RowidColumns {
-        before: dialect.rowid_column(before).cloned(),
-        after: dialect.rowid_column(after).cloned(),
-    }
+    pbps_model::RowidColumns::between(
+        dialect.rowid_column(before),
+        dialect.rowid_column(after),
+        |column| before.columns.contains_key(column) && after.columns.contains_key(column),
+    )
 }
 
 fn read_table(db: &Path, table: &str) -> pbps_model::Table {

@@ -477,6 +477,12 @@ pub trait Owners {
         false
     }
 
+    /// Whether the plan rebuilds the table, so that the changes the rebuild
+    /// performs run no statement of their own.
+    fn rebuilds_table(&self, _table: &Uid) -> bool {
+        false
+    }
+
     /// The uid of the table a step spells as `name`.
     fn table(&self, name: &TableName, spelling: Spelling) -> Result<Uid, OwnerError>;
     /// The uid of the column a step spells as `column`.
@@ -567,6 +573,13 @@ impl Owners for PlanOwners<'_> {
 
     fn address_qualified(&self) -> bool {
         self.rebuild.is_some()
+    }
+
+    // Scanned, not indexed: asked only of a table that replaces every column.
+    fn rebuilds_table(&self, table: &Uid) -> bool {
+        self.names.changes().iter().any(|p| {
+            matches!(&p.change, Change::Table(TableChange::RebuildTable { uid, .. }) if uid == table)
+        })
     }
 
     fn table(&self, name: &TableName, spelling: Spelling) -> Result<Uid, OwnerError> {

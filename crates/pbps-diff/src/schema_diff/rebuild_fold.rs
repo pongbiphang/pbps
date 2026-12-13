@@ -57,10 +57,15 @@ pub(super) fn add_heads(
         let before = comparable(before, dialect);
         let mut after = comparable(declares.clone(), dialect);
         keep_key_name(&before, &mut after);
-        let rowid = RowidColumns {
-            before: dialect.rowid_column(&before).cloned(),
-            after: dialect.rowid_column(&after).cloned(),
-        };
+        let rowid = RowidColumns::between(
+            dialect.rowid_column(&before),
+            dialect.rowid_column(&after),
+            |column| {
+                identity
+                    .column_uid(&name.column(column.raw()))
+                    .is_some_and(|uid| base.ids.columns.contains_key(uid))
+            },
+        );
         changes.push(Change::Table(TableChange::RebuildTable {
             uid,
             name,

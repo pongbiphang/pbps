@@ -6,6 +6,8 @@
 //! instructions — otherwise a user reading a CI log sees "this is ambiguous" with
 //! no idea what to type.
 
+use std::borrow::Cow;
+
 use pbps_diff::{Blocker, RenameSide};
 use pbps_model::ColumnChange;
 use pbps_model::ConstraintChange;
@@ -1426,8 +1428,8 @@ pub fn plan_for(
 fn performed<'a>(
     cs: &'a ChangeSet,
     dialect: &(impl pbps_dialect::Dialect + ?Sized),
-) -> impl Fn(usize) -> Option<&'static str> + 'a {
-    let notes: Vec<Option<&'static str>> = dialect
+) -> impl Fn(usize) -> Option<Cow<'static, str>> + 'a {
+    let notes: Vec<Option<Cow<'static, str>>> = dialect
         .rebuild_heads(&cs.changes)
         .into_iter()
         .zip(&cs.changes)
@@ -1437,36 +1439,40 @@ fn performed<'a>(
                 column, from, to, ..
             }) = &p.change
             else {
-                return Some("  (done by the rebuild above)");
+                return Some("  (done by the rebuild above)".into());
             };
             // A column that becomes the rowid moves every row's, whatever its
-            // own type does; the rebuild's line says so.
-            let taken = matches!(
-                head,
-                Change::Table(TableChange::RebuildTable { before, rowid, .. })
-                    if rowid.taken(before) == Some(&column.name)
-            );
+            // own type does.
+            let rowid = if let Change::Table(TableChange::RebuildTable { rowid, .. }) = head {
+                rowid
+            } else {
+                return None;
+            };
+            let taken = rowid.taken.as_ref() == Some(&column.name);
+            let converted = || {
+                let conversion = rowid.conversion(&column.name);
+                format!("  (done by the rebuild above; {conversion})").into()
+            };
             Some(match dialect.type_change_risk(from, to) {
-                pbps_dialect::TypeChangeRisk::Safe if from.base == to.base && !taken => {
+                pbps_dialect::TypeChangeRisk::Safe if taken => converted(),
+                pbps_dialect::TypeChangeRisk::Safe if from.base == to.base => {
                     "  (done by the rebuild above; no stored value changes: SQLite enforces no \
                      length)"
+                        .into()
                 }
-                pbps_dialect::TypeChangeRisk::Safe => "  (done by the rebuild above)",
+                pbps_dialect::TypeChangeRisk::Safe => "  (done by the rebuild above)".into(),
                 pbps_dialect::TypeChangeRisk::Narrowing
-                | pbps_dialect::TypeChangeRisk::Incompatible => {
-                    "  (done by the rebuild above; the copy converts values by SQLite's type \
-                     affinity, unchecked)"
-                }
+                | pbps_dialect::TypeChangeRisk::Incompatible => converted(),
             })
         })
         .collect();
-    move |at| notes[at]
+    move |at| notes[at].clone()
 }
 
 fn listed(
     cs: &ChangeSet,
     names: &PlanNames<'_>,
-    part: &dyn Fn(usize) -> Option<&'static str>,
+    part: &dyn Fn(usize) -> Option<Cow<'static, str>>,
 ) -> String {
     if cs.is_empty() {
         return "No changes.\n".to_owned();
@@ -1534,7 +1540,7 @@ pub fn required_rows(guard: &pbps_model::DropGuard) -> Vec<String> {
 fn changes_with_remedy(
     cs: &ChangeSet,
     remedy: Option<&str>,
-    part: &dyn Fn(usize) -> Option<&'static str>,
+    part: &dyn Fn(usize) -> Option<Cow<'static, str>>,
 ) -> String {
     let mut out = String::new();
     let mut current = None;
@@ -2372,8 +2378,6 @@ fn describe_step(c: &Change, revalidate: pbps_model::Revalidate) -> String {
         ),
         Change::Table(TableChange::RebuildTable {
             name,
-            before,
-            after,
             statistics,
             max_rows,
             rowid,
@@ -2389,13 +2393,13 @@ fn describe_step(c: &Change, revalidate: pbps_model::Revalidate) -> String {
                     ""
                 }
             );
-            if let Some(column) = rowid.taken(before) {
+            if let Some(column) = &rowid.taken {
                 line.push_str(&format!(
                     "; {} becomes the rowid, so each row's rowid is replaced by its value",
                     column.shown()
                 ));
             }
-            if let Some(column) = rowid.given_up(after) {
+            if let Some(column) = &rowid.given_up {
                 line.push_str(&format!(
                     "; {} stops being the rowid, so it no longer numbers a new row",
                     column.shown()
@@ -3039,7 +3043,7 @@ mod tests {
                     && matches!(cs.changes[0].change, Change::Table(_))
                     && matches!(cs.changes[at].change, Change::Column(_))
                     && cs.changes[at].change.table() == cs.changes[0].change.table())
-                .then_some("  (done by the rebuild above)")
+                .then_some("  (done by the rebuild above)".into())
             })
         };
         let text = marked(&ChangeSet {
@@ -3074,10 +3078,24 @@ mod tests {
         let explained = super::changes_for(&plan, sqlite.as_ref());
         assert!(
             explained.contains(
-                "(done by the rebuild above; the copy converts values by SQLite's type affinity, \
-                 unchecked)"
+                "(done by the rebuild above; the table rebuild converts each value by the \
+                 column's new type affinity, and nothing checks the result)"
             ),
             "{explained}"
+        );
+        // A column that becomes the rowid is converted to its integer, checked.
+        let mut taking = plan.clone();
+        let Change::Table(TableChange::RebuildTable { rowid, .. }) = &mut taking.changes[0].change
+        else {
+            panic!("a rebuild");
+        };
+        rowid.taken = Some("a".into());
+        let text = super::changes_for(&taking, sqlite.as_ref());
+        assert!(
+            text.contains(
+                "(done by the rebuild above; the table rebuild converts the column's value"
+            ) && !text.contains("affinity"),
+            "{text}"
         );
         // A change of length alone is said to move no value.
         let widened = PlannedChange::new(Change::Column(ColumnChange::AlterColumnType {

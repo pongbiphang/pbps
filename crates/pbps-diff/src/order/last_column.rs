@@ -50,9 +50,13 @@ pub(crate) fn order(
     }
     // The tables with a column drop: the baseline's name of each, from the
     // dropped column's identity, and the declared one the drop carries.
+    // A rebuild writes its table whole, so the drops it performs are no
+    // statement to put in an order.
     let tables: BTreeSet<(TableName, TableName)> = planned
         .iter()
-        .filter_map(|p| {
+        .zip(dialect.rebuild_heads(planned))
+        .filter(|(_, head)| head.is_none())
+        .filter_map(|(p, _)| {
             let Change::Column(ColumnChange::DropColumn { uid, column }) = &p.change else {
                 return None;
             };

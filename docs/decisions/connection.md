@@ -3529,11 +3529,15 @@ holds none.
 A column is the rowid by its type and its key together. Judging it from a
 retype's two types missed a change of the key alone, and called a respelling
 into the rowid harmless. So the differ asks the engine for the rowid column of
-`before` and of `after` (`Dialect::rowid_column`) and records both on the head
-(`RebuildTable::rowid`). The risk gate, `change.narrowing-on-data`,
-`change.expand-contract` and the plan's lines read it. The emitter refuses a
-head whose statement is not what its two tables make, so that a plan cannot
-drop the gate by saying otherwise.
+`before` and of `after` (`Dialect::rowid_column`) and records on the head
+(`RebuildTable::rowid`) the column that becomes the rowid and the one that stops
+being it, where each stands through the plan by identity: a column added under
+the name of a dropped one holds nothing to become a rowid, and is neither. The
+risk gate, `change.narrowing-on-data`, `change.expand-contract` and the plan's
+lines read it, and what the copy does to a retyped column is said in one place
+(`RowidColumns::conversion`). The emitter refuses a head whose statement is not
+what its two tables and its parts make, so that a plan cannot drop the gate by
+saying otherwise.
 
 Measured on the bundled library: a column that becomes the rowid, however it
 does, gives each row the column's value as its rowid; a NULL there would be
@@ -3585,3 +3589,27 @@ Names swapped between two rebuilt tables leave no order, and the plan is refused
 by the tables' names. Dropping the parts out of their blocks into statements of
 their own was rejected: the emitter writes a rebuilt table from its declaration,
 indexes and all.
+
+<a id="dec-2950-38"></a>
+
+**DEC-2950.38. A column replaced under its name is another column, and a rebuild runs none of the statements the in-place rules are about (#2950).**
+The differ goes by identity: such a replacement is a drop and an add, while the
+two tables can read the same. Where the table is rebuilt, four rules that ask
+about an `ALTER TABLE ... DROP COLUMN` do not apply, and each refused a plan the
+rebuild can run:
+
+- the last-column order and the requirement it states (DEC-2963.1): a rebuilt
+  table drops no column, so the pass leaves the drops a rebuild performs and,
+  where the plan rebuilds the table (`Owners::rebuilds_table`), no order is
+  required;
+- an index or check that holds the column (DEC-2990.1, DEC-3272.1): the rebuild
+  writes it over the column declared under that name. A column dropped for good
+  is refused as before;
+- the connected check's primary key: the rebuild writes the key the declaration
+  gives, so a column that key names is not held by the stored one;
+- the rebuild precheck's "the primary key changes": a key over a replaced column
+  changes, though it reads the same.
+
+A view that reads the replaced column is still refused by the connected check.
+The view would read the new column under the old name without a change of its
+own, and that was not decided here.

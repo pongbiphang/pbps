@@ -455,8 +455,8 @@ fn a_column_that_becomes_the_rowid_is_gated_on_the_rebuild_whatever_made_it_one(
         }) else {
             panic!("{what}: no rebuild");
         };
-        assert_eq!(named(&rowid.before).as_deref(), before, "{what}");
-        assert_eq!(named(&rowid.after).as_deref(), after, "{what}");
+        assert_eq!(named(&rowid.given_up).as_deref(), before, "{what}");
+        assert_eq!(named(&rowid.taken).as_deref(), after, "{what}");
         let gated = head.risks.contains(&pbps_model::RiskClass::Narrowing);
         let taken = after.filter(|_| after != before);
         assert_eq!(gated, taken.is_some(), "{what}: {:?}", head.risks);

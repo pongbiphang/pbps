@@ -62,10 +62,11 @@ fn rebuild_of(
     statistics: bool,
 ) -> PlannedChange {
     PlannedChange::new(Change::Table(TableChange::RebuildTable {
-        rowid: pbps_model::RowidColumns {
-            before: table_rebuild::alias(before).cloned(),
-            after: table_rebuild::alias(after).cloned(),
-        },
+        rowid: pbps_model::RowidColumns::between(
+            table_rebuild::alias(before),
+            table_rebuild::alias(after),
+            |column| before.columns.contains_key(column) && after.columns.contains_key(column),
+        ),
         uid: uid(UidKind::Table, table),
         name: tn(table),
         before: Box::new(before.clone()),
@@ -294,6 +295,12 @@ fn the_copy_list_names_the_alias_key_or_a_free_rowid_never_both() {
         copy(&plain, vec![set_key(None, Some(key("a")))], &text_key),
         ("rowid, \"a\"".to_owned(), None, true)
     );
+
+    // A key column replaced under its own definition is another key, though the
+    // two tables read the same. Negative: another column replaced moves no key.
+    let swapped = |name, column: Column| vec![drop_column(name), add_column(name, column)];
+    assert!(copy(&text_key, swapped("a", required("text")), &text_key).2);
+    assert!(!copy(&keyed, swapped("a", col("text")), &keyed).2);
 }
 
 /// The declaration says the column is the rowid from now on. Without such a key

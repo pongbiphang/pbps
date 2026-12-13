@@ -10,7 +10,7 @@
 use pbps_dialect::{Created, DialectError, NewKey, RebuildCheck, RebuildSequence, WrittenTable};
 use pbps_model::{
     Change, ColumnChange, ColumnName, ConstraintChange, DropGuard, IndexChange, ModuleChange,
-    ModuleKind, PlannedChange, Table, TableChange, TableName, ValueSource,
+    ModuleKind, PlannedChange, RowidColumns, Table, TableChange, TableName, ValueSource,
 };
 
 use super::{Sql, index, local, qualified, statement, table};
@@ -312,13 +312,6 @@ pub(crate) fn emit(changes: &[PlannedChange], head: usize) -> Sql {
         return Err(invalid("this change is not a table rebuild".to_owned()));
     };
     let shown = name.shown();
-    // The risk gate reads the plan's statement, so it is held to the tables.
-    if rowid.before.as_ref() != alias(before) || rowid.after.as_ref() != alias(after) {
-        return Err(invalid(format!(
-            "the rebuild of `{shown}`: the plan does not say which column is the rowid as the two \
-             tables make it"
-        )));
-    }
     stored
         .fits(before)
         .map_err(|why| invalid(format!("the rebuild of `{shown}`: {why}")))?;
@@ -362,6 +355,19 @@ pub(crate) fn emit(changes: &[PlannedChange], head: usize) -> Sql {
             }
         })
         .collect();
+    // The risk gate reads the plan's statement, so it is held to the tables and
+    // to the parts, which say which columns are new.
+    let stated = RowidColumns::between(alias(before), alias(after), |column| {
+        before.columns.contains_key(column)
+            && after.columns.contains_key(column)
+            && !added.contains(&column)
+    });
+    if *rowid != stated {
+        return Err(invalid(format!(
+            "the rebuild of `{shown}`: the plan does not say which column is the rowid as the two \
+             tables make it"
+        )));
+    }
     // The columns that stay keep the database's order, and new ones follow in
     // the declaration's (DEC-2950.28).
     let kept: Vec<&ColumnName> = before
@@ -425,7 +431,9 @@ pub(crate) fn emit(changes: &[PlannedChange], head: usize) -> Sql {
         }),
         statistics: *statistics,
         max_rows: *max_rows,
-        key_changes: key_columns(before) != key_columns(after),
+        // A key column replaced under its name is another key, whatever it reads as.
+        key_changes: key_columns(before) != key_columns(after)
+            || key_columns(after).is_some_and(|key| key.iter().any(|c| added.contains(&c))),
         sequence: sequence(changes, head),
         new_key,
     });

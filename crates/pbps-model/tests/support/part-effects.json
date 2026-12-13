@@ -190,8 +190,8 @@
       "statistics": false,
       "max_rows": 1000000,
       "rowid": {
-        "before": null,
-        "after": null
+        "taken": null,
+        "given_up": null
       }
     }
   },
