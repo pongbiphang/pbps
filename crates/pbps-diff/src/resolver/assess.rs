@@ -4,7 +4,9 @@
 //! engine recorded where the caller read them (DEC-2987.1). No SQL is parsed
 //! and no catalog is asked here: the facts arrive as data.
 
-use super::prepare::{forward, invalidates, names_object, step_owners, surfaces, table_of};
+use super::prepare::{
+    forward, invalidates, names_object, parent_column_uid, step_owners, surfaces, table_of,
+};
 use pbps_model::module::Lexis;
 use pbps_model::resolver::{
     Ancestor, CandidateName, CatalogName, DependencyEdge, DependencyFacts, EngineNamedRelation,
@@ -22,8 +24,10 @@ use std::collections::{BTreeMap, BTreeSet};
 pub enum Answer {
     /// Nothing in the plan can move what this surface binds.
     Unaffected,
-    /// The plan already recreates this surface from its declaration, so its
-    /// creation binds afresh whatever the answer would have been.
+    /// The plan creates this surface from its declaration, new or again, so
+    /// its creation binds afresh whatever the answer would have been. That
+    /// binding is read against the target's routines, so the plan needs the
+    /// resolver all the same (DEC-3206.1).
     Rebuild,
     /// Only an engine can say whether a fresh creation binds differently.
     Resolve,
@@ -44,8 +48,8 @@ pub enum UnaffectedReason {
     Unparsed,
 }
 
-/// Every surface the target holds that the plan keeps, by its declared
-/// spelling, with its answer.
+/// Every surface the target holds that the plan keeps, and every surface the
+/// plan creates, by its declared spelling, with its answer.
 #[derive(Debug, Clone, Default, PartialEq, Eq)]
 pub struct Assessment {
     pub questions: BTreeMap<Surface, Answer>,
@@ -54,9 +58,12 @@ pub struct Assessment {
 }
 
 impl Assessment {
+    /// Whether the plan needs a selected resolver: some surface it creates, or
+    /// creates again, binds names against the target, or some kept one may
+    /// bind differently (DEC-3206.1).
     #[must_use]
     pub fn requires_resolution(&self) -> bool {
-        self.questions.values().any(|a| *a == Answer::Resolve)
+        self.questions.values().any(|a| *a != Answer::Unaffected)
     }
 
     #[must_use]
@@ -88,11 +95,12 @@ impl Assessment {
         self.unbound_bodies.len()
     }
 
-    /// The surfaces only an engine can answer, in order.
-    pub fn unresolved(&self) -> impl Iterator<Item = &Surface> {
+    /// The surfaces only an engine can answer, in order: the kept ones it must
+    /// settle and the ones the plan creates, which bind against the target.
+    pub fn asked(&self) -> impl Iterator<Item = &Surface> {
         self.questions
             .iter()
-            .filter(|(_, a)| **a == Answer::Resolve)
+            .filter(|(_, a)| **a != Answer::Unaffected)
             .map(|(s, _)| s)
     }
 }
@@ -353,6 +361,8 @@ struct Classified {
     effects: PlanEffects,
     /// `(base_surface, kept_surface, rebuilt)` for every kept surface.
     kept: Vec<(Surface, Surface, bool)>,
+    /// Surfaces the plan brings that no base surface becomes (DEC-3206.1).
+    added: BTreeSet<Surface>,
 }
 
 fn classify(
@@ -377,13 +387,20 @@ fn classify(
     let steps = step_owners(ordinary, base.ids, desired.ids).ok();
     let mut kept_list = Vec::new();
     let mut carried = BTreeSet::new();
+    let mut matched = BTreeSet::new();
     for surface in surfaces(base.schema, engine.filter_binds) {
-        let kept = forward(&surface, &base_names, desired.ids);
+        let kept = forward(&surface, base.schema, &base_names, desired.ids);
         if !after.contains(&kept) {
             continue;
         }
+        matched.insert(kept.clone());
         let table = table_of(&surface).and_then(|t| base_names.table_uid(t));
-        let gone = replaced(&surface, &kept, &base_names, &desired_names);
+        let gone = replaced(
+            &surface,
+            &kept,
+            (base.schema, &base_names),
+            (desired.schema, &desired_names),
+        );
         let rebuilt = gone
             || ordinary
                 .changes
@@ -412,7 +429,18 @@ fn classify(
         .filter(|(_, kept, _, gone)| !(*gone && carried.contains(kept)))
         .map(|(surface, kept, rebuilt, _)| (surface, kept, rebuilt))
         .collect();
-    Classified { effects, kept }
+    // The target's own routines are what a surface created now binds, so an
+    // added one is a question whether or not the plan moves a name
+    // (DEC-3206.1). No fact about it exists to narrow the answer.
+    let added = after
+        .into_iter()
+        .filter(|surface| !matched.contains(surface))
+        .collect();
+    Classified {
+        effects,
+        kept,
+        added,
+    }
 }
 
 fn assessed_with_facts(
@@ -428,6 +456,12 @@ fn assessed_with_facts(
     let mut questions = BTreeMap::new();
     let mut unaffected_reasons = BTreeMap::new();
     let mut unbound_bodies = BTreeSet::new();
+    questions.extend(
+        classified
+            .added
+            .into_iter()
+            .map(|surface| (surface, Answer::Rebuild)),
+    );
     for (surface, kept, rebuilt) in classified.kept {
         // Read from the facts and not from the answer below: the narrowing
         // may be refused for the whole plan, or this header may be touched,
@@ -657,11 +691,24 @@ fn surface_texts<'a>(
 /// surface is created from the declaration, so it is a rebuild, not a kept
 /// surface (#1526 review). Only recorded UIDs that differ prove it; a UID
 /// either side lacks proves nothing, and the surface stays a question.
-fn replaced(surface: &Surface, kept: &Surface, from: &IdsIndex<'_>, to: &IdsIndex<'_>) -> bool {
+///
+/// A partition's own default is its parent column's override, so two of them
+/// under one spelling are compared by that column's UID. An attach or a detach
+/// moves a default between the two kinds, and there nothing is proven.
+fn replaced(
+    surface: &Surface,
+    kept: &Surface,
+    (base, from): (&Schema, &IdsIndex<'_>),
+    (desired, to): (&Schema, &IdsIndex<'_>),
+) -> bool {
     let differ = |a: Option<&pbps_model::Uid>, b: Option<&pbps_model::Uid>| matches!((a, b), (Some(a), Some(b)) if a != b);
     match (surface, kept) {
         (Surface::Default(before), Surface::Default(after)) => {
             differ(from.column_uid(before), to.column_uid(after))
+                || differ(
+                    parent_column_uid(before, base, from),
+                    parent_column_uid(after, desired, to),
+                )
         }
         (Surface::Check { table: before, .. }, Surface::Check { table: after, .. })
         | (Surface::Index { table: before, .. }, Surface::Index { table: after, .. }) => {
@@ -671,9 +718,10 @@ fn replaced(surface: &Surface, kept: &Surface, from: &IdsIndex<'_>, to: &IdsInde
     }
 }
 
-/// Whether this change rebuilds a module because its declaration says so. A
+/// Whether this change rebuilds a surface because its declaration says so. A
 /// module rebuilt with an unchanged declaration is ADR-0013's candidate
-/// rebuild, which is the question itself, not its answer.
+/// rebuild, which is the question itself, not its answer. A computed column
+/// has no in-place form, so a changed one is added again (DEC-3206.5).
 #[allow(clippy::wildcard_enum_match_arm)]
 fn redeclares(
     change: &Change,
@@ -686,14 +734,19 @@ fn redeclares(
         (Change::Module(ModuleChange::AlterModule { id, .. }), Surface::Module(m)) => {
             id == m && declared_differently(id, base, desired, engine)
         }
+        (
+            Change::Column(ColumnChange::AddComputedColumn { table, name, .. }),
+            Surface::Default(column),
+        ) => table.column(name) == *column,
         _ => false,
     }
 }
 
-/// Whether the declaration of a module differs, as the differ decides it:
-/// after the dialect's normalization. A layout-only edit is no change there,
-/// so the rebuild an arrival makes of that module is still the candidate
-/// one, a question for the engine (#1526 review).
+/// Whether the declaration of a module differs, by the differ's own
+/// comparison: its kind, its options, or its definition after the dialect's
+/// normalization (DEC-3206.3). A layout-only edit is no change there, so the
+/// rebuild an arrival makes of that module is still the candidate one, a
+/// question for the engine (#1526 review).
 fn declared_differently(
     id: &pbps_model::ModuleId,
     base: crate::Side<'_>,
@@ -702,8 +755,8 @@ fn declared_differently(
 ) -> bool {
     match (base.schema.modules.get(id), desired.schema.modules.get(id)) {
         (Some(was), Some(now)) => {
-            was.kind != now.kind
-                || (engine.normalize)(&was.definition) != (engine.normalize)(&now.definition)
+            crate::schema_diff::module_delta_by(was, now, engine.normalize)
+                != crate::schema_diff::ModuleDelta::Unchanged
         }
         _ => true,
     }
@@ -1545,6 +1598,189 @@ mod tests {
         assert!(found.questions.is_empty(), "{found:?}");
     }
 
+    /// A surface the plan creates, or creates again, binds against what the
+    /// target holds whether or not anything the target keeps is a question, so
+    /// the plan needs the resolver (DEC-3206.1): an index, an exclusion, a
+    /// check, a default and a module the plan adds, and an index it rebuilds.
+    /// A plan that creates nothing that binds, such as a plain index or a
+    /// column, stays ordinary.
+    #[test]
+    fn a_surface_the_plan_creates_or_rebuilds_asks_the_resolver() {
+        let table_name: pbps_model::TableName = "app.t".parse().unwrap();
+        let surface = |name: &str| Surface::Index {
+            table: table_name.clone(),
+            name: name.into(),
+        };
+        let index = |column: serde_json::Value| -> pbps_model::Index {
+            serde_json::from_value(serde_json::json!({"columns": [column], "unique": false}))
+                .unwrap()
+        };
+        let called = || index(serde_json::json!({"expression": "app.f(id)", "descending": false}));
+        let plain = || index(serde_json::json!({"name": "id", "descending": false}));
+        let exclusion: pbps_model::ExclusionConstraint =
+            serde_json::from_value(serde_json::json!({
+                "method": "btree",
+                "keys": [{"key": {"expression": "app.f(id)", "descending": false}, "operator": "="}]
+            }))
+            .unwrap();
+        let held = |indexes: &[(&str, pbps_model::Index)], exclusions: &[&str]| {
+            let mut table = Table::default();
+            table
+                .columns
+                .insert("id".into(), Column::new("int".parse().unwrap()));
+            for (name, held) in indexes {
+                table.indexes.insert((*name).into(), held.clone());
+            }
+            for name in exclusions {
+                table.exclude.insert((*name).into(), exclusion.clone());
+            }
+            let mut schema = Schema::default();
+            schema.tables.insert(table_name.clone(), table);
+            schema
+        };
+        let asked = |base: &Schema, desired: &Schema, changes: Vec<Change>| {
+            let base_ids = ids(base, &IdsFile::default());
+            let desired_ids = ids(desired, &base_ids);
+            let ordinary = ChangeSet {
+                changes: changes.into_iter().map(PlannedChange::new).collect(),
+            };
+            assessed_with(
+                crate::Side {
+                    schema: base,
+                    ids: &base_ids,
+                },
+                crate::Side {
+                    schema: desired,
+                    ids: &desired_ids,
+                },
+                &ordinary,
+                &engine(true),
+            )
+        };
+        let add_index = |name: &str, held: &pbps_model::Index| {
+            Change::Index(IndexChange::AddIndex {
+                table: table_name.clone(),
+                name: name.into(),
+                index: Box::new(held.clone()),
+                clustered: false,
+                rehearsal: None,
+            })
+        };
+        let empty = held(&[], &[]);
+        // Added: an index and an exclusion that call a routine.
+        let found = asked(
+            &empty,
+            &held(&[("x", called())], &[]),
+            vec![add_index("x", &called())],
+        );
+        assert!(found.requires_resolution(), "{found:?}");
+        assert_eq!(
+            found.questions,
+            BTreeMap::from([(surface("x"), Answer::Rebuild)])
+        );
+        let found = asked(
+            &empty,
+            &held(&[], &["x"]),
+            vec![Change::Constraint(ConstraintChange::SetExclusion {
+                table: table_name.clone(),
+                name: "x".into(),
+                from: None,
+                to: Some(Box::new(exclusion.clone())),
+                rehearsal: None,
+            })],
+        );
+        assert!(found.requires_resolution(), "{found:?}");
+        assert_eq!(
+            found.questions,
+            BTreeMap::from([(surface("x"), Answer::Rebuild)])
+        );
+        // Rebuilt: a standing index whose text the plan changes.
+        let (before, after) = (
+            held(&[("x", called())], &[]),
+            held(
+                &[(
+                    "x",
+                    index(serde_json::json!({"expression": "app.f(id + 1)", "descending": false})),
+                )],
+                &[],
+            ),
+        );
+        let found = asked(
+            &before,
+            &after,
+            vec![
+                Change::Index(IndexChange::DropIndex {
+                    table: table_name.clone(),
+                    name: "x".into(),
+                }),
+                add_index("x", &after.tables[&table_name].indexes["x"]),
+            ],
+        );
+        assert!(found.requires_resolution(), "{found:?}");
+        assert_eq!(
+            found.questions,
+            BTreeMap::from([(surface("x"), Answer::Rebuild)])
+        );
+        // Added: a check, a default and a module, through the differ.
+        let base = bound();
+        let mut checked = base.clone();
+        let table = checked.tables.get_mut(&table_name).unwrap();
+        table.checks.insert(
+            "ck_new".into(),
+            CheckConstraint {
+                expression: "id > 0".into(),
+            },
+        );
+        let mut defaulted = base.clone();
+        let mut column = Column::new("int".parse().unwrap());
+        column.value_source = pbps_model::ValueSource::Default("1".into());
+        defaulted
+            .tables
+            .get_mut(&table_name)
+            .unwrap()
+            .columns
+            .insert("d".into(), column);
+        let mut viewed = base.clone();
+        viewed
+            .modules
+            .insert("app.w".parse().unwrap(), view("SELECT id FROM app.t"));
+        for (desired, created) in [
+            (
+                checked,
+                Surface::Check {
+                    table: table_name.clone(),
+                    name: "ck_new".into(),
+                },
+            ),
+            (defaulted, Surface::Default(table_name.column("d"))),
+            (viewed, Surface::Module("app.w".parse().unwrap())),
+        ] {
+            let found = assessed(&base, &desired);
+            assert!(found.requires_resolution(), "{created:?}: {found:?}");
+            assert_eq!(found.questions[&created], Answer::Rebuild, "{found:?}");
+        }
+        // Nothing that binds: a plain index, and a column with no default.
+        let found = asked(
+            &empty,
+            &held(&[("x", plain())], &[]),
+            vec![add_index("x", &plain())],
+        );
+        assert!(!found.requires_resolution(), "{found:?}");
+        assert!(found.questions.is_empty(), "{found:?}");
+        let mut widened = base.clone();
+        widened
+            .tables
+            .get_mut(&table_name)
+            .unwrap()
+            .columns
+            .insert("c".into(), Column::new("int".parse().unwrap()));
+        let found = assessed(&base, &widened);
+        assert!(
+            found.questions.values().all(|a| *a != Answer::Rebuild),
+            "{found:?}"
+        );
+    }
+
     #[test]
     fn a_plan_that_moves_no_name_answers_every_question_without_an_engine() {
         let base = bound();
@@ -1714,12 +1950,11 @@ mod tests {
         assert_eq!(found.questions[&surface("view")], Answer::Rebuild);
         assert_eq!(found.questions[&surface("check")], Answer::Resolve);
         assert_eq!(found.questions[&surface("default")], Answer::Resolve);
-        // The routine the plan creates binds at creation like any new object;
-        // only what the target already holds is a question.
-        assert!(
-            !found
-                .questions
-                .contains_key(&Surface::Module("app.f()".parse().unwrap()))
+        // The routine the plan creates binds at creation, against what the
+        // target holds, like any new object: it is asked, not kept (DEC-3206.1).
+        assert_eq!(
+            found.questions[&Surface::Module("app.f()".parse().unwrap())],
+            Answer::Rebuild
         );
     }
 
@@ -1867,8 +2102,14 @@ mod tests {
             "{found:?}"
         );
         assert!(found.requires_resolution());
+        // Nothing the target keeps binds, so only the view the plan creates is
+        // asked (DEC-3206.1).
         let found = arrives(&tree(None));
-        assert!(found.questions.is_empty(), "{found:?}");
+        assert_eq!(
+            found.questions,
+            BTreeMap::from([(Surface::Module("app.v".parse().unwrap()), Answer::Rebuild)]),
+            "{found:?}"
+        );
         // Its default rewritten by the same plan is rebuilt, not asked
         // (#1607 review), while bindings still move.
         let mut desired = tree(Some("app.f(2)"));
@@ -1881,6 +2122,435 @@ mod tests {
             Answer::Rebuild,
             "{found:?}"
         );
+    }
+
+    /// A module restated for an option alone is built from its declaration
+    /// again, like one whose text changed (DEC-3206.1): what "changed" means
+    /// is the differ's own comparison. Negatives: the declaration as it stands,
+    /// and a description, restate nothing.
+    #[test]
+    fn a_module_restated_for_an_option_alone_asks_the_resolver() {
+        let view_id = Surface::Module("app.v".parse().unwrap());
+        let unique: pbps_model::Index = serde_json::from_value(serde_json::json!({
+            "columns": [{"name": "id", "descending": false}],
+            "unique": true
+        }))
+        .unwrap();
+        let options = |base: &Schema, edit: &dyn Fn(&mut pbps_model::ModuleOptions)| {
+            let mut desired = base.clone();
+            edit(
+                &mut desired
+                    .modules
+                    .get_mut(&"app.v".parse().unwrap())
+                    .unwrap()
+                    .options,
+            );
+            desired
+        };
+        let base = bound();
+        let indexed = options(&base, &|o| {
+            o.schemabinding = true;
+            o.indexes.insert("ux".into(), unique.clone());
+            o.indexes.insert("ix".into(), unique.clone());
+            o.clustered = Some("ux".into());
+        });
+        for (before, after) in [
+            (&base, options(&base, &|o| o.schemabinding = true)),
+            (&indexed, options(&indexed, &|o| o.schemabinding = false)),
+            (
+                &indexed,
+                options(&indexed, &|o| {
+                    o.indexes.retain(|name, _| name.raw() != "ix");
+                }),
+            ),
+            (
+                &indexed,
+                options(&indexed, &|o| o.clustered = Some("ix".into())),
+            ),
+        ] {
+            let found = assessed(before, &after);
+            assert_eq!(found.questions[&view_id], Answer::Rebuild, "{found:?}");
+            assert!(found.requires_resolution());
+        }
+        let mut described = indexed.clone();
+        described
+            .modules
+            .get_mut(&"app.v".parse().unwrap())
+            .unwrap()
+            .description = Some("why".into());
+        for after in [indexed.clone(), described] {
+            let found = assessed(&indexed, &after);
+            assert!(!found.requires_resolution(), "{found:?}");
+        }
+    }
+
+    /// The plan of a change with the renames and drops a human recorded.
+    fn recorded(
+        base: &Schema,
+        desired: &Schema,
+        intents: &[pbps_model::Intent],
+    ) -> (Assessment, Option<FactsNeeded>) {
+        let base_ids = ids(base, &IdsFile::default());
+        let desired_ids = crate::resolve(
+            desired,
+            &base_ids,
+            intents,
+            &crate::Context {
+                operator: "3206".into(),
+                today: "2026-12-13".into(),
+            },
+        )
+        .unwrap()
+        .ids;
+        let base = crate::Side {
+            schema: base,
+            ids: &base_ids,
+        };
+        let desired = crate::Side {
+            schema: desired,
+            ids: &desired_ids,
+        };
+        let ordinary = crate::diff(base, desired, &MinimalDialect, &Hints::default()).unwrap();
+        (
+            assess(base, desired, &ordinary, &MinimalDialect),
+            needed_facts(base, desired, &ordinary, &MinimalDialect),
+        )
+    }
+
+    /// A partitioned `parent` with `columns` beside its key, and one partition
+    /// `app.ev_1` with a default of its own on each of `own`.
+    fn overridden(parent: &str, columns: &[&str], own: &[(&str, &str)]) -> Schema {
+        let mut schema = Schema::default();
+        let mut table = Table::default();
+        for column in std::iter::once("id").chain(columns.iter().copied()) {
+            table
+                .columns
+                .insert(column.into(), Column::new("int".parse().unwrap()));
+        }
+        table.partition_by = Some(pbps_model::PartitionBy {
+            external: false,
+            columns: vec!["id".into()],
+            strategy: Default::default(),
+        });
+        schema.tables.insert(parent.parse().unwrap(), table);
+        let partition = Table {
+            partition_of: Some(pbps_model::PartitionOf {
+                parent: parent.parse().unwrap(),
+                bound: pbps_model::PartitionBound::Default,
+                columns: own
+                    .iter()
+                    .map(|(column, default)| {
+                        let own = pbps_model::PartitionColumn {
+                            default: Some((*default).to_owned()),
+                            not_null: false,
+                        };
+                        ((*column).into(), own)
+                    })
+                    .collect(),
+            }),
+            ..Table::default()
+        };
+        schema.tables.insert("app.ev_1".parse().unwrap(), partition);
+        schema
+    }
+
+    fn rename(table: &str, from: &str, to: &str) -> pbps_model::Intent {
+        pbps_model::Intent::RenameColumn {
+            table: table.parse().unwrap(),
+            from: from.into(),
+            to: to.into(),
+        }
+    }
+
+    fn default_of_column(column: &str) -> Surface {
+        Surface::Default(column.parse().unwrap())
+    }
+
+    /// A partition declares no column, so its own default follows its
+    /// parent's column through a rename, of the column or of the parent: the
+    /// engine carries it and the plan creates nothing. Negative: one the plan
+    /// also rewrites, and one it adds, are built from the declaration.
+    #[test]
+    fn a_partitions_own_default_follows_its_parents_renamed_column() {
+        let base = overridden("app.ev", &["a"], &[("a", "app.f(1)")]);
+        let renamed = |own: &[(&str, &str)]| overridden("app.ev", &["b"], own);
+        let carried = renamed(&[("b", "app.f(1)")]);
+        let both = [
+            pbps_model::Intent::RenameTable {
+                from: "app.ev".parse().unwrap(),
+                to: "app.events".parse().unwrap(),
+            },
+            rename("app.events", "a", "b"),
+        ];
+        for (desired, intents) in [
+            (&carried, vec![rename("app.ev", "a", "b")]),
+            (
+                &overridden("app.events", &["b"], &[("b", "app.f(1)")]),
+                both.to_vec(),
+            ),
+        ] {
+            let (found, _) = recorded(&base, desired, &intents);
+            assert_eq!(found.count(Answer::Rebuild), 0, "{found:?}");
+            assert_eq!(
+                found.questions.keys().collect::<Vec<_>>(),
+                [&default_of_column("app.ev_1.b")],
+                "{found:?}"
+            );
+        }
+        let (found, _) = recorded(
+            &base,
+            &renamed(&[("b", "app.f(2)")]),
+            &[rename("app.ev", "a", "b")],
+        );
+        assert_eq!(
+            found.questions[&default_of_column("app.ev_1.b")],
+            Answer::Rebuild,
+            "{found:?}"
+        );
+        let (found, _) = recorded(
+            &overridden("app.ev", &["a"], &[]),
+            &carried,
+            &[rename("app.ev", "a", "b")],
+        );
+        assert_eq!(
+            found.questions[&default_of_column("app.ev_1.b")],
+            Answer::Rebuild,
+            "{found:?}"
+        );
+    }
+
+    /// An override dropped with its column is not the object a rename brings
+    /// to that column's name: only the survivor's facts are read
+    /// (DEC-3154.1).
+    #[test]
+    fn an_override_dropped_with_its_column_leaves_the_one_renamed_onto_its_name() {
+        let base = overridden(
+            "app.ev",
+            &["a", "z"],
+            &[("a", "app.f(1)"), ("z", "app.f(2)")],
+        );
+        let desired = overridden("app.ev", &["z"], &[("z", "app.f(1)")]);
+        // Two revisions, one plan: one drops `z`, the next renames `a` to it,
+        // and the environment planned here saw neither.
+        let step = |schema: &Schema, from: &IdsFile, intent: pbps_model::Intent| {
+            crate::resolve(
+                schema,
+                from,
+                &[intent],
+                &crate::Context {
+                    operator: "3206".into(),
+                    today: "2026-12-13".into(),
+                },
+            )
+            .unwrap()
+            .ids
+        };
+        let base_ids = ids(&base, &IdsFile::default());
+        let dropped = step(
+            &overridden("app.ev", &["a"], &[("a", "app.f(1)")]),
+            &base_ids,
+            pbps_model::Intent::DropColumn {
+                column: "app.ev.z".parse().unwrap(),
+                reason: "3206".parse().unwrap(),
+            },
+        );
+        let desired_ids = step(&desired, &dropped, rename("app.ev", "a", "z"));
+        let base = crate::Side {
+            schema: &base,
+            ids: &base_ids,
+        };
+        let desired = crate::Side {
+            schema: &desired,
+            ids: &desired_ids,
+        };
+        let ordinary = crate::diff(base, desired, &MinimalDialect, &Hints::default()).unwrap();
+        let needed = needed_facts(base, desired, &ordinary, &MinimalDialect);
+        assert_eq!(
+            needed.map(|n| n.surfaces),
+            Some(BTreeSet::from([default_of_column("app.ev_1.a")]))
+        );
+    }
+
+    /// What an engine carries through a rename is the surface it was: a
+    /// default on a renamed column, and a default, a check and an expression
+    /// index on a renamed table. None is created again.
+    #[test]
+    fn a_renamed_column_or_table_carries_what_binds_on_it() {
+        let table = |name: &str, column: &str| {
+            let mut table = Table::default();
+            table
+                .columns
+                .insert("id".into(), Column::new("int".parse().unwrap()));
+            let mut n = Column::new("int".parse().unwrap());
+            n.value_source = pbps_model::ValueSource::Default("0".into());
+            table.columns.insert(column.into(), n);
+            table.checks.insert(
+                "ck".into(),
+                CheckConstraint {
+                    expression: "id >= 0".into(),
+                },
+            );
+            table.indexes.insert(
+                "ix".into(),
+                serde_json::from_value(serde_json::json!({
+                    "columns": [{"expression": "app.f(id)", "descending": false}],
+                    "unique": false
+                }))
+                .unwrap(),
+            );
+            let mut schema = Schema::default();
+            schema.tables.insert(name.parse().unwrap(), table);
+            schema
+        };
+        let base = table("app.t", "n");
+        let moved = pbps_model::Intent::RenameTable {
+            from: "app.t".parse().unwrap(),
+            to: "app.u".parse().unwrap(),
+        };
+        for (desired, intent, name) in [
+            (table("app.t", "m"), rename("app.t", "n", "m"), "app.t"),
+            (table("app.u", "n"), moved, "app.u"),
+        ] {
+            let (found, _) = recorded(&base, &desired, &[intent]);
+            assert_eq!(found.count(Answer::Rebuild), 0, "{found:?}");
+            assert_eq!(found.questions.len(), 3, "{found:?}");
+            let held: pbps_model::TableName = name.parse().unwrap();
+            assert!(
+                found.questions.contains_key(&Surface::Check {
+                    table: held.clone(),
+                    name: "ck".into()
+                }) && found.questions.contains_key(&Surface::Index {
+                    table: held,
+                    name: "ix".into()
+                }),
+                "{found:?}"
+            );
+        }
+    }
+
+    /// A table with a computed column over `computed` and a generated one over
+    /// `generated`. The first is SQL Server's and has no identity of its own;
+    /// the second is a column and has one.
+    fn expressions(name: &str, computed: &str, generated: &str) -> Schema {
+        let mut table = Table::default();
+        table
+            .columns
+            .insert("id".into(), Column::new("int".parse().unwrap()));
+        let mut g = Column::new("int".parse().unwrap());
+        g.value_source = pbps_model::ValueSource::Generated(pbps_model::Generated {
+            expression: generated.into(),
+            stored: true,
+        });
+        table.columns.insert("g".into(), g);
+        table.computed.insert(
+            "c".into(),
+            pbps_model::ComputedColumn {
+                expression: computed.into(),
+                persisted: false,
+                not_null: false,
+            },
+        );
+        let mut schema = Schema::default();
+        schema.tables.insert(name.parse().unwrap(), table);
+        schema
+    }
+
+    fn moved_table(from: &str, to: &str) -> pbps_model::Intent {
+        pbps_model::Intent::RenameTable {
+            from: from.parse().unwrap(),
+            to: to.parse().unwrap(),
+        }
+    }
+
+    /// A computed column has no UID, so a rename of its table carries it by
+    /// the table's: the plan builds nothing (#3206). Negative: one whose
+    /// expression the plan changes, with or without the rename, is built from
+    /// the declaration, and so is one the plan adds under the new name.
+    #[test]
+    fn a_renamed_table_carries_its_computed_and_generated_columns() {
+        let base = expressions("app.t", "app.f(id)", "app.f(id)");
+        let intent = [moved_table("app.t", "app.u")];
+        let (found, _) = recorded(
+            &base,
+            &expressions("app.u", "app.f(id)", "app.f(id)"),
+            &intent,
+        );
+        assert_eq!(found.count(Answer::Rebuild), 0, "{found:?}");
+        assert_eq!(
+            found.questions.keys().collect::<Vec<_>>(),
+            [&default_of_column("app.u.c"), &default_of_column("app.u.g")],
+            "{found:?}"
+        );
+        for (desired, intents, rebuilt) in [
+            (
+                expressions("app.u", "app.f(id + 1)", "app.f(id)"),
+                &intent[..],
+                "app.u.c",
+            ),
+            (
+                expressions("app.u", "app.f(id)", "app.f(id + 1)"),
+                &intent[..],
+                "app.u.g",
+            ),
+            (
+                expressions("app.t", "app.f(id + 1)", "app.f(id)"),
+                &[],
+                "app.t.c",
+            ),
+        ] {
+            let (found, _) = recorded(&base, &desired, intents);
+            assert_eq!(found.count(Answer::Rebuild), 1, "{found:?}");
+            assert_eq!(
+                found.questions[&default_of_column(rebuilt)],
+                Answer::Rebuild,
+                "{found:?}"
+            );
+        }
+        let mut added = expressions("app.u", "app.f(id)", "app.f(id)");
+        let table = added.tables.get_mut(&"app.u".parse().unwrap()).unwrap();
+        let another = table.computed[&pbps_model::ColumnName::from("c")].clone();
+        table.computed.insert("d".into(), another);
+        let (found, _) = recorded(&base, &added, &intent);
+        assert_eq!(found.count(Answer::Rebuild), 1, "{found:?}");
+        assert_eq!(
+            found.questions[&default_of_column("app.u.d")],
+            Answer::Rebuild,
+            "{found:?}"
+        );
+    }
+
+    /// A trigger's identity holds its table's name, so the differ drops it and
+    /// creates it under the new one: the plan does build it, unlike a column,
+    /// a CHECK or an index the rename carries (#3206).
+    #[test]
+    fn a_renamed_tables_trigger_is_created_again_and_counted() {
+        let triggered = |on: &str| {
+            let mut table = Table::default();
+            table
+                .columns
+                .insert("id".into(), Column::new("int".parse().unwrap()));
+            let mut schema = Schema::default();
+            schema.tables.insert(on.parse().unwrap(), table);
+            schema.modules.insert(
+                pbps_model::ModuleId::Trigger {
+                    on: on.parse().unwrap(),
+                    name: "audit".into(),
+                },
+                Module {
+                    kind: ModuleKind::Trigger,
+                    description: None,
+                    definition: "AFTER INSERT AS SELECT 1".into(),
+                    options: Default::default(),
+                },
+            );
+            schema
+        };
+        let (found, _) = recorded(
+            &triggered("app.t"),
+            &triggered("app.u"),
+            &[moved_table("app.t", "app.u")],
+        );
+        assert_eq!(found.count(Answer::Rebuild), 1, "{found:?}");
     }
 
     /// An index's name leaves the relation namespace with it: a surface
@@ -1925,8 +2595,9 @@ mod tests {
 
     /// A table dropped and created again under its old name, with a new UID,
     /// takes its default and check with it: the new ones are created from the
-    /// declarations, so they are rebuilds and ask the engine nothing, even
-    /// though the drop and create move lookups elsewhere (#1526 review).
+    /// declarations, so they are rebuilds, not questions about a kept surface
+    /// (#1526 review). A rebuild binds against the target all the same, so
+    /// the plan still needs the resolver (DEC-3206.1).
     #[test]
     fn a_surface_on_a_replaced_table_is_a_rebuild_not_a_kept_question() {
         let base = bound();
@@ -1977,7 +2648,9 @@ mod tests {
             &ordinary,
             &engine(true),
         );
-        assert!(!assessment.requires_resolution(), "{assessment:?}");
+        assert!(assessment.requires_resolution(), "{assessment:?}");
+        assert_eq!(assessment.count(Answer::Rebuild), 2, "{assessment:?}");
+        assert_eq!(assessment.count(Answer::Resolve), 0, "{assessment:?}");
         // The same surfaces kept under their recorded UIDs are questions.
         let kept = assessed_with(
             crate::Side {

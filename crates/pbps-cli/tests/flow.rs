@@ -543,6 +543,18 @@ mod rehearsal2379_mssql_cases {
 
     #[test]
     #[ignore = "needs live SQL Server on two instances"]
+    fn rehearsal_mssql_resolves_a_schemabinding_only_edit_on_a_server_scratch() {
+        cases::a_schemabinding_only_edit_is_resolved_and_applies(&server());
+    }
+
+    #[test]
+    #[ignore = "needs live SQL Server on two instances"]
+    fn rehearsal_mssql_carries_a_renamed_tables_computed_column_on_a_server_scratch() {
+        cases::a_renamed_table_carries_its_computed_column(&server());
+    }
+
+    #[test]
+    #[ignore = "needs live SQL Server on two instances"]
     fn rehearsal_mssql_killed_on_a_server_scratch_is_cleaned_up_by_the_next_run() {
         cases::a_killed_rehearsal_is_cleaned_up_by_the_next_run(&server());
     }

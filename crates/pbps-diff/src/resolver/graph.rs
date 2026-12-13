@@ -365,7 +365,8 @@ pub(super) fn constraints(
                 desired_names.table_uid(t)
             }
         });
-        let final_spelling = super::prepare::forward(surface, &base_names, desired.ids);
+        let final_spelling =
+            super::prepare::forward(surface, base.schema, &base_names, desired.ids);
         let removes: Vec<_> = steps
             .iter()
             .enumerate()
@@ -381,7 +382,7 @@ pub(super) fn constraints(
             .map(|(i, _)| i)
             .collect();
         for input in &current.managed_inputs {
-            let later = super::prepare::forward(input, &base_names, desired.ids);
+            let later = super::prepare::forward(input, base.schema, &base_names, desired.ids);
             let input_owner = table_of(input).and_then(|t| base_names.table_uid(t));
             let column = match input {
                 Surface::Column(c) => base_names.column_uid(c),

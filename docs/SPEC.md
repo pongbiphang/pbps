@@ -1214,7 +1214,9 @@ under a relation lock before recording; mismatch rolls back. No SQL literal is
 rewritten through a label rename. Unproved, offline and unavailable cases keep
 DropCheck before the rename and AddCheck after it, including its validating
 scan under ACCESS EXCLUSIVE; DEFAULTs keep AlterColumnDefault and its table
-lock. A proved DEFAULT retains its catalog identity and tree and advances
+lock. With a resolver selected those steps make the plan resolved, so an
+unavailable resolver then refuses it; the unresolved plan is what offline and
+unselected runs keep (DEC-3206.1). A proved DEFAULT retains its catalog identity and tree and advances
 only its approved authored expression after fresh verification. Plan-time expression
 probes defer by the resolved enum type when its label is renamed, including
 arrays and domains. The engine enforces the declaration at apply, with the
@@ -3895,7 +3897,9 @@ DEC-1674.1).**
   generated, CHECK, expression-index and module surfaces the target holds and
   the plan keeps. An exclusion constraint's index is one of the index surfaces
   where a key is an expression or it has a predicate (DEC-3154.1). One the plan
-  recreates from its declaration is proven to rebuild. The rest are proven
+  recreates from its declaration is proven to rebuild. Such a surface, and one
+  the plan creates, still binds against the target's routines when it is built,
+  so a plan with either requires resolution (DEC-3206.1). The rest are proven
   unaffected when the plan changes nothing a name lookup could reach — no
   relation, column, relation-namespace index name, module or schema grant
   arrives, leaves or changes type. ADR-0013's candidate rebuild of an unchanged

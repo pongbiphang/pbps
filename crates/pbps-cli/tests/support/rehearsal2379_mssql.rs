@@ -135,21 +135,44 @@ impl Fixture {
     /// write (it creates the table first, error 342), so the target is made by
     /// hand, its declarations are pulled from it and it is baselined.
     pub fn from_a_target_that_calls_its_own_function(server: &str, slug: &str, kind: Kind) -> Self {
+        Self::adopted(
+            server,
+            slug,
+            kind,
+            &[],
+            &[
+                "CREATE FUNCTION dbo.f (@x int) RETURNS int WITH SCHEMABINDING AS BEGIN RETURN @x + 1 END",
+                "CREATE TABLE dbo.t (id int NOT NULL CONSTRAINT pk_t PRIMARY KEY, \
+                 amount int NOT NULL CONSTRAINT df_t_amount DEFAULT (dbo.f(1)), \
+                 note nvarchar(40) NULL, CONSTRAINT ck_t CHECK (dbo.f(amount) >= 0))",
+            ],
+        )
+    }
+
+    /// A target `statements` built by hand, with `dbo.country` beside them,
+    /// whose declarations are pulled from it and which is baselined. The
+    /// declarations of `external` objects are removed before that, so the
+    /// project leaves them unmanaged.
+    fn adopted(
+        server: &str,
+        slug: &str,
+        kind: Kind,
+        external: &[&str],
+        statements: &[&str],
+    ) -> Self {
         let own = OwnDatabase::new(server, slug);
         let connection = own.connection().to_owned();
-        for sql in [
-            "CREATE FUNCTION dbo.f (@x int) RETURNS int WITH SCHEMABINDING AS BEGIN RETURN @x + 1 END",
-            "CREATE TABLE dbo.t (id int NOT NULL CONSTRAINT pk_t PRIMARY KEY, \
-             amount int NOT NULL CONSTRAINT df_t_amount DEFAULT (dbo.f(1)), \
-             note nvarchar(40) NULL, CONSTRAINT ck_t CHECK (dbo.f(amount) >= 0))",
-            "CREATE TABLE dbo.country (code varchar(2) NOT NULL CONSTRAINT pk_country PRIMARY KEY, \
+        let country_table = "CREATE TABLE dbo.country (code varchar(2) NOT NULL CONSTRAINT pk_country PRIMARY KEY, \
              label varchar(40) NOT NULL); \
-             INSERT INTO dbo.country VALUES ('TW', 'Taiwan'), ('JP', 'Japan')",
-        ] {
+             INSERT INTO dbo.country VALUES ('TW', 'Taiwan'), ('JP', 'Japan')";
+        for sql in statements.iter().copied().chain([country_table]) {
             on_server(&connection, sql);
         }
         let d = Demo::new(slug);
         succeeds(d.run(&["pull", "--db", &connection]));
+        for name in external {
+            std::fs::remove_file(d.dir.join(format!("schema/{name}.yml"))).unwrap();
+        }
         std::fs::write(d.dir.join("schema/dbo.country.yml"), country("Taiwan")).unwrap();
         succeeds(d.run(&["plan", "--no-dev"]));
         d.commit();
@@ -565,6 +588,106 @@ pub fn authorization_is_rehearsed_and_makes_no_server_principal(server: &str, ki
         ),
         "0"
     );
+}
+
+/// A view whose only change is `schemabinding:` is restated from its
+/// declaration, so the selected resolver settles the plan (DEC-3206.3): the
+/// view binds against what the target holds when it is created again.
+/// Negative: a plan that restates no module needs no resolver.
+pub fn a_schemabinding_only_edit_is_resolved_and_applies(server: &str) {
+    let f = Fixture::new(server, "rehearse-bound", Kind::Server, &Options::default());
+    let need = |f: &Fixture| {
+        let out = f.plan(&["--format", "json"]);
+        assert_eq!(code(&out), 0, "{}", said(&out));
+        let report: serde_json::Value = serde_json::from_str(&stdout(&out))
+            .unwrap_or_else(|e| panic!("not JSON ({e}): {}", said(&out)));
+        report["data"]["resolver_assessment"].clone()
+    };
+    let bound = || {
+        text_on_server(
+            f.target(),
+            "SELECT CAST(OBJECTPROPERTY(OBJECT_ID('dbo.v'), 'IsSchemaBound') AS varchar(1));",
+        )
+    };
+    f.revise_row();
+    let assessment = need(&f);
+    assert_eq!(assessment["need"], "not_needed", "{assessment}");
+    std::fs::write(
+        f.d.dir.join("schema/view.yml"),
+        "view: dbo.v\nschemabinding: true\ndefinition: SELECT id, amount FROM dbo.t\n",
+    )
+    .unwrap();
+    f.d.commit();
+    assert_eq!(bound(), "0");
+    let assessment = need(&f);
+    assert_eq!(assessment["need"], "resolved", "{assessment}");
+    assert_eq!(assessment["rebuilt"], 1, "{assessment}");
+    let applied = f.apply("data-update");
+    assert_eq!(code(&applied), 0, "{}", said(&applied));
+    assert_eq!(bound(), "1");
+}
+
+/// A computed column has no identity of its own, so a table rename carries it
+/// by the table's: the plan builds nothing again (DEC-3206.5). Negative: a
+/// rename that also points the column at another function builds it.
+///
+/// The functions are external: a project that declares a function and a
+/// computed column calling it has no bootstrap to rehearse on.
+pub fn a_renamed_table_carries_its_computed_column(server: &str) {
+    let function = |name: &str| {
+        format!(
+            "CREATE FUNCTION dbo.{name} (@x int) RETURNS int WITH SCHEMABINDING AS \
+             BEGIN RETURN @x + 1 END"
+        )
+    };
+    let f = Fixture::adopted(
+        server,
+        "rehearse-computed",
+        Kind::Server,
+        &["dbo.f.function", "dbo.g.function"],
+        &[
+            &function("f"),
+            &function("g"),
+            "CREATE TABLE dbo.t (id int NOT NULL CONSTRAINT pk_t PRIMARY KEY, \
+             amount int NOT NULL, c AS dbo.f(amount))",
+        ],
+    );
+    let externals = format!("{}\nGO\n{}\nGO\n", function("f"), function("g"));
+    std::fs::write(f.d.dir.join("externals.sql"), externals).unwrap();
+    let project = f.d.dir.join("pbps.yml");
+    let configured = std::fs::read_to_string(&project)
+        .unwrap()
+        .replace("  scratch:\n", "  scratch:\n    externals: externals.sql\n");
+    std::fs::write(&project, configured).unwrap();
+    f.d.commit();
+    let data = |out: Output| {
+        assert_eq!(code(&out), 0, "{}", said(&out));
+        let report: serde_json::Value = serde_json::from_str(&stdout(&out))
+            .unwrap_or_else(|e| panic!("not JSON ({e}): {}", said(&out)));
+        report["data"].clone()
+    };
+
+    let file = |name: &str| f.d.dir.join("schema").join(format!("{name}.yml"));
+    let body = std::fs::read_to_string(file("dbo.t")).unwrap();
+    let renamed = body.replace("table: dbo.t", "table: dbo.u");
+    std::fs::remove_file(file("dbo.t")).unwrap();
+    std::fs::write(file("dbo.u"), &renamed).unwrap();
+    succeeds(f.d.run(&["rename-table", "dbo.t", "dbo.u"]));
+    succeeds(f.d.run(&["plan", "--no-dev"]));
+    f.d.commit();
+    let planned = data(f.plan(&["--format", "json"]));
+    assert_eq!(planned["changes"], 1, "{planned}");
+    let assessment = &planned["resolver_assessment"];
+    assert_eq!(assessment["need"], "resolved", "{planned}");
+    assert_eq!(assessment["rebuilt"], 0, "{planned}");
+
+    assert!(renamed.contains("[f]"), "{renamed}");
+    std::fs::write(file("dbo.u"), renamed.replace("[f]", "[g]")).unwrap();
+    f.d.commit();
+    let planned = data(f.plan(&["--format", "json"]));
+    // The rename, and the computed column dropped and added.
+    assert_eq!(planned["changes"], 3, "{planned}");
+    assert_eq!(planned["resolver_assessment"]["rebuilt"], 1, "{planned}");
 }
 
 /// The sessions the dead run's login still has on the scratch instance: until

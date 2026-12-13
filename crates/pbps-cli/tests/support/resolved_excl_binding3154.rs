@@ -8,30 +8,30 @@ use super::{on_server, stderr, stdout, succeeds, text_of};
 /// An ordinary table, the routine its expressions call, and a standing
 /// expression index elsewhere, which makes a plan that also adds a column one
 /// only the resolver can settle.
-const BASE: &str = "CREATE SCHEMA app; \
+pub(super) const BASE: &str = "CREATE SCHEMA app; \
     CREATE FUNCTION app.f(numeric) RETURNS integer LANGUAGE sql IMMUTABLE \
       RETURN $1::integer; \
     CREATE TABLE app.t (id integer NOT NULL, k integer NOT NULL); \
     CREATE TABLE app.u (id integer NOT NULL); \
     CREATE INDEX u_e ON app.u ((id + 7))";
 
-const COLUMN: &str = "ALTER TABLE app.u ADD COLUMN z integer";
+pub(super) const COLUMN: &str = "ALTER TABLE app.u ADD COLUMN z integer";
 
-const KEY: &str = "ALTER TABLE app.t ADD CONSTRAINT t_a EXCLUDE USING btree \
+pub(super) const KEY: &str = "ALTER TABLE app.t ADD CONSTRAINT t_a EXCLUDE USING btree \
     (k WITH =, (app.f(id)) WITH =)";
 
 const PREDICATE: &str = "ALTER TABLE app.t ADD CONSTRAINT t_a EXCLUDE USING btree \
     (k WITH =) WHERE (app.f(id) > 0)";
 
-const INDEX: &str = "CREATE INDEX t_e ON app.t ((app.f(id)))";
+pub(super) const INDEX: &str = "CREATE INDEX t_e ON app.t ((app.f(id)))";
 
 /// The overload `app.f(id)` binds in place of `app.f(numeric)` once it exists.
-const OVERLOAD: &str = "CREATE FUNCTION app.f(integer) RETURNS integer LANGUAGE sql \
+pub(super) const OVERLOAD: &str = "CREATE FUNCTION app.f(integer) RETURNS integer LANGUAGE sql \
     IMMUTABLE RETURN $1 + 100";
 
 /// [`OVERLOAD`] as a declaration, in the spelling a pull writes.
-const OVERLOAD_FILE: &str = "schema/app.f%28integer%29.function.yml";
-const OVERLOAD_DECLARATION: &str = "function: app.f(integer)\npublic_execute: true\n\n\
+pub(super) const OVERLOAD_FILE: &str = "schema/app.f%28integer%29.function.yml";
+pub(super) const OVERLOAD_DECLARATION: &str = "function: app.f(integer)\npublic_execute: true\n\n\
     definition: |-\n  (integer)\n   RETURNS integer\n   LANGUAGE sql\n   IMMUTABLE\n  \
     RETURN ($1 + 100)\n";
 
@@ -39,20 +39,44 @@ const OVERLOAD_DECLARATION: &str = "function: app.f(integer)\npublic_execute: tr
 /// call with the cast the engine bound, which would pin it to one overload; a
 /// person declares the call.
 fn declaring(server: &str, image: &str, slug: &str, objects: &str) -> Project {
-    let change = format!("{objects}; {COLUMN}");
-    let p = Project::new(server, image, slug, &[BASE], &change);
-    let path = p.d.dir.join("schema/app.t.yml");
-    let pulled = std::fs::read_to_string(&path).unwrap();
-    let declared = pulled
-        .replace("app.f(id::numeric)", "app.f(id)")
-        .replace("app.f((id)::numeric)", "app.f(id)");
-    assert_ne!(declared, pulled, "{pulled}");
-    std::fs::write(path, declared).unwrap();
+    declared(
+        server,
+        image,
+        slug,
+        &[BASE],
+        &format!("{objects}; {COLUMN}"),
+    )
+}
+
+/// A project whose declarations are what `before` becomes once `change` has
+/// run, with the calls spelled as a person declares them.
+pub(super) fn declared(
+    server: &str,
+    image: &str,
+    slug: &str,
+    before: &[&str],
+    change: &str,
+) -> Project {
+    let p = Project::new(server, image, slug, before, change);
+    let mut respelled = false;
+    for file in std::fs::read_dir(p.d.dir.join("schema")).unwrap() {
+        let path = file.unwrap().path();
+        let pulled = std::fs::read_to_string(&path).unwrap();
+        let declared = pulled
+            .replace("app.f(id::numeric)", "app.f(id)")
+            .replace("app.f((id)::numeric)", "app.f(id)")
+            .replace("app.f((1)::numeric)", "app.f(1)");
+        if declared != pulled {
+            std::fs::write(&path, declared).unwrap();
+            respelled = true;
+        }
+    }
+    assert!(respelled, "no declaration held a call to respell");
     p
 }
 
 /// The routine the engine recorded that the index of this name calls.
-fn binds(p: &Project, index: &str) -> String {
+pub(super) fn binds(p: &Project, index: &str) -> String {
     text_of(
         p.connection(),
         &format!(

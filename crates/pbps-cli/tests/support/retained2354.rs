@@ -1,4 +1,8 @@
 //! Shared CHECK/DEFAULT retention and conservative fallback across label renames.
+//!
+//! "Ordinary" in a test name is the fallback's change, a drop and add or an
+//! alteration. With a resolver selected that change is published as a resolved
+//! plan (DEC-3206.1); a proved retention is not.
 use super::*;
 
 struct Scratch {
@@ -101,6 +105,28 @@ impl Fixture {
         self.d.commit();
     }
     fn plan(&self, resolver: bool, staged: bool) -> pbps_model::SavedPlan {
+        succeeds(self.try_plan(resolver, staged));
+        serde_json::from_str(&std::fs::read_to_string(&self.path).unwrap()).unwrap()
+    }
+    /// A resolved plan needs a fingerprint key, which a bare `--db` target has
+    /// no environment to name.
+    fn keyed(&self) {
+        self.d.keyed(self.own.connection());
+    }
+    /// The selected resolver refuses the plan, saying `needle`.
+    fn refused(&self, needle: &str) {
+        let out = self.try_plan(true, false);
+        let said = format!("{}{}", stdout(&out), stderr(&out));
+        assert_ne!(code(&out), 0, "{said}");
+        assert!(said.contains(needle), "{needle}: {said}");
+    }
+    fn label(&self) -> String {
+        text_of(
+            self.own.connection(),
+            "SELECT enumlabel FROM pg_enum WHERE enumtypid='app.mood'::regtype ORDER BY enumsortorder LIMIT 1",
+        )
+    }
+    fn try_plan(&self, resolver: bool, staged: bool) -> Output {
         let mut args = vec![
             "plan",
             "--db",
@@ -116,11 +142,10 @@ impl Fixture {
         if staged {
             args.push("--staged");
         }
-        succeeds(self.d.run_with_env(
+        self.d.run_with_env(
             &args,
             &[("PBPS_RETAINED2354_SCRATCH", &self.scratch.connection)],
-        ));
-        serde_json::from_str(&std::fs::read_to_string(&self.path).unwrap()).unwrap()
+        )
     }
     fn apply(&self, staged: bool, resume: bool) -> Output {
         let checksum = plan_checksum(&self.path);
@@ -173,6 +198,12 @@ fn rebuilt(plan: &pbps_model::SavedPlan) -> bool {
                 | pbps_model::Change::Constraint(pbps_model::ConstraintChange::AddCheck { .. })
         )
     })
+}
+fn resolved(plan: &pbps_model::SavedPlan) -> bool {
+    matches!(
+        plan.analysis,
+        pbps_model::resolver::PlanAnalysis::Resolved(_)
+    )
 }
 fn servers() -> [String; 2] {
     [
@@ -254,13 +285,18 @@ fn retained2354_text_semantics_and_missing_resolver_keep_the_rebuild() {
         ] {
             let f = Fixture::new(&server, &format!("retained2354negative{i}"), before, false);
             f.rename(after, false);
+            // With none selected the rebuild is an ordinary plan.
+            assert!(!resolved(&f.plan(false, false)));
+            f.keyed();
             let p = f.plan(true, false);
             assert_eq!(retained(&p), 0);
             assert!(rebuilt(&p), "{:?}", p.changes);
+            assert!(resolved(&p), "a rebuild asks the selected resolver: {p:?}");
         }
         let f = Fixture::new(&server, "retained2354offline", "m <> 'sad'", false);
         f.rename("m <> 'blue'", false);
-        assert!(rebuilt(&f.plan(false, false)));
+        let p = f.plan(false, false);
+        assert!(rebuilt(&p) && !resolved(&p));
         succeeds(f.d.run(&[
             "plan",
             "--since",
@@ -270,7 +306,7 @@ fn retained2354_text_semantics_and_missing_resolver_keep_the_rebuild() {
         ]));
         let offline: pbps_model::SavedPlan =
             serde_json::from_str(&std::fs::read_to_string(&f.path).unwrap()).unwrap();
-        assert!(rebuilt(&offline));
+        assert!(rebuilt(&offline) && !resolved(&offline));
         assert_eq!(retained(&offline), 0);
     }
 }
@@ -401,10 +437,18 @@ fn retained2354_arrays_domains_chains_and_type_moves_preserve_bound_values() {
 fn retained2354_collations_floats_arguments_and_unavailable_scratch_rebuild() {
     for server in servers() {
         for (i, before, after) in [
+            // Both directions: one plan newly names `"POSIX"`, which a
+            // resolved plan reads from the target (#3515); the other newly
+            // names `"C"`. Either way the bound trees differ.
             (
                 0,
                 "m <> 'sad' AND ('a' COLLATE \"C\") < ('z' COLLATE \"C\")",
                 "m <> 'blue' AND ('a' COLLATE \"POSIX\") < ('z' COLLATE \"POSIX\")",
+            ),
+            (
+                3,
+                "m <> 'sad' AND ('a' COLLATE \"POSIX\") < ('z' COLLATE \"POSIX\")",
+                "m <> 'blue' AND ('a' COLLATE \"C\") < ('z' COLLATE \"C\")",
             ),
             (
                 1,
@@ -419,8 +463,9 @@ fn retained2354_collations_floats_arguments_and_unavailable_scratch_rebuild() {
         ] {
             let f = Fixture::new(&server, &format!("retained2354semantic{i}"), before, false);
             f.rename(after, false);
+            f.keyed();
             let p = f.plan(true, false);
-            assert!(rebuilt(&p));
+            assert!(rebuilt(&p) && resolved(&p), "{p:?}");
             assert_eq!(retained(&p), 0);
         }
         let mut f = Fixture::new(&server, "retained2354unavailable", "m <> 'sad'", false);
@@ -428,21 +473,22 @@ fn retained2354_collations_floats_arguments_and_unavailable_scratch_rebuild() {
         f.scratch.connection =
             "host=127.0.0.1 port=1 user=missing dbname=missing connect_timeout=1 sslmode=disable"
                 .into();
-        assert!(rebuilt(&f.plan(true, false)));
+        f.keyed();
+        // The rebuild needs the resolver, so an unreachable one refuses; only
+        // with none selected is it still the ordinary plan.
+        f.refused("127.0.0.1:1");
+        let p = f.plan(false, false);
+        assert!(rebuilt(&p) && !resolved(&p));
         drop(f);
         let f = Fixture::new(&server, "retained2354stale", "m <> 'sad'", false);
         f.rename("m <> 'sad'", false);
-        f.plan(true, false);
+        // The plan leaves this CHECK's text alone, so it creates nothing and
+        // is not resolved; apply refuses the label the rename removes.
+        assert!(!resolved(&f.plan(true, false)));
         let out = f.apply(false, false);
         assert_ne!(code(&out), 0);
         assert!(stderr(&out).contains("app.t"), "{}", stderr(&out));
-        assert_eq!(
-            text_of(
-                f.own.connection(),
-                "SELECT enumlabel FROM pg_enum WHERE enumtypid='app.mood'::regtype ORDER BY enumsortorder LIMIT 1"
-            ),
-            "sad"
-        );
+        assert_eq!(f.label(), "sad");
     }
 }
 
@@ -610,22 +656,21 @@ fn retained2354_missing_temp_and_denied_retention_queries_keep_the_ordinary_plan
                 f.own.connection(),
                 role.name
             );
-            succeeds(f.d.run_with_env(
-                &[
-                    "plan",
-                    "--db",
-                    &connection,
-                    "--resolve-with",
-                    "scratch",
-                    "--no-rehearse",
-                    "--out",
-                    f.path.to_str().unwrap(),
-                ],
-                &[("PBPS_RETAINED2354_SCRATCH", &f.scratch.connection)],
-            ));
-            let p: pbps_model::SavedPlan =
-                serde_json::from_str(&std::fs::read_to_string(&f.path).unwrap()).unwrap();
-            assert!(rebuilt(&p), "denied={denied}: {p:?}");
+            f.d.keyed(&connection);
+            let planned = |resolver: &[&str]| -> pbps_model::SavedPlan {
+                let mut args = vec!["plan", "--db", &connection, "--out"];
+                args.push(f.path.to_str().unwrap());
+                args.extend(resolver);
+                succeeds(f.d.run_with_env(
+                    &args,
+                    &[("PBPS_RETAINED2354_SCRATCH", &f.scratch.connection)],
+                ));
+                serde_json::from_str(&std::fs::read_to_string(&f.path).unwrap()).unwrap()
+            };
+            let p = planned(&[]);
+            assert!(rebuilt(&p) && !resolved(&p), "denied={denied}: {p:?}");
+            let p = planned(&["--resolve-with", "scratch", "--no-rehearse"]);
+            assert!(rebuilt(&p) && resolved(&p), "denied={denied}: {p:?}");
             assert_eq!(retained(&p), 0);
         }
     }
@@ -680,11 +725,12 @@ fn retained2354_replaced_function_bodies_still_refuse_through_existing_pins() {
             complete.replace("    externals: externals.sql\n", ""),
         )
         .unwrap();
-        let missing = f.plan(true, false);
-        assert!(rebuilt(&missing));
-        assert_eq!(retained(&missing), 0);
+        // Without the externals nothing proves retention, and the rebuild the
+        // resolver then answers calls a routine its scratch does not hold.
+        f.refused("function app.f(integer) does not exist");
         std::fs::write(&config, complete).unwrap();
         let p = f.plan(true, false);
+        assert!(!resolved(&p), "a proved retention creates nothing: {p:?}");
         assert!(
             p.routine_pins.is_some(),
             "the replaceable function must be pinned"
@@ -751,7 +797,7 @@ fn layout_retention(server: &str, hole: bool) {
         1,
         "physical layout {layout} must retain the CHECK"
     );
-    assert!(!rebuilt(&plan));
+    assert!(!rebuilt(&plan) && !resolved(&plan));
     let mut tampered = plan.clone();
     for step in &mut tampered.changes.changes {
         if let pbps_model::Change::TypeValue(pbps_model::TypeValueChange::RenameEnumValue {
@@ -771,9 +817,10 @@ fn layout_retention(server: &str, hole: bool) {
     // expressions on one carrier rather than reading the real table's tree.
     f.d.table(&layout_schema("n <> 'blue'", true));
     f.d.commit();
+    f.keyed();
     let different = f.plan(true, false);
     assert_eq!(retained(&different), 0);
-    assert!(rebuilt(&different));
+    assert!(rebuilt(&different) && resolved(&different));
     f.d.table(&layout_schema("m <> 'blue'", true));
     f.d.commit();
     f.plan(true, false);
@@ -908,9 +955,12 @@ fn retained2354_default_values_and_text_casts_keep_ordinary_alteration() {
                 after,
                 "app.mood",
             );
+            // With none selected the alteration is an ordinary plan.
+            assert!(!resolved(&f.plan(false, false)));
+            f.keyed();
             let p = f.plan(true, false);
             assert_eq!(retained_defaults(&p), 0);
-            assert!(altered_default(&p));
+            assert!(altered_default(&p) && resolved(&p), "{p:?}");
             succeeds(f.apply(false, false));
             assert_eq!(authored_default(&f), after);
             on_server(f.own.connection(), "INSERT INTO app.t (id) VALUES (1)");
@@ -931,7 +981,7 @@ fn retained2354_defaults_offline_unavailable_and_unprovable_keep_alteration() {
         f.rename("true", true);
         let p = f.plan(false, false);
         assert_eq!(retained_defaults(&p), 0);
-        assert!(altered_default(&p));
+        assert!(altered_default(&p) && !resolved(&p));
         succeeds(f.d.run(&[
             "plan",
             "--since",
@@ -942,13 +992,12 @@ fn retained2354_defaults_offline_unavailable_and_unprovable_keep_alteration() {
         let offline: pbps_model::SavedPlan =
             serde_json::from_str(&std::fs::read_to_string(&f.path).unwrap()).unwrap();
         assert_eq!(retained_defaults(&offline), 0);
-        assert!(altered_default(&offline));
+        assert!(altered_default(&offline) && !resolved(&offline));
         f.scratch.connection =
             "host=127.0.0.1 port=1 user=missing dbname=missing connect_timeout=1 sslmode=disable"
                 .into();
-        let p = f.plan(true, false);
-        assert_eq!(retained_defaults(&p), 0);
-        assert!(altered_default(&p));
+        f.keyed();
+        f.refused("127.0.0.1:1");
         drop(f);
         // An unsupported carrier shape is advisory failure, never a proof.
         let extra = |expr| {
@@ -967,9 +1016,10 @@ fn retained2354_defaults_offline_unavailable_and_unprovable_keep_alteration() {
         f.rename("true", true);
         f.d.table(&extra("'blue'"));
         f.d.commit();
+        f.keyed();
         let p = f.plan(true, false);
         assert_eq!(retained_defaults(&p), 0);
-        assert!(altered_default(&p));
+        assert!(altered_default(&p) && resolved(&p), "{p:?}");
         succeeds(f.apply(false, false));
         assert_eq!(authored_default(&f), "'blue'");
     }
@@ -1230,32 +1280,10 @@ fn retained2354_statement_tails_never_execute_at_scratch() {
                 if transaction_tail { "COMMIT;" } else { "" }
             );
             f.rename(&tail, false);
-            let out = f.d.run_with_env(
-                &[
-                    "plan",
-                    "--db",
-                    f.own.connection(),
-                    "--resolve-with",
-                    "scratch",
-                    "--no-rehearse",
-                    "--out",
-                    f.path.to_str().unwrap(),
-                ],
-                &[("PBPS_RETAINED2354_SCRATCH", &f.scratch.connection)],
-            );
-            if code(&out) == 0 {
-                let p: pbps_model::SavedPlan =
-                    serde_json::from_str(&std::fs::read_to_string(&f.path).unwrap()).unwrap();
-                assert_eq!(retained(&p), 0, "a statement tail is never retention proof");
-                assert!(rebuilt(&p));
-            } else {
-                assert!(
-                    format!("{}{}", stdout(&out), stderr(&out)).contains("app.t"),
-                    "{}{}",
-                    stdout(&out),
-                    stderr(&out)
-                );
-            }
+            f.keyed();
+            // No proof of retention, so the resolver builds the declared CHECK,
+            // and it refuses the tail.
+            f.refused("app.t");
             for db in [f.own.connection(), f.scratch.database.connection()] {
                 assert_eq!(
                     scalar(
@@ -1347,7 +1375,7 @@ fn retained2354_literals_and_complete_comment_tails_keep_one_statement() {
             let identity = f.identity();
             let p = f.plan(true, false);
             assert_eq!(retained(&p), 1, "{after}: {:?}", p.changes);
-            assert!(!rebuilt(&p));
+            assert!(!rebuilt(&p) && !resolved(&p));
             succeeds(f.apply(false, false));
             assert_eq!(f.identity(), identity);
             assert_eq!(
@@ -1367,8 +1395,9 @@ fn retained2354_literals_and_complete_comment_tails_keep_one_statement() {
             false,
         );
         f.rename("m <> 'blue' -- tail", false);
+        f.keyed();
         let p = f.plan(true, false);
         assert_eq!(retained(&p), 0);
-        assert!(rebuilt(&p));
+        assert!(rebuilt(&p) && resolved(&p), "{p:?}");
     }
 }

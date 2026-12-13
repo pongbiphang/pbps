@@ -8139,3 +8139,227 @@ one in a write-path extra, of a name a declaration leaves unqualified.
 
 Pinned by `every_collation_scratch_reaches_is_required_of_the_target`
 (pbps-pg) and on 16 and 18 by `support/resolved_collation3515.rs`.
+
+<a id="dec-3206-1"></a>
+
+**DEC-3206.1. A surface the plan creates or rebuilds that binds routines is a
+question for a selected resolver: the plan is resolved, so the stray-routine
+refusal applies at planning (#3206).**
+
+**Context.** The assessment's questions were the surfaces the target holds and
+the plan keeps (DEC-1515.1), and a rebuilt one was an answer, not a question.
+A surface the plan brings, or builds again, was no question at all, so a plan
+whose only binding surfaces were such ones had none to send to a selected
+resolver. It was planned `ordinary`, although the new object binds against the
+target's routines when it is created.
+
+Measured on 16.15 and 18.6, alike on both, with a resolver selected and the
+target holding `app.f(integer)` beside the declared `app.f(numeric)`; each plan
+changes nothing but the one surface, and "before" is the base commit:
+
+| Plan | Before | After |
+|---|---|---|
+| add an expression index over `app.f(id)` | `ordinary`; applies, verifies clean, binds `app.f(integer)` | refused at plan with the externals message, naming `app.f(pg_catalog.int4)` |
+| add an exclusion with an expression key, or a predicate | the same | the same |
+| change a standing expression index (drop and add) | the same | the same |
+| add a CHECK, or a column default, or a view that calls it | the same | the same |
+| add the index beside another change that is a question | refused at plan | refused at plan |
+| any of them with no stray overload | `ordinary`, binds `app.f(numeric)` (measured for the index and the exclusion key) | `resolved`, applies and verifies clean, binds `app.f(numeric)` |
+| add the CHECK under `--staged`, without the stray overload | accepted | refused: the plan needs the resolver |
+| a plain index | `ordinary` | `ordinary` |
+
+**Decision.** The maintainer chose the general rule (2026-12-12), not an
+expression index alone:
+
+- With a resolver selected, any surface of the desired schema that the plan
+  creates (no base surface becomes it) or rebuilds (a kept surface the plan
+  recreates) joins the assessment's questions with `Answer::Rebuild`: the plan
+  builds it from its declaration, and what that declaration binds is read
+  against the target. A plan with such a question is resolved
+  (`Assessment::requires_resolution` holds for every answer but `Unaffected`).
+  One list, `Classified::added`, from the pass that finds the kept surfaces;
+  there is no rule per kind.
+- A surface is what `surfaces` lists: an index or an exclusion that holds an
+  expression key or a predicate the engine binds (DEC-3154.1), a CHECK, a
+  column default (a literal one too) or generated expression, and a module.
+  A plain index, an exclusion over columns, a column with no default and a
+  drop are no surface, so a plan made of those stays `ordinary`.
+- It does not depend on the plan moving a name, and no fact the engine
+  recorded describes an object that does not exist yet, so nothing narrows it.
+- The existing refusal does the rest: a resolved plan whose new or rebuilt
+  surface could bind a routine the externals file does not list is refused at
+  planning. `resolution::named` lists every surface asked, not only the kept
+  ones the engine must settle.
+- **`Managed::from_schema` lists no exclusion names.** It does not matter
+  here: an exclusion's captured bindings are found by its constraint name
+  through the index surface (`capture/ownership.rs`), not through `Managed`,
+  and the plans above are refused with it. The list only decides whether an
+  object an externals file creates holds a managed name. Measured on 16 and
+  18: an unmanaged index already holding the name an added index or exclusion
+  would take is refused first, as drift of the target, alike for an index, an
+  exclusion key and an exclusion predicate, so the missing names change no
+  outcome.
+- **DEC-2354's fallback follows the same rule** (maintainer, 2026-12-13). A
+  CHECK or DEFAULT whose retention across a label rename cannot be proved is
+  dropped and added, or altered, so it is a surface the plan builds again:
+  with a resolver selected the plan is resolved. It then needs a target
+  environment with a fingerprint key (a bare `--db` target is refused), a
+  scratch it can reach, and externals for the target routines the expression
+  calls. DEC-2354.1's and DEC-2354.4's "an unavailable resolver keeps the
+  ordinary plan" holds only offline or with no resolver selected. A proved
+  retention builds nothing and stays `ordinary`. Exempting the fallback was
+  the alternative: it binds against the target like any rebuild, so it would
+  have left the same leak.
+- **The message without a resolver is unchanged.** With none selected, an
+  arriving overload rebuilds neither an expression index nor an exclusion
+  (as #3206 measured it), and the refusal text still offers ADR-0013's
+  conservative rebuild. That is a separate decision.
+
+**Consequence.** A project with a resolver selected now runs it for a plan
+that only adds a CHECK, a default or a module, which it did not before, on
+PostgreSQL and SQL Server alike. That is the cost of the rule, and DEC-1515.1's
+coarse choice already accepts it: a wide question costs a run the project
+opted into by selecting one. Every gate on a resolver-backed plan now reaches
+these plans too:
+
+- `--staged` is refused for one, as for any plan that needs the resolver. No
+  index that was built concurrently loses that: an index with an expression
+  key or a filter is never built so (DEC-1169.2), and a plain one is no
+  surface.
+- A plan that also creates, drops or updates an extension is refused with the
+  remedy to plan the extension alone first (DEC-2447.6).
+- The report's `rebuilt` count includes the surfaces the plan creates.
+  `need: not_needed` now means the plan creates and recreates none.
+
+**Rejected.**
+- **Index surfaces alone.** The same defect was measured for a check, a
+  default and a view, and for a rebuilt index. A rule per kind would leave
+  three of them open and need a fourth entry for the next kind.
+- **Mark the plan resolved in the CLI when it creates a surface.** The
+  assessment is where a plan's questions are decided, and the CLI reads one
+  answer from it.
+
+**Pinned by** `a_surface_the_plan_creates_or_rebuilds_asks_the_resolver`
+(`pbps-diff`), and live on 16 and 18
+`a_surface_the_plan_creates_beside_a_target_only_routine_is_refused_at_plan`,
+`a_surface_the_plan_creates_with_no_stray_routine_is_resolved_and_applies`
+and `a_plan_that_creates_no_surface_that_binds_stays_ordinary`.
+
+<a id="dec-3206-2"></a>
+
+**DEC-3206.2. A rebuilt default's release and restoration are its whole edit.**
+
+Where the evidence says a default's bindings move, the resolver plan releases
+the old value and puts the new one back. A step the ordinary plan holds for
+that default which neither half states leaves the plan, for a column's default
+and a partition's own alike. A column's in-place edit was already split into
+those two steps; a partition's `SetPartitionDefault` was not, so it stayed
+ahead of the pair and the saved plan set the new value twice, the second time
+from a value the first had replaced. A plan resolved for any reason could hold
+that. DEC-3206.1 made every plan that edits a default one.
+
+An edit whose bindings stand gets no pair and stays one step.
+
+**Rejected.** Splitting every in-place partition edit, as a column's is. It
+also changes the plans no rebuild touches, and nothing orders their halves.
+
+**Pinned by** `an_edit_split_into_release_and_restore_leaves_the_plan` and
+`an_edit_the_resolved_order_does_not_split_stays_a_single_step`
+(`pbps-diff`), and live by
+`resolver_publishes_in_place_default_edits_without_dropping_their_function`.
+
+<a id="dec-3206-3"></a>
+
+**DEC-3206.3. The assessment asks the differ whether a module is restated
+(#3206).**
+
+**Context.** DEC-3206.1 counts every surface the plan creates or rebuilds.
+Whether a module's declaration changed was a second comparison, of kind and
+definition only. A view whose `schemabinding:`, `indexes:` or `clustered:`
+alone changed is restated by the differ and was `Unaffected` to the
+assessment, so a selected resolver did not run. The base of #3206 answers it
+the same way. Only SQL Server has these options.
+
+**Decision.** The assessment uses `module_delta`'s comparison
+(`module_delta_by`). There is no second one.
+
+**Pinned by** `a_module_restated_for_an_option_alone_asks_the_resolver`
+(`pbps-diff`), and on SQL Server by
+`rehearsal_mssql_resolves_a_schemabinding_only_edit_on_a_server_scratch`.
+
+<a id="dec-3206-4"></a>
+
+**DEC-3206.4. A partition's own default follows its parent's column through a
+rename (#3206).**
+
+**Context.** A partition declares no column, so no identity is recorded for its
+own default. A rename of the parent's column left the override unmatched.
+Measured on 16 with a resolver selected, on a rename that rewrites nothing:
+beside a routine only the target holds, planning was refused for a surface the
+plan does not create; beside a declared overload the call prefers, the override
+was not rebuilt and `apply` refused the changed binding after its last
+statement.
+
+**Decision.**
+
+- A partition's own default is identified by the partition and its parent
+  column's UID, as `diff_partition_columns` follows it. The one mapping of a
+  surface across a plan's renames (`forward`) applies this, so the assessment,
+  the coverage check, the rebuild pairing and the order's edges agree.
+- A removed override is therefore spelled as its removal is, after the renames,
+  as a column's own default is.
+- An attach or a detach moves a default between a column of its own and an
+  override. The two identities are not compared there.
+
+**Rejected.** Matching the override in the assessment alone. The resolved plan
+would still not rebuild it after a rename.
+
+**Pinned by** `a_partitions_own_default_follows_its_parents_renamed_column`,
+`an_override_dropped_with_its_column_leaves_the_one_renamed_onto_its_name` and
+`a_renamed_column_or_table_carries_what_binds_on_it` (`pbps-diff`), and live on
+16 and 18 by
+`a_renamed_parent_column_carries_a_partitions_default_in_an_ordinary_plan` and
+`a_renamed_parent_column_rebinds_a_partitions_default_to_an_arriving_overload`.
+
+<a id="dec-3206-5"></a>
+
+**DEC-3206.5. A computed column follows its table through a rename, and it is
+rebuilt only where the plan restates it (#3206).**
+
+**Context.** A computed column has no identity of its own, and its table no
+partition parent, so a table rename left its surface under the old name. The
+assessment read the closing surface as new and counted it rebuilt for a plan
+that only renames the table. A PostgreSQL generated column is a column with a
+UID and was not affected.
+
+Pairing the two surfaces sends a computed column to places that had assumed a
+UID or an in-place form, and it has neither:
+
+- Measured on SQL Server 17: across a plain table rename its bindings differ,
+  because the identity of each column it reads holds the table's name. Planning
+  then failed with `resolver rebuild has no declared identity or definition`.
+- A changed expression was not answered `Rebuild`, and where its bindings
+  moved, with or without a rename, planning failed the same way.
+
+**Decision.**
+
+- A column surface with no UID follows its table's UID and keeps its local
+  name, in the one mapping of a surface across renames (`forward`).
+- The resolver plan does not compare the bindings of a computed column across a
+  rename of its table. The engine holds it bound by object, and there is no
+  in-place form to rebuild it through.
+- One the plan adds again is `Answer::Rebuild`, and the resolver plan adds no
+  rebuild of its own to it.
+- A computed column of a table that is not renamed, whose bindings move while
+  the plan does not restate it, is still refused at planning, as before.
+
+**Rejected.** Rewriting the old table name inside each binding before comparing.
+The identities are each engine's own, and nothing here could act on a
+difference that remained.
+
+**Pinned by**
+`a_renamed_table_carries_its_computed_and_generated_columns`,
+`a_renamed_tables_trigger_is_created_again_and_counted` and
+`a_restated_computed_column_needs_no_rebuild_of_its_own` (`pbps-diff`), and on
+SQL Server by
+`rehearsal_mssql_carries_a_renamed_tables_computed_column_on_a_server_scratch`.
