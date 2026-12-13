@@ -4535,7 +4535,7 @@ mod generated_surface_coverage {
             let (_, refused) = plan(&["1"]);
             let said = refused.iter().map(ToString::to_string).collect::<String>();
             assert!(
-                said.contains(&format!("changes the default of column {column}")),
+                said.contains(&format!("changes column {column} (")),
                 "{holder} {column}: {said}"
             );
             // Negative: the same rebinding with no row deleted.

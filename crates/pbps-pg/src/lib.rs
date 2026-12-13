@@ -5848,7 +5848,7 @@ mod tests {
             matches!(
                 errors.as_slice(),
                 [pbps_diff::DiffError::DeleteBesideReferenceChange { what, .. }]
-                    if what == &["adds foreign key r_t on app.r"]
+                    if what.iter().any(|w| w.starts_with("adds foreign key r_t on app.r ("))
             ),
             "{errors:?}"
         );

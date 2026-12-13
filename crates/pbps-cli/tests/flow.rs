@@ -9337,8 +9337,8 @@ fn an_offline_plan_refuses_a_delete_beside_a_change_to_what_references_it() {
     let said = format!("{}{}", stdout(&o), stderr(&o));
     assert_ne!(code(&o), 0, "{said}");
     for words in [
-        "deletes rows of dbo.parent and also changes what references it",
-        "retypes column dbo.t.parent_code",
+        "deletes rows of dbo.parent and also changes the schema of what references it",
+        "changes column dbo.t.parent_code",
     ] {
         assert!(said.contains(words), "{words}: {said}");
     }
@@ -16073,10 +16073,10 @@ fn a_declared_child_row_survives_a_parent_delete_with_and_without_a_retype() {
             let out = format!("{}{}", stdout(&o), stderr(&o));
             assert_ne!(code(&o), 0, "cell {cell}: there is no such plan: {out}");
             for words in [
-                "deletes rows of dbo.parent and also changes what references it",
-                "retypes column dbo.child.parent_code",
-                "apply the key or column change in a plan of its own first, then delete the rows \
-                 in a second plan",
+                "deletes rows of dbo.parent and also changes the schema of what references it",
+                "changes column dbo.child.parent_code",
+                "apply those changes in a plan of their own first, then delete the rows in a \
+                 second plan",
             ] {
                 assert!(out.contains(words), "cell {cell}: {words}: {out}");
             }

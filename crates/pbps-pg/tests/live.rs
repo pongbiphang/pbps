@@ -23111,8 +23111,8 @@ async fn a_delete_beside_a_partition_that_holds_a_key_into_its_table_is_refused(
         .default = Some("'open'::text".into());
 
     for (changed, intents, what) in [
-        (&dropped, &drop_intent[..], "drops partition"),
-        (&defaulted, &[][..], "changes the default"),
+        (&dropped, &drop_intent[..], "drops "),
+        (&defaulted, &[][..], "changes column "),
     ] {
         let changed_ids = mint_ids(changed, &ids, intents);
         let diffed = |declared: &Schema| {

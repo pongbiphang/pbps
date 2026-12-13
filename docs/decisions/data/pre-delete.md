@@ -1054,23 +1054,37 @@ the plan adds and drops, columns it adds, retypes and recollates, and the
 parent rows that survive. Each rule was found one review at a time, and a third
 engine would have had to repeat all of them.
 
-`plan` now refuses the combination, once, in `pbps-diff`, for every engine:
+`plan` now refuses the combination, once, in `pbps-diff`, for every engine,
+by what a step acts on. For each table T a plan deletes rows of, the
+**reference family** of T is:
 
-- a foreign key into the table added, dropped or restated;
-- a referencing column renamed, retyped, recollated, recomputed, or filled as
-  it is added;
-- a change to a default source of a referencing column (its own default or
-  numbering, a partition's override, its domain's default, which includes that
-  of a domain its domain is built on), in either direction, whether or not the
-  column's effective default changes. The rule does not compute which default
-  applies, so it needs no model of the engine's precedence;
-- a partition brought into or taken out of a tree, by attaching or detaching
-  it or by creating or dropping it, where it or a table above it holds such a
-  key. A sibling's own key is not its key.
+- every table that holds a foreign key into T, in the base or the declared
+  schema, which is T itself only where T references a deleted table;
+- every table of those tables' partition trees, on either side: up to the root
+  and every partition under it, the DEFAULT one among them;
+- the types the columns of those tables use, and the domains they are built on,
+  on either side.
 
-Columns and tables are followed by identity, so a rename hides nothing. The
-remedy is two plans: apply the key or column change first, then delete the
-rows.
+The plan is refused when it holds any step other than a row change whose subject
+is in some deleted table's family: a step on a family table, a step on a family
+type, or a foreign key into T added or dropped, whatever table holds it. A step
+on no table or type (a module, an extension, a role) does not count; what it
+makes a plan do to a family table is a step of the final plan and counts there.
+
+A name stands for the object on both sides: each family table and type is held
+under its base name and its declared one, so a rename hides nothing.
+
+The rule replaced a list of the ways a step can change which rows reference the
+deleted ones (keys, referencing columns, default sources, partition moves).
+Each review found another: the DEFAULT partition's rows moving when a sibling is
+created was the last. A list of mechanisms is the simulation #3439 removes.
+
+**It refuses more than it must, on purpose.** Refused, though the delete would
+have reached the same rows: an index added on a child table, a column of a child
+that no key holds, a comment on it, a sibling partition under another
+partition's key, a type only an unrelated column of a child uses, and a table
+that takes a family table's old name in the same plan. The remedy is always two
+plans: apply the schema changes first, then delete the rows.
 
 The refusal is asked once, of the final plan, whatever pass added a step. The
 differ's list is not that plan: a default whose text is unchanged is still

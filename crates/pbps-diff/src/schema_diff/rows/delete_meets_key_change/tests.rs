@@ -2,8 +2,8 @@ use super::*;
 use crate::identity::Context;
 use pbps_dialect::MinimalDialect;
 use pbps_model::{
-    Collation, Column, DataMode, ForeignKey, Intent, PartitionBound, PartitionBy, PartitionOf,
-    PrimaryKey, Row, RowKey, Table, TableData, UidKind,
+    Collation, Column, CommentTarget, DataMode, ForeignKey, Index, Intent, PartitionBound,
+    PartitionBy, PartitionOf, PrimaryKey, Row, RowKey, Table, TableData, TypeRef, UidKind, Value,
 };
 
 fn table_name(name: &str) -> TableName {
@@ -142,7 +142,7 @@ fn refused(base: &Schema, declared: &Schema, intents: &[Intent], deleted: &str) 
     assert_eq!(table, &table_name(deleted));
     let said = error.to_string();
     assert!(
-        said.contains("in a plan of its own first") && said.contains("DEC-3439.1"),
+        said.contains("in a plan of their own first") && said.contains("DEC-3439.1"),
         "{said}"
     );
     said
@@ -154,6 +154,34 @@ fn refused_only_beside_the_delete(base: &Schema, changed: Schema, named: &str) {
     let said = refused(base, &without_closed(changed.clone()), &[], "dbo.status");
     assert!(said.contains(named), "{named}: {said}");
     planned(base, &changed, &[]).unwrap_or_else(|e| panic!("{named} alone: {e:?}"));
+}
+
+fn ids_of(schema: &Schema) -> pbps_model::IdsFile {
+    let ctx = Context {
+        operator: "test".into(),
+        today: "2026-12-13".into(),
+    };
+    crate::resolve(schema, &Default::default(), &[], &ctx)
+        .unwrap()
+        .ids
+}
+
+/// What the refusal says of `change`, put after the steps of the delete's own
+/// plan.
+fn added(base: &Schema, declared: &Schema, change: Change) -> Vec<String> {
+    let ids = ids_of(base);
+    let side = |schema| Side { schema, ids: &ids };
+    let mut plan = planned(base, declared, &[]).unwrap().changes.clone();
+    plan.push(PlannedChange::new(change));
+    refuse_deletes_beside_reference_changes(side(base), side(declared), &plan)
+        .into_iter()
+        .flat_map(|error| {
+            let DiffError::DeleteBesideReferenceChange { what, .. } = error else {
+                panic!("{error:?}");
+            };
+            what
+        })
+        .collect()
 }
 
 #[test]
@@ -168,14 +196,59 @@ fn a_delete_with_no_other_change_is_planned() {
     );
 }
 
+/// Row changes are not the schema's: inserting and updating in the referencing
+/// table is what moves its rows off the deleted one.
+#[test]
+fn rows_of_a_referencing_table_change_beside_the_delete() {
+    let child = |rows: &[(&str, &str)]| {
+        let mut s = world();
+        let ticket = at(&mut s, "dbo.ticket");
+        ticket.primary_key = lookup(&[]).primary_key;
+        ticket.primary_key.as_mut().unwrap().columns = vec!["id".into()];
+        ticket.data = Some(TableData {
+            mode: DataMode::Exact,
+            rows: rows
+                .iter()
+                .map(|(id, status)| {
+                    let row =
+                        Row([(ColumnName::from("status"), Value::Text((*status).into()))].into());
+                    (RowKey::from(*id), row)
+                })
+                .collect(),
+        });
+        s
+    };
+    let plan = planned(
+        &child(&[("1", "closed")]),
+        &without_closed(child(&[("1", "open"), ("2", "open")])),
+        &[],
+    )
+    .unwrap();
+    let rows = plan
+        .changes
+        .iter()
+        .filter(|p| matches!(p.change, Change::Row(_)))
+        .count();
+    assert_eq!(rows, 3, "{:?}", plan.changes);
+}
+
 #[test]
 fn a_key_added_dropped_or_restated_into_the_table_is_refused_beside_its_delete() {
     let mut without = world();
     at(&mut without, "dbo.ticket").foreign_keys.clear();
     // Added: the base holds no key into the table.
-    refused_only_beside_the_delete(&without, world(), "adds foreign key fk_status");
+    refused_only_beside_the_delete(
+        &without,
+        world(),
+        "adds foreign key fk_status on dbo.ticket (it is foreign key fk_status into dbo.status)",
+    );
     // Dropped.
-    refused_only_beside_the_delete(&world(), without, "drops foreign key fk_status");
+    refused_only_beside_the_delete(
+        &world(),
+        without,
+        "drops foreign key fk_status on dbo.ticket (dbo.ticket holds foreign key fk_status into \
+         dbo.status)",
+    );
     // Restated, which is a drop and an add.
     let mut cascading = world();
     at(&mut cascading, "dbo.ticket")
@@ -188,16 +261,16 @@ fn a_key_added_dropped_or_restated_into_the_table_is_refused_beside_its_delete()
 
 #[test]
 fn a_change_to_a_referencing_column_is_refused_beside_the_delete() {
+    let what = "changes column dbo.ticket.status";
     let mut retyped = world();
     col(&mut retyped, "dbo.ticket", "status").ty = "varchar(40)".parse().unwrap();
-    refused_only_beside_the_delete(&world(), retyped, "retypes column dbo.ticket.status");
+    refused_only_beside_the_delete(&world(), retyped, what);
 
     let mut recollated = world();
     col(&mut recollated, "dbo.ticket", "status").collation = Some(Collation::new("other"));
-    refused_only_beside_the_delete(&world(), recollated, "retypes column dbo.ticket.status");
+    refused_only_beside_the_delete(&world(), recollated, what);
 
     // A default set, changed or removed.
-    let what = "changes the default of column dbo.ticket.status";
     let defaulted = |value: &str| {
         let mut s = world();
         col(&mut s, "dbo.ticket", "status").value_source = ValueSource::Default(value.into());
@@ -208,48 +281,126 @@ fn a_change_to_a_referencing_column_is_refused_beside_the_delete() {
     refused_only_beside_the_delete(&defaulted("'open'"), world(), what);
 }
 
+/// The rule asks what a step acts on, not what it does, so it refuses steps that
+/// move no reference.
+#[test]
+fn a_change_that_moves_no_reference_is_refused_beside_the_delete_too() {
+    let mut indexed = world();
+    at(&mut indexed, "dbo.ticket").indexes.insert(
+        "ix_note".into(),
+        Index {
+            columns: vec![pbps_model::IndexColumn::column("note")],
+            unique: false,
+            include: Vec::new(),
+            filter: None,
+            method: Default::default(),
+            storage_parameters: Default::default(),
+            filegroup: None,
+        },
+    );
+    refused_only_beside_the_delete(&world(), indexed, "changes an index of dbo.ticket");
+
+    // A column no key holds.
+    let mut noted = world();
+    col(&mut noted, "dbo.ticket", "note").ty = "bigint".parse().unwrap();
+    refused_only_beside_the_delete(&world(), noted, "changes column dbo.ticket.note");
+
+    let mut grown = world();
+    at(&mut grown, "dbo.ticket")
+        .columns
+        .insert("more".into(), column("int"));
+    refused_only_beside_the_delete(&world(), grown, "changes column dbo.ticket.more");
+}
+
+#[test]
+fn a_change_outside_every_family_is_planned_beside_the_delete() {
+    let mut unrelated = world();
+    col(&mut unrelated, "dbo.other", "kind").ty = "varchar(40)".parse().unwrap();
+    at(&mut unrelated, "dbo.other").foreign_keys.clear();
+    planned(&world(), &without_closed(unrelated), &[]).unwrap();
+
+    // The deleted table itself references no deleted table.
+    let mut grown = world();
+    at(&mut grown, "dbo.status")
+        .columns
+        .insert("label".into(), column("int"));
+    planned(&world(), &without_closed(grown), &[]).unwrap();
+}
+
+/// A table that references itself holds a key into a deleted table: its own.
+#[test]
+fn a_self_referencing_table_is_of_its_own_family() {
+    let mut base = world();
+    let status = at(&mut base, "dbo.status");
+    status
+        .columns
+        .insert("parent".into(), column("varchar(20)"));
+    status
+        .foreign_keys
+        .insert("fk_parent".into(), key("parent", "dbo.status"));
+    let mut grown = base.clone();
+    at(&mut grown, "dbo.status")
+        .columns
+        .insert("label".into(), column("int"));
+    refused_only_beside_the_delete(&base, grown, "changes column dbo.status.label");
+}
+
 /// The stand-in dialect plans no numbering change, so the step is put on a
 /// plan it did produce.
 #[test]
 fn a_numbering_source_taken_from_a_referencing_column_is_refused_beside_the_delete() {
     let base = world();
     let declared = without_closed(world());
-    let plan = planned(&base, &declared, &[]).unwrap();
-    let ctx = Context {
-        operator: "test".into(),
-        today: "2026-12-13".into(),
-    };
-    let ids = crate::resolve(&base, &Default::default(), &[], &ctx)
-        .unwrap()
-        .ids;
-    let side = |schema| Side { schema, ids: &ids };
+    let ids = ids_of(&base);
     let ask = |table: &str, column: &str| {
         let column = table_name(table).column(ColumnName::from(column));
-        let mut changed = plan.changes.clone();
-        changed.push(PlannedChange::new(Change::Column(
-            ColumnChange::AlterColumnNumbering {
+        added(
+            &base,
+            &declared,
+            Change::Column(ColumnChange::AlterColumnNumbering {
                 uid: ids.index().column_uid(&column).unwrap().clone(),
                 column,
                 ty: "varchar(20)".parse().unwrap(),
                 from: ValueSource::Sequence(pbps_model::OwnedSequence::serial()),
                 to: ValueSource::None,
-            },
-        )));
-        refuse_deletes_beside_reference_changes(side(&base), side(&declared), &changed)
+            }),
+        )
     };
-    let said = ask("dbo.ticket", "status");
-    assert!(
-        matches!(
-            said.as_slice(),
-            [DiffError::DeleteBesideReferenceChange { what, .. }]
-                if what == &["changes the default of column dbo.ticket.status"]
-        ),
-        "{said:?}"
+    assert_eq!(
+        ask("dbo.ticket", "status"),
+        [
+            "changes column dbo.ticket.status (dbo.ticket holds foreign key fk_status into \
+          dbo.status)"
+        ]
     );
-    assert_eq!(ask("dbo.ticket", "note"), []);
+    assert!(ask("dbo.other", "kind").is_empty());
 }
 
-/// A renamed column is the same column, followed by its identity.
+/// A later pass puts steps on a plan the differ passed; a key it adds into a
+/// table the plan deletes from is judged by the table it names, whoever takes it.
+#[test]
+fn a_key_a_later_pass_adds_is_refused_beside_the_delete() {
+    let base = world();
+    let declared = without_closed(world());
+    let ask = |table: &str, name: &str, into: &str, column: &str| {
+        added(
+            &base,
+            &declared,
+            Change::Constraint(ConstraintChange::AddForeignKey {
+                table: table_name(table),
+                name: name.into(),
+                constraint: Box::new(key(column, into)),
+            }),
+        )
+    };
+    assert_eq!(
+        ask("dbo.other", "fk_late", "dbo.status", "kind"),
+        ["adds foreign key fk_late on dbo.other (it is foreign key fk_late into dbo.status)"]
+    );
+    assert!(ask("dbo.other", "fk_kind", "dbo.kind", "kind").is_empty());
+}
+
+/// A renamed column or table is the same one, followed by its identity.
 #[test]
 fn a_renamed_referencing_column_is_refused_beside_the_delete() {
     let mut renamed = world();
@@ -280,66 +431,55 @@ fn a_renamed_referencing_column_is_refused_beside_the_delete() {
         &intents,
         "dbo.status",
     );
-    assert!(
-        said.contains("renames column dbo.ticket.status to state"),
-        "{said}"
-    );
+    assert!(said.contains("changes column dbo.ticket.status"), "{said}");
     planned(&world(), &renamed, &intents).unwrap();
 }
 
-/// The deleted table and the referencing table under new names: the key is
-/// still one into the table the rows leave.
+/// The referencing table under a new name is still the one holding the key,
+/// and the deleted table under a new name is still the one it points into.
 #[test]
 fn renamed_tables_are_followed_by_identity() {
-    let mut renamed = world();
-    let status = renamed.tables.remove(&table_name("dbo.status")).unwrap();
-    renamed.tables.insert(table_name("dbo.state"), status);
-    let mut ticket = renamed.tables.remove(&table_name("dbo.ticket")).unwrap();
-    ticket.foreign_keys.clear();
-    renamed.tables.insert(table_name("dbo.issue"), ticket);
-    let mut deleted = renamed.clone();
+    let renamed = |from: &str, to: &str, mut s: Schema| {
+        let table = s.tables.remove(&table_name(from)).unwrap();
+        s.tables.insert(table_name(to), table);
+        let intent = Intent::RenameTable {
+            from: table_name(from),
+            to: table_name(to),
+        };
+        (s, intent)
+    };
+    let (child, intent) = renamed("dbo.ticket", "dbo.issue", world());
+    let said = refused(
+        &world(),
+        &without_closed(child.clone()),
+        std::slice::from_ref(&intent),
+        "dbo.status",
+    );
+    assert!(
+        said.contains(
+            "renames dbo.ticket to dbo.issue (dbo.ticket holds foreign key fk_status into \
+             dbo.status)"
+        ),
+        "{said}"
+    );
+    planned(&world(), &child, std::slice::from_ref(&intent)).unwrap();
+
+    // The deleted table renamed: its holder's key names the new name, and the
+    // key the plan drops named the old one.
+    let (mut parent, intent) = renamed("dbo.status", "dbo.state", world());
+    at(&mut parent, "dbo.ticket").foreign_keys.clear();
+    let mut deleted = parent.clone();
     at(&mut deleted, "dbo.state")
         .data
         .as_mut()
         .unwrap()
         .rows
         .remove(&RowKey::from("closed"));
-    let intents = [
-        Intent::RenameTable {
-            from: table_name("dbo.status"),
-            to: table_name("dbo.state"),
-        },
-        Intent::RenameTable {
-            from: table_name("dbo.ticket"),
-            to: table_name("dbo.issue"),
-        },
-    ];
-    let said = refused(&world(), &deleted, &intents, "dbo.state");
+    let said = refused(&world(), &deleted, &[intent], "dbo.state");
     assert!(
-        said.contains("drops foreign key fk_status on dbo.issue"),
+        said.contains("drops foreign key fk_status on dbo.ticket"),
         "{said}"
     );
-    // The renames alone leave the references as they were.
-    let mut kept = deleted;
-    at(&mut kept, "dbo.issue")
-        .foreign_keys
-        .insert("fk_status".into(), key("status", "dbo.state"));
-    planned(&world(), &kept, &intents).unwrap();
-}
-
-#[test]
-fn changes_that_reach_no_row_of_the_table_are_planned_beside_its_delete() {
-    let mut unrelated = world();
-    col(&mut unrelated, "dbo.ticket", "note").ty = "bigint".parse().unwrap();
-    col(&mut unrelated, "dbo.other", "kind").ty = "varchar(40)".parse().unwrap();
-    at(&mut unrelated, "dbo.other").foreign_keys.clear();
-    planned(&world(), &without_closed(unrelated), &[]).unwrap();
-
-    // A default of a column no key into the table holds, set or removed.
-    let mut noted = world();
-    col(&mut noted, "dbo.ticket", "note").value_source = ValueSource::Default("1".into());
-    planned(&world(), &without_closed(noted.clone()), &[]).unwrap();
-    planned(&noted, &without_closed(world()), &[]).unwrap();
 }
 
 /// `dbo.event`, partitioned by `ts`, holds a key into `into`; `dbo.event_1` is
@@ -399,47 +539,6 @@ fn an_attach_or_detach_of_a_referencing_table_is_refused_beside_the_delete() {
         )
         .unwrap_or_else(|e| panic!("{what} elsewhere: {e:?}"));
     }
-}
-
-/// A later pass puts steps on a plan the differ passed; a key it adds into a
-/// table the plan deletes from is judged as the differ's own.
-#[test]
-fn a_key_a_later_pass_adds_is_refused_beside_the_delete() {
-    let base = world();
-    let declared = without_closed(world());
-    let plan = planned(&base, &declared, &[]).unwrap();
-    let ctx = Context {
-        operator: "test".into(),
-        today: "2026-12-13".into(),
-    };
-    let ids = crate::resolve(&base, &Default::default(), &[], &ctx)
-        .unwrap()
-        .ids;
-    let side = |schema| Side { schema, ids: &ids };
-    let back = |table: &str, name: &str, into: &str, column: &str| {
-        [PlannedChange::new(Change::Constraint(
-            ConstraintChange::AddForeignKey {
-                table: table_name(table),
-                name: name.into(),
-                constraint: Box::new(key(column, into)),
-            },
-        ))]
-    };
-    let ask = |added: &[PlannedChange]| {
-        let mut finished = plan.changes.clone();
-        finished.extend_from_slice(added);
-        refuse_deletes_beside_reference_changes(side(&base), side(&declared), &finished)
-    };
-    let said = ask(&back("dbo.ticket", "fk_status", "dbo.status", "status"));
-    assert!(
-        matches!(
-            said.as_slice(),
-            [DiffError::DeleteBesideReferenceChange { what, .. }]
-                if what == &["adds foreign key fk_status on dbo.ticket"]
-        ),
-        "{said:?}"
-    );
-    assert_eq!(ask(&back("dbo.other", "fk_kind", "dbo.kind", "kind")), []);
 }
 
 fn range(from: &str, to: &str) -> PartitionBound {
@@ -520,119 +619,99 @@ fn dropping(name: &str) -> [Intent; 1] {
 /// The inherited key leaves with the partition, and no step names it.
 #[test]
 fn a_dropped_partition_of_a_referencing_table_is_refused_beside_the_delete() {
-    let base = with_key(tree(), "dbo.event", "dbo.status");
-    let dropped = without(base.clone(), "dbo.event_2");
     let intents = dropping("dbo.event_2");
-    let said = refused(
-        &base,
-        &without_closed(dropped.clone()),
-        &intents,
-        "dbo.status",
-    );
-    assert!(
-        said.contains("drops partition dbo.event_2 of dbo.event"),
-        "{said}"
-    );
-    planned(&base, &dropped, &intents).unwrap();
+    // The parent's key, and a sibling's own: one tree either way.
+    for holder in ["dbo.event", "dbo.event_1"] {
+        let base = with_key(tree(), holder, "dbo.status");
+        let dropped = without(base.clone(), "dbo.event_2");
+        let said = refused(
+            &base,
+            &without_closed(dropped.clone()),
+            &intents,
+            "dbo.status",
+        );
+        assert!(
+            said.contains(&format!(
+                "drops dbo.event_2 (dbo.event_2 is in the partition tree of {holder}, which \
+                 holds foreign key fk_{holder} into dbo.status)"
+            )),
+            "{said}"
+        );
+        planned(&base, &dropped, &intents).unwrap();
+    }
 
     let elsewhere = with_key(tree(), "dbo.event", "dbo.kind");
     let dropped = without(elsewhere.clone(), "dbo.event_2");
     planned(&elsewhere, &without_closed(dropped), &intents).unwrap();
-
-    // A sibling's own key is not this partition's.
-    let sibling = with_key(tree(), "dbo.event_1", "dbo.status");
-    let dropped = without(sibling.clone(), "dbo.event_2");
-    planned(&sibling, &without_closed(dropped), &intents).unwrap();
 }
 
-/// A partition created under a parent holding a key takes a copy of it, and a
-/// range made beside a standing DEFAULT is attached to take one.
+/// A new partition of a tree holding a key, wherever in it the key is: under
+/// the parent it takes a copy, and beside a DEFAULT it takes rows from it.
 #[test]
-fn a_created_partition_of_a_referencing_table_is_refused_beside_the_delete() {
-    for bound in [range("20", "30"), PartitionBound::Default] {
-        for beside_default in [false, true] {
-            if beside_default && bound == PartitionBound::Default {
-                continue;
-            }
-            let mut base = tree();
-            if beside_default {
-                base.tables.insert(
-                    table_name("dbo.event_rest"),
-                    partition_under("dbo.event", PartitionBound::Default),
-                );
-            }
-            let mut created = base.clone();
-            created.tables.insert(
-                table_name("dbo.event_3"),
-                partition_under("dbo.event", bound.clone()),
-            );
-            let keyed = |s: &Schema, into| with_key(s.clone(), "dbo.event", into);
-            let said = refused(
-                &keyed(&base, "dbo.status"),
-                &without_closed(keyed(&created, "dbo.status")),
-                &[],
-                "dbo.status",
-            );
-            assert!(
-                said.contains("creates partition dbo.event_3 of dbo.event"),
-                "{said}"
-            );
-            planned(
-                &keyed(&base, "dbo.status"),
-                &keyed(&created, "dbo.status"),
-                &[],
-            )
-            .unwrap();
-            planned(
-                &keyed(&base, "dbo.kind"),
-                &without_closed(keyed(&created, "dbo.kind")),
-                &[],
-            )
-            .unwrap();
-        }
+fn a_created_partition_of_a_referencing_tree_is_refused_beside_the_delete() {
+    let rest = || {
+        let mut s = tree();
+        s.tables.insert(
+            table_name("dbo.event_rest"),
+            partition_under("dbo.event", PartitionBound::Default),
+        );
+        s
+    };
+    for (base, holder, bound) in [
+        (tree(), "dbo.event", range("20", "30")),
+        (tree(), "dbo.event", PartitionBound::Default),
+        (rest(), "dbo.event", range("20", "30")),
+        // The DEFAULT partition alone holds the key.
+        (rest(), "dbo.event_rest", range("20", "30")),
+    ] {
+        let mut created = base.clone();
+        created.tables.insert(
+            table_name("dbo.event_3"),
+            partition_under("dbo.event", bound),
+        );
+        let keyed = |s: &Schema, into| with_key(s.clone(), holder, into);
+        let said = refused(
+            &keyed(&base, "dbo.status"),
+            &without_closed(keyed(&created, "dbo.status")),
+            &[],
+            "dbo.status",
+        );
+        assert!(said.contains("creates dbo.event_3 ("), "{said}");
+        planned(
+            &keyed(&base, "dbo.status"),
+            &keyed(&created, "dbo.status"),
+            &[],
+        )
+        .unwrap();
+        planned(
+            &keyed(&base, "dbo.kind"),
+            &without_closed(keyed(&created, "dbo.kind")),
+            &[],
+        )
+        .unwrap();
     }
 }
 
-/// A partition's override is a source of its column's default.
+/// One partition's override of a default, in a tree holding a key.
 #[test]
-fn a_partitions_default_on_a_referencing_column_is_refused_beside_the_delete() {
-    let what = "changes the default of column dbo.event_1.status";
-    for holder in ["dbo.event_1", "dbo.event"] {
+fn a_partitions_default_in_a_referencing_tree_is_refused_beside_the_delete() {
+    let what = "changes column dbo.event_1.status";
+    for holder in ["dbo.event_1", "dbo.event", "dbo.event_2"] {
         let base = with_key(tree(), holder, "dbo.status");
         let defaulted = own_default(base.clone(), "dbo.event_1", "'open'");
         let said = refused(&base, &without_closed(defaulted.clone()), &[], "dbo.status");
         assert!(said.contains(what), "{holder}: {said}");
         planned(&base, &defaulted, &[]).unwrap();
-        // Taken away, with no default above it either.
         let said = refused(&defaulted, &without_closed(base.clone()), &[], "dbo.status");
         assert!(said.contains(what), "{holder}: {said}");
         planned(&defaulted, &base, &[]).unwrap();
     }
-    // The override removed puts the parent's default back.
-    let mut inheriting = with_key(tree(), "dbo.event_1", "dbo.status");
-    col(&mut inheriting, "dbo.event", "status").value_source =
-        ValueSource::Default("'open'".into());
-    let overriding = own_default(inheriting.clone(), "dbo.event_1", "'closed'");
-    let said = refused(
-        &overriding,
-        &without_closed(inheriting.clone()),
-        &[],
-        "dbo.status",
-    );
-    assert!(said.contains(what), "{said}");
-
-    // A sibling's key, or a key elsewhere, is not reached.
-    for base in [
-        with_key(tree(), "dbo.event_2", "dbo.status"),
-        with_key(tree(), "dbo.event_1", "dbo.kind"),
-    ] {
-        let defaulted = own_default(base.clone(), "dbo.event_1", "'open'");
-        planned(&base, &without_closed(defaulted), &[]).unwrap();
-    }
+    let base = with_key(tree(), "dbo.event_1", "dbo.kind");
+    let defaulted = own_default(base.clone(), "dbo.event_1", "'open'");
+    planned(&base, &without_closed(defaulted), &[]).unwrap();
 }
 
-/// A partition under a partition: its keys, columns and moves are those of
-/// every table above it.
+/// A partition under a partition: the tree is the whole one, from its root.
 #[test]
 fn a_tree_of_more_than_two_levels_is_followed_to_its_top() {
     let mut deep = tree();
@@ -646,7 +725,7 @@ fn a_tree_of_more_than_two_levels_is_followed_to_its_top() {
     let base = with_key(deep.clone(), "dbo.event_1a", "dbo.status");
     let mut retyped = base.clone();
     col(&mut retyped, "dbo.event", "status").ty = "varchar(40)".parse().unwrap();
-    refused_only_beside_the_delete(&base, retyped, "retypes column dbo.event.status");
+    refused_only_beside_the_delete(&base, retyped, "changes column dbo.event.status");
 
     // A key on the top table is copied to a partition two levels down.
     let base = with_key(deep, "dbo.event", "dbo.status");
@@ -655,11 +734,7 @@ fn a_tree_of_more_than_two_levels_is_followed_to_its_top() {
         table_name("dbo.event_1b"),
         partition_under("dbo.event_1", range("5", "10")),
     );
-    refused_only_beside_the_delete(
-        &base,
-        grown,
-        "creates partition dbo.event_1b of dbo.event_1",
-    );
+    refused_only_beside_the_delete(&base, grown, "creates dbo.event_1b (");
 }
 
 fn domain(base: &str, default: Option<&str>) -> pbps_model::ManagedType {
@@ -689,44 +764,35 @@ const DEFAULTS: [(Option<&str>, Option<&str>); 3] = [
 
 #[test]
 fn a_domains_default_on_a_referencing_column_is_refused_beside_the_delete() {
-    let what = "changes the default of column dbo.ticket.status";
+    let what = "changes type dbo.code (dbo.code is a type used by column dbo.ticket.status)";
     for (from, to) in DEFAULTS {
         refused_only_beside_the_delete(
             &of_code(world(), from, "dbo.ticket", "status"),
             of_code(world(), to, "dbo.ticket", "status"),
             what,
         );
-        // Refused too where the column's own default is the one that applies.
-        let overridden = |default| {
-            let mut s = of_code(world(), default, "dbo.ticket", "status");
-            col(&mut s, "dbo.ticket", "status").value_source =
-                ValueSource::Default("'closed'".into());
-            s
-        };
-        refused_only_beside_the_delete(&overridden(from), overridden(to), what);
     }
 }
 
 #[test]
-fn a_domains_default_under_a_partitions_override_is_refused_beside_the_delete() {
+fn a_domains_default_in_a_referencing_tree_is_refused_beside_the_delete() {
     for holder in ["dbo.event_1", "dbo.event"] {
-        let overridden = |default| {
+        let typed = |default| {
             let keyed = with_key(tree(), holder, "dbo.status");
-            let typed = of_code(keyed, default, "dbo.event", "status");
-            own_default(typed, "dbo.event_1", "'closed'")
+            of_code(keyed, default, "dbo.event", "status")
         };
         refused_only_beside_the_delete(
-            &overridden(None),
-            overridden(Some("'open'")),
-            "changes the default of column dbo.event.status",
+            &typed(None),
+            typed(Some("'open'")),
+            "changes type dbo.code (dbo.code is a type used by column dbo.event.status)",
         );
     }
 }
 
-/// The default of a domain that the column's domain is built on is a source
-/// too, whichever of the two an engine reads.
+/// The domain that a column's domain is built on is a type the column uses, and
+/// so is the element of an array column.
 #[test]
-fn a_default_under_a_domain_of_a_domain_is_refused_beside_the_delete() {
+fn a_type_under_a_referencing_tables_column_is_refused_beside_the_delete() {
     let built = |default| {
         let mut s = world();
         s.types
@@ -739,125 +805,80 @@ fn a_default_under_a_domain_of_a_domain_is_refused_beside_the_delete() {
     refused_only_beside_the_delete(
         &built(None),
         built(Some("'open'")),
-        "changes the default of column dbo.ticket.status",
+        "changes type dbo.code (",
     );
-}
 
-#[test]
-fn a_domains_default_that_no_referencing_column_uses_is_planned_beside_the_delete() {
-    // A column no key holds, and a column of a key into another table.
-    for (table, column) in [("dbo.ticket", "note"), ("dbo.other", "kind")] {
-        for (from, to) in DEFAULTS {
-            planned(
-                &of_code(world(), from, table, column),
-                &without_closed(of_code(world(), to, table, column)),
-                &[],
-            )
-            .unwrap_or_else(|e| panic!("{table}.{column} {from:?} to {to:?}: {e:?}"));
-        }
+    // A column no key holds, and an array.
+    for ty in ["dbo.code", "dbo.code[]"] {
+        let noted = |default| {
+            let mut s = of_code(world(), default, "dbo.other", "kind");
+            col(&mut s, "dbo.ticket", "note").ty = ty.parse().unwrap();
+            s
+        };
+        refused_only_beside_the_delete(
+            &noted(None),
+            noted(Some("'open'")),
+            "changes type dbo.code (dbo.code is a type used by column dbo.ticket.note)",
+        );
     }
-    // An array takes no default from its element's domain.
-    let listed = |default| {
-        let mut s = of_code(world(), default, "dbo.ticket", "note");
-        col(&mut s, "dbo.ticket", "status").ty = "dbo.code[]".parse().unwrap();
-        s
-    };
-    planned(&listed(None), &without_closed(listed(Some("'open'"))), &[]).unwrap();
 }
 
-/// Several domains change at once: each referencing column is named once,
-/// by the domains on its own type's chain.
 #[test]
-fn only_the_referencing_columns_of_the_changed_domains_are_named() {
-    let typed = |code, other| {
-        let mut s = of_code(world(), code, "dbo.ticket", "status");
-        s.types
-            .insert("dbo.note".parse().unwrap(), domain("int", other));
-        col(&mut s, "dbo.ticket", "note").ty = "dbo.note".parse().unwrap();
-        s
-    };
-    let changed = typed(Some("'open'"), Some("1"));
-    let errors = planned(&typed(None, None), &without_closed(changed), &[]).unwrap_err();
-    assert!(
-        matches!(
-            errors.as_slice(),
-            [DiffError::DeleteBesideReferenceChange { what, .. }]
-                if what == &["changes the default of column dbo.ticket.status"]
-        ),
-        "{errors:?}"
-    );
-    // Negative: only the domain no key column has changes.
-    planned(
-        &typed(None, None),
-        &without_closed(typed(None, Some("1"))),
-        &[],
-    )
-    .unwrap();
-}
-
-/// The plan's names are read for a dropped key and nothing else: with an
-/// identity file they refuse, the other steps are still judged, and only a drop
-/// is left unanswered.
-#[test]
-fn the_plans_names_are_read_only_for_a_dropped_key() {
-    let base = world();
-    let ctx = Context {
-        operator: "test".into(),
-        today: "2026-12-13".into(),
-    };
-    let ids = crate::resolve(&base, &Default::default(), &[], &ctx)
-        .unwrap()
-        .ids;
-    let mut clashing = ids.clone();
-    for _ in 0..2 {
-        clashing
-            .tables
-            .insert(Uid::generate(UidKind::Table), "dbo.ghost".parse().unwrap());
+fn a_type_that_no_referencing_table_uses_is_planned_beside_the_delete() {
+    for (from, to) in DEFAULTS {
+        planned(
+            &of_code(world(), from, "dbo.other", "kind"),
+            &without_closed(of_code(world(), to, "dbo.other", "kind")),
+            &[],
+        )
+        .unwrap_or_else(|e| panic!("{from:?} to {to:?}: {e:?}"));
     }
-    assert!(clashing.validate().is_err());
-    let ask = |declared: Schema| {
-        let side = |schema, ids| Side { schema, ids };
-        let plan = crate::diff(
-            side(&base, &ids),
-            side(&declared, &ids),
-            &MinimalDialect,
-            &Default::default(),
-        )
-        .unwrap();
-        refuse_deletes_beside_reference_changes(
-            side(&base, &ids),
-            side(&declared, &clashing),
-            &plan.changes,
-        )
+}
+
+/// Every step on a type acts on it, whatever it does: put on a plan the differ
+/// produced, since the stand-in dialect plans few of them.
+#[test]
+fn every_kind_of_step_on_a_referencing_tables_type_is_refused() {
+    let schema = of_code(world(), None, "dbo.ticket", "status");
+    let declared = without_closed(schema.clone());
+    let definition = || Box::new(domain("varchar(20)", None));
+    let ask = |name: &str| {
+        let name: TypeRef = name.parse().unwrap();
+        let uid = Uid::generate(UidKind::Type);
+        [
+            Change::Type(TypeChange::DropType {
+                uid: uid.clone(),
+                name: name.clone(),
+                definition: definition(),
+            }),
+            Change::TypeValue(TypeValueChange::AddEnumValue {
+                uid: uid.clone(),
+                name: name.clone(),
+                value: "late".into(),
+                placement: None,
+                ordinal: 0,
+                definition: definition(),
+            }),
+            Change::TableProperty(TablePropertyChange::SetComment {
+                target: CommentTarget::Type { uid, name },
+                text: None,
+            }),
+        ]
+        .map(|change| added(&schema, &declared, change))
     };
-    assert_eq!(ask(without_closed(world())), []);
-    let mut retyped = world();
-    col(&mut retyped, "dbo.ticket", "status").ty = "varchar(40)".parse().unwrap();
-    let said = ask(without_closed(retyped));
-    assert!(
-        matches!(
-            said.as_slice(),
-            [DiffError::DeleteBesideReferenceChange { what, .. }]
-                if what == &["retypes column dbo.ticket.status"]
-        ),
-        "{said:?}"
-    );
-    // The negative: a dropped key needs the names, so it is refused unanswered.
-    let mut dropped = world();
-    at(&mut dropped, "dbo.ticket").foreign_keys.clear();
-    let said = ask(without_closed(dropped));
-    assert!(
-        matches!(said.as_slice(), [DiffError::DeleteReachUnanswered { .. }]),
-        "{said:?}"
-    );
+    for said in ask("dbo.code") {
+        assert_eq!(said.len(), 1, "{said:?}");
+    }
+    for said in ask("dbo.unused") {
+        assert!(said.is_empty(), "{said:?}");
+    }
 }
 
 #[test]
-fn a_redefined_computed_referencing_column_is_refused_beside_the_delete() {
-    let computed = |expression: &str, keyed: &str| {
+fn a_redefined_computed_column_of_a_referencing_table_is_refused_beside_the_delete() {
+    let computed = |expression: &str, table: &str| {
         let mut s = world();
-        let ticket = at(&mut s, "dbo.ticket");
-        ticket.computed.insert(
+        at(&mut s, table).computed.insert(
             "state".into(),
             pbps_model::ComputedColumn {
                 expression: expression.into(),
@@ -865,20 +886,17 @@ fn a_redefined_computed_referencing_column_is_refused_beside_the_delete() {
                 not_null: false,
             },
         );
-        ticket
-            .foreign_keys
-            .insert("fk_state".into(), key("state", keyed));
         s
     };
     refused_only_beside_the_delete(
-        &computed("lower([status])", "dbo.status"),
-        computed("upper([status])", "dbo.status"),
-        "recomputes column dbo.ticket.state",
+        &computed("lower([status])", "dbo.ticket"),
+        computed("upper([status])", "dbo.ticket"),
+        "changes column dbo.ticket.state",
     );
-    // The same redefinition under a key into another table.
+    // The same redefinition on a table referencing another one.
     planned(
-        &computed("lower([status])", "dbo.kind"),
-        &without_closed(computed("upper([status])", "dbo.kind")),
+        &computed("lower([kind])", "dbo.other"),
+        &without_closed(computed("upper([kind])", "dbo.other")),
         &[],
     )
     .unwrap();

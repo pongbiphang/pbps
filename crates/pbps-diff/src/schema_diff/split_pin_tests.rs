@@ -1236,9 +1236,6 @@ fn every_refusal() -> Vec<DiffError> {
             table: t(),
             what: vec!["one".into(), "two".into()],
         },
-        DiffError::DeleteReachUnanswered {
-            reason: "no identity".into(),
-        },
     ]
 }
 
@@ -1458,11 +1455,7 @@ fn pinned(error: &DiffError) -> (usize, &'static str) {
         DiffError::CheckRefused { .. } => (49, r#"check `ck` on `app.t`: reason (DEC-3272.1)"#),
         DiffError::DeleteBesideReferenceChange { .. } => (
             51,
-            r#"this plan deletes rows of app.t and also changes what references it: it one; two. The rows a delete reaches are counted through the keys and columns as they are stored before the plan runs, so apply the key or column change in a plan of its own first, then delete the rows in a second plan (DEC-3439.1)"#,
-        ),
-        DiffError::DeleteReachUnanswered { .. } => (
-            52,
-            r#"whether this plan changes what references the rows it deletes could not be asked: no identity (DEC-3439.1)"#,
+            r#"this plan deletes rows of app.t and also changes the schema of what references it: it one; two. The rows a delete reaches are counted over the schema as it is stored before the plan runs, so apply those changes in a plan of their own first, then delete the rows in a second plan (DEC-3439.1)"#,
         ),
         DiffError::OwnBuiltAfterCopies { .. } => (
             50,
@@ -1472,7 +1465,7 @@ fn pinned(error: &DiffError) -> (usize, &'static str) {
 }
 
 /// The count of variants of [`DiffError`]: the arms of [`pinned`] number them from zero.
-const REFUSALS: usize = 56;
+const REFUSALS: usize = 55;
 
 #[test]
 fn every_refusal_says_exactly_what_it_said_and_every_variant_is_built() {
