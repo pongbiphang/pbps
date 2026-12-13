@@ -134,6 +134,22 @@ impl Found {
 #[error("{} change(s) cannot be expressed", .0.len())]
 pub struct Unexpressible(Vec<pbps_diff::DiffError>);
 
+/// Says each difference `plan` cannot express, in the form asked for.
+///
+/// Structured, not wrapped through `or_unanswerable`: there is one error per
+/// change, and collapsing them into a single message would throw away the
+/// column name that is the whole remedy. Each becomes its own finding, carrying
+/// the id a future `policies:` block can re-weight.
+fn report_unexpressible(json: bool, errors: Vec<pbps_diff::DiffError>) -> Unexpressible {
+    let errors = Unexpressible(errors);
+    if json {
+        output::unanswerable("plan", errors.findings());
+    } else {
+        errors.print_human();
+    }
+    errors
+}
+
 impl Unexpressible {
     fn findings(&self) -> Vec<output::Finding> {
         self.0
@@ -6067,20 +6083,7 @@ fn cmd_plan(
             dialect.as_ref(),
             &hints,
         )
-        .map_err(|errors| {
-            // Structured, not wrapped through `or_unanswerable`: the differ hands
-            // back one error per change it cannot express, and collapsing them into
-            // a single message would throw away the column name that is the whole
-            // remedy. Each becomes its own finding, carrying the id a future
-            // `policies:` block can re-weight.
-            let errors = Unexpressible(errors);
-            if json {
-                output::unanswerable("plan", errors.findings());
-            } else {
-                errors.print_human();
-            }
-            errors
-        })?;
+        .map_err(|errors| report_unexpressible(json, errors))?;
 
         // A type change the engine refuses without a conversion: asked of a
         // person when there is one to ask, and named with the command to run
@@ -6230,6 +6233,23 @@ fn cmd_plan(
             ),
         )?;
         let cs = finished.changes();
+
+        // Asked here and in `plan --db`, of the list as it will run: the passes
+        // above add steps the differ's list does not hold (DEC-3439.1).
+        let refused_deletes = pbps_diff::refuse_deletes_beside_reference_changes(
+            Side {
+                schema: &base_schema,
+                ids: &base_ids,
+            },
+            Side {
+                schema: &loaded.schema,
+                ids: &res.ids,
+            },
+            &cs.changes,
+        );
+        if !refused_deletes.is_empty() {
+            return Err(report_unexpressible(json, refused_deletes).into());
+        }
 
         // Now that the plan is known to be one this project allows. The identity
         // file is the artifact `plan` exists to maintain — it is what the MR

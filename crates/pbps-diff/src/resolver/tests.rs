@@ -4505,33 +4505,43 @@ mod generated_surface_coverage {
         for (schema, holder, observations, column) in cases {
             let base = keyed(schema.clone(), holder, &["1", "2"]);
             let before_ids = ids(&base, &IdsFile::default());
+            // The plan the resolver ends with, and what the check both `plan`
+            // paths ask says of it.
             let plan = |rows: &[&str]| {
                 let desired = keyed(schema.clone(), holder, rows);
-                super::plan(
-                    crate::Side {
-                        schema: &base,
-                        ids: &before_ids,
-                    },
-                    crate::Side {
-                        schema: &desired,
-                        ids: &before_ids,
-                    },
+                let before = crate::Side {
+                    schema: &base,
+                    ids: &before_ids,
+                };
+                let after = crate::Side {
+                    schema: &desired,
+                    ids: &before_ids,
+                };
+                let ordered = super::plan(
+                    before,
+                    after,
                     &Hints::default(),
                     &observations,
                     &pbps_dialect::MinimalDialect,
                 )
+                .unwrap();
+                let refused = crate::refuse_deletes_beside_reference_changes(
+                    before,
+                    after,
+                    &ordered.changes.changes,
+                );
+                (ordered, refused)
             };
-            let Err(Error::Diff(errors)) = plan(&["1"]) else {
-                panic!("{holder} {column}: the delete must be refused");
-            };
-            let said = errors.join("; ");
+            let (_, refused) = plan(&["1"]);
+            let said = refused.iter().map(ToString::to_string).collect::<String>();
             assert!(
                 said.contains(&format!("changes the default of column {column}")),
-                "{said}"
+                "{holder} {column}: {said}"
             );
             // Negative: the same rebinding with no row deleted.
-            let ordered = plan(&["1", "2"]).unwrap();
+            let (ordered, refused) = plan(&["1", "2"]);
             assert!(!ordered.changes.changes.is_empty());
+            assert!(refused.is_empty(), "{refused:?}");
         }
     }
 

@@ -1138,6 +1138,14 @@ fn a_domain_default_backfills_foreign_keys_but_a_column_default_overrides_it() {
             }
             assert_eq!(scalar(db, "SELECT count(*) FROM app.parent"), 2);
 
+            // The row goes in a plan of its own: a key added into a table
+            // beside a delete of its rows is refused (DEC-3439.1).
+            std::fs::write(&parent_path, format!("{parent}    2: {{}}\n")).unwrap();
+            succeeds(d.run(&["plan"]));
+            d.commit();
+            let delete = d.dir.join("delete.plan.json");
+            succeeds(d.run(&["plan", "--db", db, "--out", delete.to_str().unwrap()]));
+            succeeds(approved_apply(&d, db, &delete, &["--allow", "data-delete"]));
             d.table(&format!(
                     "{}foreign_keys:\n  fk_parent:\n    columns: [pid]\n    references: app.parent(id)\n",
                     declarations(&format!(
@@ -1145,13 +1153,12 @@ fn a_domain_default_backfills_foreign_keys_but_a_column_default_overrides_it() {
                         if explicit_default { ", default: '2'" } else { "" }
                     ))
                 ));
-            std::fs::write(&parent_path, format!("{parent}    2: {{}}\n")).unwrap();
             succeeds(d.run(&["plan"]));
             d.commit();
             let path = d.dir.join("domain-default-fk.plan.json");
             let planned = d.run(&["plan", "--db", db, "--out", path.to_str().unwrap()]);
             succeeds(planned);
-            let applied = approved_apply(&d, db, &path, &["--allow", "data-delete,constraint"]);
+            let applied = approved_apply(&d, db, &path, &["--allow", "constraint"]);
             if explicit_default {
                 succeeds(applied);
                 assert_eq!(scalar(db, "SELECT pid::bigint FROM app.t"), 2);
@@ -1164,14 +1171,16 @@ fn a_domain_default_backfills_foreign_keys_but_a_column_default_overrides_it() {
                     stdout(&applied),
                     stderr(&applied)
                 );
+                // With no delete in the plan the probe leaves this to the
+                // engine, which rolls the whole plan back.
                 assert!(
-                    stderr(&applied).contains("cannot evaluate")
-                        && stderr(&applied).contains("nothing has been changed"),
+                    stderr(&applied).contains("foreign key constraint \"fk_parent\"")
+                        && stderr(&applied).contains("the whole plan was rolled back"),
                     "{}{}",
                     stdout(&applied),
                     stderr(&applied)
                 );
-                assert_eq!(scalar(db, "SELECT count(*) FROM app.parent"), 2);
+                assert_eq!(scalar(db, "SELECT count(*) FROM app.parent"), 1);
                 assert_eq!(
                     scalar(
                         db,

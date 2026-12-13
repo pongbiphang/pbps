@@ -1226,6 +1226,17 @@ pub(super) async fn plan_db_selected(
                 dialect.as_ref(),
                 resolution.as_ref().map(|(_, run, _)| run.changes()),
             )?;
+            // Asked here and in the offline `plan`, of the list as it will run:
+            // the resolver and the passes above add steps the differ's list
+            // does not hold (DEC-3439.1).
+            let refused = pbps_diff::refuse_deletes_beside_reference_changes(
+                frame.base,
+                frame.declared,
+                &cs.changes().changes,
+            );
+            if !refused.is_empty() {
+                return Err(crate::Unexpressible(refused).into());
+            }
             let checks = dialect
                 .check_final_order(&plan_state, &mut conn, cs.changes(), frame)
                 .await?;

@@ -1070,10 +1070,14 @@ engine would have had to repeat all of them.
 
 Columns and tables are followed by identity, so a rename hides nothing. The
 remedy is two plans: apply the key or column change first, then delete the
-rows. The steps a resolver prepares are judged by the same rules, so a default
-it releases and restores because its binding changed, with its text unchanged,
-is refused too. `verify`, `state diff` and `diff --db` do not ask: two plans
-applied in turn are one difference to them, and no fault.
+rows.
+
+The refusal is asked once, of the final plan, whatever pass added a step. The
+differ's list is not that plan: a default whose text is unchanged is still
+released and restored around a module that is rebuilt, or when its binding
+changed, and asking at each source of steps left a hole for every new one.
+`verify`, `state diff` and `diff --db` do not ask: two plans applied in turn are
+one difference to them, and no fault.
 
 What the probe still does: count the stored rows, leave out and add the rows
 the plan itself writes, and refuse an incomplete count. The delete's own guard

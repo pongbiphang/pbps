@@ -5697,18 +5697,23 @@ mod tests {
             let declared_ids = pbps_diff::resolve(declared, &ids, &[], &context)
                 .unwrap()
                 .ids;
-            pbps_diff::diff(
-                pbps_diff::Side {
-                    schema: base,
-                    ids: &ids,
-                },
-                pbps_diff::Side {
-                    schema: declared,
-                    ids: &declared_ids,
-                },
-                &super::Postgres::new(),
-                &Hints::default(),
-            )
+            let before = pbps_diff::Side {
+                schema: base,
+                ids: &ids,
+            };
+            let after = pbps_diff::Side {
+                schema: declared,
+                ids: &declared_ids,
+            };
+            let plan = pbps_diff::diff(before, after, &super::Postgres::new(), &Hints::default())?;
+            // As `plan` asks it, of the list it ended with.
+            let refused =
+                pbps_diff::refuse_deletes_beside_reference_changes(before, after, &plan.changes);
+            if refused.is_empty() {
+                Ok(plan)
+            } else {
+                Err(refused)
+            }
         };
         let order = |base: &Schema, declared: &Schema| -> Vec<String> {
             planned(base, declared)

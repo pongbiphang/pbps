@@ -115,18 +115,22 @@ fn planned(
     let declared_ids = crate::resolve(declared, &base_ids, intents, &ctx)
         .unwrap()
         .ids;
-    crate::diff(
-        Side {
-            schema: base,
-            ids: &base_ids,
-        },
-        Side {
-            schema: declared,
-            ids: &declared_ids,
-        },
-        &MinimalDialect,
-        &Default::default(),
-    )
+    let before = Side {
+        schema: base,
+        ids: &base_ids,
+    };
+    let after = Side {
+        schema: declared,
+        ids: &declared_ids,
+    };
+    let plan = crate::diff(before, after, &MinimalDialect, &Default::default())?;
+    // As both `plan` paths ask it, of the list they ended with.
+    let refused = super::refuse_deletes_beside_reference_changes(before, after, &plan.changes);
+    if refused.is_empty() {
+        Ok(plan)
+    } else {
+        Err(refused)
+    }
 }
 
 /// The one refusal's words, which name the deleted table and the remedy.
@@ -231,7 +235,7 @@ fn a_numbering_source_taken_from_a_referencing_column_is_refused_beside_the_dele
                 to: ValueSource::None,
             },
         )));
-        refuse_deletes_beside_reference_changes(side(&base), side(&declared), &changed, &[])
+        refuse_deletes_beside_reference_changes(side(&base), side(&declared), &changed)
     };
     let said = ask("dbo.ticket", "status");
     assert!(
@@ -397,10 +401,10 @@ fn an_attach_or_detach_of_a_referencing_table_is_refused_beside_the_delete() {
     }
 }
 
-/// A resolver puts steps back on a plan the differ passed; a key it adds into
-/// a table the plan deletes from is judged as the plan's own.
+/// A later pass puts steps on a plan the differ passed; a key it adds into a
+/// table the plan deletes from is judged as the differ's own.
 #[test]
-fn a_key_a_resolver_puts_back_is_refused_beside_the_delete() {
+fn a_key_a_later_pass_adds_is_refused_beside_the_delete() {
     let base = world();
     let declared = without_closed(world());
     let plan = planned(&base, &declared, &[]).unwrap();
@@ -421,13 +425,10 @@ fn a_key_a_resolver_puts_back_is_refused_beside_the_delete() {
             },
         ))]
     };
-    let ask = |rebound: &[PlannedChange]| {
-        refuse_deletes_beside_reference_changes(
-            side(&base),
-            side(&declared),
-            &plan.changes,
-            rebound,
-        )
+    let ask = |added: &[PlannedChange]| {
+        let mut finished = plan.changes.clone();
+        finished.extend_from_slice(added);
+        refuse_deletes_beside_reference_changes(side(&base), side(&declared), &finished)
     };
     let said = ask(&back("dbo.ticket", "fk_status", "dbo.status", "status"));
     assert!(

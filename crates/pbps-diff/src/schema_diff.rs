@@ -139,7 +139,7 @@ pub use restoration::restoration_comparison;
 use roles::diff_roles;
 pub(crate) use roles::member_depth;
 use roles::revoke_public_execution;
-pub(crate) use rows::delete_meets_key_change::refuse_deletes_beside_reference_changes;
+pub use rows::delete_meets_key_change::refuse_deletes_beside_reference_changes;
 use rows::diff_data;
 use rows::omitted_defaults;
 use rows::row_table;
@@ -394,11 +394,6 @@ pub(crate) fn rebuilding_by(
                 true
             }
         });
-    }
-    // Asked of the plan alone: `diff_partial`'s comparisons are reports, where
-    // two plans applied one after the other are one difference (DEC-3439.1).
-    if d.errors.is_empty() {
-        d.errors = refuse_deletes_beside_reference_changes(base, declared, &d.changes.changes, &[]);
     }
     if d.errors.is_empty() {
         // The resolver's intermediate plan is not an order anything runs: its

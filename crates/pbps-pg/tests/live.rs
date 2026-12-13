@@ -23006,7 +23006,7 @@ async fn a_key_over_a_converted_column_never_lets_its_delete_through() {
         .get_mut(&kid_name)
         .expect("kid")
         .foreign_keys = seen.tables[&kid_name].foreign_keys.clone();
-    let errors = pbps_diff::diff(
+    let errors = refused_as_plan_refuses(
         pbps_diff::Side {
             schema: &seen,
             ids: &ids,
@@ -23015,8 +23015,6 @@ async fn a_key_over_a_converted_column_never_lets_its_delete_through() {
             schema: &declared,
             ids: &ids,
         },
-        &pg,
-        &pbps_model::Hints::default(),
     )
     .expect_err("a delete beside a retype of a referencing column");
     assert!(
@@ -23030,6 +23028,26 @@ async fn a_key_over_a_converted_column_never_lets_its_delete_through() {
         .await
         .expect("drop");
     conn.drop().await;
+}
+
+/// The differ's plan, refused where `plan` refuses it: `plan` asks the check of
+/// its finished list, which for these cases is the differ's (DEC-3439.1).
+fn refused_as_plan_refuses(
+    before: pbps_diff::Side<'_>,
+    after: pbps_diff::Side<'_>,
+) -> Result<(), Vec<pbps_diff::DiffError>> {
+    let plan = pbps_diff::diff(
+        before,
+        after,
+        &Postgres::new(),
+        &pbps_model::Hints::default(),
+    )?;
+    let refused = pbps_diff::refuse_deletes_beside_reference_changes(before, after, &plan.changes);
+    if refused.is_empty() {
+        Ok(())
+    } else {
+        Err(refused)
+    }
 }
 
 /// A partition takes its parent's foreign key with it, and may hold one of its
@@ -23074,7 +23092,6 @@ async fn a_delete_beside_a_partition_that_holds_a_key_into_its_table_is_refused(
     scoping.tables.insert(name("p"), p);
     let seen = connected_base(&mut conn, &scoping, &s).await;
     let ids = mint_ids(&seen, &IdsFile::default(), &[]);
-    let pg = Postgres::new();
 
     let mut dropped = seen.clone();
     dropped.tables.remove(&name("ev_2")).expect("ev_2");
@@ -23099,7 +23116,7 @@ async fn a_delete_beside_a_partition_that_holds_a_key_into_its_table_is_refused(
     ] {
         let changed_ids = mint_ids(changed, &ids, intents);
         let diffed = |declared: &Schema| {
-            pbps_diff::diff(
+            refused_as_plan_refuses(
                 pbps_diff::Side {
                     schema: &seen,
                     ids: &ids,
@@ -23108,8 +23125,6 @@ async fn a_delete_beside_a_partition_that_holds_a_key_into_its_table_is_refused(
                     schema: declared,
                     ids: &changed_ids,
                 },
-                &pg,
-                &pbps_model::Hints::default(),
             )
         };
         diffed(changed).unwrap_or_else(|e| panic!("{what} alone: {e:?}"));

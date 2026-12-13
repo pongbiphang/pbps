@@ -9302,6 +9302,53 @@ fn a_date_or_time_is_taken_as_the_value_the_engine_reads() {
     on_server(&connection, stored);
 }
 
+/// Offline `plan` asks the delete refusal of its own finished list, as
+/// `plan --db` does (DEC-3439.1).
+#[test]
+fn an_offline_plan_refuses_a_delete_beside_a_change_to_what_references_it() {
+    let d = Demo::new("offline-delete-reference");
+    let parent = |rows: &str| {
+        std::fs::write(
+            d.dir.join("schema/dbo.parent.yml"),
+            format!(
+                "table: dbo.parent\ncolumns:\n  code: {{type: int, nullable: false}}\n\
+                 primary_key: {{name: pk_parent, columns: [code]}}\n\
+                 data:\n  mode: exact\n  rows:\n{rows}"
+            ),
+        )
+        .unwrap();
+    };
+    let child = |ty: &str| {
+        d.table(&format!(
+            "table: dbo.t\ncolumns:\n  parent_code: {{type: {ty}}}\n\
+             foreign_keys:\n  fk_t_parent:\n    columns: [parent_code]\n    \
+             references: dbo.parent(code)\n"
+        ));
+    };
+    let both = "    \"1\": {}\n    \"2\": {}\n";
+    parent(both);
+    child("int");
+    assert_eq!(code(&d.run(&["plan"])), 0);
+    d.commit();
+
+    parent("    \"1\": {}\n");
+    child("bigint");
+    let o = d.run(&["plan"]);
+    let said = format!("{}{}", stdout(&o), stderr(&o));
+    assert_ne!(code(&o), 0, "{said}");
+    for words in [
+        "deletes rows of dbo.parent and also changes what references it",
+        "retypes column dbo.t.parent_code",
+    ] {
+        assert!(said.contains(words), "{words}: {said}");
+    }
+
+    // Negative: the delete alone is planned.
+    child("int");
+    let o = d.run(&["plan"]);
+    assert_eq!(code(&o), 0, "{}{}", stdout(&o), stderr(&o));
+}
+
 /// One revision that retypes a column and deletes an undeclared row from the
 /// same `exact` table. `AlterColumnType` sorts before the row changes, so by
 /// the time the `DELETE` runs the engine has converted the recorded value out

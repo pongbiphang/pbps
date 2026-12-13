@@ -24,8 +24,6 @@ use pbps_model::{ColumnRef, DomainDelta, DomainHalf, IdsIndex, ManagedType, Uid}
 /// What reaches the rows of one table a plan deletes from.
 struct Reach<'a> {
     table: &'a TableName,
-    /// The referencing columns of every foreign key into it, on either side.
-    columns: BTreeSet<&'a Uid>,
     /// The tables those keys are declared on.
     tables: BTreeSet<&'a Uid>,
     /// The declared keys' columns by the table that declares the key and the
@@ -46,15 +44,14 @@ impl Reach<'_> {
 
 /// One refusal per table `plan` deletes rows of and changes the references to.
 ///
-/// `plan` is the differ's ordered list. `prepared` is the list a resolver makes
-/// of it, which is empty without one: the same steps, some split, and a release
-/// and a restoration for each default, check or index whose binding changed
-/// with its text unchanged. Both are judged by the same rules.
-pub(crate) fn refuse_deletes_beside_reference_changes(
+/// Ask it once, of the finished list: the plan as it will run. The differ is not
+/// the last to add steps (a release and a restoration around a rebuilt module
+/// or a rebound default come later), and a list asked before them is not the
+/// plan.
+pub fn refuse_deletes_beside_reference_changes(
     base: Side<'_>,
     declared: Side<'_>,
     plan: &[PlannedChange],
-    prepared: &[PlannedChange],
 ) -> Vec<DiffError> {
     let deleted: BTreeSet<&TableName> = plan
         .iter()
@@ -87,7 +84,6 @@ pub(crate) fn refuse_deletes_beside_reference_changes(
         .filter_map(|table| {
             let reach = Reach {
                 table,
-                columns: BTreeSet::new(),
                 tables: BTreeSet::new(),
                 named: BTreeSet::new(),
                 what: Vec::new(),
@@ -95,22 +91,17 @@ pub(crate) fn refuse_deletes_beside_reference_changes(
             Some((after.table_uid(table)?, reach))
         })
         .collect();
-    note_keys(base.schema, &before, &mut reaches);
-    note_keys(declared.schema, &after, &mut reaches);
+    let mut referencing = Referencing::new();
+    note_keys(base.schema, &before, &mut reaches, &mut referencing);
+    note_keys(declared.schema, &after, &mut reaches, &mut referencing);
     // The declared side's names are the ones the plan's later steps use; a key
     // only the base holds is dropped, and that step is named.
     note_named_keys(declared.schema, &after, &mut reaches);
     let family = |uid: &Uid| family(uid, [(base, &before), (declared, &after)]);
 
-    // Only the differ's steps have a place in `plan`'s name history.
-    let planned = plan
-        .iter()
-        .enumerate()
-        .map(|(step, p)| (Some(step), &p.change));
-    let added = prepared.iter().map(|p| (None, &p.change));
     let mut domains: BTreeSet<&Uid> = BTreeSet::new();
-    for (step, change) in planned.chain(added) {
-        match change {
+    for (step, p) in plan.iter().enumerate() {
+        match &p.change {
             Change::Column(
                 ColumnChange::AddComputedColumn { table, name, .. }
                 | ColumnChange::DropComputedColumn { table, name, .. },
@@ -124,7 +115,7 @@ pub(crate) fn refuse_deletes_beside_reference_changes(
                     );
                 }
             }
-            Change::Column(change) => note_column(change, &mut reaches),
+            Change::Column(change) => note_column(change, &referencing, &mut reaches),
             // One partition's override of a default, set, changed or removed.
             Change::Partition(PartitionChange::SetPartitionDefault {
                 uid, table, column, ..
@@ -155,6 +146,7 @@ pub(crate) fn refuse_deletes_beside_reference_changes(
             }) => note_on_column(
                 column_uid,
                 format!("retypes column {}", column.shown()),
+                &referencing,
                 &mut reaches,
             ),
             Change::Constraint(ConstraintChange::AddForeignKey {
@@ -170,11 +162,6 @@ pub(crate) fn refuse_deletes_beside_reference_changes(
                 }
             }
             Change::Constraint(ConstraintChange::DropForeignKey { table, name }) => {
-                // A key a resolver's list drops is the differ's own, judged at
-                // its place, or one it adds again, judged by that add.
-                let Some(step) = step else {
-                    continue;
-                };
                 // The key the base holds under the identity that has this name
                 // at this step: a table dropped and another renamed into its
                 // name may each hold a key called `name`.
@@ -271,7 +258,7 @@ pub(crate) fn refuse_deletes_beside_reference_changes(
         }
     }
     if !domains.is_empty() {
-        note_domain_defaults(declared, &after, &domains, &mut reaches);
+        note_domain_defaults(declared, &after, &domains, &referencing, &mut reaches);
     }
 
     reaches
@@ -324,18 +311,23 @@ fn family<'a>(uid: &Uid, sides: [(Side<'a>, &IdsIndex<'a>); 2]) -> BTreeSet<&'a 
     family
 }
 
+/// Each referencing column, to the deleted tables a key of its reaches: a
+/// change to a column is one lookup, however many tables the plan deletes from.
+type Referencing<'a> = BTreeMap<&'a Uid, BTreeSet<&'a Uid>>;
+
 /// Records the referencing columns and tables of every key `schema` holds into
 /// a table of `reaches`.
 fn note_keys<'a>(
     schema: &'a Schema,
     ids: &IdsIndex<'a>,
     reaches: &mut BTreeMap<&'a Uid, Reach<'a>>,
+    referencing: &mut Referencing<'a>,
 ) {
     for (name, table) in &schema.tables {
         for key in table.foreign_keys.values() {
-            let Some(reach) = ids
+            let Some((deleted, reach)) = ids
                 .table_uid(&key.references_table)
-                .and_then(|uid| reaches.get_mut(uid))
+                .and_then(|uid| reaches.get_mut(uid).map(|reach| (uid, reach)))
             else {
                 continue;
             };
@@ -343,13 +335,13 @@ fn note_keys<'a>(
             // A partition owns no column identity: its columns are those of
             // the table at the top of its tree.
             let chain = lineage(schema, name);
-            reach
-                .columns
-                .extend(key.columns.iter().filter_map(|column| {
-                    chain
-                        .iter()
-                        .find_map(|table| ids.column_uid(&table.column(column)))
-                }));
+            for column in key.columns.iter().filter_map(|column| {
+                chain
+                    .iter()
+                    .find_map(|table| ids.column_uid(&table.column(column)))
+            }) {
+                referencing.entry(column).or_default().insert(deleted);
+            }
         }
     }
 }
@@ -379,17 +371,14 @@ fn note_named_keys<'a>(
 
 /// Notes each referencing column whose type is one of `domains`. Only those
 /// columns are walked: a domain's other columns reach no deleted row.
-fn note_domain_defaults(
+fn note_domain_defaults<'a>(
     declared: Side<'_>,
     ids: &IdsIndex<'_>,
     domains: &BTreeSet<&Uid>,
-    reaches: &mut BTreeMap<&Uid, Reach<'_>>,
+    referencing: &Referencing<'a>,
+    reaches: &mut BTreeMap<&'a Uid, Reach<'_>>,
 ) {
-    let referencing: BTreeSet<&Uid> = reaches
-        .values()
-        .flat_map(|reach| reach.columns.iter().copied())
-        .collect();
-    for uid in referencing {
+    for &uid in referencing.keys() {
         let Some(column) = declared.ids.columns.get(uid) else {
             continue;
         };
@@ -402,7 +391,7 @@ fn note_domain_defaults(
             continue;
         };
         if of_domain(declared.schema, ids, &spec.ty, domains) {
-            note_on_column(uid, changed_default(column), reaches);
+            note_on_column(uid, changed_default(column), referencing, reaches);
         }
     }
 }
@@ -437,7 +426,11 @@ fn of_domain(
 
 /// What a column change does to a referencing column, where it does anything to
 /// the value the column holds or the name it holds it under.
-fn note_column(change: &ColumnChange, reaches: &mut BTreeMap<&Uid, Reach<'_>>) {
+fn note_column<'a>(
+    change: &ColumnChange,
+    referencing: &Referencing<'a>,
+    reaches: &mut BTreeMap<&'a Uid, Reach<'_>>,
+) {
     let (uid, what) = match change {
         ColumnChange::RenameColumn {
             uid,
@@ -479,12 +472,17 @@ fn note_column(change: &ColumnChange, reaches: &mut BTreeMap<&Uid, Reach<'_>>) {
         | ColumnChange::DropComputedColumn { .. }
         | ColumnChange::SetColumnDeprecated { .. } => return,
     };
-    note_on_column(uid, what, reaches);
+    note_on_column(uid, what, referencing, reaches);
 }
 
-fn note_on_column(column: &Uid, what: String, reaches: &mut BTreeMap<&Uid, Reach<'_>>) {
-    for reach in reaches.values_mut() {
-        if reach.columns.contains(column) {
+fn note_on_column<'a>(
+    column: &Uid,
+    what: String,
+    referencing: &Referencing<'a>,
+    reaches: &mut BTreeMap<&'a Uid, Reach<'_>>,
+) {
+    for table in referencing.get(column).into_iter().flatten() {
+        if let Some(reach) = reaches.get_mut(table) {
             reach.note(what.clone());
         }
     }
