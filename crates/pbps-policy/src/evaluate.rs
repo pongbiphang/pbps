@@ -321,12 +321,11 @@ pub fn plan(cs: &ChangeSet, policies: &Policies, ctx: &Context) -> Vec<(usize, F
                 Change::Column(ColumnChange::DropColumn { column, .. }) => Some(&column.table),
                 // A rebuild that takes a column as the rowid narrows what the
                 // table holds, whether or not a part of it retypes the column.
-                Change::Table(TableChange::RebuildTable {
-                    name,
-                    before,
-                    rowid,
-                    ..
-                }) if rowid.taken.is_some() => Some(name),
+                Change::Table(TableChange::RebuildTable { name, rowid, .. })
+                    if rowid.taken.is_some() =>
+                {
+                    Some(name)
+                }
                 // Narrowing, and tightening to NOT NULL: the rule's own words
                 // are "drop **or narrow**", and a column that stops accepting
                 // NULL accepts less than it did — `intrinsic_risks` calls it
