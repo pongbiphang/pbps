@@ -169,6 +169,11 @@ def main():
                 print(f"TLS trust variant: {trust}", flush=True)
                 env["SSL_CERT_FILE"] = str(root / trust)
                 run_case(cargo, "invalid_trust_cannot_yield_a_verified_connection", env)
+            # The host's own roots, which no case above reaches (#626).
+            print("TLS trust variant: platform roots", flush=True)
+            for override in ("SSL_CERT_FILE", "SSL_CERT_DIR"):
+                del env[override]
+            run_case(cargo, "platform_roots_alone_refuse_a_private_ca", env)
         finally:
             # Do not silently ignore failed cleanup: no shared container is
             # named, and a failed removal leaves this fixture's resources live.
