@@ -91,7 +91,8 @@ pub use plan::{
 pub use rewrites::{before_rewrites, catalog_requirements};
 pub use roles::role_drops;
 pub use saved::{
-    AdmissionError, AdmittedPlan, ArtifactView, SealedPlan, admit, seal, validate_saved_plan,
+    AdmissionError, AdmittedPlan, ArtifactView, SealedPlan, admit, logical_changes,
+    public_execution_decisions_match_their_modules, seal, validate_saved_plan,
 };
 pub use schedule::{Constraint, Refusal, Schedule, Settled};
 pub use shadow::{

@@ -1784,7 +1784,7 @@ pub(super) async fn plan_db_selected(
             // back must not be able to take four unrelated changes down with it,
             // and a resume that had to reason about which of five changes were
             // half-done would be guessing.
-            let logical = crate::logical_changes(cs);
+            let logical = pbps_diff::order::logical_changes(cs);
             if logical > 1 {
                 bail!(
                     "--staged applies one logical change, and this plan has {logical}.\n\
