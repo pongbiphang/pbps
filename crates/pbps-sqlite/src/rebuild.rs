@@ -183,7 +183,8 @@ fn unrestatable_in<'a>(
 pub struct RebuildBaseline {
     /// The order the database holds the table's parts in.
     pub layout: StoredLayout,
-    /// `sqlite_stat1` holds rows under the name asked.
+    /// `sqlite_stat1` holds rows under the name asked, and no table the plan
+    /// drops takes them first.
     pub statistics: bool,
     /// How many tables of `main` were made before this one: its place in
     /// `sqlite_schema`. A rebuild makes its table the newest, so rebuilding in
@@ -198,7 +199,8 @@ pub struct RebuildBaseline {
 ///
 /// `runs_as` is the name the table has when the rebuild runs, spelt as SQLite
 /// stores it then: after a rename of the same plan, the new one. Statistics are
-/// asked under that name, the way [`precheck`] asks (DEC-3291.4).
+/// asked under that name, the way [`precheck`] asks (DEC-3291.4). This asks
+/// for a plan that drops no table ([`baselines`]).
 ///
 /// The catalog is read in several statements, so the caller holds a read
 /// transaction.
@@ -207,17 +209,19 @@ pub fn baseline(
     table: &str,
     runs_as: &str,
 ) -> Result<Option<RebuildBaseline>, DbError> {
-    Ok(baselines(c, &[(table, runs_as)])?.remove(0))
+    Ok(baselines(c, &[(table, runs_as)], &[])?.remove(0))
 }
 
 /// [`baseline`] of several tables from one reading of the catalog, in the order
 /// asked: each is `(table, runs_as)`. What a plan reads for every table it
-/// rebuilds costs one pass over the catalog, not one for each.
+/// rebuilds costs one pass over the catalog, not one for each. `dropped` names
+/// the tables the plan drops.
 pub fn baselines(
     c: &Connection,
     asked: &[(&str, &str)],
+    dropped: &[&str],
 ) -> Result<Vec<Option<RebuildBaseline>>, DbError> {
-    let snapshot = Snapshot::read(c)?;
+    let snapshot = Snapshot::read(c)?.dropping(dropped);
     asked
         .iter()
         .map(|(table, runs_as)| snapshot.baseline(c, table, runs_as))
@@ -250,6 +254,8 @@ pub struct Snapshot {
     /// The names `sqlite_stat1` holds rows under, as written. Read when first
     /// asked: it has no index to ask one name of.
     statistics: OnceCell<HashSet<String>>,
+    /// The tables the plan drops, under their stored names.
+    dropped: HashSet<String>,
 }
 
 impl Snapshot {
@@ -282,7 +288,18 @@ impl Snapshot {
             triggers,
             named: OnceCell::new(),
             statistics: OnceCell::new(),
+            dropped: HashSet::new(),
         })
+    }
+
+    /// Marks the tables the plan drops. `DROP TABLE` takes the statistics rows
+    /// under its table's stored name, and it runs before a rename of the plan
+    /// brings another table to that name (DEC-2950.39).
+    fn dropping(mut self, dropped: &[&str]) -> Self {
+        let stored = dropped.iter().filter_map(|table| self.stored(table));
+        let stored = stored.map(|table| table.name.clone()).collect();
+        self.dropped = stored;
+        self
     }
 
     /// Forgets the triggers the plan drops: each is gone before a rebuild's
@@ -325,7 +342,7 @@ impl Snapshot {
         })?;
         Ok(Some(RebuildBaseline {
             layout,
-            statistics: self.statistics(c)?.contains(runs_as),
+            statistics: !self.dropped.contains(runs_as) && self.statistics(c)?.contains(runs_as),
             age: *age,
         }))
     }

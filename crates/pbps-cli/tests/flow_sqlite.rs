@@ -2197,6 +2197,87 @@ fn an_offline_plan_of_a_replaced_column_reaches_the_rebuild_refusal() {
     }
 }
 
+/// `dst` is dropped, `src` takes its name and is rebuilt. The drop takes the
+/// statistics under `dst` and the rename moves none there, whichever of the two
+/// was analyzed, so the rebuild gathers none (DEC-2950.39). Negative: a table
+/// that keeps its name keeps its statistics, whatever else the plan drops, and
+/// statistics lost after the plan are refused.
+#[test]
+fn a_table_renamed_over_a_dropped_one_is_rebuilt_without_the_dropped_ones_statistics() {
+    let table = |ty: &str, index: &str| {
+        format!(
+            "columns:\n  id: {{type: integer, nullable: false}}\n  v: {{type: {ty}}}\n\
+             primary_key: [id]\nindexes:\n  {index}: {{columns: [v]}}\n"
+        )
+    };
+    let two_tables = |tag: &str, analyzed: &[&str]| {
+        let p = SqliteProject::new(tag);
+        for (name, index) in [("dst", "ix_dst"), ("src", "ix_src")] {
+            let yaml = format!("table: main.{name}\n{}", table("text", index));
+            p.write_schema(&format!("main.{name}.yml"), &yaml);
+        }
+        assert_eq!(code(&p.pbps(&["plan"])), 0);
+        let boot = p.pbps(&["bootstrap", "--db", p.db_str(), "--create"]);
+        assert_eq!(code(&boot), 0, "{}", stderr(&boot));
+        exec_sqlite(&p.db, "INSERT INTO src VALUES (1, '1'), (2, '2')");
+        exec_sqlite(&p.db, "INSERT INTO dst VALUES (3, '3')");
+        for name in analyzed {
+            exec_sqlite(&p.db, &format!("ANALYZE {name}"));
+        }
+        p
+    };
+    let ran = |p: &SqliteProject, args: &[&str]| {
+        let out = p.pbps(args);
+        assert_eq!(code(&out), 0, "{args:?}: {}", stderr(&out));
+    };
+
+    for (tag, analyzed) in [
+        ("rebuild-over-analyzed", &["dst"][..]),
+        ("rebuild-over-from-analyzed", &["src"][..]),
+        ("rebuild-over-both-analyzed", &["dst", "src"][..]),
+    ] {
+        let p = two_tables(tag, analyzed);
+        let mut held = names(&p.db, STATS);
+        held.retain(|row| row.starts_with("src:"));
+        std::fs::remove_file(p.root.join("schema/main.dst.yml")).unwrap();
+        ran(&p, &["drop-table", "main.dst", "--reason", "replaced"]);
+        std::fs::remove_file(p.root.join("schema/main.src.yml")).unwrap();
+        let yaml = format!("table: main.dst\n{}", table("integer", "ix_src"));
+        p.write_schema("main.dst.yml", &yaml);
+        ran(&p, &["rename-table", "main.src", "main.dst"]);
+        let (plan, said) = planned(&p, "over.plan.json", &[]);
+        assert!(said.contains("rebuild table main.dst"), "{tag}: {said}");
+        applies_and_settles(&p, &plan, "destructive,narrowing,rename,table-rebuild");
+        // What the rename left under `src` stands, and nothing is under `dst`.
+        assert_eq!(names(&p.db, STATS), held, "{tag}");
+        assert_eq!(
+            names(&p.db, "SELECT typeof(v) FROM dst ORDER BY id"),
+            ["integer", "integer"],
+            "{tag}"
+        );
+    }
+
+    let p = two_tables("rebuild-keeps-its-name", &["dst"]);
+    std::fs::remove_file(p.root.join("schema/main.src.yml")).unwrap();
+    ran(&p, &["drop-table", "main.src", "--reason", "done with"]);
+    let yaml = format!("table: main.dst\n{}", table("integer", "ix_dst"));
+    p.write_schema("main.dst.yml", &yaml);
+    let (plan, said) = planned(&p, "kept.plan.json", &[]);
+    assert!(said.contains("rebuild table main.dst"), "{said}");
+    let held = names(&p.db, STATS);
+    exec_sqlite(&p.db, "DELETE FROM sqlite_stat1");
+    let refused = apply_saved(&p, &plan, "destructive,narrowing,table-rebuild");
+    assert_ne!(code(&refused), 0);
+    assert!(
+        stderr(&refused).contains("it has no statistics and had some"),
+        "{}",
+        stderr(&refused)
+    );
+    exec_sqlite(&p.db, "ANALYZE dst");
+    applies_and_settles(&p, &plan, "destructive,narrowing,table-rebuild");
+    assert_eq!(names(&p.db, STATS), held);
+}
+
 const CHILD_OF_ITEMS: &str = "\
 table: main.child
 columns:

@@ -478,9 +478,18 @@ impl PlanSession for Sqlite {
             .iter()
             .map(|(_, from, to)| (from.name.as_str(), to.name.as_str()))
             .collect();
+        // A table the plan drops takes its statistics with it, and a rename may
+        // then bring a rebuilt table to its name.
+        let dropped: Vec<&str> = recorded_ids
+            .tables
+            .iter()
+            .filter(|(uid, _)| !resolved_ids.tables.contains_key(*uid))
+            .map(|(_, table)| table.name.as_str())
+            .collect();
         // One transaction of its own: the planning one opens after the differ.
         conn.begin(&pbps_sqlite::READ).await?;
-        let read = sqlite_conn(conn).and_then(|c| pbps_sqlite::rebuild::baselines(c, &asked));
+        let read =
+            sqlite_conn(conn).and_then(|c| pbps_sqlite::rebuild::baselines(c, &asked, &dropped));
         let ended = conn.rollback(&pbps_sqlite::READ).await;
         let read = read?;
         ended?;

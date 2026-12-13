@@ -3620,3 +3620,18 @@ the identities and is refused for needing the database.
 A view that reads the replaced column is still refused by the connected check.
 The view would read the new column under the old name without a change of its
 own, and that was not decided here.
+
+<a id="dec-2950-39"></a>
+
+**DEC-2950.39. A rebuild does not count statistics that a drop of its plan takes first (#2950).**
+The flag of DEC-3291.4 is what `sqlite_stat1` holds under the table's name when
+the rebuild runs, which is what the rebuild's own `DROP TABLE` would take. A
+plan can drop an analyzed `dst` and rename `src` over it: the drop removes the
+rows under `dst`, and the rename moves none there. Asked of the database as it
+stands, the plan pinned the dropped table's rows, and the precheck refused it on
+every run. So the facts leave out the rows under the stored name of a table the
+plan drops, matched by exact spelling as `DROP TABLE` matches them.
+
+The statistics of `src` stay under `src`, as after any rename (DEC-3291.4).
+Gathering them under the new name was rejected: it would reverse that limit for
+a renamed table that is rebuilt and for no other.

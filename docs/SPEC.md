@@ -3525,9 +3525,11 @@ rows keep their rowids as well, unless another column becomes the rowid: where
 the key moves from one `integer` column to another, each row's rowid becomes the
 new key's value.
 
-The plan is refused by name, and nothing is written:
+The plan is refused by name, and no plan file is written:
 
-- offline: a rebuild is made of what only the database holds;
+- offline: a rebuild is made of what only the database holds. The identities
+  the run resolved are written all the same, and the plan against the database
+  reads them;
 - for a table with a foreign key in or out, one the model does not hold
   included (not built yet);
 - for a table with a trigger the plan does not drop, an index no declaration

@@ -1405,6 +1405,7 @@ fn several_tables_are_read_alike_and_aged_by_when_they_were_made() {
             ("ghost", "ghost"),
             ("MID", "mid"),
         ],
+        &[],
     )
     .expect("reads");
     assert_eq!(all.len(), 4);
@@ -1415,8 +1416,33 @@ fn several_tables_are_read_alike_and_aged_by_when_they_were_made() {
         assert_eq!(&baseline(c, asked, asked).expect("reads"), found, "{asked}");
     }
     // Negative: the statistics are asked under the name the rebuild runs as.
-    let under_new_name = baselines(c, &[("mid", "renamed")]).expect("reads");
+    let under_new_name = baselines(c, &[("mid", "renamed")], &[]).expect("reads");
     assert!(!under_new_name[0].as_ref().expect("there").statistics);
+}
+
+/// `DROP TABLE` takes the statistics rows under the stored name of its table,
+/// so a table the plan drops first leaves none to one that runs under that name.
+/// Negative: the drop of another table takes none, nor does that of a table
+/// stored in another spelling of the name.
+#[test]
+fn statistics_a_planned_drop_takes_are_not_the_rebuilt_tables() {
+    let mut db = database(
+        "CREATE TABLE a(x); CREATE TABLE b(y); CREATE TABLE c(z); \
+         INSERT INTO a VALUES (1); ANALYZE",
+    );
+    // `b` runs as `a`, the name `ANALYZE` wrote rows under.
+    let pinned = |c: &Connection, dropped: &[&str]| {
+        let read = baselines(c, &[("b", "a")], dropped).expect("reads");
+        read[0].as_ref().expect("a table").statistics
+    };
+    assert!(pinned(db.connection(), &[]));
+    assert!(!pinned(db.connection(), &["a"]));
+    assert!(pinned(db.connection(), &["c"]));
+    // A rename leaves the rows under `a`, which the drop of `A` keeps.
+    db.connection()
+        .execute_batch("ALTER TABLE a RENAME TO moved; CREATE TABLE A(v)")
+        .expect("renames");
+    assert!(pinned(db.connection(), &["a"]));
 }
 
 /// One table that is not read fails the whole ask: it is never an absent one.
@@ -1426,7 +1452,8 @@ fn one_table_that_is_not_read_refuses_the_whole_reading() {
         "CREATE TABLE ok(a); \
          CREATE TABLE bad(a, CONSTRAINT c CHECK (a > 0), CONSTRAINT c CHECK (a < 9))",
     );
-    let error = baselines(db.connection(), &[("ok", "ok"), ("bad", "bad")]).expect_err("unread");
+    let error =
+        baselines(db.connection(), &[("ok", "ok"), ("bad", "bad")], &[]).expect_err("unread");
     assert!(error.to_string().contains("cannot be read"), "{error}");
 }
 
