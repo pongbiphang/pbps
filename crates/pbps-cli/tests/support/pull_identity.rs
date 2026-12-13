@@ -165,8 +165,10 @@ pub fn additions(server: &str, pg: bool) {
     assert_eq!(crate::idtree::snapshot(&path), bytes);
     assert_eq!(rows(connection, pg), 3);
 
-    // PostgreSQL validation leaves this entire table out; SQL Server reaches
-    // the identity-format guard instead. Neither path may forget its IDs.
+    // PostgreSQL's reader leaves this entire table out, and the pull refuses to
+    // publish the absence of a table that is still in the database (DEC-3498.2);
+    // SQL Server reaches the identity-format guard instead. Neither path may
+    // forget its IDs or touch the declaration.
     let declaration = d.dir.join(format!("schema/{}.country.yml", schema(pg)));
     let yaml = std::fs::read(&declaration).unwrap();
     let bad = if pg { "\"bad.name\"" } else { "[bad.name]" };
@@ -177,7 +179,7 @@ pub fn additions(server: &str, pg: bool) {
     let refused = d.run(&["pull", "--db", connection, "--force"]);
     assert_eq!(
         code(&refused),
-        if pg { 2 } else { 1 },
+        1,
         "{}{}",
         stdout(&refused),
         stderr(&refused)
@@ -188,15 +190,15 @@ pub fn additions(server: &str, pg: bool) {
         stderr(&refused)
     );
     assert_eq!(crate::idtree::snapshot(&path), bytes);
+    assert_eq!(std::fs::read(&declaration).unwrap(), yaml);
     if pg {
-        assert!(!declaration.exists());
+        // Not a drop decision: the table was not dropped.
         assert!(
-            stderr(&refused).contains("drop-table"),
+            stderr(&refused).contains("exists in the database and was left out of the pull")
+                && !stderr(&refused).contains("drop-table"),
             "{}",
             stderr(&refused)
         );
-    } else {
-        assert_eq!(std::fs::read(&declaration).unwrap(), yaml);
     }
 }
 
