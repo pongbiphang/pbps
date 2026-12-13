@@ -77,6 +77,9 @@ impl Project {
         p.git(&["init", "-q"]);
         p.git(&["config", "user.email", "d@e.f"]);
         p.git(&["config", "user.name", "demo"]);
+        // The declarations are LF (SPEC 4.3) and a test restores them with git: a
+        // checkout must hand back the bytes that were committed, on Windows too.
+        p.git(&["config", "core.autocrlf", "false"]);
         p
     }
 
