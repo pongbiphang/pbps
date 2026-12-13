@@ -6708,8 +6708,11 @@ with its update and move twins (`pbps-pg`).
 Under DEC-3443.1. The reads of referenced types, operator classes and operators,
 and the guard `bootstrap` writes, refused a role without `USAGE`. So an account
 short of it on one type could plan nothing, a change that names no such type
-included. Those terms are removed. A statement that names the type fails with
-the engine's `permission denied for schema` or `for type`. A transactional
+included. Those terms are removed. A statement that needs the missing right
+fails with the engine's `permission denied for schema` or `for type`: a column
+of the type needs `USAGE` on the type and on its schema, while a cast to it
+needs only the schema's, so naming the type is not by itself a refusal
+(`deploy_rights3502` pins both). A transactional
 apply rolls back whole, and a staged one keeps the steps committed before it
 (DEC-3443.1).
 

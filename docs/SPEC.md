@@ -2788,8 +2788,10 @@ be written is not asked ahead (DEC-3502.6): the first write of a run that change
 a database is the lock's (the ledger's creation, the lock's row and their
 commit), and SQLite's read-only error there is reported naming the
 write-protected directory or file, not as `attempt to write a readonly
-database`. A write-ahead database in a write-protected directory cannot be read
-at all, and the connection names it the same way. One case keeps the engine's
+database`. A write-ahead database whose `-wal` or `-shm` file must be made
+in a write-protected directory cannot be read either, and the connection names
+it the same way; while another connection keeps those files open, a read needs
+no new file and succeeds. One case keeps the engine's
 words: an empty journal left beside such a database makes SQLite report `disk
 I/O error`, which does not say that a permission caused it, and pbps does not
 guess. When the project's
