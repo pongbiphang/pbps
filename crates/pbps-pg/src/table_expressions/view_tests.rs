@@ -185,6 +185,7 @@ async fn vet(
         &add_check(expression),
     )
     .await
+    .map_err(|refused| refused.to_string())
 }
 
 fn add_check(expression: &str) -> Change {
@@ -343,7 +344,8 @@ async fn a_binding_that_stood_leaves_no_view_so_the_next_one_in_the_transaction_
                                 Moment::Statement,
                                 &add_check(expression),
                             )
-                            .await,
+                            .await
+                            .map_err(|refused| refused.to_string()),
                         );
                     }
                     let left = text(

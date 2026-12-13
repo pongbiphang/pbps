@@ -119,65 +119,6 @@ on_both_servers! {
 
 #[test]
 #[ignore = "needs both live PostgreSQL versions"]
-fn row_security_c_nonowners_are_refused_at_plan_and_saved_apply_before_writes() {
-    versions(|base, _| {
-        let mut roles = Roles::new(base);
-        let nonowner = roles.create("c_nonowner", "LOGIN PASSWORD 'trigger-test'");
-        let inheriting = roles.create("c_inherit", "LOGIN PASSWORD 'trigger-test'");
-        let owner = roles.create("c_owner", "");
-        on_server(base, &format!("GRANT {owner} TO {inheriting}"));
-        let own = OwnDatabase::new(base, "rls_c_owners");
-        let connection = own.connection();
-        on_server(
-            connection,
-            &format!(
-                "CREATE SCHEMA app; CREATE TABLE app.t(id integer,n integer); CREATE POLICY kept ON app.t USING(id>=0); ALTER TABLE app.t OWNER TO {owner}; GRANT USAGE ON SCHEMA app TO {nonowner},{owner}; GRANT ALL ON app.t TO {nonowner}"
-            ),
-        );
-        let d = adopted(connection, "rls-c-owners");
-        on_server(
-            connection,
-            &format!(
-                "GRANT SELECT ON public.__pbps_state,public.__pbps_lock TO {nonowner},{owner}"
-            ),
-        );
-        write(
-            &d,
-            &declaration(Some("    using: 'id > 0'\n"), false, false),
-        );
-        let plan = connected_artifact(&d, connection, false);
-        let snapshot = latest_snapshot(connection);
-        let no = as_role(connection, &nonowner);
-        let out = d.run(&["plan", "--db", &no]);
-        assert_ne!(code(&out), 0);
-        assert!(
-            stderr(&out).contains("app.t") && stderr(&out).contains("deployer must own"),
-            "{}{}",
-            stdout(&out),
-            stderr(&out)
-        );
-        let out = approved_apply(&d, &no, &plan, ALLOW);
-        assert_ne!(code(&out), 0);
-        assert!(
-            stderr(&out).contains("app.t") && stderr(&out).contains("deployer must own"),
-            "{}",
-            stderr(&out)
-        );
-        assert_eq!(latest_snapshot(connection), snapshot);
-        assert_eq!(
-            scalar(
-                connection,
-                "SELECT count(*) FROM pg_policy WHERE polrelid='app.t'::regclass"
-            ),
-            1
-        );
-        // Inherited owner privileges satisfy the same predicate as ALTER TABLE.
-        succeeds(d.run(&["plan", "--db", &as_role(connection, &inheriting)]));
-    });
-}
-
-#[test]
-#[ignore = "needs both live PostgreSQL versions"]
 fn row_security_c_explicit_policy_removals_release_columns_and_routine_rebuilds() {
     versions(|base, _| {
         let own = OwnDatabase::new(base, "rls_c_dependents");

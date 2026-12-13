@@ -95,7 +95,7 @@ pub(crate) async fn run_probes_observed(
         services::notice(
             progress,
             "apply.preflight",
-            "Pre-flight: the probes are unchecked until source review, because an expression calls a routine that only `pin_type_routines` admits, or that is not admitted yet; apply judges it before its statement and checks them."
+            "Pre-flight: the probes are unchecked until source review, because an expression cannot be judged yet: it calls a routine that only `pin_type_routines` admits or that is not admitted yet, or it cannot be bound yet; apply judges it before its statement and checks them."
                 .to_owned(),
         );
         return Ok(());
@@ -579,9 +579,8 @@ pub(crate) async fn recheck_extension_creates(
     plan: &pbps_model::SavedPlan,
 ) -> anyhow::Result<()> {
     if !plan.extension_drops.is_empty() {
-        // Each package this plan drops is still installed as it was pinned and
-        // the role may still drop it: the planner's sentences, before a
-        // statement runs.
+        // Each package this plan drops is still installed as it was pinned: the
+        // planner's sentences, before a statement runs.
         let names: BTreeSet<String> = plan
             .extension_drops
             .iter()
@@ -608,8 +607,8 @@ pub(crate) async fn recheck_extension_creates(
     }
     if !plan.extension_changes.is_empty() {
         // Each package this plan updates or moves is still installed as it was
-        // pinned, the engine still has the path, and the role may do each, with
-        // the planner's sentences.
+        // pinned, and the engine still has the path, with the planner's
+        // sentences.
         let (mut updates, mut moves) = (BTreeMap::new(), BTreeMap::new());
         for planned in &plan.changes.changes {
             if let pbps_model::Change::Extension(pbps_model::ExtensionChange::UpdateExtension {

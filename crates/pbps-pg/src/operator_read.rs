@@ -94,7 +94,6 @@ impl OperatorRead {
 /// One row per overload, with everything the digest covers.
 const LOOKUP: &str = "
     SELECT o.oid::pg_catalog.int8 AS oid,
-           pg_catalog.has_schema_privilege(n.oid, 'USAGE') AS schema_usage,
            (SELECT e.extname::pg_catalog.text
               FROM pg_catalog.pg_depend d
               JOIN pg_catalog.pg_extension e ON e.oid = d.refobjid
@@ -164,12 +163,6 @@ async fn read_one(conn: &mut Conn, wanted: &Wanted) -> Result<OperatorRead, DbEr
     let mut facts = Sha256::new();
     let mut overloads = BTreeSet::new();
     for row in &rows {
-        if !need::<bool>(row, "schema_usage")? {
-            return Ok(OperatorRead::Unreadable(format!(
-                "the role has no USAGE on schema `{}`",
-                Escaped(&wanted.schema)
-            )));
-        }
         overloads.insert(need::<i64>(row, "oid")?);
         extensions.push(
             row.try_get::<&str>("extension")?

@@ -411,13 +411,15 @@ async fn an_enum_a_domain_and_a_composite_are_read_with_their_kind_and_their_pin
     assert_eq!(shapes[0].1, shapes[1].1);
 }
 
-/// Absent, a shell type, and a type the role cannot use are three results with
-/// three messages; a read that fails is a fourth, and is never an absence
-/// (#1523). The lookup does not cast: without `USAGE` on the schema
-/// `to_regtype` raises, and the `pg_type` row is still there to find.
+/// Absent and a shell type are two results with two messages; a read that fails
+/// is a third, and is never an absence (#1523). A type the role holds no `USAGE`
+/// on is read as it is: the lookup does not cast (without `USAGE` on the schema
+/// `to_regtype` raises, and the `pg_type` row is still there to find), and it
+/// does not ask whether the role may use the type, which the engine judges at
+/// the statement that names it (DEC-3502.3).
 #[tokio::test]
 #[ignore = "needs both live PostgreSQL versions; see scripts/live-tests-pg.sh"]
-async fn absent_shell_and_unusable_types_are_three_different_results() {
+async fn absent_and_shell_types_differ_and_one_without_usage_is_read() {
     for server in servers() {
         let mut db = Scratch::create(&server, "outcomes").await;
         let role = db.role("deployer", "LOGIN").await;
@@ -457,8 +459,6 @@ async fn absent_shell_and_unusable_types_are_three_different_results() {
 
         let (absent, absent_text) = refusal_of(&mut me, "open", "nothing_here").await;
         let (shell, shell_text) = refusal_of(&mut me, "open", "shell").await;
-        let (no_schema, no_schema_text) = refusal_of(&mut me, "closed", "hidden").await;
-        let (no_type, no_type_text) = refusal_of(&mut me, "open", "no_type_usage").await;
         assert_eq!(absent, TypeRead::Absent);
         // A schema that does not exist is an absence too, and says so: it is
         // not the "permission denied" a cast to it would raise.
@@ -467,44 +467,31 @@ async fn absent_shell_and_unusable_types_are_three_different_results() {
             TypeRead::Absent
         );
         assert_eq!(shell, TypeRead::NotDefined);
-        assert_eq!(
-            no_schema,
-            TypeRead::Unreadable(Unreadable::SchemaUsage {
-                schema: "closed".to_owned()
-            })
-        );
-        assert_eq!(no_type, TypeRead::Unreadable(Unreadable::TypeUsage));
-        let texts = [&absent_text, &shell_text, &no_schema_text, &no_type_text];
-        let distinct: BTreeSet<&&String> = texts.iter().collect();
-        assert_eq!(distinct.len(), 4, "{texts:#?}");
-        assert!(
-            no_schema_text.contains("USAGE on schema `closed`"),
-            "{no_schema_text}"
-        );
-        assert!(no_type_text.contains("USAGE on the type"), "{no_type_text}");
+        assert_ne!(absent_text, shell_text);
         assert!(shell_text.contains("shell"), "{shell_text}");
         assert!(absent_text.contains("does not exist"), "{absent_text}");
-        // Negative: a type the role can use is present, as the same role.
-        assert!(matches!(
-            read_as(&mut me, "open", "usable").await,
-            TypeRead::Present(_)
-        ));
-        // And granting what was missing makes the type readable, and nothing
-        // more: the pin is the same before and after, since a grant is not a
-        // change to the type.
-        let before = {
-            let mut su = Conn::connect(
-                Driver::Postgres,
-                &with(&server.connection, &[("dbname", &db.name)]),
-            )
-            .await
-            .unwrap();
-            pin_of(&mut su, "closed", "hidden").await
-        };
-        db.sql(&format!("GRANT USAGE ON SCHEMA closed TO {role}"))
-            .await;
-        assert_eq!(pin_of(&mut me, "closed", "hidden").await, before);
+        // No `USAGE` on the schema, or on the type: each is present, and the pin
+        // is the superuser's, since a grant is not a change to the type.
+        let mut su = Conn::connect(
+            Driver::Postgres,
+            &with(&server.connection, &[("dbname", &db.name)]),
+        )
+        .await
+        .unwrap();
+        for (schema, name) in [
+            ("open", "usable"),
+            ("open", "no_type_usage"),
+            ("closed", "hidden"),
+        ] {
+            assert_eq!(
+                pin_of(&mut me, schema, name).await,
+                pin_of(&mut su, schema, name).await,
+                "{schema}.{name} on {}",
+                server.label
+            );
+        }
 
+        std::mem::drop(su);
         std::mem::drop(me);
         db.drop().await;
     }

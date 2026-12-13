@@ -486,7 +486,12 @@ impl Connection {
             .query_row("SELECT count(*) FROM sqlite_schema", [], |row| {
                 row.get::<_, i64>(0)
             })
-            .map_err(|e| driver_error(e).context(format!("reading the schema of {shown}")))?;
+            .map_err(|e| {
+                // The first read of a write-ahead database makes its shared
+                // memory beside it, so a protected directory is met here.
+                name_write_protection(driver_error(e))
+                    .context(format!("reading the schema of {shown}"))
+            })?;
         Ok(Self {
             inner: Some(inner),
             parked: None,
@@ -1325,6 +1330,40 @@ fn retry_busy<T>(
 /// A failure the library reported. The code is the extended result code as
 /// decimal text (5 busy, 26 not a database, 787 foreign key), which is what
 /// SQLite documents; a name would hide the number a person looks up.
+/// The primary result code of a write refused because the database is
+/// read-only (`SQLITE_READONLY`), and the extended code of the directory case,
+/// where the journal cannot be made (`SQLITE_READONLY_DIRECTORY`).
+const READONLY: u32 = 8;
+const READONLY_DIRECTORY: u32 = 1544;
+
+/// Names SQLite's read-only refusal as a write-protected place (SPEC §7.5,
+/// DEC-3502.6). The engine's own words, `attempt to write a readonly database`,
+/// do not say what is protected. Any other error is returned as it is, an I/O
+/// error included: what caused one is not known here.
+#[must_use]
+pub fn name_write_protection(error: DbError) -> DbError {
+    let Some(code) = error
+        .server_error_code()
+        .and_then(|code| code.parse::<u32>().ok())
+    else {
+        return error;
+    };
+    if code & 0xff != READONLY {
+        return error;
+    }
+    DbError::Refused(if code == READONLY_DIRECTORY {
+        format!(
+            "SQLite can open this database but cannot write it (code {code}): the directory \
+             that holds the file is write-protected, so the journal beside it cannot be made"
+        )
+    } else {
+        format!(
+            "SQLite cannot write this database (code {code}): the file or the directory that \
+             holds it is write-protected, or the connection is read-only"
+        )
+    })
+}
+
 fn driver_error(error: rusqlite::Error) -> DbError {
     let code = if let rusqlite::Error::SqlInputError { error, .. } = &error {
         Some(error.extended_code.to_string())
@@ -1449,6 +1488,61 @@ mod tests {
             "{}",
             chain(&error)
         );
+    }
+
+    /// A write-ahead database makes its shared memory beside it before the
+    /// first read, so a protected directory is met at the open (DEC-3502.6).
+    #[cfg(unix)]
+    #[test]
+    fn a_write_ahead_database_in_a_write_protected_directory_is_named_at_the_open() {
+        use std::os::unix::fs::PermissionsExt;
+        let dir = dir();
+        let path = dir.path().join("wal.db");
+        {
+            let c = Connection::open(&path, OpenMode::CreateIfMissing).expect("create");
+            let rows = c.query("PRAGMA journal_mode = WAL", &[]).expect("wal");
+            assert_eq!(rows[0].text(0).expect("mode"), "wal");
+            c.execute_batch("CREATE TABLE app(a)").expect("a table");
+        }
+        let set = |mode| {
+            std::fs::set_permissions(dir.path(), std::fs::Permissions::from_mode(mode))
+                .expect("chmod");
+        };
+        set(0o555);
+        if std::fs::File::create(dir.path().join("probe")).is_ok() {
+            set(0o755);
+            eprintln!("skipped: this process ignores directory permissions");
+            return;
+        }
+        let opened = Connection::open(&path, OpenMode::ExistingOnly);
+        set(0o755);
+        let error = opened.expect_err("the shared memory cannot be made");
+        let text = chain(&error);
+        assert!(text.contains("write-protected"), "{text}");
+        assert!(text.contains("reading the schema"), "{text}");
+        // Negative: writable again, the same file opens.
+        Connection::open(&path, OpenMode::ExistingOnly).expect("opens");
+    }
+
+    #[test]
+    fn only_a_read_only_error_is_named_as_write_protection() {
+        let driver = |code: &str| DbError::Driver {
+            code: Some(code.to_owned()),
+            message: "the engine's words".into(),
+            diagnostic: None,
+        };
+        for code in ["8", "1544", "264"] {
+            assert!(
+                matches!(name_write_protection(driver(code)), DbError::Refused(_)),
+                "{code}"
+            );
+        }
+        // Negative: an I/O error, a busy database and a file that is not a
+        // database keep the engine's own words and code.
+        for code in ["10", "2570", "5", "26"] {
+            let kept = name_write_protection(driver(code));
+            assert_eq!(kept.server_error_code().as_deref(), Some(code));
+        }
     }
 
     #[test]

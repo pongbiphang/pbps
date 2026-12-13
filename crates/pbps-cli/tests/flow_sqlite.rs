@@ -3,8 +3,8 @@
 //! Runs the real `pbps` binary against real temporary SQLite files with no
 //! containers and no `#[ignore]`. Every test creates its own isolated temp
 //! directory via `std::env::temp_dir()`, never removes an open database file,
-//! uses no Unix-only permissions calls, and makes no assumption about platform
-//! path separators.
+//! and makes no assumption about platform path separators. Only the test of a
+//! write-protected directory sets Unix permissions, and it is Unix-only.
 
 use std::path::{Path, PathBuf};
 use std::process::{Command, Output};
@@ -4415,4 +4415,88 @@ fn a_leftover_single_identity_file_beside_a_ledger_is_refused_as_a_replaced_iden
             .any(|f| f["id"] == "identity.replaced"),
         "{report}"
     );
+}
+
+/// A write-protected directory is named by the step that meets it first (SPEC
+/// §7.5, DEC-3502.6): the lock, where the journal cannot be made, and the
+/// connect, where a write-ahead database cannot make its shared memory. A
+/// leftover journal makes the engine report an I/O error, which stays its own.
+#[cfg(unix)]
+#[test]
+fn an_apply_in_a_write_protected_directory_is_named_by_the_step_that_meets_it() {
+    use std::os::unix::fs::PermissionsExt;
+    const NAMED: &str = "write-protected";
+    for (tag, wal, journal, expected, at) in [
+        ("protected", false, false, NAMED, "1544"),
+        ("protected-wal", true, false, NAMED, "reading the schema"),
+        (
+            "protected-journal",
+            false,
+            true,
+            "disk I/O error",
+            "disk I/O",
+        ),
+    ] {
+        let mut p = SqliteProject::new(tag);
+        let data = p.dir.join("data");
+        std::fs::create_dir(&data).unwrap();
+        p.db = data.join("app.db");
+        p.bootstrap_starter();
+        if wal {
+            exec_sqlite(&p.db, "PRAGMA journal_mode = WAL");
+        }
+        p.write_schema(
+            "main.items.yml",
+            &ITEMS_TABLE.replace(
+                "primary_key: [id]\n",
+                "  note:\n    type: text\n    nullable: true\nprimary_key: [id]\n",
+            ),
+        );
+        assert_eq!(code(&p.pbps(&["plan"])), 0);
+        let plan = p.dir.join("note.plan.json");
+        let made = p.pbps(&["plan", "--db", p.db_str(), "--out", plan.to_str().unwrap()]);
+        assert_eq!(code(&made), 0, "{}", stderr(&made));
+        let checksum = plan_checksum(&plan);
+        let apply = || {
+            p.pbps(&[
+                "apply",
+                "--db",
+                p.db_str(),
+                "--plan",
+                plan.to_str().unwrap(),
+                "--checksum",
+                &checksum,
+            ])
+        };
+        let left = data.join("app.db-journal");
+        if journal {
+            std::fs::write(&left, b"").unwrap();
+        }
+        let protect = |mode| {
+            std::fs::set_permissions(&data, std::fs::Permissions::from_mode(mode)).unwrap();
+        };
+        protect(0o555);
+        if std::fs::File::create(data.join("probe")).is_ok() {
+            protect(0o755);
+            eprintln!("skipped: this process ignores directory permissions");
+            return;
+        }
+        let refused = apply();
+        protect(0o755);
+        assert_eq!(code(&refused), 1, "{tag}: {}", stderr(&refused));
+        let text = stderr(&refused);
+        assert!(text.contains(expected), "{tag}: {text}");
+        assert!(text.contains(at), "{tag}: {text}");
+        assert_eq!(text.contains(NAMED), !journal, "{tag}: {text}");
+        let columns = "SELECT name FROM pragma_table_info('items') ORDER BY name";
+        assert_eq!(names(&p.db, columns), ["id", "name"], "{tag}");
+        // Negative: with the directory writable again the same plan applies.
+        if journal {
+            // The read above may already have cleared the empty journal.
+            let _ = std::fs::remove_file(&left);
+        }
+        let applied = apply();
+        assert_eq!(code(&applied), 0, "{tag}: {}", stderr(&applied));
+        assert_eq!(names(&p.db, columns), ["id", "name", "note"], "{tag}");
+    }
 }

@@ -16,9 +16,8 @@
 //! - **not defined**: a shell type (`typisdefined = false`), declared by
 //!   `CREATE TYPE name;` and never given a body. An enum with no labels is
 //!   present, not empty;
-//! - **unreadable**: the deploying role has no `USAGE` on the type or its
-//!   schema, or the read itself failed. The reason is kept, and a failed read
-//!   is never reported as an absent type;
+//! - **unreadable**: the read itself failed. The reason is kept, and a failed
+//!   read is never reported as an absent type;
 //! - **not admitted**: the type exists and is readable but is not an enum, a
 //!   domain or a standalone composite (a base or extension type, a range, a
 //!   pseudo-type, a table's or view's row type);
@@ -27,11 +26,11 @@
 //! # Lookup by name, never by cast
 //!
 //! `to_regtype('s.t')` and `'s.t'::regtype` raise *permission denied for
-//! schema* when the role has no `USAGE` on `s`, and so does
-//! `has_type_privilege('s.t'::regtype, …)` (measured on 16.15 and 18.6). The
-//! `pg_type` row itself stays readable. So the lookup joins `pg_type` to
-//! `pg_namespace` by name and asks about privilege by OID, which is the only
-//! way to tell "cannot use it" from "not there".
+//! schema* when the role has no `USAGE` on `s` (measured on 16.15 and 18.6).
+//! The `pg_type` row itself stays readable. So the lookup joins `pg_type` to
+//! `pg_namespace` by name: a type the role cannot use reads as it is, never as
+//! "not there". Whether the role may use it is not asked: the engine refuses
+//! the statement that names it (DEC-3502.3).
 //!
 //! # Trust (DEC-1663.1): diagnostics, not the gate
 //!
@@ -88,7 +87,7 @@
 //! columns and never a whole catalog row, so a column a later release adds
 //! cannot move it, and a `NOT NULL` that 18 also lists as a constraint row
 //! is read from `typnotnull` and read the same on 16. What it leaves out is
-//! the ACL, which [`Unreadable`] answers, and a comment.
+//! the ACL, which the engine judges at the statement, and a comment.
 //!
 //! A base type the engine did not make that another type holds (an extension's,
 //! such as `citext`, or a superuser's own) keeps its OID when `ALTER TYPE …
@@ -187,10 +186,6 @@ impl TypeRead {
 /// Why the type cannot be read. Each is a different thing to fix.
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub enum Unreadable {
-    /// No `USAGE` on the schema. The type is there and cannot be named.
-    SchemaUsage { schema: String },
-    /// No `USAGE` on the type.
-    TypeUsage,
     /// The read failed. What it found is unknown, which is not absence.
     Failed(String),
 }
@@ -198,13 +193,6 @@ pub enum Unreadable {
 impl Unreadable {
     fn describe(&self, name: &str) -> String {
         match self {
-            Self::SchemaUsage { schema } => format!(
-                "the deploying role has no USAGE on schema `{schema}`, so it cannot use the \
-                 type `{name}`"
-            ),
-            Self::TypeUsage => {
-                format!("the deploying role has no USAGE on the type `{name}`")
-            }
             Self::Failed(why) => {
                 format!("the type `{name}` could not be read ({why}); this is not an absent type")
             }
@@ -857,9 +845,6 @@ const LOOKUP: &str = concat!(
     array_companion_sql!(),
     " AS array_of,
            c.relkind::pg_catalog.text AS relkind,
-           n.nspname::pg_catalog.text AS schema,
-           pg_catalog.has_schema_privilege(n.oid, 'USAGE') AS schema_usage,
-           pg_catalog.has_type_privilege(t.oid, 'USAGE') AS type_usage,
            (SELECT e.extname::pg_catalog.text
               FROM pg_catalog.pg_depend d
               JOIN pg_catalog.pg_extension e ON e.oid = d.refobjid
@@ -892,14 +877,6 @@ async fn read_one(conn: &mut Conn, reference: &TypeRef) -> Result<TypeRead, DbEr
             ));
         }
     };
-    if !need::<bool>(row, "schema_usage")? {
-        return Ok(TypeRead::Unreadable(Unreadable::SchemaUsage {
-            schema: need::<&str>(row, "schema")?.to_owned(),
-        }));
-    }
-    if !need::<bool>(row, "type_usage")? {
-        return Ok(TypeRead::Unreadable(Unreadable::TypeUsage));
-    }
     if !need::<bool>(row, "defined")? {
         return Ok(TypeRead::NotDefined);
     }
@@ -2376,10 +2353,6 @@ mod tests {
         let reads = [
             TypeRead::Absent,
             TypeRead::NotDefined,
-            TypeRead::Unreadable(Unreadable::SchemaUsage {
-                schema: "app".to_owned(),
-            }),
-            TypeRead::Unreadable(Unreadable::TypeUsage),
             TypeRead::Unreadable(Unreadable::Failed("connection reset".to_owned())),
             TypeRead::NotAdmitted(NotAdmitted::Range),
             TypeRead::NotAdmitted(NotAdmitted::RowType {
@@ -2398,18 +2371,16 @@ mod tests {
         // A failed read says it is not an absence; an absence says nothing of
         // the sort.
         assert!(
-            messages[4].contains("not an absent type"),
+            messages[2].contains("not an absent type"),
             "{}",
-            messages[4]
+            messages[2]
         );
         assert!(
             !messages[0].contains("could not be read"),
             "{}",
             messages[0]
         );
-        assert!(messages[2].contains("USAGE on schema `app`"));
-        assert!(messages[3].contains("USAGE on the type"));
-        assert!(messages[6].contains("view"));
+        assert!(messages[4].contains("view"));
         assert!(messages[1].contains("shell type"));
     }
 

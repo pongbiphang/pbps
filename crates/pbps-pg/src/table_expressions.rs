@@ -370,6 +370,28 @@ impl Vetted {
     }
 }
 
+/// Why a change's expressions are refused.
+#[derive(Debug, thiserror::Error)]
+#[error("{message}")]
+pub struct Unvetted {
+    message: String,
+    /// The engine's error where it denied a privilege the binding needs: its
+    /// sentence names the type or schema (DEC-3502.3). A frame of its own, so a
+    /// durable record keeps this tool's words and redacts the server's
+    /// (DECISIONS 455).
+    #[source]
+    denied: Option<pbps_db::DbError>,
+}
+
+impl From<String> for Unvetted {
+    fn from(message: String) -> Self {
+        Self {
+            message,
+            denied: None,
+        }
+    }
+}
+
 /// Judges the expressions `change` introduces. `Err` is a refusal, with the
 /// fix; `Unjudged` is returned only before the statement.
 pub async fn vet_change(
@@ -378,7 +400,7 @@ pub async fn vet_change(
     within: Within,
     moment: Moment,
     change: &Change,
-) -> Result<Vetted, String> {
+) -> Result<Vetted, Unvetted> {
     if !carries(change) {
         return Ok(Vetted::Admitted);
     }
@@ -411,7 +433,7 @@ async fn vet_in_callers_transaction(
     admission: &Admission,
     moment: Moment,
     change: &Change,
-) -> Result<Vetted, String> {
+) -> Result<Vetted, Unvetted> {
     let unclean = || {
         "the expressions of a table could not be vetted: its binding table could not be removed"
             .to_owned()
@@ -455,7 +477,7 @@ async fn vet_bound(
     admission: &Admission,
     moment: Moment,
     change: &Change,
-) -> Result<Vetted, String> {
+) -> Result<Vetted, Unvetted> {
     let zone = conn
         .session_zone()
         .cloned()
@@ -487,10 +509,7 @@ async fn vet_bound(
     // closes its clause and adds a statement is refused as one that does not
     // bind, never run before it is judged (as for a requirement, DEC-1635.4).
     if let Err(e) = conn.execute_with(&create_statement(&spec)?, &[]).await {
-        let code = e
-            .server_error_code()
-            .unwrap_or_else(|| "unknown".to_owned());
-        return unbound(&spec.what, &code);
+        return bind_failed(moment, &spec.what, e);
     }
     let unreadable = || {
         format!(
@@ -543,7 +562,8 @@ async fn vet_bound(
             "{} are more than the expressions declared: one closes its clause and adds to the \
              statement, and each may be the one expression and nothing else; nothing has been changed",
             spec.what
-        ));
+        )
+            .into());
     }
     let rows = conn
         .query(&format!(
@@ -567,11 +587,11 @@ async fn vet_bound(
             row.try_get::<&str>("name").ok().flatten(),
             row.try_get::<&str>("tree").ok().flatten(),
         ) else {
-            return Err(unreadable());
+            return Err(unreadable().into());
         };
         let label = if kind == "check" {
             let Some(found) = constraints.iter().find(|c| c.name == name) else {
-                return Err(too_many(&spec.what));
+                return Err(too_many(&spec.what).into());
             };
             found.label.clone()
         } else {
@@ -606,7 +626,7 @@ async fn vet_on_table(
     admission: &Admission,
     moment: Moment,
     spec: &Spec,
-) -> Result<Vetted, String> {
+) -> Result<Vetted, Unvetted> {
     let unbound = |why: &str| unbound(moment, &spec.what, why);
     let Some(table) = &spec.like else {
         return unbound("0A000");
@@ -635,7 +655,7 @@ async fn vet_on_table(
         )
         .await
     {
-        return unbound(&server_code(&e));
+        return bind_failed(moment, &spec.what, e);
     }
     let unreadable = || {
         format!(
@@ -651,10 +671,10 @@ async fn vet_on_table(
         .await
         .map_err(|_| unreadable())?;
     let [row] = rows.as_slice() else {
-        return Err(unreadable());
+        return Err(unreadable().into());
     };
     let Some(rule) = row.try_get::<&str>("rule").ok().flatten() else {
-        return Err(unreadable());
+        return Err(unreadable().into());
     };
     let uses = entries
         .into_iter()
@@ -676,7 +696,7 @@ async fn judge(
     admission: &Admission,
     trees: Vec<(Use, String)>,
     what: &str,
-) -> Result<Vetted, String> {
+) -> Result<Vetted, Unvetted> {
     judge_trees(conn, admission, trees, false, &|why: &str| {
         format!("{what} {why}")
     })
@@ -694,7 +714,7 @@ async fn vet_domain(
     what: &str,
     name: &TypeRef,
     domain: &ManagedType,
-) -> Result<Vetted, String> {
+) -> Result<Vetted, Unvetted> {
     let ManagedType::Domain {
         default, checks, ..
     } = domain
@@ -706,7 +726,7 @@ async fn vet_domain(
     // The statement that creates the domain runs on its schema's path.
     bind_path(conn, name.schema(), what).await?;
     if let Err(e) = conn.execute_with(&sql, &[]).await {
-        return unbound(moment, what, &server_code(&e));
+        return bind_failed(moment, what, e);
     }
     let unreadable = || format!("{what} could not be vetted: the catalog could not be read");
     let rows = conn
@@ -731,7 +751,7 @@ async fn vet_domain(
             row.try_get::<&str>("name").ok().flatten(),
             row.try_get::<&str>("tree").ok().flatten(),
         ) else {
-            return Err(unreadable());
+            return Err(unreadable().into());
         };
         let shown = name.shown();
         let label = if kind == "default" {
@@ -753,7 +773,7 @@ async fn vet_domain(
     // (measured: DEC-2537), so an undeclared default may be there once; a declared
     // one replaces it and is the only one.
     if defaults > 1 || (default.is_some() && defaults != 1) || checked != checks.len() {
-        return Err(too_many(what));
+        return Err(too_many(what).into());
     }
     judge(conn, admission, trees, what).await
 }
@@ -769,14 +789,37 @@ fn too_many(what: &str) -> String {
 /// one policy declared: a text that closes its clause and adds a check changes
 /// which of USING and WITH CHECK are there, and is refused.
 /// A failure to bind is a note before the statement and a refusal at it.
-fn unbound(moment: Moment, what: &str, why: &str) -> Result<Vetted, String> {
+fn unbound(moment: Moment, what: &str, why: &str) -> Result<Vetted, Unvetted> {
     match moment {
         Moment::Early => Ok(Vetted::Unjudged(vec![note(what, why)])),
-        Moment::Statement => Err(format!(
-            "{what} could not be bound just before they run (SQLSTATE {why}), so they cannot be \
-             judged; nothing has been changed"
-        )),
+        Moment::Statement => Err(statement_refusal(what, why).into()),
     }
+}
+
+/// [`unbound`] for the statement that binds: where the engine denied a
+/// privilege, its own sentence says which one and is kept.
+fn bind_failed(moment: Moment, what: &str, error: pbps_db::DbError) -> Result<Vetted, Unvetted> {
+    let why = server_code(&error);
+    if why != INSUFFICIENT_PRIVILEGE {
+        return unbound(moment, what, &why);
+    }
+    match moment {
+        Moment::Early => Ok(Vetted::Unjudged(vec![format!(
+            "{what} cannot be bound at plan time (SQLSTATE {why}: {error}), so they are judged \
+             at apply only"
+        )])),
+        Moment::Statement => Err(Unvetted {
+            message: statement_refusal(what, &why),
+            denied: Some(error),
+        }),
+    }
+}
+
+fn statement_refusal(what: &str, why: &str) -> String {
+    format!(
+        "{what} could not be bound just before they run (SQLSTATE {why}), so they cannot be \
+         judged; nothing has been changed"
+    )
 }
 
 /// Bound on the path the real statement runs on, or an unqualified name would
@@ -790,6 +833,9 @@ async fn bind_path(conn: &mut Conn, schema: &str, what: &str) -> Result<(), Stri
         .map_err(|_| format!("{what} could not be vetted: its search_path could not be set"))?;
     Ok(())
 }
+
+/// The engine's code for a missing privilege.
+const INSUFFICIENT_PRIVILEGE: &str = "42501";
 
 fn server_code(e: &pbps_db::DbError) -> String {
     e.server_error_code()
@@ -1144,3 +1190,53 @@ mod view_tests;
 
 #[cfg(test)]
 mod exclusion_tests;
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    fn refused_with(code: &str) -> pbps_db::DbError {
+        pbps_db::DbError::Driver {
+            message: "permission denied for schema ext".to_owned(),
+            code: Some(code.to_owned()),
+            diagnostic: None,
+        }
+    }
+
+    #[test]
+    fn a_denied_binding_keeps_the_engines_sentence_as_a_frame_of_its_own() {
+        let refused = bind_failed(Moment::Statement, "the CHECK `c`", refused_with("42501"))
+            .expect_err("refused at the statement");
+        assert!(refused.to_string().contains("SQLSTATE 42501"), "{refused}");
+        // Not in this tool's words, so a durable record can redact it.
+        assert!(!refused.to_string().contains("schema ext"), "{refused}");
+        let source = std::error::Error::source(&refused).expect("the engine's error");
+        assert_eq!(source.to_string(), "permission denied for schema ext");
+
+        // Before the statement it is a note, which says it too.
+        let Ok(Vetted::Unjudged(notes)) =
+            bind_failed(Moment::Early, "the CHECK `c`", refused_with("42501"))
+        else {
+            panic!("left to the statement");
+        };
+        assert!(
+            notes[0].contains("permission denied for schema ext"),
+            "{notes:?}"
+        );
+        assert!(!notes[0].contains("this plan creates"), "{notes:?}");
+    }
+
+    #[test]
+    fn any_other_binding_failure_carries_its_code_alone() {
+        let refused = bind_failed(Moment::Statement, "the CHECK `c`", refused_with("42703"))
+            .expect_err("refused");
+        assert!(refused.to_string().contains("SQLSTATE 42703"), "{refused}");
+        assert!(std::error::Error::source(&refused).is_none());
+        let Ok(Vetted::Unjudged(notes)) =
+            bind_failed(Moment::Early, "the CHECK `c`", refused_with("42703"))
+        else {
+            panic!("left to the statement");
+        };
+        assert!(!notes[0].contains("schema ext"), "{notes:?}");
+    }
+}

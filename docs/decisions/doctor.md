@@ -1226,6 +1226,8 @@ Pinned by:
 *Superseded in part by [DEC-3443.1](#dec-3443-1): `doctor` no longer advises
 it; the refusal of the rename that needs it stands.*
 
+Amended by DEC-3502.4 (#3502): the pre-flight no longer asks `HAS_PERMS_BY_NAME`; the rename's read fails with the engine's sentence, which names the function.
+
 <a id="dec-1789-2"></a>
 
 **DEC-1789.2. `doctor` warns that a RANGE series is running out, measured from the
@@ -1599,3 +1601,21 @@ on PostgreSQL, and
 `doctor_reports_no_permission_finding_for_a_login_that_lacks_a_right` and
 `apply_without_create_table_names_the_refused_statement_and_applies_nothing` on
 SQL Server.
+
+<a id="dec-3502-4"></a>
+
+**DEC-3502.4. A rename that may not read the dependency function fails with the engine's sentence (#3502).**
+
+Under DEC-3443.1. Before the rename impact report's read, pbps asked
+`HAS_PERMS_BY_NAME` of the functions it was about to call. The read itself fails
+for a denied login: it runs in `TRY`, and the `CATCH` raises the engine's
+sentence again, which names the function (`The SELECT permission was denied on
+the object 'dm_sql_referencing_entities' ...`). It is an error and never an empty
+report, and `apply` asks it before its first statement. The check is removed.
+
+The cost: the code is the re-raise's 50000, and the sentence does not say where
+the `DENY` lives.
+
+Pinned by `a_denied_dependency_function_refuses_the_read_that_asks_it`
+(`pbps-mssql`) and `a_rename_under_a_denied_referrer_function_fails_naming_it`
+(`flow`).

@@ -23,7 +23,7 @@ pub(crate) const INSTALLED: &str = "SELECT e.extname::text AS name, n.nspname::t
 /// from `pg_extension_update_paths`: a path can end at a version that has no
 /// installation script (measured: PG 18 pgcrypto lists 1.0 paths and refuses
 /// `CREATE EXTENSION ... VERSION '1.0'`).
-const AVAILABLE: &str = "SELECT name::text AS name, version::text AS version, installed::text AS installed, superuser::text AS superuser, trusted::text AS trusted, relocatable::text AS relocatable, schema::text AS schema, pg_catalog.array_to_json(requires)::text AS requires FROM pg_catalog.pg_available_extension_versions";
+const AVAILABLE: &str = "SELECT name::text AS name, version::text AS version, installed::text AS installed, relocatable::text AS relocatable, schema::text AS schema, pg_catalog.array_to_json(requires)::text AS requires FROM pg_catalog.pg_available_extension_versions";
 
 /// What a package owns: its direct members (`e` edges) and their internal and
 /// automatic subsidiaries. One text for the manifest and for the member
@@ -230,50 +230,33 @@ pub async fn drop_facts(
     Ok(out)
 }
 
-/// Why the connected role could not drop each of `names`, one sentence each:
-/// measured on 16.15 and 18.6, `DROP EXTENSION` needs ownership of the package
-/// (a superuser, its owner, or a member of the owner that inherits its
-/// privileges) and nothing else; `CREATE` on the database is not asked.
+/// Why the drop of each of `names` would not be the one planned, one sentence
+/// each: the package is not installed, so there is nothing to drop. Whether the
+/// connected role may drop it is the engine's answer at `apply` (DEC-3502.2).
 pub async fn drop_problems(
     conn: &mut impl QueryConnection,
     names: &BTreeSet<String>,
 ) -> Result<Vec<String>, DbError> {
-    ownership_problems(conn, names, "drop").await
+    Ok(absent_problems(&installed(conn).await?, names, "drop"))
 }
 
-/// The ownership rule `ALTER EXTENSION` and `DROP EXTENSION` share, for the
-/// action `verb` names (measured on 16.15 and 18.6: a stranger and a member
-/// that does not inherit get 42501, "must be owner of extension").
-async fn ownership_problems(
-    conn: &mut impl QueryConnection,
+/// The sentence for each of `names` that `installed` does not hold, for the
+/// action `verb` names.
+fn absent_problems(
+    installed: &BTreeMap<String, Extension>,
     names: &BTreeSet<String>,
     verb: &str,
-) -> Result<Vec<String>, DbError> {
-    const WHO: &str = "SELECT e.extname::text AS name, pg_catalog.pg_get_userbyid(e.extowner)::text AS owner, (r.rolsuper OR pg_catalog.pg_has_role(current_user, e.extowner, 'USAGE'))::text AS allowed, current_user::text AS me FROM pg_catalog.pg_extension e CROSS JOIN pg_catalog.pg_roles r WHERE r.rolname = current_user";
-    let mut seen = BTreeSet::new();
-    let mut out = Vec::new();
-    for row in conn.query(WHO).await? {
-        let name = text(&row, "name")?;
-        if !names.contains(&name) {
-            continue;
-        }
-        if !flag(&row, "allowed")? {
-            out.push(format!(
-                "extension `{}` is owned by `{}`, and the connected role `{}` is neither a superuser, that owner, nor a member of it that inherits its privileges, so the engine would refuse the {verb} (42501)",
-                Escaped(&name),
-                Escaped(&text(&row, "owner")?),
-                Escaped(&text(&row, "me")?)
-            ));
-        }
-        seen.insert(name);
-    }
-    for missing in names.difference(&seen) {
-        out.push(format!(
-            "extension `{}` is not installed on the target, so there is nothing to {verb}",
-            Escaped(missing)
-        ));
-    }
-    Ok(out)
+) -> Vec<String> {
+    names
+        .iter()
+        .filter(|name| !installed.contains_key(*name))
+        .map(|name| {
+            format!(
+                "extension `{}` is not installed on the target, so there is nothing to {verb}",
+                Escaped(name)
+            )
+        })
+        .collect()
 }
 
 /// The check that runs in the statement's own transaction, *before* a
@@ -381,8 +364,6 @@ pub struct Control {
     /// The version row that is installed now, which is not what a new install
     /// asks for.
     pub installed: bool,
-    pub superuser: bool,
-    pub trusted: bool,
     pub relocatable: bool,
     /// A package with a fixed schema installs there only.
     pub schema: Option<String>,
@@ -445,8 +426,6 @@ pub async fn available(
         let key = (text(&row, "name")?, text(&row, "version")?);
         let control = Control {
             installed: flag(&row, "installed")?,
-            superuser: flag(&row, "superuser")?,
-            trusted: flag(&row, "trusted")?,
             relocatable: flag(&row, "relocatable")?,
             // NULL is the control file naming no fixed schema.
             schema: row.try_get::<&str>("schema")?.map(str::to_owned),
@@ -674,34 +653,21 @@ pub fn requirement_problems_through(
     out
 }
 
-/// What decides whether the connected role can install a package on the target
-/// now: measured on PostgreSQL 16.15 and 18.6, a superuser always can; any
-/// other role can install a package whose control file does not ask for a
-/// superuser (`superuser = false`) with no further privilege, and one marked
-/// `trusted` only with `CREATE` on the database; an untrusted package that asks
-/// for a superuser is refused. `CREATE` on the schema is not asked for by any
-/// of the three, which the engine does not check either.
+/// What the target holds and offers, which [`create_problems`] judges. It holds
+/// nothing about the connected role: whether that role may run the script is the
+/// engine's answer at `apply` (DEC-3502.2).
 #[derive(Debug, Clone)]
 pub struct Target {
     pub installed: BTreeMap<String, Extension>,
     pub available: BTreeMap<(String, String), Control>,
     pub schemas: BTreeSet<String>,
-    pub superuser: bool,
-    pub database_create: bool,
 }
 
-const WHO: &str = "SELECT r.rolsuper::text AS superuser, pg_catalog.has_database_privilege(pg_catalog.current_database(), 'CREATE')::text AS database_create FROM pg_catalog.pg_roles r WHERE r.rolname = current_user";
 const SCHEMAS: &str = "SELECT nspname::text AS name FROM pg_catalog.pg_namespace";
 
 /// The facts [`create_problems`] judges, read on the connection that will run
 /// the statement.
 pub async fn target(conn: &mut impl QueryConnection) -> Result<Target, DbError> {
-    let who = conn.query(WHO).await?;
-    let [who] = who.as_slice() else {
-        return Err(DbError::BadRow(
-            "the connected role has no pg_roles row".into(),
-        ));
-    };
     let mut schemas = BTreeSet::new();
     for row in conn.query(SCHEMAS).await? {
         schemas.insert(text(&row, "name")?);
@@ -710,8 +676,6 @@ pub async fn target(conn: &mut impl QueryConnection) -> Result<Target, DbError> 
         installed: installed(conn).await?,
         available: available(conn).await?,
         schemas,
-        superuser: flag(who, "superuser")?,
-        database_create: flag(who, "database_create")?,
     })
 }
 
@@ -755,51 +719,7 @@ pub fn create_problems(
             Escaped(&wanted.schema)
         )));
     }
-    out.extend(script_privilege(
-        target,
-        name,
-        wanted,
-        "install",
-        "installed",
-    ));
     out
-}
-
-/// Whether the connected role may run the version's script at all: the same
-/// rule for an install and for an update (measured on 16.15 and 18.6, where an
-/// owner without `CREATE` on the database is refused a real update with 42501
-/// and a non-superuser is refused an untrusted package that asks for one).
-fn script_privilege(
-    target: &Target,
-    name: &str,
-    version: &Extension,
-    noun: &str,
-    verb: &str,
-) -> Option<String> {
-    let control = target
-        .available
-        .get(&(name.to_owned(), version.version.clone()))?;
-    if target.superuser || !control.superuser {
-        return None;
-    }
-    let at = |detail: String| {
-        format!(
-            "extension `{}` version `{}` {detail}",
-            Escaped(name),
-            Escaped(&version.version)
-        )
-    };
-    Some(if !control.trusted {
-        at(format!(
-            "is not trusted and its {noun} script needs a superuser; the connected role is not one"
-        ))
-    } else if !target.database_create {
-        at(format!(
-            "is {verb} by a role with CREATE on the database, which the connected role lacks"
-        ))
-    } else {
-        return None;
-    })
 }
 
 /// The versions the engine would walk from `from` to `to`, from its own
@@ -850,9 +770,8 @@ pub async fn update_path(
 /// Why each update in `updates` (name to the version held and the version
 /// wanted) would fail or surprise on the target now, one sentence each
 /// (DEC-2447.10): installed at the version the plan assumed, the engine has a
-/// path, the target version is installable and its prerequisites are held, and
-/// the connected role may run it. `creating` are the packages this plan
-/// installs, which a prerequisite may be.
+/// path, and the target version is installable with its prerequisites held.
+/// `creating` are the packages this plan installs, which a prerequisite may be.
 pub async fn update_problems(
     conn: &mut impl QueryConnection,
     updates: &BTreeMap<String, (Extension, Extension)>,
@@ -863,7 +782,7 @@ pub async fn update_problems(
     }
     let target = target(conn).await?;
     let names: BTreeSet<String> = updates.keys().cloned().collect();
-    let mut out = ownership_problems(conn, &names, "update").await?;
+    let mut out = absent_problems(&target.installed, &names, "update");
     let mut known = target.installed.clone();
     known.extend(creating.iter().map(|(n, d)| (n.clone(), d.clone())));
     for (name, (from, to)) in updates {
@@ -898,62 +817,15 @@ pub async fn update_problems(
             &known,
             &through,
         ));
-        out.extend(script_privilege(&target, name, to, "update", "updated"));
     }
     Ok(out)
-}
-
-/// The direct members of each package in `names` that the connected role does
-/// not own (and cannot act as an owner of), which `ALTER EXTENSION SET SCHEMA`
-/// refuses one by one with 42501: measured on 16.15 and 18.6, a trusted install
-/// leaves its members owned by the bootstrap superuser, so owning the package and
-/// holding `CREATE` on the destination is not enough (DEC-2447.11). Each is named
-/// by what the engine calls it.
-async fn foreign_members(
-    conn: &mut impl QueryConnection,
-    names: &BTreeSet<String>,
-) -> Result<Vec<(String, String, String)>, DbError> {
-    let list = names
-        .iter()
-        .map(|n| crate::emit::literal(n))
-        .collect::<Vec<_>>()
-        .join(", ");
-    let rows = conn
-        .query(&format!(
-            "SELECT e.extname::text AS name, \
-                    pg_catalog.pg_describe_object(d.classid, d.objid, d.objsubid) AS what, \
-                    pg_catalog.pg_get_userbyid(o.owner)::text AS owner \
-               FROM pg_catalog.pg_depend d \
-               JOIN pg_catalog.pg_extension e ON e.oid = d.refobjid \
-               JOIN LATERAL ( \
-                    SELECT proowner AS owner FROM pg_catalog.pg_proc WHERE d.classid = 'pg_catalog.pg_proc'::regclass AND oid = d.objid \
-                    UNION ALL SELECT typowner FROM pg_catalog.pg_type WHERE d.classid = 'pg_catalog.pg_type'::regclass AND oid = d.objid \
-                    UNION ALL SELECT relowner FROM pg_catalog.pg_class WHERE d.classid = 'pg_catalog.pg_class'::regclass AND oid = d.objid \
-                    UNION ALL SELECT oprowner FROM pg_catalog.pg_operator WHERE d.classid = 'pg_catalog.pg_operator'::regclass AND oid = d.objid \
-                    UNION ALL SELECT opcowner FROM pg_catalog.pg_opclass WHERE d.classid = 'pg_catalog.pg_opclass'::regclass AND oid = d.objid \
-                    UNION ALL SELECT opfowner FROM pg_catalog.pg_opfamily WHERE d.classid = 'pg_catalog.pg_opfamily'::regclass AND oid = d.objid \
-                    UNION ALL SELECT collowner FROM pg_catalog.pg_collation WHERE d.classid = 'pg_catalog.pg_collation'::regclass AND oid = d.objid \
-                    UNION ALL SELECT conowner FROM pg_catalog.pg_conversion WHERE d.classid = 'pg_catalog.pg_conversion'::regclass AND oid = d.objid \
-                    UNION ALL SELECT lanowner FROM pg_catalog.pg_language WHERE d.classid = 'pg_catalog.pg_language'::regclass AND oid = d.objid \
-                    ) o ON true \
-               JOIN pg_catalog.pg_roles r ON r.rolname = current_user \
-              WHERE d.refclassid = 'pg_catalog.pg_extension'::regclass AND d.deptype = 'e' \
-                AND e.extname IN ({list}) \
-                AND NOT (r.rolsuper OR pg_catalog.pg_has_role(current_user, o.owner, 'USAGE')) \
-              ORDER BY 1, 2"
-        ))
-        .await?;
-    rows.iter()
-        .map(|r| Ok((text(r, "name")?, text(r, "what")?, text(r, "owner")?)))
-        .collect()
 }
 
 /// Why each move in `moves` (name to the definition it starts from and the one it
 /// ends at) would fail on the target now, one sentence each (DEC-2447.11): the
 /// package stands in the schema the plan assumed and is relocatable (for a move
-/// that follows an update, at the version the update leaves), the destination
-/// exists and the connected role may create in it, and the role owns the package
-/// and every member. `updating` are the packages this plan also updates.
+/// that follows an update, at the version the update leaves) and the destination
+/// exists. `updating` are the packages this plan also updates.
 pub async fn move_problems(
     conn: &mut impl QueryConnection,
     moves: &BTreeMap<String, (Extension, Extension)>,
@@ -964,15 +836,7 @@ pub async fn move_problems(
     }
     let target = target(conn).await?;
     let names: BTreeSet<String> = moves.keys().cloned().collect();
-    let mut out = ownership_problems(conn, &names, "move").await?;
-    for (name, member, owner) in foreign_members(conn, &names).await? {
-        out.push(format!(
-            "extension `{}`: {} is owned by `{}`, which the connected role is not and cannot act as, so the engine would refuse to move it (42501)",
-            Escaped(&name),
-            Escaped(&member),
-            Escaped(&owner)
-        ));
-    }
+    let mut out = absent_problems(&target.installed, &names, "move");
     for (name, (from, to)) in moves {
         let held = target.installed.get(name);
         if held.is_some_and(|held| {
@@ -1011,28 +875,9 @@ pub async fn move_problems(
                 Escaped(name),
                 Escaped(&to.schema)
             ));
-        } else if !has_schema_create(conn, &to.schema).await? {
-            out.push(format!(
-                "extension `{}` would move to schema `{}`, where the connected role lacks CREATE (42501)",
-                Escaped(name),
-                Escaped(&to.schema)
-            ));
         }
     }
     Ok(out)
-}
-
-async fn has_schema_create(conn: &mut impl QueryConnection, schema: &str) -> Result<bool, DbError> {
-    let rows = conn
-        .query(&format!(
-            "SELECT pg_catalog.has_schema_privilege(current_user, {}, 'CREATE')::text AS allowed",
-            crate::emit::literal(schema)
-        ))
-        .await?;
-    rows.first()
-        .map(|r| flag(r, "allowed"))
-        .transpose()?
-        .ok_or_else(|| DbError::BadRow("the schema privilege read returned no row".into()))
 }
 
 /// The objects schema `schema` holds now, of the classes a package's members come
@@ -1287,8 +1132,6 @@ mod tests {
     fn control(schema: Option<&str>, requires: &[&str]) -> Control {
         Control {
             installed: false,
-            superuser: true,
-            trusted: true,
             relocatable: true,
             schema: schema.map(str::to_owned),
             requires: requires.iter().map(|r| (*r).to_owned()).collect(),
@@ -1374,25 +1217,11 @@ mod tests {
         assert!(found.iter().all(|f| !f.contains("target")));
     }
 
-    fn facts(superuser: bool, database_create: bool) -> Target {
-        let mut available = catalog();
-        // `superuser` and `trusted` as a control file spells them: the three
-        // kinds the engine tells apart (measured on PostgreSQL 16.15 and 18.6).
-        for (key, superuser, trusted) in [
-            (("citext", "1.6"), true, true),
-            (("fixed", "1.0"), true, false),
-            (("earthdistance", "1.1"), false, false),
-        ] {
-            let c = available.get_mut(&(key.0.into(), key.1.into())).unwrap();
-            c.superuser = superuser;
-            c.trusted = trusted;
-        }
+    fn facts() -> Target {
         Target {
             installed: [("held".to_owned(), wanted("ext", "1.0"))].into(),
-            available,
+            available: catalog(),
             schemas: ["ext".to_owned(), "fixed".to_owned()].into(),
-            superuser,
-            database_create,
         }
     }
 
@@ -1401,28 +1230,8 @@ mod tests {
     }
 
     #[test]
-    fn what_the_connected_role_may_install_follows_the_control_file() {
-        let (plain, creator) = (facts(false, false), facts(false, true));
-        let (citext, fixed) = (wanted("ext", "1.6"), wanted("fixed", "1.0"));
-        // A trusted package needs CREATE on the database, and only that.
-        assert!(create(&creator, "citext", &citext).is_empty());
-        let refused = create(&plain, "citext", &citext);
-        assert!(refused[0].contains("CREATE on the database"), "{refused:?}");
-        // An untrusted one that asks for a superuser is refused whatever else
-        // the role holds; a superuser installs it.
-        let refused = create(&creator, "fixed", &fixed);
-        assert!(refused[0].contains("needs a superuser"), "{refused:?}");
-        assert!(create(&facts(true, false), "fixed", &fixed).is_empty());
-        // A package that does not ask for a superuser needs no privilege.
-        assert!(create(&plain, "earthdistance", &wanted("ext", "1.1")).len() == 1);
-        let mut easy = plain.clone();
-        easy.installed.insert("cube".into(), wanted("ext", "1.0"));
-        assert!(create(&easy, "earthdistance", &wanted("ext", "1.1")).is_empty());
-    }
-
-    #[test]
     fn an_installed_name_or_a_missing_schema_is_refused_before_a_statement() {
-        let target = facts(true, true);
+        let target = facts();
         let held = create(&target, "held", &wanted("ext", "1.0"));
         assert!(
             held.iter().any(|p| p.contains("already installed")),
@@ -1433,12 +1242,30 @@ mod tests {
         assert!(absent[0].contains("does not have"), "{absent:?}");
         // The same facts with the schema and a free name have no problem.
         assert!(create(&target, "citext", &wanted("ext", "1.6")).is_empty());
-        // A pinned prerequisite of the same plan is a known package, as an
-        // installed one is.
+        // A missing prerequisite is named, and a pinned one of the same plan is
+        // a known package, as an installed one is.
+        assert_eq!(
+            create(&target, "earthdistance", &wanted("ext", "1.1")).len(),
+            1
+        );
         let pinned = [("cube".to_owned(), wanted("ext", "1.5"))].into();
         assert!(
             create_problems(&target, "earthdistance", &wanted("ext", "1.1"), &pinned).is_empty()
         );
+    }
+
+    #[test]
+    fn only_a_package_the_target_does_not_hold_is_named_as_absent() {
+        let installed = [("held".to_owned(), wanted("ext", "1.0"))].into();
+        let asked = ["held".to_owned(), "gone".to_owned()].into();
+        let found = absent_problems(&installed, &asked, "move");
+        assert_eq!(found.len(), 1, "{found:?}");
+        assert!(
+            found[0].contains("`gone` is not installed") && found[0].contains("to move"),
+            "{found:?}"
+        );
+        let held = ["held".to_owned()].into();
+        assert!(absent_problems(&installed, &held, "drop").is_empty());
     }
 
     /// A drop is exactly `DROP EXTENSION name RESTRICT` with the boundary the
@@ -2303,30 +2130,6 @@ mod tests {
         );
     }
 
-    #[test]
-    fn what_the_connected_role_may_update_follows_the_target_versions_control_file() {
-        let (plain, creator) = (facts(false, false), facts(false, true));
-        let (citext, fixed) = (wanted("ext", "1.6"), wanted("fixed", "1.0"));
-        let ask =
-            |t: &Target, n: &str, v: &Extension| script_privilege(t, n, v, "update", "updated");
-        assert!(ask(&creator, "citext", &citext).is_none());
-        let refused = ask(&plain, "citext", &citext).unwrap();
-        assert!(
-            refused.contains("is updated by a role with CREATE on the database"),
-            "{refused}"
-        );
-        let refused = ask(&creator, "fixed", &fixed).unwrap();
-        assert!(
-            refused.contains("update script needs a superuser"),
-            "{refused}"
-        );
-        assert!(ask(&facts(true, false), "fixed", &fixed).is_none());
-        // A package that asks for no superuser needs nothing, and a version the
-        // server does not list is for `requirement_problems` to name.
-        assert!(ask(&plain, "earthdistance", &wanted("ext", "1.1")).is_none());
-        assert!(ask(&plain, "nosuch", &wanted("ext", "1.0")).is_none());
-    }
-
     /// A database of its own on each pinned server, so no other test sees the
     /// package. Returns the admin connection, the database name and a
     /// connection to it.
@@ -2582,116 +2385,6 @@ mod tests {
             );
             discard(admin, db, target).await;
             discard(admin2, db2, other).await;
-        }
-    }
-
-    /// The rule `create_problems` applies to the connected role is what the
-    /// engine does, for each kind of control file, with and without `CREATE` on
-    /// the database. A rule that said yes where the engine says no would plan an
-    /// install that fails at apply; one that said no would refuse a valid plan.
-    #[tokio::test]
-    #[ignore = "needs both live PostgreSQL versions; PBPS_TEST_PG_DB and PBPS_TEST_PG_OLD_DB"]
-    async fn the_privilege_rule_is_what_the_engine_does_for_each_kind_of_control_file() {
-        for variable in ["PBPS_TEST_PG_OLD_DB", "PBPS_TEST_PG_DB"] {
-            let base = std::env::var(variable).expect("live PostgreSQL fixture setting");
-            let (mut admin, db, mut owner) = fresh(variable, "priv").await;
-            let role = role_name("priv", &db);
-            admin
-                .execute(&format!(
-                    "CREATE ROLE {role} LOGIN PASSWORD 'priv' NOSUPERUSER NOCREATEDB; \
-                     GRANT CONNECT ON DATABASE {db} TO {role}"
-                ))
-                .await
-                .unwrap();
-            owner
-                .execute(&format!("CREATE SCHEMA ext AUTHORIZATION {role}"))
-                .await
-                .unwrap();
-            // The three kinds: asks for no superuser, trusted, and untrusted
-            // with a superuser (a contrib package that is neither).
-            let packages = ["nonsu2447", "citext", "file_fdw"];
-            let mut agreed = 0;
-            for create_on_database in [false, true] {
-                admin
-                    .execute(&format!(
-                        "{} CREATE ON DATABASE {db} {} {role}",
-                        if create_on_database {
-                            "GRANT"
-                        } else {
-                            "REVOKE"
-                        },
-                        if create_on_database { "TO" } else { "FROM" }
-                    ))
-                    .await
-                    .unwrap();
-                let words: Vec<_> = base
-                    .split_whitespace()
-                    .filter(|w| !w.starts_with("user=") && !w.starts_with("password="))
-                    .collect();
-                let as_role = format!("{} user={role} password=priv dbname={db}", words.join(" "));
-                let mut conn = pbps_db::Conn::connect(pbps_db::Driver::Postgres, &as_role)
-                    .await
-                    .unwrap();
-                let facts = target(&mut conn).await.unwrap();
-                assert!(!facts.superuser);
-                assert_eq!(facts.database_create, create_on_database);
-                for name in packages {
-                    let version = facts
-                        .available
-                        .keys()
-                        .filter(|(n, _)| n == name)
-                        .map(|(_, v)| v.clone())
-                        .next_back()
-                        .unwrap();
-                    let wanted = Extension {
-                        schema: "ext".into(),
-                        version,
-                    };
-                    let predicted = create_problems(&facts, name, &wanted, &BTreeMap::new());
-                    let tried = conn
-                        .execute(&format!(
-                            "CREATE EXTENSION {name} SCHEMA ext VERSION '{}'",
-                            wanted.version
-                        ))
-                        .await;
-                    assert_eq!(
-                        predicted.is_empty(),
-                        tried.is_ok(),
-                        "{variable} {name} database CREATE {create_on_database}: \
-                         rule {predicted:?}, engine {tried:?}"
-                    );
-                    if tried.is_ok() {
-                        conn.execute(&format!("DROP EXTENSION {name}"))
-                            .await
-                            .unwrap();
-                    }
-                    agreed += 1;
-                }
-            }
-            assert_eq!(agreed, 6);
-            // Negative: a superuser is never refused for privilege, whatever
-            // the control file says.
-            let facts = target(&mut owner).await.unwrap();
-            assert!(facts.superuser);
-            let untrusted = facts
-                .available
-                .keys()
-                .filter(|(n, _)| n == "file_fdw")
-                .map(|(_, v)| v.clone())
-                .next_back()
-                .unwrap();
-            let wanted = Extension {
-                schema: "ext".into(),
-                version: untrusted,
-            };
-            assert!(create_problems(&facts, "file_fdw", &wanted, &BTreeMap::new()).is_empty());
-            admin
-                .execute(&format!("DROP DATABASE {db} WITH (FORCE)"))
-                .await
-                .unwrap();
-            admin.execute(&format!("DROP OWNED BY {role}")).await.ok();
-            admin.execute(&format!("DROP ROLE {role}")).await.unwrap();
-            assert_no_role_is_left(&mut admin, &db).await;
         }
     }
 
@@ -3032,63 +2725,37 @@ mod tests {
         }
     }
 
-    /// `DROP EXTENSION` needs ownership of the package and nothing else: the
-    /// rule `drop_problems` states is what the engine does for a superuser, the
-    /// owner, a member that inherits the owner's privileges, one that does not,
-    /// and a stranger (measured on 16.15 and 18.6).
+    /// The drop check names a package that is not installed, and says nothing
+    /// about who is asking: a role that does not own the package passes it, and
+    /// the engine refuses that role's `DROP EXTENSION` with 42501
+    /// (DEC-3502.2).
     #[tokio::test]
     #[ignore = "needs both live PostgreSQL versions; PBPS_TEST_PG_DB and PBPS_TEST_PG_OLD_DB"]
-    async fn the_connected_role_may_drop_what_it_owns_and_nothing_else() {
+    async fn the_drop_check_asks_whether_it_is_installed_and_not_who_owns_it() {
         for variable in ["PBPS_TEST_PG_OLD_DB", "PBPS_TEST_PG_DB"] {
             let (mut admin, db, mut conn) = fresh(variable, "dropown").await;
-            let [own, member, loose, stranger] = ["own", "member", "loose", "stranger"]
-                .map(|r| role_name(&format!("drop_{r}"), &db));
+            let stranger = role_name("drop_stranger", &db);
             admin
-                .execute(&format!(
-                    "CREATE ROLE {own} NOLOGIN; CREATE ROLE {member} NOLOGIN; \
-                     CREATE ROLE {loose} NOLOGIN; CREATE ROLE {stranger} NOLOGIN; \
-                     GRANT {own} TO {member}; GRANT {own} TO {loose} WITH INHERIT FALSE"
-                ))
+                .execute(&format!("CREATE ROLE {stranger} NOLOGIN"))
                 .await
                 .unwrap();
-            conn.execute(&format!(
-                "CREATE SCHEMA ext; GRANT ALL ON SCHEMA ext TO {own}; GRANT CREATE ON DATABASE {db} TO {own}; \
-                 SET ROLE {own}; CREATE EXTENSION nonsu2447 SCHEMA ext; RESET ROLE"
-            ))
-            .await
-            .unwrap();
+            conn.execute("CREATE SCHEMA ext; CREATE EXTENSION nonsu2447 SCHEMA ext")
+                .await
+                .unwrap();
             let names: BTreeSet<String> = ["nonsu2447".to_owned()].into();
-            // The superuser connection first.
-            assert!(drop_problems(&mut conn, &names).await.unwrap().is_empty());
-            for (role, allowed) in [
-                (&own, true),
-                (&member, true),
-                (&loose, false),
-                (&stranger, false),
-            ] {
-                conn.execute(&format!("SET ROLE {role}")).await.unwrap();
-                let problems = drop_problems(&mut conn, &names).await.unwrap();
-                conn.execute("BEGIN").await.unwrap();
-                let tried = conn.execute("DROP EXTENSION nonsu2447 RESTRICT").await;
-                conn.execute("ROLLBACK").await.unwrap();
-                conn.execute("RESET ROLE").await.unwrap();
-                assert_eq!(
-                    problems.is_empty(),
-                    allowed,
-                    "{variable} {role}: {problems:?}"
-                );
-                assert_eq!(
-                    tried.is_ok(),
-                    allowed,
-                    "{variable} {role}: the engine said {tried:?}"
-                );
-                if !allowed {
-                    assert!(
-                        problems[0].contains("42501") && problems[0].contains(&own),
-                        "{problems:?}"
-                    );
-                }
-            }
+            conn.execute(&format!("SET ROLE {stranger}")).await.unwrap();
+            let problems = drop_problems(&mut conn, &names).await.unwrap();
+            assert!(problems.is_empty(), "{variable}: {problems:?}");
+            let refused = conn
+                .execute("DROP EXTENSION nonsu2447 RESTRICT")
+                .await
+                .unwrap_err();
+            assert_eq!(
+                refused.server_error_code().as_deref(),
+                Some("42501"),
+                "{refused}"
+            );
+            conn.execute("RESET ROLE").await.unwrap();
             // Negative: a package that is not installed is named.
             let missing: BTreeSet<String> = ["absent2447".to_owned()].into();
             let problems = drop_problems(&mut conn, &missing).await.unwrap();
@@ -3099,18 +2766,13 @@ mod tests {
                 .await
                 .unwrap();
             admin
-                .execute(&format!(
-                    "DROP OWNED BY {own}, {member}, {loose}, {stranger}"
-                ))
-                .await
-                .ok();
-            admin
-                .execute(&format!("DROP ROLE {own}, {member}, {loose}, {stranger}"))
+                .execute(&format!("DROP ROLE {stranger}"))
                 .await
                 .unwrap();
             assert_no_role_is_left(&mut admin, &db).await;
         }
     }
+
     /// A pin for `name`, `from` to `to`, built the way the planner does: the
     /// manifest the target holds, and the one an engine that ran the update
     /// holds afterwards (here the same engine, inside a transaction it rolls
@@ -3350,116 +3012,40 @@ mod tests {
         }
     }
 
-    /// An update needs ownership of the package and nothing else when the
-    /// control file asks for no superuser: the rule `update_problems` states is
-    /// what the engine does for a superuser, the owner, a member that inherits
-    /// the owner's privileges, one that does not, and a stranger (measured on
-    /// 16.15 and 18.6), and it names a package that is not at the version the
-    /// plan assumed, one with no path and one that is absent.
+    /// The update check names a package that is absent, not at the version the
+    /// plan assumed, or with no path, and says nothing about who is asking: a
+    /// role that does not own the package passes it, and the engine refuses
+    /// that role's `ALTER EXTENSION` with 42501 (DEC-3502.2).
     #[tokio::test]
     #[ignore = "needs both live PostgreSQL versions; PBPS_TEST_PG_DB and PBPS_TEST_PG_OLD_DB"]
-    async fn the_connected_role_may_update_what_it_owns_and_nothing_else() {
+    async fn the_update_check_asks_what_is_installed_and_not_who_owns_it() {
         for variable in ["PBPS_TEST_PG_OLD_DB", "PBPS_TEST_PG_DB"] {
             let (mut admin, db, mut conn) = fresh(variable, "updown").await;
-            let [own, member, loose, stranger] =
-                ["own", "member", "loose", "stranger"].map(|r| role_name(&format!("upd_{r}"), &db));
+            let stranger = role_name("upd_stranger", &db);
             admin
-                .execute(&format!(
-                    "CREATE ROLE {own} NOLOGIN; CREATE ROLE {member} NOLOGIN; \
-                     CREATE ROLE {loose} NOLOGIN; CREATE ROLE {stranger} NOLOGIN; \
-                     GRANT {own} TO {member}; GRANT {own} TO {loose} WITH INHERIT FALSE"
-                ))
+                .execute(&format!("CREATE ROLE {stranger} NOLOGIN"))
                 .await
                 .unwrap();
-            conn.execute(&format!(
-                "CREATE SCHEMA ext; GRANT ALL ON SCHEMA ext TO {own}; GRANT CREATE ON DATABASE {db} TO {own}; \
-                 SET ROLE {own}; CREATE EXTENSION upd2447 SCHEMA ext VERSION '1.0'; RESET ROLE"
-            ))
-            .await
-            .unwrap();
+            conn.execute("CREATE SCHEMA ext; CREATE EXTENSION upd2447 SCHEMA ext VERSION '1.0'")
+                .await
+                .unwrap();
             let (from, to) = (wanted("ext", "1.0"), wanted("ext", "1.1"));
             let updates: BTreeMap<String, (Extension, Extension)> =
                 [("upd2447".to_owned(), (from.clone(), to.clone()))].into();
             let none = BTreeMap::new();
-            assert!(
-                update_problems(&mut conn, &updates, &none)
-                    .await
-                    .unwrap()
-                    .is_empty()
+            conn.execute(&format!("SET ROLE {stranger}")).await.unwrap();
+            let problems = update_problems(&mut conn, &updates, &none).await.unwrap();
+            assert!(problems.is_empty(), "{variable}: {problems:?}");
+            let refused = conn
+                .execute("ALTER EXTENSION upd2447 UPDATE TO '1.1'")
+                .await
+                .unwrap_err();
+            assert_eq!(
+                refused.server_error_code().as_deref(),
+                Some("42501"),
+                "{refused}"
             );
-            for (role, allowed) in [
-                (&own, true),
-                (&member, true),
-                (&loose, false),
-                (&stranger, false),
-            ] {
-                conn.execute(&format!("SET ROLE {role}")).await.unwrap();
-                let problems = update_problems(&mut conn, &updates, &none).await.unwrap();
-                conn.execute("BEGIN").await.unwrap();
-                let tried = conn
-                    .execute("ALTER EXTENSION upd2447 UPDATE TO '1.1'")
-                    .await;
-                conn.execute("ROLLBACK").await.unwrap();
-                conn.execute("RESET ROLE").await.unwrap();
-                assert_eq!(
-                    problems.is_empty(),
-                    allowed,
-                    "{variable} {role}: {problems:?}"
-                );
-                assert_eq!(
-                    tried.is_ok(),
-                    allowed,
-                    "{variable} {role}: the engine said {tried:?}"
-                );
-                if !allowed {
-                    assert!(
-                        problems[0].contains("42501") && problems[0].contains(&own),
-                        "{problems:?}"
-                    );
-                }
-            }
-            // A trusted package that asks for a superuser needs `CREATE` on the
-            // database as well, for a real update: the engine refuses the owner
-            // without it (42501), and the rule says so first.
-            conn.execute(&format!(
-                "SET ROLE {own}; CREATE EXTENSION hstore SCHEMA ext VERSION '1.4'; RESET ROLE"
-            ))
-            .await
-            .unwrap();
-            let trusted: BTreeMap<String, (Extension, Extension)> = [(
-                "hstore".to_owned(),
-                (wanted("ext", "1.4"), wanted("ext", "1.5")),
-            )]
-            .into();
-            for (create, allowed) in [(true, true), (false, false)] {
-                if !create {
-                    conn.execute(&format!("REVOKE CREATE ON DATABASE {db} FROM {own}"))
-                        .await
-                        .unwrap();
-                }
-                conn.execute(&format!("SET ROLE {own}")).await.unwrap();
-                let problems = update_problems(&mut conn, &trusted, &none).await.unwrap();
-                conn.execute("BEGIN").await.unwrap();
-                let tried = conn.execute("ALTER EXTENSION hstore UPDATE TO '1.5'").await;
-                conn.execute("ROLLBACK").await.unwrap();
-                conn.execute("RESET ROLE").await.unwrap();
-                assert_eq!(
-                    problems.is_empty(),
-                    allowed,
-                    "{variable} create={create}: {problems:?}"
-                );
-                assert_eq!(
-                    tried.is_ok(),
-                    allowed,
-                    "{variable} create={create}: the engine said {tried:?}"
-                );
-                if !allowed {
-                    assert!(
-                        problems[0].contains("CREATE on the database"),
-                        "{problems:?}"
-                    );
-                }
-            }
+            conn.execute("RESET ROLE").await.unwrap();
             // Negatives: not at the assumed version, no path, absent.
             let held: BTreeMap<String, (Extension, Extension)> =
                 [("upd2447".to_owned(), (wanted("ext", "1.1"), to.clone()))].into();
@@ -3490,131 +3076,58 @@ mod tests {
                 .await
                 .unwrap();
             admin
-                .execute(&format!(
-                    "DROP OWNED BY {own}, {member}, {loose}, {stranger}"
-                ))
-                .await
-                .ok();
-            admin
-                .execute(&format!("DROP ROLE {own}, {member}, {loose}, {stranger}"))
+                .execute(&format!("DROP ROLE {stranger}"))
                 .await
                 .unwrap();
             assert_no_role_is_left(&mut admin, &db).await;
         }
     }
 
-    /// `ALTER EXTENSION SET SCHEMA` needs ownership of the package and of every
-    /// member, `CREATE` on the destination, and a relocatable package: the rule
-    /// `move_problems` states is what the engine does for a superuser, the owner,
-    /// a member that inherits, one that does not, a stranger, a destination the
-    /// role cannot create in, a package whose members the role does not own (a
-    /// trusted install leaves them to the superuser) and a package that is not
-    /// relocatable (measured on 16.15 and 18.6).
+    /// The move check names a destination that does not exist, a package that
+    /// is not where the plan assumed and one that is not relocatable, and says
+    /// nothing about who is asking: a role that does not own the package passes
+    /// it, and the engine refuses that role's `SET SCHEMA` with 42501
+    /// (DEC-3502.2).
     #[tokio::test]
     #[ignore = "needs both live PostgreSQL versions; PBPS_TEST_PG_DB and PBPS_TEST_PG_OLD_DB"]
-    async fn the_connected_role_may_move_what_it_owns_with_every_member_and_nothing_else() {
+    async fn the_move_check_asks_where_it_can_go_and_not_who_owns_it() {
         for variable in ["PBPS_TEST_PG_OLD_DB", "PBPS_TEST_PG_DB"] {
             let (mut admin, db, mut conn) = fresh(variable, "moveown").await;
-            let [own, member, loose, stranger] =
-                ["own", "member", "loose", "stranger"].map(|r| role_name(&format!("mov_{r}"), &db));
+            let stranger = role_name("mov_stranger", &db);
             admin
-                .execute(&format!(
-                    "CREATE ROLE {own} NOLOGIN; CREATE ROLE {member} NOLOGIN; \
-                     CREATE ROLE {loose} NOLOGIN; CREATE ROLE {stranger} NOLOGIN; \
-                     GRANT {own} TO {member}; GRANT {own} TO {loose} WITH INHERIT FALSE"
-                ))
+                .execute(&format!("CREATE ROLE {stranger} NOLOGIN"))
                 .await
                 .unwrap();
-            conn.execute(&format!(
+            conn.execute(
                 "CREATE SCHEMA ext; CREATE SCHEMA dest; \
-                 GRANT ALL ON SCHEMA ext, dest TO {own}, {member}, {loose}, {stranger}; \
-                 GRANT CREATE ON DATABASE {db} TO {own}; \
-                 SET ROLE {own}; CREATE EXTENSION upd2447 SCHEMA ext VERSION '1.0'; \
-                 CREATE EXTENSION hstore SCHEMA ext VERSION '1.4'; RESET ROLE"
-            ))
+                 CREATE EXTENSION upd2447 SCHEMA ext VERSION '1.0'",
+            )
             .await
             .unwrap();
-            let step = |name: &str, to: &str| -> BTreeMap<String, (Extension, Extension)> {
-                let version = if name == "hstore" { "1.4" } else { "1.0" };
+            let step = |to: &str| -> BTreeMap<String, (Extension, Extension)> {
                 [(
-                    name.to_owned(),
-                    (wanted("ext", version), wanted(to, version)),
+                    "upd2447".to_owned(),
+                    (wanted("ext", "1.0"), wanted(to, "1.0")),
                 )]
                 .into()
             };
             let none = BTreeSet::new();
-            // The engine and the rule, for one role and one package.
-            let both = |role: String, name: &'static str, to: &'static str| {
-                let step = step(name, to);
-                (role, name, to, step)
-            };
-            let mut conn = conn;
-            for (role, name, to, allowed) in [
-                (&own, "upd2447", "dest", true),
-                (&member, "upd2447", "dest", true),
-                (&loose, "upd2447", "dest", false),
-                (&stranger, "upd2447", "dest", false),
-                // A trusted package: its members belong to the superuser.
-                (&own, "hstore", "dest", false),
-            ] {
-                let (role, name, to, moves) = both(role.clone(), name, to);
-                conn.execute(&format!("SET ROLE {role}")).await.unwrap();
-                let problems = move_problems(&mut conn, &moves, &none).await.unwrap();
-                conn.execute("BEGIN").await.unwrap();
-                let tried = conn
-                    .execute(&format!("ALTER EXTENSION {name} SET SCHEMA {to}"))
-                    .await;
-                conn.execute("ROLLBACK").await.unwrap();
-                conn.execute("RESET ROLE").await.unwrap();
-                assert_eq!(
-                    problems.is_empty(),
-                    allowed,
-                    "{variable} {role} {name}: {problems:?}"
-                );
-                assert_eq!(
-                    tried.is_ok(),
-                    allowed,
-                    "{variable} {role} {name}: the engine said {tried:?}"
-                );
-            }
-            // The refusals name what is wrong: the package owner, a member and
-            // its owner.
             conn.execute(&format!("SET ROLE {stranger}")).await.unwrap();
-            let found = move_problems(&mut conn, &step("upd2447", "dest"), &none)
+            let problems = move_problems(&mut conn, &step("dest"), &none)
                 .await
                 .unwrap();
-            assert!(
-                found
-                    .iter()
-                    .any(|p| p.contains("42501") && p.contains(&own)),
-                "{found:?}"
+            assert!(problems.is_empty(), "{variable}: {problems:?}");
+            let refused = conn
+                .execute("ALTER EXTENSION upd2447 SET SCHEMA dest")
+                .await
+                .unwrap_err();
+            assert_eq!(
+                refused.server_error_code().as_deref(),
+                Some("42501"),
+                "{refused}"
             );
             conn.execute("RESET ROLE").await.unwrap();
-            conn.execute(&format!("SET ROLE {own}")).await.unwrap();
-            let found = move_problems(&mut conn, &step("hstore", "dest"), &none)
-                .await
-                .unwrap();
-            assert!(
-                found
-                    .iter()
-                    .any(|p| p.contains("is owned by `postgres`") || p.contains("cannot act as")),
-                "{found:?}"
-            );
-            // No CREATE on the destination, and a destination that is not there.
-            conn.execute("RESET ROLE").await.unwrap();
-            conn.execute(&format!("REVOKE CREATE ON SCHEMA dest FROM {own}"))
-                .await
-                .unwrap();
-            conn.execute(&format!("SET ROLE {own}")).await.unwrap();
-            let found = move_problems(&mut conn, &step("upd2447", "dest"), &none)
-                .await
-                .unwrap();
-            assert!(
-                found.iter().any(|p| p.contains("lacks CREATE")),
-                "{found:?}"
-            );
-            conn.execute("RESET ROLE").await.unwrap();
-            let found = move_problems(&mut conn, &step("upd2447", "nosuch"), &none)
+            let found = move_problems(&mut conn, &step("nosuch"), &none)
                 .await
                 .unwrap();
             assert!(
@@ -3650,15 +3163,15 @@ mod tests {
                     .unwrap()
                     .is_empty()
             );
-            // The roles own nothing outside the database, so they go once it
-            // is gone. `discard` drops the database alone.
+            // The role owns nothing outside the database, so it goes once that
+            // is gone.
             drop(conn);
             admin
                 .execute(&format!("DROP DATABASE {db} WITH (FORCE)"))
                 .await
                 .unwrap();
             admin
-                .execute(&format!("DROP ROLE {own}, {member}, {loose}, {stranger}"))
+                .execute(&format!("DROP ROLE {stranger}"))
                 .await
                 .unwrap();
             assert_no_role_is_left(&mut admin, &db).await;

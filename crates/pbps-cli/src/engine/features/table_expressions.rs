@@ -170,8 +170,8 @@ impl Feature<pbps_pg::Postgres> for Postgres {
             pbps_pg::table_expressions::Moment::Statement,
             change,
         )
-        .await
-        .and_then(pbps_pg::table_expressions::Vetted::admitted)
+        .await?
+        .admitted()
         .map_err(anyhow::Error::msg)?;
         Ok(())
     }
@@ -210,7 +210,7 @@ async fn vet_table_expressions(
     within: pbps_db::TransactionOwner,
     moment: pbps_pg::table_expressions::Moment,
     change: &pbps_model::Change,
-) -> Result<pbps_pg::table_expressions::Vetted, String> {
+) -> Result<pbps_pg::table_expressions::Vetted, pbps_pg::table_expressions::Unvetted> {
     pbps_pg::table_expressions::vet_change(conn, admission, within, moment, change).await
 }
 

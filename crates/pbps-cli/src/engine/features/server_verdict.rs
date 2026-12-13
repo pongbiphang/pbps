@@ -11,8 +11,7 @@
 //!
 //! [`Postgres`] answers that nothing is refused and reads nothing. [`Mssql`]
 //! reads the server's edition. [`Sqlite`] checks the connection, the library and
-//! the ledger, and at apply whether the file can be written, and refuses every
-//! `strategy: online`. [`Absent`] is for an engine with no step: it refuses a
+//! the ledger, and refuses every `strategy: online`. [`Absent`] is for an engine with no step: it refuses a
 //! plan with an online hint or a rewrite that depends on the edition, and
 //! otherwise answers that nothing is refused.
 
@@ -213,14 +212,13 @@ pub(crate) struct Sqlite;
 impl Sqlite {
     /// Shared connection, library, ledger and `strategy: online` preflight for
     /// both [`PlanSession::server_limits`](crate::engine::PlanSession::server_limits)
-    /// (`Stage::Plan`) and
-    /// [`ApplySession::preflight_limits`](crate::engine::ApplySession::preflight_limits)
-    /// (`Stage::Apply`), so the two gates cannot drift.
+    /// and
+    /// [`ApplySession::preflight_limits`](crate::engine::ApplySession::preflight_limits),
+    /// so the two gates cannot drift.
     fn preflight_verdict(
         dialect: &pbps_sqlite::dialect::Sqlite,
         conn: &mut Conn,
         changes: &ChangeSet,
-        stage: pbps_sqlite::preflight::Stage,
     ) -> anyhow::Result<EditionVerdict> {
         let c = sqlite_conn(conn)?;
         let online: Vec<String> = changes
@@ -236,7 +234,7 @@ impl Sqlite {
                 online.join(", ")
             );
         }
-        let verdict = pbps_sqlite::preflight::before_apply(c, changes, dialect.floor(), stage)?;
+        let verdict = pbps_sqlite::preflight::before_apply(c, changes, dialect.floor())?;
         if !verdict.problems.is_empty() {
             anyhow::bail!("{}", pbps_sqlite::preflight::refusal(&verdict.problems));
         }
@@ -251,22 +249,20 @@ impl Sqlite {
 impl Feature<pbps_sqlite::dialect::Sqlite> for Sqlite {
     const PRESENT: bool = true;
 
-    /// Every check but whether the file can be written.
     async fn at_plan(
         dialect: &pbps_sqlite::dialect::Sqlite,
         conn: &mut Conn,
         changes: &ChangeSet,
     ) -> anyhow::Result<EditionVerdict> {
-        Self::preflight_verdict(dialect, conn, changes, pbps_sqlite::preflight::Stage::Plan)
+        Self::preflight_verdict(dialect, conn, changes)
     }
 
-    /// The same checks and the probe that the file can be written.
     async fn at_apply(
         dialect: &pbps_sqlite::dialect::Sqlite,
         conn: &mut Conn,
         changes: &ChangeSet,
     ) -> anyhow::Result<EditionVerdict> {
-        Self::preflight_verdict(dialect, conn, changes, pbps_sqlite::preflight::Stage::Apply)
+        Self::preflight_verdict(dialect, conn, changes)
     }
 }
 
@@ -442,37 +438,6 @@ mod tests {
         ]
     }
 
-    /// A directory nothing can be made in until this is dropped, so that SQLite
-    /// cannot make a journal beside the file in it. `None` where this process
-    /// ignores directory permissions, as `pbps-sqlite`'s own tests allow for.
-    #[cfg(unix)]
-    struct Protected(std::path::PathBuf);
-
-    #[cfg(unix)]
-    impl Protected {
-        fn around(file: &std::path::Path) -> Option<Self> {
-            use std::os::unix::fs::PermissionsExt;
-            let dir = file.parent().expect("a directory").to_path_buf();
-            std::fs::set_permissions(&dir, std::fs::Permissions::from_mode(0o555)).expect("chmod");
-            let protected = Self(dir);
-            let probe = protected.0.join("probe");
-            if std::fs::File::create(&probe).is_ok() {
-                std::fs::remove_file(&probe).expect("removed");
-                eprintln!("skipped: this process ignores directory permissions");
-                return None;
-            }
-            Some(protected)
-        }
-    }
-
-    #[cfg(unix)]
-    impl Drop for Protected {
-        fn drop(&mut self) {
-            use std::os::unix::fs::PermissionsExt;
-            let _ = std::fs::set_permissions(&self.0, std::fs::Permissions::from_mode(0o755));
-        }
-    }
-
     #[test]
     fn only_sql_server_and_sqlite_ask_their_server_about_a_plan() {
         assert!(!is_present::<pbps_pg::Postgres>());
@@ -604,25 +569,6 @@ mod tests {
         now(at_apply(&dialect, &mut conn, &empty)).expect("clean again");
     }
 
-    #[cfg(unix)]
-    #[test]
-    fn sqlite_refuses_a_file_that_cannot_be_written_at_apply_only() {
-        let (tmp, mut conn) = TempDb::create();
-        let dialect = Lite::default();
-        let empty = set(Vec::new());
-        let Some(protected) = Protected::around(tmp.path()) else {
-            return;
-        };
-        now(at_plan(&dialect, &mut conn, &empty)).expect("a plan writes nothing");
-        let refused = now(at_apply(&dialect, &mut conn, &empty))
-            .expect_err("no journal can be made")
-            .to_string();
-        assert!(refused.contains("write-protected"), "{refused}");
-        // Negative: with the directory writable again, apply passes.
-        drop(protected);
-        now(at_apply(&dialect, &mut conn, &empty)).expect("writable");
-    }
-
     #[test]
     fn postgres_server_limits_takes_the_verdict_and_asks_no_temporal_question() {
         let (_tmp, _locker, mut conn) = locked_file();
@@ -676,24 +622,6 @@ mod tests {
         for message in [at_the_limits, at_the_preflight] {
             assert!(message.contains(FOREIGN_QUERY), "{message}");
         }
-    }
-
-    #[cfg(unix)]
-    #[test]
-    fn sqlite_positions_each_ask_their_own_stage() {
-        let (tmp, mut conn) = TempDb::create();
-        let dialect = Lite::default();
-        let empty = set(Vec::new());
-        let plan = saved("sqlite", set(Vec::new()), IdsFile::default());
-        let Some(_protected) = Protected::around(tmp.path()) else {
-            return;
-        };
-        now(dialect.server_limits(&mut conn, &empty)).expect("a plan writes nothing");
-        // Negative: the apply, over the same file, must be able to write it.
-        let refused = now(dialect.preflight_limits(&mut conn, &plan))
-            .expect_err("no journal can be made")
-            .to_string();
-        assert!(refused.contains("write-protected"), "{refused}");
     }
 
     #[test]

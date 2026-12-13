@@ -1573,7 +1573,7 @@ async fn resolver_applies_a_declared_standard_and_keeps_a_hardened_database_acl(
 
 #[tokio::test]
 #[ignore = "requires the pinned PostgreSQL servers"]
-async fn resolver_refuses_a_declared_setting_the_scratch_account_may_not_set_before_writing() {
+async fn resolver_refuses_a_setting_the_engine_denies_the_scratch_account_before_writing() {
     for server in SERVERS {
         let mut fixture = Fixture::new(server);
         let target_db = fixture.target().await;
@@ -1603,9 +1603,10 @@ async fn resolver_refuses_a_declared_setting_the_scratch_account_may_not_set_bef
         );
         let left = not_standard(&fixture, &scratch_db, &login, &Standard::default(), None).await;
         fixture.drop().await;
+        // The engine's own refusal, met in the rolled-back trial (DEC-3502.5).
         assert!(
             reason.contains("log_min_duration_statement")
-                && reason.contains("may not set on its database"),
+                && reason.contains("permission denied to set parameter"),
             "{server}: {reason}"
         );
         assert_eq!(

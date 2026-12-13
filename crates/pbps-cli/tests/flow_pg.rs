@@ -122,6 +122,8 @@ mod unseen_properties2445;
 #[path = "support/index_tablespace3530.rs"]
 mod index_tablespace3530;
 
+#[path = "support/deploy_rights3502.rs"]
+mod deploy_rights3502;
 #[path = "support/domain_vet2309.rs"]
 mod domain_vet2309;
 #[path = "support/retained2354.rs"]
