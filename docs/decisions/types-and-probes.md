@@ -4702,6 +4702,8 @@ were decided one by one: the `subject` of the change names the package, and the
 walks that rebuild the identity maps in `identity/type_refs.rs` rebuild the type
 map only, so a package changes none of them.
 
+Amended by DEC-3502.2 (#3502): planning and apply no longer ask whether the connected role can install the package; the engine refuses `CREATE EXTENSION` at `apply`.
+
 <a id="dec-2447-7"></a>
 
 **DEC-2447.7. Only the package's own name is claimed; its members are read back, not ordered.**
@@ -4796,6 +4798,8 @@ and not left to the macro: the closing guard, and `touches` (a package touches
 no table, as a create does). A rehearsal is not required for a drop: when the
 project rehearses, the drop replays on the scratch and converges, and its
 evidence is the target's, not the scratch's.
+
+Amended by DEC-3502.2 (#3502): the opening check no longer asks the role; the engine refuses a `DROP EXTENSION` of a package the role does not own.
 
 <a id="dec-2447-9"></a>
 
@@ -5052,6 +5056,8 @@ named finding; carrying a name collision through an edge needs a rehearsal befor
 the order is decided; version strings are never ordered; relocation (SET SCHEMA)
 and the combined plan are the next slice.
 
+Amended by DEC-3502.2 (#3502): ownership of the package and what an install needs are no longer asked before the statement; the engine refuses `ALTER EXTENSION UPDATE`.
+
 <a id="dec-2447-11"></a>
 
 **DEC-2447.11. A package is moved by an `ALTER EXTENSION SET SCHEMA` that is rehearsed where the target holds it, sealed before and after, and refused by name for everything the engine would refuse.**
@@ -5142,6 +5148,8 @@ destination is a refusal, and a collision of a member class the destination quer
 does not list (a text search object, a statistics object) is the engine's rollback;
 declarations that spell a member with the old schema are the next plan's drift,
 not rewritten.
+
+Amended by DEC-3502.2 (#3502): ownership of the package and of its members and `CREATE` on the destination are no longer asked before the statement; `move_problems` asks only what is not a right.
 
 <a id="dec-2563-4"></a>
 
@@ -6301,6 +6309,8 @@ Rejected:
 - **`PRAGMA integrity_check` or `quick_check`.** They read the whole file, and both answer `ok` for a view that names a table that is gone.
 - **Refusing on the floor.** The floor does not gate the in-place forms (DEC-2950.4); a refusal would refuse valid plans.
 
+Amended by DEC-3502.6 (#3502): the writability probe is removed; the lock's and the connection's read-only errors are named instead. The other checks stand.
+
 <a id="dec-2988-2"></a>
 
 **DEC-2988.2. The count statements of the basic probes are written once, in `pbps_dialect::count_probes`; an engine gives its spelling and its unique key's NULL rule as one `CountSql`, and everything that decides which rows a statement meets stays the engine's (#2988).** Stage 1, item 2 of the base-layer route, measured before any code: the count statements of a check, a unique key, a primary key, a unique index, `NOT NULL` and a foreign key's orphans are 6% of PostgreSQL's probe lines and 15% of SQL Server's, and less than a fifth of those lines build the statement. The statements are the same on both engines in everything but spelling and one rule, so they are one module beside `plan_rows` (DEC-1775.1): `nulls`, `duplicates`, `check_violations`, `orphaned`, and the relation `r` with its keys `r.k0 .. r.kn`. Every probe's text is byte for byte what it was: no existing probe test changed, which is the evidence. Each engine's value is also pinned by one test of its own, read off the statement a unique key's and a primary key's probe end in.
@@ -6646,3 +6656,90 @@ PostgreSQL), and a constraint left not trusted is one `pull` cannot represent
 today. *Not here:* computed columns stay refused (#1421, #2892), and which
 functions a CHECK or DEFAULT may call at all (the counterpart of tier 1
 through `SCHEMABINDING`) is later work.
+
+<a id="dec-3502-1"></a>
+
+**DEC-3502.1. pbps does not ask who owns a row-security table; the engine refuses the statement (#3502).**
+
+Under DEC-3443.1. Planning and apply read `pg_has_role(current_user, relowner,
+'USAGE')` for every table whose policies or row-security flags change.
+`CREATE`, `ALTER` and `DROP POLICY` and `ALTER TABLE ... ROW LEVEL SECURITY` ask
+for ownership themselves (`42501`, `must be owner of table t`), and these
+changes are transactional only (DEC-1173.3), so the refusal rolls the whole
+plan back. The read and `pbps_pg::ownership` are removed.
+
+What stays: a row-security operation on a table the plan does not track is
+refused, which is identity and not privilege, and policy recipients must exist.
+The removed read also named a standing table that was gone; the baseline check
+reports that before it, and the engine after it.
+
+Pinned by `a_row_security_change_on_a_table_the_deployer_does_not_own_is_refused_at_apply`
+(`flow_pg`).
+
+<a id="dec-3502-2"></a>
+
+**DEC-3502.2. pbps does not ask what the role may do to an extension (#3502).**
+
+Under DEC-3443.1. Removed: the role's ownership of a package before its drop,
+update or move; its ownership of every member and its `CREATE` on the
+destination before a move; superuser and database `CREATE` before a create or an
+update. The engine asks each of these at the statement and names what is
+missing, and these plans are transactional.
+
+Kept, because none is a right of the role: the package is installed (or not yet,
+for a create), the version is listed, the engine has an update path, a fixed
+control schema, prerequisites, relocatability and a schema that exists.
+
+The cost: the refusal comes at `apply`, after the plan and its rehearsal, and
+not before a plan exists. It leaves the database as it was and one `failed`
+ledger entry.
+
+Pinned by `a_drop_of_an_extension_the_deployer_does_not_own_is_refused_by_the_engine_at_apply`
+(`flow_pg`) and `the_drop_check_asks_whether_it_is_installed_and_not_who_owns_it`,
+with its update and move twins (`pbps-pg`).
+
+<a id="dec-3502-3"></a>
+
+**DEC-3502.3. pbps does not ask for `USAGE` on a type or its schema (#3502).**
+
+Under DEC-3443.1. The reads of referenced types, operator classes and operators,
+and the guard `bootstrap` writes, refused a role without `USAGE`. So an account
+short of it on one type could plan nothing, a change that names no such type
+included. Those terms are removed. A statement that names the type fails with
+the engine's `permission denied for schema` or `for type`, and rolls back.
+
+An expression that names the type is bound before its statement. There the
+engine's `42501` leaves the plan's probes unrun, as any binding that waits does,
+and refuses at the statement, so nothing passes unjudged. That refusal keeps the
+engine's sentence, which names the schema or type, as the source of the tool's
+own (`Unvetted`): the screen shows both, and the ledger redacts the server's
+(DECISIONS 455). Other binding failures carry their code alone.
+
+Pinned by `a_deployer_without_usage_is_refused_only_by_a_statement_that_names_the_type`
+(`flow_pg`) and `a_denied_binding_keeps_the_engines_sentence_as_a_frame_of_its_own`
+(`pbps-pg`).
+
+<a id="dec-3502-6"></a>
+
+**DEC-3502.6. SQLite is not asked whether it can be written; its refusal is named where it happens (#3502).**
+
+Under DEC-3443.1. The pre-flight probed by creating a table and rolling it back,
+so that a write-protected directory was not reported as `attempt to write a
+readonly database`. Measured, the probe never got there: the lock is taken
+before the pre-flight, and in such a directory the lock row's write failed first
+with exactly that message, or the connection did for a write-ahead database.
+
+The probe is removed. `name_write_protection` (`pbps-db`) turns SQLite's
+read-only result codes (primary 8; 1544 for the directory) into the named
+refusal, and is applied where the first write and the first read happen: the
+lock (ledger creation, the lock's row, the commit) and the connection. Any other
+error keeps the engine's words.
+
+Limit: an empty journal left beside the database in a write-protected directory
+makes SQLite report `disk I/O error` (2570), which an I/O fault reports too.
+pbps does not guess which it was.
+
+Pinned by `an_apply_in_a_write_protected_directory_is_named_by_the_step_that_meets_it`
+(`flow_sqlite`), `a_write_protected_directory_is_named_by_the_lock_and_nothing_is_written`
+(`pbps-sqlite`) and `a_write_ahead_database_in_a_write_protected_directory_is_named_at_the_open`
+(`pbps-db`).

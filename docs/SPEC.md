@@ -1430,10 +1430,12 @@ preview, so that the first plan can mint the `e_` identity; its saved plan is
 never applyable (apply refuses a preview, and a create with no pin). The planner refuses, naming the
 package and the fact, a version the target does not list, a fixed control
 schema other than the declared one, a prerequisite neither declared with a pin
-nor installed, a missing schema, a package that is already installed, and a role
-that cannot install it (a superuser always can; any other role needs `CREATE`
-on the database for a `trusted` package and cannot install an untrusted one that
-asks for a superuser; measured on PostgreSQL 16 and 18). The rehearsal's scratch
+nor installed, a missing schema and a package that is already installed. Whether
+the role may install it is not asked (DEC-3502.2): the engine refuses the
+statement at `apply`, and the transaction rolls back (a superuser always may;
+any other role needs `CREATE` on the database for a `trusted` package and cannot
+install an untrusted one that asks for a superuser; measured on PostgreSQL 16
+and 18). The rehearsal's scratch
 reads the members the install script left (the manifest of DEC-2447.4), and the
 plan seals one manifest per create in `extension_pins`, covered by the
 checksum. `apply` re-asks the same questions under the lock, runs the statement
@@ -1461,10 +1463,10 @@ the new version, and until then every plan names the exact check that fails).
 The plan seals the manifest the target holds, the one the rehearsal read after
 the update, and the versions the engine reports it walks
 (`pg_extension_update_paths`), in plan format 63. A version with no path, one the
-package does not list as installable, a prerequisite that is neither declared nor
-installed, and a role that does not own the package (and, for a control file that
-asks for a superuser, lacks what an install needs) are refused by name before a
-plan exists. `apply` checks the same under the lock, then in the statement's own
+package does not list as installable and a prerequisite that is neither declared
+nor installed are refused by name before a plan exists. Whether the role may
+update the package is the engine's to say at `apply`, rolled back (DEC-3502.2).
+`apply` checks the same under the lock, then in the statement's own
 transaction vets the manifest and the path before it and, after it, the pinned
 result and that every object outside the package that depended on it is still
 there (a script that drops a member `CASCADE` takes its dependents along, which
@@ -1486,11 +1488,11 @@ spelled in changes, so a declaration that spells a member with the old schema is
 not rewritten and stops finding it. It is planned only with a rehearsal, on a
 scratch that holds the package where the target does, and sealed in plan format
 64 with the same pin as an update (the manifest before and after, no versions).
-A package that is not relocatable, a destination that is missing or where the
-role cannot create, a role that does not own the package and every member (a
-trusted install leaves its members to the superuser), and a destination name an
-object holds that the plan does not drop are refused by name before a plan exists;
-a managed module the plan drops that holds such a name is a handover, and the move
+A package that is not relocatable, a missing destination, and a destination name
+an object holds that the plan does not drop are refused by name before a plan
+exists. The role's ownership of the package and of every member (a trusted
+install leaves its members to the superuser) and its `CREATE` on the destination
+are asked by the engine at `apply`, rolled back (DEC-3502.2). A managed module the plan drops that holds such a name is a handover, and the move
 waits for it. Beside a version change the update runs first and the move starts
 from the version it leaves; that needs the target version to be relocatable, or
 the plan is refused with the two-plan remedy. The apply checks as an update does,
@@ -1521,8 +1523,9 @@ delete (`DEPENDS ON EXTENSION` marks). An outside object or a dependent that
 blocks the drop is carried only where the same plan drops that module, which the
 drop then waits for; a package another package requires is dropped only together
 with it and after it. Everything else is refused by name with the remedy. The
-class is `destructive` and gated; the role must own the package (superuser,
-owner, or a member inheriting its privileges). `apply` vets the manifest and the
+class is `destructive` and gated. The engine asks at `apply` that the role own
+the package (superuser, owner, or a member inheriting its privileges), and pbps
+does not ask before (DEC-3502.2). `apply` vets the manifest and the
 reach before the statement, proves afterwards that the package and everything
 reachable are gone, and rolls back on any difference. The plan is sealed in plan
 format 61. A drop is planned only against a database, and a rehearsal is not
@@ -2716,10 +2719,9 @@ the declarations *do* move or remove goes through as the declared change it is.
 
 PostgreSQL row-security changes are transactional only, including a single
 flag change. Both planning and saved-plan admission refuse `--staged`
-(DEC-1173.3). Standing targets require effective ownership during connected
-planning and again before apply writes: `pg_has_role(current_user, relowner,
-'USAGE')`. An INHERIT member of the owner's role qualifies; a NOINHERIT
-membership alone does not. FORCE changes row visibility, not ownership.
+(DEC-1173.3). The engine asks that the role own the table, or inherit its
+owner's privileges, and pbps does not ask before it (DEC-3502.1): a role that
+does not is refused at the statement by `apply`, and the transaction rolls back.
 
 A stale policy or flag state fails the baseline checksum before DDL. Unreadable
 policy metadata refuses the read; it never means that no policies exist.
@@ -2781,10 +2783,16 @@ naming each, a connection whose settings change what the statements mean
 `defer_foreign_keys` or `query_only` or `writable_schema` on, or the
 rollback journal off); a library older
 than a release the plan's in-place statements need; a ledger that is not the one
-this tool creates (7.5 above, 8.1); and a database it cannot write, which it
-finds by making and rolling back a table of a random name, so that a
-write-protected directory is named as such and not as `attempt to write a
-readonly database`. `plan` asks the same except the last. When the project's
+this tool creates (7.5 above, 8.1). `plan` asks the same. Whether the file can
+be written is not asked ahead (DEC-3502.6): the first write of a run that changes
+a database is the lock's (the ledger's creation, the lock's row and their
+commit), and SQLite's read-only error there is reported naming the
+write-protected directory or file, not as `attempt to write a readonly
+database`. A write-ahead database in a write-protected directory cannot be read
+at all, and the connection names it the same way. One case keeps the engine's
+words: an empty journal left beside such a database makes SQLite report `disk
+I/O error`, which does not say that a permission caused it, and pbps does not
+guess. When the project's
 floor is older than the library that runs the plan it prints a note, not a
 refusal: only the text this tool writes into the file is held to the floor, and
 only for `TRUE` and `FALSE`, so a declared default, check, index filter or view
@@ -4121,11 +4129,11 @@ comment and grants, each an override of what `template0` makes. An unknown
 key is refused. A declared setting is operational, such as a timeout: the
 settings that decide the answer are the target deployer's, replayed as
 session settings, which override the database's. A grant to a role that
-does not exist, or a setting the scratch account may not store on its
-database, refuses the run before its first write. So does anything else the
-engine refuses or stores otherwise than declared, such as a value it cannot
-parse: the run tries the whole declared state in a transaction it rolls back
-before writing any of it.
+does not exist, or a setting this server does not know, refuses the run before
+its first write. So does anything else the engine refuses or stores otherwise
+than declared, such as a setting the scratch account may not store on its
+database or a value it cannot parse: the run tries the whole declared state in a
+transaction it rolls back before writing any of it.
 
 A missing selected profile is a named finding (exit 2) before target access or
 output writes. An unused profile/default is not resolved by offline commands,
