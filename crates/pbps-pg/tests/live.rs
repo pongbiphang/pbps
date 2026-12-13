@@ -20242,30 +20242,53 @@ async fn counted(conn: &mut Conn, sql: &str) -> i64 {
     )
 }
 
-/// Puts each declared default of `table` on the server and in `base`, spelled
-/// as declared: the state a plan meets once an earlier apply has set it. A
-/// default this plan also changed would be refused beside a delete (DEC-3439.1).
-async fn defaults_in_place(conn: &mut Conn, base: &mut Schema, declared: &Schema) {
-    for (name, table) in &declared.tables {
-        for (column, wanted) in &table.columns {
-            let pbps_model::ValueSource::Default(default) = &wanted.value_source else {
-                continue;
-            };
-            let (table, at) = (name.raw(), column.raw());
-            conn.execute(&format!(
-                "ALTER TABLE {table} ALTER COLUMN {at} SET DEFAULT {default}"
-            ))
-            .await
-            .unwrap_or_else(|e| panic!("{default}: {e}"));
-            base.tables
-                .get_mut(name)
-                .expect("the standing table")
+/// [`connected_base`] for a plan that changes no default: each declared default
+/// is set on the server first, and the base holds it as declared, which is the
+/// state a plan meets once an earlier apply has set it. A default this plan
+/// also changed would be refused beside a delete (DEC-3439.1).
+///
+/// The server comes first: a row read while the old default stood would be
+/// recorded as left to it, and the plan would not write the new one.
+async fn connected_base_with_defaults(
+    conn: &mut TestDb,
+    declared: &Schema,
+    schema: &str,
+) -> Schema {
+    let defaulted: Vec<_> = declared
+        .tables
+        .iter()
+        .flat_map(|(name, table)| {
+            table
                 .columns
-                .get_mut(column)
-                .expect("the standing column")
-                .value_source = wanted.value_source.clone();
-        }
+                .iter()
+                .filter_map(move |(column, wanted)| match &wanted.value_source {
+                    pbps_model::ValueSource::Default(default) => Some((name, column, default)),
+                    pbps_model::ValueSource::None
+                    | pbps_model::ValueSource::Identity(_)
+                    | pbps_model::ValueSource::Sequence(_)
+                    | pbps_model::ValueSource::Generated(_) => None,
+                })
+        })
+        .collect();
+    for (name, column, default) in &defaulted {
+        let (table, at) = (name.raw(), column.raw());
+        conn.execute(&format!(
+            "ALTER TABLE {table} ALTER COLUMN {at} SET DEFAULT {default}"
+        ))
+        .await
+        .unwrap_or_else(|e| panic!("{default}: {e}"));
     }
+    let mut base = connected_base(conn, declared, schema).await;
+    for (name, column, default) in defaulted {
+        base.tables
+            .get_mut(name)
+            .expect("the standing table")
+            .columns
+            .get_mut(column)
+            .expect("the standing column")
+            .value_source = pbps_model::ValueSource::Default(default.clone());
+    }
+    base
 }
 
 /// The base a connected plan is made against: the live schema with the rows
@@ -22687,8 +22710,7 @@ async fn a_child_left_to_a_null_default_is_not_counted_against_its_parents_delet
     declared.tables.insert(child_name, child);
     let ids = mint_ids(&declared, &IdsFile::default(), &[]);
 
-    let mut base = connected_base(&mut conn, &declared, &s).await;
-    defaults_in_place(&mut conn, &mut base, &declared).await;
+    let base = connected_base_with_defaults(&mut conn, &declared, &s).await;
     let cs = plan(&base, &ids, &declared, &ids);
     assert!(
         cs.changes.iter().any(|c| matches!(
@@ -23411,10 +23433,9 @@ async fn a_row_updated_to_a_null_beside_an_unprobeable_default_leaves_the_count(
             on_update: ReferentialAction::NoAction,
         },
     );
-    // The stored row references `old` and holds `a` at its default, which
-    // the declaration changes to one no probe can evaluate: the plan sets `b`
-    // to NULL and `a` to the new default, which is the update the count has
-    // to see through.
+    // The stored row references `old`, and the default of `a` is one no probe
+    // can evaluate: the plan sets `b` to NULL and leaves `a` to that default,
+    // which is the update the count has to see through.
     with_data(
         &mut child,
         DataMode::Exact,
@@ -23422,10 +23443,23 @@ async fn a_row_updated_to_a_null_beside_an_unprobeable_default_leaves_the_count(
     );
     let mut declared = Schema::default();
     declared.tables.insert(parent_name.clone(), parent);
-    declared.tables.insert(child_name, child);
+    declared.tables.insert(child_name.clone(), child);
     let ids = mint_ids(&declared, &IdsFile::default(), &[]);
-    let mut base = connected_base(&mut conn, &declared, &s).await;
-    defaults_in_place(&mut conn, &mut base, &declared).await;
+    // The revision before this one spelled the value the engine holds;
+    // this one leaves the cell to the default, which does not change.
+    let mut previous = declared.clone();
+    with_data(
+        previous.tables.get_mut(&child_name).expect("the child"),
+        DataMode::Exact,
+        &[(
+            "1",
+            row(&[
+                ("a", Value::Text("ox".into())),
+                ("b", Value::Text("oy".into())),
+            ]),
+        )],
+    );
+    let base = connected_base_with_defaults(&mut conn, &previous, &s).await;
     let cs = plan(&base, &ids, &declared, &ids);
     let update = cs
         .changes
@@ -24217,7 +24251,7 @@ async fn a_null_an_update_leaves_alone_is_a_null_of_the_tuple_it_writes() {
             on_update: ReferentialAction::NoAction,
         },
     );
-    // `b` is declared as stored — NULL — and left alone; `a` goes to the new
+    // `b` is declared as stored — NULL — and left alone; `a` goes to the
     // default, which no probe can evaluate.
     with_data(
         &mut child,
@@ -24228,8 +24262,18 @@ async fn a_null_an_update_leaves_alone_is_a_null_of_the_tuple_it_writes() {
     declared.tables.insert(parent_name.clone(), parent);
     declared.tables.insert(child_name.clone(), child);
     let ids = mint_ids(&declared, &IdsFile::default(), &[]);
-    let mut base = connected_base(&mut conn, &declared, &s).await;
-    defaults_in_place(&mut conn, &mut base, &declared).await;
+    // The revision before this one spelled the value the engine holds;
+    // this one leaves the cell to the default, which does not change.
+    let mut previous = declared.clone();
+    with_data(
+        previous.tables.get_mut(&child_name).expect("the child"),
+        DataMode::Exact,
+        &[(
+            "1",
+            row(&[("a", Value::Text("ox".into())), ("b", Value::Null)]),
+        )],
+    );
+    let base = connected_base_with_defaults(&mut conn, &previous, &s).await;
     let cs = plan(&base, &ids, &declared, &ids);
     let (columns, unchanged) = cs
         .changes
@@ -24289,8 +24333,21 @@ async fn a_null_an_update_leaves_alone_is_a_null_of_the_tuple_it_writes() {
         DataMode::Exact,
         &[("1", row(&[("b", Value::Text("oy".into()))]))],
     );
-    let mut base = connected_base(&mut conn, &declared, &s).await;
-    defaults_in_place(&mut conn, &mut base, &declared).await;
+    // The revision before this one spelled the value the engine holds;
+    // this one leaves the cell to the default, which does not change.
+    let mut previous = declared.clone();
+    with_data(
+        previous.tables.get_mut(&child_name).expect("the child"),
+        DataMode::Exact,
+        &[(
+            "1",
+            row(&[
+                ("a", Value::Text("ox".into())),
+                ("b", Value::Text("oy".into())),
+            ]),
+        )],
+    );
+    let base = connected_base_with_defaults(&mut conn, &previous, &s).await;
     let cs = plan(&base, &ids, &declared, &ids);
     let probes = pg.fixture_preflight(&cs).probes;
     let refusal = probes
@@ -24382,8 +24439,7 @@ async fn a_default_cast_from_null_is_the_null_the_row_is_left_to() {
     declared.tables.insert(parent_name.clone(), parent);
     declared.tables.insert(child_name.clone(), child);
     let ids = mint_ids(&declared, &IdsFile::default(), &[]);
-    let mut base = connected_base(&mut conn, &declared, &s).await;
-    defaults_in_place(&mut conn, &mut base, &declared).await;
+    let base = connected_base_with_defaults(&mut conn, &declared, &s).await;
     let cs = plan(&base, &ids, &declared, &ids);
     let update = cs
         .changes
@@ -24454,8 +24510,15 @@ async fn a_default_cast_from_null_is_the_null_the_row_is_left_to() {
         .get_mut("ref")
         .expect("ref")
         .value_source = pbps_model::ValueSource::Default("CAST(lower('ZZ') AS text)".into());
-    let mut base = connected_base(&mut conn, &declared, &s).await;
-    defaults_in_place(&mut conn, &mut base, &declared).await;
+    // The revision before this one spelled the value the engine holds;
+    // this one leaves the cell to the default, which does not change.
+    let mut previous = declared.clone();
+    with_data(
+        previous.tables.get_mut(&child_name).expect("the child"),
+        DataMode::Exact,
+        &[("1", row(&[("ref", Value::Text("old".into()))]))],
+    );
+    let base = connected_base_with_defaults(&mut conn, &previous, &s).await;
     let cs = plan(&base, &ids, &declared, &ids);
     let probes = pg.fixture_preflight(&cs).probes;
     let refusal = probes
@@ -25185,8 +25248,7 @@ async fn a_default_spelled_as_an_escape_string_is_the_literal_it_is() {
         conn.execute(&fixture).await.expect("the fixture");
         let declared = declare(default);
         let ids = mint_ids(&declared, &IdsFile::default(), &[]);
-        let mut base = connected_base(&mut conn, &declared, &s).await;
-        defaults_in_place(&mut conn, &mut base, &declared).await;
+        let base = connected_base_with_defaults(&mut conn, &declared, &s).await;
         let cs = plan(&base, &ids, &declared, &ids);
         assert!(
             cs.changes
@@ -25243,8 +25305,7 @@ async fn a_default_spelled_as_an_escape_string_is_the_literal_it_is() {
     conn.execute(&fixture).await.expect("the fixture");
     let declared = declare("E'old'");
     let ids = mint_ids(&declared, &IdsFile::default(), &[]);
-    let mut base = connected_base(&mut conn, &declared, &s).await;
-    defaults_in_place(&mut conn, &mut base, &declared).await;
+    let base = connected_base_with_defaults(&mut conn, &declared, &s).await;
     let cs = plan(&base, &ids, &declared, &ids);
     let probes = pg.fixture_preflight(&cs).probes;
     assert!(
@@ -25367,8 +25428,7 @@ async fn a_default_spelled_as_a_number_in_any_base_is_the_constant_it_is() {
         conn.execute(&fixture).await.expect("the fixture");
         let declared = declare(default);
         let ids = mint_ids(&declared, &IdsFile::default(), &[]);
-        let mut base = connected_base(&mut conn, &declared, &s).await;
-        defaults_in_place(&mut conn, &mut base, &declared).await;
+        let base = connected_base_with_defaults(&mut conn, &declared, &s).await;
         let cs = plan(&base, &ids, &declared, &ids);
         let probes = pg.fixture_preflight(&cs).probes;
         assert!(
@@ -25410,8 +25470,7 @@ async fn a_default_spelled_as_a_number_in_any_base_is_the_constant_it_is() {
     conn.execute(&fixture).await.expect("the fixture");
     let declared = declare("0x1");
     let ids = mint_ids(&declared, &IdsFile::default(), &[]);
-    let mut base = connected_base(&mut conn, &declared, &s).await;
-    defaults_in_place(&mut conn, &mut base, &declared).await;
+    let base = connected_base_with_defaults(&mut conn, &declared, &s).await;
     let cs = plan(&base, &ids, &declared, &ids);
     let probes = pg.fixture_preflight(&cs).probes;
     assert!(
