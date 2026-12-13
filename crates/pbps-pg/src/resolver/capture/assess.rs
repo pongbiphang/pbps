@@ -486,8 +486,10 @@ fn derived(
 /// type. A target the plan has not touched yet need not reach them, but the
 /// closing read after the plan does, so the opening seals the target's own
 /// records of them and the closing finds them sealed (#616). They are the
-/// engine's and present on every target; anything else reached outside the
-/// managed set is what the externals file stages, retained as staged.
+/// engine's and present on every target. So is every collation scratch
+/// reaches, whoever made it ([`required_of_target`]). Anything else reached
+/// outside the managed set is what the externals file stages, retained as
+/// staged.
 pub fn scope(desired: &CapturedInputs, managed: &[&Managed], paths: &Paths) -> CaptureScope {
     let mut candidates: BTreeSet<CandidateSet> = managed.iter().flat_map(|m| m.scope()).collect();
     for (object, input) in surfaces(desired) {
@@ -496,13 +498,26 @@ pub fn scope(desired: &CapturedInputs, managed: &[&Managed], paths: &Paths) -> C
     let retained = desired
         .inputs
         .keys()
-        .filter(|object| built_in(object))
+        .filter(|object| required_of_target(object))
         .cloned()
         .collect();
     CaptureScope {
         retained,
         candidates,
     }
+}
+
+/// Whether the target must already hold `object` for a plan whose scratch
+/// compilation reached it.
+///
+/// Every collation is one. pbps creates none, so each is the engine's, an
+/// extension's or the externals file's, yet a plan can newly refer to any of
+/// them, and one the target has no object using yet is read only if asked
+/// for here. Unread, the closing manifest holds a binding to a record it has
+/// not got (#3515). Candidate sets do not serve: they are name lookups, which
+/// a collation the engine chose for an operator's input is not (DEC-3515.1).
+fn required_of_target(object: &ObjectIdentity) -> bool {
+    built_in(object) || object.class == "pg_collation"
 }
 
 /// An object of the engine's own: in a system schema, a system schema
@@ -1257,6 +1272,36 @@ mod tests {
             &properties("postgres", "i"),
             &properties("postgres", "a")
         ));
+    }
+
+    #[test]
+    fn every_collation_scratch_reaches_is_required_of_the_target() {
+        // A collation's identity ends with its encoding, so the built-in
+        // rule alone does not know a system one.
+        for schema in ["pg_catalog", "ext"] {
+            let collation = id("pg_collation", &[schema, "mine", "-1"], Vec::new());
+            assert!(!built_in(&collation));
+            assert!(required_of_target(&collation));
+        }
+        assert!(required_of_target(&id(
+            "pg_type",
+            &["pg_catalog", "text"],
+            Vec::new()
+        )));
+        // Negative: what the plan may create, and what only an externals
+        // file stages, is not required by this rule.
+        for class in ["pg_class", "pg_type", "pg_proc", "pg_operator"] {
+            assert!(!required_of_target(&id(
+                class,
+                &["ext", "mine"],
+                Vec::new()
+            )));
+        }
+        assert!(!required_of_target(&id(
+            "pg_namespace",
+            &["ext"],
+            Vec::new()
+        )));
     }
 
     /// What the opening retains beside the managed objects is the engine's
