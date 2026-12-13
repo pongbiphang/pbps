@@ -13585,6 +13585,95 @@ async fn drop_login(login: &str) {
         .unwrap_or_else(|error| panic!("remove owned login {login}: {error}"));
 }
 
+/// A snapshot read names three columns, and those are what it asks of a
+/// login. One granted them and none of the projected columns has a ledger and
+/// reads an entry by id; the probe that names the projected columns must not
+/// make its ledger an unreadable one or an absent one. The read that does
+/// name them is the engine's own refusal (DEC-3406.3).
+#[tokio::test]
+#[ignore = "needs a live SQL Server; set PBPS_TEST_DB (see scripts/live-tests.sh)"]
+async fn a_login_granted_only_the_snapshot_columns_reads_an_entry() {
+    use pbps_mssql::state;
+    const COLUMNS: &str = "dbo.__pbps_state (id, applied_at, state_json)";
+    let mut db = TestDb::create("colgrant3406").await;
+    let schema = Schema::default();
+    let ids = IdsFile::default();
+    let snap = snapshot(pbps_model::StateKind::Apply, &schema, &ids);
+    let id = state::record(&mut db.conn, &snap).await.expect("record");
+
+    let login = format!("pbps_colgrant3406_{}", std::process::id());
+    let as_login = login_without_alter(&mut db, &login, "pbpsColgrant3406!1").await;
+    db.conn
+        .execute(&format!(
+            "REVOKE SELECT, INSERT, DELETE ON dbo.__pbps_state FROM [{login}]; \
+             GRANT SELECT ON {COLUMNS} TO [{login}];"
+        ))
+        .await
+        .expect("narrow the grant to the snapshot's columns");
+    let mut lp = connect_live(&as_login).await.expect("connect as the login");
+    let code = |e: &pbps_db::DbError| e.server_error_code();
+
+    // The premise: a projected column is there and this login may not read it.
+    let denied = lp
+        .query("SELECT state_version FROM dbo.__pbps_state;")
+        .await
+        .err()
+        .expect("the premise is wrong if state_version is readable");
+    assert_eq!(code(&denied).as_deref(), Some("230"), "{denied}");
+
+    assert!(
+        state::is_initialized(&mut lp)
+            .await
+            .expect("a ledger this login reads in part is still a ledger")
+    );
+    let entry = state::entry(&mut lp, Some(id))
+        .await
+        .expect("a snapshot read names only granted columns")
+        .expect("the entry recorded above");
+    assert_eq!(entry.id, id);
+    assert!(entry.read().is_ok(), "the recorded state reads back");
+
+    // The read that names the projected columns: the engine's refusal, and
+    // not "a ledger this build cannot read", whose remedy is to drop it.
+    let refusal = pbps_db::ledger::unreadable_ledger(state::STATE_TABLE);
+    let timeline = state::timeline(&mut lp, 10)
+        .await
+        .expect_err("the timeline names columns this login may not read");
+    assert_ne!(timeline.to_string(), refusal);
+    assert!(
+        matches!(&timeline, pbps_db::LedgerError::Db(e) if code(e).as_deref() == Some("230")),
+        "{timeline:?}"
+    );
+
+    // Nothing granted at all stays "you may not look": never an absent ledger.
+    db.conn
+        .execute(&format!("REVOKE SELECT ON {COLUMNS} FROM [{login}];"))
+        .await
+        .expect("revoke the columns");
+    let hidden = state::is_initialized(&mut lp)
+        .await
+        .expect_err("a ledger this login may not read at all is not an absent one");
+    assert_eq!(code(&hidden).as_deref(), Some("229"), "{hidden}");
+
+    // And the second question never hides an earlier build's table: names
+    // resolve before permissions, so that one is still refused by name.
+    db.conn
+        .execute(&format!(
+            "GRANT SELECT ON {COLUMNS} TO [{login}]; \
+             ALTER TABLE dbo.__pbps_state DROP COLUMN staged_total;"
+        ))
+        .await
+        .expect("grant again and drop a projected column");
+    let unreadable = state::is_initialized(&mut lp)
+        .await
+        .expect_err("a table without a projected column is refused for every login");
+    assert_eq!(unreadable.to_string(), refusal);
+
+    drop(lp);
+    db.drop().await;
+    drop_login(&login).await;
+}
+
 /// The ordinary deployment grant is enough for a ledger that is already there:
 /// `ensure_tables` asks for no right to create or change a table.
 #[tokio::test]

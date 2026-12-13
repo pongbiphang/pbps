@@ -12585,6 +12585,87 @@ async fn a_ledger_this_role_may_not_read_is_not_an_uninitialized_one() {
     db.drop().await;
 }
 
+/// A snapshot read names three columns, and those are what it asks of a role.
+/// One granted them and none of the projected columns has a ledger and reads
+/// an entry by id; the probe that names the projected columns must not make
+/// its ledger an unreadable one or an absent one. The read that does name them
+/// is the engine's own refusal (DEC-3406.3).
+#[tokio::test]
+#[ignore = "needs a live PostgreSQL; set PBPS_TEST_PG_DB (see scripts/live-tests-pg.sh)"]
+async fn a_role_granted_only_the_snapshot_columns_reads_an_entry() {
+    let mut db = TestDb::create("column_grant").await;
+    let id = state::record(&mut db.conn, &snapshot(StateKind::Baseline))
+        .await
+        .expect("record");
+    let role = least_privilege_role(&mut db, "colgrant").await;
+    let columns = format!("(id, applied_at, state_json) ON {}", state::STATE_TABLE);
+    db.conn
+        .execute(&format!("GRANT SELECT {columns} TO {role}"))
+        .await
+        .expect("grant the snapshot's columns");
+    let mut theirs = Conn::connect(Driver::Postgres, &conn_str_as(&role, "live-test", &db.name))
+        .await
+        .expect("connect as the column-granted role");
+
+    // The premise: a projected column is there and this role may not read it.
+    let denied = theirs
+        .query(&format!("SELECT state_version FROM {}", state::STATE_TABLE))
+        .await
+        .err()
+        .expect("the premise is wrong if state_version is readable");
+    assert_eq!(sqlstate(&denied), "42501", "{denied:?}");
+
+    assert!(
+        state::is_initialized(&mut theirs)
+            .await
+            .expect("a ledger this role reads in part is still a ledger")
+    );
+    let entry = state::entry(&mut theirs, Some(id))
+        .await
+        .expect("a snapshot read names only granted columns")
+        .expect("the entry recorded above");
+    assert_eq!(entry.id, id);
+    assert!(entry.read().is_ok(), "the recorded state reads back");
+
+    // The read that names the projected columns: the engine's refusal, and
+    // not "a ledger this build cannot read", whose remedy is to drop it.
+    let refusal = pbps_db::ledger::unreadable_ledger(state::STATE_TABLE);
+    let timeline = state::timeline(&mut theirs, 10)
+        .await
+        .expect_err("the timeline names columns this role may not read");
+    assert_ne!(timeline.to_string(), refusal);
+    assert!(
+        matches!(&timeline, LedgerError::Db(e) if sqlstate(e) == "42501"),
+        "{timeline:?}"
+    );
+
+    // Nothing granted at all stays "you may not look": never an absent ledger.
+    db.conn
+        .execute(&format!("REVOKE SELECT {columns} FROM {role}"))
+        .await
+        .expect("revoke the columns");
+    let hidden = state::is_initialized(&mut theirs)
+        .await
+        .expect_err("a ledger this role may not read at all is not an absent one");
+    assert_eq!(sqlstate(&hidden), "42501", "{hidden:?}");
+
+    // And the second question never hides an earlier build's table: names
+    // resolve before permissions, so that one is still refused by name.
+    db.conn
+        .execute(&format!(
+            "GRANT SELECT {columns} TO {role}; ALTER TABLE {} DROP COLUMN staged_total",
+            state::STATE_TABLE
+        ))
+        .await
+        .expect("grant again and drop a projected column");
+    let unreadable = state::is_initialized(&mut theirs)
+        .await
+        .expect_err("a table without a projected column is refused for every role");
+    assert_eq!(unreadable.to_string(), refusal);
+
+    db.drop().await;
+}
+
 /// SPEC §11.5: the lock admits exactly one holder, and the second caller is
 /// told who has it. The mechanism is this engine's; the invariant is not.
 #[tokio::test]

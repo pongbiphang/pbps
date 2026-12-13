@@ -312,6 +312,13 @@ const DELETE_LOCK: &str = "DELETE FROM ONLY public.__pbps_lock WHERE id = 1";
 const PROBE_STATE: &str = "SELECT state_version, tables_count, modules_count, staged_completed, staged_total \
      FROM ONLY public.__pbps_state LIMIT 0";
 
+/// What [`PROBE_STATE`] asked before it named the columns: is the table there,
+/// and may this role read any of it. Sent only after `42501` to
+/// [`PROBE_STATE`], for a role granted some columns and not the projected ones
+/// (**measured on 18.6**: `GRANT SELECT (id, applied_at, state_json)` answers
+/// this statement and `42501` to that one).
+const PROBE_PRESENCE: &str = "SELECT 1 AS present FROM ONLY public.__pbps_state LIMIT 0";
+
 /// Whether both tables are already there, asked of the catalog.
 ///
 /// `pg_class` and `pg_namespace` are world-readable and this is a **join on
@@ -357,6 +364,7 @@ fn ledger_is_there() -> String {
 static LEDGER: LazyLock<LedgerSpec> = LazyLock::new(|| LedgerSpec {
     dialect: crate::types::DIALECT,
     probe_state: PROBE_STATE.into(),
+    probe_presence: PROBE_PRESENCE.into(),
     select_latest: select_latest().into(),
     select_by_id: select_by_id().into(),
     select_history: select_history().into(),
@@ -379,6 +387,7 @@ static LEDGER: LazyLock<LedgerSpec> = LazyLock::new(|| LedgerSpec {
     held_lock: HeldLock::ChangesNoRow,
     missing_table: UNDEFINED_TABLE,
     missing_column: UNDEFINED_COLUMN,
+    select_denied: INSUFFICIENT_PRIVILEGE,
     state_table: STATE_TABLE,
     savepoint: Some(Savepoint {
         take: SAVEPOINT,
@@ -1280,6 +1289,11 @@ const UNDEFINED_TABLE: &str = "42P01";
 /// `undefined_column`: the relation is there and has no such column.
 const UNDEFINED_COLUMN: &str = "42703";
 
+/// `insufficient_privilege`, as [`PROBE_STATE`] meets it: the columns
+/// resolved, or the answer would have been [`UNDEFINED_COLUMN`], and this role
+/// may not read all of them, or any. [`PROBE_PRESENCE`] tells which.
+const INSUFFICIENT_PRIVILEGE: &str = "42501";
+
 /// `duplicate_table` and `unique_violation`: what a concurrent creator leaves
 /// behind. See [`ensure_tables`].
 const DUPLICATE_TABLE: &str = "42P07";
@@ -1364,6 +1378,7 @@ mod tests {
     #[test]
     fn the_spec_carries_this_engines_statements_and_binds_every_value() {
         assert_eq!(LEDGER.probe_state, PROBE_STATE);
+        assert_eq!(LEDGER.probe_presence, PROBE_PRESENCE);
         assert_eq!(LEDGER.select_latest, select_latest());
         assert_eq!(LEDGER.select_history, select_history());
         assert_eq!(LEDGER.select_lock, select_lock());
@@ -1376,6 +1391,7 @@ mod tests {
         assert_eq!(LEDGER.delete_lock, DELETE_LOCK);
         assert_eq!(LEDGER.missing_table, "42P01");
         assert_eq!(LEDGER.missing_column, "42703");
+        assert_eq!(LEDGER.select_denied, "42501");
         assert_eq!(LEDGER.state_table, STATE_TABLE);
         assert_eq!(LEDGER.row_limit, RowLimit::I64);
         assert_eq!(LEDGER.operator_clip, (ClipUnit::Characters, 128));
@@ -1386,6 +1402,7 @@ mod tests {
         }
 
         assert_eq!(slots(&LEDGER.probe_state), 0);
+        assert_eq!(slots(&LEDGER.probe_presence), 0);
         assert_eq!(slots(&LEDGER.select_latest), 0);
         assert_eq!(slots(&LEDGER.select_lock), 0);
         assert_eq!(slots(&LEDGER.select_by_id), 1);
@@ -1496,6 +1513,11 @@ mod tests {
         for column in PROJECTED_COLUMNS {
             assert!(PROBE_STATE.contains(column), "{column}: {PROBE_STATE}");
             assert!(CREATE_STATE.contains(column), "{column}: {CREATE_STATE}");
+            // The fallback is for a role that may not read them.
+            assert!(
+                !PROBE_PRESENCE.contains(column),
+                "{column}: {PROBE_PRESENCE}"
+            );
         }
     }
 

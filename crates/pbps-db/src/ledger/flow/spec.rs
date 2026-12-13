@@ -35,6 +35,12 @@ pub struct LedgerSpec {
     /// them is refused by every read that asks whether there is a ledger
     /// (DEC-3406.3).
     pub probe_state: Statement,
+    /// Resolves the ledger and the permission to read it at all, returning no
+    /// row and naming no projected column. Asked only after
+    /// [`LedgerSpec::probe_state`] was answered with
+    /// [`LedgerSpec::select_denied`]: a session granted some of the columns
+    /// still has a ledger, and each read needs only its own columns.
+    pub probe_presence: Statement,
     /// The newest row: `id`, `applied_at` as text, `state_json`.
     pub select_latest: Statement,
     /// The same three columns of the row whose `id` is the one bound value.
@@ -79,6 +85,9 @@ pub struct LedgerSpec {
     pub missing_table: &'static str,
     /// The server's code for "the table is there and has no such column".
     pub missing_column: &'static str,
+    /// The server's code for "the columns are there and this session may not
+    /// read all of them", as [`LedgerSpec::probe_state`] can meet it.
+    pub select_denied: &'static str,
     /// The state table, qualified, as a refusal names it.
     pub state_table: &'static str,
     /// The savepoint the engine needs around a statement whose failure the
@@ -109,6 +118,12 @@ impl LedgerSpec {
         e.server_error_code().as_deref() == Some(self.missing_column)
     }
 
+    /// Whether a failure means "this session may not read that".
+    #[must_use]
+    pub fn is_select_denied(&self, e: &DbError) -> bool {
+        e.server_error_code().as_deref() == Some(self.select_denied)
+    }
+
     /// Every statement this spec can send, for the engine's tests of "the SQL
     /// here". A statement built from a count is sampled at three.
     ///
@@ -120,6 +135,7 @@ impl LedgerSpec {
         let LedgerSpec {
             dialect: _,
             probe_state,
+            probe_presence,
             select_latest,
             select_by_id,
             select_history,
@@ -140,6 +156,7 @@ impl LedgerSpec {
             held_lock: _,
             missing_table: _,
             missing_column: _,
+            select_denied: _,
             state_table: _,
             // Its statements name no table.
             savepoint: _,
@@ -148,6 +165,7 @@ impl LedgerSpec {
         SpecStatements {
             state: vec![
                 probe_state.to_string(),
+                probe_presence.to_string(),
                 select_latest.to_string(),
                 select_by_id.to_string(),
                 select_history.to_string(),
@@ -295,6 +313,7 @@ mod tests {
         LedgerSpec {
             dialect: "postgres",
             probe_state: "state probe".into(),
+            probe_presence: "state presence".into(),
             select_latest: "state latest".into(),
             select_by_id: "state by id".into(),
             select_history: String::from("state history").into(),
@@ -314,6 +333,7 @@ mod tests {
             held_lock: HeldLock::ChangesNoRow,
             missing_table: "42P01",
             missing_column: "42703",
+            select_denied: "42501",
             state_table: "app.state",
             savepoint: None,
             session_lookup: no_lookup,
@@ -330,6 +350,7 @@ mod tests {
             listed.state,
             [
                 "state probe",
+                "state presence",
                 "state latest",
                 "state by id",
                 "state history",
@@ -382,5 +403,22 @@ mod tests {
         assert!(spec.is_missing_column(&server(Some("42703"))));
         assert!(!spec.is_missing_column(&server(Some("42P01"))));
         assert!(!spec.is_missing_column(&server(None)));
+    }
+
+    /// A denied read is its own code too. A missing column must never pass
+    /// for one: that answer is the refusal, and this one asks again.
+    #[test]
+    fn only_the_specs_code_means_a_denied_read() {
+        let spec = spec();
+        let server = |code: Option<&str>| DbError::Driver {
+            diagnostic: None,
+            message: "server sentence".into(),
+            code: code.map(str::to_owned),
+        };
+        assert!(spec.is_select_denied(&server(Some("42501"))));
+        assert!(spec.is_select_denied(&server(Some("42501")).context("guidance")));
+        assert!(!spec.is_select_denied(&server(Some("42703"))));
+        assert!(!spec.is_select_denied(&server(Some("42P01"))));
+        assert!(!spec.is_select_denied(&server(None)));
     }
 }

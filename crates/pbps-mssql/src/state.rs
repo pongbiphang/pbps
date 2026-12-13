@@ -311,8 +311,23 @@ pub async fn ensure_tables(conn: &mut Conn) -> Result<(), DbError> {
     // `IF OBJECT_ID` skips an earlier build's state table. Asked here so that
     // `lock` refuses it before an apply runs a statement, and not only
     // `record` after them all (DEC-3406.3).
-    flow::is_initialized(conn, &LEDGER).await?;
-    Ok(())
+    created_state_is_there(flow::is_initialized(conn, &LEDGER).await?)
+}
+
+/// What [`ensure_tables`] makes of its own probe. The table was created, or
+/// found, one statement earlier; a probe that says it is absent now means
+/// another session dropped it in between. That is not a ledger to go on with:
+/// `lock` would take the lock table's row and report an apply as protected
+/// whose record has nowhere to go.
+fn created_state_is_there(present: bool) -> Result<(), DbError> {
+    if present {
+        return Ok(());
+    }
+    Err(DbError::Refused(format!(
+        "{STATE_TABLE} was there a moment ago and is gone: another session dropped it while \
+         this command was preparing the ledger. Nothing was recorded. Find what drops the \
+         ledger before running the command again."
+    )))
 }
 
 /// The cheapest statement that resolves the ledger, its projected columns and
@@ -325,12 +340,20 @@ pub async fn ensure_tables(conn: &mut Conn) -> Result<(), DbError> {
 /// column of a table carries a column-level `DENY`, `SELECT TOP (0) 1 AS
 /// present FROM t` — naming no column at all — is refused with the same Msg
 /// 230 a query naming the denied column would get, even though it reads
-/// nothing. Naming real, always-granted columns (issue #103's sharp test
-/// denies only `state_json`) is what keeps this probe answering the question
-/// it exists to answer rather than "is every column of this table readable".
+/// nothing. Naming real columns (issue #103's sharp test denies only
+/// `state_json`) is what keeps this probe answering the question it exists to
+/// answer rather than "is every column of this table readable".
 const PROBE_STATE: &str = "\
 SELECT TOP (0) id, state_version, tables_count, modules_count, staged_completed, staged_total
   FROM dbo.__pbps_state;";
+
+/// What [`PROBE_STATE`] asked before it named the projected columns: is the
+/// table there, and may this login read it at all. Sent only after Msg 230 to
+/// [`PROBE_STATE`], for a login granted some columns and not the projected
+/// ones (**measured**: `GRANT SELECT ON dbo.__pbps_state (id, applied_at,
+/// state_json)` answers this statement and 230 to that one). `id`, not a bare
+/// `1`, for the reason above.
+const PROBE_PRESENCE: &str = "SELECT TOP (0) id AS present FROM dbo.__pbps_state;";
 
 /// This engine's ledger, as the shared flow reads it (DEC-2988.1).
 ///
@@ -339,6 +362,7 @@ SELECT TOP (0) id, state_version, tables_count, modules_count, staged_completed,
 static LEDGER: LedgerSpec = LedgerSpec {
     dialect: crate::types::DIALECT,
     probe_state: Cow::Borrowed(PROBE_STATE),
+    probe_presence: Cow::Borrowed(PROBE_PRESENCE),
     select_latest: Cow::Borrowed(SELECT_LATEST),
     select_by_id: Cow::Borrowed(SELECT_BY_ID),
     select_history: Cow::Borrowed(SELECT_HISTORY),
@@ -361,6 +385,7 @@ static LEDGER: LedgerSpec = LedgerSpec {
     held_lock: HeldLock::FailsTheInsert,
     missing_table: INVALID_OBJECT_NAME,
     missing_column: INVALID_COLUMN_NAME,
+    select_denied: SELECT_DENIED_ON_COLUMN,
     state_table: STATE_TABLE,
     savepoint: None,
     session_lookup,
@@ -506,6 +531,12 @@ const INVALID_OBJECT_NAME: &str = "208";
 /// column.
 const INVALID_COLUMN_NAME: &str = "207";
 
+/// SQL Server's "SELECT permission was denied on the column", **measured**
+/// against the pinned server: Msg 230, for a column that is there. A login
+/// with nothing on the table gets 229 instead, which stays the failure it is;
+/// 230 to [`PROBE_STATE`] is a login granted some of the columns only.
+const SELECT_DENIED_ON_COLUMN: &str = "230";
+
 /// Releases the lock. `false` means it was not held.
 pub async fn unlock(conn: &mut Conn) -> Result<bool, DbError> {
     flow::unlock::<Steps>(conn, &LEDGER).await
@@ -646,6 +677,7 @@ mod tests {
     #[test]
     fn the_spec_carries_this_engines_statements_and_binds_every_value() {
         assert_eq!(LEDGER.probe_state, PROBE_STATE);
+        assert_eq!(LEDGER.probe_presence, PROBE_PRESENCE);
         assert_eq!(LEDGER.select_latest, SELECT_LATEST);
         assert_eq!(LEDGER.select_history, SELECT_HISTORY);
         assert_eq!(LEDGER.select_lock, SELECT_LOCK);
@@ -658,6 +690,7 @@ mod tests {
         assert_eq!(LEDGER.delete_lock, DELETE_LOCK);
         assert_eq!(LEDGER.missing_table, "208");
         assert_eq!(LEDGER.missing_column, "207");
+        assert_eq!(LEDGER.select_denied, "230");
         assert_eq!(LEDGER.state_table, STATE_TABLE);
         assert_eq!(LEDGER.row_limit, RowLimit::SaturatingI32);
         assert_eq!(LEDGER.operator_clip, (ClipUnit::Utf16Units, 128));
@@ -667,6 +700,7 @@ mod tests {
         );
 
         assert_eq!(slots(&LEDGER.probe_state), 0);
+        assert_eq!(slots(&LEDGER.probe_presence), 0);
         assert_eq!(slots(&LEDGER.select_latest), 0);
         assert_eq!(slots(&LEDGER.select_lock), 0);
         assert_eq!(slots(&LEDGER.select_by_id), 1);
@@ -770,6 +804,25 @@ mod tests {
         ] {
             assert!(PROBE_STATE.contains(column), "{column}: {PROBE_STATE}");
             assert!(CREATE_STATE.contains(column), "{column}: {CREATE_STATE}");
+            // The fallback is for a login that may not read them.
+            assert!(
+                !PROBE_PRESENCE.contains(column),
+                "{column}: {PROBE_PRESENCE}"
+            );
         }
+    }
+
+    /// `ensure_tables` ends on its own probe, and "absent" there is a table
+    /// dropped under it: a refusal that names the table, never a ledger to
+    /// lock and apply against.
+    #[test]
+    fn a_state_table_gone_after_its_create_is_refused_not_passed() {
+        assert!(created_state_is_there(true).is_ok());
+        let gone = created_state_is_there(false).expect_err("absent is not created");
+        let DbError::Refused(message) = &gone else {
+            panic!("a refusal, not a driver failure: {gone:?}");
+        };
+        assert!(message.starts_with(STATE_TABLE), "{message}");
+        assert!(message.contains("Nothing was recorded"), "{message}");
     }
 }

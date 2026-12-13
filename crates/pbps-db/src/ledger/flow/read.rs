@@ -59,6 +59,19 @@ pub async fn is_initialized(conn: &mut Conn, spec: &LedgerSpec) -> Result<bool, 
         Err(e) if spec.is_missing_column(&e) => {
             Err(DbError::Refused(unreadable_ledger(spec.state_table)))
         }
+        // Both engines resolve a statement's names before they check a
+        // permission (measured: a table without the columns answers "no such
+        // column" even to a role that holds nothing on it). So the columns
+        // are there, and this session may not read all of them. Which columns
+        // a read needs is that read's own question: `entry` reads three, none
+        // of them projected. What is asked here is only whether there is a
+        // ledger this session can read at all, as it was before the probe
+        // named the columns. One more statement, on this path alone.
+        Err(e) if spec.is_select_denied(&e) => {
+            Ok(rows_unless_missing(conn, spec, &spec.probe_presence)
+                .await?
+                .is_some())
+        }
         rows => Ok(rows?.is_some()),
     }
 }
