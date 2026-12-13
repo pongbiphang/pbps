@@ -26,6 +26,7 @@ use pbps_model::ConstraintChange;
 use pbps_model::IndexChange;
 use pbps_model::PolicyChange;
 use pbps_model::TableChange;
+use pbps_model::escape::Escaped;
 use pbps_model::table_expressions::{carries, domain_code, judged};
 use pbps_model::{Change, ManagedType, TableName, TypeRef, ValueSource};
 
@@ -797,7 +798,8 @@ fn unbound(moment: Moment, what: &str, why: &str) -> Result<Vetted, Unvetted> {
 }
 
 /// [`unbound`] for the statement that binds: where the engine denied a
-/// privilege, its own sentence says which one and is kept.
+/// privilege, its own sentence says which one and is kept, made inert because
+/// it quotes a name that may hold a line break or a terminal sequence.
 fn bind_failed(moment: Moment, what: &str, error: pbps_db::DbError) -> Result<Vetted, Unvetted> {
     let why = server_code(&error);
     if why != INSUFFICIENT_PRIVILEGE {
@@ -805,14 +807,36 @@ fn bind_failed(moment: Moment, what: &str, error: pbps_db::DbError) -> Result<Ve
     }
     match moment {
         Moment::Early => Ok(Vetted::Unjudged(vec![format!(
-            "{what} cannot be bound at plan time (SQLSTATE {why}: {error}), so they are judged \
-             at apply only"
+            "{what} cannot be bound at plan time (SQLSTATE {why}: {}), so they are judged \
+             at apply only",
+            Escaped(&error.to_string())
         )])),
         Moment::Statement => Err(Unvetted {
             message: statement_refusal(what, &why),
-            denied: Some(error),
+            denied: Some(inert(error)),
         }),
     }
+}
+
+/// The engine's error with its sentence escaped. It stays a server frame, so
+/// that a durable record still redacts it (DECISIONS 455).
+fn inert(error: pbps_db::DbError) -> pbps_db::DbError {
+    if let pbps_db::DbError::Context { message, source } = error {
+        return inert(*source).context(message);
+    }
+    if let pbps_db::DbError::Driver {
+        message,
+        code,
+        diagnostic,
+    } = error
+    {
+        return pbps_db::DbError::Driver {
+            message: Escaped(&message).to_string(),
+            code,
+            diagnostic,
+        };
+    }
+    error
 }
 
 fn statement_refusal(what: &str, why: &str) -> String {
@@ -1224,6 +1248,36 @@ mod tests {
             "{notes:?}"
         );
         assert!(!notes[0].contains("this plan creates"), "{notes:?}");
+    }
+
+    /// The engine quotes names in its sentence, and a name may hold anything.
+    #[test]
+    fn a_denied_bindings_server_text_is_shown_inert() {
+        let shown = |text: &str| {
+            let denied = || pbps_db::DbError::Driver {
+                message: text.to_owned(),
+                code: Some("42501".to_owned()),
+                diagnostic: None,
+            };
+            let Ok(Vetted::Unjudged(notes)) = bind_failed(Moment::Early, "the CHECK `c`", denied())
+            else {
+                panic!("left to the statement");
+            };
+            let refused = bind_failed(Moment::Statement, "the CHECK `c`", denied())
+                .expect_err("refused at the statement");
+            let source = std::error::Error::source(&refused).expect("the engine's error");
+            (notes[0].clone(), source.to_string())
+        };
+        let (note, source) = shown("permission denied for schema e\nerror: forged\u{1b}[2K");
+        let inert = r"permission denied for schema e\nerror: forged\u{1b}[2K";
+        assert!(note.contains(inert), "{note:?}");
+        assert!(!note.contains(['\n', '\u{1b}']), "{note:?}");
+        assert_eq!(source, inert);
+        // Negative: a plain name is shown as the engine wrote it.
+        let plain = "permission denied for schema ext";
+        let (note, source) = shown(plain);
+        assert!(note.contains(plain), "{note}");
+        assert_eq!(source, plain);
     }
 
     #[test]
