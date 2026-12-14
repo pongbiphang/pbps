@@ -150,17 +150,21 @@ SELECT n.nspname AS schema_name,
 /// one catalog row in two ways. The caller says where the `pg_depend` rows
 /// `d` come from (`$from`), which of them it wants (`$filter`) and what else
 /// to select (`$extra`).
+///
+/// A view is reached by its `_RETURN` rule, or by one of its own columns, which
+/// holds the edge to a type (`ARRAY[]::app.t[] AS arr`) that its rule does not.
 macro_rules! referrer_rows {
     ($extra:literal, $from:literal, $filter:literal) => {
         concat!(
             "\
 SELECT DISTINCT
-       CASE WHEN r.rulename = '_RETURN' AND v.oid IS NOT NULL
+       CASE WHEN (r.rulename IS NULL OR r.rulename = '_RETURN') AND v.oid IS NOT NULL
             THEN pg_catalog.pg_describe_object('pg_catalog.pg_class'::regclass, v.oid, 0)
             ELSE pg_catalog.pg_describe_object(d.classid, d.objid, d.objsubid)
        END AS described,
        CASE WHEN v.oid IS NOT NULL
-            THEN CASE WHEN r.rulename = '_RETURN' THEN 'view' ELSE 'rule' END
+            THEN CASE WHEN r.rulename IS NULL OR r.rulename = '_RETURN'
+                      THEN 'view' ELSE 'rule' END
             WHEN p.oid IS NOT NULL
             THEN CASE WHEN p.prokind = 'p' THEN 'procedure' ELSE 'function' END
             WHEN tg.oid IS NOT NULL THEN 'trigger'
@@ -181,7 +185,9 @@ SELECT DISTINCT
   LEFT JOIN pg_catalog.pg_rewrite r
     ON d.classid = 'pg_catalog.pg_rewrite'::regclass AND r.oid = d.objid
   LEFT JOIN pg_catalog.pg_class v
-    ON v.oid = r.ev_class AND v.relkind = 'v'
+    ON v.relkind = 'v'
+   AND v.oid = CASE WHEN d.classid = 'pg_catalog.pg_class'::regclass AND d.objsubid > 0
+                    THEN d.objid ELSE r.ev_class END
   LEFT JOIN pg_catalog.pg_namespace vn ON vn.oid = v.relnamespace
   LEFT JOIN pg_catalog.pg_proc p
     ON d.classid = 'pg_catalog.pg_proc'::regclass AND p.oid = d.objid

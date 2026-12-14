@@ -2470,7 +2470,11 @@ carried.
   refuse because of this plan's renames. A column rename travels along the catalog edges that
   name the column (`refobjsubid = attnum`), also in every table below it (`pg_inherits`: a
   view over a partition holds its edge on the partition); a table rename or a move to another
-  schema travels along every edge to the table. A user rule on a view moves nothing of the
+  schema travels along every edge to the table **and to its row type and that type's array
+  type** (`pg_type`: a cast, a parameter, `RETURNS app.t` or `app.t[]`, which `apply` also
+  refuses, as a routine named by the table in its arguments changes identity); a column
+  rename does not follow the row type. A policy, a sequence the table owns and a publication
+  are no module and move nothing. A user rule on a view moves nothing of the
   view's own text, a materialized view and a module the recorded state does not hold are not
   compared, and a routine body kept as text is never rewritten, so none of them is refused.
 - **One read, kept apart from the filter.** `pbps_pg::rename_followers::edges` reads every

@@ -24,7 +24,13 @@
 //!   its edge on the partition, not the parent.
 //! - A **table** rename, or a move to another schema, travels along every edge
 //!   to the relation, whole or per column: a view's text names the table, so
-//!   a table rename rewrites each view over it.
+//!   a table rename rewrites each view over it. It also travels along the
+//!   edges to the table's **row type** and that type's array type, which a
+//!   cast, a parameter, `RETURNS app.t` or `app.t[]` holds in place of an edge
+//!   to the relation (`pg_type`, not `pg_class`): the same rewrite, or a
+//!   routine whose identity names the table, reaches them (measured on 16.15
+//!   and 18.6). A column rename does not: the row type's name is not in
+//!   the column's, and a cast of it reads the same afterwards.
 //!
 //! The rows are kept apart from the question of which of them are modules
 //! ([`Edge::module`]): another caller can read the same rows for the parts of
@@ -56,10 +62,13 @@ WITH RECURSIVE asked AS (
    WHERE t.col IS NOT NULL
 ), target AS (
   SELECT t.ord, t.rel,
-         CASE WHEN t.col IS NULL THEN 0 ELSE a.attnum::int4 END AS attnum
+         CASE WHEN t.col IS NULL THEN 0 ELSE a.attnum::int4 END AS attnum,
+         c.reltype AS rowtype, ty.typarray AS rowarray
     FROM tree t
     LEFT JOIN pg_catalog.pg_attribute a
       ON a.attrelid = t.rel AND a.attname = t.col AND NOT a.attisdropped
+    LEFT JOIN pg_catalog.pg_class c ON c.oid = t.rel
+    LEFT JOIN pg_catalog.pg_type ty ON ty.oid = c.reltype
 )
 ",
     referrer_rows!(
@@ -68,10 +77,13 @@ WITH RECURSIVE asked AS (
        (t.rel IS NULL OR t.attnum IS NULL) AS unresolved",
         "target t
   LEFT JOIN pg_catalog.pg_depend d
-    ON d.refclassid = 'pg_catalog.pg_class'::regclass
-   AND d.refobjid = t.rel
-   AND d.deptype <> 'i'
-   AND (t.attnum = 0 OR d.refobjsubid = t.attnum)",
+    ON d.deptype <> 'i'
+   AND ((d.refclassid = 'pg_catalog.pg_class'::regclass
+         AND d.refobjid = t.rel
+         AND (t.attnum = 0 OR d.refobjsubid = t.attnum))
+        OR (t.attnum = 0
+            AND d.refclassid = 'pg_catalog.pg_type'::regclass
+            AND d.refobjid IN (t.rowtype, t.rowarray)))",
         ""
     )
 );

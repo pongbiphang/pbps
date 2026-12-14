@@ -287,6 +287,124 @@ CREATE VIEW app.v_other_table AS SELECT b FROM app.u;
     }
 }
 
+/// A cast, a parameter, `RETURNS app.t` or `app.t[]` holds its edge on the
+/// table's row type (`pg_type`), not on the relation, yet a table rename or a
+/// move rewrites it all the same, or changes the identity of a routine that
+/// names the table as an argument. The plan refuses each of them, and refuses
+/// none of them for a column rename, which does not touch the row type.
+pub(crate) fn a_row_type_edge_refuses_a_table_rename_and_not_a_column_rename(pg: Pg) {
+    const SQL: &str = "\
+CREATE SCHEMA other;
+CREATE VIEW app.v_cast AS SELECT NULL::app.t IS NULL AS empty;
+CREATE VIEW app.v_array AS SELECT ARRAY[]::app.t[] AS arr;
+CREATE VIEW app.v_whole AS SELECT t FROM app.t AS t;
+CREATE VIEW app.v_plain AS SELECT b FROM app.t;
+CREATE FUNCTION app.f_atomic_cast() RETURNS boolean LANGUAGE sql BEGIN ATOMIC SELECT NULL::app.t IS NULL; END;
+CREATE FUNCTION app.f_atomic_param(x app.t) RETURNS int LANGUAGE sql BEGIN ATOMIC SELECT 1; END;
+CREATE FUNCTION app.f_text_param(x app.t) RETURNS int LANGUAGE sql AS $$ SELECT 1 $$;
+CREATE FUNCTION app.f_ret() RETURNS app.t LANGUAGE sql AS $$ SELECT * FROM app.t LIMIT 1 $$;
+CREATE FUNCTION app.f_setof() RETURNS SETOF app.t LANGUAGE sql AS $$ SELECT * FROM app.t $$;
+CREATE FUNCTION app.f_body_only() RETURNS int LANGUAGE plpgsql AS $$ DECLARE r app.t; BEGIN RETURN 1; END $$;
+CREATE TYPE app.ct AS (x app.t);
+CREATE FUNCTION app.f_over_ct(y app.ct) RETURNS int LANGUAGE sql BEGIN ATOMIC SELECT 1; END;
+";
+    let by_row_type = [
+        "view app.v_cast",
+        "view app.v_array",
+        "view app.v_whole",
+        "view app.v_plain",
+        "function app.f_atomic_cast()",
+        "function app.f_atomic_param(app.t)",
+        "function app.f_text_param(app.t)",
+        "function app.f_ret()",
+        "function app.f_setof()",
+    ];
+    // A column rename reaches only the view that names the column.
+    let (own, d) = adopted(pg, "followers_rowtype_col", SQL);
+    let connection = own.connection();
+    succeeds(d.run(&["rename", "app.t.b", "c"]));
+    let refused = plan_to(&d, connection).0;
+    assert_eq!(
+        left_behind(&refused),
+        set(&["view app.v_plain"]),
+        "{}",
+        stderr(&refused)
+    );
+    drop(own);
+    for target in ["app.t2", "other.t"] {
+        let slug = format!("followers_rowtype_{}", target.replace('.', "_"));
+        let (own, d) = adopted(pg, &slug, SQL);
+        let connection = own.connection();
+        succeeds(d.run(&["rename-table", "app.t", target]));
+        let (refused, plan) = plan_to(&d, connection);
+        assert_eq!(code(&refused), 1, "{target}: {}", stderr(&refused));
+        assert_eq!(
+            left_behind(&refused),
+            set(&by_row_type),
+            "{target}: {}",
+            stderr(&refused)
+        );
+        nothing_was_written(&d, connection, &plan);
+        // What the engine rewrites and the plan drops is excused, and apply
+        // then agrees: the refusal and the comparison name one set.
+        for module in by_row_type {
+            let (kind, name) = module.split_once(' ').unwrap();
+            // The pulled file name escapes a routine's parenthesis and the
+            // dots inside it.
+            let file = match name.split_once('(') {
+                Some((head, args)) => format!(
+                    "{head}%28{}%29",
+                    args.trim_end_matches(')').replace('.', "%2E")
+                ),
+                None => name.to_owned(),
+            };
+            let path = d.dir.join(format!("schema/{file}.{kind}.yml"));
+            std::fs::remove_file(path).unwrap();
+        }
+        let (planned, plan) = plan_to(&d, connection);
+        assert_eq!(code(&planned), 0, "{target}: {}", stderr(&planned));
+        succeeds(approved_apply(
+            &d,
+            connection,
+            &plan,
+            &["--allow", "rename,destructive"],
+        ));
+    }
+}
+
+/// What hangs off a table without being a module is never refused: a policy,
+/// a sequence the table owns and a publication hold the table by identity, not
+/// by text, so a rename moves nothing the declarations hold (measured: apply
+/// passes). A view over a same-named table in another schema is no edge
+/// either.
+pub(crate) fn a_policy_a_sequence_and_a_publication_do_not_refuse_a_table_rename(pg: Pg) {
+    let (own, d) = adopted(
+        pg,
+        "followers_hangers",
+        "\
+CREATE TABLE app.p (id serial PRIMARY KEY, owner_name text);
+ALTER TABLE app.p ENABLE ROW LEVEL SECURITY;
+CREATE POLICY pol ON app.p USING (owner_name = current_user);
+CREATE TABLE app.pp (id int PRIMARY KEY);
+CREATE PUBLICATION pub_pp FOR TABLE app.pp;
+CREATE SCHEMA other;
+CREATE TABLE other.p (id int PRIMARY KEY);
+CREATE VIEW other.v_p AS SELECT id FROM other.p;
+",
+    );
+    let connection = own.connection();
+    succeeds(d.run(&["rename-table", "app.p", "app.p2"]));
+    succeeds(d.run(&["rename-table", "app.pp", "app.pp2"]));
+    let (planned, plan) = plan_to(&d, connection);
+    assert_eq!(code(&planned), 0, "{}", stderr(&planned));
+    succeeds(approved_apply(
+        &d,
+        connection,
+        &plan,
+        &["--allow", "rename"],
+    ));
+}
+
 /// A view over a partition holds its edge on the partition, not on the parent
 /// whose column is renamed; the plan still has to name it.
 pub(crate) fn a_view_over_a_partition_is_refused_for_a_parent_column_rename(pg: Pg) {
