@@ -168,7 +168,7 @@ impl ModuleEdit {
         kind: pbps_model::ModuleKind,
         dropped: bool,
     ) -> Self {
-        if dialect.rebuilds_modules() || !dialect.alters_modules_in_place(kind) {
+        if !dialect.alters_modules_in_place(kind) {
             Self::Rebuilt
         } else if dropped {
             Self::Dropped

@@ -1565,6 +1565,7 @@ mod tests {
             changes: vec![planned(Change::Module(ModuleChange::AlterModule {
                 id: name.clone(),
                 module: Box::new(view("SELECT 2 AS two")),
+                edit: pbps_model::ModuleEdit::Rebuild,
             }))],
         };
         let (structural, spelling) = classify(&remaining, &engine, &pbps_pg::Postgres::new());
@@ -2012,6 +2013,7 @@ mod tests {
             changes: vec![planned(Change::Module(ModuleChange::AlterModule {
                 id: "app.v".parse().unwrap(),
                 module: Box::new(view("SELECT 1 AS one")),
+                edit: pbps_model::ModuleEdit::Rebuild,
             }))],
         };
         assert!(respelt(&module, &Schema::default(), &pbps_pg::Postgres::new()).is_empty());

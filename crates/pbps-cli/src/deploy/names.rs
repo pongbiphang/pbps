@@ -211,7 +211,8 @@ fn constraint_name_claimed(
         // A re-stated one is no new claim where it was a constraint trigger
         // already: its name is its own, and no exclusion holds it.
         Change::Module(
-            ModuleChange::CreateModule { id, module } | ModuleChange::AlterModule { id, module },
+            ModuleChange::CreateModule { id, module }
+            | ModuleChange::AlterModule { id, module, .. },
         ) => {
             let ModuleId::Trigger { on, name } = id else {
                 return None;
@@ -434,7 +435,7 @@ pub(crate) fn order_carried_moves<S: Clone>(
         })
         .collect();
     if !only_crossed_by(&settled.sequence, &renames) {
-        use pbps_model::operation::{ModuleEdits, PlanOwners};
+        use pbps_model::operation::PlanOwners;
         if !moving.iter().any(|&moves| moves) {
             return Ok(());
         }
@@ -442,7 +443,7 @@ pub(crate) fn order_carried_moves<S: Clone>(
             return Ok(());
         };
         let owners = PlanOwners::new(names, sides.0.ids, sides.1.ids);
-        let operations = Operations::of_plan(&cs.changes, ModuleEdits::Rebuilt);
+        let operations = Operations::of_plan(&cs.changes);
         let before = Snapshot {
             schema: sides.0.schema,
             ids: sides.0.ids,

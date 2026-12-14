@@ -6,7 +6,7 @@ use pbps_model::PartitionChange;
 use pbps_model::RoleChange;
 use pbps_model::TableChange;
 use pbps_model::operation::{
-    ModuleEdits, ObjectKey, Operations, PlanOwners,
+    ObjectKey, Operations, PlanOwners,
     symbolic::{Boundary as TransferBoundary, Move},
 };
 use pbps_model::{PlannedChange, TableName};
@@ -43,18 +43,15 @@ fn fixture() -> (PlanningPlan, Operations, Vec<Effects>, State) {
     let names = pbps_model::plan_names::PlanNames::of(&changes.changes, &ids).unwrap();
     let owners = PlanOwners::new(names, &ids, &ids);
     let operation = |uid, name| {
-        Operations::of_plan(
-            &[PlannedChange::new(Change::Table(
-                TableChange::CreateTable {
-                    uid,
-                    name,
-                    table: Box::default(),
-                    beside_default: None,
-                    moves_at_most: None,
-                },
-            ))],
-            ModuleEdits::InPlace,
-        )
+        Operations::of_plan(&[PlannedChange::new(Change::Table(
+            TableChange::CreateTable {
+                uid,
+                name,
+                table: Box::default(),
+                beside_default: None,
+                moves_at_most: None,
+            },
+        ))])
     };
     let parent_op = operation(parent.clone(), "app.p".parse().unwrap());
     let child_op = operation(child.clone(), "app.a".parse().unwrap());
@@ -81,9 +78,9 @@ fn fixture() -> (PlanningPlan, Operations, Vec<Effects>, State) {
         },
         Effects::default(),
     ];
-    let ops = Operations::of_plan(&changes.changes, ModuleEdits::InPlace);
+    let ops = Operations::of_plan(&changes.changes);
     let mut proposal = super::super::propose(changes);
-    proposal.pending_boundaries([Boundary { parent, child }], ModuleEdits::InPlace);
+    proposal.pending_boundaries([Boundary { parent, child }]);
     (proposal, ops, fx, base)
 }
 #[test]
@@ -239,11 +236,7 @@ fn a_noop_expansion_retains_already_settled_split_event_ids() {
         Origin::Teardown(Source::Change(0)),
         Origin::Restoration(Source::Change(0)),
     ];
-    let ops = Operations::expanded(
-        1,
-        p.origins.iter().cloned().zip(p.changes.iter().cloned()),
-        ModuleEdits::InPlace,
-    );
+    let ops = Operations::expanded(1, p.origins.iter().cloned().zip(p.changes.iter().cloned()));
     p.identities = Some(ops.clone());
     let mut schedule = Schedule::new(2);
     schedule.edge(
@@ -470,13 +463,10 @@ fn logical_name_positions_survive_permutation_and_appended_input() {
         ],
     };
     let mut plan = crate::order::propose(input);
-    plan.pending_boundaries(
-        [Boundary {
-            parent: parent.clone(),
-            child,
-        }],
-        ModuleEdits::InPlace,
-    );
+    plan.pending_boundaries([Boundary {
+        parent: parent.clone(),
+        child,
+    }]);
     let plan = crate::order::writebacks::PlanningInput::new(vec![PlannedChange::new(
         Change::Role(RoleChange::CreateRole {
             uid: "r_bbbbbb".parse().unwrap(),

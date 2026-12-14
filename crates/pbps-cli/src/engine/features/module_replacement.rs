@@ -216,7 +216,7 @@ impl Sqlite {
             })
         };
         changes.changes.iter().find_map(|p| {
-            if let Change::Module(MC::AlterModule { id, module }) = &p.change
+            if let Change::Module(MC::AlterModule { id, module, .. }) = &p.change
                 && module.kind == ModuleKind::Trigger
             {
                 Some(id)
@@ -323,6 +323,7 @@ mod tests {
                         definition: "SELECT 1".into(),
                         options: Default::default(),
                     }),
+                    edit: pbps_model::ModuleEdit::Replace,
                 },
             ))],
         }

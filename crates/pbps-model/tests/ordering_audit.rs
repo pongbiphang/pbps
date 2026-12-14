@@ -105,8 +105,7 @@ mod effects_of_each_kind {
 
     use indexmap::IndexMap;
     use pbps_model::operation::{
-        Effects, ModuleEdits, ObjectKey, Operations, Origin, PlanOwners, Requirement, Snapshot,
-        Source, effects,
+        Effects, ObjectKey, Operations, Origin, PlanOwners, Requirement, Snapshot, Source, effects,
     };
     use pbps_model::plan_names::PlanNames;
     use pbps_model::*;
@@ -1174,6 +1173,7 @@ mod effects_of_each_kind {
                 Change::Module(ModuleChange::AlterModule {
                     id: routine.clone(),
                     module: Box::new(module),
+                    edit: pbps_model::ModuleEdit::Replace,
                 }),
             ),
             (
@@ -1419,7 +1419,6 @@ mod effects_of_each_kind {
                     Origin::Restoration(Source::Change(0)),
                     PlannedChange::new(drop.clone()),
                 )],
-                ModuleEdits::InPlace,
             );
             let fx = effects(
                 &ops.as_slice()[0],
@@ -1475,7 +1474,6 @@ mod effects_of_each_kind {
                     Origin::Restoration(Source::Change(0)),
                     PlannedChange::new(change),
                 )],
-                ModuleEdits::InPlace,
             );
             let result = effects(&ops.as_slice()[0], &owners, snapshot, desired);
             if kind == "RebuildPartitionedTable" {
@@ -1580,14 +1578,16 @@ mod effects_of_each_kind {
             ids: &w.ids,
         };
         let mut actual: BTreeMap<&str, BTreeSet<String>> = BTreeMap::new();
-        for (kind, change) in fixtures(&w) {
+        for (kind, mut change) in fixtures(&w) {
+            if let Change::Module(ModuleChange::AlterModule { edit, .. }) = &mut change {
+                *edit = ModuleEdit::Rebuild;
+            }
             let operations = Operations::expanded(
                 1,
                 [(
                     Origin::Restoration(Source::Change(0)),
                     PlannedChange::new(change),
                 )],
-                ModuleEdits::Rebuilt,
             );
             let result = effects(&operations.as_slice()[0], &owners, before, after);
             let row = actual.entry(kind).or_default();
@@ -1648,7 +1648,6 @@ mod effects_of_each_kind {
                 Origin::Restoration(Source::Change(0)),
                 PlannedChange::new(change),
             )],
-            ModuleEdits::InPlace,
         );
         let fx = effects(&ops.as_slice()[0], &owners, snapshot, snapshot).unwrap();
         assert_eq!(kind, "AddColumn");

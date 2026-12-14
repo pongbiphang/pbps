@@ -3,7 +3,7 @@ use super::Schedule;
 use crate::resolver::{Error, Ordered};
 use pbps_dialect::Dialect;
 use pbps_model::ChangeSet;
-use pbps_model::operation::{ModuleEdits, Operations, Origin};
+use pbps_model::operation::{Operations, Origin};
 use pbps_model::resolver::OrderingProof;
 
 pub(crate) fn finish<D: Dialect + ?Sized>(
@@ -13,7 +13,6 @@ pub(crate) fn finish<D: Dialect + ?Sized>(
     origins: Vec<Origin>,
     (before, after): (crate::Side<'_>, crate::Side<'_>),
     dialect: &D,
-    module_edits: ModuleEdits,
 ) -> Result<(Ordered<super::Canonical<D>>, Operations), Error> {
     let logical = logical_plan.changes.len();
     ordered.changes.boundaries = logical_plan.boundaries.clone();
@@ -41,7 +40,6 @@ pub(crate) fn finish<D: Dialect + ?Sized>(
                 .into_iter()
                 .map(|part| part.expect("settlement is a permutation of the prepared changes")),
         ),
-        module_edits,
     );
     let operations = reordered_operations(&operations, sequence);
     ordered.changes.identities = Some(operations.clone());

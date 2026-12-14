@@ -146,11 +146,6 @@ impl PlanningInput {
                     .iter()
                     .cloned()
                     .zip(draft.payload.changes[prior..].iter().cloned()),
-                if draft.boundaries.is_empty() {
-                    pbps_model::operation::ModuleEdits::InPlace
-                } else {
-                    draft.boundaries.module_edits()
-                },
             );
             draft.identities = Some(pbps_model::operation::Operations::from_operations(
                 identities.iter().chain(added.iter()).cloned(),

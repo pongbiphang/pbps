@@ -7,7 +7,7 @@ use pbps_model::IndexChange;
 use pbps_model::SearchChange;
 use pbps_model::TableChange;
 use pbps_model::TypeChange;
-use pbps_model::operation::{ModuleEdits, Operations, PlanOwners, Snapshot};
+use pbps_model::operation::{Operations, PlanOwners, Snapshot};
 use pbps_model::plan_names::PlanNames;
 use pbps_model::{
     Change, Column, ColumnType, Identity, IdsFile, PlannedChange, Schema, SequenceOptions, Table,
@@ -105,7 +105,7 @@ fn type_order_violations(drop: bool, order: &[usize]) -> Vec<Violation> {
         base_ids,
         desired_ids,
     );
-    let operations = Operations::of_plan(&logical, ModuleEdits::InPlace);
+    let operations = Operations::of_plan(&logical);
     let before = Snapshot {
         schema: base,
         ids: base_ids,
@@ -197,7 +197,7 @@ fn violations(from: &str, to: &str, order: &[usize]) -> Vec<Violation> {
     .into_iter()
     .map(PlannedChange::new)
     .collect();
-    let ops = Operations::of_plan(&logical, ModuleEdits::InPlace);
+    let ops = Operations::of_plan(&logical);
     let names = PlanNames::of(&logical, &ids).unwrap();
     let owners = PlanOwners::new(names, &ids, &ids);
     let (was, will) = (
@@ -368,7 +368,7 @@ fn an_index_key_naming_a_package_class_requires_the_package_and_an_engine_class_
         .unwrap()
         .changes
         .clone();
-        let ops = Operations::of_plan(&changes, ModuleEdits::InPlace);
+        let ops = Operations::of_plan(&changes);
         let owners = PlanOwners::new(PlanNames::of(&changes, &ids).unwrap(), &base_ids, &ids);
         let (before, after) = (
             Snapshot {
@@ -486,7 +486,7 @@ fn a_package_drop_requires_the_absence_of_an_index_it_releases() {
                     search_releases: Default::default(),
                 })),
             ];
-            let ops = Operations::of_plan(&changes, ModuleEdits::InPlace);
+            let ops = Operations::of_plan(&changes);
             let owners = PlanOwners::new(PlanNames::of(&changes, &ids).unwrap(), &base_ids, &ids);
             let (before, after) = (
                 Snapshot {
@@ -599,7 +599,7 @@ fn a_package_drop_requires_the_absence_of_an_exclusion_and_of_a_dropped_table() 
             search_releases: Default::default(),
         })),
     ];
-    let ops = Operations::of_plan(&changes, ModuleEdits::InPlace);
+    let ops = Operations::of_plan(&changes);
     let owners = PlanOwners::new(PlanNames::of(&changes, &ids).unwrap(), &base_ids, &ids);
     let effects = analyse(
         &ops,
@@ -726,7 +726,7 @@ fn a_package_drop_waits_for_the_index_built_again_under_a_released_name() {
             search_releases: Default::default(),
         })),
     ];
-    let ops = Operations::of_plan(&changes, ModuleEdits::InPlace);
+    let ops = Operations::of_plan(&changes);
     let owners = PlanOwners::new(PlanNames::of(&changes, &ids).unwrap(), &base_ids, &ids);
     let analysis = analyse(
         &ops,
@@ -797,7 +797,7 @@ fn search_objects_and_packages_wait_for_each_other_through_the_effects() {
         let ids = pbps_diff::resolve(desired, &base_ids, &[], &ctx)
             .unwrap()
             .ids;
-        let ops = Operations::of_plan(&changes, ModuleEdits::InPlace);
+        let ops = Operations::of_plan(&changes);
         let owners = PlanOwners::new(PlanNames::of(&changes, &ids).unwrap(), &base_ids, &ids);
         let (before, after) = (
             Snapshot {
@@ -876,7 +876,7 @@ fn search_objects_and_packages_wait_for_each_other_through_the_effects() {
             })),
         ];
         let desired = Schema::default();
-        let ops = Operations::of_plan(&changes, ModuleEdits::InPlace);
+        let ops = Operations::of_plan(&changes);
         let ids = IdsFile::default();
         let owners = PlanOwners::new(PlanNames::of(&changes, &ids).unwrap(), &base_ids, &ids);
         let (before, after) = (
@@ -929,7 +929,7 @@ fn search_objects_and_packages_wait_for_each_other_through_the_effects() {
             search_releases: [docs.clone()].into(),
         })),
     ];
-    let ops = Operations::of_plan(&changes, ModuleEdits::InPlace);
+    let ops = Operations::of_plan(&changes);
     let owners = PlanOwners::new(
         PlanNames::of(&changes, &kept_ids).unwrap(),
         &base_ids,

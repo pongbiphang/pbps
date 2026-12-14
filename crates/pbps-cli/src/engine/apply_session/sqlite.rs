@@ -493,6 +493,7 @@ mod tests {
                         definition: "SELECT id, qty + 1 AS qty FROM items".into(),
                         options: Default::default(),
                     }),
+                    edit: pbps_model::ModuleEdit::Replace,
                 })),
                 PlannedChange::new(Change::Module(ModuleChange::CreateModule {
                     id: u_id.clone(),
@@ -773,6 +774,7 @@ mod tests {
                         definition: "SELECT 1".into(),
                         options: Default::default(),
                     }),
+                    edit: pbps_model::ModuleEdit::Replace,
                 },
             ))],
         };

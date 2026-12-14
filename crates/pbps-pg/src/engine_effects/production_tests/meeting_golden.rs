@@ -159,7 +159,10 @@ fn dependent_meetings_keep_the_complete_canonical_changes_order_and_spellings() 
                                     // And this one, SQL Server's `filegroup` (#2813).
                                     .replace(", filegroup: None", "")
                                     // And an attach's absent rehearsal (#1671).
-                                    .replace(", rehearsal: None", ""))
+                                    .replace(", rehearsal: None", "")
+                                    // And how a module edit reaches the engine, which is
+                                    // `Rebuild` for every one here (#3438).
+                                    .replace(", edit: Rebuild", ""))
                                 .collect();
                             let spellings: Vec<String> = ordered
                                 .operations()

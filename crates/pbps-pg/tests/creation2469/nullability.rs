@@ -2,7 +2,7 @@ use super::*;
 #[path = "../../../pbps-diff/tests/fixtures/creation2469_nullability.rs"]
 mod blockers;
 use super::inline::required;
-use pbps_model::operation::{ModuleEdits, Snapshot};
+use pbps_model::operation::Snapshot;
 
 #[test]
 fn tightening_blockers_follow_the_extracted_not_null_on_the_canonical_route() {
@@ -93,11 +93,6 @@ fn nullability_blockers_keep_empty_demand_bytes() {
                     },
                     &ObjectDeps::default(),
                     &ObjectDeps::default(),
-                    if engine.rebuilds_modules() {
-                        ModuleEdits::Rebuilt
-                    } else {
-                        ModuleEdits::InPlace
-                    },
                 )
                 .unwrap();
             pbps_diff::order::generated::expand(&mut legacy, &f.ids, &Default::default(), &engine)

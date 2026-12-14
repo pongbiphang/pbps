@@ -116,10 +116,11 @@ pub use change::{
     AddedRole, CatalogObject, CellAfter, Change, ChangeSet, ColumnChange, ColumnField,
     ColumnPromise, CommentTarget, CommentedConstraint, ConstraintChange, DEFAULT_REBUILD_MAX_ROWS,
     DetachedKind, DetachedName, Dropped, ExtensionChange, GrantChange, IndexChange, IndexPart,
-    ModuleAfter, ModuleChange, NumberingKind, Part, PartAfter, PartChange, PartDefinition,
-    PartitionChange, PermissionChange, PlannedChange, PolicyChange, Presence, Provenance,
-    PublicAccess, RiskClass, RoleChange, RoutineOrigin, RowAfter, RowChange, RowSecurityOrigin,
-    RowidColumns, SearchChange, TableChange, TablePropertyChange, TypeChange, TypeValueChange,
+    ModuleAfter, ModuleChange, ModuleEdit, NumberingKind, Part, PartAfter, PartChange,
+    PartDefinition, PartitionChange, PermissionChange, PlannedChange, PolicyChange, Presence,
+    Provenance, PublicAccess, RiskClass, RoleChange, RoutineOrigin, RowAfter, RowChange,
+    RowSecurityOrigin, RowidColumns, SearchChange, TableChange, TablePropertyChange, TypeChange,
+    TypeValueChange,
 };
 pub use data::{
     Cell, DataMode, DataScope, DataScopes, ObservedRow, ObservedRows, ObservedTable, Row,

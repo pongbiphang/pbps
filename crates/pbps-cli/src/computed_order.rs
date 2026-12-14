@@ -300,7 +300,7 @@ fn functions_changed(cs: &ChangeSet) -> Vec<(TableName, &'static str)> {
         {
             out.push((id.object_name(), "creates"));
         }
-        if let Change::Module(ModuleChange::AlterModule { id, module }) = &p.change
+        if let Change::Module(ModuleChange::AlterModule { id, module, .. }) = &p.change
             && module.kind == function
         {
             out.push((id.object_name(), "alters"));
@@ -452,7 +452,7 @@ pub(crate) fn refuse_added_calls_in<S>(
     for (at, p) in plan.changes.iter().enumerate() {
         match &p.change {
             Change::Module(ModuleChange::CreateModule { id, module })
-            | Change::Module(ModuleChange::AlterModule { id, module })
+            | Change::Module(ModuleChange::AlterModule { id, module, .. })
                 if module.kind == pbps_model::ModuleKind::Function =>
             {
                 last.insert(id.object_name(), (at, true));
@@ -477,6 +477,7 @@ pub(crate) fn refuse_added_calls_in<S>(
         | Change::Module(ModuleChange::AlterModule {
             id: pbps_model::ModuleId::Named(name),
             module,
+            ..
         }) = &plan.changes[edge.before].change
             && module.kind == pbps_model::ModuleKind::Function
         {

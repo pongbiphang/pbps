@@ -3,6 +3,7 @@ use crate::ConstraintChange;
 use crate::GrantChange;
 use crate::IndexChange;
 use crate::ModuleChange;
+use crate::ModuleEdit;
 use crate::PartitionChange;
 use crate::RowChange;
 use crate::TableChange;
@@ -127,7 +128,6 @@ fn a_teardown_and_its_restoration_share_a_key_across_the_rename_their_names_stra
                 (Origin::Teardown(source.clone()), p(drop_check(t("b")))),
                 (Origin::Restoration(source), p(add_check(t("c")))),
             ]),
-        ModuleEdits::Rebuilt,
     );
     let key = |i: usize| ops.as_slice()[i].key(&owners).unwrap();
     // Spelled `app.b` by its base name and `app.c` by its final one: the
@@ -148,7 +148,7 @@ fn a_name_the_models_do_not_record_is_an_error_and_never_a_key() {
         &c.base,
         &c.desired,
     );
-    let unmanaged = Operations::of_plan(&[p(drop_check(t("nobody")))], ModuleEdits::InPlace);
+    let unmanaged = Operations::of_plan(&[p(drop_check(t("nobody")))]);
     assert!(matches!(
         unmanaged.as_slice()[0].key(&owners),
         Err(OwnerError::Unmanaged { .. })
@@ -159,25 +159,20 @@ fn a_name_the_models_do_not_record_is_an_error_and_never_a_key() {
             Origin::Teardown(Source::Change(0)),
             p(drop_check(t("nobody"))),
         )],
-        ModuleEdits::InPlace,
     );
     assert!(matches!(
         torn_down.as_slice()[0].key(&owners),
         Err(OwnerError::Unmanaged { .. })
     ));
     // A position past the indexed plan is refused, not read at its end.
-    let outside = Operations::expanded(
-        8,
-        [(Origin::Whole(7), p(drop_check(t("b"))))],
-        ModuleEdits::InPlace,
-    );
+    let outside = Operations::expanded(8, [(Origin::Whole(7), p(drop_check(t("b"))))]);
     assert!(matches!(
         outside.as_slice()[0].key(&owners),
         Err(OwnerError::Outside { .. })
     ));
     // `app.c` is held only after the first rename: before it, the name is a
     // known address nobody holds yet, which is not "unmanaged".
-    let early = Operations::of_plan(&[p(drop_check(t("c")))], ModuleEdits::InPlace);
+    let early = Operations::of_plan(&[p(drop_check(t("c")))]);
     assert!(matches!(
         early.as_slice()[0].key(&owners),
         Err(OwnerError::Vacant { .. })
@@ -259,7 +254,7 @@ fn keyless_objects_are_keyed_by_their_owner_and_name() {
     ];
     let logical: Vec<PlannedChange> = keyless.iter().cloned().map(p).collect();
     let owners = PlanOwners::new(PlanNames::of(&logical, &base).unwrap(), &base, &base);
-    let ops = Operations::of_plan(&logical, ModuleEdits::InPlace);
+    let ops = Operations::of_plan(&logical);
     for op in &ops {
         let key = op.key(&owners).unwrap();
         // None of these is a table, column or role of its own; where a uid
@@ -290,14 +285,11 @@ fn keyless_objects_are_keyed_by_their_owner_and_name() {
     // PUBLIC is a grantee of its own, not a role that happens to be called
     // `PUBLIC`: a declared role of that name is another key.
     let public = ops.as_slice()[9].key(&owners).unwrap();
-    let named_public = Operations::of_plan(
-        &[p(Change::Permission(GrantChange::Grant {
-            role: "PUBLIC".into(),
-            target: public_target(&public),
-            permissions: Default::default(),
-        }))],
-        ModuleEdits::InPlace,
-    );
+    let named_public = Operations::of_plan(&[p(Change::Permission(GrantChange::Grant {
+        role: "PUBLIC".into(),
+        target: public_target(&public),
+        permissions: Default::default(),
+    }))]);
     assert_ne!(
         named_public.as_slice()[0].key(&owners).unwrap(),
         public,
@@ -327,8 +319,8 @@ fn operation_ids_follow_the_origins_alone() {
             (Origin::Restoration(source.clone()), p(add_check(t("c")))),
         ]
     };
-    let once = Operations::expanded(2, steps(), ModuleEdits::InPlace);
-    let again = Operations::expanded(2, steps(), ModuleEdits::InPlace);
+    let once = Operations::expanded(2, steps());
+    let again = Operations::expanded(2, steps());
     let ids: Vec<String> = once.iter().map(|o| o.id().to_string()).collect();
     assert_eq!(ids, ["0.0", "0.1", "1.0", "2.0", "2.1"]);
     assert_eq!(
@@ -347,10 +339,7 @@ fn operation_ids_follow_the_origins_alone() {
 #[test]
 #[should_panic(expected = "not a permutation")]
 fn reordering_refuses_a_sequence_that_drops_an_operation() {
-    let ops = Operations::of_plan(
-        &[p(add_check(t("x"))), p(add_check(t("y")))],
-        ModuleEdits::InPlace,
-    );
+    let ops = Operations::of_plan(&[p(add_check(t("x"))), p(add_check(t("y")))]);
     ops.reordered(&[0, 0]);
 }
 
@@ -405,7 +394,7 @@ fn a_step_defines_only_what_its_own_payload_holds() {
     };
     let defined_against = |logical: &[PlannedChange], after: &IdsFile| {
         let owners = PlanOwners::new(PlanNames::of(logical, after).unwrap(), after, after);
-        let ops = Operations::of_plan(logical, ModuleEdits::InPlace);
+        let ops = Operations::of_plan(logical);
         ops.as_slice()[0]
             .defines(&owners)
             .unwrap()
@@ -447,19 +436,29 @@ fn a_step_defines_only_what_its_own_payload_holds() {
     assert_eq!(dropped, [ObjectKey::Table(Recorded(owner.clone()))]);
 }
 
-/// A module edit is a new instance only where the engine drops and creates
-/// it; `CREATE OR ALTER` keeps the object and rewrites it.
+/// A module edit is a new instance only where it drops and creates the
+/// object; a replacement keeps it and rewrites it. The answer is each change's
+/// own, so two edits in one plan can differ.
 #[test]
-fn a_module_edit_is_a_new_instance_only_where_the_engine_rebuilds_it() {
+fn a_module_edit_is_a_new_instance_only_where_its_change_rebuilds_it() {
     let (id, module) = function();
-    let logical = [p(Change::Module(ModuleChange::AlterModule {
-        id: id.clone(),
-        module: Box::new(module),
-    }))];
+    let other: ModuleId = "app.g(integer)".parse().unwrap();
+    let alter = |id: &ModuleId, edit| {
+        p(Change::Module(ModuleChange::AlterModule {
+            id: id.clone(),
+            module: Box::new(module.clone()),
+            edit,
+        }))
+    };
+    let logical = [
+        alter(&id, ModuleEdit::Rebuild),
+        alter(&other, ModuleEdit::Replace),
+    ];
     let none = IdsFile::default();
     let owners = PlanOwners::new(PlanNames::of(&logical, &none).unwrap(), &none, &none);
-    let transitions = |modules| {
-        Operations::of_plan(&logical, modules).as_slice()[0]
+    let ops = Operations::of_plan(&logical);
+    let transitions = |at: usize| {
+        ops.as_slice()[at]
             .defines(&owners)
             .unwrap()
             .into_iter()
@@ -468,10 +467,10 @@ fn a_module_edit_is_a_new_instance_only_where_the_engine_rebuilds_it() {
     };
     let key = ObjectKey::Module(id);
     assert_eq!(
-        transitions(ModuleEdits::Rebuilt),
+        transitions(0),
         [(key.clone(), Transition::Ends), (key, Transition::Produces)]
     );
-    assert_eq!(transitions(ModuleEdits::InPlace), []);
+    assert_eq!(transitions(1), []);
 }
 
 /// A rebuilt function with a view over it, as the connected plan weaves it:
@@ -518,7 +517,6 @@ fn rebuild() -> (Operations, ObjectKey, ObjectKey) {
                 })),
             ),
         ],
-        ModuleEdits::Rebuilt,
     );
     (ops, ObjectKey::Module(f), ObjectKey::Module(v))
 }
@@ -607,7 +605,6 @@ fn a_replay_refuses_a_key_read_as_a_third_instance() {
                 ops.as_slice()[3].origin().clone(),
                 ops.as_slice()[3].planned().clone(),
             ))),
-        ModuleEdits::Rebuilt,
     );
     assert!(matches!(
         Incarnations::replay(twice.as_slice(), &owners),

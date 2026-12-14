@@ -8,7 +8,7 @@ use pbps_model::IndexChange;
 use pbps_model::ModuleChange;
 use pbps_model::RowChange;
 use pbps_model::TableChange;
-use pbps_model::operation::{ModuleEdits, ObjectKey, Operations, PartKey, PlanOwners, Snapshot};
+use pbps_model::operation::{ObjectKey, Operations, PartKey, PlanOwners, Snapshot};
 use pbps_model::plan_names::PlanNames;
 use pbps_model::{
     Change, Column, ComputedColumn, IdsFile, Module, ModuleId, ModuleKind, PlannedChange, Schema,
@@ -59,7 +59,7 @@ fn violations(logical: Vec<Change>, order: &[usize]) -> Vec<Violation> {
 fn violations_ending_in(after: &Schema, logical: Vec<Change>, order: &[usize]) -> Vec<Violation> {
     let (schema, ids, _, _) = setup();
     let logical: Vec<PlannedChange> = logical.into_iter().map(PlannedChange::new).collect();
-    let ops = Operations::of_plan(&logical, ModuleEdits::InPlace);
+    let ops = Operations::of_plan(&logical);
     let names = PlanNames::of(&logical, &ids).unwrap();
     let owners = PlanOwners::new(names, &ids, &ids);
     let snapshot = Snapshot {
@@ -97,6 +97,7 @@ fn altering_a_function_while_a_computed_column_calling_it_stands_is_refused_by_n
             Change::Module(ModuleChange::AlterModule {
                 id: id.clone(),
                 module: Box::new(module.clone()),
+                edit: pbps_model::ModuleEdit::Replace,
             }),
             Change::Column(ColumnChange::AddComputedColumn {
                 table: t(),
@@ -202,7 +203,7 @@ fn rows_written_while_a_foreign_key_is_rebuilt_do_not_wait_for_it() {
                 },
             )));
         }
-        let ops = Operations::of_plan(&logical, ModuleEdits::InPlace);
+        let ops = Operations::of_plan(&logical);
         let names = PlanNames::of(&logical, &ids).unwrap();
         let owners = PlanOwners::new(names, &ids, &ids);
         let snapshot = Snapshot {
@@ -252,6 +253,7 @@ fn a_computed_column_rewritten_off_a_function_does_not_hold_the_function_back() 
             Change::Module(ModuleChange::AlterModule {
                 id: id.clone(),
                 module: Box::new(module.clone()),
+                edit: pbps_model::ModuleEdit::Replace,
             }),
         ]
     };
@@ -330,7 +332,7 @@ impl Diffed {
         .expect("diff")
         .changes
         .clone();
-        let ops = Operations::of_plan(&changes, ModuleEdits::InPlace);
+        let ops = Operations::of_plan(&changes);
         let names = PlanNames::of(&changes, &ids).unwrap();
         let owners = PlanOwners::new(names, &base_ids, &ids);
         let (before, after) = (
@@ -597,7 +599,7 @@ fn violations_from(
 ) -> Vec<Violation> {
     let (_, ids, _, _) = setup();
     let logical: Vec<PlannedChange> = logical.into_iter().map(PlannedChange::new).collect();
-    let ops = Operations::of_plan(&logical, ModuleEdits::InPlace);
+    let ops = Operations::of_plan(&logical);
     let names = PlanNames::of(&logical, &ids).unwrap();
     let owners = PlanOwners::new(names, &ids, &ids);
     let (b, a) = (
@@ -837,7 +839,7 @@ fn a_callers_binding_requirement_reads_its_own_payload() {
         ))];
         let ids = IdsFile::default();
         let owners = PlanOwners::new(PlanNames::of(&changes, &ids).unwrap(), &ids, &ids);
-        let ops = Operations::of_plan(&changes, ModuleEdits::InPlace);
+        let ops = Operations::of_plan(&changes);
         let fx = analyse(
             &ops,
             &owners,
@@ -1647,7 +1649,7 @@ fn connected_callee_answers_override_folding_only_for_compared_names() {
     ))];
     let ids = IdsFile::default();
     let owners = PlanOwners::new(PlanNames::of(&changes, &ids).unwrap(), &ids, &ids);
-    let ops = Operations::of_plan(&changes, ModuleEdits::InPlace);
+    let ops = Operations::of_plan(&changes);
     let key = |name: &str| SlotKey {
         namespace: Namespace::Relations("app".into()),
         name: name.into(),
@@ -1722,6 +1724,7 @@ fn connected_call_candidates_include_payloads_and_old_bindings_without_computed_
             ModuleChange::AlterModule {
                 id: caller,
                 module: Box::new(payload),
+                edit: pbps_model::ModuleEdit::Replace,
             },
         ))],
     };
@@ -1818,7 +1821,7 @@ fn replacement_violations(order: &[usize], keeps: bool) -> Vec<Violation> {
     .into_iter()
     .map(PlannedChange::new)
     .collect();
-    let ops = Operations::of_plan(&logical, ModuleEdits::InPlace);
+    let ops = Operations::of_plan(&logical);
     let names = PlanNames::of(&logical, &declared_ids).unwrap();
     let owners = PlanOwners::new(names, &base_ids, &declared_ids);
     let before = Snapshot {
@@ -1898,7 +1901,7 @@ fn identity_replacement_violations(order: &[usize]) -> Vec<Violation> {
     .into_iter()
     .map(PlannedChange::new)
     .collect();
-    let ops = Operations::of_plan(&logical, ModuleEdits::InPlace);
+    let ops = Operations::of_plan(&logical);
     let names = PlanNames::of(&logical, &declared_ids).unwrap();
     let owners = PlanOwners::new(names, &base_ids, &declared_ids);
     let before = Snapshot {

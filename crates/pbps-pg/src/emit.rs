@@ -9192,6 +9192,7 @@ mod tests {
                     ModuleKind::Function,
                     "(a integer, b text) RETURNS int",
                 )),
+                edit: pbps_model::ModuleEdit::Rebuild,
             }),
         );
         assert_eq!(sql.len(), 2, "{sql:?}");
@@ -9275,6 +9276,7 @@ mod tests {
             Change::Module(ModuleChange::AlterModule {
                 id: id("app.v"),
                 module: Box::new(module(ModuleKind::View, "SELECT 1")),
+                edit: pbps_model::ModuleEdit::Rebuild,
             }),
         ];
         for change in changes {

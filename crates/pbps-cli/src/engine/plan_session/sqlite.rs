@@ -384,14 +384,7 @@ fn order_name_handovers<S: Clone>(
     let names = pbps_model::plan_names::PlanNames::of(&changes.changes, frame.written.ids)?;
     let owners =
         pbps_model::operation::PlanOwners::new(names, frame.recorded.ids, frame.written.ids);
-    let ops = pbps_model::operation::Operations::of_plan(
-        &changes.changes,
-        if dialect.rebuilds_modules() {
-            pbps_model::operation::ModuleEdits::Rebuilt
-        } else {
-            pbps_model::operation::ModuleEdits::InPlace
-        },
-    );
+    let ops = pbps_model::operation::Operations::of_plan(&changes.changes);
     let before = pbps_model::operation::Snapshot {
         schema: frame.recorded.schema,
         ids: frame.recorded.ids,
@@ -704,7 +697,7 @@ impl PlanSession for Sqlite {
         let held = |kind| matches!(kind, ModuleKind::View | ModuleKind::Trigger);
         for p in &changes.changes {
             if let Change::Module(
-                MC::AlterModule { id, module } | MC::CreateModule { id, module },
+                MC::AlterModule { id, module, .. } | MC::CreateModule { id, module },
             ) = &p.change
             {
                 let shown = id.shown();
@@ -1905,6 +1898,7 @@ mod tests {
         let alter_view = change_set(vec![Change::Module(ModuleChange::AlterModule {
             id: view_id.clone(),
             module: view_module("SELECT 1"),
+            edit: pbps_model::ModuleEdit::Replace,
         })]);
         gate(&alter_view, false).expect("unstaged view edit passes");
 
@@ -4036,6 +4030,7 @@ mod tests {
                 vec![Change::Module(ModuleChange::AlterModule {
                     id: v_id,
                     module: view_module("SELECT 2"),
+                    edit: pbps_model::ModuleEdit::Replace,
                 })],
             )
             .expect("edit view alone passes every PlanSession position");
@@ -4069,6 +4064,7 @@ mod tests {
                 vec![Change::Module(ModuleChange::AlterModule {
                     id: v_id,
                     module: view_module("SELECT id + 1 AS id FROM items"),
+                    edit: pbps_model::ModuleEdit::Replace,
                 })],
             )
             .expect("edit view with managed reader passes every PlanSession position");
@@ -4319,6 +4315,7 @@ mod tests {
                 vec![Change::Module(ModuleChange::AlterModule {
                     id: solo.clone(),
                     module: view_module("SELECT id + 1 AS id FROM items"),
+                    edit: pbps_model::ModuleEdit::Replace,
                 })],
             )
             .expect("unreferenced edit passes");
@@ -4519,6 +4516,7 @@ mod tests {
         let alter_v = vec![Change::Module(ModuleChange::AlterModule {
             id: v.clone(),
             module: view_module("SELECT a + 1 AS a FROM t"),
+            edit: pbps_model::ModuleEdit::Replace,
         })];
         let drop_v = vec![Change::Module(ModuleChange::DropModule {
             id: v.clone(),
@@ -4825,6 +4823,7 @@ mod tests {
             vec![Change::Module(ModuleChange::AlterModule {
                 id: ModuleId::Named(TableName::new("main", "v_solo")),
                 module: view_module("SELECT id FROM solo"),
+                edit: pbps_model::ModuleEdit::Replace,
             })],
         )
         .expect("view edit passes");
@@ -4920,6 +4919,7 @@ mod tests {
                 Change::Module(ModuleChange::AlterModule {
                     id: ModuleId::Named(TableName::new("main", "v_solo")),
                     module: opt_mod,
+                    edit: pbps_model::ModuleEdit::Replace,
                 }),
             ),
             (
@@ -5094,6 +5094,7 @@ mod tests {
         let restated = of_modules(vec![ModuleChange::AlterModule {
             id: id("main.v"),
             module: written.clone(),
+            edit: pbps_model::ModuleEdit::Replace,
         }]);
         assert!(rewritten(&before, &before, &after, &restated).is_empty());
         let made_again = of_modules(vec![
@@ -5111,6 +5112,7 @@ mod tests {
         let another = of_modules(vec![ModuleChange::AlterModule {
             id: id("main.w"),
             module: written,
+            edit: pbps_model::ModuleEdit::Replace,
         }]);
         assert_eq!(rewritten(&before, &before, &after, &another).len(), 1);
     }
@@ -5157,6 +5159,7 @@ mod tests {
             ModuleChange::AlterModule {
                 id: id("main.v"),
                 module: Box::new(view("SELECT 3")),
+                edit: pbps_model::ModuleEdit::Replace,
             },
             ModuleChange::DropModule {
                 id: id("main.w"),
@@ -5178,6 +5181,7 @@ mod tests {
         let one = of_modules(vec![pbps_model::ModuleChange::AlterModule {
             id: id("main.v"),
             module: Box::new(view("SELECT 3")),
+            edit: pbps_model::ModuleEdit::Replace,
         }]);
         let kept = left_unwritten(&managed, &one);
         assert_eq!(kept, BTreeSet::from([&id("main.w")]));

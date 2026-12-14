@@ -4,7 +4,7 @@ use std::collections::BTreeSet;
 
 use pbps_dialect::Dialect;
 use pbps_model::ModuleDeps;
-use pbps_model::operation::{ModuleEdits, Operations, PlanOwners, Snapshot};
+use pbps_model::operation::{Operations, PlanOwners, Snapshot};
 
 use super::{Baseline, Checks, Graph, PlanningPlan, Schedule, graph};
 
@@ -59,11 +59,6 @@ pub fn carry_inserts<S>(
                     .iter()
                     .cloned()
                     .zip(plan.changes.iter().cloned()),
-                if dialect.rebuilds_modules() {
-                    ModuleEdits::Rebuilt
-                } else {
-                    ModuleEdits::InPlace
-                },
             )
         },
         |identities| identities.with_steps(&plan.changes),
@@ -369,7 +364,7 @@ mod tests {
             &plan.changes[2].change,
             Change::Constraint(ConstraintChange::AddUnique { .. })
         ) {
-            let operations = Operations::of_plan(&plan.changes, ModuleEdits::InPlace);
+            let operations = Operations::of_plan(&plan.changes);
             let names = pbps_model::plan_names::PlanNames::of(&plan.changes, &ids).unwrap();
             let owners = PlanOwners::new(names, &base_ids, &ids);
             let base = Snapshot {
@@ -524,7 +519,7 @@ mod tests {
             &owners,
         )
         .expect("read the test baseline");
-        let operations = Operations::of_plan(&plan.changes, ModuleEdits::InPlace);
+        let operations = Operations::of_plan(&plan.changes);
         let ObjectKey::Column(a) = pbps_model::operation::column_key(&a) else {
             panic!("a column key was expected");
         };

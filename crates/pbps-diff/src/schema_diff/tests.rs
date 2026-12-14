@@ -22991,8 +22991,8 @@ mod roles {
         fn name(&self) -> &'static str {
             "rebuilds-modules"
         }
-        fn rebuilds_modules(&self) -> bool {
-            true
+        fn module_edit(&self) -> pbps_model::ModuleEdit {
+            pbps_model::ModuleEdit::Rebuild
         }
         fn quote_ident(&self, ident: &str) -> Result<String, pbps_dialect::DialectError> {
             MinimalDialect.quote_ident(ident)
@@ -23279,7 +23279,7 @@ mod public_execution {
 
     /// PostgreSQL's two answers, on a dialect that is otherwise
     /// `MinimalDialect` — the same isolation `Rebuilds` gives
-    /// `rebuilds_modules` in `roles` above.
+    /// `module_edit` in `roles` above.
     #[derive(Debug, Clone, Copy, Default)]
     struct PublicExecutes;
 
@@ -23287,8 +23287,8 @@ mod public_execution {
         fn name(&self) -> &'static str {
             "public-executes"
         }
-        fn rebuilds_modules(&self) -> bool {
-            true
+        fn module_edit(&self) -> pbps_model::ModuleEdit {
+            pbps_model::ModuleEdit::Rebuild
         }
         fn creates_public_executable_routines(&self) -> bool {
             true
@@ -23405,6 +23405,97 @@ mod public_execution {
             .filter(|(_, access, _)| *access == PublicAccess::Revoked)
             .map(|(routine, _, origin)| (routine, origin))
             .collect()
+    }
+
+    /// `PublicExecutes` on an engine that replaces its modules.
+    #[derive(Debug, Clone, Copy, Default)]
+    struct ReplacesPublicly;
+
+    impl pbps_dialect::Dialect for ReplacesPublicly {
+        fn name(&self) -> &'static str {
+            "replaces-publicly"
+        }
+        fn module_edit(&self) -> pbps_model::ModuleEdit {
+            pbps_model::ModuleEdit::Replace
+        }
+        pbps_dialect::answers_of!(
+            PublicExecutes =>
+            creates_public_executable_routines, quote_ident, intermediate_tables,
+            normalize_type, type_change_risk, fold_ident, lexicon, validate_table,
+            transaction_framing, probe_framing
+        );
+    }
+
+    /// The decision follows each change's own edit: a replaced routine keeps
+    /// its access, so a plan neither writes an answer about `PUBLIC` for it
+    /// nor owes one, whatever the engine does by default.
+    #[test]
+    fn only_a_rebuilding_edit_owes_a_public_execution_decision() {
+        use pbps_model::ModuleEdit;
+        let altered = |name: &str, edit| {
+            Change::Module(ModuleChange::AlterModule {
+                id: name.parse().unwrap(),
+                module: Box::new(pbps_model::Module {
+                    kind: pbps_model::ModuleKind::Function,
+                    description: None,
+                    definition: "RETURNS integer AS $$ SELECT 2 $$ LANGUAGE sql".into(),
+                    options: Default::default(),
+                }),
+                edit,
+            })
+        };
+        let mut changes = vec![
+            altered("app.f(integer)", ModuleEdit::Replace),
+            altered("app.g(integer)", ModuleEdit::Rebuild),
+        ];
+        super::super::revoke_public_execution(
+            &Schema::default(),
+            &PublicExecutes,
+            &Hints::default(),
+            &mut changes,
+        );
+        let decided: Vec<String> = changes
+            .iter()
+            .filter_map(|c| {
+                if let Change::Permission(GrantChange::PublicExecution { routine, .. }) = c {
+                    Some(routine.shown().to_string())
+                } else {
+                    None
+                }
+            })
+            .collect();
+        assert_eq!(decided, ["app.g(integer)"]);
+
+        // The reader of a saved plan asks the same of the same change, on the
+        // engine whose own edit it is: admission refuses any other first.
+        let admit = |dialect: &dyn Dialect, edit| {
+            let plan = pbps_model::SavedPlan::new(
+                pbps_model::PlanOrigin::Database,
+                dialect.name(),
+                "2026-12-13T00:00:00Z",
+                pbps_model::PlanBaseline {
+                    time_zone: None,
+                    description: "a routine nobody settled".into(),
+                    checksum: "baseline".into(),
+                    database_collation: None,
+                },
+                pbps_model::ChangeSet {
+                    changes: vec![pbps_model::PlannedChange::new(altered(
+                        "app.f(integer)",
+                        edit,
+                    ))],
+                },
+                Default::default(),
+            );
+            crate::order::validate_saved_plan(&plan, dialect)
+        };
+        admit(&ReplacesPublicly, ModuleEdit::Replace).expect("a replaced routine owes nothing");
+        let refusal = admit(&PublicExecutes, ModuleEdit::Rebuild)
+            .expect_err("a rebuilt routine owes a decision");
+        assert!(
+            refusal.to_string().contains("settles nothing about that"),
+            "{refusal}"
+        );
     }
 
     /// The whole of #318: a routine the plan creates must not be left

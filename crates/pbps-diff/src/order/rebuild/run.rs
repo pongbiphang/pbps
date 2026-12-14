@@ -184,11 +184,7 @@ impl Rule<'_> {
                 return Err("catalog surface needs an endpoint".into());
             }
         };
-        let prototype = Operations::expanded(
-            1,
-            [(origin, PlannedChange::new(change))],
-            ModuleEdits::Rebuilt,
-        );
+        let prototype = Operations::expanded(1, [(origin, PlannedChange::new(change))]);
         prototype.as_slice()[0]
             .key(&self.prepared.owners(self.input)?)
             .map(Some)

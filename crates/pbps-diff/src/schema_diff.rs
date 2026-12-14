@@ -32,6 +32,7 @@ use pbps_model::ExtensionChange;
 use pbps_model::GrantChange;
 use pbps_model::IndexChange;
 use pbps_model::ModuleChange;
+use pbps_model::ModuleEdit;
 use pbps_model::PartitionChange;
 use pbps_model::PolicyChange;
 use pbps_model::RoleChange;
@@ -404,7 +405,7 @@ pub(crate) fn rebuilding_by(
         if rebinding == Rebinding::Candidates {
             crate::order::shadow::observe_plan(base, declared, dialect, hints, &d.changes);
         }
-        let plan = finish_diff(base, declared, dialect, d.changes);
+        let plan = finish_diff(base, declared, d.changes);
         if !extended {
             return Ok(plan);
         }
@@ -420,11 +421,6 @@ pub(crate) fn rebuilding_by(
                 },
                 &hints.annotations.recorded,
                 &hints.annotations.declared,
-                if dialect.rebuilds_modules() {
-                    pbps_model::operation::ModuleEdits::Rebuilt
-                } else {
-                    pbps_model::operation::ModuleEdits::InPlace
-                },
             )
             .map_err(|why| vec![DiffError::Annotations(why)])?;
         plan.defer(deferred);
@@ -474,19 +470,11 @@ pub(crate) fn refuse_rebound_partition_changes(
 pub(crate) fn finish_diff(
     base: Side<'_>,
     declared: Side<'_>,
-    dialect: &(impl Dialect + ?Sized),
     changes: ChangeSet,
 ) -> crate::order::DiffPlan {
     let pending = crate::order::boundaries::meetings(base, declared, &changes);
     let mut plan = crate::order::propose(changes);
-    plan.pending_boundaries(
-        pending,
-        if dialect.rebuilds_modules() {
-            pbps_model::operation::ModuleEdits::Rebuilt
-        } else {
-            pbps_model::operation::ModuleEdits::InPlace
-        },
-    );
+    plan.pending_boundaries(pending);
     crate::order::differ(plan)
 }
 

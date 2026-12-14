@@ -32,7 +32,7 @@ use crate::order::{Baseline, Checks, Schedule, graph};
 use crate::order::{Source, analyse};
 use pbps_dialect::Dialect;
 use pbps_model::escape::Escaped;
-use pbps_model::operation::{ModuleEdits, Operations, Origin, OwnerError, PlanOwners, Snapshot};
+use pbps_model::operation::{Operations, Origin, OwnerError, PlanOwners, Snapshot};
 #[cfg(test)]
 use pbps_model::resolver::OrderReason;
 use pbps_model::resolver::{Surface, SurfaceResolution};
@@ -195,11 +195,6 @@ pub fn plan_operations_captured<D: Dialect + ?Sized>(
     captured: &pbps_model::operation::Captured,
 ) -> Result<Planned<D>, Error> {
     let (logical, prepared) = prepare(base, desired, hints, resolution, dialect)?;
-    let module_edits = if dialect.rebuilds_modules() {
-        ModuleEdits::Rebuilt
-    } else {
-        ModuleEdits::InPlace
-    };
     let operations = Operations::expanded(
         logical.changes.len(),
         prepared
@@ -207,7 +202,6 @@ pub fn plan_operations_captured<D: Dialect + ?Sized>(
             .iter()
             .cloned()
             .zip(prepared.changes.changes.iter().cloned()),
-        module_edits,
     );
     // Who owns each step's table comes from where the step came from, read
     // against the logical plan's own name history (#1871): the graph keeps
@@ -235,7 +229,6 @@ pub fn plan_operations_captured<D: Dialect + ?Sized>(
         prepared.origins,
         (base, desired),
         dialect,
-        module_edits,
     )?;
     // The plan carries what ordered it, so every pass that reads its effects
     // again (the rewrites, the dependents schedule) reads the same bindings.
@@ -373,11 +366,6 @@ fn order_logical(
     let operations = Operations::expanded(
         changes.changes.len(),
         origins.iter().cloned().zip(changes.changes.iter().cloned()),
-        if dialect.rebuilds_modules() {
-            ModuleEdits::Rebuilt
-        } else {
-            ModuleEdits::InPlace
-        },
     );
     let schedule = scheduled(
         &changes,
@@ -407,13 +395,7 @@ fn prepare(
     prepare::coverage(base, desired, resolution, dialect.filter_binds_expression())?;
     let ordinary = ordinary(base, desired, dialect, hints)
         .map_err(|e| Error::Diff(e.into_iter().map(|e| e.to_string()).collect()))?;
-    let rebuilds = prepare::rebuilds(
-        &ordinary,
-        resolution,
-        dialect.rebuilds_modules(),
-        base.ids,
-        desired.ids,
-    )?;
+    let rebuilds = prepare::rebuilds(&ordinary, resolution, base.ids, desired.ids)?;
     let modules = rebuilds
         .iter()
         .filter_map(|s| match s {

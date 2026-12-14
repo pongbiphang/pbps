@@ -109,6 +109,7 @@ pub(super) fn diff_modules(
                 ModuleDelta::Alter => changes.push(Change::Module(ModuleChange::AlterModule {
                     id: id.clone(),
                     module: Box::new(module.clone()),
+                    edit: dialect.module_edit(),
                 })),
                 ModuleDelta::Rebuild => {
                     changes.push(Change::Module(ModuleChange::DropModule {
@@ -224,6 +225,7 @@ pub(super) fn rebind_modules(
             changes.push(Change::Module(ModuleChange::AlterModule {
                 id,
                 module: Box::new(module.clone()),
+                edit: dialect.module_edit(),
             }));
         }
     }
@@ -233,7 +235,7 @@ pub(super) fn rebind_modules(
     if !hints.enum_dependents.is_empty() {
         let mut split = Vec::new();
         for change in std::mem::take(&mut changes) {
-            if let Change::Module(ModuleChange::AlterModule { id, module }) = &change
+            if let Change::Module(ModuleChange::AlterModule { id, module, .. }) = &change
                 && hints.enum_dependents.contains(id)
             {
                 split.push(Change::Module(ModuleChange::DropModule {

@@ -405,6 +405,7 @@ fn module_change(kind: &str, body: &str) -> Change {
         "alter" => ModuleChange::AlterModule {
             id,
             module: Box::new(module),
+            edit: pbps_model::ModuleEdit::Replace,
         },
         _ => ModuleChange::DropModule {
             id,

@@ -15,7 +15,7 @@ pub(super) fn emit(change: &ModuleChange) -> Sql {
         // trigger is SQL SQLite knows. Between them the name is free, which the
         // first statement says it releases, and the plan's transaction holds
         // both, so no write runs without the trigger.
-        ModuleChange::AlterModule { id, module } => {
+        ModuleChange::AlterModule { id, module, .. } => {
             let create = create(id, module)?;
             Ok(vec![drop(id, module.kind)?, create])
         }

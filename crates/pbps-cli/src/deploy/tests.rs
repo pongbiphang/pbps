@@ -634,7 +634,7 @@ fn order_carried_moves(
 
 #[test]
 fn carried_move_effects_refuse_an_unreadable_baseline_name() {
-    use pbps_model::operation::{ModuleEdits, Operations, OwnerError, Owners, Snapshot, Spelling};
+    use pbps_model::operation::{Operations, OwnerError, Owners, Snapshot, Spelling};
     use pbps_model::{ColumnRef, IdsFile, RoleName, Schema, Table, Uid};
 
     struct Unreadable;
@@ -662,7 +662,7 @@ fn carried_move_effects_refuse_an_unreadable_baseline_name() {
         ids: &IdsFile::default(),
     };
     let refused = super::names::carried_effects(
-        &Operations::of_plan(&[], ModuleEdits::Rebuilt),
+        &Operations::of_plan(&[]),
         &Unreadable,
         before,
         before,
@@ -681,7 +681,7 @@ fn carried_move_effects_refuse_an_unreadable_baseline_name() {
 
 #[test]
 fn carried_move_effects_fall_back_when_a_step_is_unread() {
-    use pbps_model::operation::{ModuleEdits, Operations, PlanOwners, Snapshot};
+    use pbps_model::operation::{Operations, PlanOwners, Snapshot};
     use pbps_model::{Change, ConstraintChange, PlannedChange};
 
     let snapshot = Snapshot {
@@ -701,7 +701,7 @@ fn carried_move_effects_fall_back_when_a_step_is_unread() {
     );
     let analyse = |steps| {
         super::names::carried_effects(
-            &Operations::of_plan(steps, ModuleEdits::Rebuilt),
+            &Operations::of_plan(steps),
             &owners,
             snapshot,
             snapshot,
@@ -8677,6 +8677,7 @@ fn a_dropped_trigger_is_excused_from_the_rename_impact_under_its_catalog_name() 
                         definition: "SELECT 1".to_owned(),
                         options: Default::default(),
                     }),
+                    edit: pbps_model::ModuleEdit::Replace,
                 },
             )),
         ],
@@ -9009,6 +9010,7 @@ fn a_module_this_plan_writes_is_held_to_what_it_wrote() {
             pbps_model::ModuleChange::AlterModule {
                 id: "dbo.v".parse().unwrap(),
                 module: Box::new(view(definition)),
+                edit: pbps_model::ModuleEdit::Replace,
             },
         ))],
     };

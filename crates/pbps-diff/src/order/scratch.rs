@@ -30,7 +30,7 @@ use pbps_dialect::Dialect;
 use pbps_model::ModuleChange;
 use pbps_model::TableChange;
 use pbps_model::TypeChange;
-use pbps_model::operation::{ModuleEdits, Operations};
+use pbps_model::operation::Operations;
 use pbps_model::{Change, ChangeSet, PlannedChange};
 pub use trial::{Attempt, Progress, TrialProgram, Trials};
 
@@ -234,7 +234,6 @@ pub fn settle<E: Engine>(engine: &E, input: E::Input) -> Result<ScratchPlan<E>, 
                 part.change.clone(),
             )
         }),
-        ModuleEdits::InPlace,
     );
     let names = ChangeSet {
         changes: source

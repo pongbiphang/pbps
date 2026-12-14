@@ -189,7 +189,6 @@ fn fragment() -> (Operations, Vec<Effects>, Baseline, ChangeSet) {
                 p,
             )
         }),
-        ModuleEdits::InPlace,
     );
     let base = Snapshot {
         schema: &before,
@@ -279,7 +278,6 @@ fn retirement_edges_and_binding_replay_agree_for_known_old_and_unknown_fk_target
                 .iter()
                 .map(|&i| ops.as_slice()[i].planned().clone())
                 .collect::<Vec<_>>(),
-            ModuleEdits::InPlace,
         );
         let mut fx: Vec<_> = chosen.iter().map(|&i| fx[i].clone()).collect();
         // Isolate surface retirement from table/key existence and name slots,
@@ -472,7 +470,7 @@ fn ordinary_same_name_replacement_with_a_new_uid_keeps_its_existing_order() {
         before_ids,
         after_ids,
     };
-    let (ordinary, fx, baseline) = plan.analysed(ModuleEdits::InPlace);
+    let (ordinary, fx, baseline) = plan.analysed();
     ops = ordinary;
     assert_eq!(
         settled(&ops, &fx, &baseline, &[0, 1, 2, 3], false),
@@ -533,7 +531,7 @@ fn an_inline_self_fk_binds_the_created_uid_even_when_the_old_table_has_its_name(
         before_ids: old_ids,
         after_ids: new_ids,
     };
-    let (_, fx, _) = plan.analysed(ModuleEdits::InPlace);
+    let (_, fx, _) = plan.analysed();
     assert_eq!(fx[1].bindings.len(), 1);
     assert_eq!(fx[1].bindings[0].target.uid(), &new_uid);
 }

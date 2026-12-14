@@ -239,9 +239,7 @@ fn declared_expression_and_binding_keys_follow_raw_column_renames() {
 
 #[test]
 fn column_history_physical_sources_and_name_slots_keep_raw_addresses() {
-    use pbps_model::operation::{
-        ModuleEdits, Operations, PlanOwners, Snapshot, names as operation_names,
-    };
+    use pbps_model::operation::{Operations, PlanOwners, Snapshot, names as operation_names};
     use pbps_model::physical_sources::{Located, PhysicalSources, Source};
     use pbps_model::plan_names::{At, Holder, PlanNames};
 
@@ -318,7 +316,7 @@ fn column_history_physical_sources_and_name_slots_keep_raw_addresses() {
         &base,
         &final_ids,
     );
-    let operations = Operations::of_plan(&changes, ModuleEdits::InPlace);
+    let operations = Operations::of_plan(&changes);
     let snapshot = Snapshot {
         schema: &before,
         ids: &base,

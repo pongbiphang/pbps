@@ -446,8 +446,7 @@ mod lifetime_tests {
     use super::*;
     use pbps_dialect::Dialect;
     use pbps_model::operation::{
-        Incarnation, Lifetime, ModuleEdits, Operations, PlanOwners, Snapshot, effects,
-        expression_key,
+        Incarnation, Lifetime, Operations, PlanOwners, Snapshot, effects, expression_key,
     };
     use pbps_model::plan_names::PlanNames;
     use pbps_model::{Column, Generated, PlannedChange, Schema, Table, TableName, Uid};
@@ -498,7 +497,7 @@ mod lifetime_tests {
             matches!(parts.as_slice(), [Change::Table(TableChange::CreateTable { .. }), Change::Column(ColumnChange::AlterColumnExpression { from, to, .. })] if to == text)
         );
         let steps: Vec<_> = parts.into_iter().map(PlannedChange::new).collect();
-        let ops = Operations::of_plan(&steps, ModuleEdits::Rebuilt);
+        let ops = Operations::of_plan(&steps);
         let mut schema = Schema::default();
         schema.tables.insert(name, table);
         let before = Snapshot {
@@ -633,7 +632,7 @@ mod lifetime_tests {
                 },
             )));
         }
-        let ops = Operations::of_plan(&steps, ModuleEdits::Rebuilt);
+        let ops = Operations::of_plan(&steps);
         let before = Snapshot {
             schema: &old,
             ids: &ids,
@@ -762,7 +761,7 @@ mod lifetime_tests {
         let (old, old_ids) = side(before);
         let (new, new_ids) = side(after);
         let steps: Vec<_> = changes.into_iter().map(PlannedChange::new).collect();
-        let ops = Operations::of_plan(&steps, ModuleEdits::Rebuilt);
+        let ops = Operations::of_plan(&steps);
         let before = Snapshot {
             schema: &old,
             ids: &old_ids,
@@ -977,7 +976,7 @@ mod lifetime_tests {
         let (old, old_ids) = side(before);
         let (_, new_ids) = side(after);
         let steps: Vec<_> = changes.into_iter().map(PlannedChange::new).collect();
-        let ops = Operations::of_plan(&steps, ModuleEdits::Rebuilt);
+        let ops = Operations::of_plan(&steps);
         let before = Snapshot {
             schema: &old,
             ids: &old_ids,

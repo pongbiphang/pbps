@@ -6,7 +6,7 @@ use pbps_dialect::slots::{Namespace, SlotKey};
 use pbps_diff::order::{self, Baseline};
 use pbps_model::ModuleChange;
 use pbps_model::operation::{
-    Incarnation, ModuleEdits, ObjectKey, Operations, PlanOwners, Requirement, Snapshot,
+    Incarnation, ObjectKey, Operations, PlanOwners, Requirement, Snapshot,
 };
 use pbps_model::{Change, Module, ModuleId, ModuleKind, PlannedChange};
 
@@ -69,6 +69,7 @@ async fn module_only_callers_use_catalog_collation_and_reversed_order_is_refused
                 PlannedChange::new(Change::Module(ModuleChange::AlterModule {
                     id: callee.clone(),
                     module: Box::new(function(new)),
+                    edit: pbps_model::ModuleEdit::Replace,
                 })),
             ],
         };
@@ -98,7 +99,7 @@ async fn module_only_callers_use_catalog_collation_and_reversed_order_is_refused
             name: name.into(),
         };
         assert!(facts.compared.contains(&key(managed)) && facts.compared.contains(&key(called)));
-        let ops = Operations::of_plan(&plan.changes, ModuleEdits::InPlace);
+        let ops = Operations::of_plan(&plan.changes);
         let owners = PlanOwners::new(
             pbps_model::plan_names::PlanNames::of(&plan.changes, &ids).unwrap(),
             &ids,

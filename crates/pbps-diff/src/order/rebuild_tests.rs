@@ -5,8 +5,7 @@ use pbps_model::PartitionChange;
 use pbps_model::TableChange;
 use pbps_model::TablePropertyChange;
 use pbps_model::operation::{
-    ModuleEdits, Operations, Origin, OwnerError, PlanOwners, Snapshot, Source as OriginSource,
-    Spelling, effects,
+    Operations, Origin, OwnerError, PlanOwners, Snapshot, Source as OriginSource, Spelling, effects,
 };
 use pbps_model::plan_names::PlanNames;
 use pbps_model::{Change, ChangeSet, Column, ModuleDeps, PlannedChange, Schema, Table};
@@ -45,7 +44,7 @@ fn baseline_construction_refuses_a_vacant_name() {
 fn captured_observation_refuses_a_vacant_baseline_name() {
     with_vacant_baseline(|before, owners, why| {
         let refused = shadow::observe_with_owners(
-            &Operations::of_plan(&[], ModuleEdits::InPlace),
+            &Operations::of_plan(&[]),
             owners,
             before,
             before,
@@ -108,7 +107,6 @@ fn rebuild_copy_precedes_analyze_by_effects_in_adversarial_input_order() {
             .cloned()
             .enumerate()
             .map(|(i, p)| (Origin::Restoration(OriginSource::Change(i)), p)),
-        ModuleEdits::InPlace,
     );
     let fx = ops
         .iter()
@@ -192,7 +190,7 @@ fn rebuild_swap_uses_shared_slots_with_distinct_reserved_holders() {
         ),
         rename(old, root.table, pbps_model::TableName::new("app", "old_p")),
     ];
-    let ops = Operations::of_plan(&parts, ModuleEdits::InPlace);
+    let ops = Operations::of_plan(&parts);
     let schema = Schema::default();
     let slots = super::slots::analyse(
         ops.as_slice(),

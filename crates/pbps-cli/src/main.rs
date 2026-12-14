@@ -7584,6 +7584,7 @@ mod tests {
         pbps_model::Change::Module(pbps_model::ModuleChange::AlterModule {
             id: "app.f(integer)".parse().unwrap(),
             module: routine_module(),
+            edit: pbps_model::ModuleEdit::Rebuild,
         })
     }
 
@@ -8221,6 +8222,126 @@ mod tests {
         assert!(h.parse::<u32>().unwrap() < 24, "{n}");
         assert!(m.parse::<u32>().unwrap() < 60, "{n}");
         assert!(s.parse::<u32>().unwrap() < 60, "{n}");
+    }
+
+    /// One edited module, with the `PUBLIC` decision a rebuilt routine owes
+    /// where `decided` says so, admitted under its own checksum as `apply`
+    /// admits it.
+    fn admit_module_edit(
+        dialect: &dyn Dialect,
+        kind: pbps_model::ModuleKind,
+        id: &str,
+        edit: pbps_model::ModuleEdit,
+        decided: bool,
+    ) -> Result<(), String> {
+        use pbps_model::{
+            Change, ChangeSet, GrantChange, IdsFile, ModuleChange, ModuleId, PlanBaseline,
+            PlanOrigin, PlannedChange, PublicAccess, RoutineOrigin, SavedPlan,
+        };
+
+        let id: ModuleId = id.parse().unwrap();
+        let mut changes = vec![PlannedChange::new(Change::Module(
+            ModuleChange::AlterModule {
+                id: id.clone(),
+                module: Box::new(pbps_model::Module {
+                    kind,
+                    description: None,
+                    definition: "SELECT 1".into(),
+                    options: Default::default(),
+                }),
+                edit,
+            },
+        ))];
+        if decided {
+            let ModuleId::Routine(routine) = id else {
+                panic!("only a routine is decided");
+            };
+            changes.push(PlannedChange::new(Change::Permission(
+                GrantChange::PublicExecution {
+                    routine,
+                    access: PublicAccess::Revoked,
+                    origin: RoutineOrigin::Rebuilt,
+                },
+            )));
+        }
+        let plan = SavedPlan::new(
+            PlanOrigin::Database,
+            dialect.name(),
+            "2026-12-13T00:00:00Z",
+            PlanBaseline {
+                time_zone: None,
+                description: "test".into(),
+                checksum: "a".repeat(64),
+                database_collation: None,
+            },
+            ChangeSet { changes },
+            IdsFile::default(),
+        );
+        let checksum = plan.wire_fingerprint();
+        pbps_diff::order::admit(plan, dialect, Path::new("plan.json"), &checksum)
+            .map(drop)
+            .map_err(|refusal| refusal.to_string())
+    }
+
+    fn module_edit_refusal(
+        id: &str,
+        recorded: &str,
+        engine: &str,
+        performed: &str,
+    ) -> Result<(), String> {
+        Err(format!(
+            "`alter_module` on `{id}` records the edit `{recorded}`, and {engine} performs \
+             `{performed}`.\nRecompute the plan with `pbps plan --db ... --out ...` on this \
+             build and review the new artifact for approval."
+        ))
+    }
+
+    /// An emitter performs one module edit per engine whatever the change
+    /// says, so admission holds each `AlterModule` to it (#3438). Under a
+    /// matching checksum, a PostgreSQL routine labelled `replace` would
+    /// otherwise owe no `PUBLIC` decision and still be dropped and created.
+    #[test]
+    fn saved_admission_refuses_a_replace_that_postgres_would_rebuild() {
+        use pbps_model::{ModuleEdit, ModuleKind::Function};
+        let pg = pbps_pg::Postgres::new();
+        let f = "app.f(integer)";
+        assert_eq!(
+            admit_module_edit(&pg, Function, f, ModuleEdit::Rebuild, true),
+            Ok(())
+        );
+        // No decision: what the label would excuse the routine from.
+        assert_eq!(
+            admit_module_edit(&pg, Function, f, ModuleEdit::Replace, false),
+            module_edit_refusal(f, "replace", "postgres", "rebuild")
+        );
+    }
+
+    #[test]
+    fn saved_admission_refuses_a_rebuild_that_sql_server_would_replace() {
+        use pbps_model::{ModuleEdit, ModuleKind::Function};
+        let mssql = pbps_mssql::Mssql;
+        assert_eq!(
+            admit_module_edit(&mssql, Function, "dbo.f", ModuleEdit::Replace, false),
+            Ok(())
+        );
+        assert_eq!(
+            admit_module_edit(&mssql, Function, "dbo.f", ModuleEdit::Rebuild, false),
+            module_edit_refusal("dbo.f", "rebuild", "mssql", "replace")
+        );
+    }
+
+    #[test]
+    fn saved_admission_refuses_a_rebuild_that_sqlite_would_replace() {
+        use pbps_model::{ModuleEdit, ModuleKind::View};
+        let sqlite = pbps_sqlite::dialect::Sqlite::default();
+        assert_eq!(
+            admit_module_edit(&sqlite, View, "main.v", ModuleEdit::Replace, false),
+            Ok(())
+        );
+        assert_eq!(
+            admit_module_edit(&sqlite, View, "main.v", ModuleEdit::Rebuild, false),
+            module_edit_refusal("main.v", "rebuild", "sqlite", "replace")
+        );
     }
 }
 

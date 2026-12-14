@@ -60,6 +60,7 @@ pub fn combined(callee: &str) -> (Schema, Schema, IdsFile, ChangeSet) {
             PlannedChange::new(Change::Module(ModuleChange::AlterModule {
                 id: id(name),
                 module: Box::new(after.modules[&id(name)].clone()),
+                edit: pbps_model::ModuleEdit::Replace,
             }))
         })
         .collect();

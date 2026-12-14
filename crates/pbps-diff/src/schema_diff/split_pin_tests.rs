@@ -108,8 +108,12 @@ impl Dialect for Engine {
     fn refuses_dropping_last_column(&self) -> bool {
         self.last_column
     }
-    fn rebuilds_modules(&self) -> bool {
-        self.rebuilds_modules
+    fn module_edit(&self) -> pbps_model::ModuleEdit {
+        if self.rebuilds_modules {
+            pbps_model::ModuleEdit::Rebuild
+        } else {
+            pbps_model::ModuleEdit::Replace
+        }
     }
     fn rebound_modules(
         &self,
@@ -2164,4 +2168,63 @@ fn a_module_both_asked_for_and_already_changed_is_rebuilt_once() {
     // Negative: nothing arrives, so the dialect's candidates are not asked for.
     let rebuilt = plan(&engine, &[], &world(false, false), &world(true, false));
     assert_eq!(rebuilt, ["AlterModule app.vb"], "{rebuilt:?}");
+}
+
+/// The plan carries how each edit reaches the engine, and both places that
+/// build one ask the dialect: a declared edit (`app.vb`), and an unchanged
+/// module the dialect asks to have rebound when something arrives (`app.va`).
+#[test]
+fn every_alter_module_records_the_dialects_module_edit() {
+    use pbps_model::ModuleEdit;
+    let world = |next: bool| {
+        let mut schema = Schema::default();
+        schema
+            .modules
+            .insert(module_id("app.va"), view("SELECT 1 AS a"));
+        let body = if next {
+            "SELECT 3 AS b"
+        } else {
+            "SELECT 2 AS b"
+        };
+        schema.modules.insert(module_id("app.vb"), view(body));
+        if next {
+            schema
+                .tables
+                .insert(name("app.t"), table_of(&[("id", column("int"))]));
+        }
+        schema
+    };
+    for (rebuilds, expected) in [(false, ModuleEdit::Replace), (true, ModuleEdit::Rebuild)] {
+        let engine = Engine {
+            rebuilds_modules: rebuilds,
+            rebinds: [module_id("app.va")].into(),
+            ..Engine::default()
+        };
+        let diffed = through_revisions(
+            &engine,
+            &Hints::default(),
+            &world(false),
+            &[(world(true), Vec::new())],
+            |_, _| {},
+        );
+        let edits: Vec<(String, ModuleEdit)> = diffed
+            .changes
+            .changes
+            .iter()
+            .filter_map(|p| {
+                if let Change::Module(ModuleChange::AlterModule { id, edit, .. }) = &p.change {
+                    Some((id.shown().to_string(), *edit))
+                } else {
+                    None
+                }
+            })
+            .collect();
+        assert_eq!(
+            edits,
+            [
+                ("app.va".to_owned(), expected),
+                ("app.vb".to_owned(), expected)
+            ]
+        );
+    }
 }

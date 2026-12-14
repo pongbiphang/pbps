@@ -179,13 +179,14 @@ same projector; an annotation edit alone adds no DDL. Each existing settlement
 reprojects the transient contract onto its current operation identities, and
 the generic verifier checks the resulting hard edges.
 
-A provider's reverse removal edge is suppressed only when its operation's
-existing `ModuleEdits::InPlace` policy proves availability survives. A module
-rebuilt by DROP/CREATE retains that edge. Installation and removal boundaries
-at the same operation describe replacement of a declaration, not continuity of
-the engine object. The transient contract carries the engine policy even
-before operation identities are allocated; defaults and other facets acquire
-no continuity claim merely by having both boundaries.
+A provider's reverse removal edge is suppressed only when its `AlterModule`'s
+own `edit` is `Replace`, which proves availability survives. A module rebuilt
+by DROP/CREATE retains that edge. Installation and removal boundaries at the
+same operation describe replacement of a declaration, not continuity of the
+engine object. Each change carries the answer, so it holds before operation
+identities are allocated and two module edits in one plan may differ; defaults
+and other facets acquire no continuity claim merely by having both
+boundaries.
 
 A plan with an extended annotation also settles by its creation facts
 (DEC-2469.10). The differ holds most of them, such as a table's types, a

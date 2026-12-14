@@ -336,9 +336,9 @@ fn a_long_cycle_is_named_without_overflowing_the_stack() {
 
 #[test]
 fn ordinary_unprovided_requirements_stay_observational_beside_symbolic_obligations() {
-    use pbps_model::operation::{ModuleEdits, ObjectKey, Operations, Requirement};
+    use pbps_model::operation::{ObjectKey, Operations, Requirement};
     let given = plan(&["a"]);
-    let operations = Operations::of_plan(&given.changes, ModuleEdits::InPlace);
+    let operations = Operations::of_plan(&given.changes);
     let missing = Requirement::Exists(ObjectKey::Module(pbps_model::ModuleId::Named(
         "app.missing".parse().unwrap(),
     )));

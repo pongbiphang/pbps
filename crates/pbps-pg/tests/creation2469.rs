@@ -71,11 +71,6 @@ fn pin<E: Dialect>(engine: E) {
                 },
                 &ObjectDeps::default(),
                 &ObjectDeps::default(),
-                if engine.rebuilds_modules() {
-                    pbps_model::operation::ModuleEdits::Rebuilt
-                } else {
-                    pbps_model::operation::ModuleEdits::InPlace
-                },
             )
             .unwrap();
         pbps_diff::order::generated::expand(&mut a, &f.ids, &Default::default(), &engine).unwrap();
@@ -444,6 +439,7 @@ fn empty_demand_keeps_each_module_transition_in_complete_shape_analysis() {
             ModuleChange::AlterModule {
                 id: "app.f".parse().unwrap(),
                 module: Box::new(final_module),
+                edit: pbps_model::ModuleEdit::Rebuild,
             },
         )));
     let create = changes

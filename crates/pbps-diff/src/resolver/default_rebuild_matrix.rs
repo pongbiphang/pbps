@@ -6,7 +6,7 @@ mod default_rebuild_matrix {
     use pbps_model::PartitionChange;
     use pbps_model::TableChange;
     use crate::order::{Constraint, Schedule};
-    use pbps_model::operation::{ModuleEdits, Operations, PlanOwners, Snapshot};
+    use pbps_model::operation::{Operations, PlanOwners, Snapshot};
 
     #[derive(Clone, Copy, Debug)]
     enum Step {
@@ -668,8 +668,7 @@ mod default_rebuild_matrix {
                 .origins
                 .iter()
                 .cloned()
-                .zip(prepared.changes.changes.iter().cloned()),
-            ModuleEdits::Rebuilt,
+                .zip(prepared.changes.changes.iter().cloned())
         );
         let names = pbps_model::plan_names::PlanNames::of(&logical.changes, &after_ids).unwrap();
         let owners = PlanOwners::new(names, &before_ids, &after_ids);

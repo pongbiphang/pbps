@@ -733,10 +733,7 @@ impl NameFacts {
         let slots = self.slots();
         let names = pbps_model::plan_names::PlanNames::of(&cs.changes, plan.desired.ids)?;
         let owners = pbps_model::operation::PlanOwners::new(names, plan.base.ids, plan.desired.ids);
-        let operations = pbps_model::operation::Operations::of_plan(
-            &cs.changes,
-            pbps_model::operation::ModuleEdits::Rebuilt,
-        );
+        let operations = pbps_model::operation::Operations::of_plan(&cs.changes);
         let before = pbps_model::operation::Snapshot {
             schema: plan.base.schema,
             ids: plan.base.ids,
@@ -1318,7 +1315,7 @@ fn rebuilt_modules(
         .changes
         .iter()
         .filter_map(|p| match &p.change {
-            Change::Module(ModuleChange::AlterModule { id, module }) => {
+            Change::Module(ModuleChange::AlterModule { id, module, .. }) => {
                 Some((id.clone(), (module.kind, module.kind)))
             }
             Change::Module(ModuleChange::CreateModule { id, module }) => dropped
@@ -1447,6 +1444,7 @@ mod staging_gate_tests {
                 definition: "SELECT 1".into(),
                 options: Default::default(),
             }),
+            edit: pbps_model::ModuleEdit::Replace,
         })
     }
 

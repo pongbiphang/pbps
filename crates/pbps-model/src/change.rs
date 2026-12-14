@@ -673,6 +673,21 @@ pub enum GrantChange {
     },
 }
 
+/// How an [`ModuleChange::AlterModule`] reaches the object. The differ takes
+/// it from the dialect and the plan carries it, so that ordering reads the
+/// answer for this change and the checksum covers what was approved
+/// (SPEC §7.3).
+#[derive(Debug, Clone, Copy, PartialEq, Eq, serde::Serialize, serde::Deserialize, JsonSchema)]
+#[serde(rename_all = "snake_case")]
+pub enum ModuleEdit {
+    /// The new declaration takes the old one's place in one step that leaves
+    /// what is bound to the object standing.
+    Replace,
+    /// The object is dropped and created again, so what holds it has to be
+    /// taken down and put back around the change.
+    Rebuild,
+}
+
 /// The kinds of change of the `modules` family (DEC-2790.1).
 /// [`Change::Module`] holds one. It is written
 /// flat, tagged by `op`, whatever holds it (`change/wire.rs`).
@@ -691,6 +706,7 @@ pub enum ModuleChange {
     AlterModule {
         id: ModuleId,
         module: Box<Module>,
+        edit: ModuleEdit,
     },
     DropModule {
         id: ModuleId,
@@ -3386,7 +3402,7 @@ impl Change {
             | Change::Partition(PartitionChange::CopyTableRows(_))
             | Change::Partition(PartitionChange::AnalyzeTableTree(_)) => None,
             Change::Module(ModuleChange::CreateModule { id, module })
-            | Change::Module(ModuleChange::AlterModule { id, module }) => {
+            | Change::Module(ModuleChange::AlterModule { id, module, .. }) => {
                 Some((id, ModuleAfter::Standing(module)))
             }
             Change::Module(ModuleChange::DropModule { id, .. }) => Some((id, ModuleAfter::Gone)),
@@ -4708,6 +4724,7 @@ mod tests {
         let alter = Change::Module(ModuleChange::AlterModule {
             id: "dbo.active_customer".parse().unwrap(),
             module: Box::new(a_view()),
+            edit: crate::ModuleEdit::Replace,
         });
         let drop = Change::Module(ModuleChange::DropModule {
             id: "dbo.active_customer".parse().unwrap(),
@@ -4787,6 +4804,7 @@ mod tests {
             let altered = Change::Module(ModuleChange::AlterModule {
                 id: id.clone(),
                 module: Box::new(a_view()),
+                edit: crate::ModuleEdit::Replace,
             });
             let dropped = Change::Module(ModuleChange::DropModule {
                 id,

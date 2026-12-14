@@ -3312,6 +3312,7 @@ mod tests {
             super::describe(&Change::Module(ModuleChange::AlterModule {
                 id: id.clone(),
                 module: module(ModuleKind::Trigger),
+                edit: pbps_model::ModuleEdit::Replace,
             })),
             "~ restate trigger"
         );

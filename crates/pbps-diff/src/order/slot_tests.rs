@@ -11,7 +11,7 @@ use pbps_model::IndexChange;
 use pbps_model::ModuleChange;
 use pbps_model::PartitionChange;
 use pbps_model::TableChange;
-use pbps_model::operation::{ModuleEdits, Operations, OwnerError, PlanOwners, Snapshot, effects};
+use pbps_model::operation::{Operations, OwnerError, PlanOwners, Snapshot, effects};
 use pbps_model::plan_names::PlanNames;
 use pbps_model::{
     Change, IdsFile, ModuleDeps, PlannedChange, Schema, Strategy, Table, TableName, Uid, UidKind,
@@ -79,7 +79,7 @@ impl Dialect for Slotted {
         unnamed_primary_key_name, identity_sequence_name, companion_type_names,
         clones_to_partitions, implicit_relation_fallbacks, bare_name_rank, rebound_modules,
         schema_bound_teardown, stale_names, ungates_a_restated_trigger, manages_roles,
-        changes_numbering, refuses_dropping_last_column, rebuilds_modules, alters_modules_in_place,
+        changes_numbering, refuses_dropping_last_column, module_edit, alters_modules_in_place,
         rebuilds_tables, needs_table_rebuild, rebuild_performs, rebuild_heads, table_rebuild_refusals,
         has_extensions, manages_row_security, puts_checks_back_unvalidated,
         has_cross_database_dependencies, names_relations_in_literals, filter_binds_expression,
@@ -125,6 +125,7 @@ fn a_trigger_handover_is_pending_only_before_the_shared_schedule() {
             Change::Module(ModuleChange::AlterModule {
                 id: trigger.clone(),
                 module: Box::new(module("ORDINARY")),
+                edit: pbps_model::ModuleEdit::Rebuild,
             }),
         ],
     );
@@ -135,7 +136,7 @@ fn a_trigger_handover_is_pending_only_before_the_shared_schedule() {
         schema: &plan.before,
         ids: &plan.before_ids,
     };
-    let ops = Operations::of_plan(&plan.logical, ModuleEdits::Rebuilt);
+    let ops = Operations::of_plan(&plan.logical);
     let dialect = Slotted { exact: true };
     let findings = judge_slots(
         ops.as_slice(),
@@ -231,7 +232,7 @@ impl Plan {
         facts: Option<&CatalogFacts>,
         unknowns: Unknowns,
     ) -> (Vec<SlotViolation>, Vec<Skipped>, usize) {
-        let logical = Operations::of_plan(&self.logical, ModuleEdits::InPlace);
+        let logical = Operations::of_plan(&self.logical);
         let names = PlanNames::of(&self.logical, &self.after_ids).unwrap();
         let owners = PlanOwners::new(names, &self.before_ids, &self.after_ids);
         let before = Snapshot {
@@ -274,7 +275,7 @@ impl Plan {
     /// The handover edges over the plan in its own order, the catalog's
     /// occupants included as holders (#1957).
     fn handovers(&self, dialect: &(impl Dialect + ?Sized), facts: &CatalogFacts) -> Vec<SlotEdge> {
-        let logical = Operations::of_plan(&self.logical, ModuleEdits::InPlace);
+        let logical = Operations::of_plan(&self.logical);
         let names = PlanNames::of(&self.logical, &self.after_ids).unwrap();
         let owners = PlanOwners::new(names, &self.before_ids, &self.after_ids);
         let before = Snapshot {
@@ -602,7 +603,7 @@ fn slot_analysis(plan: &Plan, dialect: &impl Dialect) -> (Operations, Slots) {
         schema: &plan.before,
         ids: &plan.before_ids,
     };
-    let ops = Operations::of_plan(&plan.logical, ModuleEdits::InPlace);
+    let ops = Operations::of_plan(&plan.logical);
     let slots = analyse(ops.as_slice(), &owners, before, dialect);
     (ops, slots)
 }
@@ -800,7 +801,7 @@ fn a_lasting_slot_collision_is_waived_but_a_late_release_fails() {
         schema: &plan.before,
         ids: &plan.before_ids,
     };
-    let logical = Operations::of_plan(&plan.logical, ModuleEdits::InPlace);
+    let logical = Operations::of_plan(&plan.logical);
     let ops = crate::order::reordered_operations(&logical, &[1, 0]);
     let exact = Slotted { exact: true };
     let judge = |ops| judge_slots(ops, &owners, before, &exact, None, Stage::Final);
@@ -842,7 +843,7 @@ fn a_claim_on_an_intermediate_name_held_at_that_statement_is_refused() {
     assert_eq!(held(&wrong), ["intermediate s2.x"], "{wrong:?}");
 
     // The guard: without the lowering's intermediate names, nothing refuses.
-    let logical = Operations::of_plan(&plan.logical, ModuleEdits::InPlace);
+    let logical = Operations::of_plan(&plan.logical);
     let names = PlanNames::of(&plan.logical, &plan.after_ids).unwrap();
     let owners = PlanOwners::new(names, &plan.before_ids, &plan.after_ids);
     let before = Snapshot {
@@ -999,7 +1000,7 @@ fn only_the_first_and_last_holders_of_a_name_are_ordered_by_evidence() {
         ],
     );
     let exact = Slotted { exact: true };
-    let logical = Operations::of_plan(&plan.logical, ModuleEdits::InPlace);
+    let logical = Operations::of_plan(&plan.logical);
     let names = PlanNames::of(&plan.logical, &plan.after_ids).unwrap();
     let owners = PlanOwners::new(names, &plan.before_ids, &plan.after_ids);
     let before = Snapshot {
@@ -1777,7 +1778,7 @@ fn an_unreadable_baseline_name_reaches_the_catalog_and_replay_refusals_with_its_
         schema: &plan.before,
         ids: &plan.before_ids,
     };
-    let ops = Operations::of_plan(&plan.logical, ModuleEdits::InPlace);
+    let ops = Operations::of_plan(&plan.logical);
     let dialect = Slotted { exact: true };
     let facts = CatalogFacts::default();
     let slots = analyse(ops.as_slice(), &plan_owners, before, &dialect);
@@ -1907,7 +1908,7 @@ fn a_non_carrier_with_an_unreadable_key_leaves_catalog_movement_and_collisions_u
         reads: std::cell::Cell::new(0),
         only_at: Some(spelling),
     };
-    let ops = Operations::of_plan(&plan.logical, ModuleEdits::InPlace);
+    let ops = Operations::of_plan(&plan.logical);
     assert_eq!(ops.as_slice()[0].key(&owners), Err(unreadable));
     assert_eq!(owners.reads.replace(0), 1);
 

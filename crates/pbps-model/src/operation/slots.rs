@@ -1063,7 +1063,7 @@ mod tests {
             beside_default: None,
             moves_at_most: None,
         }));
-        let ops = super::super::Operations::of_plan(&[create], super::super::ModuleEdits::InPlace);
+        let ops = super::super::Operations::of_plan(&[create]);
         let read: Vec<_> = read_names(&ops.as_slice()[0], &Qualified)
             .unwrap()
             .into_iter()
@@ -1101,10 +1101,7 @@ mod tests {
             options: Default::default(),
         });
         let held = |change: Change| {
-            let ops = super::super::Operations::of_plan(
-                &[crate::PlannedChange::new(change)],
-                super::super::ModuleEdits::InPlace,
-            );
+            let ops = super::super::Operations::of_plan(&[crate::PlannedChange::new(change)]);
             let (schema, ids) = (crate::Schema::default(), crate::IdsFile::default());
             names(
                 &ops.as_slice()[0],

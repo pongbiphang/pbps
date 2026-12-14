@@ -2,9 +2,7 @@ use std::collections::BTreeMap;
 
 use pbps_db::sqlite::{Connection, OpenMode};
 use pbps_dialect::slots::{Namespace, Same, SlotKey, TableSpace, same, slots};
-use pbps_model::operation::{
-    Address, ModuleEdits, NameKind, Operations, PlanOwners, Snapshot, module_key,
-};
+use pbps_model::operation::{Address, NameKind, Operations, PlanOwners, Snapshot, module_key};
 use pbps_model::plan_names::PlanNames;
 use pbps_model::{
     Change, ChangeSet, Column, ColumnChange, IdsFile, Index, IndexChange, IndexColumn, Module,
@@ -540,7 +538,7 @@ fn catalog_facts_decides_every_ascii_case_pair_with_zero_skipped_and_keeps_non_a
     // and zero skipped comparisons.
     let plan_names = PlanNames::of(&changes.changes, &desired_ids).expect("names");
     let owners = PlanOwners::new(plan_names, &base_ids, &desired_ids);
-    let ops = Operations::of_plan(&changes.changes, ModuleEdits::InPlace);
+    let ops = Operations::of_plan(&changes.changes);
     let before = Snapshot {
         schema: &base_schema,
         ids: &base_ids,
@@ -569,7 +567,7 @@ fn catalog_facts_decides_every_ascii_case_pair_with_zero_skipped_and_keeps_non_a
     };
     let rev_names = PlanNames::of(&reversed.changes, &desired_ids).expect("names");
     let rev_owners = PlanOwners::new(rev_names, &base_ids, &desired_ids);
-    let rev_ops = Operations::of_plan(&reversed.changes, ModuleEdits::InPlace);
+    let rev_ops = Operations::of_plan(&reversed.changes);
     let rev_analysed =
         pbps_diff::order::slots::analyse(rev_ops.as_slice(), &rev_owners, before, &dialect);
     let (rev_violations, rev_skipped) = pbps_diff::order::slots::verify(
@@ -1768,6 +1766,7 @@ fn drop_blockers_allows_unreferenced_drops_and_self_fks_and_clears_earlier_plan_
                     definition: "SELECT 1".into(),
                     options: Default::default(),
                 }),
+                edit: pbps_model::ModuleEdit::Replace,
             }),
             Change::Module(ModuleChange::DropModule {
                 id: ModuleId::Named(TableName::new("main", "v_safe")),
@@ -3104,6 +3103,7 @@ fn an_edit_of_a_managed_trigger_does_not_collide_with_its_own_row() {
             vec![Change::Module(ModuleChange::AlterModule {
                 id: trigger_id("g", table),
                 module: Box::new(a_trigger(table)),
+                edit: pbps_model::ModuleEdit::Replace,
             })],
         ] {
             names_check(&catalog, &[("g", table)], &desired, changes).expect("its own name");
@@ -3152,7 +3152,7 @@ fn a_trigger_on_a_view_takes_a_name_only_where_trigger_names_are_database_wide()
     let changes: Vec<PlannedChange> = changes.into_iter().map(PlannedChange::new).collect();
     let names = PlanNames::of(&changes, &ids).expect("names");
     let owners = PlanOwners::new(names, &ids, &ids);
-    let ops = Operations::of_plan(&changes, ModuleEdits::Rebuilt);
+    let ops = Operations::of_plan(&changes);
     let before = Snapshot {
         schema: &base,
         ids: &ids,
@@ -3256,7 +3256,7 @@ fn a_trigger_on_a_view_a_table_replaces_is_released_and_claimed_by_its_name() {
     let changes: Vec<PlannedChange> = plan.into_iter().map(PlannedChange::new).collect();
     let names = PlanNames::of(&changes, &after_ids).expect("names");
     let owners = PlanOwners::new(names, &before_ids, &after_ids);
-    let ops = Operations::of_plan(&changes, ModuleEdits::Rebuilt);
+    let ops = Operations::of_plan(&changes);
     let before = Snapshot {
         schema: &base,
         ids: &before_ids,
@@ -3346,7 +3346,7 @@ fn a_trigger_made_on_a_view_that_replaced_a_table_claims_its_name() {
     .collect();
     let names = PlanNames::of(&changes, &after_ids).expect("names");
     let owners = PlanOwners::new(names, &before_ids, &after_ids);
-    let ops = Operations::of_plan(&changes, ModuleEdits::Rebuilt);
+    let ops = Operations::of_plan(&changes);
     let before = Snapshot {
         schema: &base,
         ids: &before_ids,

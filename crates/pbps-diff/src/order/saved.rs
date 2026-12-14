@@ -86,10 +86,7 @@ impl<D: ?Sized> PlanPayload for AdmittedPlan<D> {
         // Saved bytes omit planning origins (DEC-1958.3). Each reviewed wire
         // step is its own logical input here; never guess a lost source from
         // the optional, unsealed in-memory provenance (DEC-1959.5).
-        pbps_model::operation::Operations::of_plan(
-            &self.wire.changes.changes,
-            pbps_model::operation::ModuleEdits::InPlace,
-        )
+        pbps_model::operation::Operations::of_plan(&self.wire.changes.changes)
     }
     fn changes(&self) -> &ChangeSet {
         &self.wire.changes
@@ -350,6 +347,45 @@ pub fn logical_changes(cs: &pbps_model::ChangeSet) -> usize {
         .count()
 }
 
+/// Refuses a module edit the engine would not perform.
+///
+/// `edit` is an input to the plan's order and to its `PUBLIC` decisions that
+/// the file itself supplies, so it is checked and never believed. An emitter
+/// performs one edit per engine today, whatever the change says: under another
+/// label, ordering and the `PUBLIC` decision would describe statements that
+/// never run. A PostgreSQL routine labelled `replace` is still dropped and
+/// created, and would owe no `PUBLIC` decision. The checksum pins the label,
+/// not that the SQL honors it. #3438's second PR widens this to what a scratch
+/// proved could be replaced.
+fn module_edits_are_what_the_engine_performs(
+    cs: &pbps_model::ChangeSet,
+    dialect: &(impl Dialect + ?Sized),
+) -> Result<(), AdmissionError> {
+    use pbps_model::{Change, ModuleChange, ModuleEdit};
+
+    let written = |edit| match edit {
+        ModuleEdit::Replace => "replace",
+        ModuleEdit::Rebuild => "rebuild",
+    };
+    let performed = dialect.module_edit();
+    for planned in &cs.changes {
+        if let Change::Module(ModuleChange::AlterModule { id, edit, .. }) = &planned.change
+            && *edit != performed
+        {
+            refuse!(
+                "`alter_module` on `{}` records the edit `{}`, and {} performs `{}`.\n\
+                 Recompute the plan with `pbps plan --db ... --out ...` on this build and review \
+                 the new artifact for approval.",
+                id.shown(),
+                written(*edit),
+                dialect.name(),
+                written(performed)
+            );
+        }
+    }
+    Ok(())
+}
+
 /// Every `PublicExecution` matched to the module change it belongs to, and
 /// every routine this plan brings into being matched to a decision.
 ///
@@ -381,15 +417,14 @@ pub fn logical_changes(cs: &pbps_model::ChangeSet) -> usize {
 /// has no opinion about, so the absence is the finding.
 ///
 /// Asked of the dialect rather than assumed, twice over: only an engine whose
-/// `CREATE` hands a routine to `PUBLIC` has a decision to make, and only one
-/// that rebuilds modules makes an `AlterModule` another `CREATE`.
+/// `CREATE` hands a routine to `PUBLIC` has a decision to make, and only an
+/// `AlterModule` whose `edit` rebuilds the routine is another `CREATE`.
 pub fn public_execution_decisions_match_their_modules(
     cs: &pbps_model::ChangeSet,
     dialect: &(impl Dialect + ?Sized),
 ) -> Result<(), AdmissionError> {
     use pbps_model::GrantChange;
-    use pbps_model::ModuleChange;
-    use pbps_model::{Change, ModuleId, RoutineOrigin};
+    use pbps_model::{Change, ModuleChange, ModuleEdit, ModuleId, RoutineOrigin};
 
     let routine_of = |change: &Change| -> Option<(u8, pbps_model::RoutineId)> {
         // `if let` rather than a match with a wildcard: these are the three
@@ -397,7 +432,14 @@ pub fn public_execution_decisions_match_their_modules(
         // list of all the rest would need maintaining for nothing.
         let (rank, id) = if let Change::Module(ModuleChange::CreateModule { id, .. }) = change {
             (0u8, id)
-        } else if let Change::Module(ModuleChange::AlterModule { id, .. }) = change {
+        } else if let Change::Module(ModuleChange::AlterModule {
+            id,
+            edit: ModuleEdit::Rebuild,
+            ..
+        }) = change
+        {
+            // A replaced routine neither arrives nor goes, so only a
+            // rebuilding edit is here.
             (1, id)
         } else if let Change::Module(ModuleChange::DropModule { id, .. }) = change {
             (2, id)
@@ -478,12 +520,9 @@ pub fn public_execution_decisions_match_their_modules(
     if !dialect.creates_public_executable_routines() {
         return Ok(());
     }
-    let mut owed: Vec<&pbps_model::RoutineId> = created.iter().collect();
-    if dialect.rebuilds_modules() {
-        owed.extend(altered.iter());
-    }
-    let silent: Vec<String> = owed
-        .into_iter()
+    let silent: Vec<String> = created
+        .iter()
+        .chain(altered.iter())
         .filter(|routine| !decided.contains_key(routine))
         .map(|routine| routine.shown().to_string())
         .collect();
@@ -516,6 +555,8 @@ pub fn validate_saved_plan(
     }
     pbps_model::retained::validate(plan).map_err(AdmissionError::message)?;
     pbps_model::adoption::validate(plan).map_err(AdmissionError::message)?;
+    // Before anything below reasons from a change's `edit`.
+    module_edits_are_what_the_engine_performs(&plan.changes, dialect)?;
     // A lineage record stays in the identity file after its rewrite, so one is
     // not a reason to refuse. A broken one fails the identity validation below
     // (DEC-2298.12); a rewrite still to run is refused change by change.

@@ -277,7 +277,7 @@ fn a_missing_ordinary_uid_is_an_obligation_before_any_name_projection() {
                     .unwrap(),
             ),
         ];
-        let ops = Operations::of_plan(&steps, ModuleEdits::Rebuilt);
+        let ops = Operations::of_plan(&steps);
         let owners = PlanOwners::new(PlanNames::of(&steps, &s.ids).unwrap(), &s.base_ids, &s.ids);
         let fx = analyse(
             &ops,

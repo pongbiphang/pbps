@@ -1353,10 +1353,11 @@ grant".
   holding them (`a_grant_on_a_table_this_plan_drops_and_recreates_is_granted_again`,
   landed for tables' own drop-and-recreate). What was missing was telling that
   machinery an `AlterModule` is one of those drops on an engine where every
-  module edit is drop-and-create. `Dialect::rebuilds_modules` is the answer —
-  `false` by default (SQL Server's `CREATE OR ALTER` needs no such thing),
-  `true` on PostgreSQL — and `diff_roles` folds a rebuilt module's identity
-  into the same `dropped` set a `DropModule` already populates. The emitted
+  module edit is drop-and-create. The `AlterModule`'s own `edit` is the answer,
+  taken by the differ from `Dialect::module_edit` — `Replace` by default (SQL
+  Server's `CREATE OR ALTER` needs no such thing), `Rebuild` on PostgreSQL
+  (DEC-3438.1) — and `diff_roles` folds a rebuilt module's identity into the
+  same `dropped` set a `DropModule` already populates. The emitted
   `Grant` sorts after the `AlterModule` by the existing ordering rules, with no
   new rule to write.
 - **The connected check asks the plan, not the declarations file, what will be

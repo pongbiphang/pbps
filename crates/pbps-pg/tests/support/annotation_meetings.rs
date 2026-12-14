@@ -7,7 +7,7 @@ use pbps_diff::{
     },
 };
 use pbps_model::object_ref::ObjectDeps;
-use pbps_model::operation::{MembershipCatalog, ModuleEdits, Snapshot, StoredColumn};
+use pbps_model::operation::{MembershipCatalog, Snapshot, StoredColumn};
 use pbps_model::{
     Column, IdsFile, Module, ModuleKind, PartitionBy, PartitionColumn, PartitionOf, Schema, Table,
     TableName, ValueSource,
@@ -158,7 +158,6 @@ pub fn canonical(
             },
             &ObjectDeps::default(),
             &annotation,
-            ModuleEdits::Rebuilt,
         )?;
     let policies = s
         .base

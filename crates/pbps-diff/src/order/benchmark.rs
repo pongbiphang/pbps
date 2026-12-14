@@ -18,7 +18,7 @@
 use std::time::{Duration, Instant};
 
 use indexmap::IndexMap;
-use pbps_model::operation::{ModuleEdits, Operations, OwnerError, PlanOwners, Snapshot};
+use pbps_model::operation::{Operations, OwnerError, PlanOwners, Snapshot};
 use pbps_model::plan_names::PlanNames;
 use pbps_model::{
     CheckConstraint, Column, Hints, IdsFile, Index, IndexColumn, Module, ModuleDeps, ModuleId,
@@ -276,7 +276,7 @@ fn measure(shape: Shape, reversed: bool) -> Result<Measured, OwnerError> {
         None => planned.changes,
     };
     // The effects, the graph they imply, and the replay.
-    let mut operations = Operations::of_plan(&changes.changes, ModuleEdits::InPlace);
+    let mut operations = Operations::of_plan(&changes.changes);
     if reversed {
         let backwards: Vec<usize> = (0..operations.as_slice().len()).rev().collect();
         operations = crate::order::reordered_operations(&operations, &backwards);

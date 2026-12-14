@@ -74,7 +74,6 @@ async fn module_to_object_annotations_drive_installs_and_removals() {
             },
             &ObjectDeps::default(),
             &annotations,
-            pbps_model::operation::ModuleEdits::Rebuilt,
         )
         .unwrap();
     let mut schedule = Schedule::new(2);
@@ -124,7 +123,6 @@ async fn module_to_object_annotations_drive_installs_and_removals() {
             },
             &annotations,
             &ObjectDeps::default(),
-            pbps_model::operation::ModuleEdits::Rebuilt,
         )
         .unwrap();
     let removed = Schedule::new(2).settle(plan).unwrap();
@@ -268,6 +266,7 @@ async fn rebuilt_provider_waits_for_annotated_consumer_removal() {
             PlannedChange::new(Change::Module(ModuleChange::AlterModule {
                 id: "app.provider".parse().unwrap(),
                 module: Box::new(module("SELECT 2 AS x")),
+                edit: pbps_model::ModuleEdit::Rebuild,
             })),
             PlannedChange::new(Change::Module(ModuleChange::DropModule {
                 id: "app.consumer".parse().unwrap(),
@@ -287,7 +286,6 @@ async fn rebuilt_provider_waits_for_annotated_consumer_removal() {
             },
             &base,
             &ObjectDeps::default(),
-            pbps_model::operation::ModuleEdits::Rebuilt,
         )
         .unwrap();
     let edges = annotated.annotation_edges().unwrap();

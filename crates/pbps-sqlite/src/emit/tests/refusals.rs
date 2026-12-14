@@ -157,6 +157,7 @@ fn a_trigger_validation_refuses_writes_no_statement_and_is_named() {
             ModuleChange::AlterModule {
                 id: id.clone(),
                 module: module(definition),
+                edit: pbps_model::ModuleEdit::Replace,
             },
         ] {
             let refused = statements(&Sqlite::default(), Change::Module(change))

@@ -370,7 +370,8 @@ fn module_changes_are_unproven_but_an_identical_restoration_is_compatible() {
             &consumers("app.v", false),
             vec![Change::Module(ModuleChange::AlterModule {
                 id: m.clone(),
-                module: Box::new(after.modules[&m].clone())
+                module: Box::new(after.modules[&m].clone()),
+                edit: pbps_model::ModuleEdit::Replace,
             })]
         )[0]
         .1

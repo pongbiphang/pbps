@@ -10,9 +10,7 @@ use pbps_diff::{
 use pbps_model::ConstraintChange;
 use pbps_model::ModuleChange;
 use pbps_model::RowChange;
-use pbps_model::operation::{
-    Effects, ModuleEdits, ObjectKey, Operations, PlanOwners, Requirement, Snapshot,
-};
+use pbps_model::operation::{Effects, ObjectKey, Operations, PlanOwners, Requirement, Snapshot};
 use pbps_model::plan_names::PlanNames;
 use pbps_model::{
     Change, ChangeSet, CheckConstraint, Column, IdsFile, Module, ModuleId, ModuleKind,
@@ -38,6 +36,7 @@ fn alter(name: &str, module: &Module) -> Change {
     Change::Module(ModuleChange::AlterModule {
         id: id(name),
         module: Box::new(module.clone()),
+        edit: pbps_model::ModuleEdit::Replace,
     })
 }
 fn plan(changes: Vec<Change>) -> ChangeSet {
@@ -63,7 +62,7 @@ fn analysed(
     let ids = IdsFile::default();
     let names = PlanNames::of(&plan.changes, &ids).unwrap();
     let owners = PlanOwners::new(names, &ids, &ids);
-    let ops = Operations::of_plan(&plan.changes, ModuleEdits::InPlace);
+    let ops = Operations::of_plan(&plan.changes);
     let base = Snapshot {
         schema: before,
         ids: &ids,

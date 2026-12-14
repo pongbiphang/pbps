@@ -14,8 +14,8 @@ use pbps_model::RowChange;
 use pbps_model::TableChange;
 use pbps_model::TablePropertyChange;
 use pbps_model::operation::{
-    Effects, Incarnation, ModuleEdits, ObjectKey, Operation, Operations, Origin, PlanOwners,
-    Requirement, Resource, Snapshot, Source as Origin_, effects,
+    Effects, Incarnation, ObjectKey, Operation, Operations, Origin, PlanOwners, Requirement,
+    Resource, Snapshot, Source as Origin_, effects,
 };
 use pbps_model::plan_names::PlanNames;
 use pbps_model::{
@@ -76,8 +76,8 @@ impl Plan {
     }
 
     /// Every operation's effects, in the logical order, and the baseline.
-    fn analysed(&self, modules: ModuleEdits) -> (Operations, Vec<Effects>, Baseline) {
-        let ops = Operations::of_plan(&self.logical, modules);
+    fn analysed(&self) -> (Operations, Vec<Effects>, Baseline) {
+        let ops = Operations::of_plan(&self.logical);
         let names = PlanNames::of(&self.logical, &self.after_ids).unwrap();
         let owners = PlanOwners::new(names, &self.before_ids, &self.after_ids);
         let (before, after) = (
@@ -141,7 +141,7 @@ fn create_then_add_column() -> Plan {
 }
 
 fn shadow(plan: &Plan) -> (Operations, super::Shadowed) {
-    let ops = Operations::of_plan(&plan.logical, ModuleEdits::InPlace);
+    let ops = Operations::of_plan(&plan.logical);
     let names = PlanNames::of(&plan.logical, &plan.after_ids).unwrap();
     let owners = PlanOwners::new(names, &plan.before_ids, &plan.after_ids);
     let analysed = super::analyse(
@@ -278,7 +278,7 @@ fn two_dropped_tables() -> Plan {
 #[test]
 fn an_add_column_before_its_create_table_is_refused_by_the_requirement_it_misses() {
     let plan = create_then_add_column();
-    let (ops, fx, baseline) = plan.analysed(ModuleEdits::InPlace);
+    let (ops, fx, baseline) = plan.analysed();
     let none = ModuleDeps::new();
     assert_eq!(
         run(&ops, &fx, &baseline, &[0, 1], &none, Checks::ALL),
@@ -313,7 +313,7 @@ fn a_key_into_an_undeclared_table_is_ordered_by_its_other_facts() {
                 on_update: ReferentialAction::default(),
             }),
         })));
-    let (ops, fx, baseline) = plan.analysed(ModuleEdits::InPlace);
+    let (ops, fx, baseline) = plan.analysed();
     let none = ModuleDeps::new();
     assert_eq!(
         run(&ops, &fx, &baseline, &[0, 1, 2], &none, Checks::ALL),
@@ -340,7 +340,7 @@ fn a_key_into_an_undeclared_table_is_ordered_by_its_other_facts() {
 #[test]
 fn two_dropped_tables_with_the_referenced_one_first_are_refused_by_the_baseline_s_key() {
     let plan = two_dropped_tables();
-    let (ops, fx, baseline) = plan.analysed(ModuleEdits::InPlace);
+    let (ops, fx, baseline) = plan.analysed();
     let none = ModuleDeps::new();
     assert_eq!(
         run(&ops, &fx, &baseline, &[0, 1], &none, Checks::ALL),
@@ -363,7 +363,7 @@ fn two_dropped_tables_with_the_referenced_one_first_are_refused_by_the_baseline_
         before: Schema::default(),
         ..two_dropped_tables()
     };
-    let (ops, fx, _) = blind.analysed(ModuleEdits::InPlace);
+    let (ops, fx, _) = blind.analysed();
     let ignored = Checks {
         baseline: false,
         ..Checks::ALL
@@ -406,7 +406,7 @@ fn a_broken_depends_on_is_refused_as_declared() {
         before_ids: IdsFile::default(),
         after_ids: IdsFile::default(),
     };
-    let (ops, fx, baseline) = plan.analysed(ModuleEdits::InPlace);
+    let (ops, fx, baseline) = plan.analysed();
     let declared: ModuleDeps = [(dependent_id, BTreeSet::from([input_id]))].into();
     assert_eq!(
         run(&ops, &fx, &baseline, &[0, 1], &declared, Checks::ALL),
@@ -451,7 +451,7 @@ fn two_rows_of_one_table() -> Plan {
 #[test]
 fn two_writes_to_one_resource_swapped_from_their_base_order_are_refused() {
     let plan = two_rows_of_one_table();
-    let (ops, fx, baseline) = plan.analysed(ModuleEdits::InPlace);
+    let (ops, fx, baseline) = plan.analysed();
     let none = ModuleDeps::new();
     assert_eq!(run(&ops, &fx, &baseline, &[0, 1], &none, Checks::ALL), []);
     let violations = run(&ops, &fx, &baseline, &[1, 0], &none, Checks::ALL);
@@ -497,7 +497,7 @@ fn row_writes_to_different_tables_with_no_key_between_them_get_no_edge() {
         before_ids: ids.clone(),
         after_ids: ids,
     };
-    let (ops, fx, baseline) = plan.analysed(ModuleEdits::InPlace);
+    let (ops, fx, baseline) = plan.analysed();
     let g = graph(
         ops.as_slice(),
         &fx,
@@ -521,7 +521,7 @@ fn row_writes_to_different_tables_with_no_key_between_them_get_no_edge() {
         before_ids: ids.clone(),
         after_ids: ids,
     };
-    let (ops, fx, baseline) = same.analysed(ModuleEdits::InPlace);
+    let (ops, fx, baseline) = same.analysed();
     let g = graph(
         ops.as_slice(),
         &fx,
@@ -573,7 +573,6 @@ fn rebuilt_routine() -> (Operations, Vec<Effects>, Baseline) {
                 })),
             ),
         ],
-        ModuleEdits::InPlace,
     );
     let mut schema = Schema::default();
     schema.modules.insert(id, module);
@@ -646,7 +645,7 @@ fn the_effects_of_an_operation_read_its_own_payload_and_not_the_desired_table() 
         beside_default: None,
         moves_at_most: None,
     }))];
-    let ops = Operations::of_plan(&logical, ModuleEdits::InPlace);
+    let ops = Operations::of_plan(&logical);
     let names = PlanNames::of(&logical, &ids).unwrap();
     let owners = PlanOwners::new(names, &ids, &ids);
     let snapshot = Snapshot {
@@ -671,7 +670,7 @@ fn the_effects_of_an_operation_read_its_own_payload_and_not_the_desired_table() 
 #[test]
 fn a_clean_order_verifies_clean() {
     let plan = create_then_add_column();
-    let (ops, fx, baseline) = plan.analysed(ModuleEdits::InPlace);
+    let (ops, fx, baseline) = plan.analysed();
     assert_eq!(
         verify(ops.as_slice(), &fx, &baseline, &ModuleDeps::new()),
         []
@@ -686,7 +685,7 @@ fn an_obligation_nothing_can_provide_is_recorded_and_does_not_fail_the_run() {
     // creates: the input disagrees with itself, and no order could meet it.
     let mut plan = create_then_add_column();
     plan.logical.remove(0);
-    let (alone, fx, baseline) = plan.analysed(ModuleEdits::InPlace);
+    let (alone, fx, baseline) = plan.analysed();
     let report = Shadowed::from_read_effects(vec![fx[0].clone()]).report(
         &alone,
         &baseline,
@@ -707,7 +706,7 @@ fn an_obligation_nothing_can_provide_is_recorded_and_does_not_fail_the_run() {
 fn an_obligation_some_order_could_meet_but_this_one_meets_too_late_fails_the_run() {
     use super::shadow::{Shadowed, Stage, Verdict, judge};
     let plan = create_then_add_column();
-    let (ops, fx, baseline) = plan.analysed(ModuleEdits::InPlace);
+    let (ops, fx, baseline) = plan.analysed();
     let swapped = crate::order::reordered_operations(&ops, &[1, 0]);
     let report = Shadowed::from_read_effects(vec![fx[1].clone(), fx[0].clone()]).report(
         &swapped,
@@ -732,7 +731,7 @@ fn a_dependent_that_stands_throughout_is_recorded_and_one_the_plan_removes_late_
     // baseline and nothing removes it, so no order could satisfy the drop.
     let mut standing = two_dropped_tables();
     standing.logical.remove(0);
-    let (ops, fx, baseline) = standing.analysed(ModuleEdits::InPlace);
+    let (ops, fx, baseline) = standing.analysed();
     let report = Shadowed::from_read_effects(fx).report(&ops, &baseline, &ModuleDeps::new());
     assert!(!report.violations.is_empty(), "the replay still sees it");
     let findings = judge(ops.as_slice(), &report, Stage::Differ);
@@ -746,7 +745,7 @@ fn a_dependent_that_stands_throughout_is_recorded_and_one_the_plan_removes_late_
     // The same drop with the child's own drop after it is an order that could
     // have been right.
     let both = two_dropped_tables();
-    let (ops, fx, baseline) = both.analysed(ModuleEdits::InPlace);
+    let (ops, fx, baseline) = both.analysed();
     let swapped = crate::order::reordered_operations(&ops, &[1, 0]);
     let report = Shadowed::from_read_effects(vec![fx[1].clone(), fx[0].clone()]).report(
         &swapped,
@@ -827,7 +826,7 @@ fn renamed_default(after_default: Option<&str>) -> Plan {
 #[test]
 fn a_renamed_column_keeps_its_default_so_a_row_insert_waits_for_nothing() {
     let default_must_go = |plan: &Plan| {
-        let (_, fx, _) = plan.analysed(ModuleEdits::InPlace);
+        let (_, fx, _) = plan.analysed();
         fx[1]
             .requires
             .iter()
@@ -904,7 +903,7 @@ fn attached_partition() -> Plan {
 #[test]
 fn a_partitions_default_and_not_null_on_one_column_do_not_order_each_other() {
     let plan = attached_partition();
-    let (ops, fx, baseline) = plan.analysed(ModuleEdits::InPlace);
+    let (ops, fx, baseline) = plan.analysed();
     let none = ModuleDeps::new();
     let g = graph(ops.as_slice(), &fx, &baseline, &none, Checks::ALL);
     assert!(
@@ -975,7 +974,7 @@ fn a_column_gaining_a_default_and_a_deprecation_runs_them_in_either_order() {
         before_ids: IdsFile::default(),
         after_ids: Plan::ids(&["t"], &[("t", "x")]),
     };
-    let (ops, fx, baseline) = plan.analysed(ModuleEdits::InPlace);
+    let (ops, fx, baseline) = plan.analysed();
     let none = ModuleDeps::new();
     for order in [[0, 1, 2], [0, 2, 1]] {
         assert_eq!(
@@ -1047,7 +1046,7 @@ fn a_new_replica_identity_index_does_not_order_the_old_one_s_parameter_change() 
         before_ids: Plan::ids(&["t"], &[("t", "a")]),
         after_ids: Plan::ids(&["t"], &[("t", "a")]),
     };
-    let (ops, fx, baseline) = plan.analysed(ModuleEdits::InPlace);
+    let (ops, fx, baseline) = plan.analysed();
     let none = ModuleDeps::new();
     for order in [[0, 1, 2], [1, 2, 0], [1, 0, 2]] {
         assert_eq!(
@@ -1126,7 +1125,7 @@ fn a_replica_identity_moves_to_a_standing_index_before_the_old_one_is_dropped() 
         before_ids: Plan::ids(&["t"], &[("t", "a")]),
         after_ids: Plan::ids(&["t"], &[("t", "a")]),
     };
-    let (ops, fx, baseline) = plan.analysed(ModuleEdits::InPlace);
+    let (ops, fx, baseline) = plan.analysed();
     let none = ModuleDeps::new();
     assert_eq!(run(&ops, &fx, &baseline, &[0, 1], &none, Checks::ALL), []);
     // Negative: the old index is dropped under the identity that still
@@ -1156,6 +1155,7 @@ fn a_revoke_reads_the_module_that_stands_so_it_may_precede_an_in_place_alteratio
             p(Change::Module(ModuleChange::AlterModule {
                 id,
                 module: Box::new(changed),
+                edit: pbps_model::ModuleEdit::Replace,
             })),
         ],
         before,
@@ -1164,7 +1164,7 @@ fn a_revoke_reads_the_module_that_stands_so_it_may_precede_an_in_place_alteratio
         after_ids: IdsFile::default(),
     };
     let none = ModuleDeps::new();
-    let (ops, fx, baseline) = plan.analysed(ModuleEdits::InPlace);
+    let (ops, fx, baseline) = plan.analysed();
     for order in [[0, 1], [1, 0]] {
         assert_eq!(
             run(&ops, &fx, &baseline, &order, &none, Checks::ALL),
@@ -1194,7 +1194,7 @@ fn a_revoke_reads_the_module_that_stands_so_it_may_precede_an_in_place_alteratio
         before_ids: IdsFile::default(),
         after_ids: IdsFile::default(),
     };
-    let (ops, fx, baseline) = dropped.analysed(ModuleEdits::InPlace);
+    let (ops, fx, baseline) = dropped.analysed();
     assert_eq!(run(&ops, &fx, &baseline, &[0, 1], &none, Checks::ALL), []);
     assert!(!run(&ops, &fx, &baseline, &[1, 0], &none, Checks::ALL).is_empty());
 }
@@ -1286,7 +1286,7 @@ fn rows_wait_only_for_a_key_that_stands_when_they_are_written() {
             name: "fk".into(),
             constraint: Box::new(reference(&["pid"], &["id"])),
         })));
-    let (ops, fx, baseline) = added.analysed(ModuleEdits::InPlace);
+    let (ops, fx, baseline) = added.analysed();
     assert_eq!(
         run(&ops, &fx, &baseline, &[0, 1, 2], &none, Checks::ALL),
         []
@@ -1299,7 +1299,7 @@ fn rows_wait_only_for_a_key_that_stands_when_they_are_written() {
         reference(&["pid"], &["id"]),
         rows(1, 1),
     );
-    let (ops, fx, baseline) = stands.analysed(ModuleEdits::InPlace);
+    let (ops, fx, baseline) = stands.analysed();
     assert!(
         run(&ops, &fx, &baseline, &[0, 1], &none, Checks::ALL)
             .iter()
@@ -1328,7 +1328,7 @@ fn rows_wait_only_for_a_key_that_stands_when_they_are_written() {
             name: "fk".into(),
         })),
     );
-    let (ops, fx, baseline) = dropped.analysed(ModuleEdits::InPlace);
+    let (ops, fx, baseline) = dropped.analysed();
     assert_eq!(
         run(&ops, &fx, &baseline, &[0, 1, 2], &none, Checks::ALL),
         []
@@ -1371,7 +1371,7 @@ fn the_rows_of_a_table_referencing_itself_keep_the_order_given() {
         before_ids: ids.clone(),
         after_ids: ids,
     };
-    let (ops, fx, baseline) = plan.analysed(ModuleEdits::InPlace);
+    let (ops, fx, baseline) = plan.analysed();
     assert_eq!(
         run(
             &ops,
@@ -1463,7 +1463,7 @@ fn a_replica_identity_target_made_usable_by_the_plan_is_switched_to_last() {
         before_ids: Plan::ids(&["t"], &[("t", "a"), ("t", "b")]),
         after_ids: Plan::ids(&["t"], &[("t", "a"), ("t", "b")]),
     };
-    let (ops, fx, baseline) = plan.analysed(ModuleEdits::InPlace);
+    let (ops, fx, baseline) = plan.analysed();
     assert_eq!(
         run(
             &ops,
@@ -1543,7 +1543,7 @@ fn a_tightening_followed_by_a_non_null_write_is_a_valid_order() {
         types: Default::default(),
     }));
     let plan = tightened_column(vec![tighten(), insert]);
-    let (ops, fx, baseline) = plan.analysed(ModuleEdits::InPlace);
+    let (ops, fx, baseline) = plan.analysed();
     assert_eq!(
         run(
             &ops,
@@ -1566,7 +1566,7 @@ fn a_recomputed_expression_runs_before_the_tightening_that_would_refuse_its_null
         to: "2".into(),
     }));
     let plan = tightened_column(vec![recompute, tighten()]);
-    let (ops, fx, baseline) = plan.analysed(ModuleEdits::InPlace);
+    let (ops, fx, baseline) = plan.analysed();
     let none = ModuleDeps::new();
     assert_eq!(run(&ops, &fx, &baseline, &[0, 1], &none, Checks::ALL), []);
     assert!(!run(&ops, &fx, &baseline, &[1, 0], &none, Checks::ALL).is_empty());
@@ -1600,7 +1600,7 @@ fn a_long_chain_of_annotated_modules_is_ordered_without_scanning_every_pair() {
         before_ids: IdsFile::default(),
         after_ids: IdsFile::default(),
     };
-    let (ops, fx, baseline) = plan.analysed(ModuleEdits::InPlace);
+    let (ops, fx, baseline) = plan.analysed();
     let order: Vec<usize> = (0..n).collect();
     assert_eq!(
         run(&ops, &fx, &baseline, &order, &declared, Checks::ALL),
@@ -1648,7 +1648,7 @@ fn computed_then(second: Change, id: Option<ModuleId>) -> (Operations, Vec<Effec
         before_ids: Plan::ids(&["t"], &[("t", "a")]),
         after_ids: Plan::ids(&["t"], &[]),
     };
-    let (ops, mut fx, baseline) = plan.analysed(ModuleEdits::InPlace);
+    let (ops, mut fx, baseline) = plan.analysed();
     let names = PlanNames::of(&plan.logical, &plan.after_ids).unwrap();
     let owners = PlanOwners::new(names, &plan.before_ids, &plan.after_ids);
     let snapshot = Snapshot {
@@ -1687,6 +1687,7 @@ fn a_function_change_ahead_of_a_computed_column_is_connected_and_a_column_change
         Change::Module(ModuleChange::AlterModule {
             id: id.clone(),
             module: Box::new(module),
+            edit: pbps_model::ModuleEdit::Replace,
         }),
         Some(id),
     );
@@ -1753,14 +1754,14 @@ fn update_pid(id: i64, parent: i64) -> PlannedChange {
 #[test]
 fn two_standing_rows_updated_to_reference_each_other_are_not_a_cycle() {
     let plan = rows_of_c(true, true, vec![update_pid(1, 2), update_pid(2, 1)]);
-    let (ops, fx, baseline) = plan.analysed(ModuleEdits::InPlace);
+    let (ops, fx, baseline) = plan.analysed();
     let none = ModuleDeps::new();
     let g = graph(ops.as_slice(), &fx, &baseline, &none, Checks::ALL);
     assert!(!g.has_cycle(2), "{:?}", g.edges);
     assert_eq!(run(&ops, &fx, &baseline, &[0, 1], &none, Checks::ALL), []);
     // Negative: an update of a row the plan inserts still follows the insert.
     let plan = rows_of_c(true, true, vec![child_row(1, None), update_pid(1, 1)]);
-    let (ops, fx, baseline) = plan.analysed(ModuleEdits::InPlace);
+    let (ops, fx, baseline) = plan.analysed();
     assert_eq!(run(&ops, &fx, &baseline, &[0, 1], &none, Checks::ALL), []);
     assert!(!run(&ops, &fx, &baseline, &[1, 0], &none, Checks::ALL).is_empty());
 }
@@ -1798,7 +1799,7 @@ fn a_primary_key_over_a_column_the_plan_tightens_follows_the_tightening() {
         before_ids: ids.clone(),
         after_ids: ids,
     };
-    let (ops, fx, baseline) = plan.analysed(ModuleEdits::InPlace);
+    let (ops, fx, baseline) = plan.analysed();
     let none = ModuleDeps::new();
     assert_eq!(run(&ops, &fx, &baseline, &[0, 1], &none, Checks::ALL), []);
     assert!(!run(&ops, &fx, &baseline, &[1, 0], &none, Checks::ALL).is_empty());
@@ -1849,7 +1850,7 @@ fn a_dropped_column_takes_its_default_with_it_so_a_later_insert_is_valid() {
         before_ids: Plan::ids(&["t"], &[("t", "id"), ("t", "d")]),
         after_ids: Plan::ids(&["t"], &[("t", "id")]),
     };
-    let (ops, fx, baseline) = plan.analysed(ModuleEdits::InPlace);
+    let (ops, fx, baseline) = plan.analysed();
     let none = ModuleDeps::new();
     assert_eq!(run(&ops, &fx, &baseline, &[0, 1], &none, Checks::ALL), []);
     // Negative: the insert before the drop would take the column's default.
@@ -1948,7 +1949,7 @@ fn a_numbering_source_given_up_goes_before_the_retype_and_one_put_on_goes_after(
     let none = ModuleDeps::new();
     // Given up for a default the new type takes (DEC-1889.1, rank -3 before -1).
     let plan = numbered_and_retyped(identity.clone(), ValueSource::Default("0".into()));
-    let (ops, fx, baseline) = plan.analysed(ModuleEdits::InPlace);
+    let (ops, fx, baseline) = plan.analysed();
     assert_eq!(
         run(&ops, &fx, &baseline, &[0, 1], &none, Checks::ALL),
         [],
@@ -1957,7 +1958,7 @@ fn a_numbering_source_given_up_goes_before_the_retype_and_one_put_on_goes_after(
     // An identity turned into an owned sequence goes first too (rank -3).
     let serial = ValueSource::Sequence(pbps_model::OwnedSequence::serial());
     let plan = numbered_and_retyped(identity.clone(), serial);
-    let (ops, fx, baseline) = plan.analysed(ModuleEdits::InPlace);
+    let (ops, fx, baseline) = plan.analysed();
     assert_eq!(
         run(&ops, &fx, &baseline, &[0, 1], &none, Checks::ALL),
         [],
@@ -1967,7 +1968,7 @@ fn a_numbering_source_given_up_goes_before_the_retype_and_one_put_on_goes_after(
     // `AS` the final type, so the numbering first is refused and the retype
     // first accepted.
     let plan = numbered_and_retyped(ValueSource::None, identity);
-    let (ops, fx, baseline) = plan.analysed(ModuleEdits::InPlace);
+    let (ops, fx, baseline) = plan.analysed();
     assert!(
         !run(&ops, &fx, &baseline, &[0, 1], &none, Checks::ALL).is_empty(),
         "a source put on before the retype is refused"
@@ -1979,7 +1980,7 @@ fn a_numbering_source_given_up_goes_before_the_retype_and_one_put_on_goes_after(
 fn a_key_the_baseline_lacks_is_ended_after_the_step_that_makes_it() {
     // Three steps over a key the baseline does not hold: 0 makes it, 1 ends it,
     // 2 makes it again, as a default dropped and set around a module change.
-    let (ops, fx, baseline) = attached_partition().analysed(ModuleEdits::InPlace);
+    let (ops, fx, baseline) = attached_partition().analysed();
     let key = fx
         .iter()
         .flat_map(|e| e.creates.iter().chain(&e.removes))
@@ -2089,8 +2090,7 @@ fn parent_default_changes_under_a_partition() -> Plan {
 
 #[test]
 fn a_partition_taking_back_its_parents_default_does_not_wait_for_the_parents_change() {
-    let (ops, fx, baseline) =
-        parent_default_changes_under_a_partition().analysed(ModuleEdits::InPlace);
+    let (ops, fx, baseline) = parent_default_changes_under_a_partition().analysed();
     let none = ModuleDeps::new();
     // The take-back writes the parent's own text, which the parent's
     // recursion writes again whichever runs first (DEC-1954.9).
@@ -2150,7 +2150,7 @@ fn a_partition_created_beside_a_parent_column_add_runs_in_either_order() {
         before_ids: IdsFile::default(),
         after_ids: Plan::ids(&["par", "pt"], &[("par", "id"), ("par", "extra")]),
     };
-    let (ops, fx, baseline) = plan.analysed(ModuleEdits::InPlace);
+    let (ops, fx, baseline) = plan.analysed();
     let none = ModuleDeps::new();
     // The parent's column add recurses into a partition created before it, and
     // a partition created after copies the column (DEC-1954.9).
@@ -2200,7 +2200,7 @@ fn settled(
 #[test]
 fn two_writes_to_one_resource_settle_in_their_base_order_under_either_tie_break() {
     let plan = two_rows_of_one_table();
-    let (ops, fx, baseline) = plan.analysed(ModuleEdits::InPlace);
+    let (ops, fx, baseline) = plan.analysed();
     for hoist in [false, true] {
         for order in [[0, 1], [1, 0]] {
             assert_eq!(
@@ -2222,7 +2222,7 @@ fn every_settled_order_passes_the_replay_and_settles_to_itself() {
         two_dropped_tables(),
         two_rows_of_one_table(),
     ] {
-        let (ops, fx, baseline) = plan.analysed(ModuleEdits::InPlace);
+        let (ops, fx, baseline) = plan.analysed();
         let n = ops.as_slice().len();
         let orders: Vec<Vec<usize>> = if n == 2 {
             vec![vec![0, 1], vec![1, 0]]
@@ -2257,7 +2257,7 @@ fn each_edge_maps_to_one_sealed_reason_by_the_effect_behind_it() {
     use super::schedule::reason;
     use pbps_model::resolver::OrderReason;
     let plan = two_rows_of_one_table();
-    let (ops, fx, baseline) = plan.analysed(ModuleEdits::InPlace);
+    let (ops, fx, baseline) = plan.analysed();
     let g = graph(
         ops.as_slice(),
         &fx,
@@ -2402,7 +2402,7 @@ fn a_row_update_waits_for_a_check_replaced_under_its_name_and_not_for_one_kept()
     let none = ModuleDeps::new();
     let minus = pbps_model::Cell::Value(Value::Int(-1));
     let plan = checked("n > 0", "n < 0", minus.clone());
-    let (ops, fx, baseline) = plan.analysed(ModuleEdits::InPlace);
+    let (ops, fx, baseline) = plan.analysed();
     // Drop, update, add: the row is written while no check stands.
     assert_eq!(
         run(&ops, &fx, &baseline, &[0, 1, 2], &none, Checks::ALL),
@@ -2425,7 +2425,7 @@ fn a_row_update_waits_for_a_check_replaced_under_its_name_and_not_for_one_kept()
     );
     // A check the plan keeps is no obligation of the row's.
     let kept = checked("n > 0", "n > 0", pbps_model::Cell::Value(Value::Int(7)));
-    let (_, fx, _) = kept.analysed(ModuleEdits::InPlace);
+    let (_, fx, _) = kept.analysed();
     assert!(
         !fx[0]
             .requires
@@ -2472,7 +2472,7 @@ fn a_unique_constraint_kept_through_a_rename_or_a_parameter_change_is_not_replac
                 before_ids: ids("n"),
                 after_ids: ids(now),
             };
-            let (_, fx, _) = plan.analysed(ModuleEdits::InPlace);
+            let (_, fx, _) = plan.analysed();
             fx[0].requires.iter().any(|r| {
                 matches!(
                     r,
@@ -2520,7 +2520,7 @@ fn a_row_updated_to_its_default_follows_the_default_it_takes() {
             to: Some("3".into()),
         })),
     );
-    let (ops, fx, baseline) = plan.analysed(ModuleEdits::InPlace);
+    let (ops, fx, baseline) = plan.analysed();
     let none = ModuleDeps::new();
     assert_eq!(run(&ops, &fx, &baseline, &[0, 1], &none, Checks::ALL), []);
     // Negative: the update before the default is set.
@@ -2579,7 +2579,7 @@ fn a_foreign_key_added_follows_the_parent_rows_the_plan_writes() {
         before_ids: ids.clone(),
         after_ids: ids,
     };
-    let (ops, fx, baseline) = plan.analysed(ModuleEdits::InPlace);
+    let (ops, fx, baseline) = plan.analysed();
     let none = ModuleDeps::new();
     assert_eq!(run(&ops, &fx, &baseline, &[0, 1], &none, Checks::ALL), []);
     // Negative: the key before the parent row it would check against.
@@ -2591,7 +2591,7 @@ fn a_foreign_key_added_follows_the_parent_rows_the_plan_writes() {
 /// follow it.
 #[test]
 fn a_key_the_plan_makes_and_ends_is_not_found_after_its_ending() {
-    let (ops, fx, baseline) = attached_partition().analysed(ModuleEdits::InPlace);
+    let (ops, fx, baseline) = attached_partition().analysed();
     let key = fx
         .iter()
         .flat_map(|e| e.creates.iter().chain(&e.removes))
@@ -2669,7 +2669,7 @@ fn a_default_dropped_by_the_old_name_runs_before_the_rename() {
             table_was: None,
         })),
     ];
-    let (ops, fx, baseline) = plan.analysed(ModuleEdits::InPlace);
+    let (ops, fx, baseline) = plan.analysed();
     let none = ModuleDeps::new();
     assert_eq!(run(&ops, &fx, &baseline, &[0, 1], &none, Checks::ALL), []);
     // Negative: renamed first, the drop would spell a name that is gone.
@@ -2718,7 +2718,7 @@ fn a_numbering_put_on_a_column_with_a_default_follows_the_default_s_removal() {
         before_ids: ids.clone(),
         after_ids: ids,
     };
-    let (ops, fx, baseline) = plan.analysed(ModuleEdits::InPlace);
+    let (ops, fx, baseline) = plan.analysed();
     let none = ModuleDeps::new();
     assert_eq!(run(&ops, &fx, &baseline, &[0, 1], &none, Checks::ALL), []);
     // Negative: the identity put on while the default stands.
@@ -2783,7 +2783,7 @@ fn a_replica_identity_switched_to_an_index_over_a_new_not_null_column_verifies_c
         before_ids: Plan::ids(&["t"], &[("t", "id")]),
         after_ids: Plan::ids(&["t"], &[("t", "id"), ("t", "a")]),
     };
-    let (ops, fx, baseline) = plan.analysed(ModuleEdits::InPlace);
+    let (ops, fx, baseline) = plan.analysed();
     let none = ModuleDeps::new();
     assert_eq!(
         run(&ops, &fx, &baseline, &[0, 1, 2], &none, Checks::ALL),
@@ -2873,7 +2873,7 @@ fn default_taken_off(then_rename: bool) -> Plan {
 fn a_base_spelled_reader_precedes_the_rename_of_what_it_names_and_not_a_retype() {
     let none = ModuleDeps::new();
     let rewrite_edges = |plan: &Plan| -> Vec<(usize, usize)> {
-        let (ops, fx, baseline) = plan.analysed(ModuleEdits::InPlace);
+        let (ops, fx, baseline) = plan.analysed();
         graph(ops.as_slice(), &fx, &baseline, &none, Checks::ALL)
             .edges
             .iter()
@@ -2884,7 +2884,7 @@ fn a_base_spelled_reader_precedes_the_rename_of_what_it_names_and_not_a_retype()
     let renamed = default_taken_off(true);
     assert_eq!(rewrite_edges(&renamed), [(0, 1)]);
     // The order that runs the rename first is refused by that edge.
-    let (ops, fx, baseline) = renamed.analysed(ModuleEdits::InPlace);
+    let (ops, fx, baseline) = renamed.analysed();
     let violations = run(&ops, &fx, &baseline, &[1, 0], &none, Checks::ALL);
     assert!(
         violations.iter().any(|v| matches!(
@@ -2897,7 +2897,7 @@ fn a_base_spelled_reader_precedes_the_rename_of_what_it_names_and_not_a_retype()
     // way, so the removal is ordered by the default alone.
     let retyped = default_taken_off(false);
     assert_eq!(rewrite_edges(&retyped), []);
-    let (ops, fx, baseline) = retyped.analysed(ModuleEdits::InPlace);
+    let (ops, fx, baseline) = retyped.analysed();
     assert_eq!(run(&ops, &fx, &baseline, &[0, 1], &none, Checks::ALL), []);
 }
 
@@ -2951,7 +2951,7 @@ fn default_taken_off_after_the_rename() -> Plan {
 fn a_final_spelled_reader_of_the_base_follows_the_rename_it_names_the_column_by() {
     let none = ModuleDeps::new();
     let plan = default_taken_off_after_the_rename();
-    let (ops, fx, baseline) = plan.analysed(ModuleEdits::InPlace);
+    let (ops, fx, baseline) = plan.analysed();
     let rewrites: Vec<(usize, usize)> = graph(ops.as_slice(), &fx, &baseline, &none, Checks::ALL)
         .edges
         .iter()
@@ -3036,7 +3036,7 @@ fn a_retype_of_a_renamed_column_still_waits_for_the_foreign_key_into_it() {
         before_ids,
         after_ids,
     };
-    let (ops, fx, _) = plan.analysed(ModuleEdits::InPlace);
+    let (ops, fx, _) = plan.analysed();
     let waits = |x: &Effects| {
         x.requires
             .iter()
@@ -3109,7 +3109,7 @@ fn update_beside_a_rename(guard: bool) -> Plan {
 fn a_row_update_waits_for_the_rename_of_a_column_its_guards_read() {
     let none = ModuleDeps::new();
     let guarded = update_beside_a_rename(true);
-    let (ops, fx, baseline) = guarded.analysed(ModuleEdits::InPlace);
+    let (ops, fx, baseline) = guarded.analysed();
     assert_eq!(run(&ops, &fx, &baseline, &[0, 1], &none, Checks::ALL), []);
     let early = run(&ops, &fx, &baseline, &[1, 0], &none, Checks::ALL);
     assert!(
@@ -3122,7 +3122,7 @@ fn a_row_update_waits_for_the_rename_of_a_column_its_guards_read() {
     // Negative: an update that holds that column to nothing is free of the
     // rename.
     let free = update_beside_a_rename(false);
-    let (ops, fx, baseline) = free.analysed(ModuleEdits::InPlace);
+    let (ops, fx, baseline) = free.analysed();
     assert_eq!(run(&ops, &fx, &baseline, &[1, 0], &none, Checks::ALL), []);
 }
 
@@ -3171,7 +3171,7 @@ fn insert_beside_a_new_column(held: bool) -> Plan {
 fn a_row_insert_waits_for_a_new_column_its_postcondition_reads() {
     let none = ModuleDeps::new();
     let held = insert_beside_a_new_column(true);
-    let (ops, fx, baseline) = held.analysed(ModuleEdits::InPlace);
+    let (ops, fx, baseline) = held.analysed();
     assert_eq!(run(&ops, &fx, &baseline, &[0, 1], &none, Checks::ALL), []);
     let early = run(&ops, &fx, &baseline, &[1, 0], &none, Checks::ALL);
     assert!(
@@ -3184,7 +3184,7 @@ fn a_row_insert_waits_for_a_new_column_its_postcondition_reads() {
     // Negative: an insert whose statement never names the column is free of
     // it.
     let free = insert_beside_a_new_column(false);
-    let (ops, fx, baseline) = free.analysed(ModuleEdits::InPlace);
+    let (ops, fx, baseline) = free.analysed();
     assert_eq!(run(&ops, &fx, &baseline, &[1, 0], &none, Checks::ALL), []);
 }
 
@@ -3231,7 +3231,7 @@ fn two_added_columns(apart: bool) -> Plan {
 fn two_columns_added_to_one_table_keep_the_plans_order() {
     let none = ModuleDeps::new();
     let together = two_added_columns(false);
-    let (ops, fx, baseline) = together.analysed(ModuleEdits::InPlace);
+    let (ops, fx, baseline) = together.analysed();
     assert_eq!(run(&ops, &fx, &baseline, &[0, 1], &none, Checks::ALL), []);
     let swapped = run(&ops, &fx, &baseline, &[1, 0], &none, Checks::ALL);
     assert!(
@@ -3246,7 +3246,7 @@ fn two_columns_added_to_one_table_keep_the_plans_order() {
     );
     // Negative: one column on each of two tables.
     let apart = two_added_columns(true);
-    let (ops, fx, baseline) = apart.analysed(ModuleEdits::InPlace);
+    let (ops, fx, baseline) = apart.analysed();
     assert_eq!(run(&ops, &fx, &baseline, &[1, 0], &none, Checks::ALL), []);
 }
 
@@ -3370,7 +3370,7 @@ fn offline_finish_repairs_the_backward_row_effect_leg() {
 fn a_row_insert_waits_for_the_drop_of_a_not_null_column_it_leaves_out() {
     let none = ModuleDeps::new();
     let required = insert_beside_a_dropped_column(true);
-    let (ops, fx, baseline) = required.analysed(ModuleEdits::InPlace);
+    let (ops, fx, baseline) = required.analysed();
     assert_eq!(run(&ops, &fx, &baseline, &[0, 1], &none, Checks::ALL), []);
     let early = run(&ops, &fx, &baseline, &[1, 0], &none, Checks::ALL);
     assert!(
@@ -3385,7 +3385,7 @@ fn a_row_insert_waits_for_the_drop_of_a_not_null_column_it_leaves_out() {
     );
     // Negative: a nullable column lets the row in while it stands.
     let free = insert_beside_a_dropped_column(false);
-    let (ops, fx, baseline) = free.analysed(ModuleEdits::InPlace);
+    let (ops, fx, baseline) = free.analysed();
     assert_eq!(run(&ops, &fx, &baseline, &[1, 0], &none, Checks::ALL), []);
     // Negative: a NOT NULL column the plan keeps and gives an identity is
     // filled by the engine once the identity is on, so the insert does not
@@ -3398,7 +3398,7 @@ fn a_row_insert_waits_for_the_drop_of_a_not_null_column_it_leaves_out() {
     a.value_source = pbps_model::ValueSource::Identity(pbps_model::Identity::new(1, 1));
     numbered.after.tables.insert(t("t"), kept);
     numbered.after_ids = numbered.before_ids.clone();
-    let (_, fx, _) = numbered.analysed(ModuleEdits::InPlace);
+    let (_, fx, _) = numbered.analysed();
     assert!(
         !fx[0]
             .requires
@@ -3426,7 +3426,7 @@ fn a_row_insert_waits_for_the_drop_of_a_not_null_column_it_leaves_out() {
     for side in [&mut triggered.before, &mut triggered.after] {
         side.modules.insert(trigger.0.clone(), trigger.1.clone());
     }
-    let (ops, fx, baseline) = triggered.analysed(ModuleEdits::InPlace);
+    let (ops, fx, baseline) = triggered.analysed();
     assert_eq!(run(&ops, &fx, &baseline, &[1, 0], &none, Checks::ALL), []);
     // So does one whose text or description the plan changes: it is changed
     // in one step and stands throughout (#2175 review).
@@ -3439,13 +3439,13 @@ fn a_row_insert_waits_for_the_drop_of_a_not_null_column_it_leaves_out() {
     new_text.definition = "BEFORE INSERT  ON t FOR EACH ROW EXECUTE FUNCTION g()".into();
     new_text.description = Some("fills a".into());
     rewritten.after.modules.insert(trigger.0.clone(), new_text);
-    let (ops, fx, baseline) = rewritten.analysed(ModuleEdits::InPlace);
+    let (ops, fx, baseline) = rewritten.analysed();
     assert_eq!(run(&ops, &fx, &baseline, &[1, 0], &none, Checks::ALL), []);
     // But a trigger the plan drops may be gone when the row is written, so
     // the insert still waits (#2175 review).
     let mut dropped = insert_beside_a_dropped_column(true);
     dropped.before.modules.insert(trigger.0, trigger.1);
-    let (ops, fx, baseline) = dropped.analysed(ModuleEdits::InPlace);
+    let (ops, fx, baseline) = dropped.analysed();
     assert_ne!(run(&ops, &fx, &baseline, &[1, 0], &none, Checks::ALL), []);
 }
 
@@ -3550,7 +3550,7 @@ fn a_child_row_waits_for_the_parent_rows_whatever_its_reference_names() {
             &[("id", 1), ("pcode", 8)],
         ),
     ] {
-        let (ops, fx, baseline) = plan.analysed(ModuleEdits::InPlace);
+        let (ops, fx, baseline) = plan.analysed();
         // The child first, as the differ's row order may leave it.
         let early = run(&ops, &fx, &baseline, &[0, 1], &none, Checks::ALL);
         assert!(
@@ -3715,7 +3715,7 @@ fn a_child_row_sharing_its_parents_primary_key_waits_for_the_parent_row() {
         reference(&["id"], &["id"]),
         vec![plain_row("c", 1, &[]), plain_row("p", 1, &[])],
     );
-    let (ops, fx, baseline) = plan.analysed(ModuleEdits::InPlace);
+    let (ops, fx, baseline) = plan.analysed();
     assert!(
         run(&ops, &fx, &baseline, &[0, 1], &none, Checks::ALL)
             .iter()
@@ -3756,7 +3756,7 @@ fn a_child_update_of_one_component_of_a_composite_reference_waits_for_the_new_tu
         reference(&["pa", "pb"], &["a", "b"]),
         vec![update, plain_row("p", 1, &[("a", 3), ("b", 2)])],
     );
-    let (ops, fx, baseline) = plan.analysed(ModuleEdits::InPlace);
+    let (ops, fx, baseline) = plan.analysed();
     assert!(
         run(&ops, &fx, &baseline, &[0, 1], &none, Checks::ALL)
             .iter()
@@ -3797,7 +3797,7 @@ fn a_parent_row_deleted_with_the_child_that_names_its_unique_value_goes_last() {
             delete("c", 1, &[("pcode", 9)]),
         ],
     );
-    let (ops, fx, baseline) = plan.analysed(ModuleEdits::InPlace);
+    let (ops, fx, baseline) = plan.analysed();
     assert!(
         run(&ops, &fx, &baseline, &[0, 1], &none, Checks::ALL)
             .iter()
@@ -3877,7 +3877,7 @@ fn rows_swapping_the_values_of_a_rebuilt_unique_index_draw_no_cycle() {
         before_ids: ids.clone(),
         after_ids: ids,
     };
-    let (ops, fx, baseline) = plan.analysed(ModuleEdits::InPlace);
+    let (ops, fx, baseline) = plan.analysed();
     let g = graph(
         ops.as_slice(),
         &fx,
@@ -3934,7 +3934,7 @@ fn a_foreign_key_into_a_renamed_table_still_orders_the_rows() {
         row("c", 1, &[("pid", 1)]),
         row("q", 1, &[]),
     ];
-    let (ops, fx, baseline) = plan.analysed(ModuleEdits::InPlace);
+    let (ops, fx, baseline) = plan.analysed();
     let early = run(&ops, &fx, &baseline, &[0, 1, 2], &none, Checks::ALL);
     assert!(
         early.iter().any(|v| matches!(v, Violation::Edge { .. })),
@@ -3977,7 +3977,7 @@ fn a_child_row_taking_a_literal_default_for_its_reference_waits_for_the_parent()
             .unwrap()
             .value_source = pbps_model::ValueSource::Default("1".into());
     }
-    let (ops, fx, baseline) = plan.analysed(ModuleEdits::InPlace);
+    let (ops, fx, baseline) = plan.analysed();
     assert!(
         run(&ops, &fx, &baseline, &[0, 1], &none, Checks::ALL)
             .iter()
@@ -4022,7 +4022,7 @@ fn a_parent_row_deleted_under_a_renamed_unique_column_still_goes_after_its_child
         .unwrap()
         .references_columns = vec!["slug".into()];
     plan.after_ids.columns.insert(moved, t("p").column("slug"));
-    let (ops, fx, baseline) = plan.analysed(ModuleEdits::InPlace);
+    let (ops, fx, baseline) = plan.analysed();
     assert!(
         run(&ops, &fx, &baseline, &[0, 1, 2], &none, Checks::ALL)
             .iter()
@@ -4100,7 +4100,7 @@ fn rows_swapping_the_values_of_a_key_over_a_retyped_column_draw_no_cycle() {
         before_ids: ids.clone(),
         after_ids: ids,
     };
-    let (ops, fx, baseline) = plan.analysed(ModuleEdits::InPlace);
+    let (ops, fx, baseline) = plan.analysed();
     let g = graph(
         ops.as_slice(),
         &fx,
@@ -4151,7 +4151,7 @@ fn a_child_row_waits_for_a_parent_update_to_a_literal_default() {
             .unwrap()
             .value_source = pbps_model::ValueSource::Default("5".into());
     }
-    let (ops, fx, baseline) = plan.analysed(ModuleEdits::InPlace);
+    let (ops, fx, baseline) = plan.analysed();
     assert!(
         run(&ops, &fx, &baseline, &[0, 1], &none, Checks::ALL)
             .iter()
@@ -4185,7 +4185,7 @@ fn a_parent_row_deleted_holding_a_default_goes_after_its_child() {
         reference(&["pcode"], &["code"]),
         vec![parent, delete("c", 1, &[("pcode", 5)])],
     );
-    let (ops, fx, baseline) = plan.analysed(ModuleEdits::InPlace);
+    let (ops, fx, baseline) = plan.analysed();
     assert!(
         run(&ops, &fx, &baseline, &[0, 1], &none, Checks::ALL)
             .iter()
@@ -4227,7 +4227,7 @@ fn a_child_row_taking_a_computed_default_for_its_reference_waits_for_the_parent(
             .unwrap()
             .value_source = pbps_model::ValueSource::Default("app.next_parent()".into());
     }
-    let (ops, fx, baseline) = plan.analysed(ModuleEdits::InPlace);
+    let (ops, fx, baseline) = plan.analysed();
     assert!(
         run(&ops, &fx, &baseline, &[0, 1], &none, Checks::ALL)
             .iter()
@@ -4260,7 +4260,7 @@ fn a_table_no_foreign_key_joins_to_the_others_gets_no_row_edge() {
         ids.columns
             .insert(uid(UidKind::Column, "u.id"), t("u").column("id"));
     }
-    let (ops, fx, baseline) = plan.analysed(ModuleEdits::InPlace);
+    let (ops, fx, baseline) = plan.analysed();
     let g = graph(
         ops.as_slice(),
         &fx,
@@ -4305,7 +4305,7 @@ fn the_rows_of_two_tables_referencing_each_other_keep_the_order_given() {
             },
         );
     }
-    let (ops, fx, baseline) = plan.analysed(ModuleEdits::InPlace);
+    let (ops, fx, baseline) = plan.analysed();
     let g = graph(
         ops.as_slice(),
         &fx,
@@ -4323,7 +4323,7 @@ fn the_rows_of_two_tables_referencing_each_other_keep_the_order_given() {
         reference(&["pid"], &["id"]),
         vec![plain_row("p", 1, &[]), plain_row("c", 1, &[("pid", 1)])],
     );
-    let (ops, fx, baseline) = chain.analysed(ModuleEdits::InPlace);
+    let (ops, fx, baseline) = chain.analysed();
     assert!(
         run(&ops, &fx, &baseline, &[1, 0], &none, Checks::ALL)
             .iter()
@@ -4361,7 +4361,7 @@ fn a_child_update_releasing_its_reference_goes_before_the_parent_row_is_deleted(
         reference(&["pid"], &["id"]),
         vec![update, delete("p", 1, &[])],
     );
-    let (ops, fx, baseline) = plan.analysed(ModuleEdits::InPlace);
+    let (ops, fx, baseline) = plan.analysed();
     assert!(
         run(&ops, &fx, &baseline, &[1, 0], &none, Checks::ALL)
             .iter()
@@ -4395,7 +4395,7 @@ fn a_parent_row_is_deleted_after_the_incoming_foreign_key_the_plan_drops() {
         .unwrap()
         .foreign_keys
         .clear();
-    let (ops, fx, baseline) = dropped.analysed(ModuleEdits::InPlace);
+    let (ops, fx, baseline) = dropped.analysed();
     assert_eq!(run(&ops, &fx, &baseline, &[0, 1], &none, Checks::ALL), []);
     assert!(
         run(&ops, &fx, &baseline, &[1, 0], &none, Checks::ALL)
@@ -4410,7 +4410,7 @@ fn a_parent_row_is_deleted_after_the_incoming_foreign_key_the_plan_drops() {
         reference(&["pid"], &["id"]),
         vec![delete("p", 1, &[])],
     );
-    let (ops, fx, baseline) = stands.analysed(ModuleEdits::InPlace);
+    let (ops, fx, baseline) = stands.analysed();
     let g = graph(
         ops.as_slice(),
         &fx,
@@ -4464,7 +4464,7 @@ fn the_rows_of_tables_in_a_cycle_of_foreign_keys_keep_their_relative_order() {
             },
         );
     }
-    let (ops, fx, baseline) = plan.analysed(ModuleEdits::InPlace);
+    let (ops, fx, baseline) = plan.analysed();
     let g = graph(
         ops.as_slice(),
         &fx,
@@ -4501,7 +4501,7 @@ fn a_row_update_waits_for_the_teardown_of_a_check_that_is_put_back_unchanged() {
                 expression: "n > 0".into(),
             },
         })));
-    let (ops, fx, baseline) = plan.analysed(ModuleEdits::InPlace);
+    let (ops, fx, baseline) = plan.analysed();
     // The update first meets the old check.
     let early = run(&ops, &fx, &baseline, &[0, 1, 2], &none, Checks::ALL);
     assert!(
@@ -4515,7 +4515,7 @@ fn a_row_update_waits_for_the_teardown_of_a_check_that_is_put_back_unchanged() {
     );
     // Negative: a plan that takes nothing away puts no obligation on a row.
     let kept = checked("n > 0", "n > 0", pbps_model::Cell::Value(Value::Int(7)));
-    let (ops, fx, baseline) = kept.analysed(ModuleEdits::InPlace);
+    let (ops, fx, baseline) = kept.analysed();
     assert_eq!(run(&ops, &fx, &baseline, &[0], &none, Checks::ALL), []);
     let _ = (&ops, &fx);
 }
@@ -4544,7 +4544,7 @@ fn a_parent_row_is_deleted_after_a_foreign_key_the_plan_rebuilds() {
             })),
         ],
     );
-    let ops = Operations::of_plan(&plan.logical, ModuleEdits::InPlace);
+    let ops = Operations::of_plan(&plan.logical);
     let names = PlanNames::of(&plan.logical, &plan.after_ids).unwrap();
     let owners = PlanOwners::new(names, &plan.before_ids, &plan.after_ids);
     let (before, after) = (
@@ -4612,7 +4612,7 @@ fn a_row_delete_waits_for_the_rename_of_its_key_column() {
         before_ids: named("a"),
         after_ids: named("k"),
     };
-    let (ops, fx, baseline) = plan.analysed(ModuleEdits::InPlace);
+    let (ops, fx, baseline) = plan.analysed();
     assert_eq!(run(&ops, &fx, &baseline, &[0, 1], &none, Checks::ALL), []);
     assert!(
         run(&ops, &fx, &baseline, &[1, 0], &none, Checks::ALL)
@@ -4690,7 +4690,7 @@ fn a_partitions_default_follows_its_parents_default_through_a_column_rename() {
         before_ids: named("a"),
         after_ids: named("b"),
     };
-    let (ops, fx, baseline) = plan.analysed(ModuleEdits::InPlace);
+    let (ops, fx, baseline) = plan.analysed();
     let none = ModuleDeps::new();
     assert_eq!(
         run(&ops, &fx, &baseline, &[0, 1, 2], &none, Checks::ALL),
@@ -4712,7 +4712,7 @@ fn a_partitions_default_follows_its_parents_default_through_a_column_rename() {
 
 /// The two-step `plan` is accepted as given and refused backwards.
 fn refused_backwards(plan: &Plan) {
-    let (ops, fx, baseline) = plan.analysed(ModuleEdits::InPlace);
+    let (ops, fx, baseline) = plan.analysed();
     let none = ModuleDeps::new();
     assert_eq!(
         run(&ops, &fx, &baseline, &[0, 1], &none, Checks::ALL),
@@ -5053,7 +5053,7 @@ fn rebuilt_default_gap() -> Plan {
 
 #[test]
 fn a_release_gap_has_effect_edges_and_independent_absence_replay() {
-    let (ops, fx, baseline) = rebuilt_default_gap().analysed(ModuleEdits::InPlace);
+    let (ops, fx, baseline) = rebuilt_default_gap().analysed();
     let declared = ModuleDeps::new();
     for checks in [
         Checks::ALL,
@@ -5104,7 +5104,7 @@ fn a_release_gap_requires_separate_halves_and_otherwise_keeps_the_order() {
         vec![retype, restore],
     ] {
         plan.logical = logical;
-        let (ops, mut fx, baseline) = plan.analysed(ModuleEdits::InPlace);
+        let (ops, mut fx, baseline) = plan.analysed();
         // Isolate the conditional requirement: default creates/removes have
         // their own ordinary rules; neither half alone activates this one.
         let with = graph(
@@ -5255,6 +5255,7 @@ fn a_routine_s_public_execution_follows_its_edit_in_place() {
             p(Change::Module(ModuleChange::AlterModule {
                 id,
                 module: Box::new(module("SELECT a + 1")),
+                edit: pbps_model::ModuleEdit::Replace,
             })),
             p(Change::Permission(GrantChange::PublicExecution {
                 routine,
@@ -5348,10 +5349,11 @@ fn a_before_rewrite_requirement_orders_every_other_rewrite_without_requiring_pre
                     description: None,
                     options: Default::default(),
                 }),
+                edit: pbps_model::ModuleEdit::Replace,
             }))
         })
         .collect();
-    let ops = Operations::of_plan(&logical, ModuleEdits::InPlace);
+    let ops = Operations::of_plan(&logical);
     let mut fx = vec![Effects::default(); 3];
     for at in [0, 2] {
         fx[at]

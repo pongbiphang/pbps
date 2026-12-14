@@ -207,6 +207,7 @@ impl Mssql {
                 pbps_model::Change::Module(pbps_model::ModuleChange::AlterModule {
                     id,
                     module,
+                    ..
                 }) if module.kind == pbps_model::ModuleKind::Function => {
                     targets.functions.push(id.object_name());
                 }
@@ -462,6 +463,7 @@ mod tests {
         Change::Module(ModuleChange::AlterModule {
             id: ModuleId::Named(table("f")),
             module: function(),
+            edit: pbps_model::ModuleEdit::Replace,
         })
     }
 

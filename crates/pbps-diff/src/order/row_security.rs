@@ -82,8 +82,8 @@ pub fn release_schedule(
     deps: &ModuleDeps,
     dialect: &(impl Dialect + ?Sized),
 ) -> Result<Schedule, String> {
-    use pbps_model::operation::{ModuleEdits, Operations, PlanOwners, Snapshot};
-    let operations = Operations::of_plan(&plan.changes, ModuleEdits::Rebuilt);
+    use pbps_model::operation::{Operations, PlanOwners, Snapshot};
+    let operations = Operations::of_plan(&plan.changes);
     let names = pbps_model::plan_names::PlanNames::of(&plan.changes, after.ids)
         .map_err(|why| why.to_string())?;
     let owners = PlanOwners::new(names, before.ids, after.ids);

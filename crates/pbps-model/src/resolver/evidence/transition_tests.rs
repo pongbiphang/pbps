@@ -228,7 +228,11 @@ fn changed_definitions_need_transitions_even_when_bindings_are_identical() {
     };
     let changes = ChangeSet {
         changes: vec![PlannedChange::new(Change::Module(
-            ModuleChange::AlterModule { id, module },
+            ModuleChange::AlterModule {
+                id,
+                module,
+                edit: crate::ModuleEdit::Replace,
+            },
         ))],
     };
     evidence.before = super::tests::observed(&evidence, &super::tests::compiled());
@@ -1696,7 +1700,11 @@ fn module_mutations_require_complete_owned_inventories() {
     };
     let owner = Surface::Module(id.clone());
     mutation_inventory(
-        Change::Module(ModuleChange::AlterModule { id, module }),
+        Change::Module(ModuleChange::AlterModule {
+            id,
+            module,
+            edit: crate::ModuleEdit::Replace,
+        }),
         owner.clone(),
         owner,
     );

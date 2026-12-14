@@ -6,6 +6,7 @@ use super::*;
 use pbps_model::ColumnChange;
 use pbps_model::IndexChange;
 use pbps_model::ModuleChange;
+use pbps_model::ModuleEdit;
 use pbps_model::PartitionChange;
 use pbps_model::PolicyChange;
 use pbps_model::TableChange;
@@ -16,8 +17,7 @@ use pbps_model::object_ref::{BoundRoot, Registry};
 use pbps_model::operation::effects;
 use pbps_model::operation::symbolic::Attribute;
 use pbps_model::operation::{
-    ColumnKey, ModuleEdits, ObjectKey, Operations, Origin, Owners, PartKey, PlanOwners, Snapshot,
-    Spelling,
+    ColumnKey, ObjectKey, Operations, Origin, Owners, PartKey, PlanOwners, Snapshot, Spelling,
 };
 use pbps_model::plan_names::{At, PlanNames};
 use pbps_model::{IdsFile, Schema, Table, Uid};
@@ -50,7 +50,6 @@ pub(crate) struct Creation {
 pub struct Contract {
     pub(crate) inline: BTreeMap<Uid, String>,
     logical: pbps_model::ChangeSet,
-    modules: ModuleEdits,
     before: Arc<Side>,
     after: Arc<Side>,
     base: Vec<Annotation<BoundRoot>>,
@@ -159,7 +158,6 @@ impl Contract {
         after: Snapshot<'_>,
         base: &ObjectDeps,
         goal: &ObjectDeps,
-        modules: ModuleEdits,
     ) -> Result<Self, String> {
         let owners = PlanOwners::new(
             PlanNames::of(&plan.changes, after.ids).map_err(|e| e.to_string())?,
@@ -327,7 +325,6 @@ impl Contract {
             inline: BTreeMap::new(),
             creation,
             logical: plan.changes().clone(),
-            modules,
             before: Arc::new(Side::of(before, &owners, Spelling::Base)?),
             after: Arc::new(Side::of(after, &owners, Spelling::Final)?),
             base: base_edges,
@@ -438,7 +435,6 @@ impl Contract {
                         .iter()
                         .cloned()
                         .zip(plan.changes.iter().cloned()),
-                    self.modules,
                 )
             },
             |operations| operations.with_steps(&plan.changes),
@@ -842,7 +838,7 @@ impl Contract {
                 Root::Column(table.column(name))
             }
             Change::Module(ModuleChange::CreateModule { id, module })
-            | Change::Module(ModuleChange::AlterModule { id, module }) => {
+            | Change::Module(ModuleChange::AlterModule { id, module, .. }) => {
                 schema.modules.insert(id.clone(), (**module).clone());
                 Root::Module(id.clone())
             }
@@ -880,10 +876,7 @@ impl Contract {
                 self.record(index, bound, at, Transition::Produces);
             }
         }
-        if matches!(
-            op.change(),
-            Change::Module(ModuleChange::AlterModule { .. })
-        ) {
+        if let Change::Module(ModuleChange::AlterModule { edit, .. }) = op.change() {
             let reference = ObjectRef {
                 root,
                 part: Selector::Whole,
@@ -892,9 +885,9 @@ impl Contract {
                 .bind(&reference, owners, op.origin().spelling())
                 .map_err(|e| e.to_string())?;
             self.record(index, bound.clone(), at, Transition::Ends);
-            // Both policies replace the declaration, but only InPlace keeps
-            // the provider available to existing consumers (ADR-0009 §3).
-            if op.module_edits() == ModuleEdits::InPlace {
+            // Both kinds of edit replace the declaration, but only `Replace`
+            // keeps the provider available to existing consumers (ADR-0009 §3).
+            if *edit == ModuleEdit::Replace {
                 index.continuous.insert((bound, at));
             }
         }

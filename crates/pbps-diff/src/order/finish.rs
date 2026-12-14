@@ -3,8 +3,8 @@
 use crate::Side;
 use pbps_dialect::{Dialect, slots::CatalogFacts};
 use pbps_model::operation::{
-    BindingReadError, MembershipCatalog, ModuleEdits, OpeningBindings, OperationId, Operations,
-    OwnerError, PlanOwners, Snapshot,
+    BindingReadError, MembershipCatalog, OpeningBindings, OperationId, Operations, OwnerError,
+    PlanOwners, Snapshot,
 };
 use pbps_model::plan_names::{PlanNames, PlanNamesError};
 use pbps_model::resolver::{OrderReason, OrderingProof};
@@ -449,15 +449,10 @@ pub(super) fn check<S>(
         inputs.before.ids,
         inputs.after.ids,
     );
-    let modes = if dialect.rebuilds_modules() {
-        ModuleEdits::Rebuilt
-    } else {
-        ModuleEdits::InPlace
-    };
     let operations = if plan.boundaries.is_empty() {
         // The physical history is indexed by position. Write/write edges also
         // follow this view when no logical boundary contract owns their order.
-        Operations::of_plan(&plan.changes, modes)
+        Operations::of_plan(&plan.changes)
     } else {
         plan.identities
             .as_ref()
@@ -768,7 +763,7 @@ pub(super) mod tests {
             before: [("app.retained".parse().unwrap(), Default::default())].into(),
             ..Default::default()
         };
-        let operations = Operations::of_plan(&changes().changes, ModuleEdits::InPlace);
+        let operations = Operations::of_plan(&changes().changes);
         let mut schedule = Schedule::new(2);
         schedule.edge(0, 1, Source::Execution, OrderReason::Structural);
         let mut intermediate = super::super::plan::state(
@@ -1206,7 +1201,7 @@ pub(super) mod tests {
             declares_a_constraint, clones_to_partitions, implicit_relation_fallbacks,
             bare_name_rank, rebound_modules, schema_bound_teardown, stale_names,
             ungates_a_restated_trigger, manages_roles, changes_numbering,
-            refuses_dropping_last_column, rebuilds_modules, alters_modules_in_place,
+            refuses_dropping_last_column, module_edit, alters_modules_in_place,
             rebuilds_tables, needs_table_rebuild, rebuild_performs, rebuild_heads, table_rebuild_refusals,
             has_extensions, manages_row_security, puts_checks_back_unvalidated,
             has_cross_database_dependencies, names_relations_in_literals, filter_binds_expression,
@@ -1335,7 +1330,7 @@ pub(super) mod tests {
             declares_a_constraint, clones_to_partitions, implicit_relation_fallbacks,
             bare_name_rank, rebound_modules, schema_bound_teardown, stale_names,
             ungates_a_restated_trigger, manages_roles, changes_numbering,
-            refuses_dropping_last_column, rebuilds_modules, alters_modules_in_place,
+            refuses_dropping_last_column, module_edit, alters_modules_in_place,
             rebuilds_tables, needs_table_rebuild, rebuild_performs, rebuild_heads, table_rebuild_refusals,
             has_extensions, manages_row_security, puts_checks_back_unvalidated,
             has_cross_database_dependencies, names_relations_in_literals, filter_binds_expression,
@@ -1534,7 +1529,7 @@ pub(super) mod tests {
             declares_a_constraint, clones_to_partitions, implicit_relation_fallbacks,
             bare_name_rank, rebound_modules, schema_bound_teardown, stale_names,
             ungates_a_restated_trigger, manages_roles, changes_numbering,
-            refuses_dropping_last_column, rebuilds_modules, alters_modules_in_place,
+            refuses_dropping_last_column, module_edit, alters_modules_in_place,
             rebuilds_tables, needs_table_rebuild, rebuild_performs, rebuild_heads, table_rebuild_refusals,
             has_extensions, manages_row_security, puts_checks_back_unvalidated,
             has_cross_database_dependencies, names_relations_in_literals, filter_binds_expression,
@@ -1574,10 +1569,7 @@ pub(super) mod tests {
                 },
             ))],
         });
-        plan.pending_boundaries(
-            [crate::order::boundaries::Boundary { parent, child }],
-            ModuleEdits::InPlace,
-        );
+        plan.pending_boundaries([crate::order::boundaries::Boundary { parent, child }]);
         let side = Side {
             schema: &schema,
             ids: &ids,

@@ -73,7 +73,6 @@ async fn module_to_object_annotations_drive_installs_and_removals() {
             },
             &ObjectDeps::default(),
             &annotations,
-            pbps_model::operation::ModuleEdits::InPlace,
         )
         .unwrap();
     let mut schedule = Schedule::new(2);
@@ -123,7 +122,6 @@ async fn module_to_object_annotations_drive_installs_and_removals() {
             },
             &annotations,
             &ObjectDeps::default(),
-            pbps_model::operation::ModuleEdits::InPlace,
         )
         .unwrap();
     let removed = Schedule::new(2).settle(plan).unwrap();
@@ -189,6 +187,7 @@ async fn in_place_provider_keeps_availability_and_releases_old_dependencies() {
             PlannedChange::new(Change::Module(ModuleChange::AlterModule {
                 id: "app.provider".parse().unwrap(),
                 module: Box::new(module("SELECT 2 AS x")),
+                edit: pbps_model::ModuleEdit::Replace,
             })),
             PlannedChange::new(Change::Module(ModuleChange::DropModule {
                 id: "app.consumer".parse().unwrap(),
@@ -208,7 +207,6 @@ async fn in_place_provider_keeps_availability_and_releases_old_dependencies() {
             },
             &base,
             &ObjectDeps::default(),
-            pbps_model::operation::ModuleEdits::InPlace,
         )
         .unwrap();
     let edges = annotated.annotation_edges().unwrap();
@@ -269,6 +267,7 @@ async fn in_place_provider_keeps_availability_and_releases_old_dependencies() {
             PlannedChange::new(Change::Module(ModuleChange::AlterModule {
                 id: "app.consumer".parse().unwrap(),
                 module: Box::new(module("SELECT 3 AS x")),
+                edit: pbps_model::ModuleEdit::Replace,
             })),
         ],
     })
@@ -283,7 +282,6 @@ async fn in_place_provider_keeps_availability_and_releases_old_dependencies() {
         },
         &base,
         &ObjectDeps::default(),
-        pbps_model::operation::ModuleEdits::InPlace,
     )
     .unwrap();
     assert!(

@@ -741,6 +741,7 @@ fn every_change_kind_has_its_complete_shape_and_row_write_classification_pinned(
         Change::Module(ModuleChange::AlterModule {
             id: function.clone(),
             module: module.clone(),
+            edit: pbps_model::ModuleEdit::Replace,
         }),
         vec![],
         vec![],
@@ -767,6 +768,7 @@ fn every_change_kind_has_its_complete_shape_and_row_write_classification_pinned(
         Change::Module(ModuleChange::AlterModule {
             id: trigger,
             module: trigger_module,
+            edit: pbps_model::ModuleEdit::Replace,
         }),
         vec![&table],
         vec![],

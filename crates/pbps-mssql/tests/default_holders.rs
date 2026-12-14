@@ -13,9 +13,7 @@ use pbps_diff::{
 use pbps_model::ColumnChange;
 use pbps_model::ModuleChange;
 use pbps_model::RowChange;
-use pbps_model::operation::{
-    ModuleEdits, ObjectKey, Operations, PlanOwners, Requirement, Snapshot,
-};
+use pbps_model::operation::{ObjectKey, Operations, PlanOwners, Requirement, Snapshot};
 use pbps_model::plan_names::PlanNames;
 use pbps_model::resolver::{OrderEdge, OrderReason};
 use pbps_model::{
@@ -153,7 +151,7 @@ fn sql_server_default_holders_have_catalog_proof_and_a_retype_release_gap() {
         done.changes.proof().validate(plan).unwrap();
         let names = PlanNames::of(&plan.changes, &ids).unwrap();
         let owners = PlanOwners::new(names, &ids, &ids);
-        let ops = Operations::of_plan(&plan.changes, ModuleEdits::InPlace);
+        let ops = Operations::of_plan(&plan.changes);
         let base = Snapshot {
             schema: &before,
             ids: &ids,
@@ -185,7 +183,7 @@ fn sql_server_default_holders_have_catalog_proof_and_a_retype_release_gap() {
             reversed.changes.swap(release, retype);
             let names = PlanNames::of(&reversed.changes, &ids).unwrap();
             let owners = PlanOwners::new(names, &ids, &ids);
-            let ops = Operations::of_plan(&reversed.changes, ModuleEdits::InPlace);
+            let ops = Operations::of_plan(&reversed.changes);
             let a = order::analyse(&ops, &owners, base, end, &Mssql)
                 .expect("read the analysis baseline");
             assert!(

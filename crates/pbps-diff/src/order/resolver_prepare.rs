@@ -4,6 +4,7 @@ use pbps_model::ColumnChange;
 use pbps_model::ConstraintChange;
 use pbps_model::IndexChange;
 use pbps_model::ModuleChange;
+use pbps_model::ModuleEdit;
 use pbps_model::PartitionChange;
 use pbps_model::TableChange;
 use pbps_model::TablePropertyChange;
@@ -172,7 +173,6 @@ pub(crate) fn names_object(
 pub(crate) fn rebuilds(
     ordinary: &ChangeSet,
     observations: &[SurfaceResolution],
-    rebuilds_modules: bool,
     before_ids: &IdsFile,
     after_ids: &IdsFile,
 ) -> Result<BTreeSet<Surface>, Error> {
@@ -215,8 +215,8 @@ pub(crate) fn rebuilds(
                     result.contains(&closing)
                         || ordinary.changes.iter().zip(&parts).zip(&steps).any(|((p, facts), step)| {
                             names_object(step.as_ref(), table, input, &closing, |s| invalidates(facts, s))
-                                || (rebuilds_modules && matches!((&p.change, input),
-                                    (Change::Module(ModuleChange::AlterModule { id, .. }), Surface::Module(m)) if id == m))
+                                || matches!((&p.change, input),
+                                    (Change::Module(ModuleChange::AlterModule { id, edit: ModuleEdit::Rebuild, .. }), Surface::Module(m)) if id == m)
                         })
                 }) {
                 result.insert(forward(&o.surface, &before_names, after_ids));
@@ -413,9 +413,11 @@ pub(crate) fn changes(
                 }
                 parts
             }
-            Change::Module(ModuleChange::AlterModule { id, module })
-                if dialect.rebuilds_modules() =>
-            {
+            Change::Module(ModuleChange::AlterModule {
+                id,
+                module,
+                edit: ModuleEdit::Rebuild,
+            }) => {
                 vec![
                     Change::Module(ModuleChange::DropModule {
                         id: id.clone(),

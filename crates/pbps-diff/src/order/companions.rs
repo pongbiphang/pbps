@@ -214,11 +214,6 @@ pub fn split_moving_defaults(
         let added = cs.allocator.allocate(
             sets.iter()
                 .map(|(_, p, origin)| (origin.clone(), p.clone())),
-            if cs.boundaries.is_empty() {
-                pbps_model::operation::ModuleEdits::InPlace
-            } else {
-                cs.boundaries.module_edits()
-            },
         );
         cs.identities = Some(prior);
         for ((after, _, _), identity) in sets.iter().zip(added.iter()) {
@@ -274,7 +269,7 @@ fn planned(change: Change, dialect: &(impl Dialect + ?Sized)) -> PlannedChange {
 mod identity_tests {
     use super::*;
     use pbps_model::GrantChange;
-    use pbps_model::operation::{ModuleEdits, Operations, Origin, Source};
+    use pbps_model::operation::{Operations, Origin, Source};
     use pbps_model::{ChangeSet, PublicAccess, RoutineOrigin};
     fn public(name: &str) -> PlannedChange {
         let ModuleId::Routine(routine) = format!("app.{name}()").parse().unwrap() else {
@@ -302,7 +297,6 @@ mod identity_tests {
                 .iter()
                 .cloned()
                 .zip(plan.changes.iter().cloned()),
-            ModuleEdits::Rebuilt,
         );
         plan.identities = Some(original.clone());
         let held = take_public_execution(&mut plan);
@@ -313,10 +307,9 @@ mod identity_tests {
         let mut plan =
             crate::order::writebacks::PlanningInput::new(vec![public("h")]).append_to(plan);
         let first = plan.identities.as_ref().unwrap().as_slice()[0].clone();
-        let extra = plan.allocator.allocate(
-            [(Origin::Restoration(rebinding), public("i"))],
-            ModuleEdits::Rebuilt,
-        );
+        let extra = plan
+            .allocator
+            .allocate([(Origin::Restoration(rebinding), public("i"))]);
         let added =
             Operations::from_operations(std::iter::once(first).chain(extra.iter().cloned()));
         plan.payload.changes = added.iter().map(|o| o.planned().clone()).collect();

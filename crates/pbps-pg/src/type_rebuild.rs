@@ -862,6 +862,7 @@ mod tests {
                     definition: "SELECT 2".into(),
                     options: Default::default(),
                 }),
+                edit: pbps_model::ModuleEdit::Rebuild,
             })]);
             let v = verdict(
                 level,

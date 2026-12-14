@@ -402,7 +402,7 @@ impl Dialect for Mssql {
             fx.requires
                 .push(Requirement::Absent(ObjectKey::Module(bound)));
         }
-        if let Change::Module(ModuleChange::CreateModule { id, module }) | Change::Module(ModuleChange::AlterModule { id, module }) = op.change()
+        if let Change::Module(ModuleChange::CreateModule { id, module }) | Change::Module(ModuleChange::AlterModule { id, module, .. }) = op.change()
             // A function keeps its header options in its text and a view in
             // its flag (DEC-2329.1). Read this step's payload, not its
             // endpoint.
@@ -420,7 +420,7 @@ impl Dialect for Mssql {
         // The old binding survives until this payload releases it. A split
         // caller releases at DROP, never at its later CREATE (DEC-2228.1).
         let releasing =
-            if let Change::Module(ModuleChange::AlterModule { id, module }) = op.change() {
+            if let Change::Module(ModuleChange::AlterModule { id, module, .. }) = op.change() {
                 Some((id, Some(module.as_ref())))
             } else if let Change::Module(ModuleChange::DropModule { id, .. }) = op.change() {
                 Some((id, None))
@@ -466,7 +466,9 @@ impl Dialect for Mssql {
                 // A SQL Server function is addressed by its name
                 // (`ModuleId::Named`); its kind is in the payload.
                 let (id, kind) = match op.change() {
-                    Change::Module(ModuleChange::AlterModule { id, module }) => (id, module.kind),
+                    Change::Module(ModuleChange::AlterModule { id, module, .. }) => {
+                        (id, module.kind)
+                    }
                     Change::Module(ModuleChange::DropModule { id, kind }) => (id, *kind),
                     _ => unreachable!("matched above"),
                 };

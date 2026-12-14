@@ -176,7 +176,7 @@ pub fn functions(changes: &[PlannedChange]) -> Vec<ModuleId> {
         .iter()
         .filter_map(|p| match &p.change {
             Change::Module(ModuleChange::CreateModule { id, module })
-            | Change::Module(ModuleChange::AlterModule { id, module })
+            | Change::Module(ModuleChange::AlterModule { id, module, .. })
                 if module.kind == ModuleKind::Function =>
             {
                 Some(id.clone())
@@ -195,7 +195,7 @@ fn modules(changes: &[PlannedChange]) -> Vec<ModuleStep<'_>> {
         .enumerate()
         .filter_map(|(i, p)| match &p.change {
             Change::Module(ModuleChange::CreateModule { id, module })
-            | Change::Module(ModuleChange::AlterModule { id, module }) => {
+            | Change::Module(ModuleChange::AlterModule { id, module, .. }) => {
                 Some((i, id, module.as_ref()))
             }
             _ => None,

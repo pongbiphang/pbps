@@ -1414,7 +1414,11 @@ mod tests {
         };
         let changes = ChangeSet {
             changes: vec![PlannedChange::new(Change::Module(
-                ModuleChange::AlterModule { id, module },
+                ModuleChange::AlterModule {
+                    id,
+                    module,
+                    edit: crate::ModuleEdit::Replace,
+                },
             ))],
         };
         let mut evidence = template.clone();

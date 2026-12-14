@@ -17,7 +17,7 @@ fn every_reference_class_scene_has_the_same_cut_or_named_endpoint_limit() {
                         .into_iter()
                         .map(PlannedChange::new)
                         .collect();
-                    let ops = Operations::of_plan(&planned, ModuleEdits::Rebuilt);
+                    let ops = Operations::of_plan(&planned);
                     let owners = PlanOwners::new(
                         PlanNames::of(&planned, &s.ids).unwrap(),
                         &s.base_ids,
@@ -189,7 +189,7 @@ fn a_missing_ordinary_uid_is_an_obligation_before_any_name_projection() {
             })),
             PlannedChange::new(steps(&s, Kind::Widen, Motion::Attach).remove(1)),
         ];
-        let ops = Operations::of_plan(&steps, ModuleEdits::Rebuilt);
+        let ops = Operations::of_plan(&steps);
         let owners = PlanOwners::new(PlanNames::of(&steps, &s.ids).unwrap(), &s.base_ids, &s.ids);
         let fx = analyse(
             &ops,

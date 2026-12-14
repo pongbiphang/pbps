@@ -596,9 +596,10 @@ mod tests {
                 && !d.manages_roles()
                 && !d.changes_numbering()
         );
-        assert!(
-            !d.rebuilds_modules(),
-            "a view edit is a drop and a create, which takes no grant with it: SQLite has none"
+        assert_eq!(
+            d.module_edit(),
+            pbps_model::ModuleEdit::Replace,
+            "a view edit is a drop and a create in one operation, and nothing is bound to it"
         );
         assert!(
             !d.compares_names_exactly(),

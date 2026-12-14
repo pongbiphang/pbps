@@ -147,6 +147,7 @@ fn a_module_drop_releases_the_module_and_a_create_does_not() {
         Change::Module(ModuleChange::AlterModule {
             id,
             module: Box::new(module),
+            edit: pbps_model::ModuleEdit::Replace,
         }),
         Strategy::default(),
     );

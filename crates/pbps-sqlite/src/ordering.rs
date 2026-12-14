@@ -1077,6 +1077,7 @@ mod tests {
         let altered = Change::Module(ModuleChange::AlterModule {
             id: id("v"),
             module: Box::new(base.modules[&id("v")].clone()),
+            edit: pbps_model::ModuleEdit::Replace,
         });
         for change in [&dropped, &altered] {
             assert_eq!(torn(change), [trigger_id("v", "on_v")].into(), "{change:?}");

@@ -317,7 +317,7 @@ Change::Partition(PartitionChange::RebuildPartitionedTable(_)) | Change::Partiti
                 },
                 Effect::Created,
             )],
-            Change::Module(ModuleChange::AlterModule { id, module }) => vec![direct(
+            Change::Module(ModuleChange::AlterModule { id, module, .. }) => vec![direct(
                 Part::Module {
                     id,
                     kind: module.kind,

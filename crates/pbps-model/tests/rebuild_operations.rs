@@ -104,7 +104,7 @@ fn rebuild_copy_and_analyze_have_step_local_effects_and_no_name_claims() {
         .into_iter()
         .map(PlannedChange::new)
         .collect::<Vec<_>>();
-    let ops = Operations::of_plan(&changes, ModuleEdits::InPlace);
+    let ops = Operations::of_plan(&changes);
     assert!(
         effects(&ops.as_slice()[0], &owners, before, after)
             .unwrap_err()
@@ -155,7 +155,7 @@ fn rebuild_copy_and_analyze_have_step_local_effects_and_no_name_claims() {
         panic!()
     };
     c.target.uid = c.source.uid.clone();
-    let ops = Operations::of_plan(&bad, ModuleEdits::InPlace);
+    let ops = Operations::of_plan(&bad);
     assert!(
         effects(&ops.as_slice()[1], &owners, before, after)
             .unwrap_err()
@@ -221,7 +221,6 @@ fn explicit_index_recipes_own_all_clones_and_refuse_ambiguous_owners() {
                     recipe.clone(),
                 )))),
             )],
-            ModuleEdits::InPlace,
         );
         let op = &ops.as_slice()[0];
         let fx = effects(op, &owners, before, after).unwrap();

@@ -32473,6 +32473,7 @@ async fn drop_blockers_follow_prior_renames_and_refuse_missing_existing_targets(
                 description: None,
                 options: Default::default(),
             }),
+            edit: pbps_model::ModuleEdit::Rebuild,
         }),
         dropping_column(&s, "id"),
     ]);

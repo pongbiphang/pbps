@@ -59,6 +59,7 @@ use crate::ExtensionChange;
 use crate::GrantChange;
 use crate::IndexChange;
 use crate::ModuleChange;
+use crate::ModuleEdit;
 use crate::PartitionChange;
 use crate::PolicyChange;
 use crate::RoleChange;
@@ -235,15 +236,6 @@ impl Spelling {
             | Spelling::Input(_) => self,
         }
     }
-}
-
-/// How a module edit reaches the engine, which the dialect decides
-/// (`Dialect::rebuilds_modules`): replaced in place, keeping the object, or
-/// dropped and created again as a new one.
-#[derive(Debug, Clone, Copy, PartialEq, Eq)]
-pub enum ModuleEdits {
-    InPlace,
-    Rebuilt,
 }
 
 /// A uid the plan's own changes or identity files recorded.
@@ -666,7 +658,6 @@ pub struct Operation {
     id: OperationId,
     origin: Origin,
     step: PlannedChange,
-    modules: ModuleEdits,
     addresses: std::sync::Arc<AddressChain>,
 }
 
@@ -693,11 +684,6 @@ impl Operation {
     /// what it does is read from.
     pub fn change(&self) -> &Change {
         &self.step.change
-    }
-
-    /// The engine policy already used by this operation's definitions.
-    pub fn module_edits(&self) -> ModuleEdits {
-        self.modules
     }
 
     pub fn planned(&self) -> &PlannedChange {
@@ -1040,9 +1026,9 @@ Change::Partition(PartitionChange::RebuildPartitionedTable(_)) | Change::Partiti
                 from, to, fallback, ..
             }) => exists(from.is_some(), to.is_some() || fallback.is_some())?,
             Change::Constraint(ConstraintChange::SetPrimaryKey { from, to, .. }) => exists(from.is_some(), to.is_some())?,
-            Change::Module(ModuleChange::AlterModule { .. }) => match self.modules {
-                ModuleEdits::Rebuilt => exists(true, true)?,
-                ModuleEdits::InPlace => Vec::new(),
+            Change::Module(ModuleChange::AlterModule { edit, .. }) => match edit {
+                ModuleEdit::Rebuild => exists(true, true)?,
+                ModuleEdit::Replace => Vec::new(),
             },
             // Renames move an address, and the rest rewrite the instance that
             // stands: neither starts or ends one.
@@ -1106,7 +1092,6 @@ fn column_has_expression(column: &crate::Column) -> bool {
 pub struct IdAllocator {
     sources: BTreeMap<Source, (u32, u32)>,
     next: u32,
-    modules: Option<ModuleEdits>,
 }
 impl IdAllocator {
     pub fn logical(count: usize) -> Self {
@@ -1117,7 +1102,6 @@ impl IdAllocator {
     }
     pub fn reserve(&mut self, operations: &Operations) {
         for op in operations.iter() {
-            self.modules.get_or_insert(op.modules);
             self.next = self.next.max(
                 op.id
                     .source
@@ -1140,9 +1124,7 @@ impl IdAllocator {
     pub fn allocate(
         &mut self,
         steps: impl IntoIterator<Item = (Origin, PlannedChange)>,
-        modules: ModuleEdits,
     ) -> Operations {
-        let modules = *self.modules.get_or_insert(modules);
         let addresses = std::sync::Arc::default();
         Operations::from_operations(steps.into_iter().map(|(origin, step)| {
             let slot = self.sources.entry(origin.source()).or_insert_with(|| {
@@ -1165,7 +1147,6 @@ impl IdAllocator {
                 id,
                 origin,
                 step,
-                modules,
                 addresses: std::sync::Arc::clone(&addresses),
             }
         }))
@@ -1180,14 +1161,13 @@ pub struct Operations {
 
 impl Operations {
     /// A plan nothing expanded: one whole operation per change.
-    pub fn of_plan(changes: &[PlannedChange], modules: ModuleEdits) -> Self {
+    pub fn of_plan(changes: &[PlannedChange]) -> Self {
         Self::expanded(
             changes.len(),
             changes
                 .iter()
                 .enumerate()
                 .map(|(i, p)| (Origin::Whole(i), p.clone())),
-            modules,
         )
     }
 
@@ -1201,7 +1181,6 @@ impl Operations {
     pub fn expanded(
         logical: usize,
         steps: impl IntoIterator<Item = (Origin, PlannedChange)>,
-        modules: ModuleEdits,
     ) -> Self {
         let steps: Vec<(Origin, PlannedChange)> = steps.into_iter().collect();
         let rebindings: BTreeMap<&Surface, u32> = {
@@ -1247,7 +1226,6 @@ impl Operations {
                     id,
                     origin: origin.clone(),
                     step: step.clone(),
-                    modules,
                     addresses: std::sync::Arc::clone(&addresses),
                 }
             })
@@ -1277,14 +1255,10 @@ impl Operations {
 
     /// Detached observations may extend this visible snapshot. Planning uses
     /// its persistent IdAllocator so temporarily held events remain reserved.
-    pub fn additional(
-        &self,
-        steps: impl IntoIterator<Item = (Origin, PlannedChange)>,
-        modules: ModuleEdits,
-    ) -> Self {
+    pub fn additional(&self, steps: impl IntoIterator<Item = (Origin, PlannedChange)>) -> Self {
         let mut allocator = IdAllocator::default();
         allocator.reserve(self);
-        allocator.allocate(steps, modules)
+        allocator.allocate(steps)
     }
 
     /// The same operations, keeping their ids, in the order `sequence` gives.

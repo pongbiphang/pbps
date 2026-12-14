@@ -1688,6 +1688,7 @@ mod tests {
                 Change::Module(ModuleChange::AlterModule {
                     id: "app.v".parse().unwrap(),
                     module: Box::new(view("SELECT id FROM app.t")),
+                    edit: pbps_model::ModuleEdit::Replace,
                 }),
             ],
         );
@@ -1752,6 +1753,7 @@ mod tests {
                     Change::Module(ModuleChange::AlterModule {
                         id: "app.v".parse().unwrap(),
                         module: Box::new(view(definition)),
+                        edit: pbps_model::ModuleEdit::Replace,
                     }),
                 ]
                 .into_iter()
@@ -3990,6 +3992,7 @@ mod dependency_facts_tests {
                 PlannedChange::new(Change::Module(ModuleChange::AlterModule {
                     id: "app.v_t".parse().unwrap(),
                     module: Box::new(view("SELECT id, k FROM app.t")),
+                    edit: pbps_model::ModuleEdit::Replace,
                 })),
             ],
         };

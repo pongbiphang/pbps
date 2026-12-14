@@ -416,7 +416,7 @@ impl<'a> State<'a> {
             } = m
             {
                 Some((id.object_name(), None))
-            } else if let MC::CreateModule { id, module } | MC::AlterModule { id, module } = m
+            } else if let MC::CreateModule { id, module } | MC::AlterModule { id, module, .. } = m
                 && module.kind == ModuleKind::View
             {
                 Some((id.object_name(), Some(module.definition.clone())))

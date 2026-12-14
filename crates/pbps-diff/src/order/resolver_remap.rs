@@ -267,7 +267,6 @@ pub fn finish<S, T>(
                 .enumerate()
                 .filter(|(_, from)| from.is_none())
                 .map(|(i, _)| (after.origins[i].clone(), after.payload.changes[i].clone())),
-            pbps_model::operation::ModuleEdits::InPlace,
         );
         let mut extra = extras.iter();
         let operations =
@@ -301,7 +300,7 @@ mod tests {
     use pbps_model::PartitionChange;
     use pbps_model::RoleChange;
     use pbps_model::RowChange;
-    use pbps_model::operation::{ModuleEdits, Operations, Origin, Source};
+    use pbps_model::operation::{Operations, Origin, Source};
     use pbps_model::{Change, ChangeSet, PlannedChange};
     #[test]
     fn scope_tails_and_woven_additions_keep_resolver_ids_without_collisions() {
@@ -322,11 +321,7 @@ mod tests {
         });
         before.logical = 0;
         before.origins = vec![origin.clone()];
-        before.identities = Some(Operations::expanded(
-            0,
-            [(origin.clone(), default("1"))],
-            ModuleEdits::Rebuilt,
-        ));
+        before.identities = Some(Operations::expanded(0, [(origin.clone(), default("1"))]));
         let before = crate::order::plan::canonical(before, &pbps_dialect::MinimalDialect).unwrap();
         let scope = PlannedChange::new(Change::Row(RowChange::SetDataMode {
             table: column.table.clone(),

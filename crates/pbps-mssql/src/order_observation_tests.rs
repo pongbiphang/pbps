@@ -1,9 +1,7 @@
 //! DEC-1954.6 observations must not become refusals in active order consumers.
 use super::Mssql;
 use pbps_diff::order::{self, Baseline, Checks, graph, propose};
-use pbps_model::operation::{
-    ModuleEdits, ObjectKey, Operations, PartKey, PlanOwners, Requirement, Snapshot,
-};
+use pbps_model::operation::{ObjectKey, Operations, PartKey, PlanOwners, Requirement, Snapshot};
 use pbps_model::plan_names::PlanNames;
 use pbps_model::*;
 
@@ -85,10 +83,12 @@ fn assert_observational(shape: Shape) {
         PlannedChange::new(Change::Module(ModuleChange::AlterModule {
             id: f.clone(),
             module: Box::new(after.modules[&f].clone()),
+            edit: pbps_model::ModuleEdit::Replace,
         })),
         PlannedChange::new(Change::Module(ModuleChange::AlterModule {
             id: g.clone(),
             module: Box::new(after.modules[&g].clone()),
+            edit: pbps_model::ModuleEdit::Replace,
         })),
         PlannedChange::new(Change::Column(ColumnChange::AlterColumnType {
             uid: cid,
@@ -110,7 +110,7 @@ fn assert_observational(shape: Shape) {
             permissions: [Permission::Select].into(),
         })));
     }
-    let operations = Operations::of_plan(&changes, ModuleEdits::InPlace);
+    let operations = Operations::of_plan(&changes);
     let owners = PlanOwners::new(PlanNames::of(&changes, &ids).unwrap(), &ids, &ids);
     let base = Snapshot {
         schema: &before,

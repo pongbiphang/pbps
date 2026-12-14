@@ -2734,10 +2734,7 @@ pub trait PlanPayload {
     /// routes override this with their retained identities; a final position
     /// must not replace the source of an expanded or reordered operation.
     fn operations(&self) -> pbps_model::operation::Operations {
-        pbps_model::operation::Operations::of_plan(
-            &self.changes().changes,
-            pbps_model::operation::ModuleEdits::InPlace,
-        )
+        pbps_model::operation::Operations::of_plan(&self.changes().changes)
     }
 }
 
@@ -3784,19 +3781,27 @@ pub trait Dialect {
         false
     }
 
-    /// Whether an `AlterModule` on this engine takes the object's existing
-    /// grants with it, the way a `DropModule` does (ADR-0009 §3, #248).
+    /// The [`ModuleEdit`](pbps_model::ModuleEdit) this engine's module edits
+    /// are: what the differ records on every `AlterModule` it builds.
     ///
-    /// SQL Server's `AlterModule` is `CREATE OR ALTER` — the grant-preserving
-    /// path ADR-0002 chose it for — so a grant a declared role already holds
-    /// and this plan does not touch needs no restatement: the default answers
-    /// `false`. On PostgreSQL every module edit is a `DROP` and a `CREATE`
-    /// (ADR-0009 §3): the object arrives with no ACL at all, so a grant that
-    /// would otherwise read as unchanged has to be written into the plan
-    /// again or it does not come back. `diff_roles` treats an `AlterModule`
-    /// exactly as it treats a `DropModule` when this answers `true`.
-    fn rebuilds_modules(&self) -> bool {
-        false
+    /// SQL Server's `AlterModule` is `CREATE OR ALTER`, the grant-preserving
+    /// path ADR-0002 chose it for, so it keeps the default `Replace`. On
+    /// PostgreSQL every module edit is a `DROP` and a `CREATE` (ADR-0009 §3):
+    /// the object arrives with no ACL at all, so a grant that would otherwise
+    /// read as unchanged has to be written into the plan again (#248). SQLite
+    /// keeps the default too: its view edit is a drop and a create inside one
+    /// operation, ordered as a replacement because no grant, comment or
+    /// dependent identity is bound to a view. That is an ordering answer, not a
+    /// promise that SQLite keeps what is attached: an `INSTEAD OF` trigger goes
+    /// with its view, and the SQLite inventory puts a declared one back and
+    /// refuses an undeclared one (DEC-3438.1).
+    ///
+    /// A decision about one change reads that change's `edit`. This is asked
+    /// only where no change holds the answer: by the differ, which builds the
+    /// change, and by the scheduler choosing the route of a whole plan; and by
+    /// saved-plan admission, which checks the answer a file holds.
+    fn module_edit(&self) -> pbps_model::ModuleEdit {
+        pbps_model::ModuleEdit::Replace
     }
 
     /// Whether an `AlterModule` of this kind changes the object in place, with
@@ -7002,7 +7007,7 @@ mod tests {
             declares_a_constraint, clones_to_partitions, implicit_relation_fallbacks,
             bare_name_rank, rebound_modules, schema_bound_teardown, stale_names,
             ungates_a_restated_trigger, manages_roles, changes_numbering,
-            refuses_dropping_last_column, rebuilds_modules, alters_modules_in_place,
+            refuses_dropping_last_column, module_edit, alters_modules_in_place,
             rebuilds_tables, needs_table_rebuild, rebuild_performs, rebuild_heads, table_rebuild_refusals,
             has_extensions, manages_row_security, puts_checks_back_unvalidated,
             has_cross_database_dependencies, names_relations_in_literals, filter_binds_expression,
@@ -8360,7 +8365,7 @@ impl Dialect for DescribingDialect {
         unnamed_primary_key_name, identity_sequence_name, companion_type_names,
         declares_a_constraint, clones_to_partitions, implicit_relation_fallbacks, bare_name_rank,
         rebound_modules, schema_bound_teardown, stale_names, ungates_a_restated_trigger,
-        manages_roles, changes_numbering, refuses_dropping_last_column, rebuilds_modules,
+        manages_roles, changes_numbering, refuses_dropping_last_column, module_edit,
         alters_modules_in_place, rebuilds_tables, needs_table_rebuild, rebuild_performs, rebuild_heads,
         table_rebuild_refusals, has_extensions, manages_row_security, puts_checks_back_unvalidated,
         has_cross_database_dependencies, names_relations_in_literals, filter_binds_expression,
