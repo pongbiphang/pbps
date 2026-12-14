@@ -4246,6 +4246,18 @@ pub trait Dialect {
         self.statement_count(&planned.change, planned.strategy, mode)
     }
 
+    /// [`Self::statement_count_in`] for every position of one plan. A loop over
+    /// a plan keeps this function, so that an engine reads what the plan as a
+    /// whole says once, as [`PlanDialect::prepare_emission`] lets it for the
+    /// statements.
+    fn prepare_statement_count<'a>(
+        &'a self,
+        changes: &'a [pbps_model::PlannedChange],
+        mode: pbps_model::PlanMode,
+    ) -> Box<dyn Fn(usize) -> Result<usize, DialectError> + 'a> {
+        Box::new(move |position| self.statement_count_in(changes, position, mode))
+    }
+
     /// Planning-time metadata only. Concrete engines answer through a private
     /// probe at the old refusal point; no executable statement group escapes.
     fn intermediate_tables(

@@ -284,9 +284,9 @@ pub fn statement_count(
     dialect: &dyn Dialect,
     mode: PlanMode,
 ) -> anyhow::Result<usize> {
+    let count_at = dialect.prepare_statement_count(&changes.changes, mode);
     (0..changes.changes.len()).try_fold(0, |count, position| {
-        dialect
-            .statement_count_in(&changes.changes, position, mode)
+        count_at(position)
             .map(|next| count + next)
             .map_err(|error| anyhow::anyhow!("cannot render a change as SQL: {error}"))
     })

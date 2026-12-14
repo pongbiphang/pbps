@@ -656,6 +656,59 @@ fn a_plan_of_rebuilds_is_not_read_again_for_each_part_or_table() {
     crate::catalog::inventory::refusals_from_the_plan(&headless).expect_err("no rebuild");
 }
 
+/// A plan's own lowering and its count take which changes a rebuild performs
+/// from one pass: neither walks back for any, and both give what asking one
+/// position at a time does.
+#[test]
+fn a_plan_of_rebuilds_is_lowered_and_counted_without_walking_back_for_a_part() {
+    use table_rebuild::HEAD_WALKS;
+    let mut changes = [block("t"), block("u")].concat();
+    // Admission holds each retype to the risk its two types make.
+    for part in &mut changes {
+        if matches!(part.change, Change::Column(_)) {
+            part.risks.insert(pbps_model::RiskClass::Narrowing);
+        }
+    }
+    let one_by_one = emitted(&changes).expect("emits");
+    let mut ids = IdsFile::default();
+    ids.tables.insert(uid(UidKind::Table, "t"), tn("t"));
+    ids.tables.insert(uid(UidKind::Table, "u"), tn("u"));
+    let wire = SavedPlan::new(
+        PlanOrigin::Database,
+        "sqlite",
+        "2026-12-04T00:00:00Z",
+        PlanBaseline {
+            description: "fixture".into(),
+            checksum: "baseline".into(),
+            database_collation: None,
+            time_zone: None,
+        },
+        ChangeSet {
+            changes: changes.clone(),
+        },
+        ids,
+    );
+    let d = Sqlite::default();
+    let checksum = wire.wire_fingerprint();
+    let plan = pbps_diff::order::admit(
+        wire,
+        &d,
+        std::path::Path::new("rebuilds.plan.json"),
+        &checksum,
+    )
+    .expect("a hand-written plan of rebuilds is admitted");
+
+    let walks = HEAD_WALKS.with(std::cell::Cell::get);
+    let lowered = lower_all(&plan as &dyn PlanView<Sqlite>, &d).expect("emits");
+    let count = d.prepare_statement_count(&changes, PlanMode::Transactional);
+    let counted: usize = (0..changes.len())
+        .map(|at| count(at).expect("counted"))
+        .sum();
+    assert_eq!(HEAD_WALKS.with(std::cell::Cell::get), walks);
+    assert_eq!(lowered.statements(), one_by_one);
+    assert_eq!(counted, one_by_one.len());
+}
+
 /// A rebuild of `table` that retypes each of its three columns.
 fn block(table: &str) -> Vec<PlannedChange> {
     let mut before = table_of_three();

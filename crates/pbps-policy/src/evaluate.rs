@@ -271,7 +271,6 @@ fn table_identities(cs: &ChangeSet) -> Vec<Option<usize>> {
 /// the index of the change it attaches to.
 pub fn plan(cs: &ChangeSet, policies: &Policies, ctx: &Context) -> Vec<(usize, Finding)> {
     let mut out = Vec::new();
-    let rebuilt = rebuilt(cs);
 
     if let Some(live) = Live::of(policies, rules::CHANGE_EXPAND_CONTRACT, ctx) {
         // Per table: the first add, and the first drop or narrowing, with
@@ -426,6 +425,8 @@ pub fn plan(cs: &ChangeSet, policies: &Policies, ctx: &Context) -> Vec<(usize, F
     }
 
     if let Some(live) = Live::of(policies, rules::CHANGE_NARROWING_ON_DATA, ctx) {
+        // Read by this rule alone: a project that turns it off pays nothing.
+        let rebuilt = rebuilt(cs);
         for (i, p) in cs.changes.iter().enumerate() {
             if let Change::Table(TableChange::RebuildTable { name, rowid, .. }) = &p.change
                 && let Some(column) = &rowid.taken
