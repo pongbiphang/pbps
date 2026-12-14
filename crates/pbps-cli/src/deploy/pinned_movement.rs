@@ -684,12 +684,11 @@ pub(super) fn refuse_pinned_movement(
     // module is no longer a name in the tables namespace (ADR-0009 §1), and
     // asking whether the plan touched `app.f` would exempt every overload of
     // it from the comparison below.
-    let mut touched_modules: BTreeSet<&pbps_model::ModuleId> = BTreeSet::new();
+    let touched_modules = changes.touched_modules();
     let mut roles: BTreeSet<&pbps_model::RoleName> = BTreeSet::new();
     for p in &changes.changes {
         objects.extend(p.change.objects());
         objects.extend(pbps_model::adoption::adopts(&p.change).map(|of| &of.table));
-        touched_modules.extend(p.change.module_id());
         roles.extend(p.change.roles());
     }
     let table_changes = guard::TableChanges::of(changes, &names);

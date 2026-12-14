@@ -246,6 +246,28 @@ pub(crate) async fn check_left_out_parts(
     crate::deploy::refuse_left_out_parts(&found, &changed, recorded.schema, &managed, label)
 }
 
+/// Refuses a plan whose renames rewrite a module the plan leaves as it was
+/// (#3325), read in the caller's transaction. `plan --db` asks it of the plan
+/// it makes and `apply`'s preflight of the plan it runs, through this one
+/// function: the catalog edges of every rename in one statement, then the
+/// excuse `apply`'s own comparison makes (a module the plan changes or drops).
+pub(crate) async fn check_renamed_modules(
+    conn: &mut Conn,
+    changes: &ChangeSet,
+    written_ids: &pbps_model::IdsFile,
+    recorded: pbps_diff::Side<'_>,
+    label: &str,
+) -> anyhow::Result<()> {
+    // Before anything is built: most plans rename nothing.
+    if !crate::deploy::renames_anything(changes) {
+        return Ok(());
+    }
+    let names = pbps_model::plan_names::PlanNames::of(&changes.changes, written_ids)?;
+    let targets = pbps_pg::impact::rename_targets(&names);
+    let edges = pbps_pg::rename_followers::edges(conn, &targets).await?;
+    crate::deploy::refuse_unfollowed_modules(&targets, &edges, changes, recorded.schema, label)
+}
+
 /// The checks of apply's module-dependent refusal over a bare change set:
 /// the policy releases and the dependents the plan does not remove.
 ///
@@ -395,6 +417,17 @@ impl PlanSession for pbps_pg::Postgres {
         // holds is retyped, and a drop takes it unseen, so the plan is refused
         // (DEC-3286.1). Apply asks the same question again.
         check_left_out_parts(
+            conn,
+            changes,
+            frame.written.ids,
+            frame.recorded,
+            frame.label,
+        )
+        .await?;
+        // A module a rename of this plan rewrites, which the plan does not
+        // restate, is what `apply` would otherwise refuse after the
+        // statements ran (#3325). Apply asks the same question again.
+        check_renamed_modules(
             conn,
             changes,
             frame.written.ids,

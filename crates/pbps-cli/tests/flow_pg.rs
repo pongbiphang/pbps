@@ -341,6 +341,20 @@ mod plan_test1165;
 #[path = "support/drop_intent2414.rs"]
 mod drop_intent2414;
 
+#[path = "support/rename_followers3325.rs"]
+mod rename_followers3325;
+
+on_both_servers! {
+    a_module_the_rename_rewrote_is_refused_at_plan => |pg| rename_followers3325::a_module_the_rename_rewrote_is_refused_at_plan(pg),
+    what_apply_does_not_refuse_is_not_refused_at_plan => |pg| rename_followers3325::what_apply_does_not_refuse_is_not_refused_at_plan(pg),
+    a_restated_or_dropped_module_is_excused_one_by_one => |pg| rename_followers3325::a_restated_or_dropped_module_is_excused_one_by_one(pg),
+    a_table_rename_or_move_refuses_every_view_over_the_table => |pg| rename_followers3325::a_table_rename_or_move_refuses_every_view_over_the_table(pg),
+    a_view_over_a_partition_is_refused_for_a_parent_column_rename => |pg| rename_followers3325::a_view_over_a_partition_is_refused_for_a_parent_column_rename(pg),
+    a_plan_without_a_rename_is_not_asked => |pg| rename_followers3325::a_plan_without_a_rename_is_not_asked(pg),
+    the_edges_of_every_target_are_read_in_one_statement => |pg| rename_followers3325::the_edges_of_every_target_are_read_in_one_statement(pg),
+    apply_asks_the_same_question_before_its_first_statement => |pg| rename_followers3325::apply_asks_the_same_question_before_its_first_statement(pg),
+}
+
 #[path = "support/partition_identity.rs"]
 mod partition_identity;
 

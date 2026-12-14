@@ -95,6 +95,7 @@ mod preflight;
 pub mod provider;
 pub mod pull_coverage;
 pub mod rebuild;
+pub mod rename_followers;
 pub mod roles;
 pub mod rows;
 pub(crate) mod settled_read;

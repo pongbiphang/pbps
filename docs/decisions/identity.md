@@ -2454,3 +2454,40 @@ does exactly this and failed in the merge group). So the edited-first form recor
 did before this change; `rename.partition` is said only where the command would have to
 write the key itself, which it does not do for a partition. The rebuilt-partition exception
 of round 6 goes with the refusal it was an exception to.
+
+<a id="dec-3325-11"></a>
+
+**DEC-3325.11. On PostgreSQL the plan refuses a rename that rewrites a module it does not
+restate, by one function asked at plan time and again before apply's first statement
+(#3325 part a2).** A column or table rename rewrites the views, `BEGIN ATOMIC` routines
+and triggers that read it, so the database then holds text the declarations do not. The
+plan used to pass and `apply` refused after its statements ran, with a `failed` ledger
+entry, under "moved while this plan was running, and not because of it". Measured on 16.15
+and 18.6 through `pbps` (`#3325 a2` measure notes): the refusal set is what `apply`'s
+comparison refuses, which is smaller and in one case larger than what `rename_impact` calls
+carried.
+- **The rule is one sentence:** the plan refuses exactly what `apply`'s comparison would
+  refuse because of this plan's renames. A column rename travels along the catalog edges that
+  name the column (`refobjsubid = attnum`), also in every table below it (`pg_inherits`: a
+  view over a partition holds its edge on the partition); a table rename or a move to another
+  schema travels along every edge to the table. A user rule on a view moves nothing of the
+  view's own text, a materialized view and a module the recorded state does not hold are not
+  compared, and a routine body kept as text is never rewritten, so none of them is refused.
+- **One read, kept apart from the filter.** `pbps_pg::rename_followers::edges` reads every
+  target of the plan in one statement (the targets travel as one JSON text parameter, so no
+  name is spliced and the statement does not change shape with the plan), and returns the
+  rows that are not modules too: a reader of a table's own CHECK, index or generated
+  expressions can join the same rows (they fail the same way through another comparison, and
+  are not part of a2). `rename_impact` stays the apply-time report; it asks one target at a
+  time and scans every routine body, about 59 ms a target measured on 300 routines, and the
+  text half only feeds an advisory.
+- **The excuse is shared, not re-derived.** `ChangeSet::touched_modules` is the set the
+  comparison excuses and the set the refusal excuses: a module the plan creates, alters or
+  drops answers for itself.
+- **A plan with no rename asks nothing.** The check returns before anything is allocated or
+  read when no change renames a table or a column.
+- **Apply asks again, before its first statement,** through `ApplySession::drop_blockers`
+  beside DEC-3286.1's call, with the same function and words, so a plan file the check never
+  saw is refused by name with nothing applied. The comparison's own message is unchanged:
+  after this check the modules a rename rewrote cannot be in it, so "another session" is
+  true of what remains.

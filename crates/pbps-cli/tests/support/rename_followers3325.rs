@@ -1,0 +1,488 @@
+//! A rename the engine carries into a module the plan does not restate (#3325).
+//!
+//! PostgreSQL rewrites a view, a `BEGIN ATOMIC` routine or a trigger that reads
+//! a renamed column or table, so the database holds text the declarations do
+//! not. Before this check, `plan` passed and `apply` ran its statements and
+//! refused at the end, with a `failed` ledger entry, blaming another session.
+//!
+//! Each test builds the objects with SQL, pulls and baselines them, makes the
+//! rename the way a user does and reads what `plan --db` and `apply` say. The
+//! rule under test is one sentence: the plan refuses exactly what `apply`'s
+//! comparison would have refused because of this plan's renames. So every
+//! kind `apply` refuses has a test that it is refused, and every kind `apply
+//! does not refuse has a test that the plan lets it through *and the apply
+//! then succeeds*.
+
+use super::*;
+use std::collections::BTreeSet;
+
+/// The objects every test starts from, in the order a pull needs them.
+const BASE: &str = "\
+CREATE SCHEMA app;
+CREATE TABLE app.t (a int PRIMARY KEY, b int, note text);
+CREATE FUNCTION app.trg() RETURNS trigger LANGUAGE plpgsql AS $$ BEGIN RETURN new; END $$;
+";
+
+/// A database holding `sql`, its declarations pulled, committed and baselined.
+fn adopted(pg: Pg, slug: &str, sql: &str) -> (OwnDatabase, Demo) {
+    let own = OwnDatabase::new(&pg.url(), &format!("{slug}{}", pg.major()));
+    on_server(own.connection(), &format!("{BASE}{sql}"));
+    let d = Demo::new(&format!("{slug}-{}", pg.major()));
+    succeeds(d.run(&["pull", "--db", own.connection()]));
+    d.commit();
+    succeeds(d.run(&["baseline", "--db", own.connection(), "--reason", "adopt"]));
+    (own, d)
+}
+
+/// A view declaration written by hand.
+fn declare_view(d: &Demo, name: &str, query: &str) {
+    std::fs::write(
+        d.dir.join(format!("schema/{name}.view.yml")),
+        format!("view: {name}\n\ndefinition: |-\n  {query}\n"),
+    )
+    .unwrap();
+}
+
+fn plan_to(d: &Demo, connection: &str) -> (Output, PathBuf) {
+    let path = d.dir.join("plan.json");
+    let out = d.run(&["plan", "--db", connection, "--out", path.to_str().unwrap()]);
+    (out, path)
+}
+
+/// The modules the refusal names, as `kind name`.
+fn left_behind(o: &Output) -> BTreeSet<String> {
+    stderr(o)
+        .lines()
+        .filter_map(|line| line.strip_prefix("  "))
+        .filter_map(|line| {
+            line.split_once(" (rewritten by the rename of ")
+                .map(|(m, _)| m)
+        })
+        .map(str::to_owned)
+        .collect()
+}
+
+fn set(of: &[&str]) -> BTreeSet<String> {
+    of.iter().map(|s| (*s).to_owned()).collect()
+}
+
+/// What the refusal left behind: no plan file and no ledger entry past the
+/// baseline, and the database as it was.
+fn nothing_was_written(d: &Demo, connection: &str, plan: &std::path::Path) {
+    assert!(!plan.exists(), "a refused plan wrote {}", plan.display());
+    let ledger = stdout(&succeeds(d.run(&["state", "list", "--db", connection])));
+    assert!(!ledger.contains("failed"), "{ledger}");
+    assert_eq!(ledger.lines().count(), 2, "{ledger}");
+}
+
+/// Every kind of module a column rename rewrites is refused, by name and with
+/// the rename that did it, before any statement runs.
+pub(crate) fn a_module_the_rename_rewrote_is_refused_at_plan(pg: Pg) {
+    let (own, d) = adopted(
+        pg,
+        "followers_kinds",
+        "\
+CREATE VIEW app.v_direct AS SELECT b FROM app.t WHERE b > 0;
+CREATE VIEW app.v_star AS SELECT * FROM app.t;
+CREATE VIEW app.v_alias AS SELECT t.b AS bb, t.a FROM app.t AS t;
+CREATE VIEW app.v_orderby AS SELECT a FROM app.t ORDER BY b;
+CREATE FUNCTION app.f_atomic() RETURNS bigint LANGUAGE sql BEGIN ATOMIC SELECT sum(b) FROM app.t; END;
+CREATE PROCEDURE app.p_atomic() LANGUAGE sql BEGIN ATOMIC UPDATE app.t SET b = b + 1; END;
+CREATE TRIGGER trg_when BEFORE UPDATE OF b ON app.t FOR EACH ROW
+  WHEN (new.b IS DISTINCT FROM old.b) EXECUTE FUNCTION app.trg();
+",
+    );
+    let connection = own.connection();
+    succeeds(d.run(&["rename", "app.t.b", "c"]));
+    let (refused, plan) = plan_to(&d, connection);
+    assert_eq!(code(&refused), 1, "{}", stderr(&refused));
+    assert_eq!(
+        left_behind(&refused),
+        set(&[
+            "function app.f_atomic()",
+            "procedure app.p_atomic()",
+            "trigger app.t.trg_when",
+            "view app.v_alias",
+            "view app.v_direct",
+            "view app.v_orderby",
+            "view app.v_star",
+        ]),
+        "{}",
+        stderr(&refused)
+    );
+    let told = stderr(&refused);
+    assert!(
+        told.contains("rewritten by the rename of column app.t.b"),
+        "{told}"
+    );
+    assert!(told.contains("drop it in the same plan"), "{told}");
+    nothing_was_written(&d, connection, &plan);
+    assert_eq!(
+        scalar(
+            connection,
+            "SELECT count(*) FROM pg_attribute WHERE attrelid = 'app.t'::regclass AND attname = 'b'"
+        ),
+        1
+    );
+}
+
+/// What `apply` does not refuse, the plan does not refuse, and the apply then
+/// runs: the other half of the rule, one case for each row where a catalog
+/// edge exists and the comparison finds nothing moved.
+pub(crate) fn what_apply_does_not_refuse_is_not_refused_at_plan(pg: Pg) {
+    let (own, d) = adopted(
+        pg,
+        "followers_kept",
+        "\
+CREATE TABLE app.u (id int PRIMARY KEY, b int);
+CREATE VIEW app.v_a AS SELECT a FROM app.t;
+CREATE VIEW app.v_count AS SELECT count(*) AS n FROM app.t;
+CREATE VIEW app.v_whole AS SELECT t FROM app.t AS t;
+CREATE VIEW app.v_other_table AS SELECT b FROM app.u;
+CREATE VIEW app.v_rule_only AS SELECT a FROM app.t;
+CREATE RULE r_only AS ON INSERT TO app.v_rule_only DO INSTEAD INSERT INTO app.t(a, b) VALUES (new.a, 1);
+CREATE MATERIALIZED VIEW app.mv AS SELECT b FROM app.t;
+CREATE FUNCTION app.f_sql() RETURNS bigint LANGUAGE sql AS $$ SELECT sum(b) FROM app.t $$;
+CREATE FUNCTION app.f_plpgsql() RETURNS bigint LANGUAGE plpgsql AS $$ BEGIN RETURN (SELECT sum(b) FROM app.t); END $$;
+CREATE FUNCTION app.f_atomic_a() RETURNS bigint LANGUAGE sql BEGIN ATOMIC SELECT sum(a) FROM app.t; END;
+CREATE TRIGGER trg_plain BEFORE INSERT ON app.t FOR EACH ROW EXECUTE FUNCTION app.trg();
+CREATE TRIGGER trg_other BEFORE UPDATE OF note ON app.t FOR EACH ROW EXECUTE FUNCTION app.trg();
+",
+    );
+    let connection = own.connection();
+    // Not declared anywhere: the baseline does not hold it and `apply` does not
+    // compare it, so the plan has nothing to refuse for it either.
+    on_server(
+        connection,
+        "CREATE VIEW app.v_undeclared AS SELECT b FROM app.t",
+    );
+    succeeds(d.run(&["rename", "app.t.b", "c"]));
+    let (planned, plan) = plan_to(&d, connection);
+    assert_eq!(code(&planned), 0, "{}", stderr(&planned));
+    let applied = succeeds(approved_apply(
+        &d,
+        connection,
+        &plan,
+        &["--allow", "rename"],
+    ));
+    assert!(stdout(&applied).contains("Applied"), "{}", stdout(&applied));
+    assert_eq!(
+        scalar(
+            connection,
+            "SELECT count(*) FROM pg_attribute WHERE attrelid = 'app.t'::regclass AND attname = 'c'"
+        ),
+        1
+    );
+}
+
+/// A module the plan changes or drops answers for itself, one by one: each
+/// restate or drop removes exactly that module from the refusal.
+pub(crate) fn a_restated_or_dropped_module_is_excused_one_by_one(pg: Pg) {
+    let (own, d) = adopted(
+        pg,
+        "followers_excused",
+        "\
+CREATE VIEW app.v1 AS SELECT b FROM app.t;
+CREATE VIEW app.v2 AS SELECT b FROM app.t;
+CREATE VIEW app.v3 AS SELECT b FROM app.t;
+CREATE VIEW app.v_a AS SELECT a FROM app.t;
+",
+    );
+    let connection = own.connection();
+    succeeds(d.run(&["rename", "app.t.b", "c"]));
+    let refused = plan_to(&d, connection).0;
+    assert_eq!(
+        left_behind(&refused),
+        set(&["view app.v1", "view app.v2", "view app.v3"]),
+        "{}",
+        stderr(&refused)
+    );
+    // Restated as the user writes it.
+    declare_view(&d, "app.v1", "SELECT c FROM app.t");
+    let refused = plan_to(&d, connection).0;
+    assert_eq!(
+        left_behind(&refused),
+        set(&["view app.v2", "view app.v3"]),
+        "{}",
+        stderr(&refused)
+    );
+    // Restated for another reason too: one more column.
+    declare_view(&d, "app.v2", "SELECT c, a FROM app.t");
+    let refused = plan_to(&d, connection).0;
+    assert_eq!(
+        left_behind(&refused),
+        set(&["view app.v3"]),
+        "{}",
+        stderr(&refused)
+    );
+    // Dropped in the same plan.
+    std::fs::remove_file(d.dir.join("schema/app.v3.view.yml")).unwrap();
+    let (planned, plan) = plan_to(&d, connection);
+    assert_eq!(code(&planned), 0, "{}", stderr(&planned));
+    succeeds(approved_apply(
+        &d,
+        connection,
+        &plan,
+        &["--allow", "rename,destructive"],
+    ));
+    assert_eq!(
+        scalar(
+            connection,
+            "SELECT count(*) FROM pg_class WHERE relnamespace = 'app'::regnamespace AND relname = 'v3'"
+        ),
+        0
+    );
+}
+
+/// A table rename and a move to another schema take every edge to the table,
+/// the whole-row ones and the ones for other columns too: a view's text names
+/// the table.
+pub(crate) fn a_table_rename_or_move_refuses_every_view_over_the_table(pg: Pg) {
+    for target in ["app.t2", "other.t"] {
+        let slug = format!("followers_table_{}", target.replace('.', "_"));
+        let (own, d) = adopted(
+            pg,
+            &slug,
+            "\
+CREATE SCHEMA other;
+CREATE TABLE app.u (id int PRIMARY KEY, b int);
+CREATE VIEW app.v1 AS SELECT b FROM app.t;
+CREATE VIEW app.v_a AS SELECT a FROM app.t;
+CREATE VIEW app.v_count AS SELECT count(*) AS n FROM app.t;
+CREATE VIEW app.v_other_table AS SELECT b FROM app.u;
+",
+        );
+        let connection = own.connection();
+        succeeds(d.run(&["rename-table", "app.t", target]));
+        let (refused, plan) = plan_to(&d, connection);
+        assert_eq!(code(&refused), 1, "{target}: {}", stderr(&refused));
+        assert_eq!(
+            left_behind(&refused),
+            set(&["view app.v1", "view app.v_a", "view app.v_count"]),
+            "{target}: {}",
+            stderr(&refused)
+        );
+        assert!(
+            stderr(&refused).contains("rewritten by the rename of table app.t"),
+            "{}",
+            stderr(&refused)
+        );
+        nothing_was_written(&d, connection, &plan);
+        for view in ["v1", "v_a", "v_count"] {
+            let query = match view {
+                "v1" => format!("SELECT b FROM {target}"),
+                "v_a" => format!("SELECT a FROM {target}"),
+                _ => format!("SELECT count(*) AS n FROM {target}"),
+            };
+            declare_view(&d, &format!("app.{view}"), &query);
+        }
+        let (planned, plan) = plan_to(&d, connection);
+        assert_eq!(code(&planned), 0, "{target}: {}", stderr(&planned));
+        succeeds(approved_apply(
+            &d,
+            connection,
+            &plan,
+            &["--allow", "rename"],
+        ));
+    }
+}
+
+/// A view over a partition holds its edge on the partition, not on the parent
+/// whose column is renamed; the plan still has to name it.
+pub(crate) fn a_view_over_a_partition_is_refused_for_a_parent_column_rename(pg: Pg) {
+    let (own, d) = adopted(
+        pg,
+        "followers_partitions",
+        "\
+CREATE TABLE app.pt (id int NOT NULL, b int, PRIMARY KEY (id)) PARTITION BY RANGE (id);
+CREATE TABLE app.pt1 PARTITION OF app.pt FOR VALUES FROM (0) TO (100);
+CREATE VIEW app.v_pt AS SELECT b FROM app.pt;
+CREATE VIEW app.v_pt1 AS SELECT b FROM app.pt1;
+CREATE VIEW app.v_pt1_id AS SELECT id FROM app.pt1;
+",
+    );
+    let connection = own.connection();
+    succeeds(d.run(&["rename", "app.pt.b", "c"]));
+    let (refused, plan) = plan_to(&d, connection);
+    assert_eq!(code(&refused), 1, "{}", stderr(&refused));
+    assert_eq!(
+        left_behind(&refused),
+        set(&["view app.v_pt", "view app.v_pt1"]),
+        "{}",
+        stderr(&refused)
+    );
+    nothing_was_written(&d, connection, &plan);
+}
+
+/// A plan that renames nothing asks the engine nothing and is never refused
+/// for a module over a name it does not change.
+pub(crate) fn a_plan_without_a_rename_is_not_asked(pg: Pg) {
+    let (own, d) = adopted(
+        pg,
+        "followers_none",
+        "CREATE VIEW app.v1 AS SELECT b FROM app.t;",
+    );
+    let connection = own.connection();
+    std::fs::write(
+        d.dir.join("schema/app.t.yml"),
+        std::fs::read_to_string(d.dir.join("schema/app.t.yml"))
+            .unwrap()
+            .replace(
+                "note:\n    type: text",
+                "note:\n    type: text\n  extra:\n    type: text",
+            ),
+    )
+    .unwrap();
+    let plan = connected_artifact(&d, connection, false);
+    succeeds(approved_apply(&d, connection, &plan, &[]));
+}
+
+/// `apply` asks the same question again, with the same words, before its
+/// first statement. A plan file the check never saw (made by an earlier build,
+/// or edited after the fact: here the restating change is cut out and the
+/// approval is taken over what is left) is refused by name with nothing
+/// applied, where it used to run its statements and refuse at the end blaming
+/// another session.
+pub(crate) fn apply_asks_the_same_question_before_its_first_statement(pg: Pg) {
+    let (own, d) = adopted(
+        pg,
+        "followers_apply",
+        "CREATE VIEW app.v1 AS SELECT b FROM app.t;",
+    );
+    let connection = own.connection();
+    succeeds(d.run(&["rename", "app.t.b", "c"]));
+    declare_view(&d, "app.v1", "SELECT c FROM app.t");
+    let (planned, plan) = plan_to(&d, connection);
+    assert_eq!(code(&planned), 0, "{}", stderr(&planned));
+    let mut saved: serde_json::Value =
+        serde_json::from_str(&std::fs::read_to_string(&plan).unwrap()).unwrap();
+    let steps = saved["changes"]["changes"].as_array_mut().unwrap();
+    let before = steps.len();
+    steps.retain(|step| !step.to_string().contains("app.v1"));
+    assert!(steps.len() < before, "the restating change was not found");
+    std::fs::write(&plan, serde_json::to_string_pretty(&saved).unwrap()).unwrap();
+    let refused = approved_apply(&d, connection, &plan, &["--allow", "rename"]);
+    assert_eq!(code(&refused), 1, "{}", stderr(&refused));
+    let told = stderr(&refused);
+    assert_eq!(left_behind(&refused), set(&["view app.v1"]), "{told}");
+    assert!(
+        told.contains("rewritten by the rename of column app.t.b"),
+        "{told}"
+    );
+    assert!(
+        !told.contains("moved while this plan was running"),
+        "{told}"
+    );
+    assert_eq!(
+        scalar(
+            connection,
+            "SELECT count(*) FROM pg_attribute WHERE attrelid = 'app.t'::regclass AND attname = 'b'"
+        ),
+        1
+    );
+}
+
+/// The edge read itself, apart from any plan: every target of a plan answered
+/// by one statement, the rule for which edge a target travels along, the rows
+/// that are not modules kept in the result (a reader of table parts needs
+/// them), and a target the catalog does not know refused rather than read as
+/// "no edges".
+pub(crate) fn the_edges_of_every_target_are_read_in_one_statement(pg: Pg) {
+    use pbps_db::impact::RenameTarget;
+    let own = OwnDatabase::new(&pg.url(), &format!("followers_edges{}", pg.major()));
+    on_server(
+        own.connection(),
+        &format!(
+            "{BASE}\
+CREATE TABLE app.u (id int PRIMARY KEY, b int);
+ALTER TABLE app.t ADD CONSTRAINT ck_b CHECK (b > -5);
+CREATE VIEW app.v_b AS SELECT b FROM app.t;
+CREATE VIEW app.v_a AS SELECT a FROM app.t;
+CREATE VIEW app.v_count AS SELECT count(*) AS n FROM app.t;
+CREATE VIEW app.v_over AS SELECT b FROM app.v_b;
+CREATE VIEW app.v_u AS SELECT b FROM app.u;
+CREATE MATERIALIZED VIEW app.mv AS SELECT b FROM app.t;
+CREATE VIEW app.v_ruled AS SELECT a FROM app.t;
+CREATE RULE r_ruled AS ON INSERT TO app.v_ruled DO INSTEAD INSERT INTO app.t(a, b) VALUES (new.a, 1);
+CREATE TRIGGER trg_b BEFORE UPDATE OF b ON app.t FOR EACH ROW EXECUTE FUNCTION app.trg();
+CREATE TRIGGER trg_note BEFORE UPDATE OF note ON app.t FOR EACH ROW EXECUTE FUNCTION app.trg();
+CREATE TRIGGER trg_all BEFORE INSERT ON app.t FOR EACH ROW EXECUTE FUNCTION app.trg();
+"
+        ),
+    );
+    let rt = tokio::runtime::Builder::new_current_thread()
+        .enable_all()
+        .build()
+        .unwrap();
+    rt.block_on(async {
+        let mut conn = pbps_db::Conn::connect(pbps_db::Driver::Postgres, own.connection())
+            .await
+            .unwrap();
+        let column = RenameTarget::Column("app.t.b".parse().unwrap());
+        let table = RenameTarget::Table("app.t".parse().unwrap());
+        let modules = |edges: &[pbps_pg::rename_followers::Edge], at: usize| -> BTreeSet<String> {
+            edges
+                .iter()
+                .filter(|e| e.target == at)
+                .filter_map(|e| e.module())
+                .map(|(kind, id)| format!("{kind} {}", id.shown()))
+                .collect()
+        };
+        let edges = pbps_pg::rename_followers::edges(&mut conn, &[column.clone(), table.clone()])
+            .await
+            .unwrap();
+        // A column rename: the edges that name the column, and no other.
+        // `v_over` reads the view, `v_a`, `v_count`, `trg_note` and `trg_all`
+        // read other columns or the relation as a whole, and the rule on
+        // `v_ruled` moves nothing of the view's own text.
+        assert_eq!(
+            modules(&edges, 0),
+            set(&["trigger app.t.trg_b", "view app.v_b"]),
+        );
+        // A table rename: every edge to the relation, whole or per column.
+        assert_eq!(
+            modules(&edges, 1),
+            set(&[
+                "trigger app.t.trg_all",
+                "trigger app.t.trg_b",
+                "trigger app.t.trg_note",
+                "view app.v_a",
+                "view app.v_b",
+                "view app.v_count",
+                "view app.v_ruled",
+            ]),
+        );
+        // What is not a module is in the rows, described by the engine: the
+        // check, the materialized view and the rule come back, with no key.
+        let parts: BTreeSet<_> = edges
+            .iter()
+            .filter(|e| e.target == 0 && e.module().is_none())
+            .map(|e| e.described.as_str())
+            .collect();
+        assert!(parts.iter().any(|d| d.contains("ck_b")), "{parts:?}");
+        assert!(
+            parts.iter().any(|d| d.contains("materialized view")),
+            "{parts:?}"
+        );
+        // Nothing asked, nothing read.
+        assert!(
+            pbps_pg::rename_followers::edges(&mut conn, &[])
+                .await
+                .unwrap()
+                .is_empty()
+        );
+        // Absent is not empty.
+        for missing in [
+            RenameTarget::Table("app.nope".parse().unwrap()),
+            RenameTarget::Column("app.t.nope".parse().unwrap()),
+        ] {
+            let error = pbps_pg::rename_followers::edges(&mut conn, &[column.clone(), missing])
+                .await
+                .unwrap_err();
+            assert!(
+                error.to_string().contains("not in this database"),
+                "{error}"
+            );
+        }
+    });
+}

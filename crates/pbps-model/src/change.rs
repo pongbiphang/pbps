@@ -4071,6 +4071,21 @@ impl ChangeSet {
         self.changes.is_empty()
     }
 
+    /// The modules this plan creates, alters or drops: the ones it answers
+    /// for, as opposed to the ones it leaves as they are.
+    ///
+    /// One definition for the two questions that need it. `apply`'s comparison
+    /// of the read-back with the approved state excuses exactly these, and the
+    /// plan's refusal of a module a rename rewrote and the plan does not
+    /// restate (#3325) excuses exactly these, so that what is refused at plan
+    /// time is what `apply` would have refused.
+    pub fn touched_modules(&self) -> BTreeSet<&ModuleId> {
+        self.changes
+            .iter()
+            .filter_map(|p| p.change.module_id())
+            .collect()
+    }
+
     /// Every risk class this plan involves — the set `--allow` must cover.
     pub fn risks(&self) -> BTreeSet<RiskClass> {
         self.changes
@@ -5217,6 +5232,43 @@ mod tests {
             cs.unapproved_risks(&[RiskClass::StaleResults].into())
                 .is_empty()
         );
+    }
+
+    /// Create, alter and drop each name the module they act on; a table change, a
+    /// column rename and a plan with nothing in it name none, so a plan that
+    /// renames a column excuses no module (#3325).
+    #[test]
+    fn the_modules_a_plan_touches_are_those_it_creates_alters_or_drops() {
+        let id = |name: &str| -> ModuleId { name.parse().unwrap() };
+        let cs = ChangeSet {
+            changes: vec![
+                PlannedChange::new(Change::Module(ModuleChange::CreateModule {
+                    id: id("dbo.created"),
+                    module: Box::new(a_view()),
+                })),
+                PlannedChange::new(Change::Module(ModuleChange::AlterModule {
+                    id: id("dbo.altered"),
+                    module: Box::new(a_view()),
+                })),
+                PlannedChange::new(Change::Module(ModuleChange::DropModule {
+                    id: id("dbo.dropped"),
+                    kind: ModuleKind::View,
+                })),
+                PlannedChange::new(Change::Table(TableChange::RenameTable {
+                    uid: "t_aaaaaa".parse().unwrap(),
+                    from: "dbo.t".parse().unwrap(),
+                    to: "dbo.u".parse().unwrap(),
+                    defaults: vec![],
+                })),
+            ],
+        };
+        let touched: Vec<String> = cs
+            .touched_modules()
+            .iter()
+            .map(|id| id.raw().to_string())
+            .collect();
+        assert_eq!(touched, ["dbo.altered", "dbo.created", "dbo.dropped"]);
+        assert!(ChangeSet::default().touched_modules().is_empty());
     }
 
     #[test]

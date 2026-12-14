@@ -145,6 +145,62 @@ SELECT n.nspname AS schema_name,
                       AND d.objid = p.oid AND d.deptype = 'e')
  ORDER BY n.nspname, p.proname";
 
+/// The columns and joins [`CARRIED`] and the plan-time reader of
+/// [`crate::rename_followers`] share, so that the two cannot come to describe
+/// one catalog row in two ways. The caller says where the `pg_depend` rows
+/// `d` come from (`$from`), which of them it wants (`$filter`) and what else
+/// to select (`$extra`).
+macro_rules! referrer_rows {
+    ($extra:literal, $from:literal, $filter:literal) => {
+        concat!(
+            "\
+SELECT DISTINCT
+       CASE WHEN r.rulename = '_RETURN' AND v.oid IS NOT NULL
+            THEN pg_catalog.pg_describe_object('pg_catalog.pg_class'::regclass, v.oid, 0)
+            ELSE pg_catalog.pg_describe_object(d.classid, d.objid, d.objsubid)
+       END AS described,
+       CASE WHEN v.oid IS NOT NULL
+            THEN CASE WHEN r.rulename = '_RETURN' THEN 'view' ELSE 'rule' END
+            WHEN p.oid IS NOT NULL
+            THEN CASE WHEN p.prokind = 'p' THEN 'procedure' ELSE 'function' END
+            WHEN tg.oid IS NOT NULL THEN 'trigger'
+       END AS what,
+       COALESCE(vn.nspname, pn.nspname, tn.nspname) AS dep_schema,
+       COALESCE(v.relname, p.proname, tc.relname) AS dep_name,
+       tg.tgname AS part,
+       CASE WHEN p.oid IS NOT NULL THEN
+            (SELECT COALESCE(pg_catalog.json_agg(pg_catalog.format_type(u.ty, NULL)
+                                                 ORDER BY u.pos), '[]')::text
+               FROM pg_catalog.unnest(p.proargtypes) WITH ORDINALITY AS u(ty, pos))
+       END AS args",
+            $extra,
+            "
+  FROM ",
+            $from,
+            "
+  LEFT JOIN pg_catalog.pg_rewrite r
+    ON d.classid = 'pg_catalog.pg_rewrite'::regclass AND r.oid = d.objid
+  LEFT JOIN pg_catalog.pg_class v
+    ON v.oid = r.ev_class AND v.relkind = 'v'
+  LEFT JOIN pg_catalog.pg_namespace vn ON vn.oid = v.relnamespace
+  LEFT JOIN pg_catalog.pg_proc p
+    ON d.classid = 'pg_catalog.pg_proc'::regclass AND p.oid = d.objid
+   AND p.prokind IN ('f', 'p')
+  LEFT JOIN pg_catalog.pg_namespace pn ON pn.oid = p.pronamespace
+  LEFT JOIN pg_catalog.pg_trigger tg
+    ON d.classid = 'pg_catalog.pg_trigger'::regclass AND tg.oid = d.objid
+   AND NOT tg.tgisinternal
+  LEFT JOIN pg_catalog.pg_class tc ON tc.oid = tg.tgrelid
+  LEFT JOIN pg_catalog.pg_namespace tn ON tn.oid = tc.relnamespace
+",
+            $filter,
+            "
+ ORDER BY 1, 2, 3, 4, 5, 6"
+        )
+    };
+}
+pub(crate) use referrer_rows;
+
 /// Everything the catalog holds an edge to, described in the engine's own
 /// words — the objects a rename is carried into.
 ///
@@ -181,46 +237,14 @@ SELECT n.nspname AS schema_name,
 ///
 /// Anything else keeps the engine's description and no key, and stays
 /// reported. Left joins, so resolving one kind of row never discards another.
-const CARRIED: &str = "\
-SELECT DISTINCT
-       CASE WHEN r.rulename = '_RETURN' AND v.oid IS NOT NULL
-            THEN pg_catalog.pg_describe_object('pg_catalog.pg_class'::regclass, v.oid, 0)
-            ELSE pg_catalog.pg_describe_object(d.classid, d.objid, d.objsubid)
-       END AS described,
-       CASE WHEN v.oid IS NOT NULL
-            THEN CASE WHEN r.rulename = '_RETURN' THEN 'view' ELSE 'rule' END
-            WHEN p.oid IS NOT NULL
-            THEN CASE WHEN p.prokind = 'p' THEN 'procedure' ELSE 'function' END
-            WHEN tg.oid IS NOT NULL THEN 'trigger'
-       END AS what,
-       COALESCE(vn.nspname, pn.nspname, tn.nspname) AS dep_schema,
-       COALESCE(v.relname, p.proname, tc.relname) AS dep_name,
-       tg.tgname AS part,
-       CASE WHEN p.oid IS NOT NULL THEN
-            (SELECT COALESCE(pg_catalog.json_agg(pg_catalog.format_type(u.ty, NULL)
-                                                 ORDER BY u.pos), '[]')::text
-               FROM pg_catalog.unnest(p.proargtypes) WITH ORDINALITY AS u(ty, pos))
-       END AS args
-  FROM pg_catalog.pg_depend d
-  LEFT JOIN pg_catalog.pg_rewrite r
-    ON d.classid = 'pg_catalog.pg_rewrite'::regclass AND r.oid = d.objid
-  LEFT JOIN pg_catalog.pg_class v
-    ON v.oid = r.ev_class AND v.relkind = 'v'
-  LEFT JOIN pg_catalog.pg_namespace vn ON vn.oid = v.relnamespace
-  LEFT JOIN pg_catalog.pg_proc p
-    ON d.classid = 'pg_catalog.pg_proc'::regclass AND p.oid = d.objid
-   AND p.prokind IN ('f', 'p')
-  LEFT JOIN pg_catalog.pg_namespace pn ON pn.oid = p.pronamespace
-  LEFT JOIN pg_catalog.pg_trigger tg
-    ON d.classid = 'pg_catalog.pg_trigger'::regclass AND tg.oid = d.objid
-   AND NOT tg.tgisinternal
-  LEFT JOIN pg_catalog.pg_class tc ON tc.oid = tg.tgrelid
-  LEFT JOIN pg_catalog.pg_namespace tn ON tn.oid = tc.relnamespace
- WHERE d.refclassid = 'pg_catalog.pg_class'::regclass
+const CARRIED: &str = referrer_rows!(
+    "",
+    "pg_catalog.pg_depend d",
+    " WHERE d.refclassid = 'pg_catalog.pg_class'::regclass
    AND d.refobjid = ($1::int8)::oid
    AND d.deptype <> 'i'
-   AND ($2 = 0 OR d.refobjsubid IN (0, $2))
- ORDER BY 1, 2, 3, 4, 5, 6";
+   AND ($2 = 0 OR d.refobjsubid IN (0, $2))"
+);
 
 /// Indexes and constraints on the table whose **name** embeds the old column
 /// name. The objects keep working — measured, `ix_customer_email` is still
@@ -424,7 +448,7 @@ pub async fn rename_impact(
 /// A routine whose argument types this model cannot hold keeps no key — it
 /// stays reported, which is the safe direction — and is never read as a
 /// routine with no arguments.
-fn carried_module(
+pub(crate) fn carried_module(
     row: &Row,
     target: &RenameTarget,
 ) -> Result<(String, Option<(ModuleKind, ModuleId)>), ImpactError> {

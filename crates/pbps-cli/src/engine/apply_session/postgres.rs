@@ -42,6 +42,19 @@ impl ApplySession for pbps_pg::Postgres {
             },
             label,
         )
+        .await?;
+        // A module a rename rewrites and the plan does not restate would
+        // only be found by the comparison after the statements ran (#3325).
+        plan_session::postgres::check_renamed_modules(
+            conn,
+            &plan.changes,
+            &plan.ids,
+            pbps_diff::Side {
+                schema: stored,
+                ids: stored_ids,
+            },
+            label,
+        )
         .await
     }
     async fn preflight_limits(
