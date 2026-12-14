@@ -2483,7 +2483,9 @@ carried.
   partitions stay where they are. A policy, a sequence the table owns and a publication
   are no module and move nothing. A user rule on a view moves nothing of the
   view's own text, a materialized view and a module the recorded state does not hold are not
-  compared, and a routine body kept as text is never rewritten, so none of them is refused.
+  compared, and a name only inside a routine body kept as text is never rewritten, so none
+  of them is refused. (Such a routine's parameter and return types are edges it holds itself
+  and are followed: `RETURNS app.t` refuses a rename or move of `app.t`.)
 - **One read, kept apart from the filter.** `pbps_pg::rename_followers::edges` reads every
   target of the plan in one statement (the targets travel as one JSON text parameter, so no
   name is spliced and the statement does not change shape with the plan), and returns the

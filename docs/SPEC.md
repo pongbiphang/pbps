@@ -2658,8 +2658,10 @@ routine or trigger the engine rewrites no longer matches its declaration, and th
 declaration is what `apply` compares the database with. `plan --db` therefore
 refuses a rename whose rewritten module the plan neither restates nor drops, naming
 the module and the rename, and `apply` asks the same before its first statement
-(DEC-3325.11). A routine body kept as text is not rewritten, is not refused, and
-stays an advisory of this report.
+(DEC-3325.11). A name mentioned only inside a routine body kept as text is not
+rewritten and is not refused; it stays an advisory of this report. The routine is still
+refused where its parameter or return type names the renamed or moved table
+(`RETURNS app.t`): that is an edge the routine itself holds.
 A module that reads a renamed column only through a column alias list keeps its text, and
 the refusal covers it all the same, because `plan` runs no rename to tell the two apart; the
 refusal says so and names the way through. A view that names a renamed table's type only in
