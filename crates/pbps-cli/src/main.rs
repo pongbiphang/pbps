@@ -158,6 +158,16 @@ fn report_unexpressible(
     errors
 }
 
+/// What an offline plan could not read, as notes a JSON consumer keys on: the
+/// same evidence the human report gives (SPEC §9.8).
+fn skipped_notes(
+    skipped: &[pbps_diff::order::deployment::schedule::Skipped],
+) -> impl Iterator<Item = output::Finding> + '_ {
+    skipped
+        .iter()
+        .map(|skip| output::Finding::note(skip.id(), skip.to_string()))
+}
+
 /// The note that `renamed_from` annotations the identity file holds are now
 /// redundant, with the `fmt` that strips them.
 fn say_redundant_annotations(json: bool, findings: &mut Vec<output::Finding>) {
@@ -6272,10 +6282,16 @@ fn cmd_plan(
             &report::describe_planned,
         );
         if !refused_deletes.is_empty() {
-            if !json {
-                // The rest were printed as they were found; the policy's are
-                // rendered with the plan, which a refused delete never reaches.
+            // The rest were printed as they were found. The policy's findings
+            // and what the preview could not read are rendered with the plan,
+            // which a refused delete never reaches.
+            if json {
+                findings.extend(skipped_notes(&skipped));
+            } else {
                 eprint!("{}", output::human(&findings[policy_from..]));
+                for skip in &skipped {
+                    eprintln!("  {skip}");
+                }
             }
             return Err(report_unexpressible(json, refused_deletes, findings).into());
         }
@@ -6329,11 +6345,7 @@ fn cmd_plan(
         // reports (SPEC §9.8), so a preview's silence about a catalog fact is
         // never read as "nothing there".
         if json {
-            findings.extend(
-                skipped
-                    .iter()
-                    .map(|skip| output::Finding::note(skip.id(), skip.to_string())),
-            );
+            findings.extend(skipped_notes(&skipped));
         }
 
         // ADR-0003 decision 3: whether ONLINE exists is an edition question, and an

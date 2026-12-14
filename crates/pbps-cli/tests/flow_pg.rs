@@ -3745,6 +3745,18 @@ fn a_rebuilt_default_of_a_referencing_column_is_refused_beside_the_parent_delete
     }
     assert!(!plan.exists(), "{said}");
 
+    // The machine report keeps what the plan gathered before the refusal: a
+    // comment the target holds that no declaration describes, here.
+    on_server(connection, "COMMENT ON TABLE app.ticket IS 'kept'");
+    let o = d.run(&[&args[..], &["--format", "json"]].concat());
+    let json = stdout(&o);
+    assert_ne!(code(&o), 0, "{json}{}", stderr(&o));
+    for id in ["change.unexpressible", "plan.undeclared-comments"] {
+        assert!(json.contains(id), "{id}: {json}");
+    }
+    assert!(!plan.exists(), "{json}");
+    on_server(connection, "COMMENT ON TABLE app.ticket IS NULL");
+
     // Negative: the same rebuild with no row deleted plans and applies.
     std::fs::write(&status, rows("    \"1\": {}\n    \"2\": {}\n")).unwrap();
     d.commit();

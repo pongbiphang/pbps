@@ -1276,6 +1276,11 @@ pub(super) async fn plan_db_selected(
         }
         .await;
         let rollback = conn.rollback(&planning_framing).await;
+        // A refusal in there, a delete beside a reference change among them, is
+        // reported with what the plan had gathered (#1703).
+        if json && checks.is_err() {
+            carried.clone_from(&findings);
+        }
         let (mut cs, rename_evidence, dependents, rebuilds, drop_blockers, logical_slots, fills) =
             checks?;
         rollback?;

@@ -9500,6 +9500,65 @@ fn a_refused_delete_reports_what_it_gathered_as_it_stands() {
     assert!(stdout(&o).contains("pbps fmt"), "{}", stdout(&o));
 }
 
+/// What an offline preview could not read is said beside a refused delete, as
+/// it is beside a plan: a dropped role's members are read only by `plan --db`
+/// (SPEC §9.8, DEC-3439.1).
+#[test]
+fn a_refused_delete_says_what_the_preview_could_not_read() {
+    let d = Demo::new("refused-delete-unread");
+    let parent = |rows: &str| {
+        std::fs::write(
+            d.dir.join("schema/dbo.parent.yml"),
+            format!(
+                "table: dbo.parent\ncolumns:\n  code: {{type: int, nullable: false}}\n\
+                 primary_key: {{name: pk_parent, columns: [code]}}\n\
+                 data:\n  mode: exact\n  rows:\n{rows}"
+            ),
+        )
+        .unwrap();
+    };
+    let child = |ty: &str| {
+        d.table(&format!(
+            "table: dbo.t\ncolumns:\n  parent_code: {{type: {ty}}}\n\
+             foreign_keys:\n  fk_t_parent:\n    columns: [parent_code]\n    \
+             references: dbo.parent(code)\n"
+        ));
+    };
+    let role = d.dir.join("schema/reporter.role.yml");
+    parent("    \"1\": {}\n    \"2\": {}\n");
+    child("int");
+    std::fs::write(&role, "role: reporter\n").unwrap();
+    assert_eq!(code(&d.run(&["plan"])), 0);
+    d.commit();
+
+    parent("    \"1\": {}\n");
+    child("bigint");
+    std::fs::remove_file(&role).unwrap();
+    let o = d.run(&["drop-role", "reporter", "--reason", "unused"]);
+    assert_eq!(code(&o), 0, "{}{}", stdout(&o), stderr(&o));
+    let o = d.run(&["plan", "--format", "json"]);
+    let json = stdout(&o);
+    assert_ne!(code(&o), 0, "{json}");
+    for id in ["change.unexpressible", "plan.role-members-unread"] {
+        assert!(json.contains(id), "{id}: {json}");
+    }
+    let o = d.run(&["plan"]);
+    let said = format!("{}{}", stdout(&o), stderr(&o));
+    assert_ne!(code(&o), 0, "{said}");
+    assert!(said.contains("deletes rows of dbo.parent"), "{said}");
+    assert!(said.contains("A dropped role's members"), "{said}");
+
+    // Negative: with the delete gone, the role drop plans, with the same note.
+    child("int");
+    let o = d.run(&["plan", "--format", "json"]);
+    assert_eq!(code(&o), 0, "{}{}", stdout(&o), stderr(&o));
+    assert!(
+        stdout(&o).contains("plan.role-members-unread"),
+        "{}",
+        stdout(&o)
+    );
+}
+
 /// Each refused step is named as the plan lists it, with what it does and to
 /// what, one line a step (DEC-3439.1).
 #[test]
