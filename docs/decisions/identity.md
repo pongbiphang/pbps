@@ -2506,16 +2506,25 @@ carried.
   drops answers for itself.
 - **The membership is the plan's, at the step of the rename.** The statement walks
   `pg_inherits` as the database holds it, which is the membership before the plan; the
-  plan passes it, per column target, the partitions that have left their parent by the
-  target's first rename (`rename_followers::tables_gone_by_the_rename`, from
-  `PhysicalSources::members_at` at the start and before that step, the projection the
-  row-validation checks use), and the walk does not go through them. It is one statement and
-  one round trip as before. The question is therefore asked of the plan in its final order
-  (`check_final_order` at plan time, the saved plan's order in `apply`): asked with the
-  names, where the changes are still in the differ's order, the rename came before the
-  detach it follows and the partition counted as a member. Where the projection cannot be
-  read (a table the ids do not record) nothing is cut and the walk is the catalog's, which
-  over-refuses a detached partition's view as before.
+  plan passes it, per column target, the partitions that have left the target's table by
+  the target's first rename, and the walk does not go through them
+  (`rename_followers::tables_gone_by_the_rename`). The list is read off the plan in one
+  pass, in the plan's order, with no projection: a partition of the recorded state (found by
+  its identity, listed by its start name) that the plan detaches or drops has left; an
+  `AttachPartition` of that identity takes it out of the list again; the target's first
+  `RenameColumn` takes the list as it stands. One detached after the rename was renamed
+  along with it and is still walked. It is one statement and one round trip as before. The
+  question is therefore asked of the plan in its final order (`check_final_order` at plan
+  time, the saved plan's order in `apply`): asked with the names, where the changes are
+  still in the differ's order, the rename came before the detach it follows and the
+  partition counted as a member. The first version took the list from
+  `PhysicalSources::members_at` at the start and before the step, which cost the whole
+  baseline and two reads per renamed column (#3550 rounds 8 to 10); that is gone, and with it the fallback for a projection that could not be read: nothing is
+  read that can be unavailable. **Where the two differ:** a partition
+  detached and attached to *another* parent before the rename counts as a member here
+  (over-refusal); the model cannot make that plan (measured on 16.15 and 18.6: moving a
+  partition between parents in one plan is refused as "pbps can create one but not change
+  it yet"). No under-refusal against the projection was found.
 - **A plan with no rename asks nothing.** The check returns before anything is allocated or
   read when no change renames a table or a column.
 - **Apply asks again, before the first statement of a fresh run,** through

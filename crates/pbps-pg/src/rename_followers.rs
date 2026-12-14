@@ -259,7 +259,9 @@ pub fn moved_tables(names: &PlanNames<'_>) -> BTreeSet<TableName> {
 /// partition of the baseline that the plan detaches or drops has left when a
 /// later step renames the column, and one detached after the rename was renamed
 /// along with it. A partition the plan attaches again counts as a member once
-/// more, whatever it is attached to: walking it is the catalog's answer.
+/// more, whatever it is attached to: walking it is the catalog's answer, and
+/// the over-refusal a re-parenting would make is one the model cannot express
+/// in one plan (DEC-3325.11).
 ///
 /// A partition the plan attaches before the rename is not added: the walk would
 /// need the column's name in that table at the start, and a miss there is
@@ -522,7 +524,14 @@ mod tests {
 
     /// What the plan has taken out of `app.p` when it renames `n`, by start name.
     fn gone(changes: Vec<Change>) -> Vec<Vec<TableName>> {
+        gone_with(changes, |_| {})
+    }
+
+    /// [`gone`] over final ids the caller has adjusted for the renames and
+    /// creates its changes make.
+    fn gone_with(changes: Vec<Change>, ids: impl FnOnce(&mut IdsFile)) -> Vec<Vec<TableName>> {
         let (before, _, mut after) = baseline();
+        ids(&mut after);
         for change in &changes {
             if let Change::Table(TableChange::DropTable { uid, .. }) = change {
                 after.tables.remove(uid);
@@ -531,8 +540,13 @@ mod tests {
         let changes: Vec<_> = changes.into_iter().map(PlannedChange::new).collect();
         let names = PlanNames::of(&changes, &after).unwrap();
         let targets = crate::impact::rename_targets(&names);
-        assert_eq!(targets.len(), 1, "{targets:?}");
+        // The answer for the column targets only: a table rename is a target too.
         tables_gone_by_the_rename(&names, &targets, &before)
+            .into_iter()
+            .zip(&targets)
+            .filter(|(_, target)| matches!(target, RenameTarget::Column(_)))
+            .map(|(list, _)| list)
+            .collect()
     }
 
     #[test]
@@ -597,6 +611,88 @@ mod tests {
                 attach("a", "t_bbbbbb")
             ]),
             vec![vec![table("a")]]
+        );
+    }
+
+    fn rename_table(id: &str, from: &str, to: &str) -> Change {
+        Change::Table(TableChange::RenameTable {
+            uid: uid(id),
+            from: table(from),
+            to: table(to),
+            defaults: vec![],
+        })
+    }
+
+    #[test]
+    fn identity_and_start_names_decide_not_the_names_the_steps_spell() {
+        // The partition is renamed, and the parent too, before the detach and the
+        // column rename: the list still names the partition by its start name,
+        // and the target is still the parent's start name.
+        let list = gone_with(
+            vec![
+                rename_table("t_bbbbbb", "a", "a2"),
+                rename_table("t_aaaaaa", "p", "p2"),
+                detach("a2", "t_bbbbbb"),
+                Change::Column(ColumnChange::RenameColumn {
+                    uid: uid("c_bbbbbb"),
+                    table: table("p2"),
+                    from: "n".into(),
+                    to: "m".into(),
+                    table_was: Some(table("p")),
+                }),
+            ],
+            |ids| {
+                ids.tables.insert(uid("t_bbbbbb"), table("a2"));
+                ids.tables.insert(uid("t_aaaaaa"), table("p2"));
+                ids.columns.insert(uid("c_bbbbbb"), table("p2").column("m"));
+                ids.columns.insert(uid("c_aaaaaa"), table("p2").column("k"));
+            },
+        );
+        assert_eq!(list, vec![vec![table("a")]]);
+    }
+
+    #[test]
+    fn a_detach_twice_a_table_the_baseline_lacks_and_a_drop_of_the_parent_cut_nothing_wrong() {
+        // The same identity detached twice is listed once.
+        assert_eq!(
+            gone(vec![
+                detach("a", "t_bbbbbb"),
+                detach("a", "t_bbbbbb"),
+                rename()
+            ]),
+            vec![vec![table("a")]]
+        );
+        // A table the plan creates has no start name and no place in the
+        // baseline: it cannot have been walked, so it is not listed.
+        let made = Change::Table(TableChange::CreateTable {
+            uid: uid("t_dddddd"),
+            name: table("z"),
+            table: Box::new(plain()),
+            beside_default: None,
+            moves_at_most: None,
+        });
+        assert_eq!(
+            gone_with(vec![made, detach("z", "t_dddddd"), rename()], |ids| {
+                ids.tables.insert(uid("t_dddddd"), table("z"));
+            }),
+            vec![Vec::<TableName>::new()]
+        );
+        // The parent dropped after the rename, with its partitions: the
+        // rename ran first and nothing had left.
+        assert_eq!(
+            gone_with(
+                vec![
+                    rename(),
+                    drop_partition("a", "t_bbbbbb"),
+                    drop_partition("b", "t_cccccc"),
+                    drop_partition("p", "t_aaaaaa"),
+                ],
+                |ids| {
+                    ids.columns.remove(&uid("c_bbbbbb"));
+                    ids.columns.remove(&uid("c_aaaaaa"));
+                },
+            ),
+            vec![Vec::<TableName>::new()]
         );
     }
 }
