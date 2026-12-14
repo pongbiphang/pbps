@@ -139,6 +139,9 @@ pub use restoration::restoration_comparison;
 use roles::diff_roles;
 pub(crate) use roles::member_depth;
 use roles::revoke_public_execution;
+pub use rows::delete_meets_key_change::{
+    delete_refusal_names, refuse_deletes_beside_reference_changes,
+};
 use rows::diff_data;
 use rows::omitted_defaults;
 use rows::row_table;

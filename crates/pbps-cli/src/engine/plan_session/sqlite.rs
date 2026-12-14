@@ -513,6 +513,27 @@ impl PlanSession for Sqlite {
         Ok(*self)
     }
 
+    /// SQLite folds ASCII case and nothing else ([`pbps_sqlite::ident::same`]).
+    /// It manages no rows yet, so no plan of its deletes any.
+    async fn table_names_alike(
+        &self,
+        conn: &mut Conn,
+        names: &[TableName],
+    ) -> Result<Vec<(TableName, TableName)>, DbError> {
+        let _ = sqlite_conn(conn)?;
+        let same = pbps_sqlite::ident::same;
+        Ok(names
+            .iter()
+            .enumerate()
+            .flat_map(|(at, a)| {
+                names[at + 1..]
+                    .iter()
+                    .filter(|b| same(&a.schema, &b.schema) && same(&a.name, &b.name))
+                    .map(|b| (a.clone(), b.clone()))
+            })
+            .collect())
+    }
+
     /// SQLite's only managed schema is `main` (`pbps_sqlite::validate::SCHEMA`),
     /// compared ASCII case-insensitively as SQLite does: `"main"` spells
     /// itself, `"MAIN"` spells `"main"` (so `refuse_wrongly_spelt` catches the
@@ -1311,6 +1332,23 @@ mod tests {
         // Negative: schemas other than `main` are absent, not spelt back.
         assert_eq!(spelled["other"], None);
         assert_eq!(spelled["public"], None);
+    }
+
+    #[test]
+    fn table_names_alike_pairs_names_that_differ_in_ascii_case_alone() {
+        let (_tmp, mut conn) = TempDb::create();
+        let dialect = Sqlite::default();
+        let name = |n: &str| TableName::new("main", n);
+        // Negative: `é` and `É` are two names, and so are two different ones.
+        let names = [
+            name("Items"),
+            name("é"),
+            name("items"),
+            name("É"),
+            name("other"),
+        ];
+        let alike = now(dialect.table_names_alike(&mut conn, &names)).expect("alike");
+        assert_eq!(alike, [(name("Items"), name("items"))]);
     }
 
     #[test]

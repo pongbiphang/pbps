@@ -5692,13 +5692,33 @@ mod tests {
             let ids = pbps_diff::resolve(base, &IdsFile::default(), &[], &context)
                 .unwrap()
                 .ids;
-            let side = |schema| pbps_diff::Side { schema, ids: &ids };
-            pbps_diff::diff(
-                side(base),
-                side(declared),
-                &super::Postgres::new(),
-                &Hints::default(),
-            )
+            // As `plan` does: a table only the declarations hold has its own
+            // identity, so its create and its keys are planned.
+            let declared_ids = pbps_diff::resolve(declared, &ids, &[], &context)
+                .unwrap()
+                .ids;
+            let before = pbps_diff::Side {
+                schema: base,
+                ids: &ids,
+            };
+            let after = pbps_diff::Side {
+                schema: declared,
+                ids: &declared_ids,
+            };
+            let plan = pbps_diff::diff(before, after, &super::Postgres::new(), &Hints::default())?;
+            // As `plan` asks it, of the list it ended with.
+            let refused = pbps_diff::refuse_deletes_beside_reference_changes(
+                before,
+                after,
+                &plan.changes,
+                &[],
+                &|p| format!("{:?}", p.change),
+            );
+            if refused.is_empty() {
+                Ok(plan)
+            } else {
+                Err(refused)
+            }
         };
         let order = |base: &Schema, declared: &Schema| -> Vec<String> {
             planned(base, declared)
@@ -5822,14 +5842,32 @@ mod tests {
             ),
             "{errors:?}"
         );
-        // Negative: a referencing table this plan creates gets its key in
-        // class 13, after every row, so nothing refuses its rows.
-        planned(
+        // A referencing table this plan creates brings a key into the table,
+        // so it is refused beside the delete (DEC-3439.1).
+        let errors = planned(
             &held,
             &referencing(exact(shaped("integer", true, &["a", "c"]))),
         )
+        .unwrap_err();
+        assert!(
+            matches!(
+                errors.as_slice(),
+                [pbps_diff::DiffError::DeleteBesideReferenceChange { what, .. }]
+                    if what
+                        .iter()
+                        .any(|w| w.starts_with("app.r: ") && w.contains("AddForeignKey"))
+            ),
+            "{errors:?}"
+        );
+        // Negative: with no delete, the new table's key comes in class 13,
+        // after every row, so nothing refuses its rows.
+        planned(
+            &held,
+            &referencing(exact(shaped("integer", true, &["a", "b", "c"]))),
+        )
         .expect("the key is added after the rows");
-        // Nor a key this plan adds to a table it has.
+        // A key this plan adds to a table it has is refused beside the delete
+        // before the identity question arises (DEC-3439.1).
         let mut unkeyed = held_r.clone();
         unkeyed
             .tables
@@ -5837,11 +5875,18 @@ mod tests {
             .unwrap()
             .foreign_keys
             .clear();
-        planned(
+        let errors = planned(
             &unkeyed,
             &referencing(exact(shaped("integer", true, &["a", "c"]))),
         )
-        .expect("the key is added after the rows");
+        .unwrap_err();
+        assert!(
+            matches!(
+                errors.as_slice(),
+                [pbps_diff::DiffError::DeleteBesideReferenceChange { .. }]
+            ),
+            "{errors:?}"
+        );
         // Negative: inserting without deleting keeps both in class 9, where
         // the referencing rows follow, and plans.
         let mut kept = held_r.clone();

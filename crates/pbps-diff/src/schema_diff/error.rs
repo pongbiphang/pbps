@@ -582,4 +582,19 @@ pub enum DiffError {
         pbps_model::escape::Escaped(.reason),
     )]
     StaleNamesUnanswered { reason: String },
+
+    /// A plan that deletes rows of a table and also changes the schema of what
+    /// references it (DEC-3439.1). The pre-delete probe counts the referencing
+    /// rows over the schema as it is stored before the first statement, so the
+    /// two go in separate plans. `what` names each step and why it is one, in
+    /// plan order, and counts the rest when there are many.
+    #[error(
+        "this plan deletes rows of {table} and also changes the schema of what references it: \
+         {}. The rows a delete reaches are counted over the schema as it is stored before the \
+         plan runs, so put those changes and the delete in two plans, in whichever order both \
+         apply: usually the changes first, then the delete (DEC-3439.1)",
+        what.join("; "),
+        table = .table.shown(),
+    )]
+    DeleteBesideReferenceChange { table: TableName, what: Vec<String> },
 }

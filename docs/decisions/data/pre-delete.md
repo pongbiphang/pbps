@@ -1043,3 +1043,74 @@ already probes the projected child and parent after the plan's row changes
 one orphan counted by that probe; deleting the child or setting its reference
 to NULL leaves none. Applying those three plans agrees. The pre-delete count
 need not duplicate that planned-key check.
+
+<a id="dec-3439-1"></a>
+
+**DEC-3439.1. A plan that deletes rows of a table and changes what references
+it is refused; the probe counts stored rows only (#3439).** The count the
+pre-delete probe gives is over the keys and columns as they stand before the
+first statement. It used to simulate the rest of the plan to stay true: keys
+the plan adds and drops, columns it adds, retypes and recollates, and the
+parent rows that survive. Each rule was found one review at a time, and a third
+engine would have had to repeat all of them.
+
+`plan` now refuses the combination, once, in `pbps-diff`, for every engine,
+by what a step acts on. For each table T a plan deletes rows of, the
+**reference family** of T is:
+
+- every table that holds a foreign key into T, in the base or the declared
+  schema, which is T itself only where T references a deleted table;
+- every table of those tables' partition trees, on either side: up to the root
+  and every partition under it, the DEFAULT one among them;
+- the types the columns of those tables use, and the domains they are built on,
+  on either side.
+
+The plan is refused when it holds any step other than a row change whose subject
+is in some deleted table's family: a step on a family table, a step on a family
+type, or a foreign key into T added or dropped, whatever table holds it. A step
+on no table or type (a module, an extension, a role) does not count; what it
+makes a plan do to a family table is a step of the final plan and counts there.
+
+A name stands for the object on both sides: each family table and type is held
+under its base name and its declared one, so a rename hides nothing.
+
+A key writes its parent's name, and a target may read two spellings as one
+table. `plan --db` asks the target which of them it reads as one (SQL Server,
+under its catalog collation, as #1625 asks of a history; PostgreSQL quotes every
+name, so none). Offline `plan` compares names as written, as #1625's offline
+check does. On a case-insensitive database such a key does not apply anyway:
+`apply` reads the parent's own spelling back and rolls back. The refusal is made
+at `plan` all the same, since the rule promises it there.
+
+The rule replaced a list of the ways a step can change which rows reference the
+deleted ones (keys, referencing columns, default sources, partition moves).
+Each review found another: the DEFAULT partition's rows moving when a sibling is
+created was the last. A list of mechanisms is the simulation #3439 removes.
+
+**It refuses more than it must, on purpose.** Refused, though the delete would
+have reached the same rows: an index added on a child table, a column of a child
+that no key holds, a comment on it, a sibling partition under another
+partition's key, a type only an unrelated column of a child uses, and a table
+that takes a family table's old name in the same plan. The remedy is always two
+plans, in whichever order both apply: usually the schema changes first, then
+the delete; a check that only the deleted rows violate goes after the delete.
+
+The refusal is asked once, of the final plan, whatever pass added a step. The
+differ's list is not that plan: a default whose text is unchanged is still
+released and restored around a module that is rebuilt, or when its binding
+changed, and asking at each source of steps left a hole for every new one.
+`verify`, `state diff` and `diff --db` do not ask: two plans applied in turn are
+one difference to them, and no fault.
+
+What the probe still does: count the stored rows, leave out and add the rows
+the plan itself writes, and refuse an incomplete count. The delete's own guard
+is unchanged.
+
+**A key the declarations do not hold** is not in the differ's sight. The
+delete's own guard counts the rows referencing the deleted row when it runs, so
+such a key refuses the delete there and the transaction rolls back. It is not a
+pre-flight refusal: the count before the first statement reads the stored cells,
+and a column the plan converts can move a value onto the deleted row's after it.
+
+On PostgreSQL, the simulation terms it makes unreachable are removed in the
+next PR; SQL Server's are removed after that, behind the same refusal.

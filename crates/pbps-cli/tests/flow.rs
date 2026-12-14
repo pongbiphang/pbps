@@ -3118,6 +3118,70 @@ fn a_key_to_a_case_variant_of_a_history_is_refused_under_the_collation() {
     assert!(!stderr(&o).contains("13565"), "{}", stderr(&o));
 }
 
+/// A key that writes its parent under a case variant of a table's name is a
+/// key into that table on a case-insensitive database, and `plan --db` refuses
+/// it beside a delete of the table's rows (DEC-3439.1). On a case-sensitive
+/// database the variant is another table, and the same revision is planned.
+#[test]
+#[ignore = "needs a live SQL Server; set PBPS_TEST_DB (see scripts/live-tests.sh)"]
+fn a_key_to_a_case_variant_of_a_deleted_table_is_refused_under_the_collation() {
+    let server = std::env::var("PBPS_TEST_DB").expect("PBPS_TEST_DB is not set");
+    let plan = |slug: &str, collation: &str| {
+        let own = OwnDatabase::collated(&server, &slug.replace('-', "_"), collation);
+        let d = Demo::new(slug);
+        let parent = |rows: &str| {
+            std::fs::write(
+                d.dir.join("schema/dbo.Parent.yml"),
+                format!(
+                    "table: dbo.Parent\ncolumns:\n  code: {{type: int, nullable: false}}\n\
+                     primary_key: {{name: pk_parent, columns: [code]}}\n\
+                     data:\n  mode: exact\n  rows:\n{rows}"
+                ),
+            )
+            .unwrap();
+        };
+        let child = |key: &str| {
+            d.table(&format!(
+                "table: dbo.t\ncolumns:\n  parent_code: {{type: int}}\n{key}"
+            ));
+        };
+        parent("    \"1\": {}\n    \"2\": {}\n");
+        child("");
+        assert_eq!(code(&d.run(&["plan"])), 0);
+        d.commit();
+        let o = d.run(&["bootstrap", "--db", own.connection()]);
+        assert_eq!(code(&o), 0, "{}{}", stdout(&o), stderr(&o));
+        // The table the case-sensitive database has under the variant.
+        if collation.contains("_CS_") {
+            on_server(
+                own.connection(),
+                "CREATE TABLE dbo.parent (code int NOT NULL CONSTRAINT pk_lower PRIMARY KEY);",
+            );
+        }
+        parent("    \"1\": {}\n");
+        child(
+            "foreign_keys:\n  fk_t_parent:\n    columns: [parent_code]\n    \
+             references: dbo.parent(code)\n",
+        );
+        d.run(&["plan", "--db", own.connection()])
+    };
+
+    let o = plan("variant-delete-ci", "Latin1_General_100_CI_AS");
+    let said = format!("{}{}", stdout(&o), stderr(&o));
+    assert_ne!(code(&o), 0, "{said}");
+    for words in [
+        "deletes rows of dbo.Parent and also changes the schema of what references it",
+        "dbo.t: + foreign key fk_t_parent (it is foreign key fk_t_parent into dbo.Parent)",
+    ] {
+        assert!(said.contains(words), "{words}: {said}");
+    }
+
+    let o = plan("variant-delete-cs", "Latin1_General_100_CS_AS");
+    assert_eq!(code(&o), 0, "{}{}", stdout(&o), stderr(&o));
+    assert!(stdout(&o).contains("fk_t_parent"), "{}", stdout(&o));
+    assert!(stdout(&o).contains("- row 2"), "{}", stdout(&o));
+}
+
 /// #1684: `bootstrap --sql --db` writes its script only as the build's last
 /// step, once every refusal has passed (one after the build is pinned in
 /// `flow_pg`'s definer test). Written first, it replaced the file with a script the same
@@ -9300,6 +9364,244 @@ fn a_date_or_time_is_taken_as_the_value_the_engine_reads() {
         assert!(stderr(&o).contains(needle), "{needle}: {}", stderr(&o));
     }
     on_server(&connection, stored);
+}
+
+/// Offline `plan` asks the delete refusal of its own finished list, as
+/// `plan --db` does (DEC-3439.1).
+#[test]
+fn an_offline_plan_refuses_a_delete_beside_a_change_to_what_references_it() {
+    let d = Demo::new("offline-delete-reference");
+    let parent = |rows: &str| {
+        std::fs::write(
+            d.dir.join("schema/dbo.parent.yml"),
+            format!(
+                "table: dbo.parent\ncolumns:\n  code: {{type: int, nullable: false}}\n\
+                 primary_key: {{name: pk_parent, columns: [code]}}\n\
+                 data:\n  mode: exact\n  rows:\n{rows}"
+            ),
+        )
+        .unwrap();
+    };
+    let child = |ty: &str| {
+        d.table(&format!(
+            "table: dbo.t\ncolumns:\n  parent_code: {{type: {ty}}}\n\
+             foreign_keys:\n  fk_t_parent:\n    columns: [parent_code]\n    \
+             references: dbo.parent(code)\nfilegroup: fgx\n"
+        ));
+    };
+    let both = "    \"1\": {}\n    \"2\": {}\n";
+    parent(both);
+    child("int");
+    assert_eq!(code(&d.run(&["plan"])), 0);
+    d.commit();
+
+    parent("    \"1\": {}\n");
+    child("bigint");
+    let o = d.run(&["plan"]);
+    let said = format!("{}{}", stdout(&o), stderr(&o));
+    assert_ne!(code(&o), 0, "{said}");
+    for words in [
+        "deletes rows of dbo.parent and also changes the schema of what references it",
+        "dbo.t: ~ parent_code type int -> bigint",
+    ] {
+        assert!(said.contains(words), "{words}: {said}");
+    }
+    // The machine report keeps what the plan gathered before the refusal, the
+    // unchecked filegroup here, and no plan is written.
+    let out = d.dir.join("refused.plan.json");
+    let o = d.run(&["plan", "--format", "json", "--out", out.to_str().unwrap()]);
+    let json = stdout(&o);
+    assert_ne!(code(&o), 0, "{json}");
+    for id in ["change.unexpressible", "plan.filegroup-unchecked"] {
+        assert!(json.contains(id), "{id}: {json}");
+    }
+    assert!(!out.exists());
+
+    // Negative: the delete alone is planned.
+    child("int");
+    let o = d.run(&["plan"]);
+    assert_eq!(code(&o), 0, "{}{}", stdout(&o), stderr(&o));
+}
+
+/// What an offline plan gathered before refusing a delete is reported as it
+/// stands (DEC-3439.1). A refused plan writes no identity file, so a rename it
+/// absorbed is not called redundant: `fmt` reads the file on disk and would
+/// find nothing to strip. A policy finding, rendered with a plan the refusal
+/// never reaches, is said beside the refusal.
+#[test]
+fn a_refused_delete_reports_what_it_gathered_as_it_stands() {
+    let d = Demo::new("refused-delete-gathered");
+    let parent = |rows: &str| {
+        std::fs::write(
+            d.dir.join("schema/dbo.parent.yml"),
+            format!(
+                "table: dbo.parent\ncolumns:\n  code: {{type: int, nullable: false}}\n\
+                 primary_key: {{name: pk_parent, columns: [code]}}\n\
+                 data:\n  mode: exact\n  rows:\n{rows}"
+            ),
+        )
+        .unwrap();
+    };
+    let child = |head: &str, note: &str| {
+        d.table(&format!(
+            "{head}columns:\n  parent_code: {{type: int}}\n  note: {{type: {note}}}\n\
+             foreign_keys:\n  fk_t_parent:\n    columns: [parent_code]\n    \
+             references: dbo.parent(code)\n"
+        ));
+    };
+    let both = "    \"1\": {}\n    \"2\": {}\n";
+    parent(both);
+    child("table: dbo.t\n", "int");
+    assert_eq!(code(&d.run(&["plan"])), 0);
+    d.commit();
+
+    parent("    \"1\": {}\n");
+    child("table: dbo.t2\nrenamed_from: dbo.t\n", "int");
+    let o = d.run(&["plan", "--format", "json"]);
+    let json = stdout(&o);
+    assert_ne!(code(&o), 0, "{json}");
+    assert!(json.contains("change.unexpressible"), "{json}");
+    assert!(!json.contains("fmt.redundant-annotation"), "{json}");
+    let o = d.run(&["plan"]);
+    assert_ne!(code(&o), 0, "{}{}", stdout(&o), stderr(&o));
+    assert!(!stdout(&o).contains("pbps fmt"), "{}", stdout(&o));
+
+    child("table: dbo.t\n", "smallint");
+    let o = d.run(&["plan"]);
+    let said = format!("{}{}", stdout(&o), stderr(&o));
+    assert_ne!(code(&o), 0, "{said}");
+    assert!(said.contains("deletes rows of dbo.parent"), "{said}");
+    assert!(said.contains("depends on what is already stored"), "{said}");
+
+    // Negative: the rename alone is planned, absorbed, and called redundant.
+    parent(both);
+    child("table: dbo.t2\nrenamed_from: dbo.t\n", "int");
+    let o = d.run(&["plan", "--format", "json"]);
+    assert_eq!(code(&o), 0, "{}{}", stdout(&o), stderr(&o));
+    assert!(
+        stdout(&o).contains("fmt.redundant-annotation"),
+        "{}",
+        stdout(&o)
+    );
+    d.commit();
+
+    // Once the identity file holds the rename, a refused delete still says so:
+    // `fmt` strips the annotation whatever this plan ends in.
+    parent("    \"1\": {}\n");
+    child("table: dbo.t2\nrenamed_from: dbo.t\n", "smallint");
+    let o = d.run(&["plan", "--format", "json"]);
+    let json = stdout(&o);
+    assert_ne!(code(&o), 0, "{json}");
+    for id in ["change.unexpressible", "fmt.redundant-annotation"] {
+        assert!(json.contains(id), "{id}: {json}");
+    }
+    let o = d.run(&["plan"]);
+    assert_ne!(code(&o), 0, "{}{}", stdout(&o), stderr(&o));
+    assert!(stdout(&o).contains("pbps fmt"), "{}", stdout(&o));
+}
+
+/// What an offline preview could not read is said beside a refused delete, as
+/// it is beside a plan: a dropped role's members are read only by `plan --db`
+/// (SPEC §9.8, DEC-3439.1).
+#[test]
+fn a_refused_delete_says_what_the_preview_could_not_read() {
+    let d = Demo::new("refused-delete-unread");
+    let parent = |rows: &str| {
+        std::fs::write(
+            d.dir.join("schema/dbo.parent.yml"),
+            format!(
+                "table: dbo.parent\ncolumns:\n  code: {{type: int, nullable: false}}\n\
+                 primary_key: {{name: pk_parent, columns: [code]}}\n\
+                 data:\n  mode: exact\n  rows:\n{rows}"
+            ),
+        )
+        .unwrap();
+    };
+    let child = |ty: &str| {
+        d.table(&format!(
+            "table: dbo.t\ncolumns:\n  parent_code: {{type: {ty}}}\n\
+             foreign_keys:\n  fk_t_parent:\n    columns: [parent_code]\n    \
+             references: dbo.parent(code)\n"
+        ));
+    };
+    let role = d.dir.join("schema/reporter.role.yml");
+    parent("    \"1\": {}\n    \"2\": {}\n");
+    child("int");
+    std::fs::write(&role, "role: reporter\n").unwrap();
+    assert_eq!(code(&d.run(&["plan"])), 0);
+    d.commit();
+
+    parent("    \"1\": {}\n");
+    child("bigint");
+    std::fs::remove_file(&role).unwrap();
+    let o = d.run(&["drop-role", "reporter", "--reason", "unused"]);
+    assert_eq!(code(&o), 0, "{}{}", stdout(&o), stderr(&o));
+    let o = d.run(&["plan", "--format", "json"]);
+    let json = stdout(&o);
+    assert_ne!(code(&o), 0, "{json}");
+    for id in ["change.unexpressible", "plan.role-members-unread"] {
+        assert!(json.contains(id), "{id}: {json}");
+    }
+    let o = d.run(&["plan"]);
+    let said = format!("{}{}", stdout(&o), stderr(&o));
+    assert_ne!(code(&o), 0, "{said}");
+    assert!(said.contains("deletes rows of dbo.parent"), "{said}");
+    assert!(said.contains("A dropped role's members"), "{said}");
+
+    // Negative: with the delete gone, the role drop plans, with the same note.
+    child("int");
+    let o = d.run(&["plan", "--format", "json"]);
+    assert_eq!(code(&o), 0, "{}{}", stdout(&o), stderr(&o));
+    assert!(
+        stdout(&o).contains("plan.role-members-unread"),
+        "{}",
+        stdout(&o)
+    );
+}
+
+/// Each refused step is named as the plan lists it, with what it does and to
+/// what, one line a step (DEC-3439.1).
+#[test]
+fn a_refused_delete_names_each_step_beside_it() {
+    let d = Demo::new("refused-delete-steps");
+    let parent = |rows: &str| {
+        std::fs::write(
+            d.dir.join("schema/dbo.parent.yml"),
+            format!(
+                "table: dbo.parent\ncolumns:\n  code: {{type: int, nullable: false}}\n\
+                 primary_key: {{name: pk_parent, columns: [code]}}\n\
+                 data:\n  mode: exact\n  rows:\n{rows}"
+            ),
+        )
+        .unwrap();
+    };
+    let child = |parts: &str| {
+        d.table(&format!(
+            "table: dbo.t\ncolumns:\n  parent_code: {{type: int}}\n  note: {{type: int}}\n\
+             foreign_keys:\n  fk_t_parent:\n    columns: [parent_code]\n    \
+             references: dbo.parent(code)\n{parts}"
+        ));
+    };
+    parent("    \"1\": {}\n    \"2\": {}\n");
+    child("");
+    assert_eq!(code(&d.run(&["plan"])), 0);
+    d.commit();
+
+    parent("    \"1\": {}\n");
+    child(
+        "indexes:\n  ix_note: {columns: [note]}\n  ix_parent: {columns: [parent_code]}\n\
+         checks:\n  ck_note: {expression: note > 0}\n",
+    );
+    let o = d.run(&["plan"]);
+    let said = format!("{}{}", stdout(&o), stderr(&o));
+    assert_ne!(code(&o), 0, "{said}");
+    for words in [
+        "dbo.t: + index ix_note (",
+        "dbo.t: + index ix_parent (",
+        "dbo.t: + check constraint ck_note (",
+    ] {
+        assert!(said.contains(words), "{words}: {said}");
+    }
 }
 
 /// One revision that retypes a column and deletes an undeclared row from the
@@ -15908,7 +16210,11 @@ fn connected_plan_json_reports_unsupported_online_edition_as_a_finding() {
 
 /// A declared child row the plan does not name stays where it is, and the
 /// parent delete that would take it out is refused — with a retype of both key
-/// endpoints in the same plan, and without (issue #502).
+/// endpoints in the same revision, and without (issue #502).
+///
+/// With the retype there is no plan at all: a delete beside a change to what
+/// references the deleted row is refused at plan time, whatever the child's
+/// declaration says about it (DEC-3439.1).
 ///
 /// The review that prompted this proposed restoring unchanged foreign keys
 /// before the DML so that `ON DELETE CASCADE` could remove an unchanged child.
@@ -16011,6 +16317,36 @@ fn a_declared_child_row_survives_a_parent_delete_with_and_without_a_retype() {
         d.commit();
         let plan = d.dir.join("plan.json");
         let o = d.run(&["plan", "--db", &connection, "--out", plan.to_str().unwrap()]);
+        let rows = |sql: &str| {
+            rt.block_on(async {
+                let mut c = connect_live(&connection).await.expect("connect");
+                let r = c.query(sql).await.expect(sql);
+                r[0].try_get_at::<i32>(0).unwrap().unwrap()
+            })
+        };
+        if retyped {
+            let out = format!("{}{}", stdout(&o), stderr(&o));
+            assert_ne!(code(&o), 0, "cell {cell}: there is no such plan: {out}");
+            for words in [
+                "deletes rows of dbo.parent and also changes the schema of what references it",
+                "dbo.child: ~ parent_code type ",
+                "in two plans, in whichever order both apply",
+            ] {
+                assert!(out.contains(words), "cell {cell}: {words}: {out}");
+            }
+            // Nothing is written: no plan file, and the database is still what
+            // bootstrap recorded, both rows included.
+            assert!(!plan.exists(), "cell {cell}: {out}");
+            let v = d.run(&["verify", "--db", &connection]);
+            assert_eq!(code(&v), 0, "cell {cell}: {}{}", stdout(&v), stderr(&v));
+            assert_eq!(rows("SELECT COUNT(*) FROM dbo.parent;"), 2, "cell {cell}");
+            assert_eq!(
+                rows("SELECT COUNT(*) FROM dbo.child WHERE parent_code = 1;"),
+                1,
+                "cell {cell}: the child row must be untouched"
+            );
+            continue;
+        }
         assert_eq!(code(&o), 0, "cell {cell}: {}{}", stdout(&o), stderr(&o));
         let o = d.run(&[
             "apply",
@@ -16027,13 +16363,6 @@ fn a_declared_child_row_survives_a_parent_delete_with_and_without_a_retype() {
             "data-update,data-delete,destructive,constraint,narrowing,not-null,rename",
         ]);
         let out = format!("{}{}", stdout(&o), stderr(&o));
-        let rows = |sql: &str| {
-            rt.block_on(async {
-                let mut c = connect_live(&connection).await.expect("connect");
-                let r = c.query(sql).await.expect(sql);
-                r[0].try_get_at::<i32>(0).unwrap().unwrap()
-            })
-        };
         match child {
             Child::Unchanged => {
                 assert_ne!(
@@ -16043,13 +16372,9 @@ fn a_declared_child_row_survives_a_parent_delete_with_and_without_a_retype() {
                 );
                 // And it is refused over the row that would be orphaned,
                 // before any user data moves: both rows are where bootstrap
-                // left them. The two plans refuse in different words — the
-                // pre-delete count for the ordinary one, the rebuilt key's
-                // own check when the endpoints are retyped — and naming both
-                // is the point of the matrix.
+                // left them.
                 assert!(
-                    out.contains("still reference dbo.parent row `1`")
-                        || out.contains("no matching parent"),
+                    out.contains("still reference dbo.parent row `1`"),
                     "cell {cell}: the refusal must name the row it protects: {out}"
                 );
                 assert!(

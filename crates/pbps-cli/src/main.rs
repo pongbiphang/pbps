@@ -134,6 +134,55 @@ impl Found {
 #[error("{} change(s) cannot be expressed", .0.len())]
 pub struct Unexpressible(Vec<pbps_diff::DiffError>);
 
+/// Says each difference `plan` cannot express, in the form asked for.
+///
+/// Structured, not wrapped through `or_unanswerable`: there is one error per
+/// change, and collapsing them into a single message would throw away the
+/// column name that is the whole remedy. Each becomes its own finding, carrying
+/// the id a future `policies:` block can re-weight. The findings `plan` had
+/// gathered before the refusal follow them, as `plan --db` keeps its own
+/// (#1703); the human form printed those as it went.
+fn report_unexpressible(
+    json: bool,
+    errors: Vec<pbps_diff::DiffError>,
+    beside: Vec<output::Finding>,
+) -> Unexpressible {
+    let errors = Unexpressible(errors);
+    if json {
+        let mut findings = errors.findings();
+        findings.extend(beside);
+        output::unanswerable("plan", findings);
+    } else {
+        errors.print_human();
+    }
+    errors
+}
+
+/// What an offline plan could not read, as notes a JSON consumer keys on: the
+/// same evidence the human report gives (SPEC §9.8).
+fn skipped_notes(
+    skipped: &[pbps_diff::order::deployment::schedule::Skipped],
+) -> impl Iterator<Item = output::Finding> + '_ {
+    skipped
+        .iter()
+        .map(|skip| output::Finding::note(skip.id(), skip.to_string()))
+}
+
+/// The note that `renamed_from` annotations the identity file holds are now
+/// redundant, with the `fmt` that strips them.
+fn say_redundant_annotations(json: bool, findings: &mut Vec<output::Finding>) {
+    findings.push(
+        output::Finding::note(
+            "fmt.redundant-annotation",
+            "the `renamed_from` annotation(s) absorbed into the identity file are now redundant",
+        )
+        .remedy("pbps fmt"),
+    );
+    if !json {
+        println!("run `pbps fmt` to strip the now-redundant `renamed_from` annotation(s)");
+    }
+}
+
 impl Unexpressible {
     fn findings(&self) -> Vec<output::Finding> {
         self.0
@@ -5966,22 +6015,19 @@ fn cmd_plan(
         let ids_to_write = stale.then(|| res.ids.clone());
 
         // plan never rewrites the user's YAML (SPEC §6.2), so without this line
-        // nothing tells the author that the annotations they just had absorbed are now
+        // nothing tells the author that the annotations they had absorbed are now
         // redundant — and CI's `pbps fmt --check` fails on exactly that, with no local
-        // signal that anything was left undone.
-        if loaded.intents.iter().any(|i| {
-            pbps_diff::intent_is_absorbed(i, &res.ids, RenameSource::of(i, &loaded.schema))
-        }) {
-            findings.push(
-            output::Finding::note(
-                "fmt.redundant-annotation",
-                "the `renamed_from` annotation(s) just absorbed into the identity file are now redundant",
-            )
-            .remedy("pbps fmt"),
-        );
-            if !json {
-                println!("run `pbps fmt` to strip the now-redundant `renamed_from` annotation(s)");
-            }
+        // signal that anything was left undone. Said of the identity file `fmt`
+        // reads: what it holds on disk now, whatever this run ends in, and below,
+        // what this run writes into it. A refused plan writes nothing.
+        let absorbed = |held: &IdsFile| {
+            loaded.intents.iter().any(|i| {
+                pbps_diff::intent_is_absorbed(i, held, RenameSource::of(i, &loaded.schema))
+            })
+        };
+        let absorbed_on_disk = absorbed(&ids);
+        if absorbed_on_disk {
+            say_redundant_annotations(json, &mut findings);
         }
 
         if base.is_empty_fallback {
@@ -6067,20 +6113,7 @@ fn cmd_plan(
             dialect.as_ref(),
             &hints,
         )
-        .map_err(|errors| {
-            // Structured, not wrapped through `or_unanswerable`: the differ hands
-            // back one error per change it cannot express, and collapsing them into
-            // a single message would throw away the column name that is the whole
-            // remedy. Each becomes its own finding, carrying the id a future
-            // `policies:` block can re-weight.
-            let errors = Unexpressible(errors);
-            if json {
-                output::unanswerable("plan", errors.findings());
-            } else {
-                errors.print_human();
-            }
-            errors
-        })?;
+        .map_err(|errors| report_unexpressible(json, errors, std::mem::take(&mut findings)))?;
 
         // A type change the engine refuses without a conversion: asked of a
         // person when there is one to ask, and named with the command to run
@@ -6210,6 +6243,7 @@ fn cmd_plan(
             base.git_sha.as_ref(),
         );
         let refused = policy.iter().any(|f| f.severity == output::Severity::Error);
+        let policy_from = findings.len();
         findings.extend(policy);
         let finished = offline_order_outcome(
             json,
@@ -6231,6 +6265,37 @@ fn cmd_plan(
         )?;
         let cs = finished.changes();
 
+        // Asked here and in `plan --db`, of the list as it will run: the passes
+        // above add steps the differ's list does not hold (DEC-3439.1).
+        let refused_deletes = pbps_diff::refuse_deletes_beside_reference_changes(
+            Side {
+                schema: &base_schema,
+                ids: &base_ids,
+            },
+            Side {
+                schema: &loaded.schema,
+                ids: &res.ids,
+            },
+            &cs.changes,
+            // No target, so names are compared as written.
+            &[],
+            &report::describe_planned,
+        );
+        if !refused_deletes.is_empty() {
+            // The rest were printed as they were found. The policy's findings
+            // and what the preview could not read are rendered with the plan,
+            // which a refused delete never reaches.
+            if json {
+                findings.extend(skipped_notes(&skipped));
+            } else {
+                eprint!("{}", output::human(&findings[policy_from..]));
+                for skip in &skipped {
+                    eprintln!("  {skip}");
+                }
+            }
+            return Err(report_unexpressible(json, refused_deletes, findings).into());
+        }
+
         // Now that the plan is known to be one this project allows. The identity
         // file is the artifact `plan` exists to maintain — it is what the MR
         // reviews and what every later comparison matches by uid — so failing to
@@ -6245,6 +6310,9 @@ fn cmd_plan(
             )?;
             if !json {
                 println!("updated {}", project.ids_dir().display());
+            }
+            if !absorbed_on_disk && absorbed(&minted) {
+                say_redundant_annotations(json, &mut findings);
             }
         }
 
@@ -6277,11 +6345,7 @@ fn cmd_plan(
         // reports (SPEC §9.8), so a preview's silence about a catalog fact is
         // never read as "nothing there".
         if json {
-            findings.extend(
-                skipped
-                    .iter()
-                    .map(|skip| output::Finding::note(skip.id(), skip.to_string())),
-            );
+            findings.extend(skipped_notes(&skipped));
         }
 
         // ADR-0003 decision 3: whether ONLINE exists is an edition question, and an

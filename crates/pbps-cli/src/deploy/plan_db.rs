@@ -1226,6 +1226,29 @@ pub(super) async fn plan_db_selected(
                 dialect.as_ref(),
                 resolution.as_ref().map(|(_, run, _)| run.changes()),
             )?;
+            // Asked here and in the offline `plan`, of the list as it will run:
+            // the resolver and the passes above add steps the differ's list
+            // does not hold (DEC-3439.1).
+            let names = pbps_diff::delete_refusal_names(
+                frame.base,
+                frame.declared,
+                &cs.changes().changes,
+            );
+            let alike = if names.is_empty() {
+                Vec::new()
+            } else {
+                dialect.table_names_alike(&mut conn, &names).await?
+            };
+            let refused = pbps_diff::refuse_deletes_beside_reference_changes(
+                frame.base,
+                frame.declared,
+                &cs.changes().changes,
+                &alike,
+                &crate::report::describe_planned,
+            );
+            if !refused.is_empty() {
+                return Err(crate::Unexpressible(refused).into());
+            }
             let checks = dialect
                 .check_final_order(&plan_state, &mut conn, cs.changes(), frame)
                 .await?;
@@ -1253,6 +1276,11 @@ pub(super) async fn plan_db_selected(
         }
         .await;
         let rollback = conn.rollback(&planning_framing).await;
+        // A refusal in there, a delete beside a reference change among them, is
+        // reported with what the plan had gathered (#1703).
+        if json && checks.is_err() {
+            carried.clone_from(&findings);
+        }
         let (mut cs, rename_evidence, dependents, rebuilds, drop_blockers, logical_slots, fills) =
             checks?;
         rollback?;

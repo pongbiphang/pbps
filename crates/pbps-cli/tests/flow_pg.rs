@@ -3698,6 +3698,73 @@ fn a_new_tables_expressions_calling_a_rebuilt_function_follow_it() {
     succeeds(d.run(&["verify", "--db", connection]));
 }
 
+/// Rebuilding a function takes an unchanged default that calls it off and puts
+/// it back, a step the differ's list does not hold. On a referencing column it
+/// is a change to what references the parent, so beside a delete of the
+/// parent's rows `plan --db` refuses it (DEC-3439.1).
+#[test]
+#[ignore = "needs a live PostgreSQL; set PBPS_TEST_PG_DB"]
+fn a_rebuilt_default_of_a_referencing_column_is_refused_beside_the_parent_delete() {
+    let server = server();
+    let own = OwnDatabase::new(&server, "delete-beside-rebuild");
+    let connection = own.connection();
+    on_server(
+        connection,
+        "CREATE SCHEMA app; \
+         CREATE FUNCTION app.f() RETURNS integer LANGUAGE sql IMMUTABLE SET search_path = pg_catalog AS $$ SELECT 1 $$; \
+         CREATE TABLE app.status (code integer CONSTRAINT status_pkey PRIMARY KEY); \
+         CREATE TABLE app.ticket (id integer PRIMARY KEY, \
+             status integer DEFAULT app.f() CONSTRAINT fk_status REFERENCES app.status); \
+         INSERT INTO app.status VALUES (1), (2)",
+    );
+    let d = Demo::new("delete-beside-rebuild");
+    succeeds(d.run(&["pull", "--db", connection]));
+    let status = d.dir.join("schema/app.status.yml");
+    let text = std::fs::read_to_string(&status).unwrap();
+    let rows = |rows: &str| format!("{text}data:\n  mode: exact\n  rows:\n{rows}");
+    std::fs::write(&status, rows("    \"1\": {}\n    \"2\": {}\n")).unwrap();
+    d.commit();
+    succeeds(d.run(&["baseline", "--db", connection, "--reason", "adopt"]));
+
+    let function = d.dir.join("schema/app.f%28%29.function.yml");
+    let body = std::fs::read_to_string(&function).unwrap();
+    assert!(body.contains("SELECT 1"), "{body}");
+    std::fs::write(&function, body.replace("SELECT 1", "SELECT 1 + 0")).unwrap();
+    std::fs::write(&status, rows("    \"1\": {}\n")).unwrap();
+    d.commit();
+    let plan = d.dir.join("plan.json");
+    let args = ["plan", "--db", connection, "--out", plan.to_str().unwrap()];
+    let o = d.run(&args);
+    let said = format!("{}{}", stdout(&o), stderr(&o));
+    assert_ne!(code(&o), 0, "{said}");
+    for words in [
+        "deletes rows of app.status and also changes the schema of what references it",
+        "app.ticket: ~ status default ",
+    ] {
+        assert!(said.contains(words), "{words}: {said}");
+    }
+    assert!(!plan.exists(), "{said}");
+
+    // The machine report keeps what the plan gathered before the refusal: a
+    // comment the target holds that no declaration describes, here.
+    on_server(connection, "COMMENT ON TABLE app.ticket IS 'kept'");
+    let o = d.run(&[&args[..], &["--format", "json"]].concat());
+    let json = stdout(&o);
+    assert_ne!(code(&o), 0, "{json}{}", stderr(&o));
+    for id in ["change.unexpressible", "plan.undeclared-comments"] {
+        assert!(json.contains(id), "{id}: {json}");
+    }
+    assert!(!plan.exists(), "{json}");
+    on_server(connection, "COMMENT ON TABLE app.ticket IS NULL");
+
+    // Negative: the same rebuild with no row deleted plans and applies.
+    std::fs::write(&status, rows("    \"1\": {}\n    \"2\": {}\n")).unwrap();
+    d.commit();
+    succeeds(d.run(&args));
+    succeeds(approved_apply(&d, connection, &plan, &[]));
+    succeeds(d.run(&["verify", "--db", connection]));
+}
+
 /// A function new to the database, with nothing rebuilt: a new table's and an
 /// existing table's check calling it follow its `CREATE FUNCTION`, and the
 /// plan applies (DEC-942.1). Before, only a rebuild moved them, and the engine
@@ -34017,9 +34084,10 @@ fn a_partition_trees_triggers_go_through_the_cli() {
         "CREATE SCHEMA app; \
          CREATE FUNCTION app.f() RETURNS trigger LANGUAGE plpgsql \
              SET search_path = pg_catalog AS $$BEGIN RETURN COALESCE(NEW, OLD); END$$; \
-         CREATE TABLE app.kinds (code text NOT NULL PRIMARY KEY, label text); \
+         CREATE TABLE app.kinds (code text NOT NULL PRIMARY KEY, label text UNIQUE); \
          CREATE TABLE app.ev (kind text NOT NULL PRIMARY KEY \
-             REFERENCES app.kinds (code) ON DELETE CASCADE, label text) \
+             REFERENCES app.kinds (code) ON DELETE CASCADE, \
+             label text REFERENCES app.kinds (label) ON UPDATE CASCADE) \
              PARTITION BY LIST (kind); \
          CREATE TABLE app.ev_a PARTITION OF app.ev FOR VALUES IN ('a'); \
          CREATE TABLE app.ev_b PARTITION OF app.ev FOR VALUES IN ('b'); \
@@ -34354,11 +34422,12 @@ fn a_partition_trees_triggers_go_through_the_cli() {
     applied("cascade.json", &["--allow", "data-delete"]);
     assert_eq!(scalar(&tgt, "SELECT count(*) FROM app.kinds"), 1);
 
-    // A partition the same plan adds before the delete gets its clones under
+    // A partition the same plan adds before a row write gets its clones under
     // oids that did not exist when the guard authenticated the write; they
-    // are accepted as the parent's trigger, which it did (#1632 review).
-    rows("    a: {label: A}\n    c: {label: C}\n");
-    applied("c.json", &[]);
+    // are accepted as the parent's trigger, which it did (#1632 review). The
+    // write is an update the key's action carries into the tree: a partition
+    // added beside a delete of rows its keys reference is refused
+    // (DEC-3439.1).
     let tree_now = std::fs::read_to_string(&tree_path).unwrap();
     let mut entry = Vec::new();
     for line in tree_now.lines().skip_while(|l| !l.starts_with("  ev_a")) {
@@ -34378,12 +34447,12 @@ fn a_partition_trees_triggers_go_through_the_cli() {
         tree_now.replace(&entry, &format!("{entry}{added}")),
     )
     .unwrap();
-    rows("    a: {label: A}\n");
-    applied("partition_and_cascade.json", &["--allow", "data-delete"]);
+    rows("    a: {label: A2}\n");
+    applied("partition_and_cascade.json", &["--allow", "data-update"]);
     assert_eq!(
         (
             triggers_on("app.ev_c", true),
-            scalar(&tgt, "SELECT count(*) FROM app.kinds")
+            scalar(&tgt, "SELECT count(*) FROM app.kinds WHERE label = 'A2'")
         ),
         (2, 1)
     );

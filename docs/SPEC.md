@@ -2707,11 +2707,27 @@ column identity. PostgreSQL rebuilds such a key itself and is asked nothing
 **Dependency maintenance never relaxes the declared-row boundary.** Recreating
 a foreign key around a retype puts the key back exactly as it was; it does not
 put the key back *early* so that `ON DELETE CASCADE` can remove a child row the
-plan never named. A declared child still pointing at a parent row this plan
-deletes is counted and the delete is refused, with or without a retype in the
-same plan, because a row no declaration names must stay unchanged (7.6) and a
-cascade through a restored key would change it (DECISIONS 55 and 73). A child
-the declarations *do* move or remove goes through as the declared change it is.
+plan never named. A retype on a table that references the parent never meets
+a delete of the parent's rows at all: the plan is refused before it is written,
+whatever the rows declare (DEC-3439.1, below). In a plan that deletes and
+changes no such schema, a declared child still pointing at a parent row the
+plan deletes is counted and the delete is refused, because a row no
+declaration names must stay unchanged (7.6) and a cascade through a restored
+key would change it (DECISIONS 55 and 73). A child the declarations *do* move
+or remove goes through as the declared change it is.
+
+**A plan that deletes declared rows of a table does not also change the schema
+of what references it** (DEC-3439.1). `plan` refuses, naming both, when the
+same plan changes anything on a table holding a foreign key into that table, on
+a table of such a table's partition tree, or on a type their columns use, or
+adds a foreign key into it; the changes and the delete go in two plans, in
+whichever order both apply: usually the changes first, then the delete (a check
+only the deleted rows violate is added after them). `plan --db` reads a key's parent name as the target does; offline
+`plan` compares names as written. The rule asks what a change acts on, not what it does, so it also
+refuses changes that move no reference. A key the declarations do not hold
+cannot be seen at plan time. A row that is referenced through such a key when
+its delete runs is not deleted: the statement refuses and its transaction rolls
+back.
 
 PostgreSQL row-security changes are transactional only, including a single
 flag change. Both planning and saved-plan admission refuse `--staged`

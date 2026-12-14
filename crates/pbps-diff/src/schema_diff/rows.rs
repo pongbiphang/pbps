@@ -2,6 +2,8 @@
 
 use super::*;
 
+pub(crate) mod delete_meets_key_change;
+
 enum BaselineDataKey<'a> {
     Absent,
     Single(&'a ColumnName),

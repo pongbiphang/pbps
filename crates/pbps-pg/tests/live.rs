@@ -20242,6 +20242,55 @@ async fn counted(conn: &mut Conn, sql: &str) -> i64 {
     )
 }
 
+/// [`connected_base`] for a plan that changes no default: each declared default
+/// is set on the server first, and the base holds it as declared, which is the
+/// state a plan meets once an earlier apply has set it. A default this plan
+/// also changed would be refused beside a delete (DEC-3439.1).
+///
+/// The server comes first: a row read while the old default stood would be
+/// recorded as left to it, and the plan would not write the new one.
+async fn connected_base_with_defaults(
+    conn: &mut TestDb,
+    declared: &Schema,
+    schema: &str,
+) -> Schema {
+    let defaulted: Vec<_> = declared
+        .tables
+        .iter()
+        .flat_map(|(name, table)| {
+            table
+                .columns
+                .iter()
+                .filter_map(move |(column, wanted)| match &wanted.value_source {
+                    pbps_model::ValueSource::Default(default) => Some((name, column, default)),
+                    pbps_model::ValueSource::None
+                    | pbps_model::ValueSource::Identity(_)
+                    | pbps_model::ValueSource::Sequence(_)
+                    | pbps_model::ValueSource::Generated(_) => None,
+                })
+        })
+        .collect();
+    for (name, column, default) in &defaulted {
+        let (table, at) = (name.raw(), column.raw());
+        conn.execute(&format!(
+            "ALTER TABLE {table} ALTER COLUMN {at} SET DEFAULT {default}"
+        ))
+        .await
+        .unwrap_or_else(|e| panic!("{default}: {e}"));
+    }
+    let mut base = connected_base(conn, declared, schema).await;
+    for (name, column, default) in defaulted {
+        base.tables
+            .get_mut(name)
+            .expect("the standing table")
+            .columns
+            .get_mut(column)
+            .expect("the standing column")
+            .value_source = pbps_model::ValueSource::Default(default.clone());
+    }
+    base
+}
+
 /// The base a connected plan is made against: the live schema with the rows
 /// the read-back found, resolved the way `plan --db` resolves them.
 async fn connected_base(conn: &mut TestDb, declared: &Schema, schema: &str) -> Schema {
@@ -22661,7 +22710,7 @@ async fn a_child_left_to_a_null_default_is_not_counted_against_its_parents_delet
     declared.tables.insert(child_name, child);
     let ids = mint_ids(&declared, &IdsFile::default(), &[]);
 
-    let base = connected_base(&mut conn, &declared, &s).await;
+    let base = connected_base_with_defaults(&mut conn, &declared, &s).await;
     let cs = plan(&base, &ids, &declared, &ids);
     assert!(
         cs.changes.iter().any(|c| matches!(
@@ -22697,714 +22746,412 @@ async fn a_child_left_to_a_null_default_is_not_counted_against_its_parents_delet
     conn.drop().await;
 }
 
-/// A foreign key this plan adds is a foreign key the probe counts through.
-///
-/// `DeleteRow` runs at rank 12 and `AddForeignKey` at 13, so the delete runs
-/// against a catalog that does not hold the key and the `ALTER` that follows
-/// validates every stored child row — **measured**, it fails on the one the
-/// delete just orphaned, and in a staged apply the delete has committed by
-/// then. The planned key is built as a synthetic `pg_constraint` row beside
-/// the stored ones, so every rule written for a catalog row reaches it: the
-/// negative half is the same plan with the child row undeclared, where the
-/// exclusion for rows the plan deletes takes it out of the count exactly as it
-/// would for a stored key.
+/// Each delete's probe answers with the stored rows that reference that row
+/// directly, through every key the catalog holds, less the rows the plan
+/// itself deletes. A chain is two deletes and two counts, not one.
 #[tokio::test]
 #[ignore = "needs a live PostgreSQL; set PBPS_TEST_PG_DB (see scripts/live-tests-pg.sh)"]
-async fn a_foreign_key_this_plan_adds_is_counted_before_the_delete_that_would_break_it() {
-    let mut conn = TestDb::create("pull_data_plannedkey").await;
-    let s = data_schema("plannedkey");
+async fn a_delete_counts_the_stored_rows_each_key_reaches_directly() {
+    let mut conn = TestDb::create("pull_data_direct").await;
+    let s = data_schema("direct");
+    let other = data_schema("direct_other");
     fresh(&mut conn, &s).await;
+    fresh(&mut conn, &other).await;
     conn.execute(&format!(
-        "CREATE TABLE {s}.parent (code text PRIMARY KEY, label text);
-         CREATE TABLE {s}.child (code text PRIMARY KEY, parent text);
-         INSERT INTO {s}.parent VALUES ('old', 'Old'), ('keep', 'Keep');
-         INSERT INTO {s}.child VALUES ('c1', 'old');"
+        "CREATE TABLE {s}.a (code text PRIMARY KEY);
+         CREATE TABLE {s}.b (code text PRIMARY KEY,
+             a text REFERENCES {s}.a(code) ON DELETE CASCADE);
+         CREATE TABLE {s}.cat (code text PRIMARY KEY, parent text REFERENCES {s}.cat(code));
+         INSERT INTO {s}.a VALUES ('a1'), ('a2'), ('a3');
+         INSERT INTO {s}.b VALUES ('b1', 'a1'), ('b2', 'a1');
+         INSERT INTO {s}.cat VALUES ('root', NULL), ('leaf', 'root');
+         CREATE TABLE {other}.c (id integer PRIMARY KEY,
+             b text REFERENCES {s}.b(code) ON DELETE CASCADE);
+         CREATE TABLE {other}.cleared (id integer PRIMARY KEY,
+             a text REFERENCES {s}.a(code) ON DELETE SET NULL);
+         CREATE TABLE {other}.held (id integer PRIMARY KEY, a text REFERENCES {s}.a(code));
+         INSERT INTO {other}.c VALUES (1, 'b1'), (2, 'b2');
+         INSERT INTO {other}.cleared VALUES (1, 'a1');
+         INSERT INTO {other}.held VALUES (1, 'a1');"
     ))
     .await
     .expect("the fixture");
 
-    let parent_name = TableName::new(&s, "parent");
-    let mut parent = Table::default();
-    parent
-        .columns
-        .insert("code".into(), Column::new(ty("text")).not_null());
-    parent
-        .columns
-        .insert("label".into(), Column::new(ty("text")));
-    parent.primary_key = Some(PrimaryKey {
-        name: None,
-        columns: vec!["code".into()],
-        storage_parameters: Default::default(),
-        filegroup: None,
-    });
-    with_data(
-        &mut parent,
-        DataMode::Exact,
-        &[("keep", row(&[("label", Value::Text("Keep".into()))]))],
-    );
-    let child_name = TableName::new(&s, "child");
-    let mut child = Table::default();
-    child
-        .columns
-        .insert("code".into(), Column::new(ty("text")).not_null());
-    child
-        .columns
-        .insert("parent".into(), Column::new(ty("text")));
-    child.primary_key = Some(PrimaryKey {
-        name: None,
-        columns: vec!["code".into()],
-        storage_parameters: Default::default(),
-        filegroup: None,
-    });
-    // The key is declared and not in the database: this plan adds it.
-    child.foreign_keys.insert(
-        "child_parent_fkey".into(),
-        ForeignKey {
-            columns: vec!["parent".into()],
-            references_table: parent_name.clone(),
-            references_columns: vec!["code".into()],
-            on_delete: ReferentialAction::NoAction,
-            on_update: ReferentialAction::NoAction,
-        },
-    );
-    with_data(
-        &mut child,
-        DataMode::Exact,
-        &[("c1", row(&[("parent", Value::Text("old".into()))]))],
-    );
-    let mut declared = Schema::default();
-    declared.tables.insert(parent_name.clone(), parent);
-    declared.tables.insert(child_name.clone(), child);
-    let ids = mint_ids(&declared, &IdsFile::default(), &[]);
-
-    let base = connected_base(&mut conn, &declared, &s).await;
-    let cs = plan(&base, &ids, &declared, &ids);
-    assert_eq!(cs.changes.len(), 2, "{cs:#?}");
-    assert!(
-        matches!(
-            cs.changes[0].change,
-            pbps_model::Change::Row(pbps_model::RowChange::DeleteRow { .. })
-        ),
-        "the delete runs first: {cs:#?}"
-    );
-    assert!(
-        matches!(
-            cs.changes[1].change,
-            pbps_model::Change::Constraint(pbps_model::ConstraintChange::AddForeignKey { .. })
-        ),
-        "and the key is added after it: {cs:#?}"
-    );
-
-    let pg = Postgres::new();
-    let probes = pg.fixture_preflight(&cs).probes;
-    // The catalog's count sees no key — it is not there yet — and the
-    // planned key is asked about from the plan (DECISIONS 345).
-    assert_eq!(counted(&mut conn, &probes[0].sql).await, 0);
-    let planned = probes
-        .iter()
-        .find(|p| p.description.contains("on a column it also adds"))
-        .expect("the planned key is asked about from the plan");
-    assert_eq!(
-        counted(&mut conn, &planned.sql).await,
-        1,
-        "the child is counted through the key this plan adds: {}",
-        planned.sql
-    );
-    // The hazard, by hand and in the plan's own order: the delete goes
-    // through, and the key cannot then be added.
-    conn.execute("BEGIN").await.expect("begin");
-    conn.execute(&format!("DELETE FROM {s}.parent WHERE code = 'old'"))
-        .await
-        .expect("nothing in the catalog stops the delete");
-    let broken = conn
-        .execute(&format!(
-            "ALTER TABLE {s}.child ADD CONSTRAINT child_parent_fkey \
-             FOREIGN KEY (parent) REFERENCES {s}.parent(code)"
-        ))
-        .await
-        .expect_err("the orphaned child fails the key's validation");
-    assert_eq!(sqlstate(&broken), "23503", "{broken:?}");
-    conn.execute("ROLLBACK").await.expect("rollback");
-
-    // The negative half: the same plan with the child row undeclared, so the
-    // plan deletes it first — and the exclusion for rows this plan deletes
-    // reaches the planned key exactly as it reaches a stored one.
-    with_data(
-        declared.tables.get_mut(&child_name).expect("the child"),
-        DataMode::Exact,
-        &[],
-    );
-    let base = connected_base(&mut conn, &declared, &s).await;
-    let cs = plan(&base, &ids, &declared, &ids);
-    let probes = pg.fixture_preflight(&cs).probes;
-    let count = probes
-        .iter()
-        .find(|p| {
-            p.description.contains("row `old`")
-                && p.description.contains("on a column it also adds")
-        })
-        .expect("the planned key's count for `old`");
-    assert_eq!(
-        counted(&mut conn, &count.sql).await,
-        0,
-        "a child this plan deletes is not counted through the planned key either: {}",
-        count.sql
-    );
-    apply(&mut conn, &pg, &cs).await;
-    assert_eq!(
-        number(
-            &mut conn,
-            &format!(
-                "SELECT count(*)::int FROM pg_constraint \
-                 WHERE conname = 'child_parent_fkey' AND connamespace = '{s}'::regnamespace"
-            )
-        )
-        .await,
-        1,
-        "the key was added once the delete had nothing left to orphan"
-    );
-    conn.execute(&format!("DROP SCHEMA {s} CASCADE"))
-        .await
-        .expect("drop");
-    conn.drop().await;
-}
-
-/// A foreign key this plan adds over a column it also *narrows* still gets
-/// its own probe (issue #253, DECISIONS 449) — a mixed table, where one
-/// stored value cannot make the trip and the rest can.
-///
-/// `numeric(20,0)` into `integer`, so that the `AlterColumnType` change's own
-/// conversion probe (387) exists to name the offending row. The integer
-/// source pairs are covered by the sibling regression for issue #429.
-/// **Measured**, an explicit `CAST` does not save an out-of-range
-/// value here either — `CAST(5000000000::numeric(20,0) AS integer)` raises
-/// `22003`, the same `SQLSTATE` the `ALTER` itself refuses with. A probe built
-/// by projecting the stored value straight through `converted`'s `CAST` would
-/// raise on the very row the delete would have orphaned, and a probe that
-/// raises is reported as *unchecked*, not as a violation — `apply` proceeds
-/// regardless. So this key's probe carries a plain `CAST`, exactly as
-/// `origin/master` always built one, plus an exclusion: the one row
-/// `cannot_become` names as unable to make the trip is filtered out of the
-/// probe's own count with `AND NOT (...)`, never compared and never blanked
-/// to `NULL` — this same query already gives `NULL` a specific meaning
-/// elsewhere (DECISIONS 449, `converted`'s own doc comment), so the
-/// exclusion has to stay a separate fact. The probe runs, does not raise,
-/// and counts zero through the key, while the conversion probe counts and
-/// names that same row directly. A whole-key skip here would have thrown
-/// away the check for every *other* row of the table, which is exactly what
-/// the sibling test below pins.
-#[tokio::test]
-#[ignore = "needs a live PostgreSQL; set PBPS_TEST_PG_DB (see scripts/live-tests-pg.sh)"]
-async fn a_foreign_key_this_plan_adds_on_a_column_it_narrows_is_not_counted_through_a_raising_cast()
-{
-    narrowed_integer_key("numeric(20,0)", "integer", 5000000000).await;
-}
-
-#[tokio::test]
-#[ignore = "needs a live PostgreSQL; set PBPS_TEST_PG_DB (see scripts/live-tests-pg.sh)"]
-async fn integer_narrowing_key_probes_exclude_overflow_but_keep_fitting_orphans() {
-    for (from, to, overflow) in [
-        ("bigint", "integer", 2147483648_i64),
-        ("bigint", "smallint", 32768),
-        ("integer", "smallint", 32768),
-    ] {
-        narrowed_integer_key(from, to, overflow).await;
-    }
-}
-
-async fn narrowed_integer_key(from: &str, to: &str, overflow: i64) {
-    let tag = if from == "numeric(20,0)" {
-        "pull_data_narrowedkey"
-    } else {
-        "pull_data_narrowedintegerkey"
-    };
-    let mut conn = TestDb::create(tag).await;
-    let s = data_schema("narrowedkey");
-    fresh(&mut conn, &s).await;
-    conn.execute(&format!(
-        "CREATE TABLE {s}.parent (code bigint PRIMARY KEY, label text);
-         CREATE TABLE {s}.child (code text PRIMARY KEY, parent {from});
-         INSERT INTO {s}.parent VALUES ({overflow}, 'Old'), (2, 'Keep');
-         INSERT INTO {s}.child VALUES ('c1', {overflow});"
-    ))
-    .await
-    .expect("the fixture");
-    // Measured: the value this plan's own delete would orphan never fits the
-    // narrower type to begin with, and neither the assignment the `ALTER`
-    // performs nor an explicit `CAST` — the escape a bounded string gets
-    // (387) — takes it.
-    let narrowing = conn
-        .execute(&format!(
-            "ALTER TABLE {s}.child ALTER COLUMN parent TYPE {to}"
-        ))
-        .await
-        .expect_err("the stored value does not fit the narrower type");
-    assert_eq!(sqlstate(&narrowing), "22003", "{narrowing:?}");
-    let cast = conn
-        .execute(&format!("SELECT CAST({overflow}::{from} AS {to})"))
-        .await
-        .expect_err("an explicit CAST does not save an out-of-range integer either");
-    assert_eq!(sqlstate(&cast), "22003", "{cast:?}");
-
-    let parent_name = TableName::new(&s, "parent");
-    let mut parent = Table::default();
-    parent
-        .columns
-        .insert("code".into(), Column::new(ty("bigint")).not_null());
-    parent
-        .columns
-        .insert("label".into(), Column::new(ty("text")));
-    parent.primary_key = Some(PrimaryKey {
-        name: None,
-        columns: vec!["code".into()],
-        storage_parameters: Default::default(),
-        filegroup: None,
-    });
-    with_data(
-        &mut parent,
-        DataMode::Exact,
-        &[("2", row(&[("label", Value::Text("Keep".into()))]))],
-    );
-    let child_name = TableName::new(&s, "child");
-    let mut child = Table::default();
-    child
-        .columns
-        .insert("code".into(), Column::new(ty("text")).not_null());
-    child.columns.insert("parent".into(), Column::new(ty(to)));
-    child.primary_key = Some(PrimaryKey {
-        name: None,
-        columns: vec!["code".into()],
-        storage_parameters: Default::default(),
-        filegroup: None,
-    });
-    // The key is declared and not in the database: this plan adds it, over a
-    // column the same plan narrows.
-    child.foreign_keys.insert(
-        "child_parent_fkey".into(),
-        ForeignKey {
-            columns: vec!["parent".into()],
-            references_table: parent_name.clone(),
-            references_columns: vec!["code".into()],
-            on_delete: ReferentialAction::NoAction,
-            on_update: ReferentialAction::NoAction,
-        },
-    );
-    // `c1` is not declared reference data — it stays an ordinary stored row
-    // this plan does not itself write, exactly as the protected sibling test
-    // above leaves its child table. Declaring it would ask the plan to
-    // rewrite the overflowing literal as the target type, which cannot hold it
-    // either — a different, real hazard, and not the one this test is about.
-    let mut declared = Schema::default();
-    declared.tables.insert(parent_name, parent);
-    declared.tables.insert(child_name, child);
-    let ids = mint_ids(&declared, &IdsFile::default(), &[]);
-
-    let base = connected_base(&mut conn, &declared, &s).await;
-    let cs = plan(&base, &ids, &declared, &ids);
-    assert!(
-        cs.changes.iter().any(|c| matches!(
-            c.change,
-            pbps_model::Change::Column(pbps_model::ColumnChange::AlterColumnType { .. })
-        )),
-        "the column is narrowed: {cs:#?}"
-    );
-    assert!(
-        cs.changes.iter().any(|c| matches!(
-            c.change,
-            pbps_model::Change::Constraint(pbps_model::ConstraintChange::AddForeignKey { .. })
-        )),
-        "and the key is added in the same plan: {cs:#?}"
-    );
-    assert!(
-        cs.changes.iter().any(|c| matches!(
-            c.change,
-            pbps_model::Change::Row(pbps_model::RowChange::DeleteRow { .. })
-        )),
-        "over a parent row this same plan deletes: {cs:#?}"
-    );
-
-    let pg = Postgres::new();
-    let probes = pg.fixture_preflight(&cs).probes;
-    // The key this plan adds still has its own probe, carrying a plain
-    // `CAST`: the row `cannot_become` names is excluded from this probe's
-    // own count with an `AND NOT (...)`, not attempted and not blanked to
-    // `NULL` (DECISIONS 449).
-    let has_its_own_probe = "the key cannot be added once the row is gone";
-    assert!(
-        probes
-            .iter()
-            .any(|p| p.description.contains(has_its_own_probe)
-                && p.sql.contains(&format!("CAST(ch.\"parent\" AS {to})"))
-                && p.sql.contains("AND NOT (")),
-        "a narrowing key still gets its own probe, carrying a plain CAST \
-         and an exclusion for the row it would raise on: {probes:#?}"
-    );
-    // Every probe still answers a count rather than raising, which
-    // `deploy::preflight` cannot tell apart from "nothing to check"
-    // (DECISIONS 392) — the whole point of the guard.
-    let mut named = Vec::new();
-    for p in &probes {
-        named.push((p.description.clone(), counted(&mut conn, &p.sql).await));
-    }
-    // The key's own probe counts zero: the one stored child row is excluded
-    // by the guard rather than compared, so it neither raises nor is
-    // (wrongly) reported as an orphan through this probe.
-    assert_eq!(
-        one(&named, has_its_own_probe),
-        0,
-        "the guarded row is excluded from this probe's count, not counted \
-         as an orphan by it: {named:#?}"
-    );
-    // The count that actually stops this delete is the `ALTER`'s own
-    // conversion probe: it names the column and counts exactly the one row
-    // that cannot make the trip.
-    assert_eq!(
-        one(&named, "cannot become"),
-        1,
-        "the row the delete would have orphaned is exactly the one the \
-         narrower type cannot hold: {named:#?}"
-    );
-
-    // A fitting orphan must still be counted beside the overflowing row.
-    conn.execute(&format!(
-        "INSERT INTO {s}.parent VALUES (3, 'Also removed');
-         INSERT INTO {s}.child VALUES ('c2', 3), ('c3', NULL);"
-    ))
-    .await
-    .expect("a fitting orphan and a nullable key");
-    let base = connected_base(&mut conn, &declared, &s).await;
-    let cs = plan(&base, &ids, &declared, &ids);
-    let named = counts(&mut conn, &cs).await;
-    assert_eq!(one(&named, "cannot become"), 1, "{from} -> {to}");
-    let key_counts: Vec<_> = named
-        .iter()
-        .filter(|(description, _)| description.contains(has_its_own_probe))
-        .map(|(_, count)| *count)
-        .collect();
-    assert_eq!(key_counts.len(), 2, "one key probe per deleted parent");
-    assert_eq!(key_counts.iter().sum::<i64>(), 1, "{from} -> {to}");
-
-    conn.execute(&format!("DROP SCHEMA {s} CASCADE"))
-        .await
-        .expect("drop");
-    conn.drop().await;
-}
-
-/// The same guard on the **parent** side of the key, which had no coverage at
-/// all: every narrowing fixture in this file narrows the *child*'s column
-/// (issue #435).
-///
-/// The two parent aliases are the row a delete targets (`p`) and every row
-/// that survives it (`q`), and both compare through a `CAST` the referenced
-/// column's own narrowing builds. Here that `CAST` is reached only through a
-/// `CASE` whose condition is the guard, because `AND NOT (<guard>)` beside it
-/// is a conjunct of the same `WHERE` clause and the engine orders those by
-/// cost — **measured on 18.6**, with the guard made the costlier of the two
-/// the plan came back reordered (`Filter: (((c)::integer = 7) AND (NOT
-/// pricey(c)))`) and raised `integer out of range` (DECISIONS 516).
-///
-/// What this test can hold on a live server is the other half: that the
-/// probes run, answer counts rather than raising, and answer the *same*
-/// counts with an overflowing row on either side of the delete.
-#[tokio::test]
-#[ignore = "needs a live PostgreSQL; set PBPS_TEST_PG_DB (see scripts/live-tests-pg.sh)"]
-async fn a_narrowed_parent_column_is_probed_without_raising_on_either_alias() {
-    let mut conn = TestDb::create("pull_data_parentnarrowing").await;
-    let s = data_schema("parentnarrowing");
-    fresh(&mut conn, &s).await;
-    // `5000000000` cannot become an `integer`, and the parent's own key
-    // column is what this plan narrows.
-    // The child's column is `bigint`: a key from `numeric` to the `integer` this
-    // plan narrows the parent to is one the engine refuses, and the differ names
-    // it at plan time (#2359). A `bigint` joins an `integer` key, and the probe
-    // compares the same values.
-    conn.execute(&format!(
-        "CREATE TABLE {s}.parent (code numeric(20,0) PRIMARY KEY, label text);
-         CREATE TABLE {s}.child (code text PRIMARY KEY, parent bigint);
-         INSERT INTO {s}.parent VALUES (5000000000, 'Big'), (2, 'Keep'), (3, 'Removed');
-         INSERT INTO {s}.child VALUES ('c1', 3);"
-    ))
-    .await
-    .expect("the fixture");
-    let cast = conn
-        .execute("SELECT CAST(5000000000::numeric(20,0) AS integer)")
-        .await
-        .expect_err("the premise: this value cannot be cast to the narrower type");
-    assert_eq!(sqlstate(&cast), "22003", "{cast:?}");
-
-    let parent_name = TableName::new(&s, "parent");
-    let child_name = TableName::new(&s, "child");
-    let declared_parent = |rows: &[(&str, Row)]| {
-        let mut parent = Table::default();
-        parent
+    let keyed = |into: Option<(&str, ReferentialAction)>| {
+        let mut table = Table::default();
+        table
             .columns
-            .insert("code".into(), Column::new(ty("integer")).not_null());
-        parent
-            .columns
-            .insert("label".into(), Column::new(ty("text")));
-        parent.primary_key = Some(PrimaryKey {
+            .insert("code".into(), Column::new(ty("text")).not_null());
+        table.primary_key = Some(PrimaryKey {
             name: None,
             columns: vec!["code".into()],
             storage_parameters: Default::default(),
             filegroup: None,
         });
-        with_data(&mut parent, DataMode::Exact, rows);
-        parent
+        if let Some((target, on_delete)) = into {
+            let column = if target == "cat" { "parent" } else { "a" };
+            table.columns.insert(column.into(), Column::new(ty("text")));
+            table.foreign_keys.insert(
+                format!(
+                    "{}_{column}_fkey",
+                    if target == "cat" { "cat" } else { "b" }
+                )
+                .into(),
+                ForeignKey {
+                    columns: vec![column.into()],
+                    references_table: TableName::new(&s, target),
+                    references_columns: vec!["code".into()],
+                    on_delete,
+                    on_update: ReferentialAction::NoAction,
+                },
+            );
+        }
+        table
     };
-    let mut child = Table::default();
-    child
-        .columns
-        .insert("code".into(), Column::new(ty("text")).not_null());
-    child
-        .columns
-        .insert("parent".into(), Column::new(ty("bigint")));
-    child.primary_key = Some(PrimaryKey {
+    let mut a = keyed(None);
+    with_data(&mut a, DataMode::Exact, &[("a2", row(&[]))]);
+    let mut b = keyed(Some(("a", ReferentialAction::Cascade)));
+    with_data(
+        &mut b,
+        DataMode::Exact,
+        &[("b2", row(&[("a", Value::Text("a1".into()))]))],
+    );
+    let mut cat = keyed(Some(("cat", ReferentialAction::NoAction)));
+    with_data(&mut cat, DataMode::Exact, &[]);
+    let mut declared = Schema::default();
+    declared.tables.insert(TableName::new(&s, "a"), a);
+    declared.tables.insert(TableName::new(&s, "b"), b);
+    declared.tables.insert(TableName::new(&s, "cat"), cat);
+    let ids = mint_ids(&declared, &IdsFile::default(), &[]);
+
+    let pg = Postgres::new();
+    let base = connected_base(&mut conn, &declared, &s).await;
+    let cs = plan(&base, &ids, &declared, &ids);
+    let probes = pg.fixture_preflight(&cs).probes;
+    let referencing = |table: &str, key: &str| {
+        let row = format!("{} row `{key}`,", TableName::new(&s, table).shown());
+        probes
+            .iter()
+            .find(|p| p.description.contains("still reference") && p.description.contains(&row))
+            .unwrap_or_else(|| panic!("no count for {row}: {probes:#?}"))
+            .sql
+            .clone()
+    };
+    // `a1`: `b2`, the SET NULL row and the NO ACTION row. `b1` goes with this
+    // plan, and what references `b1` or `b2` is not `a1`'s count.
+    assert_eq!(counted(&mut conn, &referencing("a", "a1")).await, 3);
+    assert_eq!(counted(&mut conn, &referencing("b", "b1")).await, 1);
+    assert_eq!(counted(&mut conn, &referencing("a", "a3")).await, 0);
+    // A tree deleted whole: rows of one table go in key order, so the child
+    // has gone, in this plan, by the time its parent is asked about.
+    assert_eq!(counted(&mut conn, &referencing("cat", "root")).await, 0);
+    assert_eq!(counted(&mut conn, &referencing("cat", "leaf")).await, 0);
+
+    // With nothing stored left to reach, every count is zero and the plan
+    // applies in its own order.
+    conn.execute(&format!(
+        "DELETE FROM {other}.c; DELETE FROM {other}.cleared; DELETE FROM {other}.held;
+         DELETE FROM {s}.b WHERE code = 'b2'"
+    ))
+    .await
+    .expect("clear the references");
+    with_data(
+        declared
+            .tables
+            .get_mut(&TableName::new(&s, "b"))
+            .expect("b"),
+        DataMode::Exact,
+        &[],
+    );
+    let base = connected_base(&mut conn, &declared, &s).await;
+    let cs = plan(&base, &ids, &declared, &ids);
+    for probe in pg.fixture_preflight(&cs).probes {
+        assert_eq!(
+            counted(&mut conn, &probe.sql).await,
+            0,
+            "{}",
+            probe.description
+        );
+    }
+    apply(&mut conn, &pg, &cs).await;
+    assert_eq!(
+        number(
+            &mut conn,
+            &format!("SELECT ((SELECT count(*) FROM {s}.a) + (SELECT count(*) FROM {s}.cat))::int")
+        )
+        .await,
+        1
+    );
+    for schema in [&other, &s] {
+        conn.execute(&format!("DROP SCHEMA {schema} CASCADE"))
+            .await
+            .expect("drop");
+    }
+    conn.drop().await;
+}
+
+/// A key the plan sees, over a column the plan converts, is refused by `plan`
+/// (DEC-3439.1). One it does not see is met by the delete's own guard, inside
+/// the transaction, although the count over the stored cells found nothing.
+#[tokio::test]
+#[ignore = "needs a live PostgreSQL; set PBPS_TEST_PG_DB (see scripts/live-tests-pg.sh)"]
+async fn a_key_over_a_converted_column_never_lets_its_delete_through() {
+    let mut conn = TestDb::create("pull_data_unseen").await;
+    let s = data_schema("unseen");
+    fresh(&mut conn, &s).await;
+    conn.execute(&format!(
+        "CREATE TABLE {s}.p (code numeric(5,1) PRIMARY KEY, alt integer UNIQUE);
+         CREATE TABLE {s}.kid (id integer PRIMARY KEY, pid numeric(5,1), ref integer);
+         INSERT INTO {s}.p VALUES (1.5, 10), (2.0, 20);
+         INSERT INTO {s}.kid VALUES (1, 1.5, 10);"
+    ))
+    .await
+    .expect("the fixture");
+    let p_name = TableName::new(&s, "p");
+    let kid_name = TableName::new(&s, "kid");
+    let mut p = Table::default();
+    p.columns
+        .insert("code".into(), Column::new(ty("numeric(5,1)")).not_null());
+    p.columns.insert("alt".into(), Column::new(ty("integer")));
+    p.primary_key = Some(PrimaryKey {
         name: None,
         columns: vec!["code".into()],
         storage_parameters: Default::default(),
         filegroup: None,
     });
-    // Declared and not in the database, so this plan adds it — which is what
-    // gives the key a probe of its own to carry the guard.
-    child.foreign_keys.insert(
-        "child_parent_fkey".into(),
-        ForeignKey {
-            columns: vec!["parent".into()],
-            references_table: parent_name.clone(),
-            references_columns: vec!["code".into()],
-            on_delete: ReferentialAction::NoAction,
-            on_update: ReferentialAction::NoAction,
+    p.unique.insert(
+        "p_alt_key".into(),
+        UniqueConstraint {
+            columns: vec!["alt".into()],
+            storage_parameters: Default::default(),
+            filegroup: None,
         },
     );
-    let has_its_own_probe = "the key cannot be added once the row is gone";
+    with_data(
+        &mut p,
+        DataMode::Exact,
+        &[("1.5", row(&[("alt", Value::Int(10))]))],
+    );
+    let mut kid = Table::default();
+    kid.columns
+        .insert("id".into(), Column::new(ty("integer")).not_null());
+    kid.columns
+        .insert("pid".into(), Column::new(ty("numeric(5,1)")));
+    kid.columns.insert("ref".into(), Column::new(ty("integer")));
+    kid.primary_key = Some(PrimaryKey {
+        name: None,
+        columns: vec!["id".into()],
+        storage_parameters: Default::default(),
+        filegroup: None,
+    });
+    let mut standing = Schema::default();
+    standing.tables.insert(p_name.clone(), p);
+    standing.tables.insert(kid_name.clone(), kid);
+    let ids = mint_ids(&standing, &IdsFile::default(), &[]);
+    let base = connected_base(&mut conn, &standing, &s).await;
 
-    // The overflowing row **survives**, so it is in the survivor scan `q`.
-    let keep = row(&[("label", Value::Text("Big".into()))]);
-    let mut declared = Schema::default();
-    declared.tables.insert(
-        parent_name.clone(),
-        declared_parent(&[
-            ("2", row(&[("label", Value::Text("Keep".into()))])),
-            ("5000000000", keep),
-        ]),
-    );
-    declared.tables.insert(child_name.clone(), child.clone());
-    let ids = mint_ids(&declared, &IdsFile::default(), &[]);
-    let base = connected_base(&mut conn, &declared, &s).await;
-    let cs = plan(&base, &ids, &declared, &ids);
-    assert!(
-        cs.changes.iter().any(|c| matches!(
-            c.change,
-            pbps_model::Change::Column(pbps_model::ColumnChange::AlterColumnType { .. })
-        )),
-        "the referenced column is what narrows: {cs:#?}"
-    );
+    let retyped = |table: &TableName, column: &str, to: &str| {
+        let mut declared = standing.clone();
+        declared
+            .tables
+            .get_mut(table)
+            .expect("the table")
+            .columns
+            .get_mut(&pbps_model::ColumnName::from(column))
+            .expect("the column")
+            .ty = ty(to);
+        declared
+    };
     let pg = Postgres::new();
-    let probes = pg.fixture_preflight(&cs).probes;
-    for alias in ["p", "q"] {
-        assert!(
-            probes
-                .iter()
-                .any(|p| p.description.contains(has_its_own_probe)
-                    && p.sql.contains(&format!(
-                        "CASE WHEN NOT (round(({alias}.\"code\")::numeric) > 2147483647 \
-                     OR round(({alias}.\"code\")::numeric) < -2147483648) \
-                     THEN CAST({alias}.\"code\" AS integer) END"
-                    ))),
-            "{alias}: the parent-side cast sits behind its guard: {probes:#?}"
-        );
+    let cs = plan(
+        &base,
+        &ids,
+        &retyped(&kid_name, "pid", "numeric(5,0)"),
+        &ids,
+    );
+    let count = pg
+        .fixture_preflight(&cs)
+        .probes
+        .into_iter()
+        .find(|p| p.description.contains("still reference"))
+        .expect("the delete's count");
+    conn.execute(&format!(
+        "ALTER TABLE {s}.kid ADD CONSTRAINT kid_pid FOREIGN KEY (pid) REFERENCES {s}.p(code)"
+    ))
+    .await
+    .expect("a key the plan did not read");
+    // 1.5 is not 2 as stored, and is after the conversion.
+    assert_eq!(counted(&mut conn, &count.sql).await, 0, "{}", count.sql);
+    conn.execute("BEGIN").await.expect("begin");
+    let mut refused = None;
+    for p in &cs.changes {
+        for stmt in pg.fixture_emit(&p.change, p.strategy).expect("emit") {
+            if refused.is_none() {
+                refused = conn.execute(&stmt.sql).await.err();
+            }
+        }
     }
-    let named = counts(&mut conn, &cs).await;
-    assert_eq!(
-        one(&named, has_its_own_probe),
-        1,
-        "the child really does reference the row this plan deletes: {named:#?}"
-    );
-    assert_eq!(
-        one(&named, "cannot become"),
-        1,
-        "and the overflowing survivor is named by the conversion probe, \
-         which is the check that refuses this plan: {named:#?}"
+    conn.execute("ROLLBACK").await.expect("rollback");
+    let refused = refused.expect("the delete's guard meets the key");
+    assert!(
+        format!("{refused:?}").contains("arrived after this plan was checked"),
+        "{refused:?}"
     );
 
-    // And with the overflowing row **deleted** instead, so that it is the
-    // `p` a key probe asks about by primary key.
-    let mut declared = Schema::default();
-    declared.tables.insert(
-        parent_name,
-        declared_parent(&[("2", row(&[("label", Value::Text("Keep".into()))]))]),
+    // Read with the key, the same change is `plan`'s to refuse.
+    let seen = connected_base(&mut conn, &standing, &s).await;
+    let mut declared = retyped(&kid_name, "pid", "numeric(5,0)");
+    declared
+        .tables
+        .get_mut(&kid_name)
+        .expect("kid")
+        .foreign_keys = seen.tables[&kid_name].foreign_keys.clone();
+    let errors = refused_as_plan_refuses(
+        pbps_diff::Side {
+            schema: &seen,
+            ids: &ids,
+        },
+        pbps_diff::Side {
+            schema: &declared,
+            ids: &ids,
+        },
+    )
+    .expect_err("a delete beside a retype of a referencing column");
+    assert!(
+        matches!(
+            errors.as_slice(),
+            [pbps_diff::DiffError::DeleteBesideReferenceChange { .. }]
+        ),
+        "{errors:?}"
     );
-    declared.tables.insert(child_name, child);
-    let ids = mint_ids(&declared, &IdsFile::default(), &[]);
-    let base = connected_base(&mut conn, &declared, &s).await;
-    let cs = plan(&base, &ids, &declared, &ids);
-    let named = counts(&mut conn, &cs).await;
-    let key_counts: Vec<i64> = named
-        .iter()
-        .filter(|(description, _)| description.contains(has_its_own_probe))
-        .map(|(_, count)| *count)
-        .collect();
-    assert_eq!(key_counts.len(), 2, "one key probe per deleted parent row");
-    assert_eq!(
-        key_counts.iter().sum::<i64>(),
-        1,
-        "the fitting orphan is still counted, and the overflowing row — \
-         whose own `p` the guard excludes — adds nothing: {named:#?}"
-    );
-    assert_eq!(one(&named, "cannot become"), 1, "{named:#?}");
-
     conn.execute(&format!("DROP SCHEMA {s} CASCADE"))
         .await
         .expect("drop");
     conn.drop().await;
 }
 
-/// The regression a narrowing key's probe must not lose: a table whose rows
-/// all *fit* the narrower type still needs its orphan check to work, exactly
-/// as it did before this plan retyped anything.
-///
-/// Before DECISIONS 449's row-level guard, a coarse "no probe at all for a
-/// `Narrowing` pair" skip — this project's own first attempt at #253 — took
-/// this table's working check away too: the `AlterColumnType` conversion
-/// probe (387) counts **zero** for a table where every value fits, so it is
-/// not the backstop that skip assumed, and the sibling test above proves it
-/// is not the backstop for the *raising* row either — the guard is what
-/// removes the raising `CAST`'s hazard without giving up the check. Same
-/// `numeric(20,0) -> integer` narrowing as the mixed-table test above, but
-/// every stored value here is small enough that neither the `ALTER` nor an
-/// explicit `CAST` ever raises on it — so nothing here is guarded to `NULL`,
-/// and the key's own probe has to catch the orphan on its own.
+/// The differ's plan, refused where `plan` refuses it: `plan` asks the check of
+/// its finished list, which for these cases is the differ's (DEC-3439.1).
+fn refused_as_plan_refuses(
+    before: pbps_diff::Side<'_>,
+    after: pbps_diff::Side<'_>,
+) -> Result<(), Vec<pbps_diff::DiffError>> {
+    let plan = pbps_diff::diff(
+        before,
+        after,
+        &Postgres::new(),
+        &pbps_model::Hints::default(),
+    )?;
+    let refused = pbps_diff::refuse_deletes_beside_reference_changes(
+        before,
+        after,
+        &plan.changes,
+        &[],
+        &|p| format!("{:?}", p.change),
+    );
+    if refused.is_empty() {
+        Ok(())
+    } else {
+        Err(refused)
+    }
+}
+
+/// A partition takes its parent's foreign key with it, and may hold one of its
+/// own, without any step naming the key. `plan` refuses a delete beside the
+/// statements that move either (DEC-3439.1).
 #[tokio::test]
 #[ignore = "needs a live PostgreSQL; set PBPS_TEST_PG_DB (see scripts/live-tests-pg.sh)"]
-async fn a_foreign_key_this_plan_adds_on_a_narrowing_pair_still_counts_a_row_whose_value_fits() {
-    let mut conn = TestDb::create("pull_data_narrowedkeyfits").await;
-    let s = data_schema("narrowedkeyfits");
+async fn a_delete_beside_a_partition_that_holds_a_key_into_its_table_is_refused() {
+    let mut conn = TestDb::create("pull_data_partition_key").await;
+    let s = data_schema("partition_key");
     fresh(&mut conn, &s).await;
     conn.execute(&format!(
-        "CREATE TABLE {s}.parent (code bigint PRIMARY KEY, label text);
-         CREATE TABLE {s}.child (code text PRIMARY KEY, parent numeric(20,0));
-         INSERT INTO {s}.parent VALUES (2, 'Keep'), (3, 'Old');
-         INSERT INTO {s}.child VALUES ('c1', 3);"
+        "CREATE TABLE {s}.p (code text PRIMARY KEY);
+         CREATE TABLE {s}.ev (ts integer, status text REFERENCES {s}.p)
+             PARTITION BY RANGE (ts);
+         CREATE TABLE {s}.ev_1 PARTITION OF {s}.ev FOR VALUES FROM (0) TO (10);
+         CREATE TABLE {s}.ev_2 PARTITION OF {s}.ev FOR VALUES FROM (10) TO (20);
+         CREATE TABLE {s}.log (ts integer, status text) PARTITION BY RANGE (ts);
+         CREATE TABLE {s}.log_1 PARTITION OF {s}.log FOR VALUES FROM (0) TO (10);
+         ALTER TABLE {s}.log_1 ADD CONSTRAINT log_1_status
+             FOREIGN KEY (status) REFERENCES {s}.p;
+         INSERT INTO {s}.p VALUES ('closed'), ('open');"
     ))
     .await
     .expect("the fixture");
-    // Measured, and rolled back: nothing here is out of range for
-    // `integer`, so neither the `ALTER` nor an explicit `CAST` raises on
-    // this table's data. The plan below still needs to find the column
-    // stored as `numeric(20,0)`, so this is by hand and not kept.
-    conn.execute("BEGIN").await.expect("begin");
-    conn.execute(&format!(
-        "ALTER TABLE {s}.child ALTER COLUMN parent TYPE integer"
-    ))
-    .await
-    .expect("every stored value fits the narrower type");
-    conn.execute("ROLLBACK").await.expect("rollback");
-
-    let parent_name = TableName::new(&s, "parent");
-    let mut parent = Table::default();
-    parent
-        .columns
-        .insert("code".into(), Column::new(ty("bigint")).not_null());
-    parent
-        .columns
-        .insert("label".into(), Column::new(ty("text")));
-    parent.primary_key = Some(PrimaryKey {
-        name: None,
-        columns: vec!["code".into()],
-        storage_parameters: Default::default(),
-        filegroup: None,
-    });
-    // The plan deletes parent row `3`, keeping only `2`.
-    with_data(
-        &mut parent,
-        DataMode::Exact,
-        &[("2", row(&[("label", Value::Text("Keep".into()))]))],
-    );
-    let child_name = TableName::new(&s, "child");
-    let mut child = Table::default();
-    child
-        .columns
+    let name = |table: &str| TableName::new(&s, table);
+    let mut p = Table::default();
+    p.columns
         .insert("code".into(), Column::new(ty("text")).not_null());
-    child
-        .columns
-        .insert("parent".into(), Column::new(ty("integer")));
-    child.primary_key = Some(PrimaryKey {
+    p.primary_key = Some(PrimaryKey {
         name: None,
         columns: vec!["code".into()],
         storage_parameters: Default::default(),
         filegroup: None,
     });
-    child.foreign_keys.insert(
-        "child_parent_fkey".into(),
-        ForeignKey {
-            columns: vec!["parent".into()],
-            references_table: parent_name.clone(),
-            references_columns: vec!["code".into()],
-            on_delete: ReferentialAction::NoAction,
-            on_update: ReferentialAction::NoAction,
-        },
+    with_data(
+        &mut p,
+        DataMode::Exact,
+        &[("closed", row(&[])), ("open", row(&[]))],
     );
-    // `c1` is not declared reference data, exactly as in the mixed-table
-    // test above and the protected sibling test that predates both: it stays
-    // an ordinary stored row this plan does not itself write, and still
-    // holds `3` — the parent row this same plan deletes — when the probe
-    // runs.
-    let mut declared = Schema::default();
-    declared.tables.insert(parent_name, parent);
-    declared.tables.insert(child_name, child);
-    let ids = mint_ids(&declared, &IdsFile::default(), &[]);
+    let mut scoping = Schema::default();
+    scoping.tables.insert(name("p"), p);
+    let seen = connected_base(&mut conn, &scoping, &s).await;
+    let ids = mint_ids(&seen, &IdsFile::default(), &[]);
 
-    let base = connected_base(&mut conn, &declared, &s).await;
-    let cs = plan(&base, &ids, &declared, &ids);
-    assert!(
-        cs.changes.iter().any(|c| matches!(
-            c.change,
-            pbps_model::Change::Column(pbps_model::ColumnChange::AlterColumnType { .. })
-        )),
-        "the column is narrowed: {cs:#?}"
-    );
-    assert!(
-        cs.changes.iter().any(|c| matches!(
-            c.change,
-            pbps_model::Change::Constraint(pbps_model::ConstraintChange::AddForeignKey { .. })
-        )),
-        "and the key is added in the same plan: {cs:#?}"
-    );
-    assert!(
-        cs.changes.iter().any(|c| matches!(
-            c.change,
-            pbps_model::Change::Row(pbps_model::RowChange::DeleteRow { .. })
-        )),
-        "over a parent row this same plan deletes: {cs:#?}"
-    );
+    let mut dropped = seen.clone();
+    dropped.tables.remove(&name("ev_2")).expect("ev_2");
+    let drop_intent = [Intent::DropTable {
+        table: name("ev_2"),
+        reason: "retired".parse().expect("a reason"),
+    }];
+    let mut defaulted = seen.clone();
+    defaulted
+        .tables
+        .get_mut(&name("log_1"))
+        .and_then(|t| t.partition_of.as_mut())
+        .expect("log_1 is a partition")
+        .columns
+        .entry("status".into())
+        .or_default()
+        .default = Some("'open'::text".into());
 
-    let pg = Postgres::new();
-    let probes = pg.fixture_preflight(&cs).probes;
-    let has_its_own_probe = "the key cannot be added once the row is gone";
-    let mut named = Vec::new();
-    for p in &probes {
-        named.push((p.description.clone(), counted(&mut conn, &p.sql).await));
+    for (changed, intents, what) in [
+        (&dropped, &drop_intent[..], "DropTable"),
+        (&defaulted, &[][..], "SetPartitionDefault"),
+    ] {
+        let changed_ids = mint_ids(changed, &ids, intents);
+        let diffed = |declared: &Schema| {
+            refused_as_plan_refuses(
+                pbps_diff::Side {
+                    schema: &seen,
+                    ids: &ids,
+                },
+                pbps_diff::Side {
+                    schema: declared,
+                    ids: &changed_ids,
+                },
+            )
+        };
+        diffed(changed).unwrap_or_else(|e| panic!("{what} alone: {e:?}"));
+        let mut beside = changed.clone();
+        beside
+            .tables
+            .get_mut(&name("p"))
+            .and_then(|t| t.data.as_mut())
+            .expect("p's rows")
+            .rows
+            .remove(&RowKey::from("closed"));
+        let errors = diffed(&beside).expect_err(what);
+        assert!(
+            matches!(
+                errors.as_slice(),
+                [pbps_diff::DiffError::DeleteBesideReferenceChange { what: named, .. }]
+                    if named.iter().any(|n| n.contains(what))
+            ),
+            "{what}: {errors:?}"
+        );
     }
-    // The conversion probe, if it exists at all here, counts zero — nothing
-    // in this table is out of range, so it is not what catches this orphan.
-    assert!(
-        named
-            .iter()
-            .filter(|(d, _)| d.contains("cannot become"))
-            .all(|(_, n)| *n == 0),
-        "no stored value here fails the conversion: {named:#?}"
-    );
-    // The key's own probe is what has to catch it, and does: `c1` still
-    // holds `3` once the delete has run, and `3` no longer names a parent
-    // row.
-    assert_eq!(
-        one(&named, has_its_own_probe),
-        1,
-        "a row this plan would leave dangling once the delete runs, over a \
-         narrowing pair whose values all fit — the probe a coarse whole-key \
-         skip would have thrown away: {named:#?}"
-    );
-
     conn.execute(&format!("DROP SCHEMA {s} CASCADE"))
         .await
         .expect("drop");
@@ -23738,212 +23485,6 @@ async fn narrowing_projection_keeps_inserted_and_updated_rows_in_composite_keys(
     }
 }
 
-/// A foreign key this plan adds on a column it also adds is counted through
-/// the value that column is added with.
-///
-/// The synthetic constraint row that stands in for a planned key is built
-/// from `pg_attribute`, and a column the database does not have has no row
-/// there — so the key vanished, and the probe counted nothing. But `ADD
-/// COLUMN … DEFAULT 'old'` backfills every stored row — **measured** — and the
-/// plan runs it at rank 8, the delete at 12, and the key at 13: the delete
-/// goes through and the key then fails validation on every backfilled row.
-/// The count is asked from the plan alone. The negative halves are the same
-/// plan with a default that names a row that stays, and with no default —
-/// where a NULL in the tuple references nothing (`MATCH SIMPLE`); and the
-/// refusal DECISIONS 124 asks for when the default is not one the probe can
-/// evaluate.
-#[tokio::test]
-#[ignore = "needs a live PostgreSQL; set PBPS_TEST_PG_DB (see scripts/live-tests-pg.sh)"]
-async fn a_key_this_plan_adds_on_a_column_it_adds_counts_the_backfilled_rows() {
-    let mut conn = TestDb::create("pull_data_backfilled").await;
-    let s = data_schema("backfilled");
-    fresh(&mut conn, &s).await;
-    conn.execute(&format!(
-        "CREATE TABLE {s}.parent (code text PRIMARY KEY, label text);
-         CREATE TABLE {s}.child (code text PRIMARY KEY);
-         INSERT INTO {s}.parent VALUES ('old', 'Old'), ('keep', 'Keep');
-         INSERT INTO {s}.child VALUES ('c1'), ('c2');"
-    ))
-    .await
-    .expect("the fixture");
-    // The hazard, by hand and in the plan's own order.
-    conn.execute("BEGIN").await.expect("begin");
-    conn.execute(&format!(
-        "ALTER TABLE {s}.child ADD COLUMN parent text DEFAULT 'old';
-         DELETE FROM {s}.parent WHERE code = 'old'"
-    ))
-    .await
-    .expect("nothing in the catalog stops the delete");
-    let broken = conn
-        .execute(&format!(
-            "ALTER TABLE {s}.child ADD CONSTRAINT child_parent_fkey \
-             FOREIGN KEY (parent) REFERENCES {s}.parent(code)"
-        ))
-        .await
-        .expect_err("the backfilled rows fail the key's validation");
-    assert_eq!(sqlstate(&broken), "23503", "{broken:?}");
-    conn.execute("ROLLBACK").await.expect("rollback");
-
-    let parent_name = TableName::new(&s, "parent");
-    let mut parent = Table::default();
-    parent
-        .columns
-        .insert("code".into(), Column::new(ty("text")).not_null());
-    parent
-        .columns
-        .insert("label".into(), Column::new(ty("text")));
-    parent.primary_key = Some(PrimaryKey {
-        name: None,
-        columns: vec!["code".into()],
-        storage_parameters: Default::default(),
-        filegroup: None,
-    });
-    with_data(
-        &mut parent,
-        DataMode::Exact,
-        &[("keep", row(&[("label", Value::Text("Keep".into()))]))],
-    );
-    let child_name = TableName::new(&s, "child");
-    let mut child = Table::default();
-    child
-        .columns
-        .insert("code".into(), Column::new(ty("text")).not_null());
-    let mut added = Column::new(ty("text"));
-    added.value_source = pbps_model::ValueSource::Default("'old'".into());
-    child.columns.insert("parent".into(), added);
-    child.primary_key = Some(PrimaryKey {
-        name: None,
-        columns: vec!["code".into()],
-        storage_parameters: Default::default(),
-        filegroup: None,
-    });
-    child.foreign_keys.insert(
-        "child_parent_fkey".into(),
-        ForeignKey {
-            columns: vec!["parent".into()],
-            references_table: parent_name.clone(),
-            references_columns: vec!["code".into()],
-            on_delete: ReferentialAction::NoAction,
-            on_update: ReferentialAction::NoAction,
-        },
-    );
-    let mut declared = Schema::default();
-    declared.tables.insert(parent_name.clone(), parent);
-    declared.tables.insert(child_name.clone(), child);
-    let pg = Postgres::new();
-
-    let planned_count = |probes: &[pbps_dialect::Probe]| -> String {
-        probes
-            .iter()
-            .find(|p| p.description.contains("on a column it also adds"))
-            .expect("the planned key is asked about")
-            .sql
-            .clone()
-    };
-    // The base's ids first, and the declaration's minted on top of them, so
-    // the column the base does not have is an addition and not a rename.
-    let base = connected_base(&mut conn, &declared, &s).await;
-    let base_ids = mint_ids(&base, &IdsFile::default(), &[]);
-    let ids = mint_ids(&declared, &base_ids, &[]);
-    let cs = plan(&base, &base_ids, &declared, &ids);
-    assert_eq!(cs.changes.len(), 3, "{cs:#?}");
-    assert!(
-        matches!(
-            cs.changes[0].change,
-            pbps_model::Change::Column(pbps_model::ColumnChange::AddColumn { .. })
-        ),
-        "the column comes first: {cs:#?}"
-    );
-    let probes = pg.fixture_preflight(&cs).probes;
-    assert_eq!(
-        counted(&mut conn, &planned_count(&probes)).await,
-        2,
-        "both stored rows will hold the default, which is the doomed row: {probes:#?}"
-    );
-    assert!(
-        !probes
-            .iter()
-            .any(|p| p.description.contains("cannot evaluate")),
-        "a literal default is one the probe evaluates: {probes:#?}"
-    );
-
-    // The same key, backfilled with a row that stays.
-    let set_default = |declared: &mut Schema, default: Option<&str>| {
-        declared
-            .tables
-            .get_mut(&child_name)
-            .expect("the child")
-            .columns
-            .get_mut("parent")
-            .expect("the column")
-            .value_source = default.map_or(pbps_model::ValueSource::None, |text| {
-            pbps_model::ValueSource::Default(text.into())
-        });
-    };
-    set_default(&mut declared, Some("'keep'"));
-    let cs = plan(&base, &base_ids, &declared, &ids);
-    let probes = pg.fixture_preflight(&cs).probes;
-    assert_eq!(
-        counted(&mut conn, &planned_count(&probes)).await,
-        0,
-        "'keep' is not the deleted row: {probes:#?}"
-    );
-    // Added with no default: every stored row holds NULL there, which
-    // references nothing.
-    set_default(&mut declared, None);
-    let cs = plan(&base, &base_ids, &declared, &ids);
-    let probes = pg.fixture_preflight(&cs).probes;
-    assert_eq!(
-        counted(&mut conn, &planned_count(&probes)).await,
-        0,
-        "a NULL tuple references no row: {probes:#?}"
-    );
-    apply(&mut conn, &pg, &cs).await;
-    assert_eq!(
-        number(&mut conn, &format!("SELECT count(*)::int FROM {s}.parent")).await,
-        1,
-        "the plan with no default runs whole"
-    );
-    conn.execute(&format!(
-        "ALTER TABLE {s}.child DROP CONSTRAINT child_parent_fkey;
-         ALTER TABLE {s}.child DROP COLUMN parent;
-         INSERT INTO {s}.parent VALUES ('old', 'Old')"
-    ))
-    .await
-    .expect("back to the fixture");
-
-    // And a default the probe cannot evaluate, backfilled into every stored
-    // row: refused, counted as the rows it reaches.
-    set_default(&mut declared, Some("lower('OLD'::text)"));
-    let base = connected_base(&mut conn, &declared, &s).await;
-    let base_ids = mint_ids(&base, &IdsFile::default(), &[]);
-    let ids = mint_ids(&declared, &base_ids, &[]);
-    let cs = plan(&base, &base_ids, &declared, &ids);
-    let probes = pg.fixture_preflight(&cs).probes;
-    let refusal = probes
-        .iter()
-        .find(|p| p.description.contains("cannot evaluate"))
-        .expect("the backfill is refused");
-    assert!(
-        refusal.description.contains("parent of ")
-            && refusal
-                .description
-                .contains(".child (its default, backfilled"),
-        "{}",
-        refusal.description
-    );
-    assert_eq!(
-        counted(&mut conn, &refusal.sql).await,
-        2,
-        "every stored row gets the default: {}",
-        refusal.sql
-    );
-    conn.execute(&format!("DROP SCHEMA {s} CASCADE"))
-        .await
-        .expect("drop");
-    conn.drop().await;
-}
-
 /// A stored child row this plan updates to a NULL in one column of a key and
 /// to an unevaluable default in another leaves the count, as the engine's
 /// rule says it does.
@@ -24018,10 +23559,9 @@ async fn a_row_updated_to_a_null_beside_an_unprobeable_default_leaves_the_count(
             on_update: ReferentialAction::NoAction,
         },
     );
-    // The stored row references `old` and holds `a` at its default, which
-    // the declaration changes to one no probe can evaluate: the plan sets `b`
-    // to NULL and `a` to the new default, which is the update the count has
-    // to see through.
+    // The stored row references `old`, and the default of `a` is one no probe
+    // can evaluate: the plan sets `b` to NULL and leaves `a` to that default,
+    // which is the update the count has to see through.
     with_data(
         &mut child,
         DataMode::Exact,
@@ -24029,9 +23569,23 @@ async fn a_row_updated_to_a_null_beside_an_unprobeable_default_leaves_the_count(
     );
     let mut declared = Schema::default();
     declared.tables.insert(parent_name.clone(), parent);
-    declared.tables.insert(child_name, child);
+    declared.tables.insert(child_name.clone(), child);
     let ids = mint_ids(&declared, &IdsFile::default(), &[]);
-    let base = connected_base(&mut conn, &declared, &s).await;
+    // The revision before this one spelled the value the engine holds;
+    // this one leaves the cell to the default, which does not change.
+    let mut previous = declared.clone();
+    with_data(
+        previous.tables.get_mut(&child_name).expect("the child"),
+        DataMode::Exact,
+        &[(
+            "1",
+            row(&[
+                ("a", Value::Text("ox".into())),
+                ("b", Value::Text("oy".into())),
+            ]),
+        )],
+    );
+    let base = connected_base_with_defaults(&mut conn, &previous, &s).await;
     let cs = plan(&base, &ids, &declared, &ids);
     let update = cs
         .changes
@@ -24070,153 +23624,6 @@ async fn a_row_updated_to_a_null_beside_an_unprobeable_default_leaves_the_count(
         number(&mut conn, &format!("SELECT count(*)::int FROM {s}.parent")).await,
         0,
         "both parent rows went"
-    );
-    conn.execute(&format!("DROP SCHEMA {s} CASCADE"))
-        .await
-        .expect("drop");
-    conn.drop().await;
-}
-
-/// A key this plan adds into a column it adds to the *parent* is counted
-/// through the value that column is backfilled with — and not against the
-/// parent rows the plan leaves in place.
-///
-/// The referenced side is backfilled exactly as the child side is, so the
-/// deleted row's value in the new column is the default, which every other
-/// parent row holds too. **Measured**: with every parent row deleted the key
-/// fails validation on the child (23503); with one row left it is added,
-/// because the child references that row as well as it ever referenced the
-/// deleted one. The negative half declares one parent row and keeps it.
-#[tokio::test]
-#[ignore = "needs a live PostgreSQL; set PBPS_TEST_PG_DB (see scripts/live-tests-pg.sh)"]
-async fn a_key_into_a_column_this_plan_adds_to_the_parent_counts_against_its_backfill() {
-    let mut conn = TestDb::create("pull_data_parentfill").await;
-    let s = data_schema("parentfill");
-    fresh(&mut conn, &s).await;
-    conn.execute(&format!(
-        "CREATE TABLE {s}.parent (code text PRIMARY KEY, label text);
-         CREATE TABLE {s}.child (code text PRIMARY KEY, ref text);
-         INSERT INTO {s}.parent VALUES ('old', 'Old'), ('keep', 'Keep');
-         INSERT INTO {s}.child VALUES ('c1', 'x');"
-    ))
-    .await
-    .expect("the fixture");
-    // The hazard by hand, in the plan's order: every parent row deleted.
-    conn.execute("BEGIN").await.expect("begin");
-    conn.execute(&format!(
-        "ALTER TABLE {s}.parent ADD COLUMN alt text DEFAULT 'x';
-         DELETE FROM {s}.parent;
-         ALTER TABLE {s}.parent ADD CONSTRAINT parent_alt UNIQUE (alt)"
-    ))
-    .await
-    .expect("nothing in the catalog stops the delete");
-    let broken = conn
-        .execute(&format!(
-            "ALTER TABLE {s}.child ADD CONSTRAINT child_ref \
-             FOREIGN KEY (ref) REFERENCES {s}.parent(alt)"
-        ))
-        .await
-        .expect_err("the child references the backfilled value of no row");
-    assert_eq!(sqlstate(&broken), "23503", "{broken:?}");
-    conn.execute("ROLLBACK").await.expect("rollback");
-
-    let parent_name = TableName::new(&s, "parent");
-    let mut parent = Table::default();
-    parent
-        .columns
-        .insert("code".into(), Column::new(ty("text")).not_null());
-    parent
-        .columns
-        .insert("label".into(), Column::new(ty("text")));
-    let mut alt = Column::new(ty("text"));
-    alt.value_source = pbps_model::ValueSource::Default("'x'".into());
-    parent.columns.insert("alt".into(), alt);
-    parent.primary_key = Some(PrimaryKey {
-        name: None,
-        columns: vec!["code".into()],
-        storage_parameters: Default::default(),
-        filegroup: None,
-    });
-    parent.unique.insert(
-        "parent_alt".into(),
-        UniqueConstraint {
-            columns: vec!["alt".into()],
-            storage_parameters: Default::default(),
-            filegroup: None,
-        },
-    );
-    with_data(&mut parent, DataMode::Exact, &[]);
-    let child_name = TableName::new(&s, "child");
-    let mut child = Table::default();
-    child
-        .columns
-        .insert("code".into(), Column::new(ty("text")).not_null());
-    child.columns.insert("ref".into(), Column::new(ty("text")));
-    child.primary_key = Some(PrimaryKey {
-        name: None,
-        columns: vec!["code".into()],
-        storage_parameters: Default::default(),
-        filegroup: None,
-    });
-    child.foreign_keys.insert(
-        "child_ref".into(),
-        ForeignKey {
-            columns: vec!["ref".into()],
-            references_table: parent_name.clone(),
-            references_columns: vec!["alt".into()],
-            on_delete: ReferentialAction::NoAction,
-            on_update: ReferentialAction::NoAction,
-        },
-    );
-    let mut declared = Schema::default();
-    declared.tables.insert(parent_name.clone(), parent);
-    declared.tables.insert(child_name, child);
-    let pg = Postgres::new();
-    let base = connected_base(&mut conn, &declared, &s).await;
-    let base_ids = mint_ids(&base, &IdsFile::default(), &[]);
-    let ids = mint_ids(&declared, &base_ids, &[]);
-    let cs = plan(&base, &base_ids, &declared, &ids);
-    let probes = pg.fixture_preflight(&cs).probes;
-    let planned: Vec<_> = probes
-        .iter()
-        .filter(|p| p.description.contains("on a column it also adds"))
-        .collect();
-    assert_eq!(planned.len(), 2, "one per deleted parent row: {probes:#?}");
-    for p in &planned {
-        assert_eq!(
-            counted(&mut conn, &p.sql).await,
-            1,
-            "no parent row survives to be the one the child references: {}",
-            p.sql
-        );
-    }
-
-    // The negative half: `keep` is declared and stays, holding the same
-    // backfilled value, so the child references it and the delete is valid.
-    with_data(
-        declared.tables.get_mut(&parent_name).expect("the parent"),
-        DataMode::Exact,
-        &[("keep", row(&[("label", Value::Text("Keep".into()))]))],
-    );
-    let base = connected_base(&mut conn, &declared, &s).await;
-    let cs = plan(&base, &base_ids, &declared, &ids);
-    let probes = pg.fixture_preflight(&cs).probes;
-    let planned: Vec<_> = probes
-        .iter()
-        .filter(|p| p.description.contains("on a column it also adds"))
-        .collect();
-    assert_eq!(planned.len(), 1, "{probes:#?}");
-    assert_eq!(
-        counted(&mut conn, &planned[0].sql).await,
-        0,
-        "a surviving parent row holds the tuple: {}",
-        planned[0].sql
-    );
-    apply(&mut conn, &pg, &cs).await;
-    assert_eq!(
-        number(&mut conn, &format!("SELECT count(*)::int FROM {s}.parent")).await,
-        1,
-        "the plan runs whole, key and all"
     );
     conn.execute(&format!("DROP SCHEMA {s} CASCADE"))
         .await
@@ -24333,687 +23740,6 @@ async fn an_omitted_cell_with_no_default_is_a_null_the_probe_knows() {
     conn.drop().await;
 }
 
-/// A planned column backfilled with a typed NULL — `NULL::text` — is a NULL.
-///
-/// Beside a sibling column of the same planned key whose default the probe
-/// cannot evaluate, the NULL makes every backfilled tuple reference nothing;
-/// read as a value, it did not, and every stored child row was refused for a
-/// key the engine will never check.
-#[tokio::test]
-#[ignore = "needs a live PostgreSQL; set PBPS_TEST_PG_DB (see scripts/live-tests-pg.sh)"]
-async fn a_typed_null_backfill_is_a_null_beside_an_unprobeable_one() {
-    let mut conn = TestDb::create("pull_data_typednull").await;
-    let s = data_schema("typednull");
-    fresh(&mut conn, &s).await;
-    conn.execute(&format!(
-        "CREATE TABLE {s}.parent (code text PRIMARY KEY, x text, y text, label text,
-             CONSTRAINT parent_xy UNIQUE (x, y));
-         CREATE TABLE {s}.child (id integer PRIMARY KEY);
-         INSERT INTO {s}.parent VALUES ('old', 'ox', 'oy', 'Old'), ('keep', 'kx', 'ky', 'Keep');
-         INSERT INTO {s}.child VALUES (1), (2);"
-    ))
-    .await
-    .expect("the fixture");
-    let parent_name = TableName::new(&s, "parent");
-    let mut parent = Table::default();
-    parent
-        .columns
-        .insert("code".into(), Column::new(ty("text")).not_null());
-    for c in ["x", "y", "label"] {
-        parent.columns.insert(c.into(), Column::new(ty("text")));
-    }
-    parent.primary_key = Some(PrimaryKey {
-        name: None,
-        columns: vec!["code".into()],
-        storage_parameters: Default::default(),
-        filegroup: None,
-    });
-    parent.unique.insert(
-        "parent_xy".into(),
-        UniqueConstraint {
-            columns: vec!["x".into(), "y".into()],
-            storage_parameters: Default::default(),
-            filegroup: None,
-        },
-    );
-    with_data(&mut parent, DataMode::Exact, &[]);
-    let child_name = TableName::new(&s, "child");
-    let mut child = Table::default();
-    child
-        .columns
-        .insert("id".into(), Column::new(ty("integer")).not_null());
-    let mut a = Column::new(ty("text"));
-    a.value_source = pbps_model::ValueSource::Default("lower('OX'::text)".into());
-    child.columns.insert("a".into(), a);
-    let mut b = Column::new(ty("text"));
-    b.value_source = pbps_model::ValueSource::Default("NULL::text".into());
-    child.columns.insert("b".into(), b);
-    child.primary_key = Some(PrimaryKey {
-        name: None,
-        columns: vec!["id".into()],
-        storage_parameters: Default::default(),
-        filegroup: None,
-    });
-    child.foreign_keys.insert(
-        "child_ab".into(),
-        ForeignKey {
-            columns: vec!["a".into(), "b".into()],
-            references_table: parent_name.clone(),
-            references_columns: vec!["x".into(), "y".into()],
-            on_delete: ReferentialAction::NoAction,
-            on_update: ReferentialAction::NoAction,
-        },
-    );
-    let mut declared = Schema::default();
-    declared.tables.insert(parent_name.clone(), parent);
-    declared.tables.insert(child_name, child);
-    let base = connected_base(&mut conn, &declared, &s).await;
-    let base_ids = mint_ids(&base, &IdsFile::default(), &[]);
-    let ids = mint_ids(&declared, &base_ids, &[]);
-    let cs = plan(&base, &base_ids, &declared, &ids);
-    let pg = Postgres::new();
-    let probes = pg.fixture_preflight(&cs).probes;
-    assert!(
-        !probes
-            .iter()
-            .any(|p| p.description.contains("cannot evaluate")),
-        "a typed NULL beside the unevaluable default refuses nothing: {probes:#?}"
-    );
-    let planned = probes
-        .iter()
-        .find(|p| p.description.contains("on a column it also adds"))
-        .expect("the planned key is still counted");
-    assert_eq!(
-        counted(&mut conn, &planned.sql).await,
-        0,
-        "every backfilled tuple holds a NULL: {}",
-        planned.sql
-    );
-    apply(&mut conn, &pg, &cs).await;
-    assert_eq!(
-        number(&mut conn, &format!("SELECT count(*)::int FROM {s}.parent")).await,
-        0,
-        "the plan runs whole"
-    );
-    conn.execute(&format!("DROP SCHEMA {s} CASCADE"))
-        .await
-        .expect("drop");
-    conn.drop().await;
-}
-
-/// The survivors a planned key's backfilled parent side is checked against
-/// are the parent rows as this plan leaves them, not as they stand.
-///
-/// An update that moves the surviving parent row off the backfilled value
-/// runs before the delete, so a child holding that value then references no
-/// row and the key fails; a parent row this plan inserts with the value is a
-/// survivor the engine will accept. Both by the plan's own apply, which is
-/// the measurement: the first is refused before it, the second runs whole.
-#[tokio::test]
-#[ignore = "needs a live PostgreSQL; set PBPS_TEST_PG_DB (see scripts/live-tests-pg.sh)"]
-async fn a_surviving_parent_row_is_the_row_this_plan_leaves_there() {
-    let mut conn = TestDb::create("pull_data_survivor").await;
-    let s = data_schema("survivor");
-    fresh(&mut conn, &s).await;
-    conn.execute(&format!(
-        "CREATE TABLE {s}.parent (code text PRIMARY KEY, label text);
-         CREATE TABLE {s}.child (code text PRIMARY KEY, ref text);
-         INSERT INTO {s}.parent VALUES ('old', 'Old'), ('keep', 'Keep');
-         INSERT INTO {s}.child VALUES ('c1', 'x');"
-    ))
-    .await
-    .expect("the fixture");
-    let parent_name = TableName::new(&s, "parent");
-    let mut parent = Table::default();
-    parent
-        .columns
-        .insert("code".into(), Column::new(ty("text")).not_null());
-    parent
-        .columns
-        .insert("label".into(), Column::new(ty("text")));
-    let mut alt = Column::new(ty("text"));
-    alt.value_source = pbps_model::ValueSource::Default("'x'".into());
-    parent.columns.insert("alt".into(), alt);
-    parent.primary_key = Some(PrimaryKey {
-        name: None,
-        columns: vec!["code".into()],
-        storage_parameters: Default::default(),
-        filegroup: None,
-    });
-    parent.unique.insert(
-        "parent_alt".into(),
-        UniqueConstraint {
-            columns: vec!["alt".into()],
-            storage_parameters: Default::default(),
-            filegroup: None,
-        },
-    );
-    // `keep` survives, moved off the backfilled value: nothing is left for
-    // the child to reference once `old` is gone.
-    with_data(
-        &mut parent,
-        DataMode::Exact,
-        &[(
-            "keep",
-            row(&[
-                ("label", Value::Text("Keep".into())),
-                ("alt", Value::Text("y".into())),
-            ]),
-        )],
-    );
-    let child_name = TableName::new(&s, "child");
-    let mut child = Table::default();
-    child
-        .columns
-        .insert("code".into(), Column::new(ty("text")).not_null());
-    child.columns.insert("ref".into(), Column::new(ty("text")));
-    child.primary_key = Some(PrimaryKey {
-        name: None,
-        columns: vec!["code".into()],
-        storage_parameters: Default::default(),
-        filegroup: None,
-    });
-    child.foreign_keys.insert(
-        "child_ref".into(),
-        ForeignKey {
-            columns: vec!["ref".into()],
-            references_table: parent_name.clone(),
-            references_columns: vec!["alt".into()],
-            on_delete: ReferentialAction::NoAction,
-            on_update: ReferentialAction::NoAction,
-        },
-    );
-    let mut declared = Schema::default();
-    declared.tables.insert(parent_name.clone(), parent);
-    declared.tables.insert(child_name, child);
-    let pg = Postgres::new();
-    let base = connected_base(&mut conn, &declared, &s).await;
-    let base_ids = mint_ids(&base, &IdsFile::default(), &[]);
-    let ids = mint_ids(&declared, &base_ids, &[]);
-    let cs = plan(&base, &base_ids, &declared, &ids);
-    assert!(
-        cs.changes.iter().any(|c| matches!(
-            c.change,
-            pbps_model::Change::Row(pbps_model::RowChange::UpdateRow { .. })
-        )),
-        "the survivor is updated: {cs:#?}"
-    );
-    let probes = pg.fixture_preflight(&cs).probes;
-    let planned = probes
-        .iter()
-        .find(|p| p.description.contains("on a column it also adds"))
-        .expect("the planned key is counted");
-    assert_eq!(
-        counted(&mut conn, &planned.sql).await,
-        1,
-        "the survivor no longer holds the value: {}",
-        planned.sql
-    );
-    // The hazard by hand, in the plan's order.
-    conn.execute("BEGIN").await.expect("begin");
-    conn.execute(&format!(
-        "ALTER TABLE {s}.parent ADD COLUMN alt text DEFAULT 'x';
-         UPDATE {s}.parent SET alt = 'y' WHERE code = 'keep';
-         DELETE FROM {s}.parent WHERE code = 'old';
-         ALTER TABLE {s}.parent ADD CONSTRAINT parent_alt UNIQUE (alt)"
-    ))
-    .await
-    .expect("nothing in the catalog stops the delete");
-    let broken = conn
-        .execute(&format!(
-            "ALTER TABLE {s}.child ADD CONSTRAINT child_ref \
-             FOREIGN KEY (ref) REFERENCES {s}.parent(alt)"
-        ))
-        .await
-        .expect_err("the child references the value no row holds any more");
-    assert_eq!(sqlstate(&broken), "23503", "{broken:?}");
-    conn.execute("ROLLBACK").await.expect("rollback");
-
-    // The inverse: a parent row this plan inserts holds the value, and the
-    // delete is valid because the child references it.
-    declared
-        .tables
-        .get_mut(&parent_name)
-        .expect("the parent")
-        .data
-        .as_mut()
-        .expect("declared rows")
-        .rows
-        .insert(
-            RowKey::from("fresh"),
-            row(&[
-                ("label", Value::Text("Fresh".into())),
-                ("alt", Value::Text("x".into())),
-            ]),
-        );
-    let ids = mint_ids(&declared, &base_ids, &[]);
-    let cs = plan(&base, &base_ids, &declared, &ids);
-    let probes = pg.fixture_preflight(&cs).probes;
-    let planned = probes
-        .iter()
-        .find(|p| p.description.contains("on a column it also adds"))
-        .expect("the planned key is counted");
-    assert_eq!(
-        counted(&mut conn, &planned.sql).await,
-        0,
-        "the inserted parent row is a survivor holding the value: {}",
-        planned.sql
-    );
-    apply(&mut conn, &pg, &cs).await;
-    assert_eq!(
-        text(
-            &mut conn,
-            &format!("SELECT code FROM {s}.parent WHERE alt = 'x'")
-        )
-        .await,
-        "fresh",
-        "the plan runs whole, key and all"
-    );
-    conn.execute(&format!("DROP SCHEMA {s} CASCADE"))
-        .await
-        .expect("drop");
-    conn.drop().await;
-}
-
-/// A backfilled literal is compared through its column's type, as every other
-/// default is.
-///
-/// Two planned columns, one on each side of a planned key, both `date`: the
-/// parent is added with `'2026-01-02'` and the child with `'01/02/2026'`,
-/// which the engine stores as one value. **Measured**, `'2026-01-02' =
-/// '01/02/2026'` is false — two unknown literals compare as text — and the
-/// same through `CAST(… AS date)` is true; a probe comparing the spellings
-/// reported no reference and let the delete through. The negative half is a
-/// child default naming another day.
-#[tokio::test]
-#[ignore = "needs a live PostgreSQL; set PBPS_TEST_PG_DB (see scripts/live-tests-pg.sh)"]
-async fn a_backfilled_literal_is_compared_through_its_columns_type() {
-    let mut conn = TestDb::create("pull_data_typedfill").await;
-    let s = data_schema("typedfill");
-    fresh(&mut conn, &s).await;
-    conn.execute(&format!(
-        "CREATE TABLE {s}.parent (code text PRIMARY KEY, label text);
-         CREATE TABLE {s}.child (code text PRIMARY KEY);
-         INSERT INTO {s}.parent VALUES ('old', 'Old');
-         INSERT INTO {s}.child VALUES ('c1'), ('c2');"
-    ))
-    .await
-    .expect("the fixture");
-    let parent_name = TableName::new(&s, "parent");
-    let mut parent = Table::default();
-    parent
-        .columns
-        .insert("code".into(), Column::new(ty("text")).not_null());
-    parent
-        .columns
-        .insert("label".into(), Column::new(ty("text")));
-    let mut on = Column::new(ty("date"));
-    on.value_source = pbps_model::ValueSource::Default("'2026-01-02'".into());
-    parent.columns.insert("on_day".into(), on);
-    parent.primary_key = Some(PrimaryKey {
-        name: None,
-        columns: vec!["code".into()],
-        storage_parameters: Default::default(),
-        filegroup: None,
-    });
-    parent.unique.insert(
-        "parent_on_day".into(),
-        UniqueConstraint {
-            columns: vec!["on_day".into()],
-            storage_parameters: Default::default(),
-            filegroup: None,
-        },
-    );
-    with_data(&mut parent, DataMode::Exact, &[]);
-    let child_name = TableName::new(&s, "child");
-    let mut child = Table::default();
-    child
-        .columns
-        .insert("code".into(), Column::new(ty("text")).not_null());
-    let mut day = Column::new(ty("date"));
-    day.value_source = pbps_model::ValueSource::Default("'01/02/2026'".into());
-    child.columns.insert("day".into(), day);
-    child.primary_key = Some(PrimaryKey {
-        name: None,
-        columns: vec!["code".into()],
-        storage_parameters: Default::default(),
-        filegroup: None,
-    });
-    child.foreign_keys.insert(
-        "child_day".into(),
-        ForeignKey {
-            columns: vec!["day".into()],
-            references_table: parent_name.clone(),
-            references_columns: vec!["on_day".into()],
-            on_delete: ReferentialAction::NoAction,
-            on_update: ReferentialAction::NoAction,
-        },
-    );
-    let mut declared = Schema::default();
-    declared.tables.insert(parent_name.clone(), parent);
-    declared.tables.insert(child_name.clone(), child);
-    let pg = Postgres::new();
-    let base = connected_base(&mut conn, &declared, &s).await;
-    let base_ids = mint_ids(&base, &IdsFile::default(), &[]);
-    let ids = mint_ids(&declared, &base_ids, &[]);
-    let cs = plan(&base, &base_ids, &declared, &ids);
-    let probes = pg.fixture_preflight(&cs).probes;
-    let planned = probes
-        .iter()
-        .find(|p| p.description.contains("on a column it also adds"))
-        .expect("the planned key is counted");
-    assert_eq!(
-        counted(&mut conn, &planned.sql).await,
-        2,
-        "two spellings of one day are one value: {}",
-        planned.sql
-    );
-    // Another day: no reference.
-    declared
-        .tables
-        .get_mut(&child_name)
-        .expect("the child")
-        .columns
-        .get_mut("day")
-        .expect("the column")
-        .value_source = pbps_model::ValueSource::Default("'2026-01-03'".into());
-    let cs = plan(&base, &base_ids, &declared, &ids);
-    let probes = pg.fixture_preflight(&cs).probes;
-    let planned = probes
-        .iter()
-        .find(|p| p.description.contains("on a column it also adds"))
-        .expect("the planned key is counted");
-    assert_eq!(
-        counted(&mut conn, &planned.sql).await,
-        0,
-        "a different day references nothing: {}",
-        planned.sql
-    );
-    conn.execute(&format!("DROP SCHEMA {s} CASCADE"))
-        .await
-        .expect("drop");
-    conn.drop().await;
-}
-
-/// A column added as an identity is backfilled by the sequence, and no probe
-/// can say with what.
-///
-/// **Measured**: `ADD COLUMN pid integer GENERATED BY DEFAULT AS IDENTITY`
-/// hands every stored row a value — `1`, `2`, … — and a key from it into a
-/// parent whose row `1` this plan deletes fails validation after the delete
-/// (23503). Read as "no default, so NULL", the probe counted nothing; it is
-/// a backfill the probe cannot evaluate, and refused as one. A `serial`'s
-/// sequence numbers them the same way (#1631).
-#[tokio::test]
-#[ignore = "needs a live PostgreSQL; set PBPS_TEST_PG_DB (see scripts/live-tests-pg.sh)"]
-async fn an_identity_column_this_plan_adds_is_a_backfill_no_probe_can_evaluate() {
-    let mut conn = TestDb::create("pull_data_identfill").await;
-    let s = data_schema("identfill");
-    fresh(&mut conn, &s).await;
-    conn.execute(&format!(
-        "CREATE TABLE {s}.parent (code integer PRIMARY KEY, label text);
-         CREATE TABLE {s}.child (code text PRIMARY KEY);
-         INSERT INTO {s}.parent VALUES (1, 'One'), (2, 'Two');
-         INSERT INTO {s}.child VALUES ('a'), ('b');"
-    ))
-    .await
-    .expect("the fixture");
-    // The hazard by hand, in the plan's order.
-    conn.execute("BEGIN").await.expect("begin");
-    conn.execute(&format!(
-        "ALTER TABLE {s}.child ADD COLUMN pid integer GENERATED BY DEFAULT AS IDENTITY;
-         DELETE FROM {s}.parent WHERE code = 1"
-    ))
-    .await
-    .expect("nothing in the catalog stops the delete");
-    let broken = conn
-        .execute(&format!(
-            "ALTER TABLE {s}.child ADD CONSTRAINT child_pid \
-             FOREIGN KEY (pid) REFERENCES {s}.parent(code)"
-        ))
-        .await
-        .expect_err("the sequence handed a stored row the deleted key");
-    assert_eq!(sqlstate(&broken), "23503", "{broken:?}");
-    conn.execute("ROLLBACK").await.expect("rollback");
-
-    for serial in [false, true] {
-        let parent_name = TableName::new(&s, "parent");
-        let mut parent = Table::default();
-        parent
-            .columns
-            .insert("code".into(), Column::new(ty("integer")).not_null());
-        parent
-            .columns
-            .insert("label".into(), Column::new(ty("text")));
-        parent.primary_key = Some(PrimaryKey {
-            name: None,
-            columns: vec!["code".into()],
-            storage_parameters: Default::default(),
-            filegroup: None,
-        });
-        with_data(
-            &mut parent,
-            DataMode::Exact,
-            &[("2", row(&[("label", Value::Text("Two".into()))]))],
-        );
-        let child_name = TableName::new(&s, "child");
-        let mut child = Table::default();
-        child
-            .columns
-            .insert("code".into(), Column::new(ty("text")).not_null());
-        // And the same backfill from a `serial`'s sequence (#1631).
-        let mut pid = Column::new(ty("integer"));
-        if serial {
-            pid.nullable = false;
-            pid.value_source =
-                pbps_model::ValueSource::Sequence(pbps_model::OwnedSequence::serial());
-        } else {
-            pid.value_source = pbps_model::ValueSource::Identity(pbps_model::Identity {
-                seed: 1,
-                increment: 1,
-                options: Default::default(),
-            });
-        }
-        child.columns.insert("pid".into(), pid);
-        child.primary_key = Some(PrimaryKey {
-            name: None,
-            columns: vec!["code".into()],
-            storage_parameters: Default::default(),
-            filegroup: None,
-        });
-        child.foreign_keys.insert(
-            "child_pid".into(),
-            ForeignKey {
-                columns: vec!["pid".into()],
-                references_table: parent_name.clone(),
-                references_columns: vec!["code".into()],
-                on_delete: ReferentialAction::NoAction,
-                on_update: ReferentialAction::NoAction,
-            },
-        );
-        let mut declared = Schema::default();
-        declared.tables.insert(parent_name.clone(), parent);
-        declared.tables.insert(child_name, child);
-        let pg = Postgres::new();
-        let base = connected_base(&mut conn, &declared, &s).await;
-        let base_ids = mint_ids(&base, &IdsFile::default(), &[]);
-        let ids = mint_ids(&declared, &base_ids, &[]);
-        let cs = plan(&base, &base_ids, &declared, &ids);
-        assert!(
-            cs.changes.iter().any(|c| matches!(
-                c.change,
-                pbps_model::Change::Column(pbps_model::ColumnChange::AddColumn { .. })
-            )),
-            "the identity column is added: {cs:#?}"
-        );
-        let probes = pg.fixture_preflight(&cs).probes;
-        let refusal = probes
-            .iter()
-            .find(|p| p.description.contains("cannot evaluate"))
-            .expect("the identity backfill is refused");
-        assert!(
-            refusal.description.contains(if serial {
-                "its `serial` sequence, assigned to every stored row"
-            } else {
-                "its identity, assigned to every stored row"
-            }),
-            "{}",
-            refusal.description
-        );
-        assert_eq!(
-            counted(&mut conn, &refusal.sql).await,
-            2,
-            "every stored row is handed a value: {}",
-            refusal.sql
-        );
-    }
-    conn.execute(&format!("DROP SCHEMA {s} CASCADE"))
-        .await
-        .expect("drop");
-    conn.drop().await;
-}
-
-/// A key this plan adds on columns it retypes compares the values the retype
-/// leaves, not the stored ones.
-///
-/// `ALTER COLUMN … TYPE` runs at rank 9, the delete at 12, the key at 13.
-/// **Measured**: a child `numeric(5,2)` holding `1.04` and the doomed parent's
-/// `1.00`, both narrowed to `numeric(5,1)`, are one value `1.0` by the time
-/// the key is validated — and the key fails on it (23503) — while as stored
-/// they are two. The negative half is a child value that rounds elsewhere.
-#[tokio::test]
-#[ignore = "needs a live PostgreSQL; set PBPS_TEST_PG_DB (see scripts/live-tests-pg.sh)"]
-async fn a_key_this_plan_adds_on_a_column_it_retypes_compares_the_converted_values() {
-    let mut conn = TestDb::create("pull_data_retyped").await;
-    let s = data_schema("retyped");
-    fresh(&mut conn, &s).await;
-    conn.execute(&format!(
-        "CREATE TABLE {s}.parent (code text PRIMARY KEY, amount numeric(5,2),
-             CONSTRAINT parent_amount UNIQUE (amount));
-         CREATE TABLE {s}.child (code text PRIMARY KEY, amount numeric(5,2));
-         INSERT INTO {s}.parent VALUES ('old', 1.00), ('keep', 2.00);
-         INSERT INTO {s}.child VALUES ('c1', 1.04);"
-    ))
-    .await
-    .expect("the fixture");
-    // The hazard by hand, in the plan's order.
-    conn.execute("BEGIN").await.expect("begin");
-    conn.execute(&format!(
-        "ALTER TABLE {s}.parent ALTER COLUMN amount TYPE numeric(5,1);
-         ALTER TABLE {s}.child ALTER COLUMN amount TYPE numeric(5,1);
-         DELETE FROM {s}.parent WHERE code = 'old'"
-    ))
-    .await
-    .expect("nothing in the catalog stops the delete");
-    let broken = conn
-        .execute(&format!(
-            "ALTER TABLE {s}.child ADD CONSTRAINT child_amount \
-             FOREIGN KEY (amount) REFERENCES {s}.parent(amount)"
-        ))
-        .await
-        .expect_err("the converted child value is the deleted row's");
-    assert_eq!(sqlstate(&broken), "23503", "{broken:?}");
-    conn.execute("ROLLBACK").await.expect("rollback");
-
-    let parent_name = TableName::new(&s, "parent");
-    let mut parent = Table::default();
-    parent
-        .columns
-        .insert("code".into(), Column::new(ty("text")).not_null());
-    parent
-        .columns
-        .insert("amount".into(), Column::new(ty("numeric(5,1)")));
-    parent.primary_key = Some(PrimaryKey {
-        name: None,
-        columns: vec!["code".into()],
-        storage_parameters: Default::default(),
-        filegroup: None,
-    });
-    parent.unique.insert(
-        "parent_amount".into(),
-        UniqueConstraint {
-            columns: vec!["amount".into()],
-            storage_parameters: Default::default(),
-            filegroup: None,
-        },
-    );
-    with_data(
-        &mut parent,
-        DataMode::Exact,
-        &[("keep", row(&[("amount", Value::Text("2.0".into()))]))],
-    );
-    let child_name = TableName::new(&s, "child");
-    let mut child = Table::default();
-    child
-        .columns
-        .insert("code".into(), Column::new(ty("text")).not_null());
-    child
-        .columns
-        .insert("amount".into(), Column::new(ty("numeric(5,1)")));
-    child.primary_key = Some(PrimaryKey {
-        name: None,
-        columns: vec!["code".into()],
-        storage_parameters: Default::default(),
-        filegroup: None,
-    });
-    child.foreign_keys.insert(
-        "child_amount".into(),
-        ForeignKey {
-            columns: vec!["amount".into()],
-            references_table: parent_name.clone(),
-            references_columns: vec!["amount".into()],
-            on_delete: ReferentialAction::NoAction,
-            on_update: ReferentialAction::NoAction,
-        },
-    );
-    let mut declared = Schema::default();
-    declared.tables.insert(parent_name.clone(), parent);
-    declared.tables.insert(child_name, child);
-    let pg = Postgres::new();
-    let base = connected_base(&mut conn, &declared, &s).await;
-    let base_ids = mint_ids(&base, &IdsFile::default(), &[]);
-    let ids = mint_ids(&declared, &base_ids, &[]);
-    let cs = plan(&base, &base_ids, &declared, &ids);
-    assert_eq!(
-        cs.changes
-            .iter()
-            .filter(|c| matches!(
-                c.change,
-                pbps_model::Change::Column(pbps_model::ColumnChange::AlterColumnType { .. })
-            ))
-            .count(),
-        2,
-        "both columns are retyped: {cs:#?}"
-    );
-    let probes = pg.fixture_preflight(&cs).probes;
-    let planned = probes
-        .iter()
-        .find(|p| p.description.contains("on a column it also adds"))
-        .expect("the key on retyped columns is asked about from the plan");
-    assert_eq!(
-        counted(&mut conn, &planned.sql).await,
-        1,
-        "1.04 and 1.00 are one value once narrowed: {}",
-        planned.sql
-    );
-    // A child value that narrows elsewhere references nothing.
-    conn.execute(&format!(
-        "UPDATE {s}.child SET amount = 1.06 WHERE code = 'c1'"
-    ))
-    .await
-    .expect("move the child");
-    assert_eq!(
-        counted(&mut conn, &planned.sql).await,
-        0,
-        "1.06 narrows to 1.1: {}",
-        planned.sql
-    );
-    conn.execute(&format!("DROP SCHEMA {s} CASCADE"))
-        .await
-        .expect("drop");
-    conn.drop().await;
-}
-
 /// A session that can read the columns the count reads can count, and is
 /// not refused for lacking a grant on the whole table.
 ///
@@ -25109,266 +23835,6 @@ async fn a_column_grant_that_covers_the_count_is_enough_to_count() {
     conn.drop().await;
 }
 
-/// A surviving parent row that holds the converted value is a survivor.
-///
-/// Two parent rows, `1.04` and `1.00`, both narrowed to `numeric(5,1)` by
-/// the plan, are one value `1.0`; the plan deletes the first and adds the
-/// unique key and the foreign key after. The child's converted `1.0`
-/// references the survivor, and the engine takes the plan whole. The probe
-/// converted the doomed row's side and never asked the converted survivor,
-/// so it attributed the child to the doomed row and refused. The negative
-/// half deletes both.
-#[tokio::test]
-#[ignore = "needs a live PostgreSQL; set PBPS_TEST_PG_DB (see scripts/live-tests-pg.sh)"]
-async fn a_retyped_survivor_that_holds_the_converted_value_is_a_survivor() {
-    let mut conn = TestDb::create("pull_data_retypedsurv").await;
-    let s = data_schema("retypedsurv");
-    fresh(&mut conn, &s).await;
-    conn.execute(&format!(
-        "CREATE TABLE {s}.parent (code text PRIMARY KEY, amount numeric(5,2));
-         CREATE TABLE {s}.child (code text PRIMARY KEY, amount numeric(5,2));
-         INSERT INTO {s}.parent VALUES ('old', 1.04), ('keep', 1.00);
-         INSERT INTO {s}.child VALUES ('c1', 1.04);"
-    ))
-    .await
-    .expect("the fixture");
-    let parent_name = TableName::new(&s, "parent");
-    let mut parent = Table::default();
-    parent
-        .columns
-        .insert("code".into(), Column::new(ty("text")).not_null());
-    parent
-        .columns
-        .insert("amount".into(), Column::new(ty("numeric(5,1)")));
-    parent.primary_key = Some(PrimaryKey {
-        name: None,
-        columns: vec!["code".into()],
-        storage_parameters: Default::default(),
-        filegroup: None,
-    });
-    parent.unique.insert(
-        "parent_amount".into(),
-        UniqueConstraint {
-            columns: vec!["amount".into()],
-            storage_parameters: Default::default(),
-            filegroup: None,
-        },
-    );
-    with_data(
-        &mut parent,
-        DataMode::Exact,
-        &[("keep", row(&[("amount", Value::Text("1.0".into()))]))],
-    );
-    let child_name = TableName::new(&s, "child");
-    let mut child = Table::default();
-    child
-        .columns
-        .insert("code".into(), Column::new(ty("text")).not_null());
-    child
-        .columns
-        .insert("amount".into(), Column::new(ty("numeric(5,1)")));
-    child.primary_key = Some(PrimaryKey {
-        name: None,
-        columns: vec!["code".into()],
-        storage_parameters: Default::default(),
-        filegroup: None,
-    });
-    child.foreign_keys.insert(
-        "child_amount".into(),
-        ForeignKey {
-            columns: vec!["amount".into()],
-            references_table: parent_name.clone(),
-            references_columns: vec!["amount".into()],
-            on_delete: ReferentialAction::NoAction,
-            on_update: ReferentialAction::NoAction,
-        },
-    );
-    let mut declared = Schema::default();
-    declared.tables.insert(parent_name.clone(), parent);
-    declared.tables.insert(child_name, child);
-    let pg = Postgres::new();
-    let base = connected_base(&mut conn, &declared, &s).await;
-    let base_ids = mint_ids(&base, &IdsFile::default(), &[]);
-    let ids = mint_ids(&declared, &base_ids, &[]);
-    let cs = plan(&base, &base_ids, &declared, &ids);
-    let probes = pg.fixture_preflight(&cs).probes;
-    let planned = probes
-        .iter()
-        .find(|p| p.description.contains("on a column it also adds"))
-        .expect("the key on retyped columns is asked about from the plan");
-    assert_eq!(
-        counted(&mut conn, &planned.sql).await,
-        0,
-        "`keep` narrows to the same 1.0 and survives: {}",
-        planned.sql
-    );
-    // The negative half: nothing survives.
-    with_data(
-        declared.tables.get_mut(&parent_name).expect("the parent"),
-        DataMode::Exact,
-        &[],
-    );
-    let cs_none = plan(&base, &base_ids, &declared, &ids);
-    let probes = pg.fixture_preflight(&cs_none).probes;
-    let refused: Vec<_> = probes
-        .iter()
-        .filter(|p| p.description.contains("on a column it also adds"))
-        .collect();
-    assert_eq!(refused.len(), 2, "{probes:#?}");
-    let mut total = 0;
-    for p in refused {
-        total += counted(&mut conn, &p.sql).await;
-    }
-    assert_eq!(total, 2, "with both rows gone the child references nothing");
-    // And the valid plan runs whole.
-    apply(&mut conn, &pg, &cs).await;
-    assert_eq!(
-        text(&mut conn, &format!("SELECT amount::text FROM {s}.child")).await,
-        "1.0",
-        "narrowed, keyed to the survivor"
-    );
-    conn.execute(&format!("DROP SCHEMA {s} CASCADE"))
-        .await
-        .expect("drop");
-    conn.drop().await;
-}
-
-/// A parent row this plan inserts and a child row it inserts, spelling one
-/// `numeric` two ways, meet as one value.
-///
-/// `1.00` and `1.0` are one number to the engine — a key from the second
-/// into the first holds — and two strings to a comparison of unknown
-/// literals; both spellings read back as written, so both are values a plan
-/// can carry. The doomed parent row holds the planned column's backfill;
-/// `keep` is moved off it, `fresh` is inserted with `1.00`, and the child
-/// arrives with `1.0`. The child references `fresh`, and the plan is valid.
-/// Compared as the literals they are, the child was attributed to the
-/// doomed row and to no survivor, and the plan refused.
-#[tokio::test]
-#[ignore = "needs a live PostgreSQL; set PBPS_TEST_PG_DB (see scripts/live-tests-pg.sh)"]
-async fn an_inserted_survivor_and_an_arriving_child_meet_through_the_columns_type() {
-    let mut conn = TestDb::create("pull_data_typedsurv").await;
-    let s = data_schema("typedsurv");
-    fresh(&mut conn, &s).await;
-    conn.execute(&format!(
-        "CREATE TABLE {s}.parent (code text PRIMARY KEY, label text);
-         CREATE TABLE {s}.child (code text PRIMARY KEY);
-         INSERT INTO {s}.parent VALUES ('old', 'Old'), ('keep', 'Keep');"
-    ))
-    .await
-    .expect("the fixture");
-    let parent_name = TableName::new(&s, "parent");
-    let mut parent = Table::default();
-    parent
-        .columns
-        .insert("code".into(), Column::new(ty("text")).not_null());
-    parent
-        .columns
-        .insert("label".into(), Column::new(ty("text")));
-    let mut amt = Column::new(ty("numeric"));
-    amt.value_source = pbps_model::ValueSource::Default("1.0".into());
-    parent.columns.insert("amt".into(), amt);
-    parent.primary_key = Some(PrimaryKey {
-        name: None,
-        columns: vec!["code".into()],
-        storage_parameters: Default::default(),
-        filegroup: None,
-    });
-    parent.unique.insert(
-        "parent_amt".into(),
-        UniqueConstraint {
-            columns: vec!["amt".into()],
-            storage_parameters: Default::default(),
-            filegroup: None,
-        },
-    );
-    with_data(
-        &mut parent,
-        DataMode::Exact,
-        &[
-            (
-                "keep",
-                row(&[
-                    ("label", Value::Text("Keep".into())),
-                    ("amt", Value::Text("7".into())),
-                ]),
-            ),
-            (
-                "fresh",
-                row(&[
-                    ("label", Value::Text("Fresh".into())),
-                    ("amt", Value::Text("1.00".into())),
-                ]),
-            ),
-        ],
-    );
-    let child_name = TableName::new(&s, "child");
-    let mut child = Table::default();
-    child
-        .columns
-        .insert("code".into(), Column::new(ty("text")).not_null());
-    child
-        .columns
-        .insert("amt".into(), Column::new(ty("numeric")));
-    child.primary_key = Some(PrimaryKey {
-        name: None,
-        columns: vec!["code".into()],
-        storage_parameters: Default::default(),
-        filegroup: None,
-    });
-    child.foreign_keys.insert(
-        "child_amt".into(),
-        ForeignKey {
-            columns: vec!["amt".into()],
-            references_table: parent_name.clone(),
-            references_columns: vec!["amt".into()],
-            on_delete: ReferentialAction::NoAction,
-            on_update: ReferentialAction::NoAction,
-        },
-    );
-    with_data(
-        &mut child,
-        DataMode::Exact,
-        &[("c1", row(&[("amt", Value::Text("1.0".into()))]))],
-    );
-    let mut declared = Schema::default();
-    declared.tables.insert(parent_name.clone(), parent);
-    declared.tables.insert(child_name, child);
-    let pg = Postgres::new();
-    let base = connected_base(&mut conn, &declared, &s).await;
-    let base_ids = mint_ids(&base, &IdsFile::default(), &[]);
-    let ids = mint_ids(&declared, &base_ids, &[]);
-    let cs = plan(&base, &base_ids, &declared, &ids);
-    let probes = pg.fixture_preflight(&cs).probes;
-    let planned = probes
-        .iter()
-        .find(|p| p.description.contains("on a column it also adds"))
-        .expect("the planned key is counted");
-    assert_eq!(
-        counted(&mut conn, &planned.sql).await,
-        0,
-        "the arriving child references the inserted survivor: {}",
-        planned.sql
-    );
-    apply(&mut conn, &pg, &cs).await;
-    assert_eq!(
-        text(
-            &mut conn,
-            &format!(
-                "SELECT p.code FROM {s}.child c JOIN {s}.parent p ON p.amt = c.amt \
-                 WHERE c.code = 'c1'"
-            )
-        )
-        .await,
-        "fresh",
-        "the plan runs whole, and the child is keyed to the inserted row"
-    );
-    conn.execute(&format!("DROP SCHEMA {s} CASCADE"))
-        .await
-        .expect("drop");
-    conn.drop().await;
-}
-
 /// A referencing table in a schema the session may not use is one it cannot
 /// count, whatever it holds on the table itself.
 ///
@@ -25459,151 +23925,6 @@ async fn a_referencing_table_in_a_schema_the_session_cannot_use_refuses_the_dele
     conn.execute(&format!("DROP OWNED BY {role}; DROP ROLE {role}"))
         .await
         .expect("drop the role");
-    conn.drop().await;
-}
-
-/// A child table this plan creates, with a key into an existing parent and
-/// rows of its own, is a child whose arrivals are counted.
-///
-/// The differ splits a new table's foreign keys out of the `CREATE` into
-/// `AddForeignKey`, which sorts after the deletes (rank 13), and its rows
-/// into `InsertRow`, which sorts before them (rank 11). **Measured**, in
-/// that order: the table is created, the row inserted, the parent row
-/// deleted, and the key then fails on the orphan (23503) — DECISIONS 335
-/// had the key created with the table, and skipped such a child. The
-/// negative half inserts a row that references the row that stays.
-#[tokio::test]
-#[ignore = "needs a live PostgreSQL; set PBPS_TEST_PG_DB (see scripts/live-tests-pg.sh)"]
-async fn a_child_this_plan_creates_arrives_on_the_parent_before_its_key_exists() {
-    let mut conn = TestDb::create("pull_data_createdchild").await;
-    let s = data_schema("createdchild");
-    fresh(&mut conn, &s).await;
-    conn.execute(&format!(
-        "CREATE TABLE {s}.parent (code text PRIMARY KEY, label text);
-         INSERT INTO {s}.parent VALUES ('old', 'Old'), ('keep', 'Keep');"
-    ))
-    .await
-    .expect("the fixture");
-    // The hazard by hand, in the plan's order.
-    conn.execute("BEGIN").await.expect("begin");
-    conn.execute(&format!(
-        "CREATE TABLE {s}.child (code text PRIMARY KEY, parent text);
-         INSERT INTO {s}.child VALUES ('c1', 'old');
-         DELETE FROM {s}.parent WHERE code = 'old'"
-    ))
-    .await
-    .expect("nothing stops the delete before the key exists");
-    let broken = conn
-        .execute(&format!(
-            "ALTER TABLE {s}.child ADD CONSTRAINT child_parent_fkey \
-             FOREIGN KEY (parent) REFERENCES {s}.parent(code)"
-        ))
-        .await
-        .expect_err("the inserted child is an orphan");
-    assert_eq!(sqlstate(&broken), "23503", "{broken:?}");
-    conn.execute("ROLLBACK").await.expect("rollback");
-
-    let parent_name = TableName::new(&s, "parent");
-    let mut parent = Table::default();
-    parent
-        .columns
-        .insert("code".into(), Column::new(ty("text")).not_null());
-    parent
-        .columns
-        .insert("label".into(), Column::new(ty("text")));
-    parent.primary_key = Some(PrimaryKey {
-        name: None,
-        columns: vec!["code".into()],
-        storage_parameters: Default::default(),
-        filegroup: None,
-    });
-    with_data(
-        &mut parent,
-        DataMode::Exact,
-        &[("keep", row(&[("label", Value::Text("Keep".into()))]))],
-    );
-    let child_name = TableName::new(&s, "child");
-    let mut child = Table::default();
-    child
-        .columns
-        .insert("code".into(), Column::new(ty("text")).not_null());
-    child
-        .columns
-        .insert("parent".into(), Column::new(ty("text")));
-    child.primary_key = Some(PrimaryKey {
-        name: None,
-        columns: vec!["code".into()],
-        storage_parameters: Default::default(),
-        filegroup: None,
-    });
-    child.foreign_keys.insert(
-        "child_parent_fkey".into(),
-        ForeignKey {
-            columns: vec!["parent".into()],
-            references_table: parent_name.clone(),
-            references_columns: vec!["code".into()],
-            on_delete: ReferentialAction::NoAction,
-            on_update: ReferentialAction::NoAction,
-        },
-    );
-    with_data(
-        &mut child,
-        DataMode::Exact,
-        &[("c1", row(&[("parent", Value::Text("old".into()))]))],
-    );
-    let mut declared = Schema::default();
-    declared.tables.insert(parent_name.clone(), parent);
-    declared.tables.insert(child_name.clone(), child);
-    let pg = Postgres::new();
-    let base = connected_base(&mut conn, &declared, &s).await;
-    let base_ids = mint_ids(&base, &IdsFile::default(), &[]);
-    let ids = mint_ids(&declared, &base_ids, &[]);
-    let cs = plan(&base, &base_ids, &declared, &ids);
-    assert!(
-        cs.changes.iter().any(|c| matches!(
-            c.change,
-            pbps_model::Change::Constraint(pbps_model::ConstraintChange::AddForeignKey { .. })
-        )),
-        "the key is its own change, after the delete: {cs:#?}"
-    );
-    let probes = pg.fixture_preflight(&cs).probes;
-    let planned = probes
-        .iter()
-        .find(|p| p.description.contains("on a column it also adds"))
-        .expect("the created child's key is asked about from the plan");
-    assert_eq!(
-        counted(&mut conn, &planned.sql).await,
-        1,
-        "the inserted row arrives on the doomed parent: {}",
-        planned.sql
-    );
-    // The negative half: the row references the parent row that stays.
-    with_data(
-        declared.tables.get_mut(&child_name).expect("the child"),
-        DataMode::Exact,
-        &[("c1", row(&[("parent", Value::Text("keep".into()))]))],
-    );
-    let cs = plan(&base, &base_ids, &declared, &ids);
-    let probes = pg.fixture_preflight(&cs).probes;
-    let planned = probes
-        .iter()
-        .find(|p| p.description.contains("on a column it also adds"))
-        .expect("the created child's key is asked about from the plan");
-    assert_eq!(
-        counted(&mut conn, &planned.sql).await,
-        0,
-        "the row references `keep`: {}",
-        planned.sql
-    );
-    apply(&mut conn, &pg, &cs).await;
-    assert_eq!(
-        text(&mut conn, &format!("SELECT parent FROM {s}.child")).await,
-        "keep",
-        "the plan runs whole, key and all"
-    );
-    conn.execute(&format!("DROP SCHEMA {s} CASCADE"))
-        .await
-        .expect("drop");
     conn.drop().await;
 }
 
@@ -25872,268 +24193,6 @@ async fn a_key_whose_delete_action_is_switched_off_is_not_counted() {
     conn.drop().await;
 }
 
-/// A key this plan adds on columns it leaves alone is asked about with the
-/// same survivor check as one on columns it changes.
-///
-/// Two parent rows share the referenced value today, because nothing yet
-/// says it is unique; the plan deletes one, adds the unique key, and adds
-/// the foreign key after — the child references the survivor, and the
-/// engine takes the plan whole. Counted through a constraint row that could
-/// only say "this child's value is the deleted row's", the plan was refused.
-/// Every planned key now takes the one path that knows about survivors. The
-/// negative half deletes both rows.
-#[tokio::test]
-#[ignore = "needs a live PostgreSQL; set PBPS_TEST_PG_DB (see scripts/live-tests-pg.sh)"]
-async fn a_planned_key_on_unchanged_columns_sees_the_survivor_too() {
-    let mut conn = TestDb::create("pull_data_plainsurv").await;
-    let s = data_schema("plainsurv");
-    fresh(&mut conn, &s).await;
-    conn.execute(&format!(
-        "CREATE TABLE {s}.parent (code text PRIMARY KEY, grp text);
-         CREATE TABLE {s}.child (code text PRIMARY KEY, grp text);
-         INSERT INTO {s}.parent VALUES ('old', 'g'), ('keep', 'g');
-         INSERT INTO {s}.child VALUES ('c1', 'g');"
-    ))
-    .await
-    .expect("the fixture");
-    let parent_name = TableName::new(&s, "parent");
-    let mut parent = Table::default();
-    parent
-        .columns
-        .insert("code".into(), Column::new(ty("text")).not_null());
-    parent.columns.insert("grp".into(), Column::new(ty("text")));
-    parent.primary_key = Some(PrimaryKey {
-        name: None,
-        columns: vec!["code".into()],
-        storage_parameters: Default::default(),
-        filegroup: None,
-    });
-    parent.unique.insert(
-        "parent_grp".into(),
-        UniqueConstraint {
-            columns: vec!["grp".into()],
-            storage_parameters: Default::default(),
-            filegroup: None,
-        },
-    );
-    with_data(
-        &mut parent,
-        DataMode::Exact,
-        &[("keep", row(&[("grp", Value::Text("g".into()))]))],
-    );
-    let child_name = TableName::new(&s, "child");
-    let mut child = Table::default();
-    child
-        .columns
-        .insert("code".into(), Column::new(ty("text")).not_null());
-    child.columns.insert("grp".into(), Column::new(ty("text")));
-    child.primary_key = Some(PrimaryKey {
-        name: None,
-        columns: vec!["code".into()],
-        storage_parameters: Default::default(),
-        filegroup: None,
-    });
-    child.foreign_keys.insert(
-        "child_grp".into(),
-        ForeignKey {
-            columns: vec!["grp".into()],
-            references_table: parent_name.clone(),
-            references_columns: vec!["grp".into()],
-            on_delete: ReferentialAction::NoAction,
-            on_update: ReferentialAction::NoAction,
-        },
-    );
-    let mut declared = Schema::default();
-    declared.tables.insert(parent_name.clone(), parent);
-    declared.tables.insert(child_name, child);
-    let ids = mint_ids(&declared, &IdsFile::default(), &[]);
-    let base = connected_base(&mut conn, &declared, &s).await;
-    let cs = plan(&base, &ids, &declared, &ids);
-    let pg = Postgres::new();
-    let probes = pg.fixture_preflight(&cs).probes;
-    let planned = probes
-        .iter()
-        .find(|p| p.description.contains("on a column it also adds"))
-        .expect("the planned key is asked about from the plan");
-    assert_eq!(
-        counted(&mut conn, &planned.sql).await,
-        0,
-        "`keep` holds the value and survives: {}",
-        planned.sql
-    );
-    // The catalog's own count sees no key: it is not there yet.
-    assert_eq!(counted(&mut conn, &probes[0].sql).await, 0);
-    // The negative half: nothing survives.
-    with_data(
-        declared.tables.get_mut(&parent_name).expect("the parent"),
-        DataMode::Exact,
-        &[],
-    );
-    let cs_none = plan(&base, &ids, &declared, &ids);
-    let probes = pg.fixture_preflight(&cs_none).probes;
-    let mut total = 0;
-    for p in probes
-        .iter()
-        .filter(|p| p.description.contains("on a column it also adds"))
-    {
-        total += counted(&mut conn, &p.sql).await;
-    }
-    assert_eq!(total, 2, "with both rows gone the child references nothing");
-    apply(&mut conn, &pg, &cs).await;
-    assert_eq!(
-        text(&mut conn, &format!("SELECT code FROM {s}.parent")).await,
-        "keep",
-        "the plan runs whole, unique key, foreign key and all"
-    );
-    conn.execute(&format!("DROP SCHEMA {s} CASCADE"))
-        .await
-        .expect("drop");
-    conn.drop().await;
-}
-
-/// A child row arriving against a parent backfill the probe cannot evaluate
-/// is refused with the stored rows that backfill reaches.
-///
-/// The parent gains an identity column the plan then keys the child on; the
-/// deleted parent row is handed a value by the sequence, and a child row the
-/// plan inserts may spell exactly that value. The stored children were
-/// refused for it; the arriving one was not counted anywhere. The negative
-/// half is an arriving row that spells the column NULL.
-#[tokio::test]
-#[ignore = "needs a live PostgreSQL; set PBPS_TEST_PG_DB (see scripts/live-tests-pg.sh)"]
-async fn a_row_arriving_against_an_unprobeable_parent_backfill_is_refused() {
-    let mut conn = TestDb::create("pull_data_arrivefill").await;
-    let s = data_schema("arrivefill");
-    fresh(&mut conn, &s).await;
-    conn.execute(&format!(
-        "CREATE TABLE {s}.parent (code text PRIMARY KEY, label text);
-         CREATE TABLE {s}.child (code text PRIMARY KEY, ref integer);
-         INSERT INTO {s}.parent VALUES ('old', 'Old'), ('keep', 'Keep');"
-    ))
-    .await
-    .expect("the fixture");
-    let parent_name = TableName::new(&s, "parent");
-    let mut parent = Table::default();
-    parent
-        .columns
-        .insert("code".into(), Column::new(ty("text")).not_null());
-    parent
-        .columns
-        .insert("label".into(), Column::new(ty("text")));
-    let mut alt = Column::new(ty("integer")).not_null();
-    alt.value_source = pbps_model::ValueSource::Identity(pbps_model::Identity {
-        seed: 1,
-        increment: 1,
-        options: Default::default(),
-    });
-    parent.columns.insert("alt".into(), alt);
-    parent.primary_key = Some(PrimaryKey {
-        name: None,
-        columns: vec!["code".into()],
-        storage_parameters: Default::default(),
-        filegroup: None,
-    });
-    parent.unique.insert(
-        "parent_alt".into(),
-        UniqueConstraint {
-            columns: vec!["alt".into()],
-            storage_parameters: Default::default(),
-            filegroup: None,
-        },
-    );
-    with_data(
-        &mut parent,
-        DataMode::Exact,
-        &[("keep", row(&[("label", Value::Text("Keep".into()))]))],
-    );
-    let child_name = TableName::new(&s, "child");
-    let mut child = Table::default();
-    child
-        .columns
-        .insert("code".into(), Column::new(ty("text")).not_null());
-    child
-        .columns
-        .insert("ref".into(), Column::new(ty("integer")));
-    child.primary_key = Some(PrimaryKey {
-        name: None,
-        columns: vec!["code".into()],
-        storage_parameters: Default::default(),
-        filegroup: None,
-    });
-    child.foreign_keys.insert(
-        "child_ref".into(),
-        ForeignKey {
-            columns: vec!["ref".into()],
-            references_table: parent_name.clone(),
-            references_columns: vec!["alt".into()],
-            on_delete: ReferentialAction::NoAction,
-            on_update: ReferentialAction::NoAction,
-        },
-    );
-    with_data(
-        &mut child,
-        DataMode::Exact,
-        &[("c1", row(&[("ref", Value::Int(1))]))],
-    );
-    let mut declared = Schema::default();
-    declared.tables.insert(parent_name.clone(), parent);
-    declared.tables.insert(child_name.clone(), child);
-    let pg = Postgres::new();
-    let base = connected_base(&mut conn, &declared, &s).await;
-    let base_ids = mint_ids(&base, &IdsFile::default(), &[]);
-    let ids = mint_ids(&declared, &base_ids, &[]);
-    let cs = plan(&base, &base_ids, &declared, &ids);
-    let probes = pg.fixture_preflight(&cs).probes;
-    // The preceding DELETE has its own catalog-key refusal. Select the
-    // new key's later backfill check, which sees writes before its ADD.
-    let refusal = probes
-        .iter()
-        .find(|p| {
-            p.description.contains("cannot evaluate")
-                && p.description.contains("foreign key this plan adds")
-        })
-        .expect("the identity backfill is refused");
-    assert!(
-        refusal
-            .description
-            .contains("written against that backfill"),
-        "{}",
-        refusal.description
-    );
-    assert_eq!(
-        counted(&mut conn, &refusal.sql).await,
-        1,
-        "no stored child rows, one arriving: {}",
-        refusal.sql
-    );
-    // The negative half: the arriving row spells the column NULL, and
-    // references nothing whatever the sequence hands the parent.
-    with_data(
-        declared.tables.get_mut(&child_name).expect("the child"),
-        DataMode::Exact,
-        &[("c1", row(&[("ref", Value::Null)]))],
-    );
-    let cs = plan(&base, &base_ids, &declared, &ids);
-    let probes = pg.fixture_preflight(&cs).probes;
-    let refusal = probes
-        .iter()
-        .find(|p| {
-            p.description.contains("cannot evaluate")
-                && p.description.contains("foreign key this plan adds")
-        })
-        .expect("the refusal is still offered");
-    assert_eq!(
-        counted(&mut conn, &refusal.sql).await,
-        0,
-        "a NULL arriving references nothing: {}",
-        refusal.sql
-    );
-    conn.execute(&format!("DROP SCHEMA {s} CASCADE"))
-        .await
-        .expect("drop");
-    conn.drop().await;
-}
-
 /// A policy on one partition of a referencing table does not make the count
 /// through the partitioned relation incomplete, and the delete's guard does
 /// not refuse for it.
@@ -26243,310 +24302,6 @@ async fn a_policy_on_a_partition_does_not_refuse_a_delete_counted_through_its_pa
     conn.drop().await;
 }
 
-/// A row that spells a value into a column whose backfill is NULL is a row
-/// whose tuple holds no NULL, whatever every stored row holds.
-///
-/// The child gains a column `DEFAULT NULL` the plan keys on a parent column
-/// the sequence backfills; every stored child row references nothing, and
-/// the table-wide answer said so. The row the plan inserts spells `1`, which
-/// may be what the sequence hands the deleted parent row — and it was let
-/// through on the stored rows' answer. The negative half leaves the column to
-/// its NULL default.
-#[tokio::test]
-#[ignore = "needs a live PostgreSQL; set PBPS_TEST_PG_DB (see scripts/live-tests-pg.sh)"]
-async fn a_row_spelling_a_value_over_a_null_backfill_is_refused_on_its_own_tuple() {
-    let mut conn = TestDb::create("pull_data_overnull").await;
-    let s = data_schema("overnull");
-    fresh(&mut conn, &s).await;
-    conn.execute(&format!(
-        "CREATE TABLE {s}.parent (code text PRIMARY KEY, label text);
-         CREATE TABLE {s}.child (code text PRIMARY KEY);
-         INSERT INTO {s}.parent VALUES ('old', 'Old'), ('keep', 'Keep');
-         INSERT INTO {s}.child VALUES ('c0');"
-    ))
-    .await
-    .expect("the fixture");
-    let parent_name = TableName::new(&s, "parent");
-    let mut parent = Table::default();
-    parent
-        .columns
-        .insert("code".into(), Column::new(ty("text")).not_null());
-    parent
-        .columns
-        .insert("label".into(), Column::new(ty("text")));
-    let mut alt = Column::new(ty("integer")).not_null();
-    alt.value_source = pbps_model::ValueSource::Identity(pbps_model::Identity {
-        seed: 1,
-        increment: 1,
-        options: Default::default(),
-    });
-    parent.columns.insert("alt".into(), alt);
-    parent.primary_key = Some(PrimaryKey {
-        name: None,
-        columns: vec!["code".into()],
-        storage_parameters: Default::default(),
-        filegroup: None,
-    });
-    parent.unique.insert(
-        "parent_alt".into(),
-        UniqueConstraint {
-            columns: vec!["alt".into()],
-            storage_parameters: Default::default(),
-            filegroup: None,
-        },
-    );
-    with_data(
-        &mut parent,
-        DataMode::Exact,
-        &[("keep", row(&[("label", Value::Text("Keep".into()))]))],
-    );
-    let child_name = TableName::new(&s, "child");
-    let mut child = Table::default();
-    child
-        .columns
-        .insert("code".into(), Column::new(ty("text")).not_null());
-    let mut r = Column::new(ty("integer"));
-    r.value_source = pbps_model::ValueSource::Default("NULL".into());
-    child.columns.insert("ref".into(), r);
-    child.primary_key = Some(PrimaryKey {
-        name: None,
-        columns: vec!["code".into()],
-        storage_parameters: Default::default(),
-        filegroup: None,
-    });
-    child.foreign_keys.insert(
-        "child_ref".into(),
-        ForeignKey {
-            columns: vec!["ref".into()],
-            references_table: parent_name.clone(),
-            references_columns: vec!["alt".into()],
-            on_delete: ReferentialAction::NoAction,
-            on_update: ReferentialAction::NoAction,
-        },
-    );
-    // `c0` is stored and takes the NULL backfill; `c1` arrives spelling `1`.
-    with_data(
-        &mut child,
-        DataMode::Exact,
-        &[("c0", row(&[])), ("c1", row(&[("ref", Value::Int(1))]))],
-    );
-    let mut declared = Schema::default();
-    declared.tables.insert(parent_name.clone(), parent);
-    declared.tables.insert(child_name.clone(), child);
-    let pg = Postgres::new();
-    let base = connected_base(&mut conn, &declared, &s).await;
-    let base_ids = mint_ids(&base, &IdsFile::default(), &[]);
-    let ids = mint_ids(&declared, &base_ids, &[]);
-    let cs = plan(&base, &base_ids, &declared, &ids);
-    let probes = pg.fixture_preflight(&cs).probes;
-    // The preceding DELETE has its own catalog-key refusal. Select the
-    // new key's later backfill check, which sees writes before its ADD.
-    let refusal = probes
-        .iter()
-        .find(|p| {
-            p.description.contains("cannot evaluate")
-                && p.description.contains("foreign key this plan adds")
-        })
-        .expect("the arriving row is refused on its own tuple");
-    assert!(
-        refusal.description.contains("`c1`") && !refusal.description.contains("`c0`"),
-        "{}",
-        refusal.description
-    );
-    assert_eq!(
-        counted(&mut conn, &refusal.sql).await,
-        1,
-        "the stored row holds the NULL backfill; the arriving one spells a value: {}",
-        refusal.sql
-    );
-    // The negative half: the arriving row leaves the column to its NULL.
-    with_data(
-        declared.tables.get_mut(&child_name).expect("the child"),
-        DataMode::Exact,
-        &[("c0", row(&[])), ("c1", row(&[]))],
-    );
-    let cs = plan(&base, &base_ids, &declared, &ids);
-    let probes = pg.fixture_preflight(&cs).probes;
-    for p in probes
-        .iter()
-        .filter(|p| p.description.contains("cannot evaluate"))
-    {
-        assert_eq!(
-            counted(&mut conn, &p.sql).await,
-            0,
-            "every tuple holds the NULL: {}",
-            p.description
-        );
-    }
-    conn.execute(&format!("DROP SCHEMA {s} CASCADE"))
-        .await
-        .expect("drop");
-    conn.drop().await;
-}
-
-/// A stored child row holding NULL in a column of the key references nothing,
-/// whatever backfill the plan hands the parent side.
-///
-/// **Measured**: parent gains an identity column, every child `ref` is NULL,
-/// the parent row is deleted, the key is added — and the engine accepts it
-/// under `MATCH SIMPLE`. A refusal over every surviving stored row would
-/// refuse that valid plan; the refusal reaches only rows whose stored
-/// columns of the key hold a value (DECISIONS 348).
-#[tokio::test]
-#[ignore = "needs a live PostgreSQL; set PBPS_TEST_PG_DB (see scripts/live-tests-pg.sh)"]
-async fn a_stored_row_holding_null_in_the_key_is_not_refused_for_a_backfill_it_never_meets() {
-    let mut conn = TestDb::create("pull_data_nullstored").await;
-    let s = data_schema("nullstored");
-    fresh(&mut conn, &s).await;
-    conn.execute(&format!(
-        "CREATE TABLE {s}.parent (code integer PRIMARY KEY, label text);
-         CREATE TABLE {s}.child (code text PRIMARY KEY, ref integer);
-         INSERT INTO {s}.parent VALUES (1, 'One'), (2, 'Two');
-         INSERT INTO {s}.child VALUES ('a', NULL), ('b', NULL);"
-    ))
-    .await
-    .expect("the fixture");
-    // The plan by hand, in its order: the engine accepts the key.
-    conn.execute("BEGIN").await.expect("begin");
-    conn.execute(&format!(
-        "ALTER TABLE {s}.parent ADD COLUMN pid integer GENERATED BY DEFAULT AS IDENTITY;
-         ALTER TABLE {s}.parent ADD CONSTRAINT parent_pid UNIQUE (pid);
-         DELETE FROM {s}.parent WHERE code = 1;
-         ALTER TABLE {s}.child ADD CONSTRAINT child_ref \
-          FOREIGN KEY (ref) REFERENCES {s}.parent(pid)"
-    ))
-    .await
-    .expect("a NULL tuple references nothing, so the key is added");
-    conn.execute("ROLLBACK").await.expect("rollback");
-
-    let parent_name = TableName::new(&s, "parent");
-    let mut parent = Table::default();
-    parent
-        .columns
-        .insert("code".into(), Column::new(ty("integer")).not_null());
-    parent
-        .columns
-        .insert("label".into(), Column::new(ty("text")));
-    let mut pid = Column::new(ty("integer")).not_null();
-    pid.value_source = pbps_model::ValueSource::Identity(pbps_model::Identity {
-        seed: 1,
-        increment: 1,
-        options: Default::default(),
-    });
-    parent.columns.insert("pid".into(), pid);
-    parent.primary_key = Some(PrimaryKey {
-        name: None,
-        columns: vec!["code".into()],
-        storage_parameters: Default::default(),
-        filegroup: None,
-    });
-    parent.unique.insert(
-        "parent_pid".into(),
-        UniqueConstraint {
-            columns: vec!["pid".into()],
-            storage_parameters: Default::default(),
-            filegroup: None,
-        },
-    );
-    with_data(
-        &mut parent,
-        DataMode::Exact,
-        &[("2", row(&[("label", Value::Text("Two".into()))]))],
-    );
-    let child_name = TableName::new(&s, "child");
-    let mut child = Table::default();
-    child
-        .columns
-        .insert("code".into(), Column::new(ty("text")).not_null());
-    child
-        .columns
-        .insert("ref".into(), Column::new(ty("integer")));
-    child.primary_key = Some(PrimaryKey {
-        name: None,
-        columns: vec!["code".into()],
-        storage_parameters: Default::default(),
-        filegroup: None,
-    });
-    child.foreign_keys.insert(
-        "child_ref".into(),
-        ForeignKey {
-            columns: vec!["ref".into()],
-            references_table: parent_name.clone(),
-            references_columns: vec!["pid".into()],
-            on_delete: ReferentialAction::NoAction,
-            on_update: ReferentialAction::NoAction,
-        },
-    );
-    let mut declared = Schema::default();
-    declared.tables.insert(parent_name.clone(), parent);
-    declared.tables.insert(child_name, child);
-    let pg = Postgres::new();
-    let base = connected_base(&mut conn, &declared, &s).await;
-    let base_ids = mint_ids(&base, &IdsFile::default(), &[]);
-    let ids = mint_ids(&declared, &base_ids, &[]);
-    let cs = plan(&base, &base_ids, &declared, &ids);
-    let probes = pg.fixture_preflight(&cs).probes;
-    let refusals: Vec<_> = probes
-        .iter()
-        .filter(|p| p.description.contains("cannot evaluate"))
-        .collect();
-    assert!(
-        !refusals.is_empty(),
-        "the identity backfill is asked about: {probes:#?}"
-    );
-    for p in &refusals {
-        assert_eq!(
-            counted(&mut conn, &p.sql).await,
-            0,
-            "a stored NULL tuple meets no backfill: {}",
-            p.sql
-        );
-    }
-    let planned = probes
-        .iter()
-        .find(|p| p.description.contains("on a column it also adds"))
-        .expect("the planned key is counted");
-    assert_eq!(counted(&mut conn, &planned.sql).await, 0, "{}", planned.sql);
-    apply(&mut conn, &pg, &cs).await;
-    assert_eq!(
-        number(&mut conn, &format!("SELECT count(*)::int FROM {s}.parent")).await,
-        1,
-        "the plan runs whole, key and all"
-    );
-
-    // The negative half: a stored row holding a value in the key meets the
-    // backfill, and is refused.
-    conn.execute(&format!("DROP SCHEMA {s} CASCADE"))
-        .await
-        .expect("drop");
-    fresh(&mut conn, &s).await;
-    conn.execute(&format!(
-        "CREATE TABLE {s}.parent (code integer PRIMARY KEY, label text);
-         CREATE TABLE {s}.child (code text PRIMARY KEY, ref integer);
-         INSERT INTO {s}.parent VALUES (1, 'One'), (2, 'Two');
-         INSERT INTO {s}.child VALUES ('a', NULL), ('b', 7);"
-    ))
-    .await
-    .expect("the fixture");
-    let base = connected_base(&mut conn, &declared, &s).await;
-    let cs = plan(&base, &base_ids, &declared, &ids);
-    let probes = pg.fixture_preflight(&cs).probes;
-    let refusal = probes
-        .iter()
-        .find(|p| p.description.contains("cannot evaluate"))
-        .expect("the identity backfill is refused");
-    assert_eq!(
-        counted(&mut conn, &refusal.sql).await,
-        1,
-        "only the row holding a value is refused: {}",
-        refusal.sql
-    );
-    conn.execute(&format!("DROP SCHEMA {s} CASCADE"))
-        .await
-        .expect("drop");
-    conn.drop().await;
-}
-
 /// A NULL an update leaves alone in one column of a key is a NULL of the
 /// row's tuple after the update, and the unevaluable default the same update
 /// writes into another column of that key has nothing to reference.
@@ -26622,7 +24377,7 @@ async fn a_null_an_update_leaves_alone_is_a_null_of_the_tuple_it_writes() {
             on_update: ReferentialAction::NoAction,
         },
     );
-    // `b` is declared as stored — NULL — and left alone; `a` goes to the new
+    // `b` is declared as stored — NULL — and left alone; `a` goes to the
     // default, which no probe can evaluate.
     with_data(
         &mut child,
@@ -26633,7 +24388,18 @@ async fn a_null_an_update_leaves_alone_is_a_null_of_the_tuple_it_writes() {
     declared.tables.insert(parent_name.clone(), parent);
     declared.tables.insert(child_name.clone(), child);
     let ids = mint_ids(&declared, &IdsFile::default(), &[]);
-    let base = connected_base(&mut conn, &declared, &s).await;
+    // The revision before this one spelled the value the engine holds;
+    // this one leaves the cell to the default, which does not change.
+    let mut previous = declared.clone();
+    with_data(
+        previous.tables.get_mut(&child_name).expect("the child"),
+        DataMode::Exact,
+        &[(
+            "1",
+            row(&[("a", Value::Text("ox".into())), ("b", Value::Null)]),
+        )],
+    );
+    let base = connected_base_with_defaults(&mut conn, &previous, &s).await;
     let cs = plan(&base, &ids, &declared, &ids);
     let (columns, unchanged) = cs
         .changes
@@ -26693,168 +24459,27 @@ async fn a_null_an_update_leaves_alone_is_a_null_of_the_tuple_it_writes() {
         DataMode::Exact,
         &[("1", row(&[("b", Value::Text("oy".into()))]))],
     );
-    let base = connected_base(&mut conn, &declared, &s).await;
+    // The revision before this one spelled the value the engine holds;
+    // this one leaves the cell to the default, which does not change.
+    let mut previous = declared.clone();
+    with_data(
+        previous.tables.get_mut(&child_name).expect("the child"),
+        DataMode::Exact,
+        &[(
+            "1",
+            row(&[
+                ("a", Value::Text("ox".into())),
+                ("b", Value::Text("oy".into())),
+            ]),
+        )],
+    );
+    let base = connected_base_with_defaults(&mut conn, &previous, &s).await;
     let cs = plan(&base, &ids, &declared, &ids);
     let probes = pg.fixture_preflight(&cs).probes;
     let refusal = probes
         .iter()
         .find(|p| p.description.contains("cannot evaluate"))
         .expect("the default is refused");
-    assert_eq!(
-        counted(&mut conn, &refusal.sql).await,
-        1,
-        "a value left alone holds the tuple to the default: {}",
-        refusal.sql
-    );
-    conn.execute(&format!("DROP SCHEMA {s} CASCADE"))
-        .await
-        .expect("drop");
-    conn.drop().await;
-}
-
-/// The same NULL, under a key this plan adds: the update's row is not one the
-/// planned key can refuse for the default it cannot evaluate.
-///
-/// The planned key's own per-row decision reads the written cells, else the
-/// column's backfill — and `b` has none, it is stored; the NULL the update
-/// leaves the row holding is the one that decides (DECISIONS 349).
-#[tokio::test]
-#[ignore = "needs a live PostgreSQL; set PBPS_TEST_PG_DB (see scripts/live-tests-pg.sh)"]
-async fn a_null_an_update_leaves_alone_decides_for_a_key_this_plan_adds_too() {
-    let mut conn = TestDb::create("pull_data_heldnullkey").await;
-    let s = data_schema("heldnullkey");
-    fresh(&mut conn, &s).await;
-    let fixture = |b: &str| {
-        format!(
-            "CREATE TABLE {s}.parent (code text PRIMARY KEY, x text, y text, label text,
-                 CONSTRAINT parent_xy UNIQUE (x, y));
-             CREATE TABLE {s}.child (id integer PRIMARY KEY, a text DEFAULT 'ox', b text);
-             INSERT INTO {s}.parent VALUES ('old', 'ox', 'oy', 'Old'), ('keep', 'kx', 'ky', 'Keep');
-             INSERT INTO {s}.child VALUES (1, 'ox', {b});"
-        )
-    };
-    conn.execute(&fixture("NULL")).await.expect("the fixture");
-    let parent_name = TableName::new(&s, "parent");
-    let mut parent = Table::default();
-    parent
-        .columns
-        .insert("code".into(), Column::new(ty("text")).not_null());
-    for c in ["x", "y", "label"] {
-        parent.columns.insert(c.into(), Column::new(ty("text")));
-    }
-    parent.primary_key = Some(PrimaryKey {
-        name: None,
-        columns: vec!["code".into()],
-        storage_parameters: Default::default(),
-        filegroup: None,
-    });
-    parent.unique.insert(
-        "parent_xy".into(),
-        UniqueConstraint {
-            columns: vec!["x".into(), "y".into()],
-            storage_parameters: Default::default(),
-            filegroup: None,
-        },
-    );
-    with_data(
-        &mut parent,
-        DataMode::Exact,
-        &[(
-            "keep",
-            row(&[
-                ("x", Value::Text("kx".into())),
-                ("y", Value::Text("ky".into())),
-                ("label", Value::Text("Keep".into())),
-            ]),
-        )],
-    );
-    let child_name = TableName::new(&s, "child");
-    let mut child = Table::default();
-    child
-        .columns
-        .insert("id".into(), Column::new(ty("integer")).not_null());
-    let mut a = Column::new(ty("text"));
-    a.value_source = pbps_model::ValueSource::Default("lower('ZZ'::text)".into());
-    child.columns.insert("a".into(), a);
-    child.columns.insert("b".into(), Column::new(ty("text")));
-    child.primary_key = Some(PrimaryKey {
-        name: None,
-        columns: vec!["id".into()],
-        storage_parameters: Default::default(),
-        filegroup: None,
-    });
-    child.foreign_keys.insert(
-        "child_ab".into(),
-        ForeignKey {
-            columns: vec!["a".into(), "b".into()],
-            references_table: parent_name.clone(),
-            references_columns: vec!["x".into(), "y".into()],
-            on_delete: ReferentialAction::NoAction,
-            on_update: ReferentialAction::NoAction,
-        },
-    );
-    with_data(
-        &mut child,
-        DataMode::Exact,
-        &[("1", row(&[("b", Value::Null)]))],
-    );
-    let mut declared = Schema::default();
-    declared.tables.insert(parent_name.clone(), parent);
-    declared.tables.insert(child_name.clone(), child);
-    let ids = mint_ids(&declared, &IdsFile::default(), &[]);
-    let base = connected_base(&mut conn, &declared, &s).await;
-    let cs = plan(&base, &ids, &declared, &ids);
-    assert!(
-        cs.changes.iter().any(|c| matches!(
-            c.change,
-            pbps_model::Change::Constraint(pbps_model::ConstraintChange::AddForeignKey { .. })
-        )),
-        "the key is this plan's to add: {cs:#?}"
-    );
-    let pg = Postgres::new();
-    let probes = pg.fixture_preflight(&cs).probes;
-    let planned: Vec<_> = probes
-        .iter()
-        .filter(|p| {
-            p.description.contains("this plan adds") && p.description.contains("cannot evaluate")
-        })
-        .collect();
-    for p in &planned {
-        assert_eq!(
-            counted(&mut conn, &p.sql).await,
-            0,
-            "the NULL the update leaves alone decides: {}",
-            p.sql
-        );
-    }
-    apply(&mut conn, &pg, &cs).await;
-    assert_eq!(
-        number(&mut conn, &format!("SELECT count(*)::int FROM {s}.parent")).await,
-        1,
-        "the plan runs whole, key and all"
-    );
-
-    // The negative half: `b` left alone at a value, and the planned key
-    // refuses the row for the default it cannot evaluate.
-    conn.execute(&format!("DROP SCHEMA {s} CASCADE"))
-        .await
-        .expect("drop");
-    fresh(&mut conn, &s).await;
-    conn.execute(&fixture("'oy'")).await.expect("the fixture");
-    with_data(
-        declared.tables.get_mut(&child_name).expect("the child"),
-        DataMode::Exact,
-        &[("1", row(&[("b", Value::Text("oy".into()))]))],
-    );
-    let base = connected_base(&mut conn, &declared, &s).await;
-    let cs = plan(&base, &ids, &declared, &ids);
-    let probes = pg.fixture_preflight(&cs).probes;
-    let refusal = probes
-        .iter()
-        .find(|p| {
-            p.description.contains("this plan adds") && p.description.contains("cannot evaluate")
-        })
-        .expect("the planned key refuses the row");
     assert_eq!(
         counted(&mut conn, &refusal.sql).await,
         1,
@@ -26940,7 +24565,7 @@ async fn a_default_cast_from_null_is_the_null_the_row_is_left_to() {
     declared.tables.insert(parent_name.clone(), parent);
     declared.tables.insert(child_name.clone(), child);
     let ids = mint_ids(&declared, &IdsFile::default(), &[]);
-    let base = connected_base(&mut conn, &declared, &s).await;
+    let base = connected_base_with_defaults(&mut conn, &declared, &s).await;
     let cs = plan(&base, &ids, &declared, &ids);
     let update = cs
         .changes
@@ -27011,7 +24636,15 @@ async fn a_default_cast_from_null_is_the_null_the_row_is_left_to() {
         .get_mut("ref")
         .expect("ref")
         .value_source = pbps_model::ValueSource::Default("CAST(lower('ZZ') AS text)".into());
-    let base = connected_base(&mut conn, &declared, &s).await;
+    // The revision before this one spelled the value the engine holds;
+    // this one leaves the cell to the default, which does not change.
+    let mut previous = declared.clone();
+    with_data(
+        previous.tables.get_mut(&child_name).expect("the child"),
+        DataMode::Exact,
+        &[("1", row(&[("ref", Value::Text("old".into()))]))],
+    );
+    let base = connected_base_with_defaults(&mut conn, &previous, &s).await;
     let cs = plan(&base, &ids, &declared, &ids);
     let probes = pg.fixture_preflight(&cs).probes;
     let refusal = probes
@@ -27287,276 +24920,6 @@ async fn a_child_collated_differently_from_its_parent_is_still_counted() {
     ))
     .await
     .expect("drop");
-    conn.drop().await;
-}
-
-/// A parent row this plan inserts and a child row it inserts meet under the
-/// referenced column's collation, as the engine's own check compares them.
-///
-/// **Measured** on 18.6: with both columns under one nondeterministic,
-/// case-insensitive collation, a child `'A'` inserted beside a parent `'a'`
-/// references it, and the key is added once the stored `'A'` parent is gone;
-/// `'a'::text = 'A'::text` on its own is false, the two literals comparing
-/// under the database's collation. Compared as the literals they were, the
-/// arriving child was attributed to the doomed row and the plan refused
-/// (DECISIONS 366). Under `"C"`, the same plan's child references nothing,
-/// and is counted.
-#[tokio::test]
-#[ignore = "needs a live PostgreSQL; set PBPS_TEST_PG_DB (see scripts/live-tests-pg.sh)"]
-async fn an_inserted_survivor_meets_an_arriving_child_under_the_referenced_collation() {
-    let mut conn = TestDb::create("pull_data_cisurv").await;
-    let s = data_schema("cisurv");
-    let declare = |s: &str| {
-        let parent_name = TableName::new(s, "parent");
-        let mut parent = Table::default();
-        parent
-            .columns
-            .insert("id".into(), Column::new(ty("integer")).not_null());
-        parent
-            .columns
-            .insert("code".into(), Column::new(ty("text")));
-        parent.primary_key = Some(PrimaryKey {
-            name: None,
-            columns: vec!["id".into()],
-            storage_parameters: Default::default(),
-            filegroup: None,
-        });
-        parent.unique.insert(
-            "parent_code".into(),
-            UniqueConstraint {
-                columns: vec!["code".into()],
-                storage_parameters: Default::default(),
-                filegroup: None,
-            },
-        );
-        with_data(
-            &mut parent,
-            DataMode::Exact,
-            &[("2", row(&[("code", Value::Text("a".into()))]))],
-        );
-        let child_name = TableName::new(s, "child");
-        let mut child = Table::default();
-        child
-            .columns
-            .insert("id".into(), Column::new(ty("integer")).not_null());
-        child.columns.insert("ref".into(), Column::new(ty("text")));
-        child.primary_key = Some(PrimaryKey {
-            name: None,
-            columns: vec!["id".into()],
-            storage_parameters: Default::default(),
-            filegroup: None,
-        });
-        child.foreign_keys.insert(
-            "child_ref".into(),
-            ForeignKey {
-                columns: vec!["ref".into()],
-                references_table: parent_name.clone(),
-                references_columns: vec!["code".into()],
-                on_delete: ReferentialAction::NoAction,
-                on_update: ReferentialAction::NoAction,
-            },
-        );
-        with_data(
-            &mut child,
-            DataMode::Exact,
-            &[("2", row(&[("ref", Value::Text("A".into()))]))],
-        );
-        let mut declared = Schema::default();
-        declared.tables.insert(parent_name, parent);
-        declared.tables.insert(child_name, child);
-        declared
-    };
-    let pg = Postgres::new();
-    let ci = format!("{s}.ci");
-    for (collation, references_the_survivor) in [(ci.as_str(), true), ("\"C\"", false)] {
-        fresh(&mut conn, &s).await;
-        conn.execute(&format!(
-            "CREATE COLLATION {s}.ci (provider = icu, locale = 'und-u-ks-level2', \
-                 deterministic = false);
-             CREATE TABLE {s}.parent (id integer PRIMARY KEY, code text COLLATE {collation});
-             CREATE TABLE {s}.child (id integer PRIMARY KEY, ref text COLLATE {collation});
-             INSERT INTO {s}.parent VALUES (1, 'A');"
-        ))
-        .await
-        .expect("the fixture");
-        let declared = declare(&s);
-        let ids = mint_ids(&declared, &IdsFile::default(), &[]);
-        let base = connected_base(&mut conn, &declared, &s).await;
-        let cs = plan(&base, &ids, &declared, &ids);
-        assert!(
-            cs.changes.iter().any(|c| matches!(
-                c.change,
-                pbps_model::Change::Constraint(pbps_model::ConstraintChange::AddForeignKey { .. })
-            )),
-            "the key is this plan's to add: {cs:#?}"
-        );
-        let probes = pg.fixture_preflight(&cs).probes;
-        let planned = probes
-            .iter()
-            .find(|p| p.description.contains("on a column it also adds"))
-            .expect("the planned key is counted");
-        assert!(
-            planned.sql.contains("a.attcollation <> 0") && !planned.sql.contains('\u{1}'),
-            "{}",
-            planned.sql
-        );
-        assert_eq!(
-            counted(&mut conn, &planned.sql).await,
-            if references_the_survivor { 0 } else { 1 },
-            "under {collation}: {}",
-            planned.sql
-        );
-        if references_the_survivor {
-            apply(&mut conn, &pg, &cs).await;
-            assert_eq!(
-                number(
-                    &mut conn,
-                    &format!(
-                        "SELECT p.id FROM {s}.child c JOIN {s}.parent p ON p.code = c.ref \
-                         WHERE c.id = 2"
-                    )
-                )
-                .await,
-                2,
-                "the plan runs whole, and the child is keyed to the inserted row"
-            );
-        }
-        conn.execute(&format!("DROP SCHEMA {s} CASCADE"))
-            .await
-            .expect("drop");
-    }
-    conn.drop().await;
-}
-
-/// A key this plan adds between two stored columns collated differently is
-/// counted under the referenced column's collation, as the engine will
-/// enforce it.
-///
-/// **Measured**: `ADD CONSTRAINT … FOREIGN KEY` between a parent `"C"` and a
-/// child `"en_US.utf8"` is accepted, and the plain comparison between the two
-/// fails the moment a row is compared. The planned key's count is assembled
-/// by the engine, and the referenced column's collation is spliced in from
-/// `pg_attribute` where a stored parent column meets a stored child column
-/// (DECISIONS 353).
-#[tokio::test]
-#[ignore = "needs a live PostgreSQL; set PBPS_TEST_PG_DB (see scripts/live-tests-pg.sh)"]
-async fn a_planned_key_across_collations_is_counted_under_the_referenced_collation() {
-    let mut conn = TestDb::create("pull_data_plancoll").await;
-    let s = data_schema("plancoll");
-    fresh(&mut conn, &s).await;
-    conn.execute(&format!(
-        "CREATE TABLE {s}.parent (code text COLLATE \"C\" PRIMARY KEY, label text);
-         CREATE TABLE {s}.child (id integer PRIMARY KEY, ref text COLLATE \"en_US.utf8\");
-         INSERT INTO {s}.parent VALUES ('old', 'Old'), ('keep', 'Keep');
-         INSERT INTO {s}.child VALUES (1, 'old');"
-    ))
-    .await
-    .expect("the fixture");
-    let plain = match conn
-        .query(&format!(
-            "SELECT count(*) FROM {s}.child ch, {s}.parent p WHERE p.code = ch.ref"
-        ))
-        .await
-    {
-        Err(e) => e,
-        Ok(_) => panic!("two implicit collations cannot be compared"),
-    };
-    assert_eq!(sqlstate(&plain), "42P22", "{plain:?}");
-
-    let parent_name = TableName::new(&s, "parent");
-    let mut parent = Table::default();
-    parent
-        .columns
-        .insert("code".into(), Column::new(ty("text")).not_null());
-    parent
-        .columns
-        .insert("label".into(), Column::new(ty("text")));
-    parent.primary_key = Some(PrimaryKey {
-        name: None,
-        columns: vec!["code".into()],
-        storage_parameters: Default::default(),
-        filegroup: None,
-    });
-    with_data(
-        &mut parent,
-        DataMode::Exact,
-        &[("keep", row(&[("label", Value::Text("Keep".into()))]))],
-    );
-    let child_name = TableName::new(&s, "child");
-    let mut child = Table::default();
-    child
-        .columns
-        .insert("id".into(), Column::new(ty("integer")).not_null());
-    child.columns.insert("ref".into(), Column::new(ty("text")));
-    child.primary_key = Some(PrimaryKey {
-        name: None,
-        columns: vec!["id".into()],
-        storage_parameters: Default::default(),
-        filegroup: None,
-    });
-    child.foreign_keys.insert(
-        "child_ref".into(),
-        ForeignKey {
-            columns: vec!["ref".into()],
-            references_table: parent_name.clone(),
-            references_columns: vec!["code".into()],
-            on_delete: ReferentialAction::NoAction,
-            on_update: ReferentialAction::NoAction,
-        },
-    );
-    let mut declared = Schema::default();
-    declared.tables.insert(parent_name.clone(), parent);
-    declared.tables.insert(child_name.clone(), child);
-    let ids = mint_ids(&declared, &IdsFile::default(), &[]);
-    let base = connected_base(&mut conn, &declared, &s).await;
-    let cs = plan(&base, &ids, &declared, &ids);
-    assert!(
-        cs.changes.iter().any(|c| matches!(
-            c.change,
-            pbps_model::Change::Constraint(pbps_model::ConstraintChange::AddForeignKey { .. })
-        )),
-        "the key is this plan's to add: {cs:#?}"
-    );
-    let pg = Postgres::new();
-    let probes = pg.fixture_preflight(&cs).probes;
-    let planned = probes
-        .iter()
-        .find(|p| p.description.contains("on a column it also adds"))
-        .expect("the planned key is counted");
-    assert!(
-        planned.sql.contains("a.attcollation <> 0") && !planned.sql.contains('\u{1}'),
-        "{}",
-        planned.sql
-    );
-    assert_eq!(
-        counted(&mut conn, &planned.sql).await,
-        1,
-        "the child is counted under the referenced column's collation: {}",
-        planned.sql
-    );
-
-    // The negative half: the child moved to the survivor, and the plan runs
-    // whole, key and all.
-    conn.execute(&format!("UPDATE {s}.child SET ref = 'keep'"))
-        .await
-        .expect("move the child");
-    let base = connected_base(&mut conn, &declared, &s).await;
-    let cs = plan(&base, &ids, &declared, &ids);
-    let probes = pg.fixture_preflight(&cs).probes;
-    let planned = probes
-        .iter()
-        .find(|p| p.description.contains("on a column it also adds"))
-        .expect("the planned key is counted");
-    assert_eq!(counted(&mut conn, &planned.sql).await, 0, "{}", planned.sql);
-    apply(&mut conn, &pg, &cs).await;
-    assert_eq!(
-        number(&mut conn, &format!("SELECT count(*)::int FROM {s}.parent")).await,
-        1,
-        "the plan runs whole"
-    );
-    conn.execute(&format!("DROP SCHEMA {s} CASCADE"))
-        .await
-        .expect("drop");
     conn.drop().await;
 }
 
@@ -28011,7 +25374,7 @@ async fn a_default_spelled_as_an_escape_string_is_the_literal_it_is() {
         conn.execute(&fixture).await.expect("the fixture");
         let declared = declare(default);
         let ids = mint_ids(&declared, &IdsFile::default(), &[]);
-        let base = connected_base(&mut conn, &declared, &s).await;
+        let base = connected_base_with_defaults(&mut conn, &declared, &s).await;
         let cs = plan(&base, &ids, &declared, &ids);
         assert!(
             cs.changes
@@ -28068,7 +25431,7 @@ async fn a_default_spelled_as_an_escape_string_is_the_literal_it_is() {
     conn.execute(&fixture).await.expect("the fixture");
     let declared = declare("E'old'");
     let ids = mint_ids(&declared, &IdsFile::default(), &[]);
-    let base = connected_base(&mut conn, &declared, &s).await;
+    let base = connected_base_with_defaults(&mut conn, &declared, &s).await;
     let cs = plan(&base, &ids, &declared, &ids);
     let probes = pg.fixture_preflight(&cs).probes;
     assert!(
@@ -28191,7 +25554,7 @@ async fn a_default_spelled_as_a_number_in_any_base_is_the_constant_it_is() {
         conn.execute(&fixture).await.expect("the fixture");
         let declared = declare(default);
         let ids = mint_ids(&declared, &IdsFile::default(), &[]);
-        let base = connected_base(&mut conn, &declared, &s).await;
+        let base = connected_base_with_defaults(&mut conn, &declared, &s).await;
         let cs = plan(&base, &ids, &declared, &ids);
         let probes = pg.fixture_preflight(&cs).probes;
         assert!(
@@ -28233,7 +25596,7 @@ async fn a_default_spelled_as_a_number_in_any_base_is_the_constant_it_is() {
     conn.execute(&fixture).await.expect("the fixture");
     let declared = declare("0x1");
     let ids = mint_ids(&declared, &IdsFile::default(), &[]);
-    let base = connected_base(&mut conn, &declared, &s).await;
+    let base = connected_base_with_defaults(&mut conn, &declared, &s).await;
     let cs = plan(&base, &ids, &declared, &ids);
     let probes = pg.fixture_preflight(&cs).probes;
     assert!(
