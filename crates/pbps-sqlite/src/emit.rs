@@ -217,6 +217,24 @@ pub(crate) fn emit_at(dialect: &Sqlite, changes: &[PlannedChange], position: usi
         kept_text(dialect, &statements)?;
         return Ok(statements);
     }
+    if crate::schema_edit::Edit::of(change).is_some() {
+        // A plan's edits of stored texts are one edit (#3485): the first of
+        // them writes it for all. Walked back, the one before is the nearest.
+        if changes[..position]
+            .iter()
+            .rev()
+            .any(|p| crate::schema_edit::Edit::of(&p.change).is_some())
+        {
+            return Ok(Vec::new());
+        }
+        let edits: Vec<_> = changes[position..]
+            .iter()
+            .filter_map(|p| crate::schema_edit::Edit::of(&p.change))
+            .collect();
+        let statements = crate::schema_edit::statements(&edits)?;
+        kept_text(dialect, &statements)?;
+        return Ok(statements);
+    }
     if need::written_inside_create(changes, change) {
         return Ok(Vec::new());
     }

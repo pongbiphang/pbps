@@ -475,7 +475,7 @@ pub struct Statement {
     /// no such transaction refuses the statement.
     pub rebuild: Option<RebuildCheck>,
 
-    /// What must hold before this statement of an edit of a table's stored text
+    /// What must hold before this statement of an edit of stored table texts
     /// runs (#3485).
     pub schema_edit: Option<Box<SchemaEditCheck>>,
 }
@@ -513,31 +513,30 @@ pub struct RebuildCheck {
     pub new_key: Option<NewKey>,
 }
 
-/// What must hold before one statement of an edit of a table's stored text
-/// runs (SQLite, #3485). Whoever runs the statements asks it, the rehearsal as
-/// apply does.
+/// What must hold before one statement of an edit of stored table texts runs
+/// (SQLite, #3485). One edit holds every table a plan retypes in place. Whoever
+/// runs the statements asks it, the rehearsal as apply does.
 #[derive(Debug, Clone, PartialEq, Eq)]
-pub struct SchemaEditCheck {
-    pub table: TableName,
-    pub step: SchemaEditStep,
-}
-
-/// Which statement of the edit the check stands before, and what it is held to.
-#[derive(Debug, Clone, PartialEq, Eq)]
-pub enum SchemaEditStep {
-    /// Before the switch is turned on: the table the edit creates and drops has
+pub enum SchemaEditCheck {
+    /// Before the switch is turned on: the view the edit creates and drops has
     /// its name free.
     Open,
-    /// Before the text is written: the switch is on, and the table's stored
+    /// Before the texts are written: the switch is on, and each table's stored
     /// text is the one the plan was made against.
-    Write { stored: String },
-    /// Before the last statement: the switch is off, the stored text is the
-    /// edited one, each column is read under its new type, and the table passes
-    /// the engine's quick check.
-    Confirm {
-        edited: String,
-        types: Vec<(pbps_model::ColumnName, ColumnType)>,
-    },
+    Write(Vec<(TableName, String)>),
+    /// Before the last statement: the switch is off, and each table is as its
+    /// [`EditedText`] says and passes the engine's quick check.
+    Confirm(Vec<EditedText>),
+}
+
+/// What one table of an edit is held to afterwards.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct EditedText {
+    pub table: TableName,
+    /// The stored text as edited.
+    pub text: String,
+    /// Each retyped column and the type it is now read under.
+    pub types: Vec<(pbps_model::ColumnName, ColumnType)>,
 }
 
 /// What a plan's rebuilds do to the order the tables of a schema were made in:

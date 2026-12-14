@@ -104,7 +104,7 @@ pub(super) fn classify(
     let collation =
         |pair: ColumnPair<'_>| pair_hit(pair) && pair.collation_changed() && !pair.supplied();
     let retype = |uid: &Uid, nullable: bool, collation: bool| {
-        (((column(uid) && (p.risks.contains(&RiskClass::Narrowing) || collation)) || nullable)
+        ((((p.risks.contains(&RiskClass::Narrowing) || collation) && column(uid)) || nullable)
             && !supplied(uid))
         .then_some(U)
     };

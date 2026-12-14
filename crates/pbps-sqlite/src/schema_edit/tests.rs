@@ -20,8 +20,21 @@ fn name() -> TableName {
     TableName::new("main", "t")
 }
 
+/// The edit of one table.
+fn one(
+    name: &TableName,
+    stored: &str,
+    columns: &[StoredRetype],
+) -> Result<Vec<Statement>, DialectError> {
+    statements(&[Edit {
+        name,
+        stored,
+        columns,
+    }])
+}
+
 fn edit() -> Vec<Statement> {
-    statements(
+    one(
         &name(),
         STORED,
         &[
@@ -177,18 +190,18 @@ fn a_statement_whose_check_does_not_hold_is_refused_and_leaves_nothing() {
 fn a_check_refuses_a_database_the_statements_did_not_leave() {
     let statements = edit();
     let check = |at: usize| statements[at].schema_edit.as_deref().expect("a check");
-    let SchemaEditStep::Confirm { edited, .. } = &check(4).step else {
+    let SchemaEditCheck::Confirm(edited) = check(4) else {
         panic!("the last statement is confirmed");
     };
-    let confirm = |text: &str| SchemaEditCheck {
-        table: name(),
-        step: SchemaEditStep::Confirm {
-            edited: text.to_owned(),
+    let confirm = |text: &str| {
+        SchemaEditCheck::Confirm(vec![EditedText {
+            table: name(),
+            text: text.to_owned(),
             types: vec![(
                 ColumnName::from("b".to_owned()),
                 "bigint".parse().expect("a type"),
             )],
-        },
+        }])
     };
     let mut db = Fresh::memory();
     filled(&mut db);
@@ -196,7 +209,7 @@ fn a_check_refuses_a_database_the_statements_did_not_leave() {
     let said = |check: &SchemaEditCheck| precheck(c, check).expect_err("refused").to_string();
 
     assert!(said(check(1)).contains("stayed off"), "{}", said(check(1)));
-    let unwritten = confirm(edited);
+    let unwritten = confirm(&edited[0].text);
     assert!(said(&unwritten).contains("not written as planned"));
     // The text as asked, and a column that is not read as asked.
     let unread = confirm(STORED);
@@ -216,13 +229,19 @@ fn a_plan_that_asks_beyond_the_admission_is_refused_where_it_is_written() {
         // Twice over: the second finds the column already retyped.
         vec![retype("b", "int", "bigint"), retype("b", "int", "bigint")],
     ] {
-        assert!(
-            statements(&name(), STORED, &columns).is_err(),
-            "{columns:?}"
-        );
+        assert!(one(&name(), STORED, &columns).is_err(), "{columns:?}");
     }
+    let (first, again) = (name(), TableName::new("main", "T"));
+    let columns = [retype("b", "int", "bigint")];
+    let twice = [&first, &again].map(|name| Edit {
+        name,
+        stored: STORED,
+        columns: &columns,
+    });
+    let said = statements(&twice).expect_err("twice").to_string();
+    assert!(said.contains("twice"), "{said}");
     let elsewhere = TableName::new("temp", "t");
-    assert!(statements(&elsewhere, STORED, &[retype("b", "int", "bigint")]).is_err());
+    assert!(one(&elsewhere, STORED, &[retype("b", "int", "bigint")]).is_err());
 }
 
 /// Only what shares a view's namespace takes the name the edit makes its view
@@ -253,7 +272,7 @@ fn the_quick_check_names_the_table_whatever_its_name_is() {
     for table in ["2024 t", "100", "ok", "a'b"] {
         let quoted = format!("\"{table}\"");
         let stored = format!("CREATE TABLE {quoted} (a varchar(10), b int CHECK (b > 0))");
-        let statements = statements(
+        let statements = one(
             &TableName::new("main", table),
             &stored,
             &[retype("a", "varchar(10)", "text")],
@@ -325,7 +344,8 @@ fn an_edit_changes_the_one_text_and_nothing_else_the_database_holds() {
     filled(&mut db);
     let c = db.connection();
     c.execute_batch(
-        "CREATE TABLE s (id integer PRIMARY KEY AUTOINCREMENT, v); CREATE INDEX s_v ON s (v); \
+        "CREATE TABLE u (x varchar(5) PRIMARY KEY, y); INSERT INTO u VALUES ('k', 1); \
+         CREATE TABLE s (id integer PRIMARY KEY AUTOINCREMENT, v); CREATE INDEX s_v ON s (v); \
          CREATE TRIGGER s_in AFTER INSERT ON s BEGIN INSERT INTO log VALUES (new.v); END; \
          INSERT INTO s (v) VALUES (1), (2), (2); \
          CREATE TABLE __pbps_schema_cookie (a, b); \
@@ -341,7 +361,15 @@ fn an_edit_changes_the_one_text_and_nothing_else_the_database_holds() {
         let row = format!("{under}: '__pbps_schema_cookie'");
         assert!(before.iter().any(|line| line.starts_with(&row)), "{under}");
     }
-    run(c, &edit()).expect("runs");
+    let both = [
+        (name(), STORED, vec![retype("a", "varchar(10)", "text")]),
+        (
+            TableName::new("main", "u"),
+            "CREATE TABLE u (x varchar(5) PRIMARY KEY, y)",
+            vec![retype("x", "varchar(5)", "text")],
+        ),
+    ];
+    run(c, &together(&both)).expect("runs");
     let after = held(c);
     let version = |lines: &[String]| {
         let at = lines
@@ -356,9 +384,117 @@ fn an_edit_changes_the_one_text_and_nothing_else_the_database_holds() {
             if line.starts_with("schema_version=") {
                 version(&after)
             } else {
-                line.replace("a varchar(10) NOT NULL, b int", "a text NOT NULL, b bigint")
+                line.replace("a varchar(10) NOT NULL", "a text NOT NULL")
+                    .replace("x varchar(5) PRIMARY KEY", "x text PRIMARY KEY")
             }
         })
         .collect();
     assert_eq!(after, expected);
+}
+
+fn together(tables: &[(TableName, &str, Vec<StoredRetype>)]) -> Vec<Statement> {
+    let edits: Vec<_> = tables
+        .iter()
+        .map(|(name, stored, columns)| Edit {
+            name,
+            stored,
+            columns,
+        })
+        .collect();
+    statements(&edits).expect("admitted")
+}
+
+/// `count` tables, each with one column to retype.
+fn many(count: usize) -> (Vec<String>, Vec<Statement>) {
+    let texts: Vec<String> = (0..count)
+        .map(|at| format!("CREATE TABLE t{at} (a varchar(10), b int CHECK (b > 0))"))
+        .collect();
+    let tables: Vec<_> = texts
+        .iter()
+        .enumerate()
+        .map(|(at, stored)| {
+            (
+                TableName::new("main", format!("t{at}")),
+                stored.as_str(),
+                vec![retype("a", "varchar(10)", "text")],
+            )
+        })
+        .collect();
+    let statements = together(&tables);
+    (texts, statements)
+}
+
+/// However many tables, the switch is turned on and reset once and the schema
+/// is read again once: each of those costs the whole schema.
+#[test]
+fn many_tables_are_edited_by_the_statements_one_is() {
+    for count in [1, 2, 600] {
+        let (texts, statements) = many(count);
+        assert_eq!(statements.len(), 5, "{count}");
+        let mut db = Fresh::memory();
+        let c = db.connection();
+        c.execute_batch(&texts.join(";")).expect("tables");
+        run(c, &statements).expect("runs");
+        assert_eq!(
+            read(
+                c,
+                "SELECT count(*) FROM sqlite_schema WHERE sql LIKE '%a text%'"
+            ),
+            [count.to_string()]
+        );
+    }
+}
+
+/// One table of several that is not as planned refuses the whole edit, before
+/// the write or after it, and nothing of it stands.
+#[test]
+fn one_table_that_fails_a_check_leaves_every_table_as_it_was() {
+    for (setup, why) in [
+        (
+            "ALTER TABLE t2 ADD COLUMN c",
+            "`main.t2`: the table's stored text is not the one",
+        ),
+        (
+            "PRAGMA ignore_check_constraints = ON; INSERT INTO t2 (b) VALUES (-1); \
+             PRAGMA ignore_check_constraints = OFF",
+            "`main.t2`: `PRAGMA quick_check`",
+        ),
+    ] {
+        let (texts, statements) = many(5);
+        let mut db = Fresh::memory();
+        let c = db.connection();
+        c.execute_batch(&texts.join(";")).expect("tables");
+        c.execute_batch(setup).expect(setup);
+        let schema = "SELECT sql FROM sqlite_schema ORDER BY rowid";
+        let before = (read(c, schema), read(c, "PRAGMA schema_version"));
+        let refused = run(c, &statements).expect_err(setup);
+        assert!(refused.contains(why), "{refused}");
+        assert_eq!(
+            (read(c, schema), read(c, "PRAGMA schema_version")),
+            before,
+            "{setup}"
+        );
+        assert_eq!(read(c, "PRAGMA writable_schema"), ["0"], "{setup}");
+    }
+}
+
+/// A table is found among the stored texts by its name as SQLite compares it,
+/// however the file and the plan each spell it.
+#[test]
+fn a_table_named_in_another_case_is_edited() {
+    let mut db = Fresh::memory();
+    let c = db.connection();
+    let stored = "CREATE TABLE Parts (a varchar(10))";
+    c.execute_batch(stored).expect("table");
+    let statements = one(
+        &TableName::new("main", "PARTS"),
+        stored,
+        &[retype("a", "varchar(10)", "text")],
+    )
+    .expect("admitted");
+    run(c, &statements).expect("runs");
+    assert_eq!(
+        read(c, "SELECT sql FROM sqlite_schema WHERE name = 'Parts'"),
+        ["CREATE TABLE Parts (a text)"]
+    );
 }

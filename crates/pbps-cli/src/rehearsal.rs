@@ -836,10 +836,7 @@ mod table_rebuild_tests {
             .expect("the file is created");
         crate::db::runtime().unwrap().block_on(async {
             let mut statement = Statement::new("CREATE TABLE u (b)");
-            statement.schema_edit = Some(Box::new(pbps_dialect::SchemaEditCheck {
-                table: pbps_model::TableName::new("main", "t"),
-                step: pbps_dialect::SchemaEditStep::Open,
-            }));
+            statement.schema_edit = Some(Box::new(pbps_dialect::SchemaEditCheck::Open));
             let failed =
                 |_: usize, _: &str, error: &pbps_db::DbError| anyhow::anyhow!(error.to_string());
             let refused = run_statements(&mut conn, &[statement], None, failed)

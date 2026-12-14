@@ -48,7 +48,11 @@ pub(super) fn emit(change: &TableChange) -> Sql {
             stored,
             columns,
             ..
-        } => crate::schema_edit::statements(name, stored, columns),
+        } => crate::schema_edit::statements(&[crate::schema_edit::Edit {
+            name,
+            stored,
+            columns,
+        }]),
     }
 }
 

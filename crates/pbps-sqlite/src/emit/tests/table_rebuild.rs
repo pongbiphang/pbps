@@ -518,6 +518,39 @@ fn an_edit_of_stored_types_is_refused_beside_a_rebuild_and_on_a_staged_plan() {
         assert!(words.contains("holds no edit"), "{words}");
     }
     let d = Sqlite::default();
+    // Two edits of a plan are written by the first, whatever stands between.
+    let other = {
+        let mut other = edit.clone();
+        if let Change::Table(TableChange::EditStoredTypes { name, .. }) = &mut other.change {
+            *name = tn("v");
+        }
+        other
+    };
+    let between = PlannedChange::new(Change::Table(TableChange::DropTable {
+        uid: uid(UidKind::Table, "w"),
+        name: tn("w"),
+        detach_from: None,
+    }));
+    let counts = |changes: &[PlannedChange]| -> Vec<usize> {
+        (0..changes.len())
+            .map(|at| {
+                d.emitted_at(changes, at, PlanMode::Transactional)
+                    .expect("emits")
+                    .len()
+            })
+            .collect()
+    };
+    assert_eq!(counts(&[edit.clone(), other.clone()]), [5, 0]);
+    let both = emitted(&[edit.clone(), other.clone()]).expect("emits");
+    let Some(pbps_dialect::SchemaEditCheck::Write(tables)) = both[1].schema_edit.as_deref() else {
+        panic!("the second statement writes the texts");
+    };
+    let named: Vec<_> = tables.iter().map(|(name, _)| name.clone()).collect();
+    assert_eq!(named, [tn("u"), tn("v")]);
+    assert_eq!(
+        counts(&[between.clone(), edit.clone(), between, other]),
+        [1, 5, 1, 0]
+    );
     let words = d
         .emitted_at(alone, 0, PlanMode::Staged)
         .expect_err("refused")
