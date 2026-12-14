@@ -275,12 +275,8 @@ pub(crate) async fn check_renamed_modules(
     let names = pbps_model::plan_names::PlanNames::of(&changes.changes, written_ids)?;
     let targets = pbps_pg::impact::rename_targets(&names);
     let moved = pbps_pg::rename_followers::moved_tables(&names);
-    let gone = pbps_pg::rename_followers::tables_gone_by_the_rename(
-        &names,
-        &targets,
-        recorded.schema,
-        recorded.ids,
-    );
+    let gone =
+        pbps_pg::rename_followers::tables_gone_by_the_rename(&names, &targets, recorded.schema);
     let edges = pbps_pg::rename_followers::edges(conn, &targets, &moved, &gone).await?;
     crate::deploy::refuse_unfollowed_modules(&targets, &edges, changes, recorded.schema, label)
 }

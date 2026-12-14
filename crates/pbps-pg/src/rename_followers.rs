@@ -40,11 +40,10 @@
 use pbps_db::impact::{ImpactError, RenameTarget};
 use pbps_db::{Conn, DbError};
 use pbps_dialect::DialectError;
-use pbps_model::physical_sources::{Located, PhysicalSources};
-use pbps_model::plan_names::{At, Holder, PlanNames};
+use pbps_model::plan_names::{At, PlanNames};
 use pbps_model::{
-    Change, ColumnChange, ColumnRef, IdsFile, ModuleId, ModuleKind, PartitionChange, Schema,
-    TableChange, TableName,
+    Change, ColumnChange, ColumnRef, ModuleId, ModuleKind, PartitionChange, Schema, TableChange,
+    TableName, Uid,
 };
 use std::collections::{BTreeMap, BTreeSet};
 
@@ -256,22 +255,20 @@ pub fn moved_tables(names: &PlanNames<'_>) -> BTreeSet<TableName> {
 /// membership before the plan. A partition the plan detaches or drops *before*
 /// the rename is no longer renamed with its parent's column, so a view that
 /// reads it keeps its text; this list is what the statement does not walk
-/// through. The membership at the step is `PhysicalSources::members_at`, the
-/// projection the other plan-time checks use, read at the first rename of the
-/// target and not at the end of the plan: a partition detached after the
-/// rename was renamed along with it.
+/// through. It is read off the plan in one pass, in the plan's order: a
+/// partition of the baseline that the plan detaches or drops has left when a
+/// later step renames the column, and one detached after the rename was renamed
+/// along with it. A partition the plan attaches again counts as a member once
+/// more, whatever it is attached to: walking it is the catalog's answer.
 ///
 /// A partition the plan attaches before the rename is not added: the walk would
 /// need the column's name in that table at the start, and a miss there is
-/// the stated direction, left to `apply` (DEC-3325.11). Where the membership
-/// cannot be projected (an unrecorded table, a baseline the projection
-/// refuses) the list is empty and the walk is the catalog's, as before.
+/// the stated direction, left to `apply` (DEC-3325.11).
 #[must_use]
 pub fn tables_gone_by_the_rename(
     names: &PlanNames<'_>,
     targets: &[RenameTarget],
     baseline: &Schema,
-    baseline_ids: &IdsFile,
 ) -> Vec<Vec<TableName>> {
     let mut out = vec![Vec::new(); targets.len()];
     // A plan that renames no column walks no membership: nothing to read.
@@ -292,67 +289,46 @@ pub fn tables_gone_by_the_rename(
             asked.entry(c).or_insert(at);
         }
     }
-    // Only a partition that leaves one of those parents can matter: the
-    // projection costs the whole baseline, so a plan that detaches or drops
-    // no such partition (a drop of any other table included) does not build
-    // it. The partition is found by its identity, at its start name.
-    let asked_parents: BTreeSet<&TableName> = asked.keys().map(|c| &c.table).collect();
-    let leaves = !asked.is_empty()
-        && names.changes().iter().any(|p| {
-            let (Change::Partition(PartitionChange::DetachPartition { uid, .. })
-            | Change::Table(TableChange::DropTable { uid, .. })) = &p.change
-            else {
-                return false;
-            };
-            names
-                .table_at(uid, At::Start)
-                .and_then(|start| baseline.tables.get(start))
-                .and_then(|table| table.partition_of.as_ref())
-                .is_some_and(|of| asked_parents.contains(&of.parent))
-        });
-    if !leaves {
+    if asked.is_empty() {
         return out;
     }
-    let Ok(physical) = PhysicalSources::of(names.clone(), baseline, baseline_ids) else {
-        return out;
-    };
-    for (step, planned) in names.changes().iter().enumerate() {
-        let Change::Column(ColumnChange::RenameColumn { uid, .. }) = &planned.change else {
-            continue;
-        };
-        let Some((owner, column)) = names.column_at(uid, At::Start) else {
-            continue;
-        };
-        let (Some(start), Some(now)) = (
-            names.table_at(owner, At::Start),
-            names.table_at(owner, At::Before(step)),
-        ) else {
-            continue;
-        };
-        // Taken out: the first rename of a target is the one that answers.
-        let Some(at) = asked.remove(&start.column(column)) else {
-            continue;
-        };
-        let (Located::Present(before), Located::Present(then)) = (
-            physical.members_at(start, At::Start),
-            physical.members_at(now, At::Before(step)),
-        ) else {
-            continue;
-        };
-        let kept: BTreeSet<_> = then
-            .iter()
-            .filter_map(|n| match names.holder(n, At::Before(step)) {
-                Holder::Tracked(uid) => Some(uid),
-                Holder::Unmanaged | Holder::Vacant => None,
-            })
-            .collect();
-        out[at] = before
-            .into_iter()
-            .filter(|n| {
-                !matches!(names.holder(n, At::Start),
-                    Holder::Tracked(uid) if kept.contains(uid))
-            })
-            .collect();
+    let asked_parents: BTreeSet<&TableName> = asked.keys().map(|c| &c.table).collect();
+    // What has left each asked parent so far, by identity, at its start name;
+    // `home` finds the parent of one that comes back.
+    let mut left: BTreeMap<&TableName, BTreeMap<&Uid, &TableName>> = BTreeMap::new();
+    let mut home: BTreeMap<&Uid, &TableName> = BTreeMap::new();
+    for planned in names.changes() {
+        if let Change::Partition(PartitionChange::DetachPartition { uid, .. })
+        | Change::Table(TableChange::DropTable { uid, .. }) = &planned.change
+        {
+            let start = names.table_at(uid, At::Start);
+            let parent = start
+                .and_then(|start| baseline.tables.get(start))
+                .and_then(|table| table.partition_of.as_ref())
+                .map(|of| &of.parent)
+                .filter(|parent| asked_parents.contains(parent));
+            if let (Some(start), Some(parent)) = (start, parent) {
+                left.entry(parent).or_default().insert(uid, start);
+                home.insert(uid, parent);
+            }
+        } else if let Change::Partition(PartitionChange::AttachPartition { uid, .. }) =
+            &planned.change
+        {
+            if let Some(tables) = home.remove(uid).and_then(|parent| left.get_mut(parent)) {
+                tables.remove(uid);
+            }
+        } else if let Change::Column(ColumnChange::RenameColumn { uid, .. }) = &planned.change {
+            let target = names
+                .column_at(uid, At::Start)
+                .and_then(|(owner, column)| Some(names.table_at(owner, At::Start)?.column(column)));
+            // Taken out: the first rename of a target is the one that answers.
+            let Some((target, at)) = target.and_then(|t| asked.remove_entry(&t)) else {
+                continue;
+            };
+            if let Some(tables) = left.get(&target.table) {
+                out[at] = tables.values().map(|&name| name.clone()).collect();
+            }
+        }
     }
     out
 }
@@ -432,7 +408,9 @@ pub async fn edges(
 #[cfg(test)]
 mod tests {
     use super::*;
-    use pbps_model::{Column, PartitionBound, PartitionBy, PartitionOf, PlannedChange, Table, Uid};
+    use pbps_model::{
+        Column, IdsFile, PartitionBound, PartitionBy, PartitionOf, PlannedChange, Table,
+    };
 
     fn table(name: &str) -> TableName {
         TableName::new("app", name)
@@ -512,6 +490,18 @@ mod tests {
         })
     }
 
+    fn attach(name: &str, id: &str) -> Change {
+        Change::Partition(PartitionChange::AttachPartition {
+            uid: uid(id),
+            table: table(name),
+            parent: table("p"),
+            bound: PartitionBound::Default,
+            key: vec![],
+            shape: Box::new(plain()),
+            rehearsal: None,
+        })
+    }
+
     fn drop_partition(name: &str, id: &str) -> Change {
         Change::Table(TableChange::DropTable {
             uid: uid(id),
@@ -532,7 +522,7 @@ mod tests {
 
     /// What the plan has taken out of `app.p` when it renames `n`, by start name.
     fn gone(changes: Vec<Change>) -> Vec<Vec<TableName>> {
-        let (before, ids, mut after) = baseline();
+        let (before, _, mut after) = baseline();
         for change in &changes {
             if let Change::Table(TableChange::DropTable { uid, .. }) = change {
                 after.tables.remove(uid);
@@ -542,7 +532,7 @@ mod tests {
         let names = PlanNames::of(&changes, &after).unwrap();
         let targets = crate::impact::rename_targets(&names);
         assert_eq!(targets.len(), 1, "{targets:?}");
-        tables_gone_by_the_rename(&names, &targets, &before, &ids)
+        tables_gone_by_the_rename(&names, &targets, &before)
     }
 
     #[test]
@@ -579,20 +569,34 @@ mod tests {
     }
 
     #[test]
-    fn a_projection_the_baseline_cannot_give_leaves_the_catalog_walk_alone() {
-        let (before, mut ids, after) = baseline();
-        // A parent the ids do not record: the membership is unknown, so nothing
-        // is cut and the walk is the catalog's, as before this list existed.
-        ids.tables.remove(&uid("t_aaaaaa"));
-        let changes: Vec<_> = [detach("a", "t_bbbbbb"), rename()]
-            .into_iter()
-            .map(PlannedChange::new)
-            .collect();
-        let names = PlanNames::of(&changes, &after).unwrap();
-        let targets = crate::impact::rename_targets(&names);
+    fn a_partition_that_comes_back_before_the_rename_is_walked_again() {
+        // Detached and attached again: a member when the rename runs.
         assert_eq!(
-            tables_gone_by_the_rename(&names, &targets, &before, &ids),
+            gone(vec![
+                detach("a", "t_bbbbbb"),
+                attach("a", "t_bbbbbb"),
+                rename()
+            ]),
             vec![Vec::<TableName>::new()]
+        );
+        // Negative: the other partition stays out, and one attached after the
+        // rename had left when it ran.
+        assert_eq!(
+            gone(vec![
+                detach("a", "t_bbbbbb"),
+                detach("b", "t_cccccc"),
+                attach("a", "t_bbbbbb"),
+                rename()
+            ]),
+            vec![vec![table("b")]]
+        );
+        assert_eq!(
+            gone(vec![
+                detach("a", "t_bbbbbb"),
+                rename(),
+                attach("a", "t_bbbbbb")
+            ]),
+            vec![vec![table("a")]]
         );
     }
 }
