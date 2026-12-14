@@ -514,8 +514,9 @@ pub struct RebuildCheck {
 }
 
 /// What must hold before one statement of an edit of stored table texts runs
-/// (SQLite, #3485). One edit holds every table a plan retypes in place. Whoever
-/// runs the statements asks it, the rehearsal as apply does.
+/// (SQLite, #3485). One edit holds every table retyped by edits that stand
+/// together in the plan. Whoever runs the statements asks it, the rehearsal as
+/// apply does.
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub enum SchemaEditCheck {
     /// Before the switch is turned on: the view the edit creates and drops has

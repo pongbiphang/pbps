@@ -126,16 +126,20 @@ pub fn check_columns(
         .collect();
     for (index, step) in names.changes().iter().enumerate() {
         #[allow(clippy::wildcard_enum_match_arm)]
-        let uid = match &step.change {
+        let uids = match &step.change {
+            Change::Table(TableChange::EditStoredTypes { columns, .. }) => {
+                columns.iter().map(|c| &c.uid).collect()
+            }
             Change::Column(ColumnChange::RenameColumn { uid, .. })
             | Change::Column(ColumnChange::AlterColumnType { uid, .. })
-            | Change::Column(ColumnChange::AlterColumnExpression { uid, .. }) => Some(uid),
-            Change::Column(ColumnChange::DropColumn { uid, .. }) if matches!(&names.changes()[owner].change, Change::Column(ColumnChange::DropColumn { uid: own, .. }) if own != uid) => {
-                Some(uid)
+            | Change::Column(ColumnChange::AlterColumnExpression { uid, .. }) => vec![uid],
+            Change::Column(ColumnChange::DropColumn { uid, .. }) if matches!(&names.changes()[owner].change, Change::Column(ColumnChange::DropColumn { uid: own, .. }) if own != uid) =>
+            {
+                vec![uid]
             }
-            _ => None,
+            _ => Vec::new(),
         };
-        if uid.is_some_and(|uid| {
+        if uids.iter().any(|&uid| {
             referenced.contains(uid)
                 && names
                     .column_at(uid, At::Before(index))
@@ -238,5 +242,51 @@ mod tests {
         assign(&mut changes, &before, &after).unwrap();
         assert!(changes.changes[0].drop_guard.is_none());
         validate(&changes, &before, &after).unwrap();
+    }
+
+    /// An edit of stored types changes each column it names as its retype
+    /// does, so a requirement over one of them is refused beside it (#3485).
+    /// No plan the differ makes today puts the two on one table.
+    #[test]
+    fn a_requirement_over_an_edited_column_is_refused_like_a_retyped_one() {
+        let table: pbps_model::TableName = "app.t".parse().unwrap();
+        let [t, x, y]: [pbps_model::Uid; 3] =
+            ["t_000001", "c_000001", "c_000002"].map(|u| u.parse().unwrap());
+        let mut before = IdsFile::default();
+        before.tables.insert(t.clone(), table.clone());
+        before.columns.insert(x.clone(), table.column("x"));
+        before.columns.insert(y.clone(), table.column("y"));
+        let guard = DropGuard {
+            table_uid: t.clone(),
+            table: table.clone(),
+            detach_from: None,
+            requirements: [(
+                y,
+                DropRequirement {
+                    table_uid: t.clone(),
+                    predicate: "x IS NULL".into(),
+                    required_at: "2026-10-28".into(),
+                    operator: "reviewer".into(),
+                },
+            )]
+            .into(),
+        };
+        let edit = [PlannedChange::new(Change::Table(
+            TableChange::EditStoredTypes {
+                uid: t,
+                name: table,
+                stored: String::new(),
+                columns: vec![pbps_model::StoredRetype {
+                    uid: x,
+                    column: "x".into(),
+                    from: "varchar(10)".parse().unwrap(),
+                    to: "text".parse().unwrap(),
+                }],
+            },
+        ))];
+        let names = pbps_model::plan_names::PlanNames::of(&edit, &before).unwrap();
+        let refused = check_columns(&guard, 0, &names, &["x".into()].into()).unwrap_err();
+        assert!(refused.contains("split the plan"), "{refused}");
+        check_columns(&guard, 0, &names, &["y".into()].into()).unwrap();
     }
 }

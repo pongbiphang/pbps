@@ -3620,18 +3620,27 @@ rewritten, but the catalog is written past the engine's `ALTER TABLE`.
   it. Each asks once a table: the text is parsed once, only the parser's spans of
   the types change, and the result is parsed once more and compared with the
   stored table but for those types.
-- **A plan's edits are one edit.** The first edit of a plan writes the
-  statements for all of them, and a later one writes none. Each
-  `writable_schema = RESET` makes the connection read the whole schema again, so
-  one a table cost the square of the tables inside the write transaction
-  (measured: 463 of 748 ms for 800 tables, release build). The texts are written
-  by one joined `UPDATE` and checked from one reading, since `sqlite_schema` has
-  no index and a look at it a table reads all of it: the join is indexed by the
-  engine, one `UPDATE` a table is not. What stays quadratic is inside the
-  engine: each `quick_check(table)` walks the schema (measured 16 ms of 37 at
-  800 tables, 262 ms at 3200), and the other way to ask it, of the whole
-  database, reads every row of every table and refuses for a table no plan
-  touched.
+- **Edits that stand together are one edit.** The first of a run of edits,
+  adjacent in plan order, writes the statements for the run, and the others
+  write none. A change between two edits splits them, so no statement moves
+  across a change the plan orders between, a `depends_on` line's included. The
+  usual plan is one run; a plan ordered apart pays one reset a run. A table
+  has one edit, so columns of one table that are ordered apart move together,
+  to the later place. A line that puts the edit after an index over a column
+  it retypes is refused, naming the line, since the index waits for that
+  rewrite. Each `writable_schema = RESET` makes the connection read the whole
+  schema again, so one a table cost the square of the tables inside the write
+  transaction (measured: 463 of 748 ms for 800 tables, release build). The
+  texts are written by one joined `UPDATE` and checked from one reading, since
+  `sqlite_schema` has no index and a look at it a table reads all of it: the
+  join is indexed by the engine, one `UPDATE` a table is not. What stays
+  quadratic is inside the engine: each `quick_check(table)` walks the schema
+  (measured 16 ms of 37 at 800 tables, 262 ms at 3200), and the other way to
+  ask it, of the whole database, reads every row of every table and refuses
+  for a table no plan touched.
+- **An edit answers ordering as its retypes would.** Effects, annotation
+  boundaries and every pass that orders a retype read the same of each column
+  the edit names.
 - **All or nothing for a plan.** A plan that holds a rebuild carries no edit (the
   maintainer's decision on #3485): the rebuild's ordering and admission stay as
   they are. Likewise a plan with a rename, or with a retype that cannot be

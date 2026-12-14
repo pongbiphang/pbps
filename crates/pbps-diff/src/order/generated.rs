@@ -128,6 +128,7 @@ Change::Partition(PartitionChange::AnalyzeTableTree(a)) => TableUse { complete: 
         | Change::Column(ColumnChange::AlterColumnExpression { column, .. })
         | Change::Column(ColumnChange::AlterColumnNumbering { column, .. })
         | Change::Column(ColumnChange::SetColumnDeprecated { column, .. }) => complete(&column.table),
+        Change::Table(TableChange::EditStoredTypes { name, .. }) => complete(name),
         Change::Module(ModuleChange::CreateModule { id, .. }) | Change::Module(ModuleChange::AlterModule { id, .. }) => TableUse {
             // Installing a trigger binds its table but does not run its body.
             // Invoking it is row work, ordered through the DML arm above.
@@ -142,8 +143,6 @@ Change::Partition(PartitionChange::AnalyzeTableTree(a)) => TableUse { complete: 
         // SQLite's alone, which has no function of a project's own to wait
         // for; the parts state what the new shape brings.
         | Change::Table(TableChange::RebuildTable { .. })
-        // A declared type word names nothing of the project's.
-        | Change::Table(TableChange::EditStoredTypes { .. })
         | Change::TableProperty(TablePropertyChange::SetComment { .. })
         | Change::TableProperty(TablePropertyChange::SetReplicaIdentity { .. })
         | Change::TableProperty(TablePropertyChange::SetStorageParameters { .. })
@@ -1148,6 +1147,11 @@ fn gather(change: &Change, types: Types) -> Vec<&str> {
             .into_iter()
             .filter_map(|t| spelling(t, types))
             .collect(),
+        Change::Table(TableChange::EditStoredTypes { columns, .. }) => columns
+            .iter()
+            .flat_map(|c| [&c.from, &c.to])
+            .filter_map(|t| spelling(t, types))
+            .collect(),
         Change::Constraint(ConstraintChange::AddCheck { constraint, .. }) => {
             vec![&constraint.expression]
         }
@@ -1200,8 +1204,6 @@ fn gather(change: &Change, types: Types) -> Vec<&str> {
         | Change::Table(TableChange::RenameTable { .. })
         // The texts of its new shape are those of its parts.
         | Change::Table(TableChange::RebuildTable { .. })
-        // It writes a type word over a type word and binds no text.
-        | Change::Table(TableChange::EditStoredTypes { .. })
         | Change::Column(ColumnChange::DropColumn { .. })
         | Change::Column(ColumnChange::RenameColumn { .. })
         | Change::Column(ColumnChange::AlterColumnNullability { .. })

@@ -303,7 +303,7 @@ fn columns_held_back(planned: &[PlannedChange]) -> BTreeSet<ColumnRef> {
     // column's type at the time (#1930 review).
     let held_back: BTreeSet<ColumnRef> = planned
         .iter()
-        .filter_map(|p| {
+        .flat_map(|p| {
             if let Change::Column(ColumnChange::AlterColumnNullability {
                 column,
                 to_nullable: false,
@@ -311,9 +311,13 @@ fn columns_held_back(planned: &[PlannedChange]) -> BTreeSet<ColumnRef> {
             })
             | Change::Column(ColumnChange::AlterColumnType { column, .. }) = &p.change
             {
-                Some(column.clone())
+                vec![column.clone()]
+            } else if let Change::Table(TableChange::EditStoredTypes { name, columns, .. }) =
+                &p.change
+            {
+                columns.iter().map(|c| name.column(&c.column)).collect()
             } else {
-                None
+                Vec::new()
             }
         })
         .collect();

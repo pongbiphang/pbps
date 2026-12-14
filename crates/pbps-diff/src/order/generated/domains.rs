@@ -161,6 +161,11 @@ pub(super) fn constraints(
             Change::Column(ColumnChange::AlterColumnType { to, .. }) => {
                 require(to, at, Need::Values)
             }
+            Change::Table(TableChange::EditStoredTypes { columns, .. }) => {
+                for retype in columns {
+                    require(&retype.to, at, Need::Values);
+                }
+            }
             Change::Row(RowChange::InsertRow { table, .. })
             | Change::Row(RowChange::UpdateRow { table, .. })
             | Change::Row(RowChange::DeleteRow { table, .. }) => {

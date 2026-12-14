@@ -1467,6 +1467,96 @@ mod effects_of_each_kind {
         assert!(!waits_for_docs(&stopped), "stopped mapping it");
     }
 
+    /// An edit of stored types states of each column what that column's own
+    /// retype would, so every edge drawn to a retype is drawn to the edit
+    /// (#3485). Asked with a desired state that gives up the default and the
+    /// foreign key on the column, which a retype waits for.
+    #[test]
+    fn an_edit_of_stored_types_states_what_the_retype_of_each_column_does() {
+        let w = world();
+        let mut after = w.schema.clone();
+        let t = after.tables.get_mut(&tn("t")).unwrap();
+        t.columns
+            .get_mut(&ColumnName::from("x"))
+            .unwrap()
+            .value_source = ValueSource::None;
+        t.foreign_keys.clear();
+        let of = |change: Change| {
+            let plan = [PlannedChange::new(change)];
+            let names = PlanNames::of(&plan, &w.ids).unwrap();
+            let owners = PlanOwners::new(names, &w.ids, &w.ids);
+            let ops = Operations::expanded(
+                1,
+                [(Origin::Whole(0), plan[0].clone())],
+                ModuleEdits::InPlace,
+            );
+            effects(
+                &ops.as_slice()[0],
+                &owners,
+                Snapshot {
+                    schema: &w.schema,
+                    ids: &w.ids,
+                },
+                Snapshot {
+                    schema: &after,
+                    ids: &w.ids,
+                },
+            )
+            .unwrap()
+        };
+        let [x, y] = ["t.x", "t.y"].map(|name| uid(UidKind::Column, name));
+        let wider: ColumnType = "bigint".parse().unwrap();
+        let retype = |uid: &Uid, column: &str| {
+            of(Change::Column(ColumnChange::AlterColumnType {
+                uid: uid.clone(),
+                column: tn("t").column(ColumnName::from(column)),
+                from: int(),
+                to: wider.clone(),
+                from_nullable: true,
+                to_nullable: true,
+                from_collation: None,
+                to_collation: None,
+                through_external_partitions: false,
+                using: None,
+            }))
+        };
+        let stored = |uid: &Uid, column: &str| pbps_model::StoredRetype {
+            uid: uid.clone(),
+            column: column.into(),
+            from: int(),
+            to: wider.clone(),
+        };
+        let edit = of(Change::Table(TableChange::EditStoredTypes {
+            uid: uid(UidKind::Table, "t"),
+            name: tn("t"),
+            stored: String::new(),
+            columns: vec![stored(&x, "x"), stored(&y, "y")],
+        }));
+        let mut each = retype(&x, "x");
+        let other = retype(&y, "y");
+        for effect in other.rewrites {
+            if !each.rewrites.contains(&effect) {
+                each.rewrites.push(effect);
+            }
+        }
+        for requirement in other.requires {
+            if !each.requires.contains(&requirement) {
+                each.requires.push(requirement);
+            }
+        }
+        assert!(
+            each.requires.len() > 3,
+            "the default and the key are waited for: {each:?}"
+        );
+        for effect in &each.rewrites {
+            assert!(edit.rewrites.contains(effect), "{effect:?}");
+        }
+        for requirement in &each.requires {
+            assert!(edit.requires.contains(requirement), "{requirement:?}");
+        }
+        assert_eq!(edit.rewrites.len(), each.rewrites.len(), "{edit:?}");
+    }
+
     #[test]
     fn the_requires_table_states_the_effects_of_each_kind_it_names() {
         let w = world();

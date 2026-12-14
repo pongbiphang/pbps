@@ -3656,18 +3656,21 @@ planned as before. A table a foreign key holds from a rebuild, beside another
 table that needs one, is refused, and the refusal says the retype alone needs
 no rebuild.
 
-`apply` runs the plan's edits as one edit inside the plan's transaction: it
-turns SQLite's `writable_schema` switch on, updates the rows of `sqlite_schema`
-of every table edited where each text is still the one the plan read, turns the
-switch off, then makes and drops a view named `__pbps_schema_cookie`, which is
-what has every other connection read the schema again. Before committing it
-reads back each table's text and columns' types and runs `PRAGMA quick_check`
-on the table, which reads every row, so the time grows with the tables. A
-failure rolls all of it back, and the switch is turned off however the
-transaction ends. A database that already holds a table, view or index named
-`__pbps_schema_cookie`, a connection that does not let the switch be turned on,
-and a stored text other than the planned one are refused. A staged plan and
-`plan --sql` cannot carry the step.
+`apply` runs the edits that stand together in the plan as one edit inside the
+plan's transaction; a `depends_on` line that puts another change between two
+of them makes two such edits. A line that puts an edit after an index over a
+column that edit retypes is refused, naming the line. An edit turns SQLite's
+`writable_schema` switch on, updates the rows of `sqlite_schema` of every
+table edited where each text is still the one the plan read, turns the switch
+off, then makes and drops a view named `__pbps_schema_cookie`, which is what
+has every other connection read the schema again. Before committing it reads
+back each table's text and columns' types and runs `PRAGMA quick_check` on the
+table, which reads every row, so the time grows with the tables. A failure
+rolls all of it back, and the switch is turned off however the transaction
+ends. A database that already holds a table, view or index named
+`__pbps_schema_cookie`, a connection that does not let the switch be turned
+on, and a stored text other than the planned one are refused. A staged plan
+and `plan --sql` cannot carry the step.
 
 #### The connected rehearsal (SQLite)
 

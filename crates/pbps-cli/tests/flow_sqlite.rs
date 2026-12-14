@@ -1535,6 +1535,58 @@ fn a_retype_that_moves_no_value_edits_the_stored_text_and_rewrites_no_row() {
     assert!(names(&p.db, "SELECT \"table\" FROM pragma_foreign_key_check").is_empty());
 }
 
+/// A `depends_on` line that puts an edited column after a new index is followed
+/// by the plan and by its statements: the edit of the first table stays before
+/// the index, the other comes after it, and each is an edit of its own (#3485).
+#[test]
+fn an_edit_a_line_puts_after_an_index_is_planned_and_applied_after_it() {
+    let p = SqliteProject::new("edit-ordered-apart");
+    let x = |ty: &str| format!("  x: {{type: {ty}}}\n");
+    let k = "  k: {type: integer}\n";
+    let declared = |ty: &str, indexes: &str| {
+        let x = x(ty);
+        declare(&p, &[("a", &x, ""), ("b", &x, ""), ("c", k, indexes)], &[]);
+    };
+    declared("varchar(10)", "");
+    assert_eq!(code(&p.pbps(&["plan"])), 0);
+    let boot = p.pbps(&["bootstrap", "--db", p.db_str(), "--create"]);
+    assert_eq!(code(&boot), 0, "{}", stderr(&boot));
+
+    declared("text", "indexes:\n  c_k: {columns: [k]}\n");
+    let b = p.root.join("schema/main.b.yml");
+    let annotated = std::fs::read_to_string(&b).unwrap().replace(
+        "columns:\n",
+        "depends_on:\n  \"column::main.b.x\": [\"index::main.c.c_k\"]\ncolumns:\n",
+    );
+    std::fs::write(&b, annotated).unwrap();
+
+    let (plan, _) = planned(&p, "apart.plan.json", &[]);
+    let json: serde_json::Value = serde_json::from_slice(&std::fs::read(&plan).unwrap()).unwrap();
+    let steps: Vec<_> = json["changes"]["changes"]
+        .as_array()
+        .unwrap()
+        .iter()
+        .map(|c| (c["op"].as_str().unwrap(), c["name"].as_str().unwrap()))
+        .collect();
+    assert_eq!(
+        steps,
+        [
+            ("edit_stored_types", "main.a"),
+            ("add_index", "c_k"),
+            ("edit_stored_types", "main.b"),
+        ]
+    );
+    // Five statements an edit, and the index between them.
+    let explained = stdout(&p.pbps(&["explain", "--plan", plan.to_str().unwrap()]));
+    assert!(explained.contains("11 statement(s)"), "{explained}");
+
+    applies_and_settles(&p, &plan, "schema-text");
+    for table in ["a", "b"] {
+        let now = &stored(&p.db, table).0[0];
+        assert!(now.contains("text") && !now.contains("varchar"), "{now}");
+    }
+}
+
 /// An object named like a pragma's table-valued function answers in its place
 /// in a `FROM` (DEC-2994.1): the edit asks the statements, and is not refused
 /// for what the database holds.
