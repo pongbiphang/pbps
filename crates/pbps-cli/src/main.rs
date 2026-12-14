@@ -139,11 +139,19 @@ pub struct Unexpressible(Vec<pbps_diff::DiffError>);
 /// Structured, not wrapped through `or_unanswerable`: there is one error per
 /// change, and collapsing them into a single message would throw away the
 /// column name that is the whole remedy. Each becomes its own finding, carrying
-/// the id a future `policies:` block can re-weight.
-fn report_unexpressible(json: bool, errors: Vec<pbps_diff::DiffError>) -> Unexpressible {
+/// the id a future `policies:` block can re-weight. The findings `plan` had
+/// gathered before the refusal follow them, as `plan --db` keeps its own
+/// (#1703); the human form printed those as it went.
+fn report_unexpressible(
+    json: bool,
+    errors: Vec<pbps_diff::DiffError>,
+    beside: Vec<output::Finding>,
+) -> Unexpressible {
     let errors = Unexpressible(errors);
     if json {
-        output::unanswerable("plan", errors.findings());
+        let mut findings = errors.findings();
+        findings.extend(beside);
+        output::unanswerable("plan", findings);
     } else {
         errors.print_human();
     }
@@ -6083,7 +6091,7 @@ fn cmd_plan(
             dialect.as_ref(),
             &hints,
         )
-        .map_err(|errors| report_unexpressible(json, errors))?;
+        .map_err(|errors| report_unexpressible(json, errors, std::mem::take(&mut findings)))?;
 
         // A type change the engine refuses without a conversion: asked of a
         // person when there is one to ask, and named with the command to run
@@ -6251,7 +6259,7 @@ fn cmd_plan(
             &report::describe_planned,
         );
         if !refused_deletes.is_empty() {
-            return Err(report_unexpressible(json, refused_deletes).into());
+            return Err(report_unexpressible(json, refused_deletes, findings).into());
         }
 
         // Now that the plan is known to be one this project allows. The identity

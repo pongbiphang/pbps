@@ -9386,7 +9386,7 @@ fn an_offline_plan_refuses_a_delete_beside_a_change_to_what_references_it() {
         d.table(&format!(
             "table: dbo.t\ncolumns:\n  parent_code: {{type: {ty}}}\n\
              foreign_keys:\n  fk_t_parent:\n    columns: [parent_code]\n    \
-             references: dbo.parent(code)\n"
+             references: dbo.parent(code)\nfilegroup: fgx\n"
         ));
     };
     let both = "    \"1\": {}\n    \"2\": {}\n";
@@ -9406,6 +9406,16 @@ fn an_offline_plan_refuses_a_delete_beside_a_change_to_what_references_it() {
     ] {
         assert!(said.contains(words), "{words}: {said}");
     }
+    // The machine report keeps what the plan gathered before the refusal, the
+    // unchecked filegroup here, and no plan is written.
+    let out = d.dir.join("refused.plan.json");
+    let o = d.run(&["plan", "--format", "json", "--out", out.to_str().unwrap()]);
+    let json = stdout(&o);
+    assert_ne!(code(&o), 0, "{json}");
+    for id in ["change.unexpressible", "plan.filegroup-unchecked"] {
+        assert!(json.contains(id), "{id}: {json}");
+    }
+    assert!(!out.exists());
 
     // Negative: the delete alone is planned.
     child("int");
