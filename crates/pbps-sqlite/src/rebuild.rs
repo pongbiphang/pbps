@@ -401,6 +401,27 @@ impl Snapshot {
         over_row_cap(c, table, max_rows)
     }
 
+    /// For each table a foreign key of the database names, the first such key.
+    /// The keys of a table this reading holds are taken from it; only the other
+    /// tables of the file are asked.
+    fn keys_named(&self, c: &Connection) -> Result<HashMap<String, (String, String)>, DbError> {
+        let mut named = HashMap::new();
+        for child in &self.raw.tables {
+            for key in &child.facts.foreign {
+                named
+                    .entry(key.table.to_ascii_lowercase())
+                    .or_insert_with(|| (child.name.clone(), key.from.clone()));
+            }
+        }
+        let read = |child: &str| self.tables.contains_key(&child.to_ascii_lowercase());
+        for (child, key) in keys_held(c, read)? {
+            let table = key.text(foreign_key_list::TABLE)?.to_ascii_lowercase();
+            let from = key.text(foreign_key_list::FROM)?.to_owned();
+            named.entry(table).or_insert((child, from));
+        }
+        Ok(named)
+    }
+
     /// A foreign key of the database that names `table`, whatever the model
     /// holds of it: the reader leaves a `DEFERRABLE` one out, and the check of
     /// the declarations ([`foreign_key_refusals`]) cannot see it. Read from the
@@ -409,7 +430,7 @@ impl Snapshot {
         let named = match self.named.get() {
             Some(read) => read,
             None => {
-                let read = keys_named(c)?;
+                let read = self.keys_named(c)?;
                 self.named.get_or_init(|| read)
             }
         };
@@ -427,12 +448,16 @@ impl Snapshot {
 }
 
 /// Each foreign key a table of `main` holds, as the table that has it and the
-/// pragma's row. Every `table` of `sqlite_schema` is asked, whatever the reader
-/// makes of it: SQLite takes a table that stands under a virtual table's shadow
-/// name for that table's, by the name alone, and its keys stay (#2950). A table
-/// that cannot be asked is an error, never one with no key. The pragma loads no
-/// virtual table's module, so a module this library lacks stops nothing.
-fn keys_held(c: &Connection) -> Result<Vec<(String, Record)>, DbError> {
+/// pragma's row, but of the tables `known` says the caller has the keys of. Every
+/// other `table` of `sqlite_schema` is asked, whatever the reader makes of it:
+/// SQLite takes a table that stands under a virtual table's shadow name for that
+/// table's, by the name alone, and its keys stay (#2950). A table that cannot be
+/// asked is an error, never one with no key. The pragma loads no virtual table's
+/// module, so a module this library lacks stops nothing.
+fn keys_held(
+    c: &Connection,
+    known: impl Fn(&str) -> bool,
+) -> Result<Vec<(String, Record)>, DbError> {
     let tables = c.query(
         "SELECT name FROM main.sqlite_schema WHERE type = 'table' ORDER BY name",
         &[],
@@ -440,22 +465,14 @@ fn keys_held(c: &Connection) -> Result<Vec<(String, Record)>, DbError> {
     let mut held = Vec::new();
     for row in &tables {
         let child = row.text(0)?;
+        if known(child) {
+            continue;
+        }
         for key in pragma::foreign_keys(c, child)? {
             held.push((child.to_owned(), key));
         }
     }
     Ok(held)
-}
-
-/// For each table a foreign key of the database names, the first such key.
-fn keys_named(c: &Connection) -> Result<HashMap<String, (String, String)>, DbError> {
-    let mut named = HashMap::new();
-    for (child, key) in keys_held(c)? {
-        let table = key.text(foreign_key_list::TABLE)?.to_ascii_lowercase();
-        let from = key.text(foreign_key_list::FROM)?.to_owned();
-        named.entry(table).or_insert((child, from));
-    }
-    Ok(named)
 }
 
 /// Where each table's entries stand in a list of the catalog, by its folded name.
@@ -814,7 +831,7 @@ pub fn precheck(c: &Connection, check: &RebuildCheck) -> Result<(), DbError> {
     // A key that names no column of its parent binds to whatever the primary
     // key is: rewriting the parent with another moves it, without a word.
     if check.key_changes {
-        for (child, key) in keys_held(c)? {
+        for (child, key) in keys_held(c, |_| false)? {
             if ident::same(key.text(foreign_key_list::TABLE)?, table)
                 && key.optional_text(foreign_key_list::TO)?.is_none()
             {

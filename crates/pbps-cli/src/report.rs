@@ -2405,8 +2405,10 @@ fn describe_step(c: &Change, revalidate: pbps_model::Revalidate) -> String {
             );
             if let Some(column) = &rowid.taken {
                 line.push_str(&format!(
-                    "; {} becomes the rowid, so each row's rowid is replaced by its value",
-                    column.shown()
+                    "; {} becomes the rowid, so each row's rowid is replaced by its value, and \
+                     the rebuild {}",
+                    column.shown(),
+                    pbps_model::RowidColumns::REFUSED
                 ));
             }
             if let Some(column) = &rowid.given_up {

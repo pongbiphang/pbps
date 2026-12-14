@@ -1603,8 +1603,29 @@ fn a_key_held_by_a_table_the_reader_does_not_read_refuses_the_rebuild() {
     }
 }
 
-/// A catalog that cannot be read is an error, never `no key` and never
-/// `no such table`.
+/// The keys of a table the reading holds are answered from it and not asked of
+/// the file again: a key gone since the reading is still the reading's answer.
+/// Negative: a reading made afterwards has none.
+#[test]
+fn the_keys_of_a_table_already_read_are_not_asked_again() {
+    let mut db = database(
+        "PRAGMA foreign_keys = OFF; CREATE TABLE t(a integer PRIMARY KEY); \
+         CREATE TABLE child(p integer REFERENCES t(a))",
+    );
+    let c = db.connection();
+    let snapshot = Snapshot::read(c).expect("reads");
+    c.execute_batch("DROP TABLE child; CREATE TABLE child(p integer)")
+        .expect("remade with no key");
+    let asked = |snapshot: &Snapshot| {
+        snapshot
+            .refusal_to_plan(c, &name("t"), &StoredLayout::default(), 10)
+            .expect("reads")
+    };
+    let why = asked(&snapshot).expect("the reading holds the key");
+    assert!(why.contains("the table `child` has a foreign key"), "{why}");
+    assert_eq!(asked(&Snapshot::read(c).expect("reads")), None);
+}
+
 #[test]
 fn a_catalog_that_cannot_be_read_is_an_error_when_planning() {
     let mut db = Fresh::file();

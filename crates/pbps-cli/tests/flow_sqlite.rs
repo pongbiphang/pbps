@@ -1567,8 +1567,9 @@ fn a_rebuild_is_refused_for_a_key_to_the_table_and_over_the_row_cap() {
 }
 
 /// `change.narrowing-on-data` set to `error` stops each way a column becomes the
-/// rowid, a retype or not, and the rebuild's line says which. Negative: giving
-/// the rowid up is planned under the same rule.
+/// rowid, a retype or not, and the rebuild's line says which and what the copy
+/// refuses. Negative: giving the rowid up is planned under the same rule, and its
+/// line refuses nothing.
 #[test]
 fn the_narrowing_rule_stops_every_way_a_column_becomes_the_rowid() {
     let table = |ty: &str, key: &str| {
@@ -1647,6 +1648,17 @@ fn the_narrowing_rule_stops_every_way_a_column_becomes_the_rowid() {
         for line in &lines {
             assert!(said.contains(line), "{tag}: {said}");
         }
+        // On the rebuild's own line: a change of the key alone has no retype
+        // beside it to say so.
+        let rebuild = said
+            .lines()
+            .find(|line| line.contains("~ rebuild table main.t"))
+            .unwrap_or_else(|| panic!("{tag}: {said}"));
+        assert_eq!(
+            rebuild.contains("the rebuild refuses a NULL or a value that is no integer"),
+            stopped,
+            "{tag}: {said}"
+        );
         assert_eq!(
             said.contains("[narrowing, table-rebuild]"),
             stopped,

@@ -3503,12 +3503,14 @@ key in or out by the two schemas (`Dialect::table_rebuild_refusals`), then, from
 one `rebuild::Snapshot` of the catalog for all of them, what the table holds
 that a rebuild would lose, a trigger the plan does not drop, a foreign key to it
 that the model leaves out (a `DEFERRABLE` one, or one of a table the reader does
-not read), and the row cap. Keys are asked of every table `sqlite_schema` lists:
+not read), and the row cap. Keys come from every table `sqlite_schema` lists,
+those of a table the snapshot read from the snapshot:
 SQLite takes a table standing under a virtual table's shadow name for that
 table's, by the name alone, with defensive mode on too, and its keys stay
 (measured on 3.54.1). A plan so reads
 the catalog twice, for the facts and for these, whatever the number of tables.
-The precheck does not ask about keys: what runs a rebuild handles them.
+The precheck does not refuse a key for being there: what runs a rebuild handles
+them. Where the primary key changes it refuses one that names no column.
 
 A retype's risk is its types' (`Dialect::type_change_risk`), and its plan line says the
 copy converts by affinity, unchecked. What a column that becomes the rowid risks

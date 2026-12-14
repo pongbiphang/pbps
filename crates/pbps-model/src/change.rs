@@ -1434,6 +1434,10 @@ pub struct RowidColumns {
 }
 
 impl RowidColumns {
+    /// What the copy refuses of a column that becomes the rowid, in the words of
+    /// every line and finding that says one does.
+    pub const REFUSED: &'static str = "refuses a NULL or a value that is no integer";
+
     /// Where the rowid goes from `was` to `is`.
     pub fn between(was: Option<&ColumnName>, is: Option<&ColumnName>) -> Self {
         if was == is {
@@ -1447,13 +1451,17 @@ impl RowidColumns {
 
     /// What the rebuild's copy does to the stored values of `column` where it
     /// retypes it, in the words of the plan's lines and of the plan rules.
-    pub fn conversion(&self, column: &ColumnName) -> &'static str {
+    pub fn conversion(&self, column: &ColumnName) -> String {
         if self.taken.as_ref() == Some(column) {
-            "the table rebuild converts the column's value to an integer and replaces each row's \
-             rowid with it, and refuses a NULL or a value that is no integer"
+            format!(
+                "the table rebuild converts the column's value to an integer and replaces each \
+                 row's rowid with it, and {}",
+                Self::REFUSED
+            )
         } else {
             "the table rebuild converts each value by the column's new type affinity, and nothing \
              checks the result"
+                .to_owned()
         }
     }
 }
