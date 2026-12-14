@@ -1130,10 +1130,10 @@ pub fn bootstrap_guard(
         let schema = crate::emit::literal(reference.schema());
         let name = crate::emit::literal(reference.name());
         let message = crate::emit::literal(&format!(
-            "required type `{reference}` is missing, unusable or not an enum, domain{kinds}",
+            "required type `{reference}` is missing, not defined or not an enum, domain{kinds}",
             reference = reference.shown(),
         ));
-        sql.push_str(&format!("IF NOT EXISTS (SELECT FROM pg_catalog.pg_type t JOIN pg_catalog.pg_namespace n ON n.oid=t.typnamespace LEFT JOIN pg_catalog.pg_class c ON c.oid=t.typrelid WHERE n.nspname={schema} AND t.typname={name} AND t.typisdefined AND (t.typtype IN ('e','d') OR (t.typtype='c' AND c.relkind='c'){provided}) AND pg_catalog.has_schema_privilege(n.oid,'USAGE') AND pg_catalog.has_type_privilege(t.oid,'USAGE')) THEN RAISE EXCEPTION '%', {message}; END IF;\n"));
+        sql.push_str(&format!("IF NOT EXISTS (SELECT FROM pg_catalog.pg_type t JOIN pg_catalog.pg_namespace n ON n.oid=t.typnamespace LEFT JOIN pg_catalog.pg_class c ON c.oid=t.typrelid WHERE n.nspname={schema} AND t.typname={name} AND t.typisdefined AND (t.typtype IN ('e','d') OR (t.typtype='c' AND c.relkind='c'){provided})) THEN RAISE EXCEPTION '%', {message}; END IF;\n"));
     }
     for role in trusted {
         let name = crate::emit::literal(role.raw());
@@ -2206,11 +2206,10 @@ mod tests {
         let sql = bootstrap_guard(&schema, &BTreeSet::new()).unwrap().unwrap();
         assert!(sql.starts_with("DO $pbps1$"), "{sql}");
         assert_eq!(sql.matches("$pbps1$").count(), 2);
-        assert!(
-            sql.contains("t.typisdefined")
-                && sql.contains("has_type_privilege")
-                && sql.contains("c.relkind='c'")
-        );
+        assert!(sql.contains("t.typisdefined") && sql.contains("c.relkind='c'"));
+        // Whether the role may use the type is the engine's answer at the
+        // statement that names it (DEC-3502.3).
+        assert!(!sql.contains("_privilege"), "{sql}");
         assert_eq!(references(&[&schema], &ChangeSet::default()).len(), 1);
     }
 

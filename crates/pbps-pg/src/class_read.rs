@@ -105,7 +105,6 @@ const LOOKUP: &str = "
     SELECT oc.oid::pg_catalog.int8 AS oid,
            oc.opcdefault AS is_default,
            pg_catalog.format_type(oc.opcintype, NULL)::pg_catalog.text AS input_type,
-           pg_catalog.has_schema_privilege(n.oid, 'USAGE') AS schema_usage,
            (SELECT e.extname::pg_catalog.text
               FROM pg_catalog.pg_depend d
               JOIN pg_catalog.pg_extension e ON e.oid = d.refobjid
@@ -178,12 +177,6 @@ async fn read_one(conn: &mut Conn, wanted: &Wanted) -> Result<ClassRead, DbError
             ));
         }
     };
-    if !need::<bool>(row, "schema_usage")? {
-        return Ok(ClassRead::Unreadable(format!(
-            "the role has no USAGE on schema `{}`",
-            Escaped(&wanted.schema)
-        )));
-    }
     let extension = row.try_get::<&str>("extension")?.map(str::to_owned);
     let version = row.try_get::<&str>("version")?.map(str::to_owned);
     Ok(ClassRead::Present(Box::new(Class {

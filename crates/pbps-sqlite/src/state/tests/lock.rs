@@ -724,3 +724,138 @@ fn a_namesake_of_the_database_list_pragma_does_not_give_a_memory_database_a_file
     let taken = lock(c, "op [pid 1]").expect("row only");
     assert_eq!(taken.guard.proof(), &Proof::RowOnly(RowOnly::NoFile));
 }
+
+/// Makes `dir` unwritable, and says whether that took effect: a process that
+/// ignores permissions (a privileged one) cannot test it, and the test says so.
+#[cfg(unix)]
+fn protect(dir: &Path) -> bool {
+    use std::os::unix::fs::PermissionsExt;
+    std::fs::set_permissions(dir, std::fs::Permissions::from_mode(0o555)).expect("chmod");
+    let probe = dir.join("probe");
+    let created = std::fs::File::create(&probe).is_ok();
+    if created {
+        std::fs::remove_file(&probe).expect("removed");
+    }
+    !created
+}
+
+#[cfg(unix)]
+fn unprotect(dir: &Path) {
+    use std::os::unix::fs::PermissionsExt;
+    std::fs::set_permissions(dir, std::fs::Permissions::from_mode(0o755)).expect("chmod");
+}
+
+/// The lock is a run's first write, so a write-protected directory is met there
+/// and named there (DEC-3502.6): creating the ledger where there is none, and
+/// writing the lock's row where there is one.
+#[cfg(unix)]
+#[test]
+fn a_write_protected_directory_is_named_by_the_lock_and_nothing_is_written() {
+    for has_ledger in [false, true] {
+        let mut fresh = Fresh::file();
+        fresh
+            .connection()
+            .execute_batch("CREATE TABLE app(a); INSERT INTO app VALUES (1)")
+            .expect("data");
+        if has_ledger {
+            ensure_tables(fresh.connection()).expect("a ledger");
+        }
+        let dir = fresh.path().parent().expect("a directory").to_path_buf();
+        let before = std::fs::read(fresh.path()).expect("bytes");
+        if !protect(&dir) {
+            unprotect(&dir);
+            eprintln!("skipped: this process ignores directory permissions");
+            return;
+        }
+        let refused = lock(fresh.connection(), HOLDER);
+        let open_transaction = fresh.connection().in_transaction();
+        unprotect(&dir);
+        let Err(LedgerError::Db(error)) = &refused else {
+            panic!("expected the write-protected refusal: {refused:?}");
+        };
+        assert_eq!(error.server_error_code().as_deref(), Some("1544"));
+        let message = error.to_string();
+        assert!(message.contains("write-protected"), "{message}");
+        assert!(message.contains("(code 1544)"), "{message}");
+        assert!(message.contains("`/"), "the file's path: {message}");
+        assert!(!open_transaction, "nothing left open");
+        assert_eq!(std::fs::read(fresh.path()).expect("bytes"), before);
+        // Negative: the same file in a writable directory is locked.
+        let taken = lock(fresh.connection(), HOLDER).expect("writable");
+        assert!(release(fresh.connection(), taken.guard).expect("released"));
+    }
+}
+
+/// SQLite refuses to write a database whose file is no longer where it was
+/// opened, and says so with a code of its own (DEC-3502.6).
+#[cfg(unix)]
+#[test]
+fn a_database_moved_after_it_was_opened_is_named_by_the_lock() {
+    let mut fresh = Fresh::file();
+    ensure_tables(fresh.connection()).expect("a ledger");
+    let path = fresh.path().to_path_buf();
+    let moved = path.with_extension("moved");
+    std::fs::rename(&path, &moved).expect("moved away");
+    let refused = lock(fresh.connection(), HOLDER);
+    std::fs::rename(&moved, &path).expect("moved back");
+    let Err(LedgerError::Db(error)) = &refused else {
+        panic!("expected the moved-file refusal: {refused:?}");
+    };
+    assert_eq!(error.server_error_code().as_deref(), Some("1032"));
+    let message = error.to_string();
+    assert!(message.contains("moved or replaced"), "{message}");
+    assert!(message.contains("(code 1032)"), "{message}");
+    // Negative: where it was opened again, the same connection locks it.
+    let taken = lock(fresh.connection(), HOLDER).expect("back in place");
+    assert!(release(fresh.connection(), taken.guard).expect("released"));
+}
+
+/// An empty journal left beside the database makes the engine report an I/O
+/// error. Its code does not state a cause, so the engine's words are passed on,
+/// with the code and the file, and not called write protection.
+#[cfg(unix)]
+#[test]
+fn a_leftover_journal_in_a_write_protected_directory_stays_the_engines_io_error() {
+    let mut fresh = Fresh::file();
+    ensure_tables(fresh.connection()).expect("a ledger");
+    let dir = fresh.path().parent().expect("a directory").to_path_buf();
+    let mut journal = fresh.path().as_os_str().to_owned();
+    journal.push("-journal");
+    std::fs::write(&journal, b"").expect("a leftover journal");
+    if !protect(&dir) {
+        unprotect(&dir);
+        eprintln!("skipped: this process ignores directory permissions");
+        return;
+    }
+    let failed = lock(fresh.connection(), HOLDER);
+    unprotect(&dir);
+    let Err(LedgerError::Db(error)) = failed else {
+        panic!("expected the engine's error: {failed:?}");
+    };
+    assert!(!matches!(error, DbError::Refused(_)), "{error}");
+    let code: u32 = error
+        .server_error_code()
+        .expect("the engine's code")
+        .parse()
+        .expect("a number");
+    assert_eq!(code, 2570, "SQLITE_IOERR_DELETE");
+    let text = std::iter::successors(Some(&error as &dyn std::error::Error), |frame| {
+        frame.source()
+    })
+    .map(ToString::to_string)
+    .collect::<Vec<_>>()
+    .join(": ");
+    assert!(text.contains("code 2570"), "{text}");
+    assert!(
+        text.contains(
+            &fresh
+                .path()
+                .file_name()
+                .unwrap()
+                .to_string_lossy()
+                .into_owned()
+        ),
+        "{text}"
+    );
+    assert!(!text.contains("write-protected"), "{text}");
+}

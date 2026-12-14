@@ -2240,6 +2240,8 @@ grants back what the give-up took.
 Recorded in SPEC §9.3.2. Pinned by the `vouched_` live tests in
 `resolver::server::vouched` and the live tests in `resolver::standard`.
 
+Amended by DEC-3502.5 (#3502): whether the account may store a setting is not predicted; the trial transaction, rolled back before the first write, refuses it with the engine's sentence.
+
 <a id="dec-1673-1"></a>
 
 **DEC-1673.1. The baseline runs after the authorization reproduction and
@@ -8139,3 +8141,16 @@ one in a write-path extra, of a name a declaration leaves unqualified.
 
 Pinned by `every_collation_scratch_reaches_is_required_of_the_target`
 (pbps-pg) and on 16 and 18 by `support/resolved_collation3515.rs`.
+
+<a id="dec-3502-5"></a>
+
+**DEC-3502.5. Whether the scratch account may store a declared setting is the trial's to say (#3502).**
+
+Under DEC-3443.1. `unappliable` named, before the trial of the declared standard
+state, a setting the account was predicted unable to store on its database. The
+trial already applies the whole declared state in a transaction it rolls back,
+before the first write, and the engine refuses there (`permission denied to set
+parameter`). The prediction is removed. Still named ahead: a role or a setting
+that does not exist, which is not a right.
+
+Pinned by `resolver_refuses_a_setting_the_engine_denies_the_scratch_account_before_writing`.

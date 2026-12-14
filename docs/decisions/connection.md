@@ -2065,6 +2065,8 @@ support still runs before generated-column support, followed by the owner and
 revoke checks where the engine has them. SQLite validates its connection
 before asking for the rows.
 
+Amended by DEC-3502.1 (#3502): PostgreSQL's permission support no longer checks who owns a row-security table; it keeps the refusal of an untracked table, the recipients and the version.
+
 <a id="dec-2798-28"></a>
 
 **DEC-2798.28. Grant safety answers through

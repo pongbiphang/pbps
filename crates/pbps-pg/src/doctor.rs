@@ -6,7 +6,6 @@
 
 use pbps_db::{Conn, DbError, Param};
 
-use crate::ownership::{text, values_list};
 use crate::state::MAX_PARAMETERS;
 
 mod identity;
@@ -75,10 +74,34 @@ fn absent_schema_lookups(schemas: &[String]) -> impl Iterator<Item = (String, &[
 SELECT w.schema_name FROM wanted w
  WHERE NOT EXISTS (SELECT 1 FROM pg_catalog.pg_namespace n
                     WHERE n.nspname OPERATOR(pg_catalog.=) w.schema_name)",
-            values_list(names.len(), 1)
+            values_list(names.len())
         );
         (sql, names)
     })
+}
+
+/// `($1::text), ($2::text)`, one row per name.
+///
+/// The cast is not decoration: an untyped parameter inside a `VALUES` list has
+/// no type the planner can infer, and the server refuses the statement with
+/// `could not determine data type of parameter $1`.
+fn values_list(rows: usize) -> String {
+    (1..=rows)
+        .map(|row| format!("(${row}::text)"))
+        .collect::<Vec<_>>()
+        .join(", ")
+}
+
+fn text(row: &pbps_db::Row, column: &str) -> Result<String, DbError> {
+    Ok(row
+        .try_get::<&str>(column)?
+        .ok_or_else(|| {
+            DbError::BadRow(format!(
+                "the readiness query returned no `{column}`, which means the query and this code \
+                 have gone out of step"
+            ))
+        })?
+        .to_owned())
 }
 
 /// The role the connection runs as, for a report to show.
@@ -95,6 +118,19 @@ pub async fn account(conn: &mut Conn) -> Result<String, DbError> {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    /// Every parameter is numbered and cast, and no name is pasted into the
+    /// statement: a schema called `a'; DROP` is one this catalog can hold.
+    #[test]
+    fn a_schema_lookup_binds_every_name_in_order() {
+        assert_eq!(values_list(1), "($1::text)");
+        assert_eq!(values_list(2), "($1::text), ($2::text)");
+        let schemas = vec!["a'; DROP".to_owned()];
+        let (sql, names) = absent_schema_lookups(&schemas).next().expect("one lookup");
+        assert!(sql.contains("(VALUES ($1::text))"), "{sql}");
+        assert!(!sql.contains("DROP"), "{sql}");
+        assert_eq!(names, schemas);
+    }
 
     #[test]
     fn a_schema_lookup_past_the_parameter_limit_is_asked_in_several_statements() {

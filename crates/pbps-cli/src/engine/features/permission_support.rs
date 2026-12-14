@@ -22,10 +22,10 @@ pub(crate) const fn is_present<E: Features>() -> bool {
 pub(crate) trait Feature<E: crate::emission::Engine + PlanningDialect> {
     const PRESENT: bool;
 
-    /// Refuses a plan the server's version or the deployer's ownership cannot
-    /// carry (a permission the server lacks, a row-security table the deployer
-    /// does not own), before the first statement. Asked alone by bootstrap and
-    /// beside the generation support by a saved plan's connection.
+    /// Refuses a plan the server cannot carry (a permission its version lacks,
+    /// a policy recipient it does not have), before the first statement. Asked
+    /// alone by bootstrap and beside the generation support by a saved plan's
+    /// connection.
     ///
     /// Required: an engine that was never asked must not read as one that has
     /// nothing to refuse.
@@ -141,7 +141,7 @@ impl Feature<pbps_sqlite::dialect::Sqlite> for Sqlite {
     }
 }
 
-/// PostgreSQL reads row-security ownership, recipients and server version.
+/// PostgreSQL reads policy recipients and the server version.
 pub(crate) struct Postgres;
 
 impl Feature<pbps_pg::Postgres> for Postgres {
@@ -153,42 +153,14 @@ impl Feature<pbps_pg::Postgres> for Postgres {
         changes: &ChangeSet,
         ids: &IdsFile,
     ) -> anyhow::Result<ConnectedCheck> {
-        let tables = crate::row_security::standing_owners(changes, ids)?;
-        let ownership = pbps_pg::ownership::table_ownership(conn, &tables)
-            .await
-            .map_err(|error| {
-                anyhow::Error::new(error).context(format!(
-                    "cannot read effective ownership for row-security tables: {}",
-                    tables
-                        .iter()
-                        .map(|table| table.shown().to_string())
-                        .collect::<Vec<_>>()
-                        .join(", ")
-                ))
-            })?;
-        refuse_policy_owner_problems(ownership)?;
+        // Every policy step must name a tracked table, as on the other engines.
+        // Whether the deployer owns it is the engine's answer at `apply`
+        // (DEC-3502.1).
+        crate::row_security::standing_owners(changes, ids)?;
         refuse_missing_policy_roles(conn, changes).await?;
         let version = pbps_pg::roles::server_version_num(conn).await?;
         check_granted_permissions(version, changes)
     }
-}
-
-fn refuse_policy_owner_problems(ownership: Vec<(TableName, bool, bool)>) -> anyhow::Result<()> {
-    for (table, present, owned) in ownership {
-        if !present {
-            anyhow::bail!(
-                "{}: standing row-security table is absent; plan again",
-                table.shown()
-            );
-        }
-        if !owned {
-            anyhow::bail!(
-                "{}: the deployer must own the table to change row-security policies or flags",
-                table.shown()
-            );
-        }
-    }
-    Ok(())
 }
 
 /// Check the permissions this deployment will grant, not every permission in
@@ -453,46 +425,26 @@ mod tests {
         assert_eq!(error.to_string(), NO_SQLITE_QUERY);
     }
 
+    /// A policy step on an untracked table is refused before any read, and a
+    /// tracked one asks the server nothing about who owns the table.
     #[test]
-    fn postgres_refuses_an_untracked_or_unreadable_standing_policy_owner() {
+    fn postgres_refuses_an_untracked_policy_table_and_reads_no_owner() {
         let (_tmp, mut conn) = TempDb::create();
         let dialect = pbps_pg::Postgres::new();
         let changes = policy(PolicyRoles::Public);
         let mut ids = IdsFile::default();
         let untracked = now(check(&dialect, &mut conn, &changes, &ids))
-            .expect_err("the policy needs a tracked owner");
+            .expect_err("the policy needs a tracked table");
         assert_eq!(
             untracked.to_string(),
             "app.t: row-security operation has no tracked table owner"
         );
         ids.tables
             .insert(Uid::derived(UidKind::Table, "app.t", 0), table());
-        let unreadable = now(check(&dialect, &mut conn, &changes, &ids))
-            .expect_err("the standing owner must be read");
-        assert_eq!(
-            format!("{unreadable:#}"),
-            format!(
-                "cannot read effective ownership for row-security tables: app.t: \
-                 {NO_SQLITE_PARAMETERIZED_QUERY}"
-            )
-        );
-    }
-
-    #[test]
-    fn postgres_distinguishes_an_absent_policy_table_from_one_the_deployer_does_not_own() {
-        let absent = refuse_policy_owner_problems(vec![(table(), false, false)])
-            .expect_err("the standing table must exist");
-        assert_eq!(
-            absent.to_string(),
-            "app.t: standing row-security table is absent; plan again"
-        );
-        let unowned = refuse_policy_owner_problems(vec![(table(), true, false)])
-            .expect_err("the deployer must own the standing table");
-        assert_eq!(
-            unowned.to_string(),
-            "app.t: the deployer must own the table to change row-security policies or flags"
-        );
-        refuse_policy_owner_problems(vec![(table(), true, true)]).expect("the deployer owns it");
+        // The first read this connection cannot answer is the server version.
+        let next =
+            now(check(&dialect, &mut conn, &changes, &ids)).expect_err("the version is still read");
+        assert_eq!(next.to_string(), NO_SQLITE_QUERY);
     }
 
     #[test]

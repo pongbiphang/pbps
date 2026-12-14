@@ -380,9 +380,9 @@ pub(crate) fn retired_extensions(
 }
 
 /// What the target says dropping each retired package would reach, judged
-/// before any plan is written (DEC-2447.8): the connected role must be allowed
-/// to drop it, and the facts become the differ's input, which carries what the
-/// plan also removes and refuses the rest by name.
+/// before any plan is written (DEC-2447.8): it must be installed, and the facts
+/// become the differ's input, which carries what the plan also removes and
+/// refuses the rest by name.
 pub(crate) async fn extension_drop_facts(
     conn: &mut pbps_db::Conn,
     retired: &BTreeSet<pbps_model::ObjectLocalName>,

@@ -663,8 +663,8 @@ impl PlanSession for Sqlite {
     /// Exists in `pbps-sqlite` already plus "does not exist on this engine"
     /// for server editions and system-versioned tables: asks the planning
     /// answer of [`features::server_verdict`] (every check
-    /// [`ApplySession::preflight_limits`] makes but the file-writability
-    /// probe), surfaces floor notes through `edition.warnings`, refuses
+    /// [`ApplySession::preflight_limits`] makes), surfaces floor notes through
+    /// `edition.warnings`, refuses
     /// `strategy: online` on any change, and refuses any system-versioned table
     /// by name. Ordinary cascading foreign keys and `NOT NULL DEFAULT`
     /// additions pass.

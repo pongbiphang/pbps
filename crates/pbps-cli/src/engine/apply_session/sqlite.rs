@@ -91,9 +91,9 @@ impl ApplySession for Sqlite {
         .map(|_| ())
     }
     /// Exists in `pbps-sqlite` already: asks the apply answer of
-    /// [`features::server_verdict`], which adds the file-writability probe to
-    /// the connection, library, ledger, floor-note and `strategy: online`
-    /// checks [`PlanSession::server_limits`] makes.
+    /// [`features::server_verdict`]: the connection, library, ledger,
+    /// floor-note and `strategy: online` checks
+    /// [`PlanSession::server_limits`] makes too.
     async fn preflight_limits(
         &self,
         conn: &mut Conn,

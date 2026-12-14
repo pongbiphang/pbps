@@ -3919,15 +3919,14 @@ fn computed_function_drops_keep_their_place_when_the_renames_are_searched() {
     ok(&d.run(&["verify", "--db", own.connection()]));
 }
 
-/// #1717: `SELECT` on `sys.dm_sql_referencing_entities` is advice in
-/// `doctor`, because only an apply that renames reads it. Under a `DENY` on it
-/// in `master`, that apply refuses before its first statement, naming the
-/// function and where the deny lives, instead of the engine's re-raised
-/// Msg 229 (DEC-1717.1). The connected plan reads only the other function, so
-/// it plans; with the deny revoked, the same plan applies.
+/// Only an apply that renames reads `sys.dm_sql_referencing_entities`. Under a
+/// `DENY` on it in `master`, that apply fails before its first statement with
+/// the engine's refusal naming the function, and pbps asks no permission
+/// question of its own (DEC-3502.4). The connected plan reads only the other
+/// function, so it plans; with the deny revoked, the same plan applies.
 #[test]
 #[ignore = "needs a live SQL Server; set PBPS_TEST_DB (see scripts/live-tests.sh)"]
-fn a_rename_under_a_denied_referrer_function_is_refused_by_name() {
+fn a_rename_under_a_denied_referrer_function_fails_naming_it() {
     let server = std::env::var("PBPS_TEST_DB").expect("PBPS_TEST_DB is not set");
     let own = OwnDatabase::new(&server, "referrers1717");
     let login = format!("pbps_flow_referrers_{}", std::process::id());
@@ -3995,9 +3994,12 @@ fn a_rename_under_a_denied_referrer_function_is_refused_by_name() {
     };
     let o = apply();
     assert_ne!(code(&o), 0, "{}", stdout(&o));
-    for said in ["sys.dm_sql_referencing_entities", "a DENY there", "master"] {
-        assert!(stderr(&o).contains(said), "{said}: {}", stderr(&o));
-    }
+    assert!(
+        stderr(&o).contains("SELECT permission was denied")
+            && stderr(&o).contains("'dm_sql_referencing_entities'"),
+        "{}",
+        stderr(&o)
+    );
     assert_eq!(
         text_on_server(own.connection(), "SELECT COL_NAME(OBJECT_ID('dbo.t'), 2);"),
         "a",

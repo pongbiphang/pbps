@@ -8949,7 +8949,16 @@ fn the_preflight_runs_a_reviewed_conversion_at_apply_and_never_at_plan() {
         let planned = d.run(&["plan", "--db", db, "--out", path.to_str().unwrap()]);
         let text = format!("{}{}", stdout(&planned), stderr(&planned));
         assert_eq!(code(&planned), 0, "{text}");
-        assert!(text.contains("unchecked until source review"), "{text}");
+        // The review's own notice: apply does run these probes, below.
+        assert!(
+            text.contains(
+                "the probes are unchecked until source review, because an expression, conversion \
+                 or requirement calls a routine that only `pin_type_routines` admits; apply runs \
+                 them after the approval."
+            ),
+            "{text}"
+        );
+        assert!(!text.contains("no data probe ran"), "{text}");
         let plan: pbps_model::SavedPlan =
             serde_json::from_slice(&std::fs::read(&path).unwrap()).unwrap();
         assert_eq!(plan.type_routines.len(), 1);

@@ -393,10 +393,12 @@ fn shown(comment: Option<&str>) -> String {
     comment.map_or_else(|| "none".to_owned(), |comment| format!("{comment:?}"))
 }
 
-/// What the session cannot apply of a declared standard, named, before it
-/// writes anything: a grant to a role that does not exist, and a setting it
-/// may not store on its database. A setting already stored as declared
-/// needs no statement and is not asked about.
+/// What cannot be applied of a declared standard whoever applies it, named
+/// before the session writes anything: a grant to a role that does not exist,
+/// a setting the server does not know and a list it cannot read. A setting
+/// already stored as declared needs no statement and is not asked about.
+/// Whether the session may store a setting is the engine's answer in
+/// [`trial`] (DEC-3502.5).
 pub async fn unappliable(
     conn: &mut impl QueryConnection,
     standard: &Standard,
@@ -439,29 +441,15 @@ pub async fn unappliable(
         }
         let rows = conn
             .query(&format!(
-                "SELECT s.context::text AS context, \
-                        ((SELECT r.rolsuper FROM pg_catalog.pg_roles r \
-                           WHERE r.rolname = session_user) \
-                         OR s.context IN ('user', 'backend') \
-                         OR (s.context IN ('superuser', 'superuser-backend') \
-                             AND pg_catalog.has_parameter_privilege(session_user, s.name, 'SET')) \
-                        )::text AS may \
-                   FROM pg_catalog.pg_settings s WHERE pg_catalog.lower(s.name) = {}",
+                "SELECT 1 FROM pg_catalog.pg_settings s WHERE pg_catalog.lower(s.name) = {}",
                 literal(name)
             ))
             .await?;
-        match rows.first() {
-            // A custom placeholder, such as `app.mode`: anyone may set it.
-            None if name.contains('.') => {}
-            None => found.push(format!(
+        // A custom placeholder, such as `app.mode`, is no row and is taken.
+        if rows.is_empty() && !name.contains('.') {
+            found.push(format!(
                 "the declared setting {name}, which this server does not know"
-            )),
-            Some(row) if text(row, "may")? != "true" => found.push(format!(
-                "the declared setting {name}, which the scratch account may not set on its \
-                 database ({} context)",
-                text(row, "context")?
-            )),
-            Some(_) => {}
+            ));
         }
     }
     Ok(found)

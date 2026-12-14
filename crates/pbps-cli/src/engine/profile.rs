@@ -329,8 +329,8 @@ fn sqlite_lock_read_remedy() -> String {
 fn sqlite_capabilities_unknown_message(cause: &str) -> String {
     format!(
         "this SQLite library's version could not be read ({cause}), so doctor cannot report it; \
-         connection settings, library support and file writability are checked again before a \
-         plan is applied"
+         connection settings and library support are checked again before a plan is \
+         applied"
     )
 }
 

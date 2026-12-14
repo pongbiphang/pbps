@@ -486,7 +486,12 @@ impl Connection {
             .query_row("SELECT count(*) FROM sqlite_schema", [], |row| {
                 row.get::<_, i64>(0)
             })
-            .map_err(|e| driver_error(e).context(format!("reading the schema of {shown}")))?;
+            .map_err(|e| {
+                // The first read of a write-ahead database makes its shared
+                // memory beside it, so a protected directory is met here.
+                name_failure(driver_error(e), &format!("`{shown}`"))
+                    .context(format!("reading the schema of {shown}"))
+            })?;
         Ok(Self {
             inner: Some(inner),
             parked: None,
@@ -872,6 +877,17 @@ impl Connection {
         Err(DbError::BadRow(
             "`PRAGMA database_list` does not list `main`".into(),
         ))
+    }
+
+    /// [`name_failure`], naming the file this connection has `main` open from.
+    #[must_use]
+    pub fn name_failure(&self, error: DbError) -> DbError {
+        let place = match self.main_database_file() {
+            Ok(file) if !file.is_empty() => format!("`{}`", String::from_utf8_lossy(&file)),
+            // Not knowing the name is no reason to lose the error.
+            Ok(_) | Err(_) => "the database".to_owned(),
+        };
+        name_failure(error, &place)
     }
 
     /// Parks one value on this connection, to live exactly as long as it.
@@ -1325,6 +1341,43 @@ fn retry_busy<T>(
 /// A failure the library reported. The code is the extended result code as
 /// decimal text (5 busy, 26 not a database, 787 foreign key), which is what
 /// SQLite documents; a name would hide the number a person looks up.
+/// The extended codes whose cause SQLite's own source states: a new journal
+/// that could not be made because its directory is not writable
+/// (`SQLITE_READONLY_DIRECTORY`), and a database file that is no longer where
+/// it was opened (`SQLITE_READONLY_DBMOVED`, rollback journal modes only).
+const READONLY_DIRECTORY: &str = "1544";
+const DBMOVED: &str = "1032";
+
+/// SQLite's error about the database at `place`, with a cause named only where
+/// the extended code states it (SPEC §7.5, DEC-3502.6). Every code keeps the
+/// engine's error underneath, so its code stays readable without parsing a
+/// message, under a frame that says the code and the place: what `attempt to
+/// write a readonly database` or an I/O error came from is not known here for
+/// any other code. That frame goes directly over the engine's error, so that an
+/// explanation already given, a busy database's among them, stays first. An
+/// error with no code is this tool's own and is left alone.
+#[must_use]
+pub fn name_failure(error: DbError, place: &str) -> DbError {
+    if let DbError::Context { message, source } = error {
+        return name_failure(*source, place).context(message);
+    }
+    let Some(code) = error.server_error_code() else {
+        return error;
+    };
+    let frame = match code.as_str() {
+        READONLY_DIRECTORY => format!(
+            "SQLite can open {place} but cannot write it (code {code}): the directory that \
+             holds the file is write-protected, so the journal beside it cannot be made"
+        ),
+        DBMOVED => format!(
+            "SQLite cannot write {place} (code {code}): the database file was moved or replaced \
+             after it was opened; check the path and run again"
+        ),
+        _ => format!("SQLite reported code {code} on {place}"),
+    };
+    error.context(frame)
+}
+
 fn driver_error(error: rusqlite::Error) -> DbError {
     let code = if let rusqlite::Error::SqlInputError { error, .. } = &error {
         Some(error.extended_code.to_string())
@@ -1449,6 +1502,81 @@ mod tests {
             "{}",
             chain(&error)
         );
+    }
+
+    /// A write-ahead database makes its shared memory beside it before the
+    /// first read, so a protected directory is met at the open (DEC-3502.6).
+    #[cfg(unix)]
+    #[test]
+    fn a_write_ahead_database_in_a_write_protected_directory_is_named_at_the_open() {
+        use std::os::unix::fs::PermissionsExt;
+        let dir = dir();
+        let path = dir.path().join("wal.db");
+        {
+            let c = Connection::open(&path, OpenMode::CreateIfMissing).expect("create");
+            let rows = c.query("PRAGMA journal_mode = WAL", &[]).expect("wal");
+            assert_eq!(rows[0].text(0).expect("mode"), "wal");
+            c.execute_batch("CREATE TABLE app(a)").expect("a table");
+        }
+        let set = |mode| {
+            std::fs::set_permissions(dir.path(), std::fs::Permissions::from_mode(mode))
+                .expect("chmod");
+        };
+        set(0o555);
+        if std::fs::File::create(dir.path().join("probe")).is_ok() {
+            set(0o755);
+            eprintln!("skipped: this process ignores directory permissions");
+            return;
+        }
+        let opened = Connection::open(&path, OpenMode::ExistingOnly);
+        set(0o755);
+        let error = opened.expect_err("the shared memory cannot be made");
+        assert_eq!(error.server_error_code().as_deref(), Some("1544"));
+        let text = chain(&error);
+        assert!(text.contains("write-protected"), "{text}");
+        assert!(text.contains("(code 1544)"), "{text}");
+        assert!(text.contains("wal.db"), "{text}");
+        assert!(text.contains("reading the schema"), "{text}");
+        // Negative: writable again, the same file opens.
+        Connection::open(&path, OpenMode::ExistingOnly).expect("opens");
+    }
+
+    #[test]
+    fn only_a_code_that_states_its_cause_is_reworded() {
+        let driver = |code: Option<&str>| DbError::Driver {
+            code: code.map(str::to_owned),
+            message: "the engine's words".into(),
+            diagnostic: None,
+        };
+        for (code, cause) in [("1544", "write-protected"), ("1032", "moved or replaced")] {
+            let named = name_failure(driver(Some(code)), "`app.db`");
+            // The code is read from the error, not from the sentence.
+            assert_eq!(named.server_error_code().as_deref(), Some(code));
+            let message = chain(&named);
+            for part in [cause, "`app.db`", &format!("(code {code})")] {
+                assert!(message.contains(part), "{code}: {message}");
+            }
+            assert!(message.ends_with(": the engine's words"), "{message}");
+        }
+        // Negative: every other code, the other read-only ones included, keeps
+        // the engine's words and code, and gains only the code and the place.
+        for code in ["8", "264", "520", "10", "2570", "5", "26"] {
+            let kept = name_failure(driver(Some(code)), "`app.db`");
+            assert_eq!(kept.server_error_code().as_deref(), Some(code));
+            assert_eq!(
+                chain(&kept),
+                format!("SQLite reported code {code} on `app.db`: the engine's words")
+            );
+        }
+        // An explanation already given stays first.
+        let explained = name_failure(driver(Some("5")).context("busy"), "`app.db`");
+        assert_eq!(
+            chain(&explained),
+            "busy: SQLite reported code 5 on `app.db`: the engine's words"
+        );
+        // Negative: an error with no code is not SQLite's to annotate.
+        let own = name_failure(driver(None), "`app.db`");
+        assert_eq!(chain(&own), "the engine's words");
     }
 
     #[test]

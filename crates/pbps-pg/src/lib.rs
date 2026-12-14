@@ -85,7 +85,6 @@ pub mod introspect;
 pub mod modules;
 pub mod operator_pins;
 pub mod operator_read;
-pub mod ownership;
 pub mod partition_index;
 mod partition_runway;
 mod partition_series;

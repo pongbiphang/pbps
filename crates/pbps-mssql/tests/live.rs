@@ -8257,9 +8257,9 @@ async fn a_reference_into_another_database_is_not_a_local_edge() {
 
 /// #1704: the pull asks the referenced-entities function, and fails under a
 /// `DENY` in `master` on it rather than reading a schema without the edges.
-/// #1717: the same deny on the referencing-entities function is met only by a
-/// rename's impact read, which refuses by name and says where the deny lives
-/// (DEC-1717.1). `public` holds both grants there, so only a `DENY` takes one
+/// A rename's impact read asks the referencing-entities one too, and fails with
+/// the engine's refusal naming the function, never as a report with nothing in
+/// it (DEC-3502.4). `public` holds both grants there, so only a `DENY` takes one
 /// away. With the denies removed both reads work again.
 #[tokio::test]
 #[ignore = "needs a live SQL Server; set PBPS_TEST_DB (see scripts/live-tests.sh)"]
@@ -8342,11 +8342,12 @@ async fn a_denied_dependency_function_refuses_the_read_that_asks_it() {
         .expect_err("a column's impact read asks it")
         .to_string();
     assert!(
-        refused.contains("sys.dm_sql_referenced_entities"),
+        refused.contains("SELECT permission was denied")
+            && refused.contains("'dm_sql_referenced_entities'"),
         "{refused}"
     );
     assert!(
-        !refused.contains("sys.dm_sql_referencing_entities"),
+        !refused.contains("dm_sql_referencing_entities"),
         "{refused}"
     );
     db.conn
@@ -8357,7 +8358,7 @@ async fn a_denied_dependency_function_refuses_the_read_that_asks_it() {
         .expect("revoke the deny");
 
     // The referencing-entities function, met only by an apply that renames:
-    // that rename's impact read refuses by name (#1717).
+    // that rename's impact read fails naming it.
     drop(lp);
     let mut lp = connect_live(&as_login).await.expect("reconnect");
     rename_impact(&mut lp, &rename)
@@ -8373,12 +8374,13 @@ async fn a_denied_dependency_function_refuses_the_read_that_asks_it() {
     let mut lp = connect_live(&as_login).await.expect("reconnect");
     let refused = rename_impact(&mut lp, &rename)
         .await
-        .expect_err("the rename's impact read refuses under the deny")
+        .expect_err("the rename's impact read fails under the deny")
         .to_string();
-    for said in ["sys.dm_sql_referencing_entities", "a DENY there", "master"] {
-        assert!(refused.contains(said), "{said}: {refused}");
-    }
-    assert!(!refused.contains("229"), "{refused}");
+    assert!(
+        refused.contains("SELECT permission was denied")
+            && refused.contains("'dm_sql_referencing_entities'"),
+        "{refused}"
+    );
     db.conn
         .execute(&format!(
             "USE master; REVOKE SELECT ON sys.dm_sql_referencing_entities FROM [{login}];"

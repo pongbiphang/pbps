@@ -441,7 +441,7 @@ pub(crate) fn lock_within(
 ) -> Result<Taken, LedgerError> {
     // Counted here in characters: the column's `CHECK` cannot be the bound.
     fits("lock holder", Some(holder), LOCKED_BY_CHARS)?;
-    waiting(c, wait, || {
+    let taken = waiting(c, wait, || {
         ensure_tables_within(c, wait)?;
         let (file, sidecar, proof) = match attempt(c)? {
             Attempt::Held(file, key) => (Some(file), Some(key), Proof::File),
@@ -463,6 +463,15 @@ pub(crate) fn lock_within(
             }),
             Written::Lost => Err(locked(c, Some(&proof), sidecar.as_deref())),
         }
+    });
+    // The first writes of a run that changes a database: creating the ledger,
+    // writing the lock's row and committing it. SQLite's refusal is reported
+    // here with its code and the file (DEC-3502.6).
+    taken.map_err(|error| match error {
+        LedgerError::Db(error) => LedgerError::Db(c.name_failure(error)),
+        error @ (LedgerError::NotInitialized
+        | LedgerError::Locked(_)
+        | LedgerError::BadEntry { .. }) => error,
     })
 }
 

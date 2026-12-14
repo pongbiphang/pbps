@@ -619,59 +619,6 @@ fn a_drop_is_rehearsed_when_the_project_rehearses_and_pins_the_targets_manifest(
     });
 }
 
-/// A role that does not own the package is refused at planning, naming the owner
-/// and the engine's own code, and no plan is written (DEC-2447.8).
-#[test]
-#[ignore = "needs live PostgreSQL 16 and 18"]
-fn a_role_that_does_not_own_the_package_is_refused_before_a_plan_exists() {
-    servers(|admin, slug| {
-        let own = OwnDatabase::new(admin, &format!("drop2447-owner-{slug}"));
-        let connection = own.connection();
-        on_server(
-            connection,
-            "CREATE SCHEMA ext; CREATE EXTENSION zzz_base SCHEMA ext",
-        );
-        let d = adopted(connection, &format!("drop2447-owner-{slug}"), &["zzz_base"]);
-        retire(&d, "zzz_base", "retire it, as a stranger");
-        d.commit();
-        let role = format!("pbps_stranger_{}_{}", std::process::id(), slug.len());
-        on_server(
-            admin,
-            &format!(
-                "DROP ROLE IF EXISTS {role}; CREATE ROLE {role} LOGIN PASSWORD 'trigger-test' NOSUPERUSER"
-            ),
-        );
-        on_server(
-            connection,
-            &format!(
-                "GRANT USAGE ON SCHEMA public, ext TO {role}; GRANT SELECT ON ALL TABLES IN SCHEMA public TO {role}"
-            ),
-        );
-        // The suite's own helper drops whatever `user` and `password` the
-        // suite was configured with (the gate's and CI's passwords differ), and
-        // logs in with its fixed password, which the role above is given.
-        let stranger = super::as_role(connection, &role);
-        assert_ne!(stranger, connection);
-        let path = d.dir.join("plan.json");
-        let out = plan_to(&d, &stranger, &path);
-        assert_ne!(code(&out), 0, "{}", said(&out));
-        assert!(
-            said(&out).contains("`zzz_base` is owned by `postgres`")
-                && said(&out).contains("42501")
-                && said(&out).contains(&role),
-            "{}",
-            said(&out)
-        );
-        assert!(!path.exists());
-        assert_eq!(present(connection, "'zzz_base'"), "zzz_base");
-        // Negative: the owner plans the same drop.
-        let ok = plan_to(&d, connection, &path);
-        assert_eq!(code(&ok), 0, "{}", said(&ok));
-        on_server(connection, &format!("DROP OWNED BY {role}"));
-        on_server(admin, &format!("DROP ROLE {role}"));
-    });
-}
-
 /// A package drop beside a change that needs the resolver is refused by name
 /// before the resolver runs, with the two-plan remedy, and writes nothing; the
 /// same drop alone, with the same resolver selected, plans. Measured before the
