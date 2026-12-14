@@ -60,18 +60,13 @@ impl Dialect for Rebuilds {
 
     /// Writes every retype but one to `text` into the stored text, which these
     /// tests spell as the list of what was written into it.
-    fn retype_stored(
-        &self,
-        stored: &str,
-        column: &pbps_model::ColumnName,
-        from: &pbps_model::ColumnType,
-        to: &pbps_model::ColumnType,
-    ) -> Option<String> {
+    fn retype_stored(&self, stored: &str, retypes: &[pbps_model::StoredRetype]) -> Option<String> {
         WRITTEN.set(WRITTEN.get() + 1);
         // Joined, not formatted: this stands for a stored text, not a message.
-        (to.base != "text").then(|| {
-            let change = [&from.base, "->", &to.base].concat();
-            [stored, ";", column.raw(), " ", &change].concat()
+        retypes.iter().try_fold(stored.to_owned(), |text, retype| {
+            let change = [&retype.from.base, "->", &retype.to.base].concat();
+            (retype.to.base != "text")
+                .then(|| [&text, ";", retype.column.raw(), " ", &change].concat())
         })
     }
 
@@ -798,7 +793,10 @@ fn retypes_the_dialect_can_write_into_the_stored_text_are_one_edit_a_table() {
     // Beside them: an index on an edited table, and a table the plan creates.
     let mut declared = side(&[("t", WIDER), ("u", WIDER), ("v", HELD)]);
     unique_index(declared.0.tables.get_mut(&name("t")).unwrap());
+    WRITTEN.set(0);
     let planned = plan(&base, &declared, &stored(&["t", "u"]));
+    // Once a table, with both its columns.
+    assert_eq!(WRITTEN.get(), 2);
     assert_eq!(
         steps(&planned),
         [

@@ -186,14 +186,8 @@ impl Dialect for Sqlite {
         types::change_risk(from, to)
     }
 
-    fn retype_stored(
-        &self,
-        stored: &str,
-        column: &pbps_model::ColumnName,
-        from: &ColumnType,
-        to: &ColumnType,
-    ) -> Option<String> {
-        crate::retype::edited(stored, column.raw(), from, to)
+    fn retype_stored(&self, stored: &str, retypes: &[pbps_model::StoredRetype]) -> Option<String> {
+        crate::retype::edited(stored, retypes)
     }
 
     fn rowid_column<'t>(&self, table: &'t Table) -> Option<&'t pbps_model::ColumnName> {

@@ -136,11 +136,15 @@ fn a_statement_whose_check_does_not_hold_is_refused_and_leaves_nothing() {
         // The name the edit makes its table under is taken, in any case.
         (
             "CREATE TABLE __PBPS_schema_cookie (x)",
-            "holds `__pbps_schema_cookie`",
+            "view or index named `__pbps_schema_cookie`",
         ),
         (
             "CREATE VIEW __pbps_schema_cookie AS SELECT 1",
-            "holds `__pbps_schema_cookie`",
+            "view or index named `__pbps_schema_cookie`",
+        ),
+        (
+            "CREATE INDEX __pbps_schema_cookie ON log (a)",
+            "view or index named `__pbps_schema_cookie`",
         ),
         // The text is not the one planned against.
         (
@@ -219,4 +223,53 @@ fn a_plan_that_asks_beyond_the_admission_is_refused_where_it_is_written() {
     }
     let elsewhere = TableName::new("temp", "t");
     assert!(statements(&elsewhere, STORED, &[retype("b", "int", "bigint")]).is_err());
+}
+
+/// Only what shares a table's namespace takes the name the edit makes its table
+/// under: a trigger of that name stands beside it, and is left.
+#[test]
+fn a_trigger_named_like_the_edits_table_does_not_refuse_it() {
+    let mut db = Fresh::memory();
+    filled(&mut db);
+    let c = db.connection();
+    c.execute_batch("CREATE TRIGGER __pbps_schema_cookie AFTER DELETE ON t BEGIN SELECT 1; END")
+        .expect("trigger");
+    run(c, &edit()).expect("runs");
+    assert_eq!(read(c, TYPES), ["text", "bigint"]);
+    assert_eq!(
+        read(
+            c,
+            "SELECT type FROM sqlite_schema WHERE name = '__pbps_schema_cookie'"
+        ),
+        ["trigger"]
+    );
+}
+
+/// The quick check is of the edited table alone, whatever its name: unquoted, a
+/// name that starts with a digit would be read as a count of errors, and every
+/// table of the file checked.
+#[test]
+fn the_quick_check_names_the_table_whatever_its_name_is() {
+    for table in ["2024 t", "100", "ok", "a'b"] {
+        let quoted = format!("\"{table}\"");
+        let stored = format!("CREATE TABLE {quoted} (a varchar(10), b int CHECK (b > 0))");
+        let statements = statements(
+            &TableName::new("main", table),
+            &stored,
+            &[retype("a", "varchar(10)", "text")],
+        )
+        .expect("admitted");
+        for (broken, runs) in [("other", true), (quoted.as_str(), false)] {
+            let mut db = Fresh::memory();
+            let c = db.connection();
+            c.execute_batch(&format!(
+                "{stored}; CREATE TABLE other (b int CHECK (b > 0)); \
+                 PRAGMA ignore_check_constraints = ON; INSERT INTO {broken} (b) VALUES (-1); \
+                 PRAGMA ignore_check_constraints = OFF"
+            ))
+            .expect("filled");
+            let ran = run(c, &statements);
+            assert_eq!(ran.is_ok(), runs, "{table}, {broken}: {ran:?}");
+        }
+    }
 }

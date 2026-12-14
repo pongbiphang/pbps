@@ -1535,6 +1535,25 @@ fn a_retype_that_moves_no_value_edits_the_stored_text_and_rewrites_no_row() {
     assert!(names(&p.db, "SELECT \"table\" FROM pragma_foreign_key_check").is_empty());
 }
 
+/// An object named like a pragma's table-valued function answers in its place
+/// in a `FROM` (DEC-2994.1): the edit asks the statements, and is not refused
+/// for what the database holds.
+#[test]
+fn an_edit_is_not_shadowed_by_tables_named_like_pragma_functions() {
+    let p = parts_with_a_child("edit-shadowed");
+    exec_sqlite(
+        &p.db,
+        "CREATE TABLE pragma_table_xinfo (name, type); \
+         CREATE TABLE pragma_quick_check (quick_check); \
+         CREATE TABLE pragma_writable_schema (writable_schema)",
+    );
+    declare(&p, &parts("text"), &[]);
+    let (plan, _) = planned(&p, "edit.plan.json", &[]);
+    applies_and_settles(&p, &plan, "schema-text");
+    let now = &stored(&p.db, "parts").0[0];
+    assert!(!now.contains("varchar"), "{now}");
+}
+
 /// What fails after the write leaves the text and the counter as they were, and
 /// a text that moved since planning is not written over.
 #[test]

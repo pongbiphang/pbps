@@ -177,14 +177,13 @@ fn stored_edits(
     edited: &BTreeSet<&TableName>,
     changes: &[Change],
 ) -> Option<Vec<Change>> {
-    // Each table: its identity, the stored text, that text as retyped so far,
-    // and the retypes.
+    // Each table: its identity, the stored text, and its retypes.
     let mut tables = edited
         .iter()
         .map(|&name| {
             let (uid, _) = standing(base, identity, name)?;
             let text = hints.rebuilds.get(uid)?.text.as_deref()?;
-            Some((name, (uid, text, text.to_owned(), Vec::new())))
+            Some((name, (uid, text, Vec::new())))
         })
         .collect::<Option<BTreeMap<_, _>>>()?;
     for change in read(changes.iter()) {
@@ -198,32 +197,39 @@ fn stored_edits(
         else {
             continue;
         };
-        let Some((_, _, text, columns)) = tables.get_mut(&column.table) else {
-            continue;
-        };
-        *text = dialect.retype_stored(text, &column.name, from, to)?;
-        columns.push(StoredRetype {
-            uid: uid.clone(),
-            column: column.name.clone(),
-            from: from.clone(),
-            to: to.clone(),
-        });
+        if let Some((_, _, retypes)) = tables.get_mut(&column.table) {
+            retypes.push(stored_retype(uid, &column.name, from, to));
+        }
     }
     tables
         .into_iter()
-        .map(|(name, (uid, stored, _, mut columns))| {
+        .map(|(name, (uid, stored, mut columns))| {
             // By name: the order the retypes were found in follows identities.
             columns.sort_by(|a, b| a.column.cmp(&b.column));
-            (!columns.is_empty()).then(|| {
-                Change::Table(TableChange::EditStoredTypes {
-                    uid: uid.clone(),
-                    name: name.clone(),
-                    stored: stored.to_owned(),
-                    columns,
-                })
-            })
+            // Asked once a table, which reads its text once for all of them.
+            dialect.retype_stored(stored, &columns)?;
+            Some(Change::Table(TableChange::EditStoredTypes {
+                uid: uid.clone(),
+                name: name.clone(),
+                stored: stored.to_owned(),
+                columns,
+            }))
         })
         .collect()
+}
+
+fn stored_retype(
+    uid: &Uid,
+    column: &ColumnName,
+    from: &ColumnType,
+    to: &ColumnType,
+) -> StoredRetype {
+    StoredRetype {
+        uid: uid.clone(),
+        column: column.clone(),
+        from: from.clone(),
+        to: to.clone(),
+    }
 }
 
 /// Whether the retypes of `table` in `planned` would by themselves be an edit of
@@ -235,28 +241,27 @@ pub fn retypes_alone_need_no_rebuild(
     table: &TableName,
     stored: &str,
 ) -> bool {
-    let mut text = stored.to_owned();
-    let mut retyped = false;
+    let mut retypes = Vec::new();
     for p in planned {
         if p.change.table() != Some(table) || !dialect.needs_table_rebuild(&p.change) {
             continue;
         }
         let Change::Column(ColumnChange::AlterColumnType {
-            column, from, to, ..
+            uid,
+            column,
+            from,
+            to,
+            ..
         }) = &p.change
         else {
             return false;
         };
-        let Some(next) = keeps_the_type_alone(&p.change)
-            .then(|| dialect.retype_stored(&text, &column.name, from, to))
-            .flatten()
-        else {
+        if !keeps_the_type_alone(&p.change) {
             return false;
-        };
-        text = next;
-        retyped = true;
+        }
+        retypes.push(stored_retype(uid, &column.name, from, to));
     }
-    retyped
+    !retypes.is_empty() && dialect.retype_stored(stored, &retypes).is_some()
 }
 
 /// The tables `changes` hold a change of that the dialect has no statement for,

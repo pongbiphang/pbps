@@ -3615,10 +3615,11 @@ only the declared type words, which the engine has no statement for, so
 rewritten, but the catalog is written past the engine's `ALTER TABLE`.
 
 - **One admission, asked twice.** `pbps-sqlite`'s `retype::edited` decides what
-  text the retype makes, or that there is none. The differ asks it to choose the
-  edit and the emitter asks it again, so a saved plan cannot widen it. Only the
-  parser's span of the type changes, and the result is parsed again and compared
-  with the stored table but for that type.
+  text the retypes of one table make, or that there is none. The differ asks it
+  to choose the edit and the emitter asks it again, so a saved plan cannot widen
+  it. Each asks once a table: the text is parsed once, only the parser's spans of
+  the types change, and the result is parsed once more and compared with the
+  stored table but for those types.
 - **All or nothing for a plan.** A plan that holds a rebuild carries no edit (the
   maintainer's decision on #3485): the rebuild's ordering and admission stay as
   they are. Likewise a plan with a rename, or with a retype that cannot be
@@ -3637,4 +3638,6 @@ rewritten, but the catalog is written past the engine's `ALTER TABLE`.
   difference. After the edit, the text, the types as `pragma_table_xinfo`
   answers them, and `quick_check` of the table are read before the commit.
   `quick_check` is linear in the table; it is what catches a row the table's own
-  constraints refuse.
+  constraints refuse. Both pragmas are asked as statements (DEC-2994.1). The
+  table's name is quoted: a bare `quick_check(2024_orders)` reads the digits as
+  a count of errors and checks the whole database (measured).

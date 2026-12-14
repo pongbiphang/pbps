@@ -2,14 +2,17 @@
 //! no row rewritten (#3485): its statements, what is asked before them, and the
 //! switch they need turned off again.
 
+use std::collections::BTreeMap;
+
 use pbps_db::DbError;
 use pbps_db::sqlite::{Connection, Value};
 use pbps_dialect::{DialectError, SchemaEditCheck, SchemaEditStep, Statement};
 use pbps_model::{StoredRetype, TableName, escape::Escaped};
 
 use crate::emit::{local, qualified, statement};
+use crate::pragma::table_xinfo;
 use crate::validate::invalid;
-use crate::{retype, types};
+use crate::{pragma, retype, types};
 
 /// The table the edit creates and drops. SQLite keeps a counter of the schema's
 /// changes that every connection compares with the one it read the schema at,
@@ -34,20 +37,26 @@ pub(crate) fn statements(
             name.shown()
         )));
     }
-    // Derived here and not carried, and each step asked of the one admission:
-    // a saved plan cannot ask for an edit the differ would not have planned.
-    let mut edited = stored.to_owned();
-    for c in columns {
-        edited = retype::edited(&edited, c.column.raw(), &c.from, &c.to).ok_or_else(|| {
-            invalid(format!(
-                "`{}.{}` cannot be retyped from `{}` to `{}` by editing the stored text",
-                name.shown(),
-                c.column.shown(),
-                c.from.shown(),
-                c.to.shown()
-            ))
-        })?;
-    }
+    // Derived here and not carried, and asked of the one admission: a saved plan
+    // cannot ask for an edit the differ would not have planned.
+    let edited = retype::edited(stored, columns).ok_or_else(|| {
+        let asked: Vec<_> = columns
+            .iter()
+            .map(|c| {
+                format!(
+                    "`{}` from `{}` to `{}`",
+                    c.column.shown(),
+                    c.from.shown(),
+                    c.to.shown()
+                )
+            })
+            .collect();
+        invalid(format!(
+            "the stored text of `{}` cannot be edited to retype {}",
+            name.shown(),
+            asked.join(", ")
+        ))
+    })?;
     let types = columns
         .iter()
         .map(|c| Ok((c.column.clone(), types::normalize(&c.to)?)))
@@ -115,9 +124,11 @@ pub fn precheck(c: &Connection, check: &SchemaEditCheck) -> Result<(), DbError> 
                 &[Value::Text(SCHEMA_COOKIE.to_owned())],
             )?;
             if !held.is_empty() {
+                // A trigger of that name stands beside the table: SQLite keeps
+                // trigger names apart.
                 return refused(format!(
-                    "the database holds `{SCHEMA_COOKIE}`, the name of a table the edit creates \
-                     and drops; rename or drop it"
+                    "the database holds a table, view or index named `{SCHEMA_COOKIE}`, which \
+                     the edit creates and drops; rename or drop it"
                 ));
             }
         }
@@ -145,17 +156,19 @@ pub fn precheck(c: &Connection, check: &SchemaEditCheck) -> Result<(), DbError> 
             if stored_text(c, table)?.as_deref() != Some(edited.as_str()) {
                 return refused("the stored text was not written as planned".to_owned());
             }
-            let columns = c.query(
-                "SELECT name, type FROM pragma_table_xinfo(?1, 'main')",
-                &[Value::Text(table.name.clone())],
-            )?;
+            // The statements, not the table-valued functions, which an object of
+            // the database can shadow (DEC-2994.1). One reading for all columns.
+            let mut declared = BTreeMap::new();
+            for row in pragma::columns(c, &table.name)? {
+                declared.insert(
+                    row.text(table_xinfo::NAME)?.to_ascii_lowercase(),
+                    row.text(table_xinfo::TYPE)?.to_owned(),
+                );
+            }
             for (column, to) in types {
-                let mut read = None;
-                for row in &columns {
-                    if row.text(0)?.eq_ignore_ascii_case(column.raw()) {
-                        read = types::read_back(row.text(1)?).ok();
-                    }
-                }
+                let read = declared
+                    .get(&column.raw().to_ascii_lowercase())
+                    .and_then(|ty| types::read_back(ty).ok());
                 if read.as_ref() != Some(to) {
                     return refused(format!(
                         "`{}` is not read as `{}` after the edit",
@@ -165,10 +178,7 @@ pub fn precheck(c: &Connection, check: &SchemaEditCheck) -> Result<(), DbError> 
                 }
             }
             // Linear in the table, and the plan's risk says so.
-            let found = c.query(
-                &["PRAGMA main.quick_check(", &literal(&table.name), ")"].concat(),
-                &[],
-            )?;
+            let found = pragma::quick_check(c, &table.name)?;
             let said: Vec<&str> = found
                 .iter()
                 .map(|row| row.text(0))

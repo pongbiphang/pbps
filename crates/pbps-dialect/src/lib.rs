@@ -3876,17 +3876,16 @@ pub trait Dialect {
         false
     }
 
-    /// The stored definition `stored` of a table with `column` declared `to`
-    /// instead of `from`, where the engine can write that text in place of the
+    /// The stored definition `stored` of a table with each column of `retypes`
+    /// declared as asked, where the engine can write that text in place of the
     /// old one with no stored value moving (SQLite, #3485). The differ asks it
-    /// to plan a retype as that edit, and the emitter asks again for the text
-    /// it writes. `None`, the default, is every other retype.
+    /// to plan a table's retypes as that edit, and the emitter asks again for
+    /// the text it writes; each asks once a table. `None`, the default, is that
+    /// one of them cannot be written so.
     fn retype_stored(
         &self,
         _stored: &str,
-        _column: &pbps_model::ColumnName,
-        _from: &ColumnType,
-        _to: &ColumnType,
+        _retypes: &[pbps_model::StoredRetype],
     ) -> Option<String> {
         None
     }

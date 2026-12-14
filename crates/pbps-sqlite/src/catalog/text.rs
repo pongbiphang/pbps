@@ -719,6 +719,8 @@ fn starts_constraint(word: &str) -> bool {
 /// The tokenizer's result for the text of a table. `object` is the table's
 /// name as `sqlite_schema` has it, for the messages.
 pub(crate) fn table(object: &str, sql: &str) -> Result<TableText, Unread> {
+    #[cfg(test)]
+    TABLE_TEXTS.with(|count| count.set(count.get() + 1));
     let mut p = Parser::new(object, sql)?;
     p.expect_word("create")?;
     if p.at_word("temp") || p.at_word("temporary") {
@@ -832,6 +834,12 @@ fn conflict(p: &mut Parser<'_>, out: &mut TableText, key: usize) -> Result<(), U
     p.at += 1;
     mark_key(out, key, Marker::Conflict(action));
     Ok(())
+}
+
+#[cfg(test)]
+thread_local! {
+    /// How often this thread read a `CREATE TABLE`.
+    pub(crate) static TABLE_TEXTS: std::cell::Cell<usize> = const { std::cell::Cell::new(0) };
 }
 
 /// Widens a type's span to hold the bytes from `start` to `end`.

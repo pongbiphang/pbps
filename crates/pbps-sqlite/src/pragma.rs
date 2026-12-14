@@ -167,6 +167,14 @@ pub(crate) fn table(c: &Connection, name: &str) -> Result<Vec<Record>, DbError> 
     about(c, "table_list", name)
 }
 
+/// What `quick_check` answers for one table of `main`: `ok`, or a row for each
+/// thing wrong with it. The quoting of [`argument`] is what names a table: a
+/// bare name that starts with a digit is read as how many errors to report, and
+/// the whole database is checked (measured).
+pub(crate) fn quick_check(c: &Connection, table: &str) -> Result<Vec<Record>, DbError> {
+    about(c, "quick_check", table)
+}
+
 /// The columns of a table or view of `main`, hidden and generated ones
 /// included ([`table_xinfo`]).
 pub(crate) fn columns(c: &Connection, table: &str) -> Result<Vec<Record>, DbError> {

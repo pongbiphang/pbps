@@ -3664,9 +3664,10 @@ other connection read the schema again. Before committing it reads back the
 text and the columns' types and runs `PRAGMA quick_check` on the table, which
 reads every row, so the time grows with the table. A failure rolls all of it
 back, and the switch is turned off however the transaction ends. A database
-that already holds an object named `__pbps_schema_cookie`, a connection that
-does not let the switch be turned on, and a stored text other than the planned
-one are refused. A staged plan and `plan --sql` cannot carry the step.
+that already holds a table, view or index named `__pbps_schema_cookie`, a
+connection that does not let the switch be turned on, and a stored text other
+than the planned one are refused. A staged plan and `plan --sql` cannot carry
+the step.
 
 #### The connected rehearsal (SQLite)
 
