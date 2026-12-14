@@ -3839,30 +3839,45 @@ pub trait Dialect {
         false
     }
 
-    /// The position of the rebuild the change at `position` is a part of, when
-    /// the engine rebuilds tables and that change is one it performs, which
-    /// writes no statement of its own. `None`, the default, for every other
-    /// engine and every other change. A plan listing asks it to say so.
-    fn rebuild_head_of(
-        &self,
-        _changes: &[pbps_model::PlannedChange],
-        _position: usize,
-    ) -> Option<usize> {
+    /// The column of `table` that is its rowid, where the engine has such a
+    /// thing: the number each row is stored under. The differ asks it of both
+    /// sides of a table rebuild ([`pbps_model::RowidColumns`]). `None`, the
+    /// default.
+    fn rowid_column<'t>(&self, _table: &'t Table) -> Option<&'t pbps_model::ColumnName> {
         None
     }
 
-    /// Why a table that needs a rebuild cannot have one yet, judged from the two
-    /// schemas alone: `from` in `base` is `to` in `declared`. `None`, the
-    /// default, where nothing stops it. The differ refuses the plan with the
-    /// answer instead of planning what the engine could not carry out.
-    fn table_rebuild_refusal(
+    /// Whether a rebuild of its table performs `change`, as a part of it that
+    /// writes no statement of its own where it stands behind the rebuild. The
+    /// differ asks it to put every such change of a rebuilt table there. The
+    /// default, `false`, is every engine that rebuilds no table.
+    fn rebuild_performs(&self, _change: &Change) -> bool {
+        false
+    }
+
+    /// For each change of a plan, the position of the rebuild it is a part of,
+    /// when the engine rebuilds tables and that change is one it performs, which
+    /// writes no statement of its own. `None`, the default, for every change of
+    /// every other engine and for every other change. A plan listing asks it to
+    /// say so, and the differ to see that no part stands apart. Answered for the
+    /// whole plan at once, so that asking costs one pass over it.
+    fn rebuild_heads(&self, changes: &[pbps_model::PlannedChange]) -> Vec<Option<usize>> {
+        vec![None; changes.len()]
+    }
+
+    /// Why each table that needs a rebuild cannot have one yet, judged from the
+    /// two schemas alone: each of `asked` is a table of both. `None`, the
+    /// default, where nothing stops it. One answer for each table, asked
+    /// together so that each schema is read once.
+    /// The plan is refused with the answer instead of planning what the engine
+    /// could not carry out.
+    fn table_rebuild_refusals(
         &self,
         _base: &pbps_model::Schema,
-        _from: &TableName,
         _declared: &pbps_model::Schema,
-        _to: &TableName,
-    ) -> Option<String> {
-        None
+        asked: &[&TableName],
+    ) -> Vec<Option<String>> {
+        vec![None; asked.len()]
     }
 
     /// Whether this engine has installable extension packages that a
@@ -4283,6 +4298,18 @@ pub trait Dialect {
     ) -> Result<usize, DialectError> {
         let planned = &changes[position];
         self.statement_count(&planned.change, planned.strategy, mode)
+    }
+
+    /// [`Self::statement_count_in`] for every position of one plan. A loop over
+    /// a plan keeps this function, so that an engine reads what the plan as a
+    /// whole says once, as [`PlanDialect::prepare_emission`] lets it for the
+    /// statements.
+    fn prepare_statement_count<'a>(
+        &'a self,
+        changes: &'a [pbps_model::PlannedChange],
+        mode: pbps_model::PlanMode,
+    ) -> Box<dyn Fn(usize) -> Result<usize, DialectError> + 'a> {
+        Box::new(move |position| self.statement_count_in(changes, position, mode))
     }
 
     /// Planning-time metadata only. Concrete engines answer through a private
@@ -6976,7 +7003,7 @@ mod tests {
             bare_name_rank, rebound_modules, schema_bound_teardown, stale_names,
             ungates_a_restated_trigger, manages_roles, changes_numbering,
             refuses_dropping_last_column, rebuilds_modules, alters_modules_in_place,
-            rebuilds_tables, needs_table_rebuild, rebuild_head_of, table_rebuild_refusal,
+            rebuilds_tables, needs_table_rebuild, rebuild_performs, rebuild_heads, table_rebuild_refusals,
             has_extensions, manages_row_security, puts_checks_back_unvalidated,
             has_cross_database_dependencies, names_relations_in_literals, filter_binds_expression,
             compares_names_exactly, engine_effects, expression_reads, symbolic_effects,
@@ -8334,8 +8361,8 @@ impl Dialect for DescribingDialect {
         declares_a_constraint, clones_to_partitions, implicit_relation_fallbacks, bare_name_rank,
         rebound_modules, schema_bound_teardown, stale_names, ungates_a_restated_trigger,
         manages_roles, changes_numbering, refuses_dropping_last_column, rebuilds_modules,
-        alters_modules_in_place, rebuilds_tables, needs_table_rebuild, rebuild_head_of,
-        table_rebuild_refusal, has_extensions, manages_row_security, puts_checks_back_unvalidated,
+        alters_modules_in_place, rebuilds_tables, needs_table_rebuild, rebuild_performs, rebuild_heads,
+        table_rebuild_refusals, has_extensions, manages_row_security, puts_checks_back_unvalidated,
         has_cross_database_dependencies, names_relations_in_literals, filter_binds_expression,
         compares_names_exactly, engine_effects, expression_reads, symbolic_effects, symbolic_facts,
         creates_public_executable_routines, validate_role, validate_partition, intermediate_types,

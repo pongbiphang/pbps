@@ -1,5 +1,6 @@
-//! The table rebuild's statements, on plans written by hand: nothing plans one
-//! yet (item 8 of #2950).
+//! The table rebuild's statements, on plans written by hand, which reach forms
+//! the differ does not plan yet (item 8 of #2950). `rebuild_plan` covers the
+//! planned ones.
 
 use pbps_dialect::lower::lower_all;
 use pbps_dialect::{Dialect as _, NewKey, PlanDialect as _, RebuildSequence};
@@ -61,6 +62,10 @@ fn rebuild_of(
     statistics: bool,
 ) -> PlannedChange {
     PlannedChange::new(Change::Table(TableChange::RebuildTable {
+        rowid: pbps_model::RowidColumns::between(
+            table_rebuild::alias(before),
+            table_rebuild::alias(after),
+        ),
         uid: uid(UidKind::Table, table),
         name: tn(table),
         before: Box::new(before.clone()),
@@ -623,6 +628,119 @@ fn counted(changes: &[PlannedChange], mode: PlanMode) -> Result<usize, DialectEr
         d.statement_count_in(changes, position, mode)
             .map(|next| count + next)
     })
+}
+
+/// A plan of many parts and several rebuilds is read a fixed number of times:
+/// the refusal asked before any catalog read walks back for no part, and an
+/// emission checks the rebuilds whole once. Negative: the parts without their
+/// rebuild are still refused.
+#[test]
+fn a_plan_of_rebuilds_is_not_read_again_for_each_part_or_table() {
+    use table_rebuild::{HEAD_WALKS, WHOLE_PLAN_CHECKS};
+    let changes = [block("t"), block("u")].concat();
+    let set = pbps_model::ChangeSet {
+        changes: changes.clone(),
+    };
+
+    let walks = HEAD_WALKS.with(std::cell::Cell::get);
+    crate::catalog::inventory::refusals_from_the_plan(&set).expect("the rebuild writes each");
+    assert_eq!(HEAD_WALKS.with(std::cell::Cell::get), walks);
+
+    let checks = WHOLE_PLAN_CHECKS.with(std::cell::Cell::get);
+    counted(&changes, PlanMode::Transactional).expect("counted");
+    assert_eq!(WHOLE_PLAN_CHECKS.with(std::cell::Cell::get), checks + 1);
+
+    let headless = pbps_model::ChangeSet {
+        changes: changes[1..4].to_vec(),
+    };
+    crate::catalog::inventory::refusals_from_the_plan(&headless).expect_err("no rebuild");
+}
+
+/// A plan's own lowering and its count take which changes a rebuild performs
+/// from one pass: neither walks back for any, and both give what asking one
+/// position at a time does. Negative: a plan with no rebuild builds no list of
+/// parts, and counts the same.
+#[test]
+fn a_plan_of_rebuilds_is_lowered_and_counted_without_walking_back_for_a_part() {
+    use table_rebuild::HEAD_WALKS;
+    let mut changes = [block("t"), block("u")].concat();
+    // Admission holds each retype to the risk its two types make.
+    for part in &mut changes {
+        if matches!(part.change, Change::Column(_)) {
+            part.risks.insert(pbps_model::RiskClass::Narrowing);
+        }
+    }
+    let one_by_one = emitted(&changes).expect("emits");
+    let mut ids = IdsFile::default();
+    ids.tables.insert(uid(UidKind::Table, "t"), tn("t"));
+    ids.tables.insert(uid(UidKind::Table, "u"), tn("u"));
+    let wire = SavedPlan::new(
+        PlanOrigin::Database,
+        "sqlite",
+        "2026-12-04T00:00:00Z",
+        PlanBaseline {
+            description: "fixture".into(),
+            checksum: "baseline".into(),
+            database_collation: None,
+            time_zone: None,
+        },
+        ChangeSet {
+            changes: changes.clone(),
+        },
+        ids,
+    );
+    let d = Sqlite::default();
+    let checksum = wire.wire_fingerprint();
+    let plan = pbps_diff::order::admit(
+        wire,
+        &d,
+        std::path::Path::new("rebuilds.plan.json"),
+        &checksum,
+    )
+    .expect("a hand-written plan of rebuilds is admitted");
+
+    let walks = HEAD_WALKS.with(std::cell::Cell::get);
+    let lowered = lower_all(&plan as &dyn PlanView<Sqlite>, &d).expect("emits");
+    let count = d.prepare_statement_count(&changes, PlanMode::Transactional);
+    let counted: usize = (0..changes.len())
+        .map(|at| count(at).expect("counted"))
+        .sum();
+    assert_eq!(HEAD_WALKS.with(std::cell::Cell::get), walks);
+    assert_eq!(lowered.statements(), one_by_one);
+    assert_eq!(counted, one_by_one.len());
+
+    assert_eq!(table_rebuild::part_heads(&changes).len(), changes.len());
+    let plain = [drop_column("b"), drop_column("c")];
+    assert_eq!(table_rebuild::part_heads(&plain).capacity(), 0);
+    let count = d.prepare_statement_count(&plain, PlanMode::Transactional);
+    let counted: usize = (0..plain.len()).map(|at| count(at).expect("counted")).sum();
+    assert_eq!(counted, emitted(&plain).expect("emits").len());
+    assert_eq!(counted, 2);
+}
+
+/// A rebuild of `table` that retypes each of its three columns.
+fn block(table: &str) -> Vec<PlannedChange> {
+    let mut before = table_of_three();
+    let after = before.clone();
+    before.columns.values_mut().for_each(|c| c.ty = ty("text"));
+    let layout = StoredLayout::by_name(&before);
+    let mut parts = vec![rebuild_of(table, &before, &after, layout, false)];
+    for column in ["a", "b", "c"] {
+        let mut part = retype(column, "text", "integer");
+        if let Change::Column(ColumnChange::AlterColumnType { column, .. }) = &mut part.change {
+            column.table = tn(table);
+        }
+        parts.push(part);
+    }
+    parts
+}
+
+fn table_of_three() -> Table {
+    table(&[
+        ("a", col("integer")),
+        ("b", col("integer")),
+        ("c", col("integer")),
+    ])
 }
 
 #[test]
@@ -1427,6 +1545,19 @@ fn a_change_needs_a_rebuild_when_no_statement_does_it_and_a_rebuild_performs_it(
     }
 }
 
+/// The refusal prints the declared default escaped, so that a line break or a
+/// control character of a declaration cannot shape the message.
+#[test]
+fn the_default_of_a_refused_added_column_is_printed_on_one_line() {
+    let column = Column {
+        value_source: ValueSource::Default("(1 +\n\u{1b}[2J 2)".into()),
+        ..col("integer")
+    };
+    let why = crate::emit::need::reason(&add_column("b", column).change).expect("named");
+    assert!(why.contains(r"(1 +\n\u{1b}[2J 2)"), "{why}");
+    assert!(!why.contains(['\n', '\u{1b}']), "{why:?}");
+}
+
 #[test]
 fn a_change_with_a_statement_of_its_own_needs_no_rebuild() {
     let d = Sqlite::default();
@@ -1473,11 +1604,16 @@ fn the_dialect_names_the_head_of_each_part_and_of_nothing_else() {
         add_check("t", "k", "a > 0"),
         add_check("u", "k", "a > 0"),
     ];
-    assert_eq!(d.rebuild_head_of(&plan, 0), None, "a head is no part");
-    assert_eq!(d.rebuild_head_of(&plan, 1), Some(0));
-    assert_eq!(d.rebuild_head_of(&plan, 2), Some(0));
-    assert_eq!(d.rebuild_head_of(&plan, 3), None, "another table's change");
-    assert_eq!(d.rebuild_head_of(&plan[1..], 0), None, "no head before it");
+    assert_eq!(
+        d.rebuild_heads(&plan),
+        [None, Some(0), Some(0), None],
+        "a head is no part, and another table's change none"
+    );
+    assert_eq!(
+        d.rebuild_heads(&plan[1..]),
+        [None; 3],
+        "no head before them"
+    );
 }
 
 /// The bundled library refuses to drop a column that holds a rowid's name
@@ -1673,4 +1809,35 @@ fn the_tables_created_are_collected_once_and_answer_as_the_scan_does() {
             crate::emit::need::written_inside_create(&plan, &planned.change)
         );
     }
+}
+
+/// The plan's statement of which column is the rowid is what gates the risk of
+/// moving it, so a head whose statement its two tables do not make is refused.
+#[test]
+fn a_rebuild_that_misstates_the_rowid_is_not_written() {
+    let before = table(&[("a", col("integer"))]);
+    let mut after = before.clone();
+    after.primary_key = Some(PrimaryKey {
+        name: None,
+        columns: vec!["a".into()],
+        storage_parameters: Default::default(),
+        filegroup: None,
+    });
+    let set = PlannedChange::new(Change::Constraint(ConstraintChange::SetPrimaryKey {
+        table: tn("t"),
+        from: None,
+        to: after.primary_key.clone(),
+        nonclustered: false,
+    }));
+    let mut plan = vec![rebuild(&before, &after), set];
+    emitted(&plan).expect("as the tables make it");
+    let Change::Table(TableChange::RebuildTable { rowid, .. }) = &mut plan[0].change else {
+        panic!("a rebuild");
+    };
+    *rowid = Default::default();
+    let said = refused(&plan);
+    assert!(
+        said.contains("does not say which column is the rowid"),
+        "{said}"
+    );
 }

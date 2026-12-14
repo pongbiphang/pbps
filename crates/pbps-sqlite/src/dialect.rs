@@ -186,26 +186,29 @@ impl Dialect for Sqlite {
         types::change_risk(from, to)
     }
 
+    fn rowid_column<'t>(&self, table: &'t Table) -> Option<&'t pbps_model::ColumnName> {
+        crate::emit::table_rebuild::alias(table)
+    }
+
     fn needs_table_rebuild(&self, change: &pbps_model::Change) -> bool {
         crate::emit::need::reason(change).is_some()
     }
 
-    fn rebuild_head_of(
-        &self,
-        changes: &[pbps_model::PlannedChange],
-        position: usize,
-    ) -> Option<usize> {
-        crate::emit::table_rebuild::head_of(changes, position)
+    fn rebuild_performs(&self, change: &pbps_model::Change) -> bool {
+        crate::emit::table_rebuild::performs(change)
     }
 
-    fn table_rebuild_refusal(
+    fn rebuild_heads(&self, changes: &[pbps_model::PlannedChange]) -> Vec<Option<usize>> {
+        crate::emit::table_rebuild::heads(changes)
+    }
+
+    fn table_rebuild_refusals(
         &self,
         base: &pbps_model::Schema,
-        from: &TableName,
         declared: &pbps_model::Schema,
-        to: &TableName,
-    ) -> Option<String> {
-        crate::rebuild::foreign_key_refusal(base, from, declared, to)
+        asked: &[&TableName],
+    ) -> Vec<Option<String>> {
+        crate::rebuild::foreign_key_refusals(base, declared, asked)
     }
 
     fn validate_table(&self, name: &TableName, table: &Table) -> Vec<DialectError> {
@@ -355,6 +358,15 @@ impl Dialect for Sqlite {
         self.emitted_at(changes, position, mode)
             .map(|statements| statements.len())
     }
+
+    fn prepare_statement_count<'a>(
+        &'a self,
+        changes: &'a [pbps_model::PlannedChange],
+        mode: pbps_model::PlanMode,
+    ) -> Box<dyn Fn(usize) -> Result<usize, DialectError> + 'a> {
+        let emit = self.emissions(changes, mode);
+        Box::new(move |position| emit(position).map(|statements| statements.len()))
+    }
 }
 
 /// The emitter, behind the differ's sealed plan: a plan reaches `emit` only as a
@@ -376,16 +388,53 @@ impl PlanDialect for Sqlite {
         let changes = &pbps_dialect::PlanPayload::changes(plan).changes;
         self.emitted_at(changes, position, pbps_model::PlanMode::Staged)
     }
+
+    fn prepare_emission<'a>(
+        &'a self,
+        plan: &'a Self::Plan,
+        mode: pbps_model::PlanMode,
+    ) -> pbps_dialect::lower::Emission<'a> {
+        let changes = &pbps_dialect::PlanPayload::changes(plan).changes;
+        Box::new(self.emissions(changes, mode))
+    }
 }
 
 impl Sqlite {
     /// What the change at `position` of a plan emits in `mode`, refusals
     /// included. The lowering and the count a review shows both come from here,
-    /// so a count is given only for statements that could be emitted.
+    /// so a count is given only for statements that could be emitted. For one
+    /// position; a loop over a plan keeps [`Self::emissions`].
     pub(crate) fn emitted_at(
         &self,
         changes: &[pbps_model::PlannedChange],
         position: usize,
+        mode: pbps_model::PlanMode,
+    ) -> Result<Vec<Statement>, DialectError> {
+        let part = emit::table_rebuild::head_of(changes, position).is_some();
+        self.emitted(changes, position, part, mode)
+    }
+
+    /// [`Self::emitted_at`] for every position of a plan. Which changes a
+    /// rebuild performs is read from one pass: walked back for at each, a table
+    /// with many parts is read once per part.
+    fn emissions<'a>(
+        &'a self,
+        changes: &'a [pbps_model::PlannedChange],
+        mode: pbps_model::PlanMode,
+    ) -> impl Fn(usize) -> Result<Vec<Statement>, DialectError> + 'a {
+        let heads = emit::table_rebuild::part_heads(changes);
+        move |position| {
+            let part = heads.get(position).copied().flatten().is_some();
+            self.emitted(changes, position, part, mode)
+        }
+    }
+
+    /// [`Self::emitted_at`], told whether a rebuild performs the change.
+    fn emitted(
+        &self,
+        changes: &[pbps_model::PlannedChange],
+        position: usize,
+        part: bool,
         mode: pbps_model::PlanMode,
     ) -> Result<Vec<Statement>, DialectError> {
         let planned = &changes[position];
@@ -401,7 +450,7 @@ impl Sqlite {
         // A rebuild and its parts are one set of statements, which the rebuild
         // writes (DEC-2950.24). So a part writes none, and its row requirement
         // is checked before the rebuild's first.
-        if emit::table_rebuild::head_of(changes, position).is_some() {
+        if part {
             return Ok(Vec::new());
         }
         let guard = if rebuild {
@@ -526,11 +575,11 @@ mod tests {
             .map(|_| ()),
         ] {
             match result {
-                Err(DialectError::NotBuilt {
+                Err(DialectError::Invalid {
                     dialect: "sqlite",
-                    part,
-                }) => assert!(part.contains("table rebuild"), "{part}"),
-                other => panic!("expected NotBuilt, got {other:?}"),
+                    message,
+                }) => assert!(message.contains("table rebuild"), "{message}"),
+                other => panic!("expected the rebuild's refusal, got {other:?}"),
             }
         }
     }

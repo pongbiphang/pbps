@@ -329,14 +329,24 @@ macro_rules! answers_of {
             $crate::Dialect::needs_table_rebuild(&$b, change)
         }
     };
-    (@one $b:expr, rebuild_head_of) => {
-        fn rebuild_head_of(&self, changes: &[$crate::__t::model::PlannedChange], position: usize) -> ::core::option::Option<usize> {
-            $crate::Dialect::rebuild_head_of(&$b, changes, position)
+    (@one $b:expr, rowid_column) => {
+        fn rowid_column<'t>(&self, table: &'t $crate::__t::Table) -> ::std::option::Option<&'t $crate::__t::model::ColumnName> {
+            $crate::Dialect::rowid_column(&$b, table)
         }
     };
-    (@one $b:expr, table_rebuild_refusal) => {
-        fn table_rebuild_refusal(&self, base: &$crate::__t::model::Schema, from: &$crate::__t::TableName, declared: &$crate::__t::model::Schema, to: &$crate::__t::TableName) -> ::core::option::Option<::std::string::String> {
-            $crate::Dialect::table_rebuild_refusal(&$b, base, from, declared, to)
+    (@one $b:expr, rebuild_performs) => {
+        fn rebuild_performs(&self, change: &$crate::__t::Change) -> bool {
+            $crate::Dialect::rebuild_performs(&$b, change)
+        }
+    };
+    (@one $b:expr, rebuild_heads) => {
+        fn rebuild_heads(&self, changes: &[$crate::__t::model::PlannedChange]) -> ::std::vec::Vec<::core::option::Option<usize>> {
+            $crate::Dialect::rebuild_heads(&$b, changes)
+        }
+    };
+    (@one $b:expr, table_rebuild_refusals) => {
+        fn table_rebuild_refusals(&self, base: &$crate::__t::model::Schema, declared: &$crate::__t::model::Schema, asked: &[&$crate::__t::TableName]) -> ::std::vec::Vec<::std::option::Option<::std::string::String>> {
+            $crate::Dialect::table_rebuild_refusals(&$b, base, declared, asked)
         }
     };
     (@one $b:expr, has_extensions) => {
@@ -521,8 +531,10 @@ mod tests {
         alters_modules_in_place,
         rebuilds_tables,
         needs_table_rebuild,
-        rebuild_head_of,
-        table_rebuild_refusal,
+        rowid_column,
+        rebuild_performs,
+        rebuild_heads,
+        table_rebuild_refusals,
         has_extensions,
         manages_row_security,
         puts_checks_back_unvalidated,

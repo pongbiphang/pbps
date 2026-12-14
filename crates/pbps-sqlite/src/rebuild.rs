@@ -1,5 +1,5 @@
-//! What the table rebuild asks of a database (item 8 of #2950). Nothing plans a
-//! rebuild yet.
+//! What the table rebuild asks of a database (item 8 of #2950), when the plan
+//! is made and again before it runs.
 //!
 //! [`precheck`] is what runs before a rebuild's first statement. [`baseline`]
 //! reads what a rebuild keeps that the model does not hold, the order of the
@@ -18,20 +18,22 @@
 //! found. The proof, comparing what the rebuild would write with the stored
 //! text, belongs with the code that writes it.
 
-use std::collections::BTreeMap;
+use std::cell::OnceCell;
+use std::collections::{BTreeMap, HashMap, HashSet};
 
 use pbps_db::DbError;
-use pbps_db::sqlite::{Connection, Value};
+use pbps_db::sqlite::{Connection, Record, Value};
 use pbps_dialect::{NewKey, RebuildCheck, RebuildSequence};
 use pbps_model::escape::Escaped;
 use pbps_model::{
-    ColumnName, ForeignKey, ReferentialAction, StoredKey, StoredLayout, Table, TableName,
+    ColumnName, ForeignKey, ObjectLocalName, ReferentialAction, StoredKey, StoredLayout, Table,
+    TableName,
 };
 
 use crate::catalog::facts::Facts;
 use crate::catalog::inventory::{self, ForeignKeyEntry};
 use crate::catalog::text::{self, Kind, Marker, Place, TableText, Target};
-use crate::catalog::{assemble_with_left_out, joined, read_raw};
+use crate::catalog::{Assembled, RawCatalog, RawTable, assemble_with_left_out, joined, read_raw};
 use crate::emit::table::action;
 use crate::layout::matched;
 use crate::pragma::{self, foreign_key_list, index_list, table_list, table_xinfo};
@@ -119,7 +121,29 @@ pub enum Reason {
 /// answer asks inside its transaction.
 pub fn unrestatable(c: &Connection, table: &str) -> Result<Option<Vec<Unrestatable>>, DbError> {
     let raw = read_raw(c)?;
+    let assembled = assemble_with_left_out(&raw);
     let stored = raw.tables.iter().find(|t| ident::same(&t.name, table));
+    unrestatable_in(
+        c,
+        &raw,
+        &assembled,
+        assembled.left_out.iter(),
+        stored,
+        table,
+    )
+}
+
+/// [`unrestatable`] from a catalog that is already read, `stored` being the
+/// table it holds under that name and `left_out` what the model does not hold,
+/// of this table at least.
+fn unrestatable_in<'a>(
+    c: &Connection,
+    raw: &RawCatalog,
+    assembled: &Assembled,
+    left_out: impl Iterator<Item = &'a (String, Unrestatable)>,
+    stored: Option<&RawTable>,
+    table: &str,
+) -> Result<Option<Vec<Unrestatable>>, DbError> {
     let Some(name) = stored.map(|t| t.name.as_str()).or_else(|| {
         raw.virtuals
             .iter()
@@ -129,8 +153,6 @@ pub fn unrestatable(c: &Connection, table: &str) -> Result<Option<Vec<Unrestatab
     }) else {
         return unread(c, table);
     };
-    let assembled = assemble_with_left_out(&raw);
-    let (pulled, left_out) = (assembled.pulled, assembled.left_out);
     let mut found = Vec::new();
     // A table whose text cannot be tokenised is one the reader refused, and
     // says so below.
@@ -141,12 +163,12 @@ pub fn unrestatable(c: &Connection, table: &str) -> Result<Option<Vec<Unrestatab
     }
     found.extend(
         left_out
-            .into_iter()
             .filter(|(of, _)| ident::same(of, name))
-            .map(|(_, lost)| lost),
+            .map(|(_, lost)| lost.clone()),
     );
     if let Some(stored) = stored
-        && let Some(read) = pulled
+        && let Some(read) = assembled
+            .pulled
             .schema
             .tables
             .get(&TableName::new("main", &stored.name))
@@ -161,7 +183,8 @@ pub fn unrestatable(c: &Connection, table: &str) -> Result<Option<Vec<Unrestatab
 pub struct RebuildBaseline {
     /// The order the database holds the table's parts in.
     pub layout: StoredLayout,
-    /// `sqlite_stat1` holds rows under the name asked.
+    /// `sqlite_stat1` holds rows under the name asked, and no table the plan
+    /// drops takes them first.
     pub statistics: bool,
     /// How many tables of `main` were made before this one: its place in
     /// `sqlite_schema`. A rebuild makes its table the newest, so rebuilding in
@@ -176,7 +199,8 @@ pub struct RebuildBaseline {
 ///
 /// `runs_as` is the name the table has when the rebuild runs, spelt as SQLite
 /// stores it then: after a rename of the same plan, the new one. Statistics are
-/// asked under that name, the way [`precheck`] asks (DEC-3291.4).
+/// asked under that name, the way [`precheck`] asks (DEC-3291.4). This asks
+/// for a plan that drops no table ([`baselines`]).
 ///
 /// The catalog is read in several statements, so the caller holds a read
 /// transaction.
@@ -195,56 +219,290 @@ pub fn baselines(
     c: &Connection,
     asked: &[(&str, &str)],
 ) -> Result<Vec<Option<RebuildBaseline>>, DbError> {
-    let raw = read_raw(c)?;
-    let assembled = assemble_with_left_out(&raw);
-    let made = c.query(
-        "SELECT name FROM main.sqlite_schema WHERE type = 'table' ORDER BY rowid",
-        &[],
-    )?;
-    let made = made
-        .iter()
-        .map(|row| row.text(0))
-        .collect::<Result<Vec<_>, _>>()?;
+    let snapshot = Snapshot::read(c)?;
     asked
         .iter()
-        .map(|(table, runs_as)| {
-            let Some((name, layout)) = layout_in(c, &raw, &assembled, table)? else {
-                return Ok(None);
-            };
-            // The table is one of `made`: it was read as a table of `main`.
-            let age = made
-                .iter()
-                .position(|other| ident::same(other, &name))
-                .ok_or_else(|| {
-                    DbError::Refused(format!(
-                        "the age of `{}` cannot be read: `sqlite_schema` does not list it",
-                        Escaped(&name)
-                    ))
-                })?;
-            Ok(Some(RebuildBaseline {
-                layout,
-                statistics: has_statistics(c, runs_as)?,
-                age: age as u64,
-            }))
-        })
+        .map(|(table, runs_as)| snapshot.baseline(c, table, runs_as))
         .collect()
+}
+
+/// One reading of the catalog, which every question a plan asks of the tables it
+/// rebuilds is answered from: N tables cost one reading, and only what is asked
+/// of one table's rows and indexes is read again for it.
+///
+/// The catalog is read in several statements, so the caller holds a read
+/// transaction from [`Snapshot::read`] to its last question.
+pub struct Snapshot {
+    raw: RawCatalog,
+    assembled: Assembled,
+    /// A table's name, ASCII case folded as SQLite compares it, to its place in
+    /// `raw.tables`.
+    tables: HashMap<String, usize>,
+    /// The same, to how many tables were made before it.
+    ages: HashMap<String, u64>,
+    /// The same, to the places in `assembled.left_out` of what the model does
+    /// not hold of the table.
+    left_out: HashMap<String, Vec<usize>>,
+    /// The same, to the places in `raw.triggers` of the triggers on the table
+    /// that a rebuild would find.
+    triggers: HashMap<String, Vec<usize>>,
+    /// The first foreign key of the database that names each table, by the
+    /// folded name: the table that has it and its column. Read when first asked.
+    named: OnceCell<HashMap<String, (String, String)>>,
+    /// The names `sqlite_stat1` holds rows under, as written. Read when first
+    /// asked: it has no index to ask one name of.
+    statistics: OnceCell<HashSet<String>>,
+}
+
+impl Snapshot {
+    pub fn read(c: &Connection) -> Result<Self, DbError> {
+        let raw = read_raw(c)?;
+        let assembled = assemble_with_left_out(&raw);
+        let tables = raw
+            .tables
+            .iter()
+            .enumerate()
+            .map(|(at, table)| (table.name.to_ascii_lowercase(), at))
+            .collect();
+        let made = c.query(
+            "SELECT name FROM main.sqlite_schema WHERE type = 'table' ORDER BY rowid",
+            &[],
+        )?;
+        let ages = made
+            .iter()
+            .zip(0..)
+            .map(|(row, age)| Ok((row.text(0)?.to_ascii_lowercase(), age)))
+            .collect::<Result<_, DbError>>()?;
+        let left_out = places(assembled.left_out.iter().map(|(of, _)| of.as_str()));
+        let triggers = places(raw.triggers.iter().map(|trigger| trigger.table.as_str()));
+        Ok(Self {
+            raw,
+            assembled,
+            tables,
+            ages,
+            left_out,
+            triggers,
+            named: OnceCell::new(),
+            statistics: OnceCell::new(),
+        })
+    }
+
+    /// Forgets the triggers the plan drops: each is gone before a rebuild's
+    /// statements run, as the precheck finds it.
+    pub fn without_triggers(mut self, dropped: &[&str]) -> Self {
+        let dropped: HashSet<String> = dropped.iter().map(|n| n.to_ascii_lowercase()).collect();
+        for on in self.triggers.values_mut() {
+            on.retain(|at| {
+                self.raw
+                    .triggers
+                    .get(*at)
+                    .is_some_and(|t| !dropped.contains(&t.name.to_ascii_lowercase()))
+            });
+        }
+        self
+    }
+
+    fn stored(&self, table: &str) -> Option<&RawTable> {
+        let at = self.tables.get(&table.to_ascii_lowercase())?;
+        self.raw.tables.get(*at)
+    }
+
+    /// [`baseline`] of one table.
+    pub fn baseline(
+        &self,
+        c: &Connection,
+        table: &str,
+        runs_as: &str,
+    ) -> Result<Option<RebuildBaseline>, DbError> {
+        let stored = self.stored(table);
+        let Some((name, layout)) = layout_in(c, &self.raw, &self.assembled, stored, table)? else {
+            return Ok(None);
+        };
+        // The table was read as a table of `main`, so `sqlite_schema` listed it.
+        let age = self.ages.get(&name.to_ascii_lowercase()).ok_or_else(|| {
+            DbError::Refused(format!(
+                "the age of `{}` cannot be read: `sqlite_schema` does not list it",
+                Escaped(&name)
+            ))
+        })?;
+        Ok(Some(RebuildBaseline {
+            layout,
+            statistics: self.statistics(c)?.contains(runs_as),
+            age: *age,
+        }))
+    }
+
+    fn statistics(&self, c: &Connection) -> Result<&HashSet<String>, DbError> {
+        if let Some(read) = self.statistics.get() {
+            return Ok(read);
+        }
+        let mut read = HashSet::new();
+        if !pragma::table(c, "sqlite_stat1")?.is_empty() {
+            let rows = c.query(
+                "SELECT DISTINCT tbl FROM main.sqlite_stat1 WHERE typeof(tbl) = 'text'",
+                &[],
+            )?;
+            for row in &rows {
+                read.insert(row.text(0)?.to_owned());
+            }
+        }
+        Ok(self.statistics.get_or_init(|| read))
+    }
+
+    /// What stops a table being rebuilt, asked when the plan is made, with the
+    /// facts it is made from (`layout`, from [`Snapshot::baseline`]). The run
+    /// asks again: it is the same functions [`precheck`] asks, and one more, the
+    /// foreign keys of the database that name the table. A table the database
+    /// does not hold or holds in a way no rebuild writes back, an index no
+    /// declaration holds, a trigger the plan does not drop first
+    /// ([`Snapshot::without_triggers`]), a foreign key that names it, and more
+    /// rows than `max_rows`.
+    ///
+    /// The words are the precheck's, without its prefix.
+    pub fn refusal_to_plan(
+        &self,
+        c: &Connection,
+        table: &TableName,
+        layout: &StoredLayout,
+        max_rows: u64,
+    ) -> Result<Option<String>, DbError> {
+        let name = &table.name;
+        let stored = self.stored(name);
+        let held = self.left_out.get(&name.to_ascii_lowercase());
+        let left_out = held
+            .into_iter()
+            .flatten()
+            .filter_map(|at| self.assembled.left_out.get(*at));
+        let Some(lost) = unrestatable_in(c, &self.raw, &self.assembled, left_out, stored, name)?
+        else {
+            return Ok(Some("the database has no such table".to_owned()));
+        };
+        if let Some(why) = lost_in_text(&lost) {
+            return Ok(Some(why));
+        }
+        if let Some(why) = undeclared_index(c, name, layout)? {
+            return Ok(Some(why));
+        }
+        let held = self
+            .triggers
+            .get(&name.to_ascii_lowercase())
+            .into_iter()
+            .flatten()
+            .filter_map(|at| self.raw.triggers.get(*at));
+        if let Some(why) = trigger_on(
+            held.map(|trigger| (trigger.name.as_str(), trigger.table.as_str())),
+            name,
+        ) {
+            return Ok(Some(why));
+        }
+        if let Some(why) = self.named_by_a_key(c, name)? {
+            return Ok(Some(why));
+        }
+        over_row_cap(c, table, max_rows)
+    }
+
+    /// For each table a foreign key of the database names, the first such key.
+    /// The keys of a table this reading holds are taken from it; only the other
+    /// tables of the file are asked.
+    fn keys_named(&self, c: &Connection) -> Result<HashMap<String, (String, String)>, DbError> {
+        let mut named = HashMap::new();
+        for child in &self.raw.tables {
+            for key in &child.facts.foreign {
+                named
+                    .entry(key.table.to_ascii_lowercase())
+                    .or_insert_with(|| (child.name.clone(), key.from.clone()));
+            }
+        }
+        let read = |child: &str| self.tables.contains_key(&child.to_ascii_lowercase());
+        for (child, key) in keys_held(c, read)? {
+            let table = key.text(foreign_key_list::TABLE)?.to_ascii_lowercase();
+            let from = key.text(foreign_key_list::FROM)?.to_owned();
+            named.entry(table).or_insert((child, from));
+        }
+        Ok(named)
+    }
+
+    /// A foreign key of the database that names `table`, whatever the model
+    /// holds of it: the reader leaves a `DEFERRABLE` one out, and the check of
+    /// the declarations ([`foreign_key_refusals`]) cannot see it. Read from the
+    /// database, so a key that cannot be read is an error, never no key.
+    fn named_by_a_key(&self, c: &Connection, table: &str) -> Result<Option<String>, DbError> {
+        let named = match self.named.get() {
+            Some(read) => read,
+            None => {
+                let read = self.keys_named(c)?;
+                self.named.get_or_init(|| read)
+            }
+        };
+        Ok(named
+            .get(&table.to_ascii_lowercase())
+            .map(|(child, column)| {
+                format!(
+                    "the table `{}` has a foreign key to it, on its column `{}`, and a rebuild of \
+                     a table a foreign key names is not built yet",
+                    Escaped(child),
+                    Escaped(column)
+                )
+            }))
+    }
+}
+
+/// Each foreign key a table of `main` holds, as the table that has it and the
+/// pragma's row, but of the tables `known` says the caller has the keys of. Every
+/// other `table` of `sqlite_schema` is asked, whatever the reader makes of it:
+/// SQLite takes a table that stands under a virtual table's shadow name for that
+/// table's, by the name alone, and its keys stay (#2950). A table that cannot be
+/// asked is an error, never one with no key. The pragma loads no virtual table's
+/// module, so a module this library lacks stops nothing.
+fn keys_held(
+    c: &Connection,
+    known: impl Fn(&str) -> bool,
+) -> Result<Vec<(String, Record)>, DbError> {
+    let tables = c.query(
+        "SELECT name FROM main.sqlite_schema WHERE type = 'table' ORDER BY name",
+        &[],
+    )?;
+    let mut held = Vec::new();
+    for row in &tables {
+        let child = row.text(0)?;
+        if known(child) {
+            continue;
+        }
+        for key in pragma::foreign_keys(c, child)? {
+            held.push((child.to_owned(), key));
+        }
+    }
+    Ok(held)
+}
+
+/// Where each table's entries stand in a list of the catalog, by its folded name.
+fn places<'a>(tables: impl Iterator<Item = &'a str>) -> HashMap<String, Vec<usize>> {
+    let mut places: HashMap<String, Vec<usize>> = HashMap::new();
+    for (at, table) in tables.enumerate() {
+        places
+            .entry(table.to_ascii_lowercase())
+            .or_default()
+            .push(at);
+    }
+    places
 }
 
 /// The table's name as stored, and the order of the parts the reader holds.
 fn stored_layout(c: &Connection, table: &str) -> Result<Option<(String, StoredLayout)>, DbError> {
     let raw = read_raw(c)?;
     let assembled = assemble_with_left_out(&raw);
-    layout_in(c, &raw, &assembled, table)
+    let stored = raw.tables.iter().find(|t| ident::same(&t.name, table));
+    layout_in(c, &raw, &assembled, stored, table)
 }
 
 /// [`stored_layout`] from a catalog that is already read.
 fn layout_in(
     c: &Connection,
-    raw: &crate::catalog::RawCatalog,
-    assembled: &crate::catalog::Assembled,
+    raw: &RawCatalog,
+    assembled: &Assembled,
+    stored: Option<&RawTable>,
     table: &str,
 ) -> Result<Option<(String, StoredLayout)>, DbError> {
-    let stored = raw.tables.iter().find(|t| ident::same(&t.name, table));
     let read = stored.and_then(|stored| {
         let name = TableName::new("main", &stored.name);
         Some((
@@ -343,59 +601,81 @@ fn moved(planned: &StoredLayout, held: &StoredLayout) -> Option<String> {
     ))
 }
 
-/// Why a table with a foreign key to or from it is not rebuilt yet, from the
-/// two schemas alone: `from` in `base` is `to` in `declared`.
+/// Why each table with a foreign key to or from it is not rebuilt yet, from the
+/// two schemas alone: each of `asked` is a table of both. Each schema is read
+/// once, however many tables are asked.
 ///
 /// What a key in or out brings (the order of two keys to one parent, the key
 /// that moves with a parent's, a child's checks: DEC-2950.27, DEC-3291.3) is the
 /// next part of item 8 of #2950. Until then the plan refuses by name, and a
 /// table with no key either way is rebuilt.
-pub fn foreign_key_refusal(
+pub fn foreign_key_refusals(
     base: &pbps_model::Schema,
-    from: &pbps_model::TableName,
     declared: &pbps_model::Schema,
-    to: &pbps_model::TableName,
-) -> Option<String> {
-    // One comparison for both sides: to SQLite two names are one table whatever
-    // their case, and a map keyed by `TableName` does not know that, so the
-    // table's own keys are found by the same scan that finds the keys to it.
-    let same = |a: &pbps_model::TableName, b: &pbps_model::TableName| {
-        ident::same(&a.schema, &b.schema) && ident::same(&a.name, &b.name)
-    };
-    for (schema, table) in [(base, from), (declared, to)] {
-        let mut into = None;
+    asked: &[&TableName],
+) -> Vec<Option<String>> {
+    let base = Referencing::of(base);
+    let declared = Referencing::of(declared);
+    asked
+        .iter()
+        .map(|table| base.refusal(table).or_else(|| declared.refusal(table)))
+        .collect()
+}
+
+/// A table's two names, ASCII case folded: to SQLite two names are one table
+/// whatever their case, and a map keyed by `TableName` does not know that.
+fn folded(table: &TableName) -> (String, String) {
+    (
+        table.schema.to_ascii_lowercase(),
+        table.name.to_ascii_lowercase(),
+    )
+}
+
+/// What one schema's foreign keys say of each table, the first of each in the
+/// schema's order.
+struct Referencing<'s> {
+    /// A table's first key of its own, and the table it references.
+    own: HashMap<(String, String), (&'s ObjectLocalName, &'s TableName)>,
+    /// The first key that references a table, and the table that has it.
+    into: HashMap<(String, String), (&'s TableName, &'s ObjectLocalName)>,
+}
+
+impl<'s> Referencing<'s> {
+    fn of(schema: &'s pbps_model::Schema) -> Self {
+        let mut own = HashMap::new();
+        let mut into = HashMap::new();
         for (owner, held) in &schema.tables {
-            if same(owner, table)
-                && let Some((name, key)) = held.foreign_keys.iter().next()
-            {
-                return Some(format!(
-                    "the table has the foreign key `{}` to `{}`, and a rebuild of a table with a \
-                     foreign key is not built yet",
-                    name.shown(),
-                    key.references_table.shown()
-                ));
-            }
-            if into.is_none()
-                && let Some((name, _)) = held
-                    .foreign_keys
-                    .iter()
-                    .find(|(_, key)| same(&key.references_table, table))
-            {
-                into = Some(format!(
-                    "the table `{}` has the foreign key `{}` to it, and a rebuild of a table a \
-                     foreign key names is not built yet",
-                    owner.shown(),
-                    name.shown()
-                ));
+            for (name, key) in &held.foreign_keys {
+                own.entry(folded(owner))
+                    .or_insert((name, &key.references_table));
+                into.entry(folded(&key.references_table))
+                    .or_insert((owner, name));
             }
         }
-        // The table's own keys are named first, as the table is asked about
-        // what it holds before what holds it.
-        if into.is_some() {
-            return into;
-        }
+        Self { own, into }
     }
-    None
+
+    /// The table's own keys are named first, as the table is asked about what it
+    /// holds before what holds it.
+    fn refusal(&self, table: &TableName) -> Option<String> {
+        let table = folded(table);
+        if let Some((name, references)) = self.own.get(&table) {
+            return Some(format!(
+                "the table has the foreign key `{}` to `{}`, and a rebuild of a table with a \
+                 foreign key is not built yet",
+                name.shown(),
+                references.shown()
+            ));
+        }
+        self.into.get(&table).map(|(owner, name)| {
+            format!(
+                "the table `{}` has the foreign key `{}` to it, and a rebuild of a table a \
+                 foreign key names is not built yet",
+                owner.shown(),
+                name.shown()
+            )
+        })
+    }
 }
 
 /// Why the rebuild cannot write back what the table's own text holds, or `None`
@@ -436,98 +716,55 @@ fn undeclared_index(
 }
 
 /// Every trigger of `main`: its name, then its table.
-fn triggers(c: &Connection) -> Result<Vec<pbps_db::sqlite::Record>, DbError> {
+fn triggers(c: &Connection) -> Result<Vec<Record>, DbError> {
     c.query(
         "SELECT name, tbl_name FROM main.sqlite_schema WHERE type = 'trigger'",
         &[],
     )
 }
 
-/// The first of `triggers` that is on `table`, which `DROP TABLE` would take.
-fn trigger_on(
-    triggers: &[pbps_db::sqlite::Record],
+/// The first of `triggers`, each a name and its table, that is on `table`,
+/// which `DROP TABLE` would take.
+fn trigger_on<'a>(
+    triggers: impl IntoIterator<Item = (&'a str, &'a str)>,
     table: &str,
-) -> Result<Option<String>, DbError> {
-    for trigger in triggers {
-        if ident::same(trigger.text(1)?, table) {
-            return Ok(Some(format!(
-                "the table has the trigger `{}`, which a rebuild does not restore yet",
-                Escaped(trigger.text(0)?)
-            )));
-        }
-    }
-    Ok(None)
-}
-
-/// What stops a table being rebuilt, for the planning that is to ask it with the
-/// facts the plan is made from (`layout`, from [`baselines`]) before the run
-/// asks again: it is the same functions [`precheck`] asks. A table the database
-/// does not hold or holds in a way no rebuild writes back, an index no
-/// declaration holds, a trigger, and more rows than `max_rows`. A plan is then
-/// not made that the run would refuse for one of these.
-///
-/// The words are the precheck's, without its prefix.
-pub fn refusal_to_plan(
-    c: &Connection,
-    table: &pbps_model::TableName,
-    layout: &StoredLayout,
-    max_rows: u64,
-) -> Result<Option<String>, DbError> {
-    let name = &table.name;
-    let Some(lost) = unrestatable(c, name)? else {
-        return Ok(Some("the database has no such table".to_owned()));
-    };
-    if let Some(why) = lost_in_text(&lost) {
-        return Ok(Some(why));
-    }
-    if let Some(why) = undeclared_index(c, name, layout)? {
-        return Ok(Some(why));
-    }
-    if let Some(why) = trigger_on(&triggers(c)?, name)? {
-        return Ok(Some(why));
-    }
-    over_row_cap(c, table, max_rows)
+) -> Option<String> {
+    let (name, _) = triggers
+        .into_iter()
+        .find(|(_, on)| ident::same(on, table))?;
+    Some(format!(
+        "the table has the trigger `{}`, which a rebuild does not restore yet",
+        Escaped(name)
+    ))
 }
 
 /// What a rebuild is refused for a table that holds more rows than its cap, or
 /// `None` (DEC-2950.30). One function for the precheck, which asks it where the
-/// plan runs, and for [`refusal_to_plan`], which asks it when the plan is made.
+/// plan runs, and for [`Snapshot::refusal_to_plan`], which asks it when the plan
+/// is made.
 ///
-/// The decision reads at most `max_rows + 1` rows, so a table far over the cap
-/// costs no more to refuse than one just over it. The exact count is read only
-/// to say it, once, in the refusal.
+/// One plain `count(*)`, which decides and says the number. SQLite answers it
+/// by counting the entries of the smallest b-tree, without reading a row:
+/// measured on the bundled library, it is quicker than a count bounded at the
+/// cap plus one, over a million rows and over four million (DEC-2950.32).
 pub fn over_row_cap(
     c: &Connection,
-    table: &pbps_model::TableName,
+    table: &TableName,
     max_rows: u64,
 ) -> Result<Option<String>, DbError> {
-    // SQLite counts in 64 bits: a cap it cannot reach cannot be exceeded.
-    let Some(probe) = i64::try_from(max_rows)
-        .ok()
-        .and_then(|cap| cap.checked_add(1))
-    else {
-        return Ok(None);
-    };
-    let from = ["main.", &quoted(&table.name)?].concat();
-    let sql = [
-        "SELECT count(*) FROM (SELECT 1 FROM ",
-        &from,
-        " LIMIT ",
-        &probe.to_string(),
-        ")",
-    ]
-    .concat();
+    let sql = ["SELECT count(*) FROM main.", &quoted(&table.name)?].concat();
     let held = c.query(&sql, &[])?;
-    let reached = held.first().map(|row| row.integer(0)).transpose()?;
-    if reached != Some(probe) {
+    let Some(row) = held.first() else {
+        return Err(DbError::Refused(format!(
+            "the rows of `{}` could not be counted",
+            Escaped(&table.name)
+        )));
+    };
+    let all = row.integer(0)?;
+    // A count is never negative.
+    if u64::try_from(all).is_ok_and(|all| all <= max_rows) {
         return Ok(None);
     }
-    let all = c.query(&["SELECT count(*) FROM ", &from].concat(), &[])?;
-    let all = all
-        .first()
-        .map(|row| row.integer(0))
-        .transpose()?
-        .unwrap_or(probe);
     let rows = if all == 1 { "row" } else { "rows" };
     Ok(Some(format!(
         "the table holds {all} {rows} and a rebuild copies at most {max_rows}; it writes every \
@@ -583,28 +820,26 @@ pub fn precheck(c: &Connection, check: &RebuildCheck) -> Result<(), DbError> {
         return refuse(why);
     }
     let triggers = triggers(c)?;
-    if let Some(why) = trigger_on(&triggers, table)? {
+    let stored_triggers = triggers
+        .iter()
+        .map(|trigger| Ok((trigger.text(0)?, trigger.text(1)?)))
+        .collect::<Result<Vec<_>, DbError>>()?;
+    if let Some(why) = trigger_on(stored_triggers.iter().copied(), table) {
         return refuse(why);
     }
 
     // A key that names no column of its parent binds to whatever the primary
     // key is: rewriting the parent with another moves it, without a word.
     if check.key_changes {
-        for relation in pragma::tables(c)? {
-            let child = relation.text(table_list::NAME)?;
-            if relation.text(table_list::KIND)? != "table" {
-                continue;
-            }
-            for key in pragma::foreign_keys(c, child)? {
-                if ident::same(key.text(foreign_key_list::TABLE)?, table)
-                    && key.optional_text(foreign_key_list::TO)?.is_none()
-                {
-                    return refuse(format!(
-                        "its primary key changes, and a foreign key of `{}` references the table \
-                         without naming a column, so it would move with the key",
-                        Escaped(child)
-                    ));
-                }
+        for (child, key) in keys_held(c, |_| false)? {
+            if ident::same(key.text(foreign_key_list::TABLE)?, table)
+                && key.optional_text(foreign_key_list::TO)?.is_none()
+            {
+                return refuse(format!(
+                    "its primary key changes, and a foreign key of `{}` references the table \
+                     without naming a column, so it would move with the key",
+                    Escaped(&child)
+                ));
             }
         }
     }
@@ -636,11 +871,8 @@ pub fn precheck(c: &Connection, check: &RebuildCheck) -> Result<(), DbError> {
     }
 
     if let Some(sequence) = &check.sequence {
-        let stored = triggers
-            .iter()
-            .map(|trigger| Ok((trigger.text(0)?, trigger.text(1)?)))
-            .collect::<Result<Vec<_>, DbError>>()?;
-        if let Some(why) = reordered(c, sequence, &triggered_after(&stored, sequence))? {
+        let after = triggered_after(&stored_triggers, sequence);
+        if let Some(why) = reordered(c, sequence, &after)? {
             return refuse(why);
         }
     }

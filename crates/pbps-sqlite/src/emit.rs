@@ -9,9 +9,10 @@
 //!   (`RENAME`, `ADD`, `RENAME` and `DROP COLUMN`, `ALTER COLUMN .. SET` and
 //!   `DROP NOT NULL`, `ADD` and `DROP CONSTRAINT`), `CREATE` and `DROP INDEX`,
 //!   `CREATE` and `DROP VIEW`.
-//! - **Needs the table rebuilt**: `NotBuilt`, by name. SQLite cannot change a
-//!   column's type or default, or add a key, in place. Never an empty success and
-//!   never a statement the library would refuse at apply.
+//! - **Needs the table rebuilt**: written by the rebuild it is a part of, and
+//!   refused by name outside one, which is every offline plan. SQLite cannot
+//!   change a column's type or default, or add a key, in place. Never an empty
+//!   success and never a statement the library would refuse at apply.
 //! - **Cannot occur**: validation refuses the declaration (`Unsupported` or
 //!   `NotBuilt`, as it does). The emitter still answers, because a saved plan can
 //!   carry any change.
@@ -38,7 +39,7 @@ use pbps_dialect::{DialectError, Statement};
 use pbps_model::{Change, ColumnChange, ConstraintChange, PlannedChange, TableChange, TableName};
 
 use crate::dialect::Sqlite;
-use crate::validate::{SCHEMA, not_built, unsupported};
+use crate::validate::{SCHEMA, invalid, not_built, unsupported};
 use crate::{Version, ident, lexis};
 
 mod column;
@@ -306,6 +307,16 @@ fn lowered(gate: Gate, dialect: &Sqlite, change: &Change) -> Sql {
 /// The answer for what needs the table rebuilt.
 pub(crate) fn rebuild(what: &str) -> DialectError {
     not_built(format!("the table rebuild (item 8 of #2950): {what}"))
+}
+
+/// The answer for a change no statement does, outside a rebuild of its table.
+/// The differ plans the rebuild where it was told what the database holds,
+/// which an offline plan is not.
+pub(crate) fn needs_rebuild(why: &str) -> DialectError {
+    invalid(format!(
+        "SQLite has no statement for this, and the table rebuild that writes it is planned only \
+         against a database (`pbps plan --db` or `--env`): {why}"
+    ))
 }
 
 /// Whether the gate in force lets the project's floor have `form`. What it does

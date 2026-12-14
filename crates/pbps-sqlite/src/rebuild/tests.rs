@@ -7,11 +7,30 @@ use pbps_model::{
 };
 
 use super::{
-    Object, Reason, Unrestatable, baseline, baselines, foreign_key_refusal, over_row_cap, precheck,
-    refusal_to_plan, unrestatable,
+    Object, Reason, Snapshot, Unrestatable, baseline, baselines, foreign_key_refusals,
+    over_row_cap, precheck, unrestatable,
 };
 use crate::catalog::text::qualifies;
 use crate::tests::{Fresh, refusal};
+
+/// [`foreign_key_refusals`] of one table.
+fn foreign_key_refusal(
+    base: &pbps_model::Schema,
+    declared: &pbps_model::Schema,
+    table: &TableName,
+) -> Option<String> {
+    foreign_key_refusals(base, declared, &[table]).remove(0)
+}
+
+/// [`Snapshot::refusal_to_plan`] of a catalog read for this one question.
+fn refusal_to_plan(
+    c: &Connection,
+    table: &TableName,
+    layout: &StoredLayout,
+    max_rows: u64,
+) -> Result<Option<String>, pbps_db::DbError> {
+    Snapshot::read(c)?.refusal_to_plan(c, table, layout, max_rows)
+}
 
 fn database(sql: &str) -> Fresh {
     let mut db = Fresh::memory();
@@ -1399,51 +1418,35 @@ fn a_table_with_a_foreign_key_in_or_out_is_refused_and_one_without_is_not() {
          CREATE TABLE s(id integer PRIMARY KEY, up integer REFERENCES s(id)); \
          CREATE TABLE loose(a integer)",
     );
-    let refusal =
-        |from: &str, to: &str| foreign_key_refusal(&keyed, &name(from), &keyed, &name(to));
-    let out = refusal("c", "c").expect("a key out");
+    let refusal = |table: &str| foreign_key_refusal(&keyed, &keyed, &name(table));
+    let out = refusal("c").expect("a key out");
     assert!(out.contains("`to_p`") && out.contains("`main.p`"), "{out}");
-    let into = refusal("p", "p").expect("a key in");
+    let into = refusal("p").expect("a key in");
     assert!(
         into.contains("`main.c`") && into.contains("to it"),
         "{into}"
     );
-    assert!(refusal("s", "s").is_some(), "a key to itself");
-    assert_eq!(refusal("loose", "loose"), None);
-    // The base side is read under the base's name, the declared under its own.
-    let renamed =
-        schema_of("CREATE TABLE q(id integer PRIMARY KEY); CREATE TABLE loose(a integer)");
-    assert!(foreign_key_refusal(&keyed, &name("p"), &renamed, &name("q")).is_some());
-    assert_eq!(
-        foreign_key_refusal(&renamed, &name("q"), &renamed, &name("q")),
-        None
-    );
+    assert!(refusal("s").is_some(), "a key to itself");
+    assert_eq!(refusal("loose"), None);
+    // Either side's keys count: the recorded one's alone, and the declared one's.
+    let unkeyed =
+        schema_of("CREATE TABLE p(id integer PRIMARY KEY); CREATE TABLE loose(a integer)");
+    assert!(foreign_key_refusal(&keyed, &unkeyed, &name("p")).is_some());
+    assert!(foreign_key_refusal(&unkeyed, &keyed, &name("p")).is_some());
+    assert_eq!(foreign_key_refusal(&unkeyed, &unkeyed, &name("p")), None);
     // Case is not a difference to SQLite: a key to `p` names the table `P`.
     assert!(
-        foreign_key_refusal(&keyed, &name("loose"), &keyed, &name("P")).is_some(),
+        refusal("P").is_some(),
         "a key names its table whatever the case"
     );
-    // The same of the owner: `c` has a key out and none in, asked as `C` on
-    // both sides, and `p` is not `c` for being nearly it.
-    let out = refusal("C", "C").expect("a key out, under another case");
+    // The same of the owner: `c` has a key out and none in, asked as `C`, and
+    // `p` is not `c` for being nearly it.
+    let out = refusal("C").expect("a key out, under another case");
     assert!(out.contains("`to_p`") && out.contains("`main.p`"), "{out}");
-    let other_schema = foreign_key_refusal(
-        &keyed,
-        &pbps_model::TableName::new("aux", "c"),
-        &keyed,
-        &pbps_model::TableName::new("aux", "c"),
-    );
+    let other_schema = foreign_key_refusal(&keyed, &keyed, &pbps_model::TableName::new("aux", "c"));
     assert_eq!(other_schema, None, "another schema's `c` is not `main.c`");
-    assert_eq!(
-        refusal("cc", "cc"),
-        None,
-        "a name that differs by more than case"
-    );
-    assert_eq!(
-        refusal("loose", "LOOSE"),
-        None,
-        "a table with none either way"
-    );
+    assert_eq!(refusal("cc"), None, "a name that differs by more than case");
+    assert_eq!(refusal("LOOSE"), None, "a table with none either way");
 }
 
 /// Planning refuses for what the precheck refuses for, in its words; a table
@@ -1513,4 +1516,218 @@ fn planning_refuses_what_the_precheck_refuses_in_the_same_words() {
         .expect("reads")
         .expect("absent");
     assert!(ghost.contains("no such table"), "{ghost}");
+}
+
+/// A key the declarations do not hold, which the reader leaves out of the model
+/// (`DEFERRABLE`), still names the table: the database is asked, and the
+/// rebuild is refused by the child's name. Negative: a key to another table is
+/// not this one's, and a table no key names is let through.
+#[test]
+fn a_key_to_the_table_that_the_model_does_not_hold_refuses_its_rebuild() {
+    let mut db = database(
+        "PRAGMA foreign_keys = OFF; \
+         CREATE TABLE t(a integer PRIMARY KEY); CREATE TABLE other(a integer PRIMARY KEY); \
+         CREATE TABLE free(a integer PRIMARY KEY); \
+         CREATE TABLE Child(p integer REFERENCES T(a) DEFERRABLE INITIALLY DEFERRED); \
+         CREATE TABLE far(p integer REFERENCES other(a))",
+    );
+    let c = db.connection();
+    let model = crate::catalog::introspect(c).expect("reads").schema;
+    assert!(
+        model.tables[&name("Child")].foreign_keys.is_empty(),
+        "the reader leaves the deferrable key out, which is why the database is asked"
+    );
+    let snapshot = Snapshot::read(c).expect("reads");
+    let layout = |table: &str| {
+        snapshot
+            .baseline(c, table, table)
+            .expect("reads")
+            .expect("there")
+            .layout
+    };
+    let why = snapshot
+        .refusal_to_plan(c, &name("t"), &layout("t"), 10)
+        .expect("reads")
+        .expect("a key names it");
+    assert!(
+        why.contains("the table `Child` has a foreign key to it, on its column `p`"),
+        "{why}"
+    );
+    assert_eq!(
+        snapshot
+            .refusal_to_plan(c, &name("free"), &layout("free"), 10)
+            .expect("reads"),
+        None
+    );
+}
+
+/// The reader reads not every table, and each holds keys as any other does: one
+/// under the name of a rename's middle step, one under a name of this tool's
+/// ledger, and one SQLite takes for a virtual table's shadow table by its name.
+/// A rebuild of the parent is refused when planned, and when run where the
+/// primary key changes under a key that names no column. Negative: a key of the
+/// same table to another one stops neither.
+#[test]
+fn a_key_held_by_a_table_the_reader_does_not_read_refuses_the_rebuild() {
+    let step = format!("{}u1", crate::names::RENAME_PREFIX);
+    let shadow = "; CREATE VIRTUAL TABLE docs USING fts5(body, content='')";
+    let table = "CREATE TABLE t(a integer PRIMARY KEY, b text); \
+                 CREATE TABLE other(a integer PRIMARY KEY)";
+    let mut changes = planned(table);
+    changes.key_changes = true;
+    for (child, after) in [
+        (step.as_str(), ""),
+        ("__pbps_state", ""),
+        ("docs_content", shadow),
+    ] {
+        let holding = |references: &str| {
+            format!("{table}; CREATE TABLE \"{child}\"(p integer REFERENCES {references}){after}")
+        };
+        let mut db = database(&["PRAGMA foreign_keys = OFF; ", &holding("t(a)")].concat());
+        let c = db.connection();
+        let why = refusal_to_plan(c, &name("t"), &StoredLayout::default(), 10)
+            .expect("reads")
+            .expect("a key names it");
+        let words = format!("the table `{child}` has a foreign key to it, on its column `p`");
+        assert!(why.contains(&words), "{child}: {why}");
+        lost(&holding("t"), &changes, &format!("`{child}`"));
+
+        let mut db = database(&["PRAGMA foreign_keys = OFF; ", &holding("other(a)")].concat());
+        assert_eq!(
+            refusal_to_plan(db.connection(), &name("t"), &StoredLayout::default(), 10)
+                .expect("reads"),
+            None,
+            "{child}"
+        );
+        assert_eq!(checked(&holding("other"), &changes), Ok(()), "{child}");
+    }
+}
+
+/// The keys of a table the reading holds are answered from it and not asked of
+/// the file again: a key gone since the reading is still the reading's answer.
+/// Negative: a reading made afterwards has none.
+#[test]
+fn the_keys_of_a_table_already_read_are_not_asked_again() {
+    let mut db = database(
+        "PRAGMA foreign_keys = OFF; CREATE TABLE t(a integer PRIMARY KEY); \
+         CREATE TABLE child(p integer REFERENCES t(a))",
+    );
+    let c = db.connection();
+    let snapshot = Snapshot::read(c).expect("reads");
+    c.execute_batch("DROP TABLE child; CREATE TABLE child(p integer)")
+        .expect("remade with no key");
+    let asked = |snapshot: &Snapshot| {
+        snapshot
+            .refusal_to_plan(c, &name("t"), &StoredLayout::default(), 10)
+            .expect("reads")
+    };
+    let why = asked(&snapshot).expect("the reading holds the key");
+    assert!(why.contains("the table `child` has a foreign key"), "{why}");
+    assert_eq!(asked(&Snapshot::read(c).expect("reads")), None);
+}
+
+#[test]
+fn a_catalog_that_cannot_be_read_is_an_error_when_planning() {
+    let mut db = Fresh::file();
+    db.connection()
+        .execute_batch("CREATE TABLE t(a)")
+        .expect("made");
+    let holder = Connection::open(db.path(), OpenMode::ExistingOnly).expect("a second");
+    holder
+        .execute_batch("BEGIN EXCLUSIVE; CREATE TABLE u(a)")
+        .expect("locked");
+    assert!(Snapshot::read(db.connection()).is_err());
+}
+
+/// One reading answers each table with what is its own, found under its name in
+/// any case: its statistics, a trigger unless the plan drops it, and a key that
+/// names it. Negative: nothing of a neighbour's is answered for a free table.
+#[test]
+fn one_reading_answers_each_table_with_what_is_its_own() {
+    let mut db = database(
+        "CREATE TABLE Triggered(x); CREATE TABLE named(k integer PRIMARY KEY); \
+         CREATE TABLE counted(x); CREATE TABLE free(x); \
+         CREATE TABLE child(p integer REFERENCES NAMED(k) DEFERRABLE INITIALLY DEFERRED); \
+         CREATE TRIGGER Kept AFTER INSERT ON TRIGGERED BEGIN SELECT 1; END; \
+         CREATE INDEX counted_x ON counted(x); INSERT INTO counted VALUES (1); ANALYZE counted",
+    );
+    let c = db.connection();
+    let tables = ["triggered", "named", "counted", "free"];
+    let why = |snapshot: &Snapshot, c: &Connection, table: &str| {
+        let layout = snapshot
+            .baseline(c, table, table)
+            .expect("reads")
+            .expect("there")
+            .layout;
+        snapshot
+            .refusal_to_plan(c, &name(table), &layout, 10)
+            .expect("reads")
+    };
+    let snapshot = Snapshot::read(c).expect("reads");
+    let statistics = tables.map(|table| {
+        snapshot
+            .baseline(c, table, table)
+            .expect("reads")
+            .expect("there")
+            .statistics
+    });
+    assert_eq!(statistics, [false, false, true, false]);
+    let held = tables.map(|table| why(&snapshot, c, table));
+    assert!(
+        held[0].as_ref().is_some_and(|w| w.contains("`Kept`")),
+        "{held:?}"
+    );
+    assert!(
+        held[1].as_ref().is_some_and(|w| w.contains("`child`")),
+        "{held:?}"
+    );
+    assert_eq!(held[3], None, "{held:?}");
+
+    let dropped = snapshot.without_triggers(&["KEPT"]);
+    assert_eq!(why(&dropped, c, "triggered"), None);
+    assert!(why(&dropped, c, "named").is_some(), "only the trigger went");
+}
+
+/// Every question a plan asks of its candidates is answered from the one
+/// reading: what appears after it is not seen, and the answers for many tables
+/// are the answers for each alone.
+#[test]
+fn several_tables_are_answered_from_one_reading_of_the_catalog() {
+    let mut db = database(
+        "PRAGMA foreign_keys = OFF; CREATE TABLE A(x); CREATE TABLE b(y); CREATE TABLE c(z); \
+         CREATE TRIGGER on_b AFTER INSERT ON B BEGIN SELECT 1; END",
+    );
+    let c = db.connection();
+    let snapshot = Snapshot::read(c).expect("reads");
+    let asked = |snapshot: &Snapshot, c: &Connection, table: &str| {
+        let found = snapshot.baseline(c, table, table).expect("reads");
+        let why = snapshot
+            .refusal_to_plan(c, &name(table), &StoredLayout::default(), 10)
+            .expect("reads");
+        (found, why)
+    };
+    let together: Vec<_> = ["a", "B", "c", "ghost"]
+        .map(|table| asked(&snapshot, c, table))
+        .into();
+    for (table, answer) in ["a", "B", "c", "ghost"].iter().zip(&together) {
+        assert_eq!(
+            &asked(&Snapshot::read(c).expect("reads"), c, table),
+            answer,
+            "{table}"
+        );
+    }
+    assert_eq!(together[0].0.as_ref().expect("a").age, 0);
+    assert_eq!(together[2].0.as_ref().expect("c").age, 2);
+    assert!(
+        together[1].1.as_ref().expect("b").contains("`on_b`"),
+        "{together:?}"
+    );
+    assert!(together[3].0.is_none());
+    c.execute_batch("CREATE TRIGGER on_c AFTER INSERT ON c BEGIN SELECT 1; END; CREATE TABLE d(w)")
+        .expect("made");
+    assert_eq!(asked(&snapshot, c, "c").1, None, "read once");
+    assert!(
+        snapshot.baseline(c, "d", "d").is_err(),
+        "made after the reading: there and not read, never absent"
+    );
 }

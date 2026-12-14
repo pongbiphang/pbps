@@ -996,14 +996,23 @@ impl Cx<'_> {
                 }
             }
             // The table is written again: it and every column it holds. What
-            // the rewrite changes is stated by the parts that follow.
+            // the rewrite changes is stated by the parts that follow, so the
+            // columns are read as the baseline holds them: asking for them as
+            // the plan leaves them would put every part that changes one
+            // before the rebuild that performs it (#2950).
             Change::Table(TableChange::RebuildTable {
                 uid, name, before, ..
             }) => {
                 let owner = Recorded(uid.clone());
                 self.exists(ObjectKey::Table(owner.clone()));
-                let columns: Vec<&str> = before.columns.keys().map(ColumnName::raw).collect();
-                self.row_writes(name, &owner, &columns)?;
+                self.rewrites(Resource::Column(ObjectKey::Table(owner)));
+                for column in before.columns.keys() {
+                    if let Some(key) = self.column(&name.column(column.raw()))?.reference()? {
+                        let key = ObjectKey::Column(key);
+                        self.requires(Requirement::Is(key.clone(), Incarnation::Base));
+                        self.rewrites(Resource::Column(key));
+                    }
+                }
             }
             Change::Table(TableChange::RenameTable { uid, .. }) => {
                 let owner = Recorded(uid.clone());

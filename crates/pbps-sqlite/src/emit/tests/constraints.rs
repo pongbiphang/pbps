@@ -449,9 +449,9 @@ fn dropping_a_constraint_by_a_name_the_reader_gave_is_the_rebuilds_and_not_a_sta
     }
     for change in [drop_check("t", synthetic), drop_fk("t", synthetic)] {
         match statements(&Sqlite::default(), change) {
-            Err(DialectError::NotBuilt { part, .. }) => {
-                assert!(part.contains("table rebuild"), "{part}");
-                assert!(part.contains(synthetic), "{part}");
+            Err(DialectError::Invalid { message, .. }) => {
+                assert!(message.contains("table rebuild"), "{message}");
+                assert!(message.contains(synthetic), "{message}");
             }
             other => panic!("expected the rebuild's refusal, got {other:?}"),
         }

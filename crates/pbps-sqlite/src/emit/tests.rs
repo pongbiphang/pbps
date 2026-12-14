@@ -35,6 +35,7 @@ mod drop_column;
 pub(crate) mod golden;
 mod names;
 mod plan_dialect;
+mod rebuild_plan;
 mod refusals;
 mod rename_order;
 mod table_rebuild;
@@ -128,16 +129,26 @@ pub(crate) fn plan(
     declared: (&Schema, &IdsFile),
     dialect: &Sqlite,
 ) -> Result<Vec<Statement>, String> {
+    plan_with(base, declared, dialect, &Hints::default()).map(|(_, statements)| statements)
+}
+
+/// [`plan`] with what the plan session hands the differ, and the steps it
+/// planned beside what they would run.
+pub(crate) fn plan_with(
+    base: (&Schema, &IdsFile),
+    declared: (&Schema, &IdsFile),
+    dialect: &Sqlite,
+    hints: &Hints,
+) -> Result<(Vec<PlannedChange>, Vec<Statement>), String> {
     let before = pbps_diff::Side {
         schema: base.0,
         ids: base.1,
     };
-    let hints = Hints::default();
     let after = pbps_diff::Side {
         schema: declared.0,
         ids: declared.1,
     };
-    let planned = pbps_diff::diff(before, after, dialect, &hints).map_err(|errors| {
+    let planned = pbps_diff::diff(before, after, dialect, hints).map_err(|errors| {
         errors
             .iter()
             .map(ToString::to_string)
@@ -171,7 +182,10 @@ pub(crate) fn plan(
     .ordered(PlanMode::Transactional, dialect);
     let lowered =
         lower_all(&ordered as &dyn PlanView<Sqlite>, dialect).map_err(|error| error.to_string())?;
-    Ok(lowered.statements().to_vec())
+    Ok((
+        ordered.changes().changes.clone(),
+        lowered.statements().to_vec(),
+    ))
 }
 
 /// One change as a one-operation plan, through `PlanDialect::emit`.

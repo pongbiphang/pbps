@@ -288,7 +288,7 @@ pub fn cmd_explain(
         // line, the risk table, the environment — and repeating them underneath
         // would train the reviewer to skip the bottom of the output, which is
         // where the approval command is.
-        print!("{}", render(&plan, &explanation));
+        print!("{}", render(&plan, &explanation, dialect.as_ref()));
     }
     // Explaining a plan is not a gate. A plan full of destructive changes is
     // exactly what this command exists to describe well, and exiting non-zero on
@@ -688,7 +688,7 @@ fn findings(plan: &SavedPlan, e: &Explanation) -> Vec<output::Finding> {
 ///
 /// Prose is rendered at its producer (DEC-2084.1). Structured identity values
 /// are escaped here, once, when placed beside that prose.
-fn render(plan: &SavedPlan, e: &Explanation) -> String {
+fn render(plan: &SavedPlan, e: &Explanation, dialect: &dyn pbps_dialect::Dialect) -> String {
     let mut out = String::from("Plan\n");
     out.push_str(&crate::dependencies::render(&plan.dependencies));
     out.push_str(&crate::pins::reviewed_sources(&plan.type_routines));
@@ -754,7 +754,7 @@ fn render(plan: &SavedPlan, e: &Explanation) -> String {
         report::objects(e.table_count, e.module_count, e.role_count),
         e.statement_count
     ));
-    out.push_str(&report::changes(&plan.changes));
+    out.push_str(&report::changes_for(&plan.changes, dialect));
 
     if e.risks.is_empty() {
         out.push_str(

@@ -188,7 +188,11 @@
         "indexes": []
       },
       "statistics": false,
-      "max_rows": 1000000
+      "max_rows": 1000000,
+      "rowid": {
+        "taken": null,
+        "given_up": null
+      }
     }
   },
   {

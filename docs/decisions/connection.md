@@ -3400,17 +3400,16 @@ none, so the cap is under the plan's checksum and no saved-plan field is added.
 The default is 1,000,000 (`DEFAULT_REBUILD_MAX_ROWS`), applied to every plan made
 against a database; nothing in this change lets a project change it.
 
-`rebuild::over_row_cap` decides by reading at most `max_rows + 1` rows, so a table
-far over the cap costs no more to refuse than one just over it, and reads the
-exact count only to say it. The precheck asks it where the plan runs, and
+`rebuild::over_row_cap` counts the rows once (DEC-2950.32 replaced a bounded
+read followed by a second, exact one). The precheck asks it where the plan runs, and
 planning is to ask it when the plan is made, through `rebuild::refusal_to_plan`; a
 table at the cap passes. A cap SQLite cannot count to cannot be exceeded.
 
 <a id="dec-2950-31"></a>
 
 **DEC-2950.31. What a plan is to read of the tables it rebuilds, and what it is to refuse before it is made (#2950).**
-Nothing plans a rebuild yet; these are the pieces the change that does asks for,
-each tested where it stands.
+These are the pieces planning asks for (DEC-2950.33, DEC-2950.34), each tested
+where it stands.
 
 `Hints::rebuilds` holds, per table identity, a `RebuildFacts`: the order the
 database holds the table's parts in, whether it has statistics under the name the
@@ -3420,14 +3419,14 @@ not read, which is not an entry with an order of none. `rebuild::baselines`
 reads the three for several tables from one reading of the catalog, in the order
 asked, and a table the reader cannot read fails the whole ask.
 
-`rebuild::refusal_to_plan` gives, by the precheck's words and from the same
+`rebuild::Snapshot::refusal_to_plan` gives, by the precheck's words and from the same
 helpers, what stops a table being rebuilt: a table that is not there, what the
 table's own text holds that no rebuild writes back, an index no declaration
 holds, a trigger on the table, and more rows than the cap (DEC-2950.30). A table
 with a foreign key to or from it is refused by name for now
-(`Dialect::table_rebuild_refusal`, from the two schemas alone), because the order
+(`Dialect::table_rebuild_refusals`, from the two schemas alone), because the order
 of keys across tables is the next part of the same item. A plan listing asks the
-dialect (`Dialect::rebuild_head_of`) which changes a rebuild performs, to say
+dialect (`Dialect::rebuild_heads`) which changes a rebuild performs, to say
 that they write nothing of their own.
 
 <a id="dec-3444-1"></a>
@@ -3459,3 +3458,149 @@ Rejected:
 - **A `TestDialect` trait with today's defaults and a blanket
   `impl<T: TestDialect> Dialect for T`.** It restates all of `Dialect`'s
   signatures twice, and every new question then has three definitions.
+
+<a id="dec-2950-32"></a>
+
+**DEC-2950.32. The row cap is one `count(*)` (#2950, #3476).**
+A count bounded at `max_rows + 1` was to make a table far over the cap cost no
+more than one just over it, and then read the exact count to say it. Measured on
+the bundled library (debug build, file database, median of seven), a plain
+`count(*)` is cheaper at every size tried, because SQLite counts a b-tree without
+visiting its rows one by one and a bounded subquery does visit them: 1,000,000
+narrow rows 3.5 ms against 20 ms (1.6 against 19 with an index), 1,000,000 rows
+of 200 bytes 42 against 71 ms without an index, 4,000,000 narrow rows 14 against
+20 ms. So the check reads once, and says the count it read.
+
+<a id="dec-2950-33"></a>
+
+**DEC-2950.33. The differ plans one rebuild per table from facts read before it (#2950).**
+The plan session reads the facts (DEC-3291.5) of every table that stands in both
+schemas by identity and differs, before the differ, and hands them in
+`Hints::rebuilds`. That over-approximates the tables rebuilt, at the cost of one
+reading of the catalog; a second diff to learn them first was rejected.
+
+After the comparison, a table where `Dialect::needs_table_rebuild` names a change
+and which has facts gets one `RebuildTable`, unless the plan moves its name or
+columns (DEC-2950.42). `before` is the base and `after` the declaration, both
+with the types in the engine's one spelling, as the parts carry them, and an
+unnamed declared primary key takes the stored name.
+
+The parts are gathered behind their head after the sort, not by sort keys of
+their own: each change keeps one key, and the parts keep the order the sort gave
+them, which their replay depends on. Rebuilds run oldest table first. A part
+left outside its block is refused by name. The head's effects read the columns as
+the baseline holds them, or the order verifier would put a part that changes one
+before the rebuild that performs it.
+
+With no facts the changes are left as found, so that a comparison that is no
+plan, `verify` among them, is unaffected. The offline `plan` command refuses such
+a change after writing the identity file, which the connected plan reads; the
+emitter refuses it too.
+
+<a id="dec-2950-34"></a>
+
+**DEC-2950.34. A plan refuses the rebuilds it cannot carry out, after the diff (#2950, #3476).**
+In the planning transaction, for the tables the plan really rebuilds: a foreign
+key in or out by the two schemas (`Dialect::table_rebuild_refusals`), then, from
+one `rebuild::Snapshot` of the catalog for all of them, what the table holds
+that a rebuild would lose, a trigger the plan does not drop, a foreign key to it
+that the model leaves out (a `DEFERRABLE` one, or one of a table the reader does
+not read), and the row cap. Keys come from every table `sqlite_schema` lists,
+those of a table the snapshot read from the snapshot:
+SQLite takes a table standing under a virtual table's shadow name for that
+table's, by the name alone, with defensive mode on too, and its keys stay
+(measured on 3.54.1). A plan so reads
+the catalog twice, for the facts and for these, whatever the number of tables.
+The precheck does not refuse a key for being there: what runs a rebuild handles
+them. Where the primary key changes it refuses one that names no column.
+
+A retype's risk is its types' (`Dialect::type_change_risk`), and its plan line says the
+copy converts by affinity, unchecked. What a column that becomes the rowid risks
+is DEC-2950.35.
+
+The refusals named by DEC-2950.29 are reworded: outside a rebuild the emitter
+says it is planned only against a database, and the drop check that the plan
+holds none.
+
+<a id="dec-2950-35"></a>
+
+**DEC-2950.35. Which column is the rowid is stated on the rebuild once, and read from there (#2950).**
+A column is the rowid by its type and its key together. Judging it from a
+retype's two types missed a change of the key alone, and called a respelling
+into the rowid harmless. So the differ asks the engine for the rowid column of
+`before` and of `after` (`Dialect::rowid_column`) and records on the head
+(`RebuildTable::rowid`) the column that becomes the rowid and the one that stops
+being it. The
+risk gate, `change.narrowing-on-data`, `change.expand-contract` and the plan's
+lines read it, and what the copy does to a retyped column is said in one place
+(`RowidColumns::conversion`). The emitter refuses a head whose statement is not
+what its two tables and its parts make, so that a plan cannot drop the gate by
+saying otherwise.
+
+Measured on the bundled library: a column that becomes the rowid, however it
+does, gives each row the column's value as its rowid; a NULL there would be
+numbered, which the precheck refuses, and a value that is no integer fails the
+copy. That is `Narrowing` on the rebuild. A column that stops being the rowid
+keeps its values, and only a later insert is no longer numbered by it, which is
+said and not gated. The rows keep their rowids as well unless another column
+takes the rowid: where the key moves from `k` to `j`, the rowids become `j`'s,
+gated on `j`. `change.narrowing-on-data` notes a taken
+column once, on the rebuild, and never on its retype as well: the retype's words
+say the conversion is unchecked, which is false here. SQLite takes `'007'` and
+`'7.0'` as 7 and `'1e2'` as 100, and refuses `'7.5'` or a word.
+
+
+<a id="dec-2950-37"></a>
+
+**DEC-2950.37. Rebuild blocks are ordered by the names they hand on, oldest first otherwise (#2950).**
+Index names are one namespace for a SQLite database, and a rebuild writes its
+table's indexes inside its block. An index name moving from a younger table to
+an older one, or from a table the plan drops, was claimed before it was freed.
+The blocks are gathered oldest first. Once the renames are in their order, and
+only where nothing has refused the plan, it is settled once more with each block
+as one step and each other change as its own, over the edges of the name
+handovers (`order::slots::handovers`); the order given breaks ties. Before the
+rename order it cannot be asked: the names are read from the plan as it runs,
+and a chain of renames out of order holds two tables under one name. A block is
+never split: its parts are written only inside it.
+A table renamed onto an index name that a rebuild frees is still refused: the
+rename order, decided after this, puts the rename among the block's parts.
+
+Names swapped between two rebuilt tables leave no order, and the plan is refused
+by the tables' names. Dropping the parts out of their blocks into statements of
+their own was rejected: the emitter writes a rebuilt table from its declaration,
+indexes and all.
+
+<a id="dec-2950-42"></a>
+
+**DEC-2950.42. A rebuild is planned only where the plan keeps its table's name and columns (#2950).**
+A plan that holds a change needing a rebuild, and also adds, drops or renames a
+column of that table or renames the table, is refused by name, offline and
+connected alike (`rebuild_fold::refuse_beside_columns`). It is said of a plan
+and never of a comparison, which writes nothing.
+
+Why. A rebuild writes the whole table again from the declared text, so what that
+text binds moves with any name or column the same plan moves, and SQLite reports
+nothing: a renamed or dropped name can leave a quoted word to be read as a
+string, and an added one can capture a string or keyword that spells it. Review
+of #3514 found this over and over: 16 of its 29 findings came from these
+shapes, and 4 of the 5 that gave a wrong result with no error. Each fix refused
+one more narrow case, and the next review found its neighbour.
+
+What the refusal says. It names the table, what the plan would add, drop or
+rename, and what needs the rebuild, and asks for the two sides in separate
+plans. Where the add or drop can itself be made only by a rebuild (a column
+`ADD COLUMN` does not take as declared, a name of the rowid), it says that is
+not built yet.
+
+It names no route and no order. Review round 14 found three that the refusal
+offered and that failed: a column added nullable and tightened in a later plan
+cannot be filled for the rows already there; "the column change first" fails
+where a named check still holds the dropped column; "then the rest" led to a
+rebuild for a foreign key, which is refused. Whether a plan runs depends on the
+rows, on what holds a column and on what a rebuild is refused for, which that
+plan is asked when it is made, and the message says so.
+
+The excluded shapes are follow-up work under #2950, held by #3544. Planning them
+in one rebuild needs the engine asked what each kept text binds (#3540).
+

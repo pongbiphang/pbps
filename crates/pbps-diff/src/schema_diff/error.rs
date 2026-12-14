@@ -377,6 +377,23 @@ pub enum DiffError {
     )]
     RebuildTable { table: TableName, why: String },
 
+    /// A change that needs a table rebuild stands beside a change of the
+    /// table's name or columns, over which no rebuild is planned (DEC-2950.42).
+    #[error("the rebuild of `{table}`: {why} (DEC-2950.42)", table = .table.shown())]
+    RebuildBesideColumns { table: TableName, why: String },
+
+    #[error(
+        "the {change} on `{table}` does not stand with that table's rebuild in the plan's \
+         order. Make that change in a plan of its own (DEC-2950.33)",
+        table = .table.shown(),
+    )]
+    RebuildSplit { table: TableName, change: String },
+
+    /// A plan's table rebuilds that no order runs: each step that could go first
+    /// waits for a name (DEC-2950.37).
+    #[error("no order runs this plan's table rebuilds: {why} (DEC-2950.37)")]
+    RebuildOrder { why: String },
+
     #[error("the rebuild intent for {uid} has no source parent identity")]
     RebuildIdentity { uid: Uid },
 

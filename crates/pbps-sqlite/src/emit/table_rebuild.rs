@@ -7,10 +7,12 @@
 //! foldable changes of its table that follow it with nothing between. A part
 //! writes no statement, and its rebuild writes them all.
 
+use std::collections::BTreeMap;
+
 use pbps_dialect::{Created, DialectError, NewKey, RebuildCheck, RebuildSequence, WrittenTable};
 use pbps_model::{
     Change, ColumnChange, ColumnName, ConstraintChange, DropGuard, IndexChange, ModuleChange,
-    ModuleKind, PlannedChange, Table, TableChange, TableName, ValueSource,
+    ModuleKind, PlannedChange, RowidColumns, Table, TableChange, TableName, ValueSource,
 };
 
 use super::{Sql, index, local, qualified, statement, table};
@@ -197,6 +199,11 @@ fn foldable(change: &Change) -> Option<&TableName> {
     performed(change, None).map(|(table, _)| table)
 }
 
+/// Whether a rebuild of its table performs `change`.
+pub(crate) fn performs(change: &Change) -> bool {
+    foldable(change).is_some()
+}
+
 /// The table a change rebuilds, if it is a rebuild.
 fn rebuilt(change: &Change) -> Option<&TableName> {
     if let Change::Table(TableChange::RebuildTable { name, .. }) = change {
@@ -216,11 +223,23 @@ fn is_of(found: Option<&TableName>, table: &TableName) -> bool {
     })
 }
 
+#[cfg(test)]
+thread_local! {
+    /// How often this thread walked back for one change's rebuild.
+    pub(crate) static HEAD_WALKS: std::cell::Cell<usize> = const { std::cell::Cell::new(0) };
+    /// How often it checked every rebuild of a plan.
+    pub(crate) static WHOLE_PLAN_CHECKS: std::cell::Cell<usize> = const { std::cell::Cell::new(0) };
+    /// How many changes the looks back for an earlier rebuild read.
+    pub(crate) static READ_BACK: std::cell::Cell<usize> = const { std::cell::Cell::new(0) };
+}
+
 /// The position of the rebuild the change at `position` is a part of.
 ///
 /// The walk back is bounded by the run of foldable changes on one table: it
 /// stops at the first change that is not one of them.
 pub(crate) fn head_of(changes: &[PlannedChange], position: usize) -> Option<usize> {
+    #[cfg(test)]
+    HEAD_WALKS.with(|count| count.set(count.get() + 1));
     let table = foldable(&changes[position].change)?;
     for (at, before) in changes[..position].iter().enumerate().rev() {
         if let Some(name) = rebuilt(&before.change) {
@@ -231,6 +250,80 @@ pub(crate) fn head_of(changes: &[PlannedChange], position: usize) -> Option<usiz
         }
     }
     None
+}
+
+/// [`head_of`] for every change of a plan, in one pass over it.
+pub(crate) fn heads(changes: &[PlannedChange]) -> Vec<Option<usize>> {
+    let mut current: Option<(usize, &TableName)> = None;
+    changes
+        .iter()
+        .enumerate()
+        .map(|(at, planned)| {
+            if let Some(name) = rebuilt(&planned.change) {
+                current = Some((at, name));
+                return None;
+            }
+            let part = foldable(&planned.change);
+            current = current.filter(|(_, name)| is_of(part, name));
+            current.map(|(head, _)| head)
+        })
+        .collect()
+}
+
+/// [`heads`] for a loop that only asks which changes are parts. A plan with no
+/// rebuild has none, and gets no list as long as itself to say so.
+pub(crate) fn part_heads(changes: &[PlannedChange]) -> Vec<Option<usize>> {
+    if changes
+        .iter()
+        .any(|planned| rebuilt(&planned.change).is_some())
+    {
+        heads(changes)
+    } else {
+        Vec::new()
+    }
+}
+
+/// Refuses a plan that rebuilds a table twice, or holds a change of a rebuilt
+/// table apart from its rebuild: written on its own, it would act on the table
+/// before the copy or after, which is not the plan that was reviewed.
+fn each_rebuild_stands_whole(changes: &[PlannedChange]) -> Result<(), DialectError> {
+    #[cfg(test)]
+    WHOLE_PLAN_CHECKS.with(|count| count.set(count.get() + 1));
+    // A table's two names as SQLite compares them, to its rebuild.
+    let folded = |t: &TableName| (t.schema.to_ascii_lowercase(), t.name.to_ascii_lowercase());
+    let mut rebuilds = BTreeMap::new();
+    for (at, planned) in changes.iter().enumerate() {
+        if let Some(name) = rebuilt(&planned.change)
+            && rebuilds.insert(folded(name), (at, name)).is_some()
+        {
+            let shown = name.shown();
+            return Err(invalid(format!("`{shown}` is rebuilt twice in one plan")));
+        }
+    }
+    for (planned, head) in changes.iter().zip(heads(changes)) {
+        let own = foldable(&planned.change).and_then(|t| rebuilds.get(&folded(t)));
+        if let Some(&(at, name)) = own
+            && head != Some(at)
+        {
+            return Err(invalid(format!(
+                "a change of `{}` stands apart from the rebuild of that table; the changes a \
+                 rebuild performs follow it with nothing between",
+                name.shown()
+            )));
+        }
+    }
+    Ok(())
+}
+
+/// Whether no rebuild is ahead of the one at `head`. Read backwards: a later
+/// rebuild meets the one before it within that one's changes, so asking it of
+/// every head reads the plan once, whatever stands ahead of the first.
+fn first_rebuild(changes: &[PlannedChange], head: usize) -> bool {
+    !changes[..head].iter().rev().any(|planned| {
+        #[cfg(test)]
+        READ_BACK.with(|count| count.set(count.get() + 1));
+        rebuilt(&planned.change).is_some()
+    })
 }
 
 /// The parts of the rebuild of `table` at `head`.
@@ -283,6 +376,7 @@ pub(crate) fn emit(changes: &[PlannedChange], head: usize) -> Sql {
         layout: stored,
         statistics,
         max_rows,
+        rowid,
     }) = &changes[head].change
     else {
         return Err(invalid("this change is not a table rebuild".to_owned()));
@@ -291,27 +385,11 @@ pub(crate) fn emit(changes: &[PlannedChange], head: usize) -> Sql {
     stored
         .fits(before)
         .map_err(|why| invalid(format!("the rebuild of `{shown}`: {why}")))?;
-    if changes
-        .iter()
-        .filter(|planned| is_of(rebuilt(&planned.change), name))
-        .count()
-        > 1
-    {
-        return Err(invalid(format!("`{shown}` is rebuilt twice in one plan")));
-    }
-    // Written on its own, a change the rebuild performs would act on the table
-    // before the copy or after, which is not the plan that was reviewed. Asked
-    // here, once for each rebuild, so no other change reads the plan for it.
-    let end = head + 1 + parts(changes, head, name).count();
-    if changes
-        .iter()
-        .enumerate()
-        .any(|(at, planned)| !(head..end).contains(&at) && is_of(foldable(&planned.change), name))
-    {
-        return Err(invalid(format!(
-            "a change of `{shown}` stands apart from the rebuild of that table; the changes a \
-             rebuild performs follow it with nothing between"
-        )));
+    // Asked at the plan's first rebuild, of all of them: every pass over a plan
+    // emits that one, and no later one reads the whole plan again.
+    let first = first_rebuild(changes, head);
+    if first {
+        each_rebuild_stands_whole(changes)?;
     }
     let made = replayed(before, parts(changes, head, name))
         .map_err(|why| invalid(format!("the rebuild of `{shown}`: {why}")))?;
@@ -331,6 +409,13 @@ pub(crate) fn emit(changes: &[PlannedChange], head: usize) -> Sql {
             }
         })
         .collect();
+    // The risk gate reads the plan's statement, so it is held to the tables.
+    if *rowid != RowidColumns::between(alias(before), alias(after)) {
+        return Err(invalid(format!(
+            "the rebuild of `{shown}`: the plan does not say which column is the rowid as the two \
+             tables make it"
+        )));
+    }
     // The columns that stay keep the database's order, and new ones follow in
     // the declaration's (DEC-2950.28).
     let kept: Vec<&ColumnName> = before
@@ -391,7 +476,7 @@ pub(crate) fn emit(changes: &[PlannedChange], head: usize) -> Sql {
         statistics: *statistics,
         max_rows: *max_rows,
         key_changes: key_columns(before) != key_columns(after),
-        sequence: sequence(changes, head),
+        sequence: first.then(|| sequence(changes)),
         new_key,
     });
 
@@ -474,14 +559,8 @@ pub(crate) fn emit(changes: &[PlannedChange], head: usize) -> Sql {
 }
 
 /// What the plan does to the order of the tables and to the keys between them,
-/// for the first of its rebuilds to ask about: `None` for a later one.
-fn sequence(changes: &[PlannedChange], head: usize) -> Option<RebuildSequence> {
-    if changes[..head]
-        .iter()
-        .any(|planned| rebuilt(&planned.change).is_some())
-    {
-        return None;
-    }
+/// for the first of its rebuilds to ask about.
+fn sequence(changes: &[PlannedChange]) -> RebuildSequence {
     let mut found = RebuildSequence {
         rebuilds: Vec::new(),
         creates: Vec::new(),
@@ -533,7 +612,7 @@ fn sequence(changes: &[PlannedChange], head: usize) -> Option<RebuildSequence> {
             });
         }
     }
-    Some(found)
+    found
 }
 
 /// The column that is the table's rowid, if its key is.

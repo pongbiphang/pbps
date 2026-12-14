@@ -61,6 +61,7 @@ mod exclusions;
 mod modules;
 mod numbering;
 mod partitions;
+mod rebuild_fold;
 mod restoration;
 mod roles;
 mod rows;
@@ -133,6 +134,7 @@ use partitions::refusals::refuse_partition_changes;
 use partitions::refusals::{refuse_own_parts_of_dropped_columns, refuse_owns_after_copies};
 pub use partitions::rehearsal::{AdditionQuestion, Question, Questions, candidates, questions};
 use partitions::rehearsal::{leave_to_engine, record_additions, say_skipped};
+pub use rebuild_fold::unplanned_rebuilds;
 pub use restoration::restoration_comparison;
 use roles::diff_roles;
 pub(crate) use roles::member_depth;
@@ -371,6 +373,11 @@ pub(crate) fn rebuilding_by(
     let mut d = diff_partial_rebuilding(
         base, declared, dialect, hints, also, rebinding, purpose, screen, read_back,
     );
+    // Said of a plan and not by `diff_partial`, whose callers compare.
+    d.errors.extend(rebuild_fold::refuse_beside_columns(
+        dialect,
+        &d.changes.changes,
+    ));
     // Only an extended input takes the general route, and only then can an
     // annotation edge discharge a refusal that a module-only plan keeps: a
     // module-only plan never builds the contract, which needs the identity of
@@ -814,6 +821,14 @@ pub(crate) fn diff_partial_rebuilding(
         changes.extend(comments);
     }
     crate::order::drop_parameter_changes_of_rebuilt_indexes(&mut changes, |c| c);
+    let rebuilding = rebuild_fold::add_heads(
+        base,
+        declared,
+        &index.declared,
+        dialect,
+        hints,
+        &mut changes,
+    );
     let mut planned: Vec<PlannedChange> = changes.into_iter().map(PlannedChange::new).collect();
     for p in &mut planned {
         // Attached here, not looked up at emit time: the plan file is the
@@ -842,7 +857,16 @@ pub(crate) fn diff_partial_rebuilding(
     // (#1908). The cache keeps equal keys in their original order, as the
     // stable sort did, so the order is the same.
     crate::order::normalization::sort_draft(&mut planned, |p| facts.key(p));
-    let mut diffed = finish_sort(planned, base, declared, dialect, renames, errs);
+    // Only a plan given a head has parts to move, to place or to check.
+    let planned = if rebuilding {
+        rebuild_fold::gather(planned, dialect, hints)
+    } else {
+        planned
+    };
+    let mut diffed = finish_sort(planned, base, declared, dialect, renames, rebuilding, errs);
+    if rebuilding {
+        rebuild_fold::check_blocks(&diffed.changes.changes, dialect, &mut diffed.errors);
+    }
     say_why(
         given,
         declared.schema,

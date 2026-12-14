@@ -1407,7 +1407,63 @@ pub enum TableChange {
         /// bound is the plan's own, under its checksum, and `DEFAULT_REBUILD_MAX_ROWS`
         /// unless the project says otherwise. No default, as the two above.
         max_rows: u64,
+        /// The column that is the table's rowid on each side, asked of the
+        /// engine once, when the rebuild is planned. What moving it does to the
+        /// rows is read from here by the risk gate, the plan rules and the
+        /// plan's lines, so that none of them judges it from a column's types.
+        rowid: RowidColumns,
     },
+}
+
+/// What a rebuild does to the rowid of the columns that stay, where it moves. A
+/// column is the rowid by its type and its key together, so a change of either
+/// alone can move it. A column the plan adds under the name of one it drops is
+/// another column and is in neither: it holds no value yet.
+#[derive(
+    Debug, Clone, Default, PartialEq, Eq, serde::Serialize, serde::Deserialize, JsonSchema,
+)]
+#[serde(deny_unknown_fields)]
+pub struct RowidColumns {
+    /// The column that becomes the rowid: each row's rowid is replaced by the
+    /// value it holds.
+    pub taken: Option<ColumnName>,
+    /// The column that stops being the rowid: its values are kept, and a new row
+    /// is no longer numbered by it. The rows keep their rowids only where no
+    /// other column is `taken`.
+    pub given_up: Option<ColumnName>,
+}
+
+impl RowidColumns {
+    /// What the copy refuses of a column that becomes the rowid, in the words of
+    /// every line and finding that says one does.
+    pub const REFUSED: &'static str = "refuses a NULL or a value that is no integer";
+
+    /// Where the rowid goes from `was` to `is`.
+    pub fn between(was: Option<&ColumnName>, is: Option<&ColumnName>) -> Self {
+        if was == is {
+            return Self::default();
+        }
+        Self {
+            taken: is.cloned(),
+            given_up: was.cloned(),
+        }
+    }
+
+    /// What the rebuild's copy does to the stored values of `column` where it
+    /// retypes it, in the words of the plan's lines and of the plan rules.
+    pub fn conversion(&self, column: &ColumnName) -> String {
+        if self.taken.as_ref() == Some(column) {
+            format!(
+                "the table rebuild converts the column's value to an integer and replaces each \
+                 row's rowid with it, and {}",
+                Self::REFUSED
+            )
+        } else {
+            "the table rebuild converts each value by the column's new type affinity, and nothing \
+             checks the result"
+                .to_owned()
+        }
+    }
 }
 
 /// The rows a table rebuild may copy when nothing says otherwise: the
@@ -3480,10 +3536,15 @@ Change::Partition(PartitionChange::CopyTableRows(_)) | Change::Partition(Partiti
             Change::TypeValue(TypeValueChange::EnumRebuild { .. }) => {
                 r.insert(RiskClass::TypeRebuild);
             }
-            // The rewrite alone. What the rewrite does to columns and
-            // constraints is classed on the parts that follow it.
-            Change::Table(TableChange::RebuildTable { .. }) => {
+            // The rewrite, and what only the two shapes together say: a column
+            // that becomes the rowid replaces every row's, refusing a NULL or
+            // a value that is no integer. What the rewrite does to columns and
+            // constraints otherwise is classed on the parts that follow it.
+            Change::Table(TableChange::RebuildTable { rowid, .. }) => {
                 r.insert(RiskClass::TableRebuild);
+                if rowid.taken.is_some() {
+                    r.insert(RiskClass::Narrowing);
+                }
             }
             // An alteration carries the class only when the catalog could not show what stands
             // behind a function body or a dictionary it cannot read (DEC-2728.3); what the
@@ -4980,6 +5041,7 @@ mod tests {
     fn a_table_rebuild_is_gated_and_leaves_its_parts_their_own_classes() {
         let table = TableName::new("main", "t");
         let rebuild = Change::Table(TableChange::RebuildTable {
+            rowid: Default::default(),
             uid: "t_aaaaaa".parse().unwrap(),
             name: table.clone(),
             before: Box::default(),

@@ -3564,6 +3564,52 @@ It is on by default. `rehearse: false` under an environment and
 rehearsed. With no entry selected the plan carries no record. `apply` only
 displays the record and never acquires a scratch.
 
+#### Changes that rebuild the table (SQLite, DEC-2950.33)
+
+SQLite has no statement for a column's type or default, for a key, or for some
+column additions and constraint drops. `plan --db` (or `--env`) writes them as
+one `rebuild table` step per table: every row is copied into the table as it is
+declared, and the changes the step performs are listed under it as its parts,
+each with its own risk classes, beside the step's `table-rebuild`. A rebuild
+keeps the table's name and columns.
+
+The copy converts values by SQLite's type affinity and checks none, which the
+plan line says. A change of length alone moves no value, since SQLite enforces
+none.
+
+A column is the table's rowid when it alone is the primary key and its type is
+`integer`, so a retype, a respelling such as `integer(5)` to `integer`, or a
+change of the key alone can make it one. Each replaces every row's rowid with
+the column's value and refuses a row where that is NULL or no integer, so it is
+gated as `narrowing` on the rebuild and by `change.narrowing-on-data`, and the
+rebuild's line says so (DEC-2950.35). A column that stops being the rowid keeps
+its values, and it no longer numbers a new row, which the line says too. The
+rows keep their rowids as well, unless another column becomes the rowid: where
+the key moves from one `integer` column to another, each row's rowid becomes the
+new key's value.
+
+The plan is refused by name, and no plan file is written:
+
+- offline: a rebuild is made of what only the database holds. The identities
+  the run resolved are written all the same, and the plan against the database
+  reads them;
+- for a table with a foreign key in or out, one the model does not hold
+  included (not built yet);
+- for a table with a trigger the plan does not drop, an index no declaration
+  holds, or anything else in its stored text that a rebuild would not write
+  back;
+- for a table with more rows than the cap on the step, 1,000,000;
+- where the plan also adds, drops or renames a column of the table, or renames
+  the table: a rebuild is planned only where the table keeps its name and its
+  columns (DEC-2950.42). Offline too. The refusal asks for the column or name
+  change and the other changes in separate plans, and promises nothing about
+  them: each is checked when it is made, and may itself be refused (#3544).
+  Where the add or drop can itself be made only by a rebuild, as a column
+  `ADD COLUMN` does not take as declared or one named `rowid`, `_rowid_` or
+  `oid`, it says that rebuild is not built yet.
+
+A trigger on a table the plan only changes in place refuses nothing.
+
 #### The connected rehearsal (SQLite)
 
 On SQLite, `plan --db/--env` rehearses by default in process with no resolver

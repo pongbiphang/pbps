@@ -379,7 +379,13 @@ fn a_key_or_unique_column_is_refused_by_name_and_never_reaches_the_engine() {
     );
     let (bi, di) = (ids(&base, &[]), ids(&declared, &[]));
     let refusal = plan((&base, &bi), (&declared, &di), &Sqlite::default()).expect_err("refused");
-    assert!(refusal.contains("table rebuild"), "{refusal}");
+    assert!(
+        refusal.contains(
+            "the plan would drop the column `b`, beside what needs the table rebuilt (set \
+             primary key)"
+        ),
+        "{refusal}"
+    );
     assert!(
         bare_refusal(
             "CREATE TABLE t(a integer, b text, PRIMARY KEY (b))",

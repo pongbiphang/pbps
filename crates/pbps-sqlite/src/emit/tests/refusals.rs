@@ -23,7 +23,7 @@ enum Answer {
 fn answer(change: Change) -> Answer {
     match statements(&Sqlite::default(), change) {
         Ok(out) => panic!("a statement was written: {:?}", sql_text(&out)),
-        Err(DialectError::NotBuilt { part, .. }) if part.contains("table rebuild") => {
+        Err(DialectError::Invalid { message, .. }) if message.contains("table rebuild") => {
             Answer::Rebuild
         }
         Err(DialectError::Unsupported { .. }) => Answer::Unsupported,
