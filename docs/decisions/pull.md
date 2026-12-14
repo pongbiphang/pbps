@@ -2264,3 +2264,192 @@ Pinned by `an_index_placement_is_read_as_a_tables_is` and
 `a_plan_that_would_rebuild_an_index_in_a_tablespace_is_refused_by_name`,
 `an_index_built_in_a_tablespace_refuses_the_baseline` and
 `an_index_in_the_default_tablespace_stays_silent`.
+
+<a id="dec-3498-1"></a>
+
+**DEC-3498.1. A type `validate` refuses is left out of a pull and named, with what
+needs it (#3498).** `pull` of a database with a domain over `bit(3)` among ten
+others wrote nothing: "type `app.d_bit`: postgres has no type `bit(3)`". Tables,
+modules and roles were already left out one by one (DEC-902.1); a type was not, so
+one type refused the whole adoption (measured on PostgreSQL 18 with the issue's
+database, and with the type under a table, under a domain chain and under a function
+taking it).
+
+- **Rule.** Each enum and domain the dialect's `validate_type` refuses is taken out
+  and named: "type `app.d_bit` was left out: `pbps validate` refuses its
+  declaration — <reason>". Its comment goes with it. Whole-schema checks stay in
+  the staged check (DEC-902.1), unchanged.
+- **What needs it goes with it, and says so.** A domain whose base is a type that
+  was left out, and a table with a column whose type (an array's element too) is
+  one, are left out in turn, so a chain of domains is followed. Each is named with the type it needed: "table
+  `app.direct` was left out: column `b` is of the type `app.d_bit`, which was left
+  out". No rule of dependents is shared with the other kinds: each kind of
+  leave-out has its own loop (a trigger goes with its table, a partition with its
+  parent), and this is one more beside them, not a general mechanism. The domains
+  are followed from the types left out through an index from each base type to the
+  domains over it, built in one pass, so each domain is visited once whatever the
+  length or order of its chain (round 2 of review of #3511 found the first form
+  rescanned every type once per level); the tables are scanned once after.
+- **What is not followed.** A view or routine that merely mentions a left-out type
+  in its text or arguments is written, as one that mentions a left-out table is:
+  the reader does not parse SQL, and `validate` does not refuse it. Before this the
+  whole pull failed, so it is no regression.
+- **The count.** `adopt::pulled_line` counts after the leaving out, so a left-out
+  type is not in "Pulled ... type(s)".
+- **What hangs off a left-out table (rounds 6 and 7 of #3511).** A table is left out whole;
+  the tables that stay are not edited. See DEC-3498.3 for the rule and for the foreign keys
+  that point at it. (Round 6 removed those keys here and round 7 showed the removal wrong:
+  the baseline and the next plan read the catalog again.)
+
+- **Pinned by** the unit
+  `a_refused_type_is_left_out_with_what_needs_it_and_the_rest_stays` and the live
+  (`flow_pg`, PostgreSQL 18)
+  `a_type_validate_refuses_is_left_out_and_named_and_the_other_ten_are_pulled` and
+  `what_needs_a_left_out_type_is_left_out_with_it_and_a_table_that_does_not_is_written`:
+  the project written passes `validate`, and pulling it again mints no identity and
+  plans empty after a baseline.
+
+<a id="dec-3498-2"></a>
+
+**DEC-3498.2. A left-out object that has a recorded identity refuses the pull; it is
+never read as absent (#3498, review of #3511).** A table or type the pull leaves out
+exists in the database: hidden, not absent. Before this, a managed table left out
+(a column of a type the dialect cannot spell, a declaration `validate` refuses, a
+parent whose partition is refused, or a column of a type left out by DEC-3498.1) was
+removed from the pulled schema, `pull --force` deleted its declaration file, and only
+then asked for `drop-table`, because `DropTableNeedsReason` permits publication.
+Measured on PostgreSQL 18 on master for the kinds that already existed, so the hole
+was not this PR's alone.
+
+- **One path.** Every place that leaves a table out records it in `TakenOut::gone`, with why
+  and whether the user NAMED its parent (`TakenOut::leave_out`, called by
+  `adopt::note_left_out_table` and by the loop that hands partitions over), and also a
+  `LimitationTarget::Relation` limitation for the warnings and the limitation list; a type
+  left out is a `LimitationTarget::Type` one, with each transitively omitted domain. A
+  reader's own omission has only the limitation. `adopt::left_out_of_recorded` answers for
+  tables from `gone` (every entry not named by the user) and from the limitations of the
+  tables not in `gone`, so a pass cannot forget one of two sources (round 10 of #3511: a
+  partition of a parent pg_partman STARTED to maintain was in `gone` only, and `pull
+  --force` wrote the parent without it and asked for a drop reason; measured identical on
+  the merge base, so not introduced here). It collects the ones whose name has a recorded identity into
+  `pbps_diff::LeftOut`, and `resolve_pulled` returns `MissingType` or `MissingTable`
+  for a recorded name that is absent from the pulled schema and has a reason, before
+  anything is published (the same bail as an unrepresentable type, DEC-1635.2). A
+  table with no reason is gone and goes the `DropTableNeedsReason` way, unchanged; a
+  fresh adoption has no identity to retire and still skips and names the object.
+- **A view of the table's name is not the table (review of #3511, round 2).** Relations
+  share one namespace, so a `Relation` limitation speaks of a left-out TABLE exactly
+  when no module of that name is known to the pull: held (`schema.modules`, as a
+  `Named` module) or unmanaged (`unmanaged_modules`); `adopt::left_out_of_recorded` asks
+  that of sets built once. A recorded table dropped and replaced by a view is then a drop to
+  be decided, not a table that was left out. This is exact because of how each engine
+  reads: PostgreSQL mirrors every module limitation in `unmanaged_modules` (`catalog.rs`,
+  `note_module`) except a view it holds that has a column default (`introspect.rs`, the
+  held view), which the held side of the rule covers; SQLite's `unmanaged()` pushes both,
+  and a held view carries no limitation; SQL Server emits `SharedModule` for its modules
+  and never `Relation`, so a `Relation` limitation there is a table's, and its single
+  object namespace means the table and a module cannot both hold the name. A routine or
+  trigger is in no relation namespace and hides nothing.
+- **The words: the cause, and no way to retry (round 13 of #3511).** The blocker says the
+  object exists in the database and was left out because of the reason each pass already
+  records, and that its identity remains recorded so pull will not publish its absence. It
+  says nothing of how to retry: no flag to add, no command, no "then run the same pull
+  again", no mention of `--force`. Rounds 3, 4, 5, 8, 9, 11 and 13 each found a retry
+  sentence false on one path (the database fix, the extension flags, `--force`, a
+  hand-over of partitions, a recorded type "removed" and so dropped); the right retry
+  depends on the reason AND on the command the user ran AND on what is recorded, and a
+  sentence that cannot be right on every path is worse than none. How to retry is not said
+  here (design issue #3522). The pull-time WARNING
+  "To manage it: pbps pull --extension x" is the base's text (DEC-2447.12) and is
+  unchanged. The blocker speaks of no drop and offers no drop command.
+  Measured on PostgreSQL 18, and still pinned as behaviour (not as a sentence): the same pull
+  succeeds once the condition is gone from the database, and a managed provider (by flag or by
+  declaration) takes a table left out for it back.
+- **What hangs off it.** The pull refuses whole, so a trigger, partition or grant of a
+  left-out managed table is not published as a deletion either; the live test has a
+  trigger on the table. For the same reason no foreign key dangles here: nothing is
+  published (DEC-3498.3 settles the keys of a table that has no recorded identity).
+- **The other kinds.** Sequences and modules have no recorded identity, so there is
+  nothing for `resolve_pulled` to retire; a refused module is already named in
+  `unmanaged_modules` and left untouched. A role `validate` refuses is a reserved
+  name (`PUBLIC`, `pg_`) that cannot hold a recorded identity.
+- **The exception: a partition handed to an external manager.** `pull --partitions-external
+  <parent>` takes the parent's partitions out of the declarations because the user asked,
+  in the open, for another tool to own them. A partition the project holds is then a drop
+  decision by design (DEC-1533.1: handing partitions over is made by dropping or detaching
+  them in a plan of their own first), not a hidden table: `hand_over_external_partitions`
+  records those partitions as `requested`, which `left_out_of_recorded` does not refuse, and
+  the pull asks for `drop-table` with its reason. A parent found only in pg_partman's
+  catalog is NOT requested: its recorded partitions are refused whole, since nobody said
+  they leave the project. Writers of `gone`, each unrequested
+  but the named loop: providers, pg_partman's template, the types' tables, tables `validate`
+  refuses, the tree of a refused partition, orphan partitions, and the partitions of an
+  external parent (requested iff the parent was named).
+- **Pinned by** the unit `a_recorded_table_left_out_is_hidden_and_one_that_is_gone_is_dropped`,
+  `a_left_out_table_is_said_to_exist_and_is_not_offered_a_drop` and, for the chain
+  ordered child-before-parent and the limitations,
+  `a_relation_limitation_is_a_tables_only_where_no_module_has_the_name`, `a_refused_type_is_left_out_with_what_needs_it_and_the_rest_stays` and
+  `a_long_domain_chain_over_a_refused_type_is_left_out_whole_in_any_order`; and the live
+  `a_recorded_partition_handed_to_an_external_manager_still_asks_for_its_drop_reason`
+  (the exception's negative), the live
+  `a_recorded_table_left_out_for_an_unmanaged_extension_is_restored_by_managing_it` (the
+  retry by flag and by declaration), the unit `each_left_out_table_carries_the_reason_its_pass_recorded`, the live
+  `a_recorded_table_replaced_by_a_view_of_its_name_is_dropped_and_not_read_as_left_out`
+  (a materialized view, and a held view with a column default) and the live
+  `a_recorded_table_or_type_that_is_left_out_is_refused_whole_and_not_read_as_absent`
+  (the three causes, declarations and identity files byte-equal, the fresh adoption
+  that skips, the table that really disappeared).
+
+<a id="dec-3498-3"></a>
+
+**DEC-3498.3. An adoption pass leaves whole tables and types out; it never edits a table
+that stays (#3511, rounds 6 and 7).** An adoption pass is a decision of the pull alone:
+`baseline`, `plan` and every other command read the catalog again and know nothing of it.
+Leaving a TABLE out is safe for all of them, since an undeclared, unrecorded table is
+simply unmanaged. Changing a table that STAYS is not, since that table is managed and the
+other reads still see what the pass took out. Round 6 removed the foreign key of a child
+to a table the pull left out (the declarations then could not name an absent table);
+round 7 measured the consequence on PostgreSQL 18: `baseline` recorded the key and the next
+`plan --db` proposed `- foreign key c_pid_fkey` on a live constraint nobody asked to drop.
+The reader's own omission is consistent because the reader drops the key in every read.
+So the rule: **a foreign key from a table that stays to a table an adoption pass left out is
+KEPT as the database holds it, and the pull says so**, one notice and one limitation on the
+table that stays, naming the key and the left-out table and saying the declarations cannot
+be built on an empty database until that table can be declared. The warning says why the
+table was left out itself, from the reason recorded where it was taken out (`TakenOut::gone`
+maps each table to it), since not every table has a warning of its own (a pg_partman
+template or a partition handed over by request has a notice at most). Measured: a key to a
+partition handed over by `--partitions-external` never reaches this pass, as the reader drops
+it first in its own words. Nothing re-states the key, so the sentence cannot print it wrongly (its
+referential actions, say). `name_keys_to_left_out_tables` is the one place, after the last
+pass that takes a table out, beside the triggers and grants of the same kind.
+A kept key is a NOTICE (`onboarding_notices`), not a warning, so the summary of a pull, which
+counts the warnings as what "could not be expressed and was left out", does not count it
+(round 13 of #3511): a table left out with two incoming keys is one omission and two notices.
+- **Only the tables the passes took out.** They are recorded where a table is taken out
+  (`TakenOut::gone`, filled by `TakenOut::leave_out`, which every pass must call and which
+  is also the record the refusal of a recorded identity answers from (DEC-3498.2)); a snapshot of the names on entry would miss the passes that run before the
+  function holding the call. A key the reader kept to a table it never handed over is none
+  of this pass's: measured, the readers keep none (PostgreSQL reads every non-system schema
+  and drops a key to an extension's table in its own words; SQL Server, by reading
+  `pbps-mssql`'s introspection, drops a key to a table outside the declarations in its own
+  words, its containers not started).
+- **Measured with the key kept** (PostgreSQL 18, a refused domain and an unmanaged
+  extension's type): `validate` passes; `baseline` and `plan --db` plan no change at all (no
+  drop, no add); a second `pull` mints 0 identities and writes byte-equal files. On the
+  pushed head with the key removed, the same sequence's plan proposes the drop.
+- **What each adoption pass touches** (the sweep): the type, provider and `validate` passes
+  and the partition tree take whole tables, types, sequences, modules and roles out and edit
+  no table that stays. `leave_out_unmanaged_classes` takes an unmanaged operator class's
+  index or exclusion constraint out of a table that stays, which is consistent because the
+  managed reads make the same omission (DEC-3286.1, `pull_wanting`). The external-partition
+  hand-over sets the parent's `external` flag by request (DEC-1533.1, a pre-existing
+  decision this PR does not touch; not re-measured here). Grants on a left-out table
+  (`narrow_role`) and a trigger on it are left out of the declarations; measured, a baseline
+  then a plan proposes nothing for either (the managed reads treat both as unmanaged). A view
+  over it is written as it is: pull never writes `depends_on` for a table.
+- **Pinned by** the unit `a_foreign_key_to_a_table_an_adoption_pass_leaves_out_is_kept_and_named`
+  (each way a table is taken out; the key to a table that stays and one to a table no pass
+  took out are not mentioned), `a_kept_key_is_a_notice_and_never_an_omission` (the count) and
+  the live `a_foreign_key_to_a_table_that_is_left_out_is_kept_and_named` (through `validate`,
+  `baseline`, `plan --db` and a second `pull`, for both sites, and the summary's count).

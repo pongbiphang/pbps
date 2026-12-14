@@ -184,6 +184,7 @@ fn decision_count(blocker: &Blocker) -> Option<usize> {
         | Blocker::RenameTargetExists { .. }
         | Blocker::UnrepresentableName { .. }
         | Blocker::MissingType { .. }
+        | Blocker::MissingTable { .. }
         | Blocker::MoveNotBesideDefault { .. } => None,
     }
 }
@@ -427,6 +428,7 @@ fn batch_flags(blocker: &Blocker, fixed: &mut Vec<String>, choices: &mut Vec<Str
         | Blocker::RenameTargetExists { .. }
         | Blocker::UnrepresentableName { .. }
         | Blocker::MissingType { .. }
+        | Blocker::MissingTable { .. }
         | Blocker::MoveNotBesideDefault { .. } => {}
     }
 }
@@ -891,6 +893,7 @@ pub fn blocker_finding(b: &Blocker) -> crate::output::Finding {
             Blocker::UnrepresentableName { .. } => "identity.unrepresentable-name",
             Blocker::MoveNotBesideDefault { .. } => "identity.move-not-beside-default",
             Blocker::MissingType { .. } => "identity.missing-type",
+            Blocker::MissingTable { .. } => "identity.missing-table",
         }
     }
     let text = one_blocker(b);
@@ -905,6 +908,17 @@ pub fn blocker_finding(b: &Blocker) -> crate::output::Finding {
     } else {
         f.remedy(remedy)
     }
+}
+
+/// A table or type the database has and the pull left out: said as that, never as a drop,
+/// with the reason the pass that left it out recorded (DEC-3498.2). How to retry is not said
+/// here: it depends on the reason and on the command the user ran, and a sentence that is
+/// wrong on one path is worse than none (#3522).
+fn left_out_text(kind: &str, name: &str, why: &str) -> String {
+    format!(
+        "  {kind} `{name}` exists in the database and was left out of the pull: {why}. Its \
+         identity remains recorded, so pull will not publish its absence.\n"
+    )
 }
 
 fn one_blocker(b: &Blocker) -> String {
@@ -944,17 +958,18 @@ fn one_blocker(b: &Blocker) -> String {
         Blocker::MissingType {
             name,
             unrepresentable,
-        } => {
-            let why = match unrepresentable {
-                Some(detail) => format!("is unrepresentable: {detail}"),
-                None => "is absent from the pulled schema".into(),
-            };
-            format!(
-                "  type `{name}` {why}; its identity remains recorded; \
-                 pull cannot record a drop without explicit human intent\n",
+        } => match unrepresentable {
+            Some(detail) => left_out_text("type", &name.shown().to_string(), detail),
+            None => format!(
+                "  type `{name}` is absent from the pulled schema; its identity remains \
+                     recorded; pull cannot record a drop without explicit human intent\n",
                 name = name.shown()
-            )
-        }
+            ),
+        },
+        Blocker::MissingTable {
+            name,
+            unrepresentable,
+        } => left_out_text("table", &name.shown().to_string(), unrepresentable),
         Blocker::ProvisionalTableIdentity { from, to, blocker } => format!(
             "  if {from} -> {to} is what you meant (provisional table identity):\n{}",
             one_blocker(blocker),
@@ -4372,6 +4387,39 @@ mod tests {
         assert!(finding.message.contains("a.b"), "{finding:?}");
     }
 
+    /// A recorded table the pull left out exists: its blocker says so with the reason, offers no
+    /// drop, and says nothing of how to retry: that depends on the reason and on the command the
+    /// user ran, and a sentence wrong on one path is worse than none (DEC-3498.2). **Negative**:
+    /// no flag, command or instruction appears.
+    #[test]
+    fn a_left_out_table_is_said_to_exist_and_is_not_offered_a_drop() {
+        let blocker = Blocker::MissingTable {
+            name: "app.t".parse().unwrap(),
+            unrepresentable: "column `b` is of the type `app.d_bit`, which was left out".into(),
+        };
+        let finding = blocker_finding(&blocker);
+        assert_eq!(finding.id, "identity.missing-table");
+        assert!(
+            finding
+                .message
+                .contains("table `app.t` exists in the database")
+        );
+        assert!(finding.message.contains("app.d_bit"), "{finding:?}");
+        assert!(!finding.message.contains("drop"), "{finding:?}");
+        for recipe in [
+            "--force",
+            "--extension",
+            "--partitions-external",
+            "same pull",
+            "pull again",
+            "remove what",
+            "Declare it",
+        ] {
+            assert!(!finding.message.contains(recipe), "{recipe}: {finding:?}");
+        }
+        assert!(finding.remedy.is_none());
+    }
+
     #[test]
     fn missing_type_diagnostics_distinguish_absence_from_unrepresentability() {
         for detail in [None, Some("domain base app._mood is unsupported".into())] {
@@ -4382,10 +4430,15 @@ mod tests {
             let finding = blocker_finding(&blocker);
             assert_eq!(finding.id, "identity.missing-type");
             assert!(finding.message.contains("app.mood"), "{finding:?}");
-            assert!(finding.message.contains("pull cannot record a drop"));
+            // An absence still says pull cannot record a drop; an object that exists says
+            // so and speaks of no drop (DEC-3498.2).
+            assert_eq!(
+                finding.message.contains("pull cannot record a drop"),
+                detail.is_none()
+            );
             assert_eq!(finding.message.contains("is absent"), detail.is_none());
             assert_eq!(
-                finding.message.contains("is unrepresentable"),
+                finding.message.contains("exists in the database"),
                 detail.is_some()
             );
             if let Some(detail) = detail {
