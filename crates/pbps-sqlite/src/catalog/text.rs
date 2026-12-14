@@ -306,6 +306,12 @@ thread_local! {
     static LEXED_BYTES: std::cell::Cell<usize> = const { std::cell::Cell::new(0) };
 }
 
+#[cfg(test)]
+thread_local! {
+    /// How many tokens this thread's parsers read, one for each time.
+    static TOKENS_READ: std::cell::Cell<usize> = const { std::cell::Cell::new(0) };
+}
+
 /// The bytes this thread has handed to the tokenizer: what a test measures the work by.
 #[cfg(test)]
 pub(crate) fn lexed_bytes() -> usize {
@@ -531,11 +537,18 @@ impl<'a> Parser<'a> {
         })
     }
 
+    /// The token at `at`. Every read of one comes through here, so that a test
+    /// can hold a parse to the length of its text.
+    fn token(&self, at: usize) -> Option<Tok<'a>> {
+        #[cfg(test)]
+        TOKENS_READ.with(|count| count.set(count.get() + 1));
+        self.toks.get(at).copied()
+    }
+
     /// An error that names the object, what was expected and where.
     fn fail(&self, what: &str) -> Unread {
         let near: String = self
-            .toks
-            .get(self.at)
+            .token(self.at)
             .map(|t| t.text.chars().take(24).collect())
             .unwrap_or_default();
         let place = if near.is_empty() {
@@ -549,11 +562,11 @@ impl<'a> Parser<'a> {
     }
 
     fn peek(&self) -> Option<Tok<'a>> {
-        self.toks.get(self.at).copied()
+        self.token(self.at)
     }
 
     fn peek_at(&self, ahead: usize) -> Option<Tok<'a>> {
-        self.toks.get(self.at + ahead).copied()
+        self.token(self.at + ahead)
     }
 
     fn word_is(tok: Option<Tok<'_>>, word: &str) -> bool {
@@ -645,10 +658,10 @@ impl<'a> Parser<'a> {
         };
         let mut depth = 0usize;
         let mut i = self.at;
-        while let Some(tok) = self.toks.get(i) {
-            if Self::punct_is(Some(*tok), '(') {
+        while let Some(tok) = self.token(i) {
+            if Self::punct_is(Some(tok), '(') {
                 depth += 1;
-            } else if Self::punct_is(Some(*tok), ')') {
+            } else if Self::punct_is(Some(tok), ')') {
                 depth = depth.saturating_sub(1);
                 if depth == 0 {
                     self.at = i + 1;
@@ -660,12 +673,10 @@ impl<'a> Parser<'a> {
         Err(self.fail("a parenthesis that is never closed"))
     }
 
-    /// The tokens that lie between two byte offsets.
-    fn tokens_between(&self, from: usize, to: usize) -> impl Iterator<Item = Tok<'a>> + '_ {
-        self.toks
-            .iter()
-            .copied()
-            .filter(move |t| t.start >= from && t.end <= to)
+    /// The tokens between the `(` at `open` and the `)` at `close`, both by
+    /// index: it costs what the group is long, not what the statement is.
+    fn tokens_between(&self, open: usize, close: usize) -> impl Iterator<Item = Tok<'a>> + '_ {
+        (open + 1..close).filter_map(|at| self.token(at))
     }
 
     /// The text of a byte range with the white space at its ends removed.
@@ -788,10 +799,12 @@ fn item(p: &mut Parser<'_>, out: &mut TableText) -> Result<(), Unread> {
         }
         table_constraint(p, out)
     } else {
+        // Only table constraints follow a table constraint, so the last one
+        // says whether any came: a column does not walk those before it.
         if out
             .constraints
-            .iter()
-            .any(|c| matches!(c.place, Place::Table))
+            .last()
+            .is_some_and(|c| matches!(c.place, Place::Table))
         {
             return Err(p.fail("a column after a table constraint"));
         }
@@ -870,13 +883,16 @@ fn column(p: &mut Parser<'_>, out: &mut TableText) -> Result<(), Unread> {
             Class::Punct if Parser::punct_is(Some(tok), '(') => {
                 // The arguments of a type: numbers, signs and a comma, with
                 // comments and layout between them.
-                let (from, to) = p.group()?;
-                let plain = p.tokens_between(from, to).all(|t| match t.class {
+                let open = p.at;
+                let (_, to) = p.group()?;
+                // The cursor stands after the `)`.
+                let close = p.at - 1;
+                let plain = p.tokens_between(open, close).all(|t| match t.class {
                     Class::Number => true,
                     Class::Punct => t.text.len() == 1 && matches!(t.text, "," | "+" | "-"),
                     Class::Word | Class::Name | Class::Str => false,
                 });
-                if !plain || p.tokens_between(from, to).next().is_none() {
+                if !plain || p.tokens_between(open, close).next().is_none() {
                     return Err(p.fail("a type argument that is not a number"));
                 }
                 // `to` is the closing parenthesis, one byte.
@@ -1297,7 +1313,7 @@ pub(crate) fn index(object: &str, sql: &str) -> Result<IndexText, Unread> {
     // last are kept (measured: the engine keeps them), and only the white
     // space at the two ends is removed.
     let filter = if p.eat_word("where") {
-        let from = p.toks.get(p.at - 1).map_or(0, |t| t.end);
+        let from = p.token(p.at - 1).map_or(0, |t| t.end);
         let text = p.trimmed(from, sql.len());
         if !lexis::has_token(text) {
             return Err(p.fail("a `WHERE` with no predicate"));
@@ -1335,7 +1351,7 @@ pub(crate) fn view(object: &str, sql: &str) -> Result<ViewText, Unread> {
     // Everything the engine stored after the `AS`, to the end of the stored
     // text, comments included (measured), with only the white space at the two
     // ends removed.
-    let from = p.toks.get(p.at - 1).map_or(0, |t| t.end);
+    let from = p.token(p.at - 1).map_or(0, |t| t.end);
     let body = p.trimmed(from, sql.len()).to_owned();
     if !lexis::has_token(&body) {
         return Err(p.fail("a view with no body"));
@@ -1507,7 +1523,7 @@ pub(crate) fn trigger(object: &str, sql: &str) -> Result<TriggerText, Unread> {
     let name = trigger_name(&mut p)?;
     // Everything the engine stored after the name, comments included
     // (measured), with only the white space at the two ends removed.
-    let from = p.toks.get(p.at - 1).map_or(0, |t| t.end);
+    let from = p.token(p.at - 1).map_or(0, |t| t.end);
     let definition = p.trimmed(from, sql.len()).to_owned();
     let Some(on) = on_clause(&mut p) else {
         return Err(p.fail("a trigger with no `ON` clause"));

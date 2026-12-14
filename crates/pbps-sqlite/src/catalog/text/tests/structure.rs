@@ -2,8 +2,8 @@
 //! the subset and compares the whole result, so a field that moves is seen.
 
 use super::super::{
-    Conflict, Constraint, Deferral, Kind, Marked, Marker, Place, Reaction, TableText, Target,
-    Timing, index, qualifies, stored_trigger_head, table, trigger, trigger_head, view,
+    Conflict, Constraint, Deferral, Kind, Marked, Marker, Place, Reaction, TOKENS_READ, TableText,
+    Target, Timing, index, qualifies, stored_trigger_head, table, trigger, trigger_head, view,
 };
 use super::facts::stored;
 use crate::tests::Fresh;
@@ -874,4 +874,27 @@ fn a_stored_triggers_head_is_what_the_statement_then_its_definition_gave() {
     ] {
         assert_eq!(stored_trigger_head("g", sql), pair("g", sql), "{sql}");
     }
+}
+
+/// Reading a table costs what its text is long: a type's arguments and a
+/// group are read where they stand, not looked for among all the tokens.
+#[test]
+fn a_wide_table_reads_each_token_a_bounded_number_of_times() {
+    let read = |count: usize| {
+        let columns: Vec<String> = (0..count)
+            .map(|at| format!("c{at} varchar(10) NOT NULL DEFAULT ('x') CHECK (c{at} <> '')"))
+            .collect();
+        let sql = format!("CREATE TABLE t ({})", columns.join(", "));
+        TOKENS_READ.set(0);
+        table("t", &sql).expect("read");
+        TOKENS_READ.get()
+    };
+    let (small, large) = (read(100), read(400));
+    // More than the tokens of 100 columns, so a count that saw little does not
+    // pass.
+    assert!(small >= 1_800, "{small}");
+    assert!(
+        large <= 5 * small,
+        "{small} for 100 columns, {large} for 400"
+    );
 }
