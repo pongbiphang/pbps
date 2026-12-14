@@ -3624,11 +3624,13 @@ rewritten, but the catalog is written past the engine's `ALTER TABLE`.
   maintainer's decision on #3485): the rebuild's ordering and admission stay as
   they are. Likewise a plan with a rename, or with a retype that cannot be
   written, is planned as before.
-- **A table made and dropped moves the schema cookie.** Measured on the bundled
+- **A view made and dropped moves the schema cookie.** Measured on the bundled
   3.54.1 in both rollback-journal and WAL mode: after `writable_schema = RESET`
   alone, a second connection that had read the schema still answers the old type
-  once the transaction has committed, and after the `CREATE TABLE` it reads the
-  new one. `PRAGMA schema_version` is not written by hand.
+  once the transaction has committed, and after the view it reads the new one.
+  `PRAGMA schema_version` is not written by hand. Not a table: `DROP TABLE` also
+  deletes the `sqlite_stat1` and `sqlite_stat4` rows held under its name, which a
+  table renamed away leaves there, and `DROP VIEW` leaves them (measured).
 - **The switch outlives a rollback** (measured), so the guard that owns the
   plan's transaction turns it off on every way out, and the rehearsal refuses an
   edit outside such a transaction.

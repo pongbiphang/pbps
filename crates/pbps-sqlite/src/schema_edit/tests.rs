@@ -79,7 +79,7 @@ const TYPES: &str = "SELECT lower(type) FROM pragma_table_xinfo('t') ORDER BY ci
 const TEXT: &str = "SELECT sql FROM sqlite_schema WHERE name = 't'";
 
 /// In either journal, a second connection that had read the schema reads the
-/// new types: the table made and dropped is what tells it to read again.
+/// new types: the view made and dropped is what tells it to read again.
 #[test]
 fn the_edit_retypes_without_writing_a_row_and_other_connections_see_it() {
     for journal in ["delete", "wal"] {
@@ -225,10 +225,10 @@ fn a_plan_that_asks_beyond_the_admission_is_refused_where_it_is_written() {
     assert!(statements(&elsewhere, STORED, &[retype("b", "int", "bigint")]).is_err());
 }
 
-/// Only what shares a table's namespace takes the name the edit makes its table
+/// Only what shares a view's namespace takes the name the edit makes its view
 /// under: a trigger of that name stands beside it, and is left.
 #[test]
-fn a_trigger_named_like_the_edits_table_does_not_refuse_it() {
+fn a_trigger_named_like_the_edits_view_does_not_refuse_it() {
     let mut db = Fresh::memory();
     filled(&mut db);
     let c = db.connection();
@@ -272,4 +272,93 @@ fn the_quick_check_names_the_table_whatever_its_name_is() {
             assert_eq!(ran.is_ok(), runs, "{table}, {broken}: {ran:?}");
         }
     }
+}
+
+/// Everything the statements could change: the schema's rows, every row of
+/// every table SQLite keeps for itself, and the connection's states.
+fn held(c: &Connection) -> Vec<String> {
+    let mut out = read(
+        c,
+        "SELECT quote(rowid) || quote(type) || quote(name) || quote(tbl_name) || \
+         quote(rootpage) || quote(sql) FROM sqlite_schema ORDER BY rowid",
+    );
+    let kept = read(
+        c,
+        "SELECT name FROM sqlite_schema WHERE name GLOB 'sqlite_*' AND type = 'table' \
+         ORDER BY name",
+    );
+    assert_eq!(kept, ["sqlite_sequence", "sqlite_stat1", "sqlite_stat4"]);
+    for table in kept {
+        let row: Vec<String> = pragma::columns(c, &table)
+            .expect("columns")
+            .iter()
+            .map(|column| format!("quote({})", column.text(table_xinfo::NAME).expect("name")))
+            .collect();
+        let row = row.join(" || ',' || ");
+        out.extend(read(
+            c,
+            &format!("SELECT '{table}: ' || {row} FROM {table}"),
+        ));
+    }
+    for state in [
+        "schema_version",
+        "user_version",
+        "application_id",
+        "foreign_keys",
+        "writable_schema",
+        "legacy_alter_table",
+        "journal_mode",
+        "auto_vacuum",
+    ] {
+        let said = read(c, &format!("PRAGMA {state}")).join(",");
+        out.push(format!("{state}={said}"));
+    }
+    out
+}
+
+/// Beside the edited table's text and the schema's version, an edit leaves all
+/// of it: here, too, the statistics a table renamed away left under the name
+/// of the view the edit creates, which dropping a table of that name deletes.
+#[test]
+fn an_edit_changes_the_one_text_and_nothing_else_the_database_holds() {
+    let mut db = Fresh::memory();
+    filled(&mut db);
+    let c = db.connection();
+    c.execute_batch(
+        "CREATE TABLE s (id integer PRIMARY KEY AUTOINCREMENT, v); CREATE INDEX s_v ON s (v); \
+         CREATE TRIGGER s_in AFTER INSERT ON s BEGIN INSERT INTO log VALUES (new.v); END; \
+         INSERT INTO s (v) VALUES (1), (2), (2); \
+         CREATE TABLE __pbps_schema_cookie (a, b); \
+         CREATE INDEX left_a ON __pbps_schema_cookie (a); \
+         INSERT INTO __pbps_schema_cookie VALUES (1, 2), (1, 3), (4, 5); \
+         ANALYZE; ALTER TABLE __pbps_schema_cookie RENAME TO renamed; \
+         INSERT INTO sqlite_sequence VALUES ('__pbps_schema_cookie', 9); \
+         PRAGMA user_version = 7; PRAGMA application_id = 42",
+    )
+    .expect("furnished");
+    let before = held(c);
+    for under in ["sqlite_sequence", "sqlite_stat1", "sqlite_stat4"] {
+        let row = format!("{under}: '__pbps_schema_cookie'");
+        assert!(before.iter().any(|line| line.starts_with(&row)), "{under}");
+    }
+    run(c, &edit()).expect("runs");
+    let after = held(c);
+    let version = |lines: &[String]| {
+        let at = lines
+            .iter()
+            .position(|line| line.starts_with("schema_version="));
+        at.map(|at| lines[at].clone()).expect("a version")
+    };
+    assert_ne!(version(&before), version(&after));
+    let expected: Vec<String> = before
+        .iter()
+        .map(|line| {
+            if line.starts_with("schema_version=") {
+                version(&after)
+            } else {
+                line.replace("a varchar(10) NOT NULL, b int", "a text NOT NULL, b bigint")
+            }
+        })
+        .collect();
+    assert_eq!(after, expected);
 }

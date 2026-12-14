@@ -14,9 +14,9 @@ use crate::pragma::table_xinfo;
 use crate::validate::invalid;
 use crate::{pragma, retype, types};
 
-/// The table the edit creates and drops. SQLite keeps a counter of the schema's
-/// changes that every connection compares with the one it read the schema at,
-/// and writing `sqlite_schema` does not move it; creating a table does.
+/// The view the edit creates and drops: that moves SQLite's count of schema
+/// changes, which writing `sqlite_schema` does not. Dropping a table would also
+/// delete the statistics held under its name.
 const SCHEMA_COOKIE: &str = "__pbps_schema_cookie";
 
 /// Why a plan with an edit is refused outside one transaction: its statements
@@ -92,9 +92,9 @@ pub(crate) fn statements(
         ),
         // Turns the switch off and reads the schema again.
         statement("PRAGMA writable_schema = RESET".to_owned()),
-        statement(["CREATE TABLE ", &cookie, "(x)"].concat()),
+        statement(["CREATE VIEW ", &cookie, " AS SELECT 1"].concat()),
         marked(
-            ["DROP TABLE ", &cookie].concat(),
+            ["DROP VIEW ", &cookie].concat(),
             SchemaEditStep::Confirm { edited, types },
         ),
     ])
@@ -124,7 +124,7 @@ pub fn precheck(c: &Connection, check: &SchemaEditCheck) -> Result<(), DbError> 
                 &[Value::Text(SCHEMA_COOKIE.to_owned())],
             )?;
             if !held.is_empty() {
-                // A trigger of that name stands beside the table: SQLite keeps
+                // A trigger of that name stands beside the view: SQLite keeps
                 // trigger names apart.
                 return refused(format!(
                     "the database holds a table, view or index named `{SCHEMA_COOKIE}`, which \

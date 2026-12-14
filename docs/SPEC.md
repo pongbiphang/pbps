@@ -3659,7 +3659,7 @@ no rebuild.
 `apply` runs the step inside the plan's transaction: it turns SQLite's
 `writable_schema` switch on, updates the table's row of `sqlite_schema` where
 the text is still the one the plan read, turns the switch off, then makes and
-drops an empty table named `__pbps_schema_cookie`, which is what has every
+drops a view named `__pbps_schema_cookie`, which is what has every
 other connection read the schema again. Before committing it reads back the
 text and the columns' types and runs `PRAGMA quick_check` on the table, which
 reads every row, so the time grows with the table. A failure rolls all of it
