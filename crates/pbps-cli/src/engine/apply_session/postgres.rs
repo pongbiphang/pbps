@@ -42,7 +42,19 @@ impl ApplySession for pbps_pg::Postgres {
             },
             label,
         )
-        .await?;
+        .await
+    }
+    /// Fresh runs only: a resume reads a catalog the plan's first statements
+    /// have already moved, where the renames are done and their targets are
+    /// under their new names.
+    async fn refuse_unfollowed_renames(
+        &self,
+        conn: &mut Conn,
+        plan: &pbps_model::SavedPlan,
+        stored: &Schema,
+        stored_ids: &IdsFile,
+        label: &str,
+    ) -> anyhow::Result<()> {
         // A module a rename rewrites and the plan does not restate would
         // only be found by the comparison after the statements ran (#3325).
         plan_session::postgres::check_renamed_modules(

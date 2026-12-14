@@ -2486,8 +2486,12 @@ carried.
   drops answers for itself.
 - **A plan with no rename asks nothing.** The check returns before anything is allocated or
   read when no change renames a table or a column.
-- **Apply asks again, before its first statement,** through `ApplySession::drop_blockers`
-  beside DEC-3286.1's call, with the same function and words, so a plan file the check never
-  saw is refused by name with nothing applied. The comparison's own message is unchanged:
-  after this check the modules a rename rewrote cannot be in it, so "another session" is
-  true of what remains.
+- **Apply asks again, before the first statement of a fresh run,** through
+  `ApplySession::refuse_unfollowed_renames` in `preflight`, with the same function and
+  words, so a plan file the check never saw is refused by name with nothing applied. A
+  resume does not ask: by then the plan's first statements have run and moved the catalog,
+  and a target that was renamed is under its new name (the first placement, inside
+  `drop_blockers`, which a resume also runs, failed two staged-resume live tests with
+  "table app.t is not in this database"). The comparison's own message is unchanged: after
+  this check the modules a rename rewrote cannot be in it, so "another session" is true of
+  what remains.

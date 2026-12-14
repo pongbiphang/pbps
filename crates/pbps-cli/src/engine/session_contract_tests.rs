@@ -46,6 +46,10 @@ const CORE_APPLY: &[(&str, &str)] = &[
         "an engine never asked must not read as one with nothing to refuse",
     ),
     (
+        "refuse_unfollowed_renames",
+        "same reason as `drop_blockers`: an engine whose renames rewrite modules must not read as one whose renames leave them alone",
+    ),
+    (
         "preflight_limits",
         "same reason as `drop_blockers`: what the server can take",
     ),

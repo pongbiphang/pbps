@@ -2653,6 +2653,14 @@ Server stores definition text and `sp_rename` **does not**. That is exactly why
 connected rename-impact queries belong in the engine crates, routed through
 `pbps-cli::engine` (see [ARCHITECTURE.md](ARCHITECTURE.md)).
 
+On PostgreSQL the rewrite is the problem and not the cure: the view, `BEGIN ATOMIC`
+routine or trigger the engine rewrites no longer matches its declaration, and the
+declaration is what `apply` compares the database with. `plan --db` therefore
+refuses a rename whose rewritten module the plan neither restates nor drops, naming
+the module and the rename, and `apply` asks the same before its first statement
+(DEC-3325.11). A routine body kept as text is not rewritten, is not refused, and
+stays an advisory of this report.
+
 Declared external consumer contracts (§4.1) are checked at plan time. Other
 impact outside the database — applications, reports, downstream ELT — remains
 invisible; a checklist is printed for a human to sign off.

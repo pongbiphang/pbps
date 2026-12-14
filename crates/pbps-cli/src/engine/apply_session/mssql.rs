@@ -69,6 +69,17 @@ impl ApplySession for pbps_mssql::Mssql {
     ) -> Result<ImpactReport, ImpactError> {
         pbps_mssql::impact::rename_impact(conn, target).await
     }
+    /// Not asked here: SQL Server stores module text and `sp_rename` does not touch it (`pbps_mssql::impact`), so no module is rewritten under the declarations.
+    async fn refuse_unfollowed_renames(
+        &self,
+        _conn: &mut Conn,
+        _plan: &pbps_model::SavedPlan,
+        _stored: &Schema,
+        _stored_ids: &IdsFile,
+        _label: &str,
+    ) -> anyhow::Result<()> {
+        Ok(())
+    }
     async fn removed_name_matches(
         &self,
         conn: &mut Conn,

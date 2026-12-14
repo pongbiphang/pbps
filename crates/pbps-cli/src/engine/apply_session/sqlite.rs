@@ -93,6 +93,17 @@ impl ApplySession for Sqlite {
         )
         .map(|_| ())
     }
+    /// Not asked here: not measured for this engine; #3325 part a2 is PostgreSQL's.
+    async fn refuse_unfollowed_renames(
+        &self,
+        _conn: &mut Conn,
+        _plan: &pbps_model::SavedPlan,
+        _stored: &Schema,
+        _stored_ids: &IdsFile,
+        _label: &str,
+    ) -> anyhow::Result<()> {
+        Ok(())
+    }
     /// Exists in `pbps-sqlite` already: asks the apply answer of
     /// [`features::server_verdict`]: the connection, library, ledger,
     /// floor-note and `strategy: online` checks

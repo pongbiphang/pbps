@@ -1068,6 +1068,15 @@ pub(crate) async fn preflight<D: crate::engine::ApplySession>(
     let result = dialect
         .drop_blockers(conn, plan, stored, stored_ids, &approved.target.label)
         .await;
+    // Asked here and not in `drop_preflight`, which a resume also runs.
+    let result = match result {
+        Ok(()) => {
+            dialect
+                .refuse_unfollowed_renames(conn, plan, stored, stored_ids, &approved.target.label)
+                .await
+        }
+        refused => refused,
+    };
     let rollback = conn
         .rollback(&dialect.transaction_framing(&pin_zone(conn)))
         .await;
