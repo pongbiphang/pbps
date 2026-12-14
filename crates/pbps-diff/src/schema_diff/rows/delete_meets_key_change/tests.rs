@@ -154,7 +154,7 @@ fn refused(base: &Schema, declared: &Schema, intents: &[Intent], deleted: &str) 
     assert_eq!(table, &table_name(deleted));
     let said = error.to_string();
     assert!(
-        said.contains("in a plan of their own first") && said.contains("DEC-3439.1"),
+        said.contains("in two plans, in whichever order both apply") && said.contains("DEC-3439.1"),
         "{said}"
     );
     said

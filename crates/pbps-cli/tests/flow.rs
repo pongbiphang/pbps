@@ -9483,6 +9483,21 @@ fn a_refused_delete_reports_what_it_gathered_as_it_stands() {
         "{}",
         stdout(&o)
     );
+    d.commit();
+
+    // Once the identity file holds the rename, a refused delete still says so:
+    // `fmt` strips the annotation whatever this plan ends in.
+    parent("    \"1\": {}\n");
+    child("table: dbo.t2\nrenamed_from: dbo.t\n", "smallint");
+    let o = d.run(&["plan", "--format", "json"]);
+    let json = stdout(&o);
+    assert_ne!(code(&o), 0, "{json}");
+    for id in ["change.unexpressible", "fmt.redundant-annotation"] {
+        assert!(json.contains(id), "{id}: {json}");
+    }
+    let o = d.run(&["plan"]);
+    assert_ne!(code(&o), 0, "{}{}", stdout(&o), stderr(&o));
+    assert!(stdout(&o).contains("pbps fmt"), "{}", stdout(&o));
 }
 
 /// Each refused step is named as the plan lists it, with what it does and to
@@ -16256,8 +16271,7 @@ fn a_declared_child_row_survives_a_parent_delete_with_and_without_a_retype() {
             for words in [
                 "deletes rows of dbo.parent and also changes the schema of what references it",
                 "dbo.child: ~ parent_code type ",
-                "apply those changes in a plan of their own first, then delete the rows in a \
-                 second plan",
+                "in two plans, in whichever order both apply",
             ] {
                 assert!(out.contains(words), "cell {cell}: {words}: {out}");
             }

@@ -1455,7 +1455,7 @@ fn pinned(error: &DiffError) -> (usize, &'static str) {
         DiffError::CheckRefused { .. } => (49, r#"check `ck` on `app.t`: reason (DEC-3272.1)"#),
         DiffError::DeleteBesideReferenceChange { .. } => (
             51,
-            r#"this plan deletes rows of app.t and also changes the schema of what references it: one; two. The rows a delete reaches are counted over the schema as it is stored before the plan runs, so apply those changes in a plan of their own first, then delete the rows in a second plan (DEC-3439.1)"#,
+            r#"this plan deletes rows of app.t and also changes the schema of what references it: one; two. The rows a delete reaches are counted over the schema as it is stored before the plan runs, so put those changes and the delete in two plans, in whichever order both apply: usually the changes first, then the delete (DEC-3439.1)"#,
         ),
         DiffError::OwnBuiltAfterCopies { .. } => (
             50,

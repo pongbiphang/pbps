@@ -2717,8 +2717,9 @@ the declarations *do* move or remove goes through as the declared change it is.
 of what references it** (DEC-3439.1). `plan` refuses, naming both, when the
 same plan changes anything on a table holding a foreign key into that table, on
 a table of such a table's partition tree, or on a type their columns use, or
-adds a foreign key into it; the changes go in a plan of their own first, then
-the delete. `plan --db` reads a key's parent name as the target does; offline
+adds a foreign key into it; the changes and the delete go in two plans, in
+whichever order both apply: usually the changes first, then the delete (a check
+only the deleted rows violate is added after them). `plan --db` reads a key's parent name as the target does; offline
 `plan` compares names as written. The rule asks what a change acts on, not what it does, so it also
 refuses changes that move no reference. A key the declarations do not hold
 cannot be seen at plan time. A row that is referenced through such a key when

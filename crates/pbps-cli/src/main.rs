@@ -158,6 +158,21 @@ fn report_unexpressible(
     errors
 }
 
+/// The note that `renamed_from` annotations the identity file holds are now
+/// redundant, with the `fmt` that strips them.
+fn say_redundant_annotations(json: bool, findings: &mut Vec<output::Finding>) {
+    findings.push(
+        output::Finding::note(
+            "fmt.redundant-annotation",
+            "the `renamed_from` annotation(s) absorbed into the identity file are now redundant",
+        )
+        .remedy("pbps fmt"),
+    );
+    if !json {
+        println!("run `pbps fmt` to strip the now-redundant `renamed_from` annotation(s)");
+    }
+}
+
 impl Unexpressible {
     fn findings(&self) -> Vec<output::Finding> {
         self.0
@@ -5989,6 +6004,22 @@ fn cmd_plan(
         // reviewed plan ever used (DECISIONS 154).
         let ids_to_write = stale.then(|| res.ids.clone());
 
+        // plan never rewrites the user's YAML (SPEC §6.2), so without this line
+        // nothing tells the author that the annotations they had absorbed are now
+        // redundant — and CI's `pbps fmt --check` fails on exactly that, with no local
+        // signal that anything was left undone. Said of the identity file `fmt`
+        // reads: what it holds on disk now, whatever this run ends in, and below,
+        // what this run writes into it. A refused plan writes nothing.
+        let absorbed = |held: &IdsFile| {
+            loaded.intents.iter().any(|i| {
+                pbps_diff::intent_is_absorbed(i, held, RenameSource::of(i, &loaded.schema))
+            })
+        };
+        let absorbed_on_disk = absorbed(&ids);
+        if absorbed_on_disk {
+            say_redundant_annotations(json, &mut findings);
+        }
+
         if base.is_empty_fallback {
             let mut message = format!(
                 "the baseline is empty ({}). Everything will be listed as newly created, which is not a real plan against an existing database.",
@@ -6254,8 +6285,6 @@ fn cmd_plan(
         // reviews and what every later comparison matches by uid — so failing to
         // write it is as much a failure of the command as failing to write
         // `--out`.
-        // What the identity file holds once this command ends.
-        let persisted = ids_to_write.is_none() || !refused;
         if let Some(minted) = ids_to_write.filter(|_| !refused) {
             output::or_unanswerable(
                 "plan",
@@ -6266,27 +6295,8 @@ fn cmd_plan(
             if !json {
                 println!("updated {}", project.ids_dir().display());
             }
-        }
-
-        // plan never rewrites the user's YAML (SPEC §6.2), so without this line
-        // nothing tells the author that the annotations they just had absorbed are now
-        // redundant — and CI's `pbps fmt --check` fails on exactly that, with no local
-        // signal that anything was left undone. Only once the identity file holds
-        // them: `fmt` reads it from disk, and a refused plan writes nothing.
-        if persisted
-            && loaded.intents.iter().any(|i| {
-                pbps_diff::intent_is_absorbed(i, &res.ids, RenameSource::of(i, &loaded.schema))
-            })
-        {
-            findings.push(
-                output::Finding::note(
-                    "fmt.redundant-annotation",
-                    "the `renamed_from` annotation(s) just absorbed into the identity file are now redundant",
-                )
-                .remedy("pbps fmt"),
-            );
-            if !json {
-                println!("run `pbps fmt` to strip the now-redundant `renamed_from` annotation(s)");
+            if !absorbed_on_disk && absorbed(&minted) {
+                say_redundant_annotations(json, &mut findings);
             }
         }
 

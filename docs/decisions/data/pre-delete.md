@@ -1092,7 +1092,8 @@ have reached the same rows: an index added on a child table, a column of a child
 that no key holds, a comment on it, a sibling partition under another
 partition's key, a type only an unrelated column of a child uses, and a table
 that takes a family table's old name in the same plan. The remedy is always two
-plans: apply the schema changes first, then delete the rows.
+plans, in whichever order both apply: usually the schema changes first, then
+the delete; a check that only the deleted rows violate goes after the delete.
 
 The refusal is asked once, of the final plan, whatever pass added a step. The
 differ's list is not that plan: a default whose text is unchanged is still
