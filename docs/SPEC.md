@@ -2707,11 +2707,14 @@ column identity. PostgreSQL rebuilds such a key itself and is asked nothing
 **Dependency maintenance never relaxes the declared-row boundary.** Recreating
 a foreign key around a retype puts the key back exactly as it was; it does not
 put the key back *early* so that `ON DELETE CASCADE` can remove a child row the
-plan never named. A declared child still pointing at a parent row this plan
-deletes is counted and the delete is refused, with or without a retype in the
-same plan, because a row no declaration names must stay unchanged (7.6) and a
-cascade through a restored key would change it (DECISIONS 55 and 73). A child
-the declarations *do* move or remove goes through as the declared change it is.
+plan never named. A retype on a table that references the parent never meets
+a delete of the parent's rows at all: the plan is refused before it is written,
+whatever the rows declare (DEC-3439.1, below). In a plan that deletes and
+changes no such schema, a declared child still pointing at a parent row the
+plan deletes is counted and the delete is refused, because a row no
+declaration names must stay unchanged (7.6) and a cascade through a restored
+key would change it (DECISIONS 55 and 73). A child the declarations *do* move
+or remove goes through as the declared change it is.
 
 **A plan that deletes declared rows of a table does not also change the schema
 of what references it** (DEC-3439.1). `plan` refuses, naming both, when the
