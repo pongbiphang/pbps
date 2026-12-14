@@ -9423,6 +9423,68 @@ fn an_offline_plan_refuses_a_delete_beside_a_change_to_what_references_it() {
     assert_eq!(code(&o), 0, "{}{}", stdout(&o), stderr(&o));
 }
 
+/// What an offline plan gathered before refusing a delete is reported as it
+/// stands (DEC-3439.1). A refused plan writes no identity file, so a rename it
+/// absorbed is not called redundant: `fmt` reads the file on disk and would
+/// find nothing to strip. A policy finding, rendered with a plan the refusal
+/// never reaches, is said beside the refusal.
+#[test]
+fn a_refused_delete_reports_what_it_gathered_as_it_stands() {
+    let d = Demo::new("refused-delete-gathered");
+    let parent = |rows: &str| {
+        std::fs::write(
+            d.dir.join("schema/dbo.parent.yml"),
+            format!(
+                "table: dbo.parent\ncolumns:\n  code: {{type: int, nullable: false}}\n\
+                 primary_key: {{name: pk_parent, columns: [code]}}\n\
+                 data:\n  mode: exact\n  rows:\n{rows}"
+            ),
+        )
+        .unwrap();
+    };
+    let child = |head: &str, note: &str| {
+        d.table(&format!(
+            "{head}columns:\n  parent_code: {{type: int}}\n  note: {{type: {note}}}\n\
+             foreign_keys:\n  fk_t_parent:\n    columns: [parent_code]\n    \
+             references: dbo.parent(code)\n"
+        ));
+    };
+    let both = "    \"1\": {}\n    \"2\": {}\n";
+    parent(both);
+    child("table: dbo.t\n", "int");
+    assert_eq!(code(&d.run(&["plan"])), 0);
+    d.commit();
+
+    parent("    \"1\": {}\n");
+    child("table: dbo.t2\nrenamed_from: dbo.t\n", "int");
+    let o = d.run(&["plan", "--format", "json"]);
+    let json = stdout(&o);
+    assert_ne!(code(&o), 0, "{json}");
+    assert!(json.contains("change.unexpressible"), "{json}");
+    assert!(!json.contains("fmt.redundant-annotation"), "{json}");
+    let o = d.run(&["plan"]);
+    assert_ne!(code(&o), 0, "{}{}", stdout(&o), stderr(&o));
+    assert!(!stdout(&o).contains("pbps fmt"), "{}", stdout(&o));
+
+    child("table: dbo.t\n", "smallint");
+    let o = d.run(&["plan"]);
+    let said = format!("{}{}", stdout(&o), stderr(&o));
+    assert_ne!(code(&o), 0, "{said}");
+    assert!(said.contains("deletes rows of dbo.parent"), "{said}");
+    assert!(said.contains("depends on what is already stored"), "{said}");
+
+    // Negative: the rename alone is planned, absorbed, and called redundant.
+    parent(both);
+    child("table: dbo.t2\nrenamed_from: dbo.t\n", "int");
+    let o = d.run(&["plan", "--format", "json"]);
+    assert_eq!(code(&o), 0, "{}{}", stdout(&o), stderr(&o));
+    assert!(
+        stdout(&o).contains("fmt.redundant-annotation"),
+        "{}",
+        stdout(&o)
+    );
+}
+
 /// Each refused step is named as the plan lists it, with what it does and to
 /// what, one line a step (DEC-3439.1).
 #[test]
