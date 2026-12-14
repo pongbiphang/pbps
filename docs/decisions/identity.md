@@ -2469,7 +2469,14 @@ carried.
 - **The rule is one sentence:** the plan refuses exactly what `apply`'s comparison would
   refuse because of this plan's renames. A column rename travels along the catalog edges that
   name the column (`refobjsubid = attnum`), also in every table below it (`pg_inherits`: a
-  view over a partition holds its edge on the partition); a table rename or a move to another
+  view over a partition holds its edge on the partition) **as the plan has the tables when
+  the rename runs**: a partition the plan detaches or drops before the rename is not renamed
+  with its parent's column, and a view that reads it keeps its text (measured on 16.15 and
+  18.6: `apply` passes it, which the plan used to refuse); one detached after the rename
+  was renamed along with it. A partition the plan attaches before the rename is not added
+  (the walk would need the column's name in that table at the start): that is the stated
+  direction, left to `apply` (measured: the plan passes and `apply` refuses it); a table
+  rename or a move to another
   schema travels along the edges to the table, whole or per column (DEC-3325.12 says which
   column edges), **and to its row type and that type's array
   type** (`pg_type`: a cast, a parameter, `RETURNS app.t` or `app.t[]`, which `apply` also
@@ -2497,6 +2504,18 @@ carried.
 - **The excuse is shared, not re-derived.** `ChangeSet::touched_modules` is the set the
   comparison excuses and the set the refusal excuses: a module the plan creates, alters or
   drops answers for itself.
+- **The membership is the plan's, at the step of the rename.** The statement walks
+  `pg_inherits` as the database holds it, which is the membership before the plan; the
+  plan passes it, per column target, the partitions that have left their parent by the
+  target's first rename (`rename_followers::tables_gone_by_the_rename`, from
+  `PhysicalSources::members_at` at the start and before that step, the projection the
+  row-validation checks use), and the walk does not go through them. It is one statement and
+  one round trip as before. The question is therefore asked of the plan in its final order
+  (`check_final_order` at plan time, the saved plan's order in `apply`): asked with the
+  names, where the changes are still in the differ's order, the rename came before the
+  detach it follows and the partition counted as a member. Where the projection cannot be
+  read (a table the ids do not record) nothing is cut and the walk is the catalog's, which
+  over-refuses a detached partition's view as before.
 - **A plan with no rename asks nothing.** The check returns before anything is allocated or
   read when no change renames a table or a column.
 - **Apply asks again, before the first statement of a fresh run,** through

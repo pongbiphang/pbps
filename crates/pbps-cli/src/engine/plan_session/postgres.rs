@@ -275,7 +275,13 @@ pub(crate) async fn check_renamed_modules(
     let names = pbps_model::plan_names::PlanNames::of(&changes.changes, written_ids)?;
     let targets = pbps_pg::impact::rename_targets(&names);
     let moved = pbps_pg::rename_followers::moved_tables(&names);
-    let edges = pbps_pg::rename_followers::edges(conn, &targets, &moved).await?;
+    let gone = pbps_pg::rename_followers::tables_gone_by_the_rename(
+        &names,
+        &targets,
+        recorded.schema,
+        recorded.ids,
+    );
+    let edges = pbps_pg::rename_followers::edges(conn, &targets, &moved, &gone).await?;
     crate::deploy::refuse_unfollowed_modules(&targets, &edges, changes, recorded.schema, label)
 }
 
@@ -435,17 +441,6 @@ impl PlanSession for pbps_pg::Postgres {
             frame.label,
         )
         .await?;
-        // A module a rename of this plan rewrites, which the plan does not
-        // restate, is what `apply` would otherwise refuse after the
-        // statements ran (#3325). Apply asks the same question again.
-        check_renamed_modules(
-            conn,
-            changes,
-            frame.written.ids,
-            frame.recorded,
-            frame.label,
-        )
-        .await?;
         features::unlogged_relations::refuse(self, conn, changes, frame.written.ids, staged)
             .await?;
         Ok(())
@@ -569,6 +564,20 @@ impl PlanSession for pbps_pg::Postgres {
         changes: &ChangeSet,
         frame: Frame<'_>,
     ) -> anyhow::Result<FinalOrderChecks> {
+        // A module a rename of this plan rewrites, which the plan does not
+        // restate, is what `apply` would otherwise refuse after the
+        // statements ran (#3325). Asked here and not with the names, because
+        // which tables a rename reaches depends on what the plan did to them
+        // before the rename: the order the plan runs in, which `apply` asks
+        // the same question of.
+        check_renamed_modules(
+            conn,
+            changes,
+            frame.written.ids,
+            frame.recorded,
+            frame.label,
+        )
+        .await?;
         let rebuilds =
             features::module_replacement::check_module_rebuilds(self, conn, changes, false).await?;
         let drop_blockers = check_drop_blockers(

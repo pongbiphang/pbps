@@ -1053,6 +1053,91 @@ CREATE VIEW app.v_both AS SELECT r, ARRAY[]::app.t[] AS arr FROM app.holder;
     );
 }
 
+/// A partitioned table `app.p` with the partitions `app.a` and `app.b`, a view
+/// over each, and the plan that detaches `app.a` and renames the column `d`.
+const PARTITIONED: &str = "\
+CREATE TABLE app.p (k int NOT NULL, d int, PRIMARY KEY (k)) PARTITION BY RANGE (k);
+CREATE TABLE app.a PARTITION OF app.p FOR VALUES FROM (0) TO (10);
+CREATE TABLE app.b PARTITION OF app.p FOR VALUES FROM (10) TO (20);
+CREATE VIEW app.v_a AS SELECT d FROM app.a;
+CREATE VIEW app.v_b AS SELECT d FROM app.b;
+";
+
+/// Detaches `app.a`, declared as a table of its own whose column is `column`,
+/// and renames the parent's column `d` to `e`.
+fn detach_a_and_rename_d(d: &Demo, column: &str) {
+    let parent = d.dir.join("schema/app.p.yml");
+    let text = std::fs::read_to_string(&parent).unwrap();
+    let kept: Vec<_> = text.lines().filter(|l| !l.starts_with("  a:")).collect();
+    std::fs::write(&parent, kept.join("\n") + "\n").unwrap();
+    std::fs::write(
+        d.dir.join("schema/app.a.yml"),
+        "table: app.a\ncolumns:\n  k: {type: integer, nullable: false}\n  d: {type: integer}\n\
+         primary_key:\n  name: a_pkey\n  columns: [k]\n",
+    )
+    .unwrap();
+    succeeds(d.run(&["rename", "app.p.d", "e"]));
+    if column != "d" {
+        let child = d.dir.join("schema/app.a.yml");
+        let text = std::fs::read_to_string(&child).unwrap();
+        std::fs::write(&child, text.replace("  d: {", &format!("  {column}: {{"))).unwrap();
+        succeeds(d.run(&["rename", "app.a.d", column]));
+    }
+}
+
+/// The plan runs the detach before the rename, so the detached table is not
+/// renamed with its parent's column and a view that reads it keeps its text.
+/// The read of the catalog is of the database before the plan, which still
+/// holds the partition under its parent, so the plan used to refuse a view
+/// `apply` leaves alone. The view over the partition that stays is refused
+/// all the same, and the apply of the rest then succeeds.
+pub(crate) fn a_view_over_a_partition_detached_before_the_rename_is_not_refused(pg: Pg) {
+    let (own, d) = adopted(pg, "followers_detached_first", PARTITIONED);
+    let connection = own.connection();
+    detach_a_and_rename_d(&d, "d");
+    let refused = plan_to(&d, connection).0;
+    assert_eq!(
+        left_behind(&refused),
+        set(&["view app.v_b"]),
+        "{}",
+        stderr(&refused)
+    );
+    forget(&d, "view app.v_b");
+    let (planned, plan) = plan_to(&d, connection);
+    assert_eq!(code(&planned), 0, "{}", stderr(&planned));
+    succeeds(approved_apply(
+        &d,
+        connection,
+        &plan,
+        &["--allow", "rename", "--allow", "destructive"],
+    ));
+    // The apply compared the read-back with the plan and found nothing moved:
+    // the view still reads the detached table's own column.
+    assert_eq!(
+        scalar(
+            connection,
+            "SELECT (pg_get_viewdef('app.v_a'::regclass) LIKE '%SELECT d%FROM app.a%')::int::bigint"
+        ),
+        1
+    );
+}
+
+/// The membership is the one at the rename and not at the end of the plan: a
+/// partition declared with the new column name is renamed with its parent, the
+/// plan renames first and detaches after, and both views are refused.
+pub(crate) fn a_view_over_a_partition_detached_after_the_rename_is_refused(pg: Pg) {
+    let (own, d) = adopted(pg, "followers_detached_last", PARTITIONED);
+    let connection = own.connection();
+    detach_a_and_rename_d(&d, "e");
+    let refused = plan_to(&d, connection).0;
+    assert_eq!(
+        left_behind(&refused),
+        set(&["view app.v_a", "view app.v_b"]),
+        "{}",
+        stderr(&refused)
+    );
+}
+
 /// A plan that renames nothing asks the engine nothing and is never refused
 /// for a module over a name it does not change.
 pub(crate) fn a_plan_without_a_rename_is_not_asked(pg: Pg) {
@@ -1168,10 +1253,14 @@ CREATE TRIGGER trg_all BEFORE INSERT ON app.t FOR EACH ROW EXECUTE FUNCTION app.
                 .collect()
         };
         let none = BTreeSet::new();
-        let edges =
-            pbps_pg::rename_followers::edges(&mut conn, &[column.clone(), table.clone()], &none)
-                .await
-                .unwrap();
+        let edges = pbps_pg::rename_followers::edges(
+            &mut conn,
+            &[column.clone(), table.clone()],
+            &none,
+            &[],
+        )
+        .await
+        .unwrap();
         // A column rename: the edges that name the column, and no other.
         // `v_over` reads the view, `v_a`, `v_count`, `trg_note` and `trg_all`
         // read other columns or the relation as a whole, and the rule on
@@ -1207,7 +1296,7 @@ CREATE TRIGGER trg_all BEFORE INSERT ON app.t FOR EACH ROW EXECUTE FUNCTION app.
         );
         // Nothing asked, nothing read.
         assert!(
-            pbps_pg::rename_followers::edges(&mut conn, &[], &none)
+            pbps_pg::rename_followers::edges(&mut conn, &[], &none, &[])
                 .await
                 .unwrap()
                 .is_empty()
@@ -1218,7 +1307,7 @@ CREATE TRIGGER trg_all BEFORE INSERT ON app.t FOR EACH ROW EXECUTE FUNCTION app.
             RenameTarget::Column("app.t.nope".parse().unwrap()),
         ] {
             let error =
-                pbps_pg::rename_followers::edges(&mut conn, &[column.clone(), missing], &none)
+                pbps_pg::rename_followers::edges(&mut conn, &[column.clone(), missing], &none, &[])
                     .await
                     .unwrap_err();
             assert!(

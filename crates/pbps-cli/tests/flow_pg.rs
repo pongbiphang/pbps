@@ -354,6 +354,8 @@ on_both_servers! {
     the_refusal_of_a_schema_move_is_the_matrix_set => |pg| rename_followers3325::the_refusal_of_a_schema_move_is_the_matrix_set(pg),
     the_refusal_of_a_column_rename_is_the_matrix_set => |pg| rename_followers3325::the_refusal_of_a_column_rename_is_the_matrix_set(pg),
     a_view_with_a_cast_and_an_inherited_column_is_left_to_apply => |pg| rename_followers3325::a_view_with_a_cast_and_an_inherited_column_is_left_to_apply(pg),
+    a_view_over_a_partition_detached_before_the_rename_is_not_refused => |pg| rename_followers3325::a_view_over_a_partition_detached_before_the_rename_is_not_refused(pg),
+    a_view_over_a_partition_detached_after_the_rename_is_refused => |pg| rename_followers3325::a_view_over_a_partition_detached_after_the_rename_is_refused(pg),
     a_plan_without_a_rename_is_not_asked => |pg| rename_followers3325::a_plan_without_a_rename_is_not_asked(pg),
     a_stored_tree_names_a_relation_by_its_oid_and_a_space => |pg| rename_followers3325::a_stored_tree_names_a_relation_by_its_oid_and_a_space(pg),
     the_edges_of_every_target_are_read_in_one_statement => |pg| rename_followers3325::the_edges_of_every_target_are_read_in_one_statement(pg),
