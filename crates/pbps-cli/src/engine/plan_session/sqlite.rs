@@ -995,7 +995,6 @@ pub(in crate::engine) mod test_support {
 mod tests {
     use super::test_support::{TempDb, now};
     use super::*;
-    use pbps_dialect::Dialect as _;
 
     fn plain_schema() -> Schema {
         let mut table = pbps_model::Table::default();
