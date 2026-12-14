@@ -2473,7 +2473,13 @@ carried.
   schema travels along every edge to the table **and to its row type and that type's array
   type** (`pg_type`: a cast, a parameter, `RETURNS app.t` or `app.t[]`, which `apply` also
   refuses, as a routine named by the table in its arguments changes identity); a column
-  rename does not follow the row type. A policy, a sequence the table owns and a publication
+  rename does not follow the row type. A move also travels along the edges to the table's
+  indexes and its owned and identity sequences, which `SET SCHEMA` takes along (a
+  `'app.t_id_seq'::regclass` literal, `nextval(...)`, an index by its oid: measured on 16.15
+  and 18.6, `apply` refuses each after a move and none after a rename in the same schema,
+  which keeps their names); the constraints it takes along are reached only through a routine
+  that also reads the table, and a toast table, an extended statistics object and the
+  partitions stay where they are. A policy, a sequence the table owns and a publication
   are no module and move nothing. A user rule on a view moves nothing of the
   view's own text, a materialized view and a module the recorded state does not hold are not
   compared, and a routine body kept as text is never rewritten, so none of them is refused.
@@ -2525,3 +2531,17 @@ a plain routine and a trigger `WHEN` do change text and are refused rightly.
 - **The way out is designed in #3552.** The live test
   `an_alias_list_view_is_refused_by_the_edge_rule_and_dropped_then_recreated_passes` pins the
   over-refusal as known; that issue flips it.
+- **Left to `apply`, so that the plan does not over-refuse (round 2).** The type of a view's
+  own column is not its text: `v1 AS SELECT t AS r FROM app.t AS t` and
+  `v2 AS SELECT r FROM app.v1` have a column of type `app.t` each, and only `v1` is
+  rewritten by a table rename. So a view reached through the row type, or through a column of
+  the renamed table (`(r).a` reads a field of a row), is refused only when its rule reads no
+  column and calls no routine whose own type is that row type or its array type; where it
+  does, the type may be inherited, the text may be as it was, and the plan does not refuse.
+  `apply`'s comparison still catches a real rewrite there, as before this change. Left to it
+  for that reason, and listed in #3552 as the exact answer's: a view that names the type
+  itself **and** reads a column of that type (`SELECT r, ARRAY[]::app.t[] AS arr FROM app.v1`,
+  `coalesce(r, NULL)`, whose deparse gains a cast), and a view that reads a column of the
+  renamed table and also one of that type. A routine is exempt: its parameter and return
+  types are part of its text and identity. The live test
+  `a_view_with_a_cast_and_an_inherited_column_is_left_to_apply` pins the first as known.

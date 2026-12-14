@@ -62,6 +62,22 @@ fn left_behind(o: &Output) -> BTreeSet<String> {
         .collect()
 }
 
+/// Removes the declaration of `module`, written as the refusal names it
+/// (`kind name`), from the project: the plan then drops it.
+fn forget(d: &Demo, module: &str) {
+    let (kind, name) = module.split_once(' ').unwrap();
+    // The pulled file name escapes a routine's parenthesis and the dots
+    // inside it.
+    let file = match name.split_once('(') {
+        Some((head, args)) => format!(
+            "{head}%28{}%29",
+            args.trim_end_matches(')').replace('.', "%2E")
+        ),
+        None => name.to_owned(),
+    };
+    std::fs::remove_file(d.dir.join(format!("schema/{file}.{kind}.yml"))).unwrap();
+}
+
 fn set(of: &[&str]) -> BTreeSet<String> {
     of.iter().map(|s| (*s).to_owned()).collect()
 }
@@ -348,18 +364,7 @@ CREATE FUNCTION app.f_over_ct(y app.ct) RETURNS int LANGUAGE sql BEGIN ATOMIC SE
         // What the engine rewrites and the plan drops is excused, and apply
         // then agrees: the refusal and the comparison name one set.
         for module in by_row_type {
-            let (kind, name) = module.split_once(' ').unwrap();
-            // The pulled file name escapes a routine's parenthesis and the
-            // dots inside it.
-            let file = match name.split_once('(') {
-                Some((head, args)) => format!(
-                    "{head}%28{}%29",
-                    args.trim_end_matches(')').replace('.', "%2E")
-                ),
-                None => name.to_owned(),
-            };
-            let path = d.dir.join(format!("schema/{file}.{kind}.yml"));
-            std::fs::remove_file(path).unwrap();
+            forget(&d, module);
         }
         let (planned, plan) = plan_to(&d, connection);
         assert_eq!(code(&planned), 0, "{target}: {}", stderr(&planned));
@@ -488,6 +493,161 @@ pub(crate) fn a_table_rename_refusal_does_not_say_the_alias_list_sentence(pg: Pg
     assert!(said.contains("view app.v1"), "{said}");
     assert!(!said.contains("alias list"), "{said}");
     assert!(!said.contains("#3552"), "{said}");
+}
+
+/// `SET SCHEMA` takes the table's indexes and owned sequences along, so a view
+/// or routine that holds one by its oid (a `regclass` literal, `nextval`) reads
+/// back with the new schema. A rename keeps their names and moves none of
+/// them. A partition is not taken along, and an index of a table that stays is
+/// no edge.
+pub(crate) fn a_schema_move_follows_what_it_takes_along_and_a_rename_does_not(pg: Pg) {
+    const SQL: &str = "\
+CREATE SCHEMA other;
+CREATE TABLE app.s (id serial PRIMARY KEY, gid int GENERATED ALWAYS AS IDENTITY, b int UNIQUE, note text);
+CREATE INDEX s_note_idx ON app.s (note);
+CREATE TABLE app.pt (id int NOT NULL, v int, PRIMARY KEY (id)) PARTITION BY RANGE (id);
+CREATE TABLE app.pt1 PARTITION OF app.pt FOR VALUES FROM (0) TO (100);
+CREATE VIEW app.v_seq AS SELECT 'app.s_id_seq'::regclass AS x;
+CREATE VIEW app.v_next AS SELECT nextval('app.s_id_seq'::regclass) AS n;
+CREATE VIEW app.v_gid AS SELECT 'app.s_gid_seq'::regclass AS x;
+CREATE VIEW app.v_idx AS SELECT 'app.s_note_idx'::regclass AS x;
+CREATE VIEW app.v_pk AS SELECT 'app.s_pkey'::regclass AS x;
+CREATE VIEW app.v_uq AS SELECT 'app.s_b_key'::regclass AS x;
+CREATE VIEW app.v_ptidx AS SELECT 'app.pt_pkey'::regclass AS x;
+CREATE VIEW app.v_pt1 AS SELECT v FROM app.pt1;
+CREATE VIEW app.v_stays AS SELECT 'app.t_pkey'::regclass AS x;
+CREATE FUNCTION app.f_next() RETURNS bigint LANGUAGE sql BEGIN ATOMIC SELECT nextval('app.s_id_seq'::regclass); END;
+";
+    let carried = [
+        "view app.v_seq",
+        "view app.v_next",
+        "view app.v_gid",
+        "view app.v_idx",
+        "view app.v_pk",
+        "view app.v_uq",
+        "view app.v_ptidx",
+        "function app.f_next()",
+    ];
+    // A rename in the same schema moves none of them.
+    let (own, d) = adopted(pg, "followers_rename_keeps", SQL);
+    let connection = own.connection();
+    succeeds(d.run(&["rename-table", "app.s", "app.s2"]));
+    succeeds(d.run(&["rename-table", "app.pt", "app.pt2"]));
+    let (planned, plan) = plan_to(&d, connection);
+    assert_eq!(code(&planned), 0, "{}", stderr(&planned));
+    succeeds(approved_apply(
+        &d,
+        connection,
+        &plan,
+        &["--allow", "rename"],
+    ));
+    drop(own);
+    // A move takes the indexes and sequences with the table.
+    let (own, d) = adopted(pg, "followers_move_takes", SQL);
+    let connection = own.connection();
+    succeeds(d.run(&["rename-table", "app.s", "other.s"]));
+    succeeds(d.run(&["rename-table", "app.pt", "other.pt"]));
+    let (refused, plan) = plan_to(&d, connection);
+    assert_eq!(code(&refused), 1, "{}", stderr(&refused));
+    assert_eq!(left_behind(&refused), set(&carried), "{}", stderr(&refused));
+    nothing_was_written(&d, connection, &plan);
+    for module in carried {
+        forget(&d, module);
+    }
+    let (planned, plan) = plan_to(&d, connection);
+    assert_eq!(code(&planned), 0, "{}", stderr(&planned));
+    succeeds(approved_apply(
+        &d,
+        connection,
+        &plan,
+        &["--allow", "rename,destructive"],
+    ));
+}
+
+/// The type of a view's own column is not the view's text: a view that only
+/// inherits the row type (reads a column or calls a routine of that type)
+/// keeps its text when the table is renamed and is not refused, where a view
+/// that names the type itself (a cast, an array of it) is. Restating the
+/// table's own view and dropping the ones that name the type, the plan applies.
+pub(crate) fn a_view_that_only_inherits_the_row_type_is_not_refused(pg: Pg) {
+    let (own, d) = adopted(
+        pg,
+        "followers_inherited",
+        "\
+CREATE TABLE app.u (id int PRIMARY KEY);
+CREATE FUNCTION app.f_ret() RETURNS app.t LANGUAGE sql AS $$ SELECT * FROM app.t LIMIT 1 $$;
+CREATE VIEW app.v1 AS SELECT t AS r FROM app.t AS t;
+CREATE VIEW app.v2 AS SELECT r FROM app.v1;
+CREATE VIEW app.v_agg AS SELECT array_agg(r) AS rs FROM app.v1;
+CREATE VIEW app.v_field AS SELECT (r).a AS a FROM app.v1;
+CREATE VIEW app.v_fn AS SELECT app.f_ret() AS x;
+CREATE VIEW app.v_array AS SELECT ARRAY[]::app.t[] AS arr;
+CREATE VIEW app.v_arr_u AS SELECT ARRAY[]::app.t[] AS arr, u.id FROM app.u;
+CREATE VIEW app.v_cast AS SELECT NULL::app.t IS NULL AS empty;
+",
+    );
+    let connection = own.connection();
+    succeeds(d.run(&["rename-table", "app.t", "app.t2"]));
+    let (refused, plan) = plan_to(&d, connection);
+    assert_eq!(code(&refused), 1, "{}", stderr(&refused));
+    assert_eq!(
+        left_behind(&refused),
+        set(&[
+            "function app.f_ret()",
+            "view app.v1",
+            "view app.v_array",
+            "view app.v_arr_u",
+            "view app.v_cast",
+        ]),
+        "{}",
+        stderr(&refused)
+    );
+    nothing_was_written(&d, connection, &plan);
+    for module in ["view app.v_array", "view app.v_arr_u", "view app.v_cast"] {
+        forget(&d, module);
+    }
+    declare_view(&d, "app.v1", "SELECT t AS r FROM app.t2 AS t");
+    // The routine's text names the table, and `v_fn` calls it: both go.
+    forget(&d, "function app.f_ret()");
+    forget(&d, "view app.v_fn");
+    let (planned, plan) = plan_to(&d, connection);
+    assert_eq!(code(&planned), 0, "{}", stderr(&planned));
+    succeeds(approved_apply(
+        &d,
+        connection,
+        &plan,
+        &["--allow", "rename,destructive"],
+    ));
+}
+
+/// The known gap (DEC-3325.12, #3552): a view that names the type itself *and*
+/// reads a column of that type cannot be told from one that only inherits it
+/// without parsing its text, so the plan leaves it to `apply`'s comparison,
+/// which refuses it. The plan is not refused and `apply` is; #3552 flips this.
+pub(crate) fn a_view_with_a_cast_and_an_inherited_column_is_left_to_apply(pg: Pg) {
+    let (own, d) = adopted(
+        pg,
+        "followers_left_to_apply",
+        "\
+CREATE VIEW app.v1 AS SELECT t AS r FROM app.t AS t;
+CREATE VIEW app.v_both AS SELECT r, ARRAY[]::app.t[] AS arr FROM app.v1;
+",
+    );
+    let connection = own.connection();
+    succeeds(d.run(&["rename-table", "app.t", "app.t2"]));
+    declare_view(&d, "app.v1", "SELECT t AS r FROM app.t2 AS t");
+    let (planned, plan) = plan_to(&d, connection);
+    assert_eq!(code(&planned), 0, "{}", stderr(&planned));
+    let refused = approved_apply(&d, connection, &plan, &["--allow", "rename,destructive"]);
+    assert_eq!(code(&refused), 1, "{}", stderr(&refused));
+    assert_eq!(
+        scalar(
+            connection,
+            "SELECT count(*) FROM pg_class WHERE relnamespace = 'app'::regnamespace AND relname = 't'"
+        ),
+        1,
+        "the whole plan was rolled back"
+    );
 }
 
 /// A view over a partition holds its edge on the partition, not on the parent
@@ -631,9 +791,11 @@ CREATE TRIGGER trg_all BEFORE INSERT ON app.t FOR EACH ROW EXECUTE FUNCTION app.
                 .map(|(kind, id)| format!("{kind} {}", id.shown()))
                 .collect()
         };
-        let edges = pbps_pg::rename_followers::edges(&mut conn, &[column.clone(), table.clone()])
-            .await
-            .unwrap();
+        let none = BTreeSet::new();
+        let edges =
+            pbps_pg::rename_followers::edges(&mut conn, &[column.clone(), table.clone()], &none)
+                .await
+                .unwrap();
         // A column rename: the edges that name the column, and no other.
         // `v_over` reads the view, `v_a`, `v_count`, `trg_note` and `trg_all`
         // read other columns or the relation as a whole, and the rule on
@@ -669,7 +831,7 @@ CREATE TRIGGER trg_all BEFORE INSERT ON app.t FOR EACH ROW EXECUTE FUNCTION app.
         );
         // Nothing asked, nothing read.
         assert!(
-            pbps_pg::rename_followers::edges(&mut conn, &[])
+            pbps_pg::rename_followers::edges(&mut conn, &[], &none)
                 .await
                 .unwrap()
                 .is_empty()
@@ -679,9 +841,10 @@ CREATE TRIGGER trg_all BEFORE INSERT ON app.t FOR EACH ROW EXECUTE FUNCTION app.
             RenameTarget::Table("app.nope".parse().unwrap()),
             RenameTarget::Column("app.t.nope".parse().unwrap()),
         ] {
-            let error = pbps_pg::rename_followers::edges(&mut conn, &[column.clone(), missing])
-                .await
-                .unwrap_err();
+            let error =
+                pbps_pg::rename_followers::edges(&mut conn, &[column.clone(), missing], &none)
+                    .await
+                    .unwrap_err();
             assert!(
                 error.to_string().contains("not in this database"),
                 "{error}"

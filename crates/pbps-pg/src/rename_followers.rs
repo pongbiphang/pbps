@@ -32,6 +32,16 @@
 //!   and 18.6). A column rename does not: the row type's name is not in
 //!   the column's, and a cast of it reads the same afterwards.
 //!
+//! - A table **moved to another schema** also travels along the edges to its
+//!   indexes and its owned and identity sequences, which `SET SCHEMA` takes
+//!   along (a `regclass` literal or `nextval` names them by oid, and reads back
+//!   with the new schema). A rename in the same schema keeps their names and
+//!   follows none of them.
+//! - A view reached through the row type, or through a column of the renamed
+//!   table, is not refused when its rule reads a column or calls a routine of
+//!   that very type: the type of its own column may be inherited, and the text
+//!   be as it was. That is left to `apply`'s comparison (DEC-3325.12).
+//!
 //! The rows are kept apart from the question of which of them are modules
 //! ([`Edge::module`]): another caller can read the same rows for the parts of
 //! a table, which fail the same way through another comparison.
@@ -39,50 +49,84 @@
 use pbps_db::impact::{ImpactError, RenameTarget};
 use pbps_db::{Conn, DbError};
 use pbps_dialect::DialectError;
-use pbps_model::{ModuleId, ModuleKind};
+use pbps_model::plan_names::{At, PlanNames};
+use pbps_model::{Change, ModuleId, ModuleKind, TableChange, TableName};
+use std::collections::BTreeSet;
 
 use crate::emit::qualified;
 use crate::impact::{carried_module, referrer_rows};
 
-/// Every target asked at once. `$1` is a JSON array of `{ord, rel, col}`, so
-/// that no name is spliced into the statement and the number of targets does
+/// Every target asked at once. `$1` is a JSON array of `{ord, rel, col, moves}`,
+/// so that no name is spliced into the statement and the number of targets does
 /// not change its shape. A target the catalog does not know still produces a
 /// row, flagged `unresolved`: absent is not empty.
 ///
-/// The `key` rows are what `pg_depend` is joined on: the relation, and for a
-/// whole-table target its row type and that type's array type. One equality on
-/// `(refclassid, refobjid)` and no `OR`, so the join stays a hash join: the
-/// `OR` form of the same rule was measured 5-8 times slower on 300 routines.
+/// The `key` rows are what `pg_depend` is joined on, so that the join is one
+/// equality on `(refclassid, refobjid)` and no `OR`, and stays a hash join (the
+/// `OR` form of the same rule was measured 5-8 times slower on 300 routines):
+/// the relation; for a whole-table target its row type and that type's array
+/// type; and for a whole-table target that the plan **moves to another
+/// schema**, the indexes and the owned and identity sequences `SET SCHEMA`
+/// takes along (a rename keeps their names, and with them what reads them).
+///
+/// A view reached through the row type, or through a column of the renamed
+/// table (a field read of a row, `(r).a`), is dropped from the result when its
+/// rule also reads a column or calls a routine of that very type: the type may
+/// then be inherited and the text stay as it was (DEC-3325.12). It is left to
+/// `apply`'s comparison, which still catches a real rewrite. A view over the
+/// table itself reads no such column and is refused as before.
 const EDGES: &str = concat!(
     "\
 WITH RECURSIVE asked AS (
-  SELECT q.ord, q.col, pg_catalog.to_regclass(q.rel)::oid AS rel
-    FROM pg_catalog.jsonb_to_recordset(($1::text)::jsonb) AS q(ord int4, rel text, col text)
-), tree(ord, col, rel) AS (
-  SELECT ord, col, rel FROM asked
+  SELECT q.ord, q.col, q.moves, pg_catalog.to_regclass(q.rel)::oid AS rel
+    FROM pg_catalog.jsonb_to_recordset(($1::text)::jsonb)
+           AS q(ord int4, rel text, col text, moves bool)
+), tree(ord, col, moves, rel) AS (
+  SELECT ord, col, moves, rel FROM asked
   UNION ALL
-  SELECT t.ord, t.col, i.inhrelid
+  SELECT t.ord, t.col, t.moves, i.inhrelid
     FROM tree t
     JOIN pg_catalog.pg_inherits i ON i.inhparent = t.rel
    WHERE t.col IS NOT NULL
 ), target AS (
-  SELECT t.ord, t.rel,
+  SELECT t.ord, t.rel, t.moves,
          CASE WHEN t.col IS NULL THEN 0 ELSE a.attnum::int4 END AS attnum
     FROM tree t
     LEFT JOIN pg_catalog.pg_attribute a
       ON a.attrelid = t.rel AND a.attname = t.col AND NOT a.attisdropped
 ), key AS (
-  SELECT ord, rel, attnum,
-         'pg_catalog.pg_class'::regclass::oid AS cls, rel AS obj
-    FROM target
+  SELECT t.ord, t.rel, t.attnum,
+         'pg_catalog.pg_class'::regclass::oid AS cls, t.rel AS obj,
+         CASE WHEN t.attnum = 0 THEN ty.oid END AS tyrow,
+         CASE WHEN t.attnum = 0 THEN ty.typarray END AS tyarr
+    FROM target t
+    LEFT JOIN pg_catalog.pg_class c ON c.oid = t.rel
+    LEFT JOIN pg_catalog.pg_type ty ON ty.oid = c.reltype
   UNION ALL
   SELECT t.ord, t.rel, t.attnum,
-         'pg_catalog.pg_type'::regclass::oid, k.k
+         'pg_catalog.pg_type'::regclass::oid, k.k, ty.oid, ty.typarray
     FROM target t
     JOIN pg_catalog.pg_class c ON c.oid = t.rel
     JOIN pg_catalog.pg_type ty ON ty.oid = c.reltype
    CROSS JOIN LATERAL (VALUES (ty.oid), (ty.typarray)) AS k(k)
    WHERE t.attnum = 0 AND k.k <> 0
+  UNION ALL
+  SELECT t.ord, t.rel, t.attnum,
+         'pg_catalog.pg_class'::regclass::oid, i.indexrelid, NULL, NULL
+    FROM target t
+    JOIN pg_catalog.pg_index i ON i.indrelid = t.rel
+   WHERE t.attnum = 0 AND t.moves
+  UNION ALL
+  SELECT t.ord, t.rel, t.attnum,
+         'pg_catalog.pg_class'::regclass::oid, s.oid, NULL, NULL
+    FROM target t
+    JOIN pg_catalog.pg_depend o
+      ON o.refclassid = 'pg_catalog.pg_class'::regclass
+     AND o.refobjid = t.rel
+     AND o.classid = 'pg_catalog.pg_class'::regclass
+     AND o.deptype IN ('a', 'i')
+    JOIN pg_catalog.pg_class s ON s.oid = o.objid AND s.relkind = 'S'
+   WHERE t.attnum = 0 AND t.moves
 )
 ",
     referrer_rows!(
@@ -95,7 +139,23 @@ WITH RECURSIVE asked AS (
    AND d.refobjid = k.obj
    AND d.deptype <> 'i'
    AND (k.attnum = 0 OR d.refobjsubid = k.attnum)",
-        ""
+        "
+ WHERE NOT (k.tyrow IS NOT NULL AND v.oid IS NOT NULL
+             AND (k.cls = 'pg_catalog.pg_type'::regclass OR d.refobjsubid > 0)
+             AND EXISTS (
+         SELECT 1
+           FROM pg_catalog.pg_rewrite r2
+           JOIN pg_catalog.pg_depend d2
+             ON d2.classid = 'pg_catalog.pg_rewrite'::regclass AND d2.objid = r2.oid
+          WHERE r2.ev_class = v.oid
+            AND ((d2.refclassid = 'pg_catalog.pg_class'::regclass AND d2.refobjsubid > 0
+                  AND EXISTS (SELECT 1 FROM pg_catalog.pg_attribute a2
+                               WHERE a2.attrelid = d2.refobjid AND a2.attnum = d2.refobjsubid
+                                 AND a2.atttypid IN (k.tyrow, k.tyarr)))
+              OR (d2.refclassid = 'pg_catalog.pg_proc'::regclass
+                  AND EXISTS (SELECT 1 FROM pg_catalog.pg_proc p2
+                               WHERE p2.oid = d2.refobjid
+                                 AND p2.prorettype IN (k.tyrow, k.tyarr))))))"
     )
 );
 
@@ -138,12 +198,37 @@ impl Edge {
     }
 }
 
+/// The tables the plan moves to another schema, by the name each has at the
+/// start: what `ALTER TABLE ... SET SCHEMA` takes along with the relation
+/// (its indexes and owned sequences) is read for these and for no rename that
+/// keeps the schema.
+#[must_use]
+pub fn moved_tables(names: &PlanNames<'_>) -> BTreeSet<TableName> {
+    names
+        .changes()
+        .iter()
+        .filter_map(|p| {
+            let Change::Table(TableChange::RenameTable { uid, .. }) = &p.change else {
+                return None;
+            };
+            let from = names.table_at(uid, At::Start)?;
+            let to = names.table_at(uid, At::End)?;
+            (from.schema != to.schema).then(|| from.clone())
+        })
+        .collect()
+}
+
 /// The edges the renames of `targets` travel along, in one statement.
+/// `moved` is [`moved_tables`] of the same plan.
 ///
 /// Read-only; the caller's transaction decides what snapshot it reads. A
 /// target that is not in the catalog, or a column that is not in its table, is
 /// an error and never "no edges".
-pub async fn edges(conn: &mut Conn, targets: &[RenameTarget]) -> Result<Vec<Edge>, ImpactError> {
+pub async fn edges(
+    conn: &mut Conn,
+    targets: &[RenameTarget],
+    moved: &BTreeSet<TableName>,
+) -> Result<Vec<Edge>, ImpactError> {
     if targets.is_empty() {
         return Ok(Vec::new());
     }
@@ -159,6 +244,7 @@ pub async fn edges(conn: &mut Conn, targets: &[RenameTarget]) -> Result<Vec<Edge
             "ord": ord,
             "rel": qualified(target.table())?,
             "col": target.column(),
+            "moves": matches!(target, RenameTarget::Table(table) if moved.contains(table)),
         }));
     }
     let asked = serde_json::Value::Array(asked).to_string();
