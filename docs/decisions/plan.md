@@ -862,7 +862,8 @@ lives, and every gitless project under `/tmp` had its removals refused.
 Everything else still refuses as unreadable evidence: a `.git` directory with
 any entry, one that cannot be listed, a `.git` file, a `.git` link (even to an
 empty directory, or to nothing), and a `.git` that cannot be stat'ed. There is
-no retry, and `GIT_DIR` is read as before.
+no retry, and `GIT_DIR` is read as before. A `.git` directory that is gone by
+the time it is listed is absent, as one that was never there.
 
 Giving the test runners a private `TMPDIR` was rejected. It covers only those
 runners: a user's project is still refused when a placeholder stands in an

@@ -43,11 +43,17 @@ fn git_marker(root: &Path) -> std::io::Result<bool> {
             // can leave one in a shared parent such as `/tmp` while it runs
             // (DEC-2511.1). Anything that may hold metadata still counts: any
             // entry, a gitfile, a link, a directory that cannot be listed.
-            Ok(found) if found.is_dir() => {
-                if std::fs::read_dir(&marker)?.next().transpose()?.is_some() {
-                    return Ok(true);
+            Ok(found) if found.is_dir() => match std::fs::read_dir(&marker) {
+                Ok(mut entries) => {
+                    if entries.next().transpose()?.is_some() {
+                        return Ok(true);
+                    }
                 }
-            }
+                // Removed between the two reads, as the placeholder is when
+                // its shell exits: absent, like the arm below.
+                Err(e) if e.kind() == std::io::ErrorKind::NotFound => {}
+                Err(e) => return Err(e),
+            },
             Ok(_) => return Ok(true),
             Err(e) if e.kind() == std::io::ErrorKind::NotFound => {}
             Err(e) => return Err(e),
