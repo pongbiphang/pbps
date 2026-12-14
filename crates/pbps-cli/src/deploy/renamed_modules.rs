@@ -18,7 +18,10 @@
 //! a module the plan creates, alters or drops answers for itself
 //! ([`pbps_model::ChangeSet::touched_modules`], the very set the comparison
 //! excuses), and a module the recorded state does not hold is not compared at
-//! all (an undeclared view, a materialized view).
+//! all (an undeclared view, a materialized view). One shape is refused that
+//! `apply` would pass: a module that reads a renamed column only through a
+//! column alias list keeps its text (DEC-3325.12, #3552), and the refusal of a
+//! column rename says so.
 
 use super::*;
 use pbps_db::impact::RenameTarget;
@@ -37,10 +40,20 @@ pub(crate) fn renames_anything(changes: &ChangeSet) -> bool {
     })
 }
 
+/// Said after the remedy of a refusal that names a column rename: the edge rule
+/// cannot tell a module whose text the rename changes from one that reads the
+/// column through an alias list, whose text it keeps (DEC-3325.12).
+pub(crate) const ALIAS_LIST_NOTE: &str = "A module that reads the renamed column only through a \
+    column alias list (`FROM t AS x(col)`) keeps its text and is refused all the same (#3552); \
+    dropping it in this plan and creating it again in the next plan is the way through today.";
+
 /// The refusal, typed so that a caller and a test can tell it from any other.
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub(crate) struct RenamedModulesLeftBehind {
     label: String,
+    /// Whether a column rename is among the renames named: only a column rename
+    /// can leave a module's text as it was (a table rename always rewrites it).
+    column_rename: bool,
     /// Each module and the renames of the plan that rewrote it.
     pub modules: Vec<(ModuleKind, ModuleId, Vec<String>)>,
 }
@@ -67,7 +80,11 @@ impl std::fmt::Display for RenamedModulesLeftBehind {
             f,
             "Restate each in the declarations as the engine will store it after the rename, or \
              drop it in the same plan, then plan again."
-        )
+        )?;
+        if self.column_rename {
+            write!(f, "\n{ALIAS_LIST_NOTE}")?;
+        }
+        Ok(())
     }
 }
 
@@ -103,8 +120,17 @@ pub(crate) fn refuse_unfollowed_modules(
     if left.is_empty() {
         return Ok(());
     }
+    let named: BTreeSet<usize> = left
+        .values()
+        .flat_map(|(_, by)| by.iter().copied())
+        .collect();
+    let column_rename = named
+        .iter()
+        .filter_map(|at| targets.get(*at))
+        .any(|target| matches!(target, RenameTarget::Column(_)));
     Err(RenamedModulesLeftBehind {
         label: label.to_owned(),
+        column_rename,
         modules: left
             .into_iter()
             .map(|(id, (kind, by))| {
@@ -172,6 +198,28 @@ mod tests {
             "{text}"
         );
         assert!(text.contains("drop it in the same plan"), "{text}");
+    }
+
+    #[test]
+    fn the_alias_list_sentence_is_said_for_a_column_rename_and_not_for_a_table_rename() {
+        let said = |target: RenameTarget| {
+            refuse_unfollowed_modules(
+                &[target],
+                &[edge("app.v")],
+                &ChangeSet::default(),
+                &recorded(&["app.v"]),
+                "db",
+            )
+            .unwrap_err()
+            .to_string()
+        };
+        let column = said(target());
+        assert!(column.ends_with(ALIAS_LIST_NOTE), "{column}");
+        assert!(column.contains("#3552"), "{column}");
+        let table = said(RenameTarget::Table("app.t".parse().unwrap()));
+        assert!(!table.contains("alias list"), "{table}");
+        assert!(!table.contains("#3552"), "{table}");
+        assert!(table.ends_with("then plan again."), "{table}");
     }
 
     #[test]

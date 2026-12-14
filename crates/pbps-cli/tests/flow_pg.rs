@@ -351,6 +351,8 @@ on_both_servers! {
     a_table_rename_or_move_refuses_every_view_over_the_table => |pg| rename_followers3325::a_table_rename_or_move_refuses_every_view_over_the_table(pg),
     a_row_type_edge_refuses_a_table_rename_and_not_a_column_rename => |pg| rename_followers3325::a_row_type_edge_refuses_a_table_rename_and_not_a_column_rename(pg),
     a_policy_a_sequence_and_a_publication_do_not_refuse_a_table_rename => |pg| rename_followers3325::a_policy_a_sequence_and_a_publication_do_not_refuse_a_table_rename(pg),
+    an_alias_list_view_is_refused_by_the_edge_rule_and_dropped_then_recreated_passes => |pg| rename_followers3325::an_alias_list_view_is_refused_by_the_edge_rule_and_dropped_then_recreated_passes(pg),
+    a_table_rename_refusal_does_not_say_the_alias_list_sentence => |pg| rename_followers3325::a_table_rename_refusal_does_not_say_the_alias_list_sentence(pg),
     a_view_over_a_partition_is_refused_for_a_parent_column_rename => |pg| rename_followers3325::a_view_over_a_partition_is_refused_for_a_parent_column_rename(pg),
     a_plan_without_a_rename_is_not_asked => |pg| rename_followers3325::a_plan_without_a_rename_is_not_asked(pg),
     the_edges_of_every_target_are_read_in_one_statement => |pg| rename_followers3325::the_edges_of_every_target_are_read_in_one_statement(pg),

@@ -405,6 +405,91 @@ CREATE VIEW other.v_p AS SELECT id FROM other.p;
     ));
 }
 
+/// The known over-refusal (DEC-3325.12, #3552): the edge rule cannot tell a
+/// module whose text a column rename changes from one that reads the column
+/// through an alias list, whose text it keeps. `apply` passes the second, the
+/// plan refuses it all the same, says why, and the way through today is two
+/// plans: drop the module, then create it again. The design issue that gives
+/// a better way flips this test; until then it pins the refusal as known.
+pub(crate) fn an_alias_list_view_is_refused_by_the_edge_rule_and_dropped_then_recreated_passes(
+    pg: Pg,
+) {
+    let (own, d) = adopted(
+        pg,
+        "followers_alias_list",
+        "\
+CREATE TABLE app.one (b int);
+CREATE VIEW app.v_alias AS SELECT x.stable FROM app.one AS x(stable);
+CREATE VIEW app.v_plain AS SELECT b FROM app.t;
+",
+    );
+    let connection = own.connection();
+    succeeds(d.run(&["rename", "app.one.b", "c"]));
+    let (refused, plan) = plan_to(&d, connection);
+    assert_eq!(code(&refused), 1, "{}", stderr(&refused));
+    assert_eq!(
+        left_behind(&refused),
+        set(&["view app.v_alias"]),
+        "{}",
+        stderr(&refused)
+    );
+    let said = stderr(&refused);
+    assert!(
+        said.contains("column alias list (`FROM t AS x(col)`)"),
+        "{said}"
+    );
+    assert!(said.contains("#3552"), "{said}");
+    assert!(
+        said.contains("creating it again in the next plan"),
+        "{said}"
+    );
+    nothing_was_written(&d, connection, &plan);
+    // Through today: plan one drops the view with the rename.
+    std::fs::remove_file(d.dir.join("schema/app.v_alias.view.yml")).unwrap();
+    let (planned, plan) = plan_to(&d, connection);
+    assert_eq!(code(&planned), 0, "{}", stderr(&planned));
+    succeeds(approved_apply(
+        &d,
+        connection,
+        &plan,
+        &["--allow", "rename,destructive"],
+    ));
+    // Plan two creates it again, over the new name; its text is the same.
+    declare_view(
+        &d,
+        "app.v_alias",
+        "SELECT x.stable FROM app.one AS x(stable)",
+    );
+    let (planned, plan) = plan_to(&d, connection);
+    assert_eq!(code(&planned), 0, "{}", stderr(&planned));
+    succeeds(approved_apply(&d, connection, &plan, &[]));
+    assert_eq!(
+        scalar(
+            connection,
+            "SELECT count(*) FROM pg_attribute WHERE attrelid = 'app.v_alias'::regclass AND attname = 'stable'"
+        ),
+        1
+    );
+}
+
+/// A table rename always rewrites a module that reads the table, so its
+/// refusal does not carry the alias-list sentence.
+pub(crate) fn a_table_rename_refusal_does_not_say_the_alias_list_sentence(pg: Pg) {
+    let (own, d) = adopted(
+        pg,
+        "followers_no_alias_sentence",
+        "CREATE VIEW app.v1 AS SELECT b FROM app.t;",
+    );
+    let connection = own.connection();
+    succeeds(d.run(&["rename-table", "app.t", "app.t2"]));
+    let (refused, _) = plan_to(&d, connection);
+    assert_eq!(code(&refused), 1, "{}", stderr(&refused));
+    let said = stderr(&refused);
+    assert!(said.contains("view app.v1"), "{said}");
+    assert!(!said.contains("alias list"), "{said}");
+    assert!(!said.contains("#3552"), "{said}");
+}
+
 /// A view over a partition holds its edge on the partition, not on the parent
 /// whose column is renamed; the plan still has to name it.
 pub(crate) fn a_view_over_a_partition_is_refused_for_a_parent_column_rename(pg: Pg) {

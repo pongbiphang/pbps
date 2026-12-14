@@ -48,6 +48,11 @@ use crate::impact::{carried_module, referrer_rows};
 /// that no name is spliced into the statement and the number of targets does
 /// not change its shape. A target the catalog does not know still produces a
 /// row, flagged `unresolved`: absent is not empty.
+///
+/// The `key` rows are what `pg_depend` is joined on: the relation, and for a
+/// whole-table target its row type and that type's array type. One equality on
+/// `(refclassid, refobjid)` and no `OR`, so the join stays a hash join: the
+/// `OR` form of the same rule was measured 5-8 times slower on 300 routines.
 const EDGES: &str = concat!(
     "\
 WITH RECURSIVE asked AS (
@@ -62,28 +67,34 @@ WITH RECURSIVE asked AS (
    WHERE t.col IS NOT NULL
 ), target AS (
   SELECT t.ord, t.rel,
-         CASE WHEN t.col IS NULL THEN 0 ELSE a.attnum::int4 END AS attnum,
-         c.reltype AS rowtype, ty.typarray AS rowarray
+         CASE WHEN t.col IS NULL THEN 0 ELSE a.attnum::int4 END AS attnum
     FROM tree t
     LEFT JOIN pg_catalog.pg_attribute a
       ON a.attrelid = t.rel AND a.attname = t.col AND NOT a.attisdropped
-    LEFT JOIN pg_catalog.pg_class c ON c.oid = t.rel
-    LEFT JOIN pg_catalog.pg_type ty ON ty.oid = c.reltype
+), key AS (
+  SELECT ord, rel, attnum,
+         'pg_catalog.pg_class'::regclass::oid AS cls, rel AS obj
+    FROM target
+  UNION ALL
+  SELECT t.ord, t.rel, t.attnum,
+         'pg_catalog.pg_type'::regclass::oid, k.k
+    FROM target t
+    JOIN pg_catalog.pg_class c ON c.oid = t.rel
+    JOIN pg_catalog.pg_type ty ON ty.oid = c.reltype
+   CROSS JOIN LATERAL (VALUES (ty.oid), (ty.typarray)) AS k(k)
+   WHERE t.attnum = 0 AND k.k <> 0
 )
 ",
     referrer_rows!(
         ",
-       t.ord AS ord,
-       (t.rel IS NULL OR t.attnum IS NULL) AS unresolved",
-        "target t
+       k.ord AS ord,
+       (k.rel IS NULL OR k.attnum IS NULL) AS unresolved",
+        "key k
   LEFT JOIN pg_catalog.pg_depend d
-    ON d.deptype <> 'i'
-   AND ((d.refclassid = 'pg_catalog.pg_class'::regclass
-         AND d.refobjid = t.rel
-         AND (t.attnum = 0 OR d.refobjsubid = t.attnum))
-        OR (t.attnum = 0
-            AND d.refclassid = 'pg_catalog.pg_type'::regclass
-            AND d.refobjid IN (t.rowtype, t.rowarray)))",
+    ON d.refclassid = k.cls
+   AND d.refobjid = k.obj
+   AND d.deptype <> 'i'
+   AND (k.attnum = 0 OR d.refobjsubid = k.attnum)",
         ""
     )
 );

@@ -2499,3 +2499,29 @@ carried.
   "table app.t is not in this database"). The comparison's own message is unchanged: after
   this check the modules a rename rewrote cannot be in it, so "another session" is true of
   what remains.
+
+<a id="dec-3325-12"></a>
+
+**DEC-3325.12. The plan-time refusal over-refuses a module that reads a renamed column through
+an alias list, and says so; the way through is #3552 (#3325 part a2).** The rule of DEC-3325.11
+follows a catalog edge, and an edge is not a rewrite: a column rename moves the stored text of
+a module only when the text names the column. Measured on 16.15 and 18.6, three shapes keep
+their text and `apply` passes them, yet the plan refuses them, and restating the identical
+definition changes nothing that clears the refusal: a view `SELECT x.stable FROM app.t AS
+x(stable)`, a `BEGIN ATOMIC` routine reading the column the same way, and a view whose alias
+list covers only the renamed column (`FROM app.t AS x(p)`). A `SELECT *` view, a `USING` join,
+a plain routine and a trigger `WHEN` do change text and are refused rightly.
+- **Why the engine is not asked.** The exact answer is to run the rename in a savepoint of the
+  planning transaction and read the definitions back. Measured: that takes ACCESS EXCLUSIVE
+  on every renamed table (an ordinary reader that arrived behind a queued rename waited 4 s
+  on a 5 s query), needs ownership of the table (a role with only SELECT plans today and
+  would fail with "must be owner"), fails in a read-only transaction and on a hot standby, and
+  fires the site's `ddl_command_start` event triggers. `plan` takes only ACCESS SHARE today
+  and runs no rename, so it keeps doing neither.
+- **What the refusal says.** After its remedy, a refusal that names a column rename adds one
+  sentence: a module that reads the column only through an alias list keeps its text and is
+  refused all the same, and dropping it in this plan and creating it again in the next is the
+  way through today. A table rename or a move always rewrites and never carries the sentence.
+- **The way out is designed in #3552.** The live test
+  `an_alias_list_view_is_refused_by_the_edge_rule_and_dropped_then_recreated_passes` pins the
+  over-refusal as known; that issue flips it.
