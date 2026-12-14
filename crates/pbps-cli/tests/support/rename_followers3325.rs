@@ -625,21 +625,32 @@ CREATE VIEW app.v_cast AS SELECT NULL::app.t IS NULL AS empty;
 /// without parsing its text, so the plan leaves it to `apply`'s comparison,
 /// which refuses it. The plan is not refused and `apply` is; #3552 flips this.
 pub(crate) fn a_view_with_a_cast_and_an_inherited_column_is_left_to_apply(pg: Pg) {
+    // The inherited column comes from a table the project does not manage (a
+    // table with a column of another table's row type is left out of the
+    // declarations), so no restated view has to be rebuilt around it: the
+    // statements all run, and the refusal that follows is the read-back's.
     let (own, d) = adopted(
         pg,
         "followers_left_to_apply",
         "\
-CREATE VIEW app.v1 AS SELECT t AS r FROM app.t AS t;
-CREATE VIEW app.v_both AS SELECT r, ARRAY[]::app.t[] AS arr FROM app.v1;
+CREATE TABLE app.holder (id int PRIMARY KEY, r app.t);
+CREATE VIEW app.v_both AS SELECT r, ARRAY[]::app.t[] AS arr FROM app.holder;
 ",
     );
     let connection = own.connection();
     succeeds(d.run(&["rename-table", "app.t", "app.t2"]));
-    declare_view(&d, "app.v1", "SELECT t AS r FROM app.t2 AS t");
     let (planned, plan) = plan_to(&d, connection);
     assert_eq!(code(&planned), 0, "{}", stderr(&planned));
-    let refused = approved_apply(&d, connection, &plan, &["--allow", "rename,destructive"]);
+    let refused = approved_apply(&d, connection, &plan, &["--allow", "rename"]);
     assert_eq!(code(&refused), 1, "{}", stderr(&refused));
+    // The read-back comparison is what refused it, not an unrelated failure:
+    // it names the view as the movement it found, after the statements ran.
+    let told = stderr(&refused);
+    assert!(
+        told.contains("app.v_both is not what the plan was approved over"),
+        "{told}"
+    );
+    assert!(told.contains("the transaction was rolled back"), "{told}");
     assert_eq!(
         scalar(
             connection,
@@ -647,6 +658,14 @@ CREATE VIEW app.v_both AS SELECT r, ARRAY[]::app.t[] AS arr FROM app.v1;
         ),
         1,
         "the whole plan was rolled back"
+    );
+    assert_eq!(
+        scalar(
+            connection,
+            "SELECT count(*) FROM pg_class WHERE relnamespace = 'app'::regnamespace AND relname = 't2'"
+        ),
+        0,
+        "the rename was rolled back"
     );
 }
 
