@@ -2171,6 +2171,9 @@ is the same snapshot). The published schema set follows in #2412's next pull req
 
 Superseded by DEC-3406.1 (#3406): rows written before version 52 are refused by their number; they no longer stay readable, and the sentence that answers a row or state file another build wrote is DEC-3406.1's.
 
+*Amended by [DEC-3439.2](#dec-3439-2): a plan's identity also folds a hand-moved
+number for what `apply` trusts `plan` to have refused.*
+
 <a id="dec-2412-3"></a>
 
 **DEC-2412.3. The published schema set follows the same rule as the plan and the
@@ -2940,3 +2943,42 @@ This entry records that rule and its first part, the state reader. The other par
 Rejected: keeping the legacy path until the release, which is the cost the decision
 removes. Rejected: reading an older row as a state with no edges or no declarations,
 which is "absent" standing in for "unreadable".
+
+<a id="dec-3439-2"></a>
+
+**DEC-3439.2. A saved plan's identity folds a hand-moved number for what `apply`
+trusts `plan` to have refused.** (#3439, PR 1b.) DEC-3439.1 made `plan` refuse a row
+delete beside a change to the schema of what references the rows. PR 1b then removed
+PostgreSQL's pre-delete simulation of the keys and columns such a plan changes. A plan
+written before the refusal went through neither check, and its shape and checksums
+were this build's, so DEC-2412.2's identity admitted it.
+
+- **What.** `PLAN_RULES` in `pbps-model/src/plan.rs`, a number folded into
+  `format_identity` beside the shape and the checksum sample. Each value is listed
+  where it is defined, with the refusal it stands for.
+- **When it moves.** By one, in the pull request that removes a check `apply` made
+  because `plan` now refuses what reached it. A refusal added while `apply` still
+  checks does not move it.
+- **What a reader does.** Nothing new. A plan under another number has another
+  identity, and `Format::check` refuses it as another build's, with that refusal's
+  remedy: plan again on this build.
+
+**Why not the alternatives.**
+- **Compute it.** What moved is a promise between two commands, not anything a file
+  holds or an algorithm computes. A digest of the refusals' names would move with
+  every new refusal, whether or not `apply` stopped checking. A digest of the
+  apply-time checks would also move when one is only reworded.
+- **Refuse the combination again at `apply`.** A saved plan carries no declared
+  schema, so `apply` cannot ask DEC-3439.1's question. Each engine's pre-flight would
+  need its own refusal, which is the per-engine code this issue removes.
+- **Leave it.** Before the first release no user holds such a plan. After it, a
+  format number moves only when the fingerprint does (`check_increment`), so the
+  same gap would open across releases.
+
+**Cost.** Moving the number by hand is a step that review must catch, like a rule
+identifier in DEC-2012.1. The doc comment on `PLAN_RULES` is where a reviewer meets
+the rule.
+
+**Pinned by** `a_plan_written_under_other_plan_rules_is_another_builds` and
+`the_recorded_identity_folds_in_the_state_checksum_of_the_fixed_sample`
+(`pbps-model`, `plan` tests).
