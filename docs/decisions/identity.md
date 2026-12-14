@@ -2515,7 +2515,7 @@ discriminator; what it leaves to `apply` and what it over-refuses are named and 
 rewrite. PostgreSQL stores a view, a `BEGIN ATOMIC` body and a trigger as parse trees and
 deparses them on read, so a rename changes the text only where the deparser prints the name,
 and the plan cannot see the text. Basis C is the set of edges that predicts the text best
-without parsing it. It was reached by measurement (16.15 and 18.6, 53 modules over three
+without parsing it. It was reached by measurement (16.15 and 18.6, 60 modules over three
 renames of tables, the same moved, and eight columns, one live test for each, rows in
 `rename_followers3325.rs`) after two rounds of patching the discriminator, and it replaces
 both.
@@ -2538,16 +2538,25 @@ both.
   master again.
 - **A column target** follows the edges that name the column and nothing else, as before.
 - **Left to `apply`, counted from the matrix (the plan lets it through, `apply`'s read-back
-  refuses and rolls back):** four shapes, on a rename of tables and on a move. Three are
-  `ARRAY[]::app.t[]` with no other reference (`v_array`, `v_arr_u`, `v_arr_from`): the rule
-  holds **no** edge, because the empty array node records none (a `'{}'::app.t[]` constant
-  does), only the view's own column does, which is not followed. The fourth is that array
-  beside a column of the row type (`v_both`, cast plus column), where the discriminator drops
-  the column edge and the rule holds no type edge. `apply` still catches a real rewrite
-  there. The live test `a_view_with_a_cast_and_an_inherited_column_is_left_to_apply` pins it,
-  and #3552 is the exact answer.
-- **Over-refused, counted from the matrix:** none for a table or a move (the 20 and 28
-  modules the plan refuses are the 24 and 32 that `apply` refuses, less the four above). For
+  refuses and rolls back):** eight shapes, on a rename of tables and on a move, two kinds.
+  *No edge to follow:* `ARRAY[]::app.t[]` with no other reference (`v_array`, `v_arr_u`,
+  `v_arr_from`): the rule holds **no** edge, because the empty array node records none (a
+  `'{}'::app.t[]` constant does), only the view's own column does, which is not followed; and
+  that array beside a column of the row type (`v_both`). *The discriminator's cost:* a
+  **mixed depender**, which reads the renamed table's column **and** takes a row of its type
+  from elsewhere: `SELECT t.b FROM app.t AS t WHERE app.f_ret() IS NULL`, `SELECT t.b,
+  (v.r).a FROM app.t AS t, app.v1 AS v`, and the same two as a `BEGIN ATOMIC` routine
+  (`v_mix_call`, `v_mix_field`, `f_mix_call()`, `f_mix_field()`). The discriminator decides by
+  depender, not by expression, so the column edge of `t.b` is dropped with the field read. A
+  trigger is not one: it holds the whole-relation edge to its table, and a trigger on a
+  renamed table is refused earlier, because the declarations still say it is on the old name
+  (`validate`). A cast, a count, or a whole-row read beside the producer is not one either:
+  the cast is a type edge and the others are whole-relation edges, never discriminated
+  (`v_mix_cast`, `v_mix_count`). `apply` still catches a real rewrite in all eight. The live
+  tests `a_view_with_a_cast_and_an_inherited_column_is_left_to_apply` (a real apply of
+  `v_both` and of a mixed view) and the matrix pin them, and #3552 is the exact answer.
+- **Over-refused, counted from the matrix:** none for a table or a move (the 23 and 31
+  modules the plan refuses are the 31 and 39 that `apply` refuses, less the eight above). For
   a column rename, three modules that read the column through an alias list keep their text,
   `apply` passes them and the plan refuses them (a view `SELECT x.stable FROM app.t AS
   x(stable)`, the same in a `BEGIN ATOMIC` routine, and a list that covers only the renamed

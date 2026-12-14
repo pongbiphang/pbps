@@ -310,10 +310,11 @@ enum Known {
     /// Plan and `apply` agree.
     No,
     /// Refused by `apply`'s read-back, not by the plan: the rule holds no edge
-    /// to the type (`ARRAY[]::app.t[]` is an empty array node), or holds one
-    /// beside a column of the row type that cannot be told from an inherited
-    /// one without parsing its text. The plan lets it through; `apply` stops
-    /// and rolls back.
+    /// to the type (`ARRAY[]::app.t[]` is an empty array node), or reads the
+    /// table's column beside a row of that type produced elsewhere (a routine
+    /// call, a field read of another view), which the one discriminator cannot
+    /// tell from a field read without parsing the text. The plan lets it
+    /// through; `apply` stops and rolls back.
     LeftToApply,
     /// Refused by the plan, passed by `apply`: a column alias list
     /// (`FROM t AS x(col)`) holds the edge and keeps its text.
@@ -339,7 +340,7 @@ const fn row(module: &'static str, why: &'static str, refused: [bool; 3], known:
     }
 }
 
-/// The matrix, one row per module of [`MATRIX_SQL`] (53), measured on 16.15 and
+/// The matrix, one row per module of [`MATRIX_SQL`] (60), measured on 16.15 and
 /// 18.6 against what `apply` does (master's read-back). Table and move renames:
 /// `app.t`, `app.s`, `app.pt`; column renames: `app.t.b`, `app.t.a`,
 /// `app.t1.b`, `app.t6.b`, `app.j1.k`, `app.t2.b`, `app.t5.b`, `app.pt.v`.
@@ -392,6 +393,24 @@ const MATRIX: &[Row] = &[
         "field read of a row",
         [false, false, true],
         Known::No,
+    ),
+    row(
+        "function app.f_mix_call()",
+        "column read beside a row producer",
+        [false, false, true],
+        Known::LeftToApply,
+    ),
+    row(
+        "function app.f_mix_cast()",
+        "column read beside a cast",
+        [true, true, true],
+        Known::No,
+    ),
+    row(
+        "function app.f_mix_field()",
+        "column read beside a field read of a row",
+        [false, false, true],
+        Known::LeftToApply,
     ),
     row(
         "function app.f_next()",
@@ -560,6 +579,30 @@ const MATRIX: &[Row] = &[
         "inherits the row type",
         [false, false, false],
         Known::No,
+    ),
+    row(
+        "view app.v_mix_call",
+        "column read beside a row producer",
+        [false, false, true],
+        Known::LeftToApply,
+    ),
+    row(
+        "view app.v_mix_cast",
+        "column read beside a cast",
+        [true, true, true],
+        Known::No,
+    ),
+    row(
+        "view app.v_mix_count",
+        "whole-relation read beside a row producer",
+        [true, true, false],
+        Known::No,
+    ),
+    row(
+        "view app.v_mix_field",
+        "column read beside a field read of a row",
+        [false, false, true],
+        Known::LeftToApply,
     ),
     row(
         "view app.v_next",
@@ -740,6 +783,13 @@ create procedure app.p_col() language sql begin atomic select count(b) from app.
 create trigger tg_t5_of before update of b on app.t5 for each row execute function app.trg();
 create view app.v_orderby as select a from app.t order by b;
 create view app.v_ptw as select v from app.pt;
+create view app.v_mix_call as select t.b from app.t as t where app.f_ret() is null;
+create view app.v_mix_field as select t.b, (v.r).a as ra from app.t as t, app.v1 as v;
+create view app.v_mix_cast as select t.b from app.t as t where null::app.t is null;
+create view app.v_mix_count as select count(*) as n from app.t where app.f_ret() is null;
+create function app.f_mix_call() returns bigint language sql begin atomic select count(b) from app.t where app.f_ret() is null; end;
+create function app.f_mix_field() returns bigint language sql begin atomic select count(b) from app.t, app.v1 as v where (v.r).a > 0; end;
+create function app.f_mix_cast() returns bigint language sql begin atomic select count(b) from app.t where null::app.t is null; end;
 ";
 
 fn matrix_refused(scenario: usize) -> BTreeSet<String> {
@@ -957,9 +1007,11 @@ CREATE FUNCTION app.f_next() RETURNS bigint LANGUAGE sql BEGIN ATOMIC SELECT nex
 }
 
 /// The known gap (DEC-3325.12, #3552): a view that names the type itself *and*
-/// reads a column of that type cannot be told from one that only inherits it
-/// without parsing its text, so the plan leaves it to `apply`'s comparison,
-/// which refuses it. The plan is not refused and `apply` is; #3552 flips this.
+/// reads a column of that type, or reads the renamed table's column beside a
+/// field of a row of its type (`SELECT t.b, (h.r).a FROM app.t t, app.holder
+/// h`), cannot be told from one that only inherits the type without parsing its
+/// text, so the plan leaves it to `apply`'s comparison, which refuses it. The
+/// plan is not refused and `apply` is; #3552 flips this.
 pub(crate) fn a_view_with_a_cast_and_an_inherited_column_is_left_to_apply(pg: Pg) {
     // The inherited column comes from a table the project does not manage (a
     // table with a column of another table's row type is left out of the
@@ -971,6 +1023,7 @@ pub(crate) fn a_view_with_a_cast_and_an_inherited_column_is_left_to_apply(pg: Pg
         "\
 CREATE TABLE app.holder (id int PRIMARY KEY, r app.t);
 CREATE VIEW app.v_both AS SELECT r, ARRAY[]::app.t[] AS arr FROM app.holder;
+CREATE VIEW app.v_mix AS SELECT t.b, (h.r).a AS ra FROM app.t AS t, app.holder AS h;
 ",
     );
     let connection = own.connection();
@@ -984,6 +1037,10 @@ CREATE VIEW app.v_both AS SELECT r, ARRAY[]::app.t[] AS arr FROM app.holder;
     let told = stderr(&refused);
     assert!(
         told.contains("app.v_both is not what the plan was approved over"),
+        "{told}"
+    );
+    assert!(
+        told.contains("app.v_mix is not what the plan was approved over"),
         "{told}"
     );
     assert!(told.contains("the transaction was rolled back"), "{told}");
