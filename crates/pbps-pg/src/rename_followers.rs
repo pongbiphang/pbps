@@ -43,10 +43,10 @@ use pbps_dialect::DialectError;
 use pbps_model::physical_sources::{Located, PhysicalSources};
 use pbps_model::plan_names::{At, Holder, PlanNames};
 use pbps_model::{
-    Change, ColumnChange, IdsFile, ModuleId, ModuleKind, PartitionChange, Schema, TableChange,
-    TableName,
+    Change, ColumnChange, ColumnRef, IdsFile, ModuleId, ModuleKind, PartitionChange, Schema,
+    TableChange, TableName,
 };
-use std::collections::BTreeSet;
+use std::collections::{BTreeMap, BTreeSet};
 
 use crate::emit::qualified;
 use crate::impact::{carried_module, referrer_rows};
@@ -289,16 +289,21 @@ pub fn tables_gone_by_the_rename(
         .values()
         .filter_map(|t| t.partition_of.as_ref().map(|of| &of.parent))
         .collect();
-    let asked = targets
-        .iter()
-        .any(|t| matches!(t, RenameTarget::Column(c) if parents.contains(&c.table)));
-    if !leaves || !asked {
+    // The targets a cut can concern, found once: a plan of many renames looks
+    // each rename up here, not in the whole list.
+    let mut asked: BTreeMap<&ColumnRef, usize> = BTreeMap::new();
+    for (at, target) in targets.iter().enumerate() {
+        let on_a_parent = matches!(target, RenameTarget::Column(c) if parents.contains(&c.table));
+        if let (true, RenameTarget::Column(c)) = (on_a_parent, target) {
+            asked.entry(c).or_insert(at);
+        }
+    }
+    if !leaves || asked.is_empty() {
         return out;
     }
     let Ok(physical) = PhysicalSources::of(names.clone(), baseline, baseline_ids) else {
         return out;
     };
-    let mut done = BTreeSet::new();
     for (step, planned) in names.changes().iter().enumerate() {
         let Change::Column(ColumnChange::RenameColumn { uid, .. }) = &planned.change else {
             continue;
@@ -312,13 +317,10 @@ pub fn tables_gone_by_the_rename(
         ) else {
             continue;
         };
-        let target = RenameTarget::Column(start.column(column));
-        let Some(at) = targets.iter().position(|t| *t == target) else {
+        // Taken out: the first rename of a target is the one that answers.
+        let Some(at) = asked.remove(&start.column(column)) else {
             continue;
         };
-        if !done.insert(at) {
-            continue;
-        }
         let (Located::Present(before), Located::Present(then)) = (
             physical.members_at(start, At::Start),
             physical.members_at(now, At::Before(step)),
