@@ -33,9 +33,21 @@ fn diagnostic(output: &Output) -> String {
     }
 }
 
+/// Whether `root` or an ancestor holds something that may be checkout metadata,
+/// which turns git's "not a git repository" into a repository it could not read.
 fn git_marker(root: &Path) -> std::io::Result<bool> {
     for dir in root.ancestors() {
-        match dir.join(".git").symlink_metadata() {
+        let marker = dir.join(".git");
+        match marker.symlink_metadata() {
+            // Git skips an empty `.git` directory and searches on, and a sandbox
+            // can leave one in a shared parent such as `/tmp` while it runs
+            // (DEC-2511.1). Anything that may hold metadata still counts: any
+            // entry, a gitfile, a link, a directory that cannot be listed.
+            Ok(found) if found.is_dir() => {
+                if std::fs::read_dir(&marker)?.next().transpose()?.is_some() {
+                    return Ok(true);
+                }
+            }
             Ok(_) => return Ok(true),
             Err(e) if e.kind() == std::io::ErrorKind::NotFound => {}
             Err(e) => return Err(e),
@@ -340,6 +352,88 @@ mod tests {
             String::from_utf8_lossy(&out.stdout),
             String::from_utf8_lossy(&out.stderr)
         );
+    }
+
+    /// A gitless `nested/project` under a private directory, for the cases
+    /// where what stands above the project decides the answer.
+    fn gitless() -> (Temp, std::path::PathBuf) {
+        let dir = Temp::new();
+        let project = dir.path().join("nested/project");
+        std::fs::create_dir_all(&project).unwrap();
+        (dir, project)
+    }
+    fn evidence(project: &Path) -> Evidence {
+        check(project, &"0".repeat(40))
+    }
+    fn assert_unreadable(evidence: Evidence) {
+        assert!(matches!(evidence, Evidence::Unreadable(_)), "{evidence:?}");
+    }
+
+    #[test]
+    fn an_empty_git_directory_is_not_checkout_metadata() {
+        let (dir, project) = gitless();
+        std::fs::create_dir(dir.path().join(".git")).unwrap();
+        assert_eq!(evidence(&project), Evidence::NoCheckout);
+        std::fs::create_dir(project.join(".git")).unwrap();
+        assert_eq!(evidence(&project), Evidence::NoCheckout);
+    }
+
+    #[test]
+    fn a_git_directory_with_any_entry_is_unreadable_evidence() {
+        for entry in ["HEAD", ".hidden", "objects/"] {
+            let (dir, project) = gitless();
+            let marker = dir.path().join(".git");
+            std::fs::create_dir(&marker).unwrap();
+            if let Some(name) = entry.strip_suffix('/') {
+                std::fs::create_dir(marker.join(name)).unwrap();
+            } else {
+                std::fs::write(marker.join(entry), "").unwrap();
+            }
+            assert_unreadable(evidence(&project));
+            // An empty one nearer the project is skipped, not an answer: the
+            // search goes on to the damaged metadata above it.
+            std::fs::create_dir(project.join(".git")).unwrap();
+            assert_unreadable(evidence(&project));
+        }
+    }
+
+    #[cfg(unix)]
+    #[test]
+    fn a_git_directory_that_cannot_be_listed_is_unreadable_evidence() {
+        use std::os::unix::fs::PermissionsExt;
+        let (dir, project) = gitless();
+        let marker = dir.path().join(".git");
+        std::fs::create_dir(&marker).unwrap();
+        let mode = |bits| {
+            std::fs::set_permissions(&marker, std::fs::Permissions::from_mode(bits)).unwrap();
+        };
+        // Empty, so that only the failed listing keeps it a marker.
+        mode(0o000);
+        if std::fs::read_dir(&marker).is_ok() {
+            mode(0o755);
+            eprintln!("skipped: this user (root) lists a mode 000 directory");
+            return;
+        }
+        let found = evidence(&project);
+        mode(0o755);
+        assert_unreadable(found);
+    }
+
+    #[test]
+    fn a_git_file_or_link_is_unreadable_evidence() {
+        let (dir, project) = gitless();
+        let marker = dir.path().join(".git");
+        let missing = dir.path().join("missing");
+        std::fs::write(&marker, format!("gitdir: {}\n", missing.display())).unwrap();
+        assert_unreadable(evidence(&project));
+        // A link is not the empty directory it may point at.
+        #[cfg(unix)]
+        for target in ["empty", "missing"] {
+            std::fs::remove_file(&marker).unwrap();
+            std::fs::create_dir_all(dir.path().join("empty")).unwrap();
+            std::os::unix::fs::symlink(target, &marker).unwrap();
+            assert_unreadable(evidence(&project));
+        }
     }
 
     #[test]
