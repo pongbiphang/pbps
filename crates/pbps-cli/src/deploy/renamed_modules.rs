@@ -40,6 +40,16 @@ pub(crate) fn renames_anything(changes: &ChangeSet) -> bool {
     })
 }
 
+/// Whether any module of the recorded state could be refused for the plan's
+/// renames: one the plan does not itself create, alter or drop. The refusal
+/// keeps no other (`refuse_unfollowed_modules`), so when there is none, whatever
+/// the catalog holds the answer is "nothing to refuse" and the catalog need not
+/// be asked. `recorded.modules` holds views, routines and triggers alike.
+pub(crate) fn a_module_could_be_left_behind(changes: &ChangeSet, recorded: &Schema) -> bool {
+    let touched = changes.touched_modules();
+    recorded.modules.keys().any(|id| !touched.contains(id))
+}
+
 /// Said after the remedy of a refusal that names a column rename: the edge rule
 /// cannot tell a module whose text the rename changes from one that reads the
 /// column through an alias list, whose text it keeps (DEC-3325.12).
@@ -271,6 +281,36 @@ mod tests {
             "db",
         )
         .unwrap();
+    }
+
+    #[test]
+    fn no_recorded_module_is_no_module_that_could_be_left_behind() {
+        assert!(!a_module_could_be_left_behind(
+            &ChangeSet::default(),
+            &Schema::default()
+        ));
+        assert!(a_module_could_be_left_behind(
+            &ChangeSet::default(),
+            &recorded(&["app.v"])
+        ));
+    }
+
+    #[test]
+    fn a_recorded_module_the_plan_drops_or_alters_cannot_be_left_behind() {
+        let plan = ChangeSet {
+            changes: vec![PlannedChange::new(Change::Module(
+                ModuleChange::DropModule {
+                    id: view("app.v"),
+                    kind: ModuleKind::View,
+                },
+            ))],
+        };
+        assert!(!a_module_could_be_left_behind(&plan, &recorded(&["app.v"])));
+        // Negative: a second module the plan does not touch can be.
+        assert!(a_module_could_be_left_behind(
+            &plan,
+            &recorded(&["app.v", "app.w"])
+        ));
     }
 
     #[test]

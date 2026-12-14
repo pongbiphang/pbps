@@ -251,6 +251,11 @@ pub(crate) async fn check_left_out_parts(
 /// it makes and `apply`'s preflight of the plan it runs, through this one
 /// function: the catalog edges of every rename in one statement, then the
 /// excuse `apply`'s own comparison makes (a module the plan changes or drops).
+///
+/// Nothing is asked when the plan renames nothing, or when every recorded module
+/// is one the plan itself changes or drops: the refusal keeps no other, and a
+/// target absent from the catalog is refused earlier by the drift check (plan)
+/// and the baseline check (apply), which run before this one.
 pub(crate) async fn check_renamed_modules(
     conn: &mut Conn,
     changes: &ChangeSet,
@@ -258,8 +263,13 @@ pub(crate) async fn check_renamed_modules(
     recorded: pbps_diff::Side<'_>,
     label: &str,
 ) -> anyhow::Result<()> {
-    // Before anything is built: most plans rename nothing.
-    if !crate::deploy::renames_anything(changes) {
+    // Before anything is built: most plans rename nothing, and with no recorded
+    // module the plan does not itself change or drop there is nothing the
+    // refusal could keep, so the catalog is not asked. The one place for both
+    // callers: `plan --db` and `apply`'s preflight.
+    if !crate::deploy::renames_anything(changes)
+        || !crate::deploy::a_module_could_be_left_behind(changes, recorded.schema)
+    {
         return Ok(());
     }
     let names = pbps_model::plan_names::PlanNames::of(&changes.changes, written_ids)?;
@@ -819,5 +829,72 @@ mod tests {
             "{error}"
         );
         order(Vec::new()).expect("nothing to release or to name");
+    }
+
+    /// `check_renamed_modules` over a connection that is not PostgreSQL's: the
+    /// edge read is refused with [`FOREIGN_QUERY`], so an `Ok` proves the
+    /// catalog was not asked and the error proves it was.
+    fn rename_check(
+        recorded: &Schema,
+        plan: Option<(ChangeSet, pbps_model::IdsFile)>,
+    ) -> anyhow::Result<()> {
+        let (_tmp, mut conn) = TempDb::create();
+        let (changes, ids) = plan.unwrap_or_else(crate::plan_fixture::chain);
+        let side = pbps_diff::Side {
+            schema: recorded,
+            ids: &ids,
+        };
+        now(check_renamed_modules(&mut conn, &changes, &ids, side, "db"))
+    }
+
+    fn recorded_view(name: &str) -> Schema {
+        let mut schema = Schema::default();
+        schema.modules.insert(
+            pbps_model::ModuleId::Named(name.parse().unwrap()),
+            pbps_model::Module {
+                kind: pbps_model::ModuleKind::View,
+                description: None,
+                options: Default::default(),
+                definition: "SELECT 1".to_owned(),
+            },
+        );
+        schema
+    }
+
+    #[test]
+    fn renames_over_a_project_with_no_module_ask_the_catalog_nothing() {
+        // The plan renames a table and a column; no view, routine or trigger is
+        // recorded, so nothing could be refused and nothing is read.
+        rename_check(&Schema::default(), None).expect("nothing is asked");
+        // Negative: with one view recorded the edges are read, once.
+        let error = rename_check(&recorded_view("app.v"), None).expect_err("the edges are read");
+        assert!(format!("{error:#}").contains(FOREIGN_QUERY), "{error:#}");
+    }
+
+    #[test]
+    fn a_recorded_module_the_plan_drops_leaves_nothing_to_ask() {
+        let (mut changes, ids) = crate::plan_fixture::chain();
+        changes.changes.push(PlannedChange::new(Change::Module(
+            pbps_model::ModuleChange::DropModule {
+                id: pbps_model::ModuleId::Named("app.v".parse().unwrap()),
+                kind: pbps_model::ModuleKind::View,
+            },
+        )));
+        rename_check(
+            &recorded_view("app.v"),
+            Some((changes.clone(), ids.clone())),
+        )
+        .expect("the plan answers for the only module");
+        // Negative: a second module it does not touch is asked about.
+        let mut two = recorded_view("app.v");
+        two.modules.extend(recorded_view("app.w").modules);
+        assert!(rename_check(&two, Some((changes, ids))).is_err());
+    }
+
+    #[test]
+    fn a_plan_with_no_rename_asks_nothing_whatever_is_recorded() {
+        let (_changes, ids) = crate::plan_fixture::chain();
+        rename_check(&recorded_view("app.v"), Some((ChangeSet::default(), ids)))
+            .expect("nothing is renamed");
     }
 }
