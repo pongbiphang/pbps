@@ -91,57 +91,6 @@ fn nothing_was_written(d: &Demo, connection: &str, plan: &std::path::Path) {
     assert_eq!(ledger.lines().count(), 2, "{ledger}");
 }
 
-/// Every kind of module a column rename rewrites is refused, by name and with
-/// the rename that did it, before any statement runs.
-pub(crate) fn a_module_the_rename_rewrote_is_refused_at_plan(pg: Pg) {
-    let (own, d) = adopted(
-        pg,
-        "followers_kinds",
-        "\
-CREATE VIEW app.v_direct AS SELECT b FROM app.t WHERE b > 0;
-CREATE VIEW app.v_star AS SELECT * FROM app.t;
-CREATE VIEW app.v_alias AS SELECT t.b AS bb, t.a FROM app.t AS t;
-CREATE VIEW app.v_orderby AS SELECT a FROM app.t ORDER BY b;
-CREATE FUNCTION app.f_atomic() RETURNS bigint LANGUAGE sql BEGIN ATOMIC SELECT sum(b) FROM app.t; END;
-CREATE PROCEDURE app.p_atomic() LANGUAGE sql BEGIN ATOMIC UPDATE app.t SET b = b + 1; END;
-CREATE TRIGGER trg_when BEFORE UPDATE OF b ON app.t FOR EACH ROW
-  WHEN (new.b IS DISTINCT FROM old.b) EXECUTE FUNCTION app.trg();
-",
-    );
-    let connection = own.connection();
-    succeeds(d.run(&["rename", "app.t.b", "c"]));
-    let (refused, plan) = plan_to(&d, connection);
-    assert_eq!(code(&refused), 1, "{}", stderr(&refused));
-    assert_eq!(
-        left_behind(&refused),
-        set(&[
-            "function app.f_atomic()",
-            "procedure app.p_atomic()",
-            "trigger app.t.trg_when",
-            "view app.v_alias",
-            "view app.v_direct",
-            "view app.v_orderby",
-            "view app.v_star",
-        ]),
-        "{}",
-        stderr(&refused)
-    );
-    let told = stderr(&refused);
-    assert!(
-        told.contains("rewritten by the rename of column app.t.b"),
-        "{told}"
-    );
-    assert!(told.contains("drop it in the same plan"), "{told}");
-    nothing_was_written(&d, connection, &plan);
-    assert_eq!(
-        scalar(
-            connection,
-            "SELECT count(*) FROM pg_attribute WHERE attrelid = 'app.t'::regclass AND attname = 'b'"
-        ),
-        1
-    );
-}
-
 /// What `apply` does not refuse, the plan does not refuse, and the apply then
 /// runs: the other half of the rule, one case for each row where a catalog
 /// edge exists and the comparison finds nothing moved.
@@ -250,133 +199,6 @@ CREATE VIEW app.v_a AS SELECT a FROM app.t;
     );
 }
 
-/// A table rename and a move to another schema take every edge to the table,
-/// the whole-row ones and the ones for other columns too: a view's text names
-/// the table.
-pub(crate) fn a_table_rename_or_move_refuses_every_view_over_the_table(pg: Pg) {
-    for target in ["app.t2", "other.t"] {
-        let slug = format!("followers_table_{}", target.replace('.', "_"));
-        let (own, d) = adopted(
-            pg,
-            &slug,
-            "\
-CREATE SCHEMA other;
-CREATE TABLE app.u (id int PRIMARY KEY, b int);
-CREATE VIEW app.v1 AS SELECT b FROM app.t;
-CREATE VIEW app.v_a AS SELECT a FROM app.t;
-CREATE VIEW app.v_count AS SELECT count(*) AS n FROM app.t;
-CREATE VIEW app.v_other_table AS SELECT b FROM app.u;
-",
-        );
-        let connection = own.connection();
-        succeeds(d.run(&["rename-table", "app.t", target]));
-        let (refused, plan) = plan_to(&d, connection);
-        assert_eq!(code(&refused), 1, "{target}: {}", stderr(&refused));
-        assert_eq!(
-            left_behind(&refused),
-            set(&["view app.v1", "view app.v_a", "view app.v_count"]),
-            "{target}: {}",
-            stderr(&refused)
-        );
-        assert!(
-            stderr(&refused).contains("rewritten by the rename of table app.t"),
-            "{}",
-            stderr(&refused)
-        );
-        nothing_was_written(&d, connection, &plan);
-        for view in ["v1", "v_a", "v_count"] {
-            let query = match view {
-                "v1" => format!("SELECT b FROM {target}"),
-                "v_a" => format!("SELECT a FROM {target}"),
-                _ => format!("SELECT count(*) AS n FROM {target}"),
-            };
-            declare_view(&d, &format!("app.{view}"), &query);
-        }
-        let (planned, plan) = plan_to(&d, connection);
-        assert_eq!(code(&planned), 0, "{target}: {}", stderr(&planned));
-        succeeds(approved_apply(
-            &d,
-            connection,
-            &plan,
-            &["--allow", "rename"],
-        ));
-    }
-}
-
-/// A cast, a parameter, `RETURNS app.t` or `app.t[]` holds its edge on the
-/// table's row type (`pg_type`), not on the relation, yet a table rename or a
-/// move rewrites it all the same, or changes the identity of a routine that
-/// names the table as an argument. The plan refuses each of them, and refuses
-/// none of them for a column rename, which does not touch the row type.
-pub(crate) fn a_row_type_edge_refuses_a_table_rename_and_not_a_column_rename(pg: Pg) {
-    const SQL: &str = "\
-CREATE SCHEMA other;
-CREATE VIEW app.v_cast AS SELECT NULL::app.t IS NULL AS empty;
-CREATE VIEW app.v_array AS SELECT ARRAY[]::app.t[] AS arr;
-CREATE VIEW app.v_whole AS SELECT t FROM app.t AS t;
-CREATE VIEW app.v_plain AS SELECT b FROM app.t;
-CREATE FUNCTION app.f_atomic_cast() RETURNS boolean LANGUAGE sql BEGIN ATOMIC SELECT NULL::app.t IS NULL; END;
-CREATE FUNCTION app.f_atomic_param(x app.t) RETURNS int LANGUAGE sql BEGIN ATOMIC SELECT 1; END;
-CREATE FUNCTION app.f_text_param(x app.t) RETURNS int LANGUAGE sql AS $$ SELECT 1 $$;
-CREATE FUNCTION app.f_ret() RETURNS app.t LANGUAGE sql AS $$ SELECT * FROM app.t LIMIT 1 $$;
-CREATE FUNCTION app.f_setof() RETURNS SETOF app.t LANGUAGE sql AS $$ SELECT * FROM app.t $$;
-CREATE FUNCTION app.f_body_only() RETURNS int LANGUAGE plpgsql AS $$ DECLARE r app.t; BEGIN RETURN 1; END $$;
-CREATE TYPE app.ct AS (x app.t);
-CREATE FUNCTION app.f_over_ct(y app.ct) RETURNS int LANGUAGE sql BEGIN ATOMIC SELECT 1; END;
-";
-    let by_row_type = [
-        "view app.v_cast",
-        "view app.v_array",
-        "view app.v_whole",
-        "view app.v_plain",
-        "function app.f_atomic_cast()",
-        "function app.f_atomic_param(app.t)",
-        "function app.f_text_param(app.t)",
-        "function app.f_ret()",
-        "function app.f_setof()",
-    ];
-    // A column rename reaches only the view that names the column.
-    let (own, d) = adopted(pg, "followers_rowtype_col", SQL);
-    let connection = own.connection();
-    succeeds(d.run(&["rename", "app.t.b", "c"]));
-    let refused = plan_to(&d, connection).0;
-    assert_eq!(
-        left_behind(&refused),
-        set(&["view app.v_plain"]),
-        "{}",
-        stderr(&refused)
-    );
-    drop(own);
-    for target in ["app.t2", "other.t"] {
-        let slug = format!("followers_rowtype_{}", target.replace('.', "_"));
-        let (own, d) = adopted(pg, &slug, SQL);
-        let connection = own.connection();
-        succeeds(d.run(&["rename-table", "app.t", target]));
-        let (refused, plan) = plan_to(&d, connection);
-        assert_eq!(code(&refused), 1, "{target}: {}", stderr(&refused));
-        assert_eq!(
-            left_behind(&refused),
-            set(&by_row_type),
-            "{target}: {}",
-            stderr(&refused)
-        );
-        nothing_was_written(&d, connection, &plan);
-        // What the engine rewrites and the plan drops is excused, and apply
-        // then agrees: the refusal and the comparison name one set.
-        for module in by_row_type {
-            forget(&d, module);
-        }
-        let (planned, plan) = plan_to(&d, connection);
-        assert_eq!(code(&planned), 0, "{target}: {}", stderr(&planned));
-        succeeds(approved_apply(
-            &d,
-            connection,
-            &plan,
-            &["--allow", "rename,destructive"],
-        ));
-    }
-}
-
 /// What hangs off a table without being a module is never refused: a policy,
 /// a sequence the table owns and a publication hold the table by identity, not
 /// by text, so a rename moves nothing the declarations hold (measured: apply
@@ -477,59 +299,650 @@ CREATE VIEW app.v_plain AS SELECT b FROM app.t;
     );
 }
 
-/// A table rename always rewrites a module that reads the table, so its
-/// refusal does not carry the alias-list sentence.
-pub(crate) fn a_table_rename_refusal_does_not_say_the_alias_list_sentence(pg: Pg) {
-    let (own, d) = adopted(
-        pg,
-        "followers_no_alias_sentence",
-        "CREATE VIEW app.v1 AS SELECT b FROM app.t;",
-    );
-    let connection = own.connection();
-    succeeds(d.run(&["rename-table", "app.t", "app.t2"]));
-    let (refused, _) = plan_to(&d, connection);
-    assert_eq!(code(&refused), 1, "{}", stderr(&refused));
-    let said = stderr(&refused);
-    assert!(said.contains("view app.v1"), "{said}");
-    assert!(!said.contains("alias list"), "{said}");
-    assert!(!said.contains("#3552"), "{said}");
+/// Which kind of rename a [`Row`] answers for.
+const RENAME: usize = 0;
+const MOVE: usize = 1;
+const COLUMN: usize = 2;
+
+/// Where the plan and `apply` disagree on a module, and why (#3552).
+#[derive(Clone, Copy, PartialEq, Eq)]
+enum Known {
+    /// Plan and `apply` agree.
+    No,
+    /// Refused by `apply`'s read-back, not by the plan: the rule holds no edge
+    /// to the type (`ARRAY[]::app.t[]` is an empty array node), or holds one
+    /// beside a column of the row type that cannot be told from an inherited
+    /// one without parsing its text. The plan lets it through; `apply` stops
+    /// and rolls back.
+    LeftToApply,
+    /// Refused by the plan, passed by `apply`: a column alias list
+    /// (`FROM t AS x(col)`) holds the edge and keeps its text.
+    AliasList,
 }
 
-/// `SET SCHEMA` takes the table's indexes and owned sequences along, so a view
-/// or routine that holds one by its oid (a `regclass` literal, `nextval`) reads
-/// back with the new schema. A rename keeps their names and moves none of
-/// them. A partition is not taken along, and an index of a table that stays is
-/// no edge.
-pub(crate) fn a_schema_move_follows_what_it_takes_along_and_a_rename_does_not(pg: Pg) {
-    const SQL: &str = "\
-CREATE SCHEMA other;
+/// One module of the matrix fixture: what the plan refuses for each kind of
+/// rename (rename of tables, move of tables, rename of columns), and why in a
+/// word.
+struct Row {
+    module: &'static str,
+    why: &'static str,
+    refused: [bool; 3],
+    known: Known,
+}
+
+const fn row(module: &'static str, why: &'static str, refused: [bool; 3], known: Known) -> Row {
+    Row {
+        module,
+        why,
+        refused,
+        known,
+    }
+}
+
+/// The matrix, one row per module of [`MATRIX_SQL`] (53), measured on 16.15 and
+/// 18.6 against what `apply` does (master's read-back). Table and move renames:
+/// `app.t`, `app.s`, `app.pt`; column renames: `app.t.b`, `app.t.a`,
+/// `app.t1.b`, `app.t6.b`, `app.j1.k`, `app.t2.b`, `app.t5.b`, `app.pt.v`.
+///
+/// A table target follows whole-relation edges, row-type edges the module
+/// holds itself (a cast, a parameter, `RETURNS app.t`) and column edges, and
+/// the move also indexes and sequences; a column edge is not followed when the
+/// same module also reads a column of the row type, because a field read of a
+/// row (`(r).a`) has the edge of a column read and keeps its text. A column
+/// rename follows the edges that name the column and nothing else.
+const MATRIX: &[Row] = &[
+    row(
+        "function app.f_alias()",
+        "alias list",
+        [false, false, true],
+        Known::AliasList,
+    ),
+    row(
+        "function app.f_atomic_cast()",
+        "cast in its body",
+        [true, true, false],
+        Known::No,
+    ),
+    row(
+        "function app.f_atomic_param(app.t)",
+        "parameter type",
+        [true, true, false],
+        Known::No,
+    ),
+    row(
+        "function app.f_chain()",
+        "returns the row type",
+        [true, true, false],
+        Known::No,
+    ),
+    row(
+        "function app.f_col_b()",
+        "column edge only",
+        [true, true, true],
+        Known::No,
+    ),
+    row(
+        "function app.f_conflict()",
+        "column edge only (ON CONFLICT ON CONSTRAINT)",
+        [true, true, true],
+        Known::No,
+    ),
+    row(
+        "function app.f_field()",
+        "field read of a row",
+        [false, false, true],
+        Known::No,
+    ),
+    row(
+        "function app.f_next()",
+        "sequence the move takes",
+        [false, true, false],
+        Known::No,
+    ),
+    row(
+        "function app.f_over_ct(app.ct)",
+        "names another type that holds the row type",
+        [false, false, false],
+        Known::No,
+    ),
+    row(
+        "function app.f_plpgsql_row()",
+        "plpgsql body, no edge",
+        [false, false, false],
+        Known::No,
+    ),
+    row(
+        "function app.f_ret()",
+        "returns the row type",
+        [true, true, false],
+        Known::No,
+    ),
+    row(
+        "function app.f_setof()",
+        "returns the row type",
+        [true, true, false],
+        Known::No,
+    ),
+    row(
+        "function app.f_text_param(app.t)",
+        "parameter type",
+        [true, true, false],
+        Known::No,
+    ),
+    row(
+        "function app.trg()",
+        "no edge to a renamed thing",
+        [false, false, false],
+        Known::No,
+    ),
+    row(
+        "procedure app.p_col()",
+        "column edge only",
+        [true, true, true],
+        Known::No,
+    ),
+    row(
+        "trigger app.t5.tg_t5",
+        "column edge (WHEN)",
+        [false, false, true],
+        Known::No,
+    ),
+    row(
+        "trigger app.t5.tg_t5_of",
+        "column edge (UPDATE OF)",
+        [false, false, true],
+        Known::No,
+    ),
+    row(
+        "view app.v1",
+        "whole-row read",
+        [true, true, false],
+        Known::No,
+    ),
+    row(
+        "view app.v2",
+        "inherits the row type",
+        [false, false, false],
+        Known::No,
+    ),
+    row(
+        "view app.v_a",
+        "column edge only",
+        [true, true, true],
+        Known::No,
+    ),
+    row(
+        "view app.v_agg",
+        "inherits the row type",
+        [false, false, false],
+        Known::No,
+    ),
+    row(
+        "view app.v_alias",
+        "alias list",
+        [false, false, true],
+        Known::AliasList,
+    ),
+    row(
+        "view app.v_arr_from",
+        "ARRAY[] shape",
+        [false, false, false],
+        Known::LeftToApply,
+    ),
+    row(
+        "view app.v_arr_u",
+        "ARRAY[] shape",
+        [false, false, false],
+        Known::LeftToApply,
+    ),
+    row(
+        "view app.v_array",
+        "ARRAY[] shape",
+        [false, false, false],
+        Known::LeftToApply,
+    ),
+    row(
+        "view app.v_both",
+        "ARRAY[] shape beside a column",
+        [false, false, false],
+        Known::LeftToApply,
+    ),
+    row(
+        "view app.v_cast",
+        "cast in its rule",
+        [true, true, false],
+        Known::No,
+    ),
+    row(
+        "view app.v_cmp",
+        "inherits the row type",
+        [false, false, false],
+        Known::No,
+    ),
+    row(
+        "view app.v_coalesce",
+        "cast in its rule, beside a column",
+        [true, true, false],
+        Known::No,
+    ),
+    row(
+        "view app.v_count",
+        "whole-relation edge",
+        [true, true, false],
+        Known::No,
+    ),
+    row(
+        "view app.v_field",
+        "field read of a row",
+        [false, false, true],
+        Known::No,
+    ),
+    row(
+        "view app.v_fn",
+        "inherits the row type",
+        [false, false, false],
+        Known::No,
+    ),
+    row(
+        "view app.v_gid",
+        "identity sequence the move takes",
+        [false, true, false],
+        Known::No,
+    ),
+    row(
+        "view app.v_idx",
+        "index the move takes",
+        [false, true, false],
+        Known::No,
+    ),
+    row(
+        "view app.v_isnull",
+        "inherits the row type",
+        [false, false, false],
+        Known::No,
+    ),
+    row(
+        "view app.v_next",
+        "sequence the move takes",
+        [false, true, false],
+        Known::No,
+    ),
+    row(
+        "view app.v_orderby",
+        "column edges",
+        [true, true, true],
+        Known::No,
+    ),
+    row(
+        "view app.v_over",
+        "reads another view",
+        [false, false, false],
+        Known::No,
+    ),
+    row(
+        "view app.v_partial",
+        "alias list",
+        [false, false, true],
+        Known::AliasList,
+    ),
+    row(
+        "view app.v_pk",
+        "index the move takes",
+        [false, true, false],
+        Known::No,
+    ),
+    row(
+        "view app.v_plain",
+        "column edge only",
+        [true, true, true],
+        Known::No,
+    ),
+    row(
+        "view app.v_pt1",
+        "edge on the partition",
+        [false, false, true],
+        Known::No,
+    ),
+    row(
+        "view app.v_ptidx",
+        "index the move takes",
+        [false, true, false],
+        Known::No,
+    ),
+    row(
+        "view app.v_ptw",
+        "column edge only",
+        [true, true, true],
+        Known::No,
+    ),
+    row(
+        "view app.v_rulecast",
+        "cast in its rule, user rule beside",
+        [true, true, false],
+        Known::No,
+    ),
+    row(
+        "view app.v_seq",
+        "sequence the move takes",
+        [false, true, false],
+        Known::No,
+    ),
+    row(
+        "view app.v_star",
+        "column edges",
+        [false, false, true],
+        Known::No,
+    ),
+    row(
+        "view app.v_sub",
+        "inherits the row type",
+        [false, false, false],
+        Known::No,
+    ),
+    row(
+        "view app.v_toast",
+        "regclass literal",
+        [true, true, false],
+        Known::No,
+    ),
+    row(
+        "view app.v_unnest",
+        "inherits the row type",
+        [false, false, false],
+        Known::No,
+    ),
+    row(
+        "view app.v_uq",
+        "index the move takes",
+        [false, true, false],
+        Known::No,
+    ),
+    row(
+        "view app.v_using",
+        "column edges",
+        [false, false, true],
+        Known::No,
+    ),
+    row(
+        "view app.v_whole",
+        "whole-row read",
+        [true, true, false],
+        Known::No,
+    ),
+];
+
+/// The fixture: tables, views, routines and triggers of every shape a rename
+/// reaches, on top of [`BASE`].
+const MATRIX_SQL: &str = "\
+create schema other;
+create table app.u (id int primary key);
+create type app.ct as (x app.t);
+create view app.v_plain as select b from app.t;
+create view app.v_a as select a from app.t;
+create view app.v_count as select count(*) as n from app.t;
+create view app.v_whole as select t from app.t as t;
+create view app.v_cast as select null::app.t is null as empty;
+create view app.v_array as select array[]::app.t[] as arr;
+create view app.v_over as select empty from app.v_cast;
+create function app.f_atomic_cast() returns boolean language sql begin atomic select null::app.t is null; end;
+create function app.f_atomic_param(x app.t) returns int language sql begin atomic select 1; end;
+create function app.f_text_param(x app.t) returns int language sql as $$ select 1 $$;
+create function app.f_setof() returns setof app.t language sql as $$ select * from app.t $$;
+create function app.f_ret() returns app.t language sql as $$ select * from app.t limit 1 $$;
+create function app.f_plpgsql_row() returns int language plpgsql as $$ declare r app.t; begin return 1; end $$;
+create function app.f_over_ct(y app.ct) returns int language sql begin atomic select 1; end;
+create function app.f_col_b() returns bigint language sql begin atomic select count(b) from app.t; end;
+create table app.t5 (b int);
+create trigger tg_t5 after update on app.t5 for each row when (new.b is distinct from old.b) execute function app.trg();
+create view app.v_toast as select reltoastrelid::regclass as toast from pg_class where oid = 'app.t'::regclass;
+create table app.t1 (b int);
+create view app.v_alias as select x.stable from app.t1 as x(stable);
+create function app.f_alias() returns bigint language sql begin atomic select count(stable) from app.t1 as x(stable); end;
+create table app.t6 (b int, c int);
+create view app.v_partial as select x.p, x.c from app.t6 as x(p);
+create table app.j1 (k int, x int);
+create table app.j2 (k int, y int);
+create view app.v_using as select k, x, y from app.j1 join app.j2 using (k);
+create table app.t2 (a int primary key, b int);
+create view app.v_star as select * from app.t2;
+create table app.s (id serial primary key, gid int generated always as identity, b int unique, note text);
+create index s_note_idx on app.s (note);
+create table app.pt (id int not null, v int, primary key (id)) partition by range (id);
+create table app.pt1 partition of app.pt for values from (0) to (100);
+create view app.v_seq as select 'app.s_id_seq'::regclass as x;
+create view app.v_next as select nextval('app.s_id_seq'::regclass) as n;
+create view app.v_gid as select 'app.s_gid_seq'::regclass as x;
+create view app.v_idx as select 'app.s_note_idx'::regclass as x;
+create view app.v_pk as select 'app.s_pkey'::regclass as x;
+create view app.v_uq as select 'app.s_b_key'::regclass as x;
+create view app.v_ptidx as select 'app.pt_pkey'::regclass as x;
+create view app.v_pt1 as select v from app.pt1;
+create function app.f_next() returns bigint language sql begin atomic select nextval('app.s_id_seq'::regclass); end;
+create function app.f_conflict() returns void language sql begin atomic insert into app.t (a) values (1) on conflict on constraint t_pkey do nothing; end;
+create view app.v1 as select t as r from app.t as t;
+create view app.v2 as select r from app.v1;
+create view app.v_agg as select array_agg(r) as rs from app.v1;
+create view app.v_fn as select app.f_ret() as x;
+create view app.v_arr_u as select array[]::app.t[] as arr, u.id from app.u;
+create view app.v_arr_from as select array[]::app.t[] as arr from app.v1;
+create view app.v_both as select r, array[]::app.t[] as arr from app.v1;
+create function app.f_chain() returns app.t language sql begin atomic select app.f_ret(); end;
+create view app.v_isnull as select r is null as n from app.v1;
+create view app.v_field as select (r).a as a from app.v1;
+create view app.v_coalesce as select coalesce(r, null) as c from app.v1;
+create view app.v_cmp as select r from app.v1 where r is not null order by r is null;
+create view app.v_unnest as select unnest(rs) as x from app.v_agg;
+create view app.v_sub as select (select r from app.v1 limit 1) as s;
+create view app.v_rulecast as select null::app.t is null as empty;
+create rule r_ins as on insert to app.v_rulecast do instead insert into app.u (id) values ((app.f_ret()).a);
+create function app.f_field() returns int language sql begin atomic select (r).a from app.v1; end;
+create procedure app.p_col() language sql begin atomic select count(b) from app.t; end;
+create trigger tg_t5_of before update of b on app.t5 for each row execute function app.trg();
+create view app.v_orderby as select a from app.t order by b;
+create view app.v_ptw as select v from app.pt;
+";
+
+fn matrix_refused(scenario: usize) -> BTreeSet<String> {
+    MATRIX
+        .iter()
+        .filter(|r| r.refused[scenario])
+        .map(|r| r.module.to_owned())
+        .collect()
+}
+
+/// What differs between the refusal and the matrix, each module with its
+/// reason, so that a failure says which shape moved and not only which name.
+fn matrix_diff(scenario: usize, got: &BTreeSet<String>, said: &str) -> String {
+    let wanted = matrix_refused(scenario);
+    let line = |tag: &str, module: &String| {
+        let why = MATRIX
+            .iter()
+            .find(|r| r.module == module)
+            .map_or("no row", |r| r.why);
+        format!("{tag} {module} ({why})\n")
+    };
+    let mut out: String = got
+        .difference(&wanted)
+        .map(|m| line("unexpected:", m))
+        .collect();
+    out.extend(wanted.difference(got).map(|m| line("missing:", m)));
+    format!("{out}{said}")
+}
+
+/// The matrix and the declarations pulled from the fixture hold the same
+/// modules (a new object cannot be added without its row), and the
+/// known disagreements with `apply` are the rows they claim to be.
+fn the_matrix_covers_what_was_pulled(d: &Demo) {
+    let declared = std::fs::read_dir(d.dir.join("schema"))
+        .unwrap()
+        .filter_map(|e| e.unwrap().file_name().into_string().ok())
+        .filter(|n| {
+            [
+                ".view.yml",
+                ".function.yml",
+                ".procedure.yml",
+                ".trigger.yml",
+            ]
+            .iter()
+            .any(|s| n.ends_with(s))
+        })
+        .count();
+    assert_eq!(declared, MATRIX.len());
+    for r in MATRIX {
+        match r.known {
+            Known::No => {}
+            Known::LeftToApply => assert!(!r.refused[RENAME] && !r.refused[MOVE], "{}", r.module),
+            Known::AliasList => assert!(r.refused[COLUMN], "{}", r.module),
+        }
+    }
+}
+
+/// A table rename or a move, and the refusal of everything in the matrix that
+/// follows it; then what the plan refuses, dropped with the shapes it leaves
+/// to `apply` and the modules that read a dropped one, applies. The refusal
+/// carries no alias-list sentence: a table rename always rewrites a module
+/// that reads the table.
+fn a_table_matrix(pg: Pg, scenario: usize, to: [&str; 3], slug: &str) {
+    let (own, d) = adopted(pg, slug, MATRIX_SQL);
+    let connection = own.connection();
+    the_matrix_covers_what_was_pulled(&d);
+    for (from, to) in ["app.t", "app.s", "app.pt"].into_iter().zip(to) {
+        succeeds(d.run(&["rename-table", from, to]));
+    }
+    let (refused, plan) = plan_to(&d, connection);
+    assert_eq!(code(&refused), 1, "{}", stderr(&refused));
+    let got = left_behind(&refused);
+    assert_eq!(
+        got,
+        matrix_refused(scenario),
+        "{}",
+        matrix_diff(scenario, &got, &stderr(&refused))
+    );
+    let said = stderr(&refused);
+    assert!(
+        said.contains("rewritten by the rename of table app.t"),
+        "{said}"
+    );
+    assert!(
+        !said.contains("alias list") && !said.contains("#3552"),
+        "{said}"
+    );
+    nothing_was_written(&d, connection, &plan);
+    // `v1` is restated over the new name; the others the plan names are
+    // dropped, with the four shapes `apply` would refuse, and the two modules
+    // that read a dropped one.
+    let restated = to[0];
+    declare_view(&d, "app.v1", &format!("SELECT t AS r FROM {restated} AS t"));
+    let dropped = MATRIX
+        .iter()
+        .filter(|r| {
+            (r.refused[scenario] && r.module != "view app.v1") || r.known == Known::LeftToApply
+        })
+        .map(|r| r.module)
+        .chain(["view app.v_over", "view app.v_fn"]);
+    for module in dropped {
+        forget(&d, module);
+    }
+    // The model holds no rewrite rule, and the engine drops it with its view,
+    // which the plan will not do behind its back.
+    on_server(connection, "DROP RULE r_ins ON app.v_rulecast");
+    let (planned, plan) = plan_to(&d, connection);
+    assert_eq!(code(&planned), 0, "{}", stderr(&planned));
+    succeeds(approved_apply(
+        &d,
+        connection,
+        &plan,
+        &["--allow", "rename,destructive"],
+    ));
+}
+
+/// Three table renames refuse exactly the rows of [`MATRIX`] marked for them.
+pub(crate) fn the_refusal_of_a_table_rename_is_the_matrix_set(pg: Pg) {
+    a_table_matrix(
+        pg,
+        RENAME,
+        ["app.tn", "app.sn", "app.ptn"],
+        "followers_matrix_rename",
+    );
+}
+
+/// The same three tables moved to another schema: the rows of the rename plus
+/// the ones that hold an index or a sequence the move takes along.
+pub(crate) fn the_refusal_of_a_schema_move_is_the_matrix_set(pg: Pg) {
+    a_table_matrix(
+        pg,
+        MOVE,
+        ["other.t", "other.s", "other.pt"],
+        "followers_matrix_move",
+    );
+}
+
+/// Eight column renames refuse exactly the rows of [`MATRIX`] marked for them,
+/// the three alias lists among them (#3552), by name and with the rename that
+/// did it, before any statement runs.
+pub(crate) fn the_refusal_of_a_column_rename_is_the_matrix_set(pg: Pg) {
+    let (own, d) = adopted(pg, "followers_matrix_column", MATRIX_SQL);
+    let connection = own.connection();
+    the_matrix_covers_what_was_pulled(&d);
+    for (column, to) in [
+        ("app.t.b", "bb"),
+        ("app.t.a", "aa"),
+        ("app.t1.b", "c"),
+        ("app.t6.b", "bb"),
+        ("app.j1.k", "kk"),
+        ("app.t2.b", "c"),
+        ("app.t5.b", "c"),
+        ("app.pt.v", "w"),
+    ] {
+        succeeds(d.run(&["rename", column, to]));
+    }
+    let (refused, plan) = plan_to(&d, connection);
+    assert_eq!(code(&refused), 1, "{}", stderr(&refused));
+    let got = left_behind(&refused);
+    assert_eq!(
+        got,
+        matrix_refused(COLUMN),
+        "{}",
+        matrix_diff(COLUMN, &got, &stderr(&refused))
+    );
+    let said = stderr(&refused);
+    assert!(
+        said.contains("rewritten by the rename of column app.t.b"),
+        "{said}"
+    );
+    assert!(said.contains("drop it in the same plan"), "{said}");
+    assert!(said.contains("#3552"), "{said}");
+    nothing_was_written(&d, connection, &plan);
+    assert_eq!(
+        scalar(
+            connection,
+            "SELECT count(*) FROM pg_attribute WHERE attrelid = 'app.t'::regclass AND attname = 'b'"
+        ),
+        1
+    );
+}
+
+/// A rename in the same schema keeps the names of the table's indexes and
+/// sequences (only `SET SCHEMA` takes them along, and the move matrix pins
+/// that), so a view or routine that holds one by its oid reads back the same
+/// and the plan lets it through; the apply then succeeds.
+pub(crate) fn a_table_rename_in_the_same_schema_keeps_what_hangs_off_it_and_applies(pg: Pg) {
+    let (own, d) = adopted(
+        pg,
+        "followers_rename_keeps",
+        "\
 CREATE TABLE app.s (id serial PRIMARY KEY, gid int GENERATED ALWAYS AS IDENTITY, b int UNIQUE, note text);
 CREATE INDEX s_note_idx ON app.s (note);
 CREATE TABLE app.pt (id int NOT NULL, v int, PRIMARY KEY (id)) PARTITION BY RANGE (id);
 CREATE TABLE app.pt1 PARTITION OF app.pt FOR VALUES FROM (0) TO (100);
 CREATE VIEW app.v_seq AS SELECT 'app.s_id_seq'::regclass AS x;
 CREATE VIEW app.v_next AS SELECT nextval('app.s_id_seq'::regclass) AS n;
-CREATE VIEW app.v_gid AS SELECT 'app.s_gid_seq'::regclass AS x;
 CREATE VIEW app.v_idx AS SELECT 'app.s_note_idx'::regclass AS x;
 CREATE VIEW app.v_pk AS SELECT 'app.s_pkey'::regclass AS x;
-CREATE VIEW app.v_uq AS SELECT 'app.s_b_key'::regclass AS x;
 CREATE VIEW app.v_ptidx AS SELECT 'app.pt_pkey'::regclass AS x;
-CREATE VIEW app.v_pt1 AS SELECT v FROM app.pt1;
-CREATE VIEW app.v_stays AS SELECT 'app.t_pkey'::regclass AS x;
 CREATE FUNCTION app.f_next() RETURNS bigint LANGUAGE sql BEGIN ATOMIC SELECT nextval('app.s_id_seq'::regclass); END;
-";
-    let carried = [
-        "view app.v_seq",
-        "view app.v_next",
-        "view app.v_gid",
-        "view app.v_idx",
-        "view app.v_pk",
-        "view app.v_uq",
-        "view app.v_ptidx",
-        "function app.f_next()",
-    ];
-    // A rename in the same schema moves none of them.
-    let (own, d) = adopted(pg, "followers_rename_keeps", SQL);
+",
+    );
     let connection = own.connection();
     succeeds(d.run(&["rename-table", "app.s", "app.s2"]));
     succeeds(d.run(&["rename-table", "app.pt", "app.pt2"]));
@@ -540,83 +953,6 @@ CREATE FUNCTION app.f_next() RETURNS bigint LANGUAGE sql BEGIN ATOMIC SELECT nex
         connection,
         &plan,
         &["--allow", "rename"],
-    ));
-    drop(own);
-    // A move takes the indexes and sequences with the table.
-    let (own, d) = adopted(pg, "followers_move_takes", SQL);
-    let connection = own.connection();
-    succeeds(d.run(&["rename-table", "app.s", "other.s"]));
-    succeeds(d.run(&["rename-table", "app.pt", "other.pt"]));
-    let (refused, plan) = plan_to(&d, connection);
-    assert_eq!(code(&refused), 1, "{}", stderr(&refused));
-    assert_eq!(left_behind(&refused), set(&carried), "{}", stderr(&refused));
-    nothing_was_written(&d, connection, &plan);
-    for module in carried {
-        forget(&d, module);
-    }
-    let (planned, plan) = plan_to(&d, connection);
-    assert_eq!(code(&planned), 0, "{}", stderr(&planned));
-    succeeds(approved_apply(
-        &d,
-        connection,
-        &plan,
-        &["--allow", "rename,destructive"],
-    ));
-}
-
-/// The type of a view's own column is not the view's text: a view that only
-/// inherits the row type (reads a column or calls a routine of that type)
-/// keeps its text when the table is renamed and is not refused, where a view
-/// that names the type itself (a cast, an array of it) is. Restating the
-/// table's own view and dropping the ones that name the type, the plan applies.
-pub(crate) fn a_view_that_only_inherits_the_row_type_is_not_refused(pg: Pg) {
-    let (own, d) = adopted(
-        pg,
-        "followers_inherited",
-        "\
-CREATE TABLE app.u (id int PRIMARY KEY);
-CREATE FUNCTION app.f_ret() RETURNS app.t LANGUAGE sql AS $$ SELECT * FROM app.t LIMIT 1 $$;
-CREATE VIEW app.v1 AS SELECT t AS r FROM app.t AS t;
-CREATE VIEW app.v2 AS SELECT r FROM app.v1;
-CREATE VIEW app.v_agg AS SELECT array_agg(r) AS rs FROM app.v1;
-CREATE VIEW app.v_field AS SELECT (r).a AS a FROM app.v1;
-CREATE VIEW app.v_fn AS SELECT app.f_ret() AS x;
-CREATE VIEW app.v_array AS SELECT ARRAY[]::app.t[] AS arr;
-CREATE VIEW app.v_arr_u AS SELECT ARRAY[]::app.t[] AS arr, u.id FROM app.u;
-CREATE VIEW app.v_cast AS SELECT NULL::app.t IS NULL AS empty;
-",
-    );
-    let connection = own.connection();
-    succeeds(d.run(&["rename-table", "app.t", "app.t2"]));
-    let (refused, plan) = plan_to(&d, connection);
-    assert_eq!(code(&refused), 1, "{}", stderr(&refused));
-    assert_eq!(
-        left_behind(&refused),
-        set(&[
-            "function app.f_ret()",
-            "view app.v1",
-            "view app.v_array",
-            "view app.v_arr_u",
-            "view app.v_cast",
-        ]),
-        "{}",
-        stderr(&refused)
-    );
-    nothing_was_written(&d, connection, &plan);
-    for module in ["view app.v_array", "view app.v_arr_u", "view app.v_cast"] {
-        forget(&d, module);
-    }
-    declare_view(&d, "app.v1", "SELECT t AS r FROM app.t2 AS t");
-    // The routine's text names the table, and `v_fn` calls it: both go.
-    forget(&d, "function app.f_ret()");
-    forget(&d, "view app.v_fn");
-    let (planned, plan) = plan_to(&d, connection);
-    assert_eq!(code(&planned), 0, "{}", stderr(&planned));
-    succeeds(approved_apply(
-        &d,
-        connection,
-        &plan,
-        &["--allow", "rename,destructive"],
     ));
 }
 
@@ -667,33 +1003,6 @@ CREATE VIEW app.v_both AS SELECT r, ARRAY[]::app.t[] AS arr FROM app.holder;
         0,
         "the rename was rolled back"
     );
-}
-
-/// A view over a partition holds its edge on the partition, not on the parent
-/// whose column is renamed; the plan still has to name it.
-pub(crate) fn a_view_over_a_partition_is_refused_for_a_parent_column_rename(pg: Pg) {
-    let (own, d) = adopted(
-        pg,
-        "followers_partitions",
-        "\
-CREATE TABLE app.pt (id int NOT NULL, b int, PRIMARY KEY (id)) PARTITION BY RANGE (id);
-CREATE TABLE app.pt1 PARTITION OF app.pt FOR VALUES FROM (0) TO (100);
-CREATE VIEW app.v_pt AS SELECT b FROM app.pt;
-CREATE VIEW app.v_pt1 AS SELECT b FROM app.pt1;
-CREATE VIEW app.v_pt1_id AS SELECT id FROM app.pt1;
-",
-    );
-    let connection = own.connection();
-    succeeds(d.run(&["rename", "app.pt.b", "c"]));
-    let (refused, plan) = plan_to(&d, connection);
-    assert_eq!(code(&refused), 1, "{}", stderr(&refused));
-    assert_eq!(
-        left_behind(&refused),
-        set(&["view app.v_pt", "view app.v_pt1"]),
-        "{}",
-        stderr(&refused)
-    );
-    nothing_was_written(&d, connection, &plan);
 }
 
 /// A plan that renames nothing asks the engine nothing and is never refused

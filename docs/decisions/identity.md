@@ -2470,7 +2470,8 @@ carried.
   refuse because of this plan's renames. A column rename travels along the catalog edges that
   name the column (`refobjsubid = attnum`), also in every table below it (`pg_inherits`: a
   view over a partition holds its edge on the partition); a table rename or a move to another
-  schema travels along every edge to the table **and to its row type and that type's array
+  schema travels along the edges to the table, whole or per column (DEC-3325.12 says which
+  column edges), **and to its row type and that type's array
   type** (`pg_type`: a cast, a parameter, `RETURNS app.t` or `app.t[]`, which `apply` also
   refuses, as a routine named by the table in its arguments changes identity); a column
   rename does not follow the row type. A move also travels along the edges to the table's
@@ -2508,15 +2509,53 @@ carried.
 
 <a id="dec-3325-12"></a>
 
-**DEC-3325.12. The plan-time refusal over-refuses a module that reads a renamed column through
-an alias list, and says so; the way through is #3552 (#3325 part a2).** The rule of DEC-3325.11
-follows a catalog edge, and an edge is not a rewrite: a column rename moves the stored text of
-a module only when the text names the column. Measured on 16.15 and 18.6, three shapes keep
-their text and `apply` passes them, yet the plan refuses them, and restating the identical
-definition changes nothing that clears the refusal: a view `SELECT x.stable FROM app.t AS
-x(stable)`, a `BEGIN ATOMIC` routine reading the column the same way, and a view whose alias
-list covers only the renamed column (`FROM app.t AS x(p)`). A `SELECT *` view, a `USING` join,
-a plain routine and a trigger `WHEN` do change text and are refused rightly.
+**DEC-3325.12. The plan-time refusal follows the edges a rewrite goes along, with one
+discriminator; what it leaves to `apply` and what it over-refuses are named and counted
+(#3325 part a2).** The rule of DEC-3325.11 follows a catalog edge, and an edge is not a
+rewrite. PostgreSQL stores a view, a `BEGIN ATOMIC` body and a trigger as parse trees and
+deparses them on read, so a rename changes the text only where the deparser prints the name,
+and the plan cannot see the text. Basis C is the set of edges that predicts the text best
+without parsing it. It was reached by measurement (16.15 and 18.6, 53 modules over three
+renames of tables, the same moved, and eight columns, one live test for each, rows in
+`rename_followers3325.rs`) after two rounds of patching the discriminator, and it replaces
+both.
+- **Followed, a table target (rename or move), never discriminated:** the whole-relation edges
+  (`refobjsubid = 0`: `count(*)`, a whole-row read, a `regclass` literal); the edges to the
+  row type and its array type **held by the rule, routine or trigger itself** (a cast,
+  `coalesce(r, NULL)`, a parameter, `RETURNS app.t`); for a move, the edges to the table's
+  indexes and owned and identity sequences. A user rule on a view is never followed and never
+  consulted: the view's own `_RETURN` decides.
+- **Followed unless discriminated, a table target:** a column edge (`refobjsubid > 0`, `SELECT
+  b FROM app.t`, `count(b)`, `ON CONFLICT ON CONSTRAINT`, a trigger `UPDATE OF b`) is followed,
+  except when the same `_RETURN` rule, routine or trigger also reads a column of the row type
+  or its array type, or calls a routine returning one. **Why the one discriminator:** a field
+  read of a row, `(r).a` over a view whose column `r` has the row type, records the very edge
+  of a column read, `SELECT a FROM app.t`, and only the second changes text under a table
+  rename. Nothing in the edge tells them apart; the row-typed source the same object also
+  reads does.
+- **Not followed:** the type of a view's own column (`pg_class`, `objsubid > 0`). It is what
+  made round 1 refuse a view that merely inherits the row type; the `CARRIED` query is as on
+  master again.
+- **A column target** follows the edges that name the column and nothing else, as before.
+- **Left to `apply`, counted from the matrix (the plan lets it through, `apply`'s read-back
+  refuses and rolls back):** four shapes, on a rename of tables and on a move. Three are
+  `ARRAY[]::app.t[]` with no other reference (`v_array`, `v_arr_u`, `v_arr_from`): the rule
+  holds **no** edge, because the empty array node records none (a `'{}'::app.t[]` constant
+  does), only the view's own column does, which is not followed. The fourth is that array
+  beside a column of the row type (`v_both`, cast plus column), where the discriminator drops
+  the column edge and the rule holds no type edge. `apply` still catches a real rewrite
+  there. The live test `a_view_with_a_cast_and_an_inherited_column_is_left_to_apply` pins it,
+  and #3552 is the exact answer.
+- **Over-refused, counted from the matrix:** none for a table or a move (the 20 and 28
+  modules the plan refuses are the 24 and 32 that `apply` refuses, less the four above). For
+  a column rename, three modules that read the column through an alias list keep their text,
+  `apply` passes them and the plan refuses them (a view `SELECT x.stable FROM app.t AS
+  x(stable)`, the same in a `BEGIN ATOMIC` routine, and a list that covers only the renamed
+  column). Restating the identical definition clears nothing. The refusal says so after its
+  remedy, only for a column rename (a table rename or a move always rewrites), and names the
+  way through today: drop the module in this plan and create it again in the next. The live
+  test `an_alias_list_view_is_refused_by_the_edge_rule_and_dropped_then_recreated_passes` pins
+  it, and #3552 flips it.
 - **Why the engine is not asked.** The exact answer is to run the rename in a savepoint of the
   planning transaction and read the definitions back. Measured: that takes ACCESS EXCLUSIVE
   on every renamed table (an ordinary reader that arrived behind a queued rename waited 4 s
@@ -2524,24 +2563,9 @@ a plain routine and a trigger `WHEN` do change text and are refused rightly.
   would fail with "must be owner"), fails in a read-only transaction and on a hot standby, and
   fires the site's `ddl_command_start` event triggers. `plan` takes only ACCESS SHARE today
   and runs no rename, so it keeps doing neither.
-- **What the refusal says.** After its remedy, a refusal that names a column rename adds one
-  sentence: a module that reads the column only through an alias list keeps its text and is
-  refused all the same, and dropping it in this plan and creating it again in the next is the
-  way through today. A table rename or a move always rewrites and never carries the sentence.
-- **The way out is designed in #3552.** The live test
-  `an_alias_list_view_is_refused_by_the_edge_rule_and_dropped_then_recreated_passes` pins the
-  over-refusal as known; that issue flips it.
-- **Left to `apply`, so that the plan does not over-refuse (round 2).** The type of a view's
-  own column is not its text: `v1 AS SELECT t AS r FROM app.t AS t` and
-  `v2 AS SELECT r FROM app.v1` have a column of type `app.t` each, and only `v1` is
-  rewritten by a table rename. So a view reached through the row type, or through a column of
-  the renamed table (`(r).a` reads a field of a row), is refused only when its rule reads no
-  column and calls no routine whose own type is that row type or its array type; where it
-  does, the type may be inherited, the text may be as it was, and the plan does not refuse.
-  `apply`'s comparison still catches a real rewrite there, as before this change. Left to it
-  for that reason, and listed in #3552 as the exact answer's: a view that names the type
-  itself **and** reads a column of that type (`SELECT r, ARRAY[]::app.t[] AS arr FROM app.v1`,
-  `coalesce(r, NULL)`, whose deparse gains a cast), and a view that reads a column of the
-  renamed table and also one of that type. A routine is exempt: its parameter and return
-  types are part of its text and identity. The live test
-  `a_view_with_a_cast_and_an_inherited_column_is_left_to_apply` pins the first as known.
+- **Pinned as one matrix.** `the_refusal_of_a_table_rename_is_the_matrix_set`,
+  `the_refusal_of_a_schema_move_is_the_matrix_set` and
+  `the_refusal_of_a_column_rename_is_the_matrix_set` assert the refused set equal to the rows
+  of one table, each with its reason in a word and the known disagreements marked, and refuse
+  a fixture object that has no row. The two table tests then drop what the plan refuses and
+  apply.

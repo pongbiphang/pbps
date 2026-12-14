@@ -345,18 +345,15 @@ mod drop_intent2414;
 mod rename_followers3325;
 
 on_both_servers! {
-    a_module_the_rename_rewrote_is_refused_at_plan => |pg| rename_followers3325::a_module_the_rename_rewrote_is_refused_at_plan(pg),
     what_apply_does_not_refuse_is_not_refused_at_plan => |pg| rename_followers3325::what_apply_does_not_refuse_is_not_refused_at_plan(pg),
     a_restated_or_dropped_module_is_excused_one_by_one => |pg| rename_followers3325::a_restated_or_dropped_module_is_excused_one_by_one(pg),
-    a_table_rename_or_move_refuses_every_view_over_the_table => |pg| rename_followers3325::a_table_rename_or_move_refuses_every_view_over_the_table(pg),
-    a_row_type_edge_refuses_a_table_rename_and_not_a_column_rename => |pg| rename_followers3325::a_row_type_edge_refuses_a_table_rename_and_not_a_column_rename(pg),
     a_policy_a_sequence_and_a_publication_do_not_refuse_a_table_rename => |pg| rename_followers3325::a_policy_a_sequence_and_a_publication_do_not_refuse_a_table_rename(pg),
     an_alias_list_view_is_refused_by_the_edge_rule_and_dropped_then_recreated_passes => |pg| rename_followers3325::an_alias_list_view_is_refused_by_the_edge_rule_and_dropped_then_recreated_passes(pg),
-    a_table_rename_refusal_does_not_say_the_alias_list_sentence => |pg| rename_followers3325::a_table_rename_refusal_does_not_say_the_alias_list_sentence(pg),
-    a_schema_move_follows_what_it_takes_along_and_a_rename_does_not => |pg| rename_followers3325::a_schema_move_follows_what_it_takes_along_and_a_rename_does_not(pg),
-    a_view_that_only_inherits_the_row_type_is_not_refused => |pg| rename_followers3325::a_view_that_only_inherits_the_row_type_is_not_refused(pg),
+    a_table_rename_in_the_same_schema_keeps_what_hangs_off_it_and_applies => |pg| rename_followers3325::a_table_rename_in_the_same_schema_keeps_what_hangs_off_it_and_applies(pg),
+    the_refusal_of_a_table_rename_is_the_matrix_set => |pg| rename_followers3325::the_refusal_of_a_table_rename_is_the_matrix_set(pg),
+    the_refusal_of_a_schema_move_is_the_matrix_set => |pg| rename_followers3325::the_refusal_of_a_schema_move_is_the_matrix_set(pg),
+    the_refusal_of_a_column_rename_is_the_matrix_set => |pg| rename_followers3325::the_refusal_of_a_column_rename_is_the_matrix_set(pg),
     a_view_with_a_cast_and_an_inherited_column_is_left_to_apply => |pg| rename_followers3325::a_view_with_a_cast_and_an_inherited_column_is_left_to_apply(pg),
-    a_view_over_a_partition_is_refused_for_a_parent_column_rename => |pg| rename_followers3325::a_view_over_a_partition_is_refused_for_a_parent_column_rename(pg),
     a_plan_without_a_rename_is_not_asked => |pg| rename_followers3325::a_plan_without_a_rename_is_not_asked(pg),
     the_edges_of_every_target_are_read_in_one_statement => |pg| rename_followers3325::the_edges_of_every_target_are_read_in_one_statement(pg),
     apply_asks_the_same_question_before_its_first_statement => |pg| rename_followers3325::apply_asks_the_same_question_before_its_first_statement(pg),

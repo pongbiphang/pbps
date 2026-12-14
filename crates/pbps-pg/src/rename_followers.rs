@@ -16,31 +16,20 @@
 //! # What an edge is, by target
 //!
 //! - A **column** rename travels along the edges that name that column
-//!   (`refobjsubid = attnum`). An edge to the relation as a whole (`0`: a
-//!   `count(*)` view, a trigger with no column in it) is not rewritten by a
-//!   column rename, measured on 16.15 and 18.6. The column is also looked up
-//!   in every table below the relation (`pg_inherits`): a partition's own
-//!   column is renamed with the parent's, and a view over the partition holds
-//!   its edge on the partition, not the parent.
-//! - A **table** rename, or a move to another schema, travels along every edge
-//!   to the relation, whole or per column: a view's text names the table, so
-//!   a table rename rewrites each view over it. It also travels along the
-//!   edges to the table's **row type** and that type's array type, which a
-//!   cast, a parameter, `RETURNS app.t` or `app.t[]` holds in place of an edge
-//!   to the relation (`pg_type`, not `pg_class`): the same rewrite, or a
-//!   routine whose identity names the table, reaches them (measured on 16.15
-//!   and 18.6). A column rename does not: the row type's name is not in
-//!   the column's, and a cast of it reads the same afterwards.
+//!   (`refobjsubid = attnum`), also in every table below the relation
+//!   (`pg_inherits`: a view over a partition holds its edge on the partition).
+//!   An edge to the relation as a whole is not rewritten by it.
+//! - A **table** rename or move travels along the whole-relation edges, the
+//!   edges to the row type and its array type held by the rule, routine or
+//!   trigger itself (a cast, a parameter, `RETURNS app.t`), and the column
+//!   edges, **except** a column edge of a depender that also reads a column of
+//!   the row type, or calls a routine returning it: a field read of a row has
+//!   the edge of a column read and keeps its text. A **move** also follows the
+//!   edges to the table's indexes and owned and identity sequences.
+//! - Not followed: a view's own column (`ARRAY[]::app.t[]` has no edge in its
+//!   rule, only its column's type, so it is left to `apply`) and a user rule.
 //!
-//! - A table **moved to another schema** also travels along the edges to its
-//!   indexes and its owned and identity sequences, which `SET SCHEMA` takes
-//!   along (a `regclass` literal or `nextval` names them by oid, and reads back
-//!   with the new schema). A rename in the same schema keeps their names and
-//!   follows none of them.
-//! - A view reached through the row type, or through a column of the renamed
-//!   table, is not refused when its rule reads a column or calls a routine of
-//!   that very type: the type of its own column may be inherited, and the text
-//!   be as it was. That is left to `apply`'s comparison (DEC-3325.12).
+//! DEC-3325.12 has the reasons and the count of what is left to `apply`.
 //!
 //! The rows are kept apart from the question of which of them are modules
 //! ([`Edge::module`]): another caller can read the same rows for the parts of
@@ -63,18 +52,19 @@ use crate::impact::{carried_module, referrer_rows};
 ///
 /// The `key` rows are what `pg_depend` is joined on, so that the join is one
 /// equality on `(refclassid, refobjid)` and no `OR`, and stays a hash join (the
-/// `OR` form of the same rule was measured 5-8 times slower on 300 routines):
-/// the relation; for a whole-table target its row type and that type's array
-/// type; and for a whole-table target that the plan **moves to another
-/// schema**, the indexes and the owned and identity sequences `SET SCHEMA`
-/// takes along (a rename keeps their names, and with them what reads them).
+/// `OR` form was measured 5-8 times slower on 300 routines): the relation; for
+/// a whole-table target its row type and that type's array type; and for a
+/// whole-table target the plan **moves to another schema**, its indexes and
+/// its owned and identity sequences.
 ///
-/// A view reached through the row type, or through a column of the renamed
-/// table (a field read of a row, `(r).a`), is dropped from the result when its
-/// rule also reads a column or calls a routine of that very type: the type may
-/// then be inherited and the text stay as it was (DEC-3325.12). It is left to
-/// `apply`'s comparison, which still catches a real rewrite. A view over the
-/// table itself reads no such column and is refused as before.
+/// The one filter is on the relation key's column edges of a whole-table
+/// target (`refobjsubid > 0`): a field read of a row (`(r).a`) has the very
+/// edge of a column read (`SELECT a FROM app.t`), and only the first keeps its
+/// text. So such an edge is dropped when the same rule, routine or trigger
+/// also reads a column of the row type or its array type, or calls a routine
+/// returning one, which is where a field read gets its row. The depender is
+/// compared by its own oid, so a user rule on a view is never consulted
+/// (DEC-3325.12).
 const EDGES: &str = concat!(
     "\
 WITH RECURSIVE asked AS (
@@ -104,7 +94,7 @@ WITH RECURSIVE asked AS (
     LEFT JOIN pg_catalog.pg_type ty ON ty.oid = c.reltype
   UNION ALL
   SELECT t.ord, t.rel, t.attnum,
-         'pg_catalog.pg_type'::regclass::oid, k.k, ty.oid, ty.typarray
+         'pg_catalog.pg_type'::regclass::oid, k.k, NULL, NULL
     FROM target t
     JOIN pg_catalog.pg_class c ON c.oid = t.rel
     JOIN pg_catalog.pg_type ty ON ty.oid = c.reltype
@@ -140,14 +130,14 @@ WITH RECURSIVE asked AS (
    AND d.deptype <> 'i'
    AND (k.attnum = 0 OR d.refobjsubid = k.attnum)",
         "
- WHERE NOT (k.tyrow IS NOT NULL AND v.oid IS NOT NULL
-             AND (k.cls = 'pg_catalog.pg_type'::regclass OR d.refobjsubid > 0)
-             AND EXISTS (
+ WHERE NOT (k.tyrow IS NOT NULL AND d.refobjsubid > 0
+            AND d.classid IN ('pg_catalog.pg_rewrite'::regclass,
+                              'pg_catalog.pg_proc'::regclass,
+                              'pg_catalog.pg_trigger'::regclass)
+            AND EXISTS (
          SELECT 1
-           FROM pg_catalog.pg_rewrite r2
-           JOIN pg_catalog.pg_depend d2
-             ON d2.classid = 'pg_catalog.pg_rewrite'::regclass AND d2.objid = r2.oid
-          WHERE r2.ev_class = v.oid
+           FROM pg_catalog.pg_depend d2
+          WHERE d2.classid = d.classid AND d2.objid = d.objid AND d2.deptype <> 'i'
             AND ((d2.refclassid = 'pg_catalog.pg_class'::regclass AND d2.refobjsubid > 0
                   AND EXISTS (SELECT 1 FROM pg_catalog.pg_attribute a2
                                WHERE a2.attrelid = d2.refobjid AND a2.attnum = d2.refobjsubid
