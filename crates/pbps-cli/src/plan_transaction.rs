@@ -22,10 +22,7 @@ pub(crate) enum PlanTransaction<'a> {
     },
     /// An edit of a table's stored text (#3485): the dialect's transaction,
     /// whose statements turn a switch of the connection on.
-    Editing {
-        conn: Switched<'a>,
-        framing: TransactionFraming,
-    },
+    Editing(Switched<'a>),
 }
 
 /// The connection of a transaction that edits a stored text. Where this is
@@ -38,9 +35,8 @@ pub(crate) struct Switched<'a>(&'a mut Conn, TransactionFraming);
 impl Drop for Switched<'_> {
     fn drop(&mut self) {
         if let Some(c) = self.0.sqlite() {
-            // The rollback first: after a rollback alone a connection can
-            // still answer the edited text, which the reset that follows
-            // drops. With nothing left open, the rollback is no error.
+            // In this order: see `schema_edit::reset`. With nothing left open,
+            // the rollback is no error.
             let ended = c.rollback(&self.1);
             let reset = pbps_sqlite::schema_edit::reset(c);
             if ended.is_err() || reset.is_err() {
@@ -92,10 +88,7 @@ impl<'a> PlanTransaction<'a> {
                 .iter()
                 .any(|statement| statement.schema_edit.is_some())
             {
-                return Ok(Self::Editing {
-                    conn: Switched(conn, framing.clone()),
-                    framing,
-                });
+                return Ok(Self::Editing(Switched(conn, framing)));
             }
             return Ok(Self::Plain { conn, framing });
         }
@@ -114,7 +107,7 @@ impl<'a> PlanTransaction<'a> {
     pub(crate) fn conn(&mut self) -> &mut Conn {
         match self {
             Self::Plain { conn, .. } => conn,
-            Self::Editing { conn, .. } => conn.0,
+            Self::Editing(conn) => conn.0,
             Self::Rebuilding { guard, .. } => guard.conn(),
         }
     }
@@ -126,7 +119,7 @@ impl<'a> PlanTransaction<'a> {
     pub(crate) async fn commit(self, changes: &ChangeSet) -> anyhow::Result<Closed> {
         match self {
             Self::Plain { conn, framing } => commit_plain(conn, &framing).await,
-            Self::Editing { conn, framing } => commit_plain(conn.0, &framing).await,
+            Self::Editing(conn) => commit_plain(conn.0, &conn.1).await,
             // Dropping the guard rolls back, so every early return does.
             Self::Rebuilding { mut guard, before } => {
                 let compared = guard
@@ -159,9 +152,7 @@ impl<'a> PlanTransaction<'a> {
             Self::Plain { conn, framing } => {
                 let _ = conn.rollback(&framing).await;
             }
-            Self::Editing { conn, framing } => {
-                let _ = conn.0.rollback(&framing).await;
-            }
+            Self::Editing(_) => {}
             Self::Rebuilding { guard, .. } => {
                 let _ = guard.rollback();
             }

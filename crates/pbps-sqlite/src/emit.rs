@@ -283,15 +283,20 @@ pub(crate) fn emit_under(gate: Gate, dialect: &Sqlite, change: &Change) -> Sql {
 /// written, so a default, a check, an index's filter and a view's body are held
 /// alike and a new statement cannot forget to ask. The read is of code only:
 /// a string, a quoted name and a comment are not the words.
+/// An edit's text is such a string, and is read from the check that carries it.
 fn kept_text(dialect: &Sqlite, statements: &[Statement]) -> Result<(), DialectError> {
     if dialect.at_least(BOOLEAN_WORDS) {
         return Ok(());
     }
     for word in ["TRUE", "FALSE"] {
-        if statements
-            .iter()
-            .any(|statement| lexis::has_bare_word(&statement.sql, word))
-        {
+        if statements.iter().any(|statement| {
+            let edited = match statement.schema_edit.as_deref() {
+                Some(pbps_dialect::SchemaEditCheck::Confirm(tables)) => &tables[..],
+                _ => &[],
+            };
+            lexis::has_bare_word(&statement.sql, word)
+                || edited.iter().any(|t| lexis::has_bare_word(&t.text, word))
+        }) {
             return Err(not_built(format!(
                 "`{word}` in text kept in the file, for a project whose floor is {}: SQLite reads \
                  TRUE and FALSE as constants from {BOOLEAN_WORDS}, and as names before it (write 1 \

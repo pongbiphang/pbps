@@ -5,12 +5,12 @@
 //! gated. `allows_under` is the one place that decision lives, and these tests
 //! run each form under both gates so the other one is a one-line change.
 
-use pbps_model::ColumnChange;
+use pbps_model::{ColumnChange, PlannedChange, TableChange};
 
 use super::golden::{WithDefault, add_column, uid};
 use super::*;
 use crate::Version;
-use crate::emit::{BOOLEAN_WORDS, Form, GATE, Gate, allows_under, emit_under};
+use crate::emit::{BOOLEAN_WORDS, Form, GATE, Gate, allows_under, emit_at, emit_under};
 
 #[test]
 fn the_arrival_table_is_the_releases_that_brought_each_form() {
@@ -187,6 +187,43 @@ fn the_boolean_words_are_gated_in_every_text_a_statement_keeps() {
     for (what, change) in &free {
         assert!(emit_under(Gate::Text, &before, change).is_ok(), "{what}");
     }
+}
+
+/// An edit writes its text as a literal, which the read of a statement skips,
+/// and keeps it in the file like any other.
+#[test]
+fn the_boolean_words_are_gated_in_a_stored_text_an_edit_writes() {
+    let edit = |name: &str, default: &str| {
+        let stored = format!("CREATE TABLE {name} (a varchar(10) DEFAULT {default})");
+        PlannedChange::new(Change::Table(TableChange::EditStoredTypes {
+            uid: uid(UidKind::Table, name),
+            name: tn(name),
+            stored,
+            columns: vec![pbps_model::StoredRetype {
+                uid: uid(UidKind::Column, name),
+                column: "a".into(),
+                from: "varchar(10)".parse().expect("a type"),
+                to: "text".parse().expect("a type"),
+            }],
+        }))
+    };
+    let before = Sqlite::with_floor(Version::new(3, 22, 0));
+    let at = Sqlite::with_floor(BOOLEAN_WORDS);
+    // Alone, and as the second table of one edit of two.
+    for changes in [
+        vec![edit("t", "TRUE")],
+        vec![edit("u", "0"), edit("t", "false")],
+    ] {
+        match emit_at(&before, &changes, 0) {
+            Err(DialectError::NotBuilt { part, .. }) => assert!(part.contains("3.23.0"), "{part}"),
+            other => panic!("{other:?}"),
+        }
+        for dialect in [&at, &Sqlite::default()] {
+            assert!(emit_at(dialect, &changes, 0).is_ok(), "{}", dialect.floor());
+        }
+    }
+    // Negative: in a string the letters are not the word.
+    assert!(emit_at(&before, &[edit("t", "'TRUE'")], 0).is_ok());
 }
 
 #[test]
