@@ -355,6 +355,7 @@ on_both_servers! {
     the_refusal_of_a_column_rename_is_the_matrix_set => |pg| rename_followers3325::the_refusal_of_a_column_rename_is_the_matrix_set(pg),
     a_view_with_a_cast_and_an_inherited_column_is_left_to_apply => |pg| rename_followers3325::a_view_with_a_cast_and_an_inherited_column_is_left_to_apply(pg),
     a_plan_without_a_rename_is_not_asked => |pg| rename_followers3325::a_plan_without_a_rename_is_not_asked(pg),
+    a_stored_tree_names_a_relation_by_its_oid_and_a_space => |pg| rename_followers3325::a_stored_tree_names_a_relation_by_its_oid_and_a_space(pg),
     the_edges_of_every_target_are_read_in_one_statement => |pg| rename_followers3325::the_edges_of_every_target_are_read_in_one_statement(pg),
     apply_asks_the_same_question_before_its_first_statement => |pg| rename_followers3325::apply_asks_the_same_question_before_its_first_statement(pg),
 }

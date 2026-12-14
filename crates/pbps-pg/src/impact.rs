@@ -151,7 +151,7 @@ SELECT n.nspname AS schema_name,
 /// `d` come from (`$from`), which of them it wants (`$filter`) and what else
 /// to select (`$extra`).
 macro_rules! referrer_rows {
-    ($extra:literal, $from:literal, $filter:literal) => {
+    ($extra:literal, $from:literal, $filter:expr) => {
         concat!(
             "\
 SELECT DISTINCT

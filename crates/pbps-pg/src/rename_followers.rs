@@ -21,13 +21,13 @@
 //!   An edge to the relation as a whole is not rewritten by it.
 //! - A **table** rename or move travels along the whole-relation edges, the
 //!   edges to the row type and its array type held by the rule, routine or
-//!   trigger itself (a cast, a parameter, `RETURNS app.t`), and the column
-//!   edges, **except** a column edge of a depender that also reads a column of
-//!   the row type, or calls a routine returning it: a field read of a row has
-//!   the edge of a column read and keeps its text. A **move** also follows the
-//!   edges to the table's indexes and owned and identity sequences.
+//!   trigger itself (a cast, a parameter, `RETURNS app.t`), and a column edge
+//!   **only if** the depender's stored tree names the table (`:relid <oid>`):
+//!   a field read of a row has the edge of a column read but not the table in
+//!   its range table, and keeps its text. A **move** also follows the edges to
+//!   the table's indexes and owned and identity sequences.
 //! - Not followed: a view's own column (`ARRAY[]::app.t[]` has no edge in its
-//!   rule, only its column's type, so it is left to `apply`) and a user rule.
+//!   rule and no table in its tree, so it is left to `apply`) and a user rule.
 //!
 //! DEC-3325.12 has the reasons and the count of what is left to `apply`.
 //!
@@ -45,6 +45,26 @@ use std::collections::BTreeSet;
 use crate::emit::qualified;
 use crate::impact::{carried_module, referrer_rows};
 
+/// Whether the node text `$tree` holds a range-table entry of the relation
+/// `$oid`. The oid is followed by a space in every tree this was measured on
+/// (16.15 and 18.6); the delimiter keeps `:relid 123` from matching
+/// `:relid 1234`. A `NULL` tree (a trigger without `WHEN`) is `NULL`, not true.
+macro_rules! names_relation {
+    ($tree:expr, $oid:expr) => {
+        concat!(
+            "position(':relid ' || (",
+            $oid,
+            ")::text || ' ' IN (",
+            $tree,
+            ")) > 0"
+        )
+    };
+}
+
+/// The same predicate with `$1` the tree text and `$2` the oid, for the test
+/// that pins its delimiter on the text a real server prints.
+pub const NAMES_RELATION: &str = names_relation!("$1::text", "$2::oid");
+
 /// Every target asked at once. `$1` is a JSON array of `{ord, rel, col, moves}`,
 /// so that no name is spliced into the statement and the number of targets does
 /// not change its shape. A target the catalog does not know still produces a
@@ -58,13 +78,21 @@ use crate::impact::{carried_module, referrer_rows};
 /// its owned and identity sequences.
 ///
 /// The one filter is on the relation key's column edges of a whole-table
-/// target (`refobjsubid > 0`): a field read of a row (`(r).a`) has the very
-/// edge of a column read (`SELECT a FROM app.t`), and only the first keeps its
-/// text. So such an edge is dropped when the same rule, routine or trigger
-/// also reads a column of the row type or its array type, or calls a routine
-/// returning one, which is where a field read gets its row. The depender is
-/// compared by its own oid, so a user rule on a view is never consulted
-/// (DEC-3325.12).
+/// target (`refobjsubid > 0`); it is null-safe, so the row of an unresolved
+/// target passes it. A field read of a row (`(r).a`) has the very edge
+/// of a column read (`SELECT a FROM app.t`), and only the second keeps its text
+/// under a rename; the edge cannot tell them apart, the depender's stored tree
+/// can: a column read puts the relation in the range table, a field read puts
+/// the other view there. So the edge is followed only when the tree of the
+/// rule, routine or trigger holds `:relid <oid of the target>` ([`NAMES_RELATION`]).
+/// The depender is read by its own oid, so a user rule on a view is never
+/// consulted. Whole-relation edges, type edges and a move's index and sequence
+/// edges are never filtered.
+///
+/// **A miss, never a refusal:** if a server prints the tree in another form,
+/// nothing matches, the column edges are not followed, and the module is left
+/// to `apply`'s comparison. An unchanged module is never refused for it, and the
+/// matrix tests on both servers are what notice (DEC-3325.12).
 const EDGES: &str = concat!(
     "\
 WITH RECURSIVE asked AS (
@@ -86,15 +114,11 @@ WITH RECURSIVE asked AS (
       ON a.attrelid = t.rel AND a.attname = t.col AND NOT a.attisdropped
 ), key AS (
   SELECT t.ord, t.rel, t.attnum,
-         'pg_catalog.pg_class'::regclass::oid AS cls, t.rel AS obj,
-         CASE WHEN t.attnum = 0 THEN ty.oid END AS tyrow,
-         CASE WHEN t.attnum = 0 THEN ty.typarray END AS tyarr
+         'pg_catalog.pg_class'::regclass::oid AS cls, t.rel AS obj
     FROM target t
-    LEFT JOIN pg_catalog.pg_class c ON c.oid = t.rel
-    LEFT JOIN pg_catalog.pg_type ty ON ty.oid = c.reltype
   UNION ALL
   SELECT t.ord, t.rel, t.attnum,
-         'pg_catalog.pg_type'::regclass::oid, k.k, NULL, NULL
+         'pg_catalog.pg_type'::regclass::oid, k.k
     FROM target t
     JOIN pg_catalog.pg_class c ON c.oid = t.rel
     JOIN pg_catalog.pg_type ty ON ty.oid = c.reltype
@@ -102,13 +126,13 @@ WITH RECURSIVE asked AS (
    WHERE t.attnum = 0 AND k.k <> 0
   UNION ALL
   SELECT t.ord, t.rel, t.attnum,
-         'pg_catalog.pg_class'::regclass::oid, i.indexrelid, NULL, NULL
+         'pg_catalog.pg_class'::regclass::oid, i.indexrelid
     FROM target t
     JOIN pg_catalog.pg_index i ON i.indrelid = t.rel
    WHERE t.attnum = 0 AND t.moves
   UNION ALL
   SELECT t.ord, t.rel, t.attnum,
-         'pg_catalog.pg_class'::regclass::oid, s.oid, NULL, NULL
+         'pg_catalog.pg_class'::regclass::oid, s.oid
     FROM target t
     JOIN pg_catalog.pg_depend o
       ON o.refclassid = 'pg_catalog.pg_class'::regclass
@@ -129,23 +153,29 @@ WITH RECURSIVE asked AS (
    AND d.refobjid = k.obj
    AND d.deptype <> 'i'
    AND (k.attnum = 0 OR d.refobjsubid = k.attnum)",
-        "
- WHERE NOT (k.tyrow IS NOT NULL AND d.refobjsubid > 0
+        concat!(
+            "
+ WHERE NOT COALESCE(k.attnum = 0 AND d.refobjsubid > 0
             AND d.classid IN ('pg_catalog.pg_rewrite'::regclass,
                               'pg_catalog.pg_proc'::regclass,
                               'pg_catalog.pg_trigger'::regclass)
-            AND EXISTS (
-         SELECT 1
-           FROM pg_catalog.pg_depend d2
-          WHERE d2.classid = d.classid AND d2.objid = d.objid AND d2.deptype <> 'i'
-            AND ((d2.refclassid = 'pg_catalog.pg_class'::regclass AND d2.refobjsubid > 0
-                  AND EXISTS (SELECT 1 FROM pg_catalog.pg_attribute a2
-                               WHERE a2.attrelid = d2.refobjid AND a2.attnum = d2.refobjsubid
-                                 AND a2.atttypid IN (k.tyrow, k.tyarr)))
-              OR (d2.refclassid = 'pg_catalog.pg_proc'::regclass
-                  AND EXISTS (SELECT 1 FROM pg_catalog.pg_proc p2
-                               WHERE p2.oid = d2.refobjid
-                                 AND p2.prorettype IN (k.tyrow, k.tyarr))))))"
+            AND NOT COALESCE(",
+            names_relation!(
+                "CASE d.classid
+                    WHEN 'pg_catalog.pg_rewrite'::regclass
+                    THEN (SELECT r3.ev_action::text FROM pg_catalog.pg_rewrite r3
+                           WHERE r3.oid = d.objid)
+                    WHEN 'pg_catalog.pg_proc'::regclass
+                    THEN (SELECT p3.prosqlbody::text FROM pg_catalog.pg_proc p3
+                           WHERE p3.oid = d.objid)
+                    WHEN 'pg_catalog.pg_trigger'::regclass
+                    THEN (SELECT g3.tgqual::text FROM pg_catalog.pg_trigger g3
+                           WHERE g3.oid = d.objid)
+                  END",
+                "k.obj"
+            ),
+            ", false), false)"
+        )
     )
 );
 

@@ -2662,10 +2662,9 @@ the module and the rename, and `apply` asks the same before its first statement
 stays an advisory of this report.
 A module that reads a renamed column only through a column alias list keeps its text, and
 the refusal covers it all the same, because `plan` runs no rename to tell the two apart; the
-refusal says so and names the way through. Two shapes the plan cannot see are left to
-`apply`'s own comparison, which refuses them: a view that names a renamed table's type only in
-an empty array (`ARRAY[]::app.t[]`), which holds no edge, and a module that reads the table's
-column and also takes a row of its type from a routine or another view (DEC-3325.12, #3552).
+refusal says so and names the way through. A view that names a renamed table's type only in
+an empty array (`ARRAY[]::app.t[]`) holds no edge the plan can follow and no table in its tree,
+so `apply` refuses it and the plan does not (DEC-3325.12, #3552).
 
 Declared external consumer contracts (§4.1) are checked at plan time. Other
 impact outside the database — applications, reports, downstream ELT — remains

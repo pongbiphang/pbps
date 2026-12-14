@@ -310,11 +310,9 @@ enum Known {
     /// Plan and `apply` agree.
     No,
     /// Refused by `apply`'s read-back, not by the plan: the rule holds no edge
-    /// to the type (`ARRAY[]::app.t[]` is an empty array node), or reads the
-    /// table's column beside a row of that type produced elsewhere (a routine
-    /// call, a field read of another view), which the one discriminator cannot
-    /// tell from a field read without parsing the text. The plan lets it
-    /// through; `apply` stops and rolls back.
+    /// to the type (`ARRAY[]::app.t[]` is an empty array node), and its tree
+    /// does not name the relation either. The plan lets it through; `apply`
+    /// stops and rolls back.
     LeftToApply,
     /// Refused by the plan, passed by `apply`: a column alias list
     /// (`FROM t AS x(col)`) holds the edge and keeps its text.
@@ -346,11 +344,11 @@ const fn row(module: &'static str, why: &'static str, refused: [bool; 3], known:
 /// `app.t1.b`, `app.t6.b`, `app.j1.k`, `app.t2.b`, `app.t5.b`, `app.pt.v`.
 ///
 /// A table target follows whole-relation edges, row-type edges the module
-/// holds itself (a cast, a parameter, `RETURNS app.t`) and column edges, and
-/// the move also indexes and sequences; a column edge is not followed when the
-/// same module also reads a column of the row type, because a field read of a
-/// row (`(r).a`) has the edge of a column read and keeps its text. A column
-/// rename follows the edges that name the column and nothing else.
+/// holds itself (a cast, a parameter, `RETURNS app.t`) and, for a move,
+/// indexes and sequences; and a column edge only when the module's stored tree
+/// names the table (`:relid`), because a field read of a row (`(r).a`) has the
+/// edge of a column read and keeps its text. A column rename follows the edges
+/// that name the column and nothing else.
 const MATRIX: &[Row] = &[
     row(
         "function app.f_alias()",
@@ -397,8 +395,8 @@ const MATRIX: &[Row] = &[
     row(
         "function app.f_mix_call()",
         "column read beside a row producer",
-        [false, false, true],
-        Known::LeftToApply,
+        [true, true, true],
+        Known::No,
     ),
     row(
         "function app.f_mix_cast()",
@@ -409,8 +407,8 @@ const MATRIX: &[Row] = &[
     row(
         "function app.f_mix_field()",
         "column read beside a field read of a row",
-        [false, false, true],
-        Known::LeftToApply,
+        [true, true, true],
+        Known::No,
     ),
     row(
         "function app.f_next()",
@@ -583,8 +581,8 @@ const MATRIX: &[Row] = &[
     row(
         "view app.v_mix_call",
         "column read beside a row producer",
-        [false, false, true],
-        Known::LeftToApply,
+        [true, true, true],
+        Known::No,
     ),
     row(
         "view app.v_mix_cast",
@@ -601,8 +599,8 @@ const MATRIX: &[Row] = &[
     row(
         "view app.v_mix_field",
         "column read beside a field read of a row",
-        [false, false, true],
-        Known::LeftToApply,
+        [true, true, true],
+        Known::No,
     ),
     row(
         "view app.v_next",
@@ -1006,12 +1004,10 @@ CREATE FUNCTION app.f_next() RETURNS bigint LANGUAGE sql BEGIN ATOMIC SELECT nex
     ));
 }
 
-/// The known gap (DEC-3325.12, #3552): a view that names the type itself *and*
-/// reads a column of that type, or reads the renamed table's column beside a
-/// field of a row of its type (`SELECT t.b, (h.r).a FROM app.t t, app.holder
-/// h`), cannot be told from one that only inherits the type without parsing its
-/// text, so the plan leaves it to `apply`'s comparison, which refuses it. The
-/// plan is not refused and `apply` is; #3552 flips this.
+/// The known gap (DEC-3325.12, #3552): `ARRAY[]::app.t[]` beside a column of
+/// the row type holds no edge to the type in its rule and does not name the
+/// table in its tree, so the plan leaves it to `apply`'s comparison, which
+/// refuses it. The plan is not refused and `apply` is; #3552 flips this.
 pub(crate) fn a_view_with_a_cast_and_an_inherited_column_is_left_to_apply(pg: Pg) {
     // The inherited column comes from a table the project does not manage (a
     // table with a column of another table's row type is left out of the
@@ -1023,7 +1019,6 @@ pub(crate) fn a_view_with_a_cast_and_an_inherited_column_is_left_to_apply(pg: Pg
         "\
 CREATE TABLE app.holder (id int PRIMARY KEY, r app.t);
 CREATE VIEW app.v_both AS SELECT r, ARRAY[]::app.t[] AS arr FROM app.holder;
-CREATE VIEW app.v_mix AS SELECT t.b, (h.r).a AS ra FROM app.t AS t, app.holder AS h;
 ",
     );
     let connection = own.connection();
@@ -1037,10 +1032,6 @@ CREATE VIEW app.v_mix AS SELECT t.b, (h.r).a AS ra FROM app.t AS t, app.holder A
     let told = stderr(&refused);
     assert!(
         told.contains("app.v_both is not what the plan was approved over"),
-        "{told}"
-    );
-    assert!(
-        told.contains("app.v_mix is not what the plan was approved over"),
         "{told}"
     );
     assert!(told.contains("the transaction was rolled back"), "{told}");
@@ -1236,4 +1227,87 @@ CREATE TRIGGER trg_all BEFORE INSERT ON app.t FOR EACH ROW EXECUTE FUNCTION app.
             );
         }
     });
+}
+
+/// What `rename_followers` reads a stored tree for: `:relid <oid> ` in the node
+/// text of a view's rule, a `BEGIN ATOMIC` body and a trigger's `WHEN`. The
+/// oid is always followed by a space on the servers this runs on, and the
+/// predicate keeps that delimiter, so the oid of one relation never matches
+/// the oid of another that it is a prefix of. Pinned on the text the server
+/// prints (every stored tree of the database, and a view over the table) and
+/// on text made up for the prefix case, which an oid counter cannot be made to
+/// produce cheaply.
+pub(crate) fn a_stored_tree_names_a_relation_by_its_oid_and_a_space(pg: Pg) {
+    let own = OwnDatabase::new(&pg.url(), &format!("followers_tree{}", pg.major()));
+    let connection = own.connection();
+    on_server(
+        connection,
+        &format!(
+            "{BASE}\
+CREATE VIEW app.v AS SELECT b FROM app.t;
+CREATE VIEW app.v_sub AS SELECT s.b FROM (SELECT b FROM app.t) AS s;
+CREATE FUNCTION app.f() RETURNS bigint LANGUAGE sql BEGIN ATOMIC SELECT count(b) FROM app.t; END;
+CREATE TRIGGER trg_when BEFORE UPDATE ON app.t FOR EACH ROW
+  WHEN (new.b IS DISTINCT FROM old.b) EXECUTE FUNCTION app.trg();
+"
+        ),
+    );
+    const TREES: &str = "\
+(SELECT ev_action::text AS t FROM pg_rewrite
+  UNION ALL SELECT prosqlbody::text FROM pg_proc WHERE prosqlbody IS NOT NULL
+  UNION ALL SELECT tgqual::text FROM pg_trigger WHERE tgqual IS NOT NULL) trees";
+    // Always a space after the oid, in every tree of the database, and the
+    // pattern is not vacuous: there are trees that name a relation.
+    assert_eq!(
+        scalar(
+            connection,
+            &format!("SELECT count(*) FROM {TREES} WHERE t ~ ':relid [0-9]+[^ 0-9]'")
+        ),
+        0
+    );
+    assert!(
+        scalar(
+            connection,
+            &format!("SELECT count(*) FROM {TREES} WHERE t ~ ':relid [1-9][0-9]* '")
+        ) > 50
+    );
+    let names = |tree: &str, oid: &str| -> i64 {
+        let predicate = pbps_pg::rename_followers::NAMES_RELATION
+            .replace("$1", tree)
+            .replace("$2", oid);
+        scalar(
+            connection,
+            &format!("SELECT CASE WHEN {predicate} THEN 1::bigint ELSE 0::bigint END"),
+        )
+    };
+    let tree_of = |view: &str| {
+        format!(
+            "(SELECT ev_action::text FROM pg_rewrite WHERE ev_class = '{view}'::regclass AND rulename = '_RETURN')"
+        )
+    };
+    let oid = "('app.t'::regclass::oid::int8)";
+    assert_eq!(names(&tree_of("app.v"), oid), 1);
+    // A relation inside a subquery is in the range table of the view too.
+    assert_eq!(names(&tree_of("app.v_sub"), oid), 1);
+    // A relation that is a prefix of the one named, and the next one, are not.
+    assert_eq!(names(&tree_of("app.v"), &format!("({oid} / 10)")), 0);
+    assert_eq!(names(&tree_of("app.v"), &format!("({oid} + 1)")), 0);
+    // Made-up text: the delimiter is what separates 123 from 1234.
+    assert_eq!(names("':relid 1234 :inh true'", "123"), 0);
+    assert_eq!(names("':relid 123 :inh true'", "123"), 1);
+    assert_eq!(names("':relid 123 :inh true :relid 12 :inh'", "12"), 1);
+    assert_eq!(names("':relid 123 :inh true'", "12"), 0);
+    // A tree that is absent names nothing, and is not an error.
+    assert_eq!(
+        scalar(
+            connection,
+            &format!(
+                "SELECT CASE WHEN COALESCE({}, false) THEN 1::bigint ELSE 0::bigint END",
+                pbps_pg::rename_followers::NAMES_RELATION
+                    .replace("$1", "NULL")
+                    .replace("$2", oid)
+            )
+        ),
+        0
+    );
 }

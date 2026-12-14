@@ -3991,6 +3991,8 @@
         "a_plan_without_a_rename_is_not_asked::pg18",
         "apply_asks_the_same_question_before_its_first_statement::pg16",
         "apply_asks_the_same_question_before_its_first_statement::pg18",
+        "a_stored_tree_names_a_relation_by_its_oid_and_a_space::pg16",
+        "a_stored_tree_names_a_relation_by_its_oid_and_a_space::pg18",
         "the_edges_of_every_target_are_read_in_one_statement::pg16",
         "the_edges_of_every_target_are_read_in_one_statement::pg18"
       ]

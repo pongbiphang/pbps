@@ -2509,54 +2509,60 @@ carried.
 
 <a id="dec-3325-12"></a>
 
-**DEC-3325.12. The plan-time refusal follows the edges a rewrite goes along, with one
-discriminator; what it leaves to `apply` and what it over-refuses are named and counted
-(#3325 part a2).** The rule of DEC-3325.11 follows a catalog edge, and an edge is not a
-rewrite. PostgreSQL stores a view, a `BEGIN ATOMIC` body and a trigger as parse trees and
-deparses them on read, so a rename changes the text only where the deparser prints the name,
-and the plan cannot see the text. Basis C is the set of edges that predicts the text best
-without parsing it. It was reached by measurement (16.15 and 18.6, 60 modules over three
-renames of tables, the same moved, and eight columns, one live test for each, rows in
-`rename_followers3325.rs`) after two rounds of patching the discriminator, and it replaces
-both.
-- **Followed, a table target (rename or move), never discriminated:** the whole-relation edges
-  (`refobjsubid = 0`: `count(*)`, a whole-row read, a `regclass` literal); the edges to the
-  row type and its array type **held by the rule, routine or trigger itself** (a cast,
+**DEC-3325.12. The plan-time refusal follows the edges a rewrite goes along, and a column
+edge only when the depender's stored tree names the table; what it leaves to `apply` and what
+it over-refuses are named and counted (#3325 part a2).** The rule of DEC-3325.11 follows a
+catalog edge, and an edge is not a rewrite. PostgreSQL stores a view, a `BEGIN ATOMIC` body
+and a trigger as parse trees and deparses them on read, so a rename changes the text only
+where the deparser prints the name, and the plan cannot run the deparser. The rule below is
+the set of edges that predicts the text best without it. It was reached by measurement
+(16.15 and 18.6, 60 modules over three renames of tables, the same moved, and eight column
+renames, one live test for each, rows in `rename_followers3325.rs`) after rounds of patching
+a discriminator over the edges, and it replaces them.
+- **Followed, a table target (rename or move), never discriminated:** the whole-relation
+  edges (`refobjsubid = 0`: `count(*)`, a whole-row read, a `regclass` literal); the edges to
+  the row type and its array type **held by the rule, routine or trigger itself** (a cast,
   `coalesce(r, NULL)`, a parameter, `RETURNS app.t`); for a move, the edges to the table's
-  indexes and owned and identity sequences. A user rule on a view is never followed and never
-  consulted: the view's own `_RETURN` decides.
-- **Followed unless discriminated, a table target:** a column edge (`refobjsubid > 0`, `SELECT
-  b FROM app.t`, `count(b)`, `ON CONFLICT ON CONSTRAINT`, a trigger `UPDATE OF b`) is followed,
-  except when the same `_RETURN` rule, routine or trigger also reads a column of the row type
-  or its array type, or calls a routine returning one. **Why the one discriminator:** a field
-  read of a row, `(r).a` over a view whose column `r` has the row type, records the very edge
-  of a column read, `SELECT a FROM app.t`, and only the second changes text under a table
-  rename. Nothing in the edge tells them apart; the row-typed source the same object also
-  reads does.
-- **Not followed:** the type of a view's own column (`pg_class`, `objsubid > 0`). It is what
-  made round 1 refuse a view that merely inherits the row type; the `CARRIED` query is as on
-  master again.
-- **A column target** follows the edges that name the column and nothing else, as before.
+  indexes and owned and identity sequences. A user rule on a view is never followed and
+  never consulted: the view's own `_RETURN` decides.
+- **Followed if the tree names the table, a table target's column edges** (`refobjsubid >
+  0`: `SELECT b FROM app.t`, `count(b)`, `ON CONFLICT ON CONSTRAINT`, a trigger `UPDATE OF
+  b`): the edge is followed only when the stored tree of the depender holds a range-table
+  entry of the table, `:relid <oid> ` in the node text of `pg_rewrite.ev_action`,
+  `pg_proc.prosqlbody` or `pg_trigger.tgqual`, chosen by the depender's class. **Why the
+  tree and not the edges:** a field read of a row, `(r).a` over a view whose column `r` has
+  the row type, records the very edge of a column read, `SELECT a FROM app.t`, and only the
+  second changes text under a rename. Nothing in the edge tells them apart, and an earlier
+  rule that looked at the depender's other edges was wrong by depender, not by expression
+  (a module that reads the column and takes a row of the type from elsewhere lost its edge).
+  The tree does tell them apart: a column read puts the table in the range table, a field
+  read puts the other view there. Measured on all 60 modules and both servers, the tree
+  names a renamed table for 17 modules, and the text of every one of them changes: it never
+  names one for a module whose text stays.
+- **The match is exact, and its failure is a miss.** The oid is followed by a space in every
+  stored tree of both servers (about 250 trees each in the fixture database: no other
+  character, none at the end of the text), so the predicate is `position(':relid ' || oid || ' ' IN tree)`, and
+  `:relid 123` does not match `:relid 1234`. `:relid` is printed by a range-table entry and by
+  its permission entry (the same oid), and `:relid 0` by a subquery entry, which no table
+  has. If a server prints the tree in another form, **nothing matches**, the column edges are
+  not followed and the module is left to `apply`: a miss, never a refusal of an unchanged
+  module, and the matrix tests on both servers are what notice. A view over a partition or
+  an inheritance child names the child, which a rename of the parent does not rename or move,
+  so it is not followed (`v_pt1`); a view over the parent is (`v_ptw`).
+- **Not followed:** the type of a view's own column (`pg_class`, `objsubid > 0`); `CARRIED` is
+  as on master. **A column target** follows the edges that name the column and nothing else.
 - **Left to `apply`, counted from the matrix (the plan lets it through, `apply`'s read-back
-  refuses and rolls back):** eight shapes, on a rename of tables and on a move, two kinds.
-  *No edge to follow:* `ARRAY[]::app.t[]` with no other reference (`v_array`, `v_arr_u`,
-  `v_arr_from`): the rule holds **no** edge, because the empty array node records none (a
-  `'{}'::app.t[]` constant does), only the view's own column does, which is not followed; and
-  that array beside a column of the row type (`v_both`). *The discriminator's cost:* a
-  **mixed depender**, which reads the renamed table's column **and** takes a row of its type
-  from elsewhere: `SELECT t.b FROM app.t AS t WHERE app.f_ret() IS NULL`, `SELECT t.b,
-  (v.r).a FROM app.t AS t, app.v1 AS v`, and the same two as a `BEGIN ATOMIC` routine
-  (`v_mix_call`, `v_mix_field`, `f_mix_call()`, `f_mix_field()`). The discriminator decides by
-  depender, not by expression, so the column edge of `t.b` is dropped with the field read. A
-  trigger is not one: it holds the whole-relation edge to its table, and a trigger on a
-  renamed table is refused earlier, because the declarations still say it is on the old name
-  (`validate`). A cast, a count, or a whole-row read beside the producer is not one either:
-  the cast is a type edge and the others are whole-relation edges, never discriminated
-  (`v_mix_cast`, `v_mix_count`). `apply` still catches a real rewrite in all eight. The live
-  tests `a_view_with_a_cast_and_an_inherited_column_is_left_to_apply` (a real apply of
-  `v_both` and of a mixed view) and the matrix pin them, and #3552 is the exact answer.
-- **Over-refused, counted from the matrix:** none for a table or a move (the 23 and 31
-  modules the plan refuses are the 31 and 39 that `apply` refuses, less the eight above). For
+  refuses and rolls back):** four shapes, on a rename of tables and on a move, all
+  `ARRAY[]::app.t[]`: with no other reference (`v_array`, `v_arr_u`, `v_arr_from`) or beside
+  a column of the row type (`v_both`). The empty array node records no edge, only the view's
+  own column does, and the table is not in the tree. The node prints `:array_typeid`, which
+  holds for exactly these four in the matrix, but also for `ARRAY[r]` over an inherited
+  column, whose text a rename does not change (measured), so it is not used: it would
+  over-refuse. A trigger is never one of these: it holds the whole-relation edge to its
+  table, and a trigger on a renamed table is refused earlier, by `validate`, because the
+  declarations still say it is on the old name. #3552 is the exact answer.
+- **Over-refused, counted from the matrix:** none for a table or a move (the 27 and 35
+  modules the plan refuses are the 31 and 39 that `apply` refuses, less the four above). For
   a column rename, three modules that read the column through an alias list keep their text,
   `apply` passes them and the plan refuses them (a view `SELECT x.stable FROM app.t AS
   x(stable)`, the same in a `BEGIN ATOMIC` routine, and a list that covers only the renamed
@@ -2577,4 +2583,5 @@ both.
   `the_refusal_of_a_column_rename_is_the_matrix_set` assert the refused set equal to the rows
   of one table, each with its reason in a word and the known disagreements marked, and refuse
   a fixture object that has no row. The two table tests then drop what the plan refuses and
-  apply.
+  apply. `a_stored_tree_names_a_relation_by_its_oid_and_a_space` pins the delimiter on the
+  text each server prints and on made-up text for the prefix case.
