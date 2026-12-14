@@ -274,16 +274,10 @@ pub fn tables_gone_by_the_rename(
     baseline_ids: &IdsFile,
 ) -> Vec<Vec<TableName>> {
     let mut out = vec![Vec::new(); targets.len()];
-    // Only a table that leaves its parent can matter, and only for a parent
-    // that has partitions and a column that is renamed: building the
-    // projection costs the whole baseline.
-    let leaves = names.changes().iter().any(|p| {
-        matches!(
-            p.change,
-            Change::Partition(PartitionChange::DetachPartition { .. })
-                | Change::Table(TableChange::DropTable { .. })
-        )
-    });
+    // A plan that renames no column walks no membership: nothing to read.
+    if !targets.iter().any(|t| matches!(t, RenameTarget::Column(_))) {
+        return out;
+    }
     let parents: BTreeSet<&TableName> = baseline
         .tables
         .values()
@@ -298,7 +292,25 @@ pub fn tables_gone_by_the_rename(
             asked.entry(c).or_insert(at);
         }
     }
-    if !leaves || asked.is_empty() {
+    // Only a partition that leaves one of those parents can matter: the
+    // projection costs the whole baseline, so a plan that detaches or drops
+    // no such partition (a drop of any other table included) does not build
+    // it. The partition is found by its identity, at its start name.
+    let asked_parents: BTreeSet<&TableName> = asked.keys().map(|c| &c.table).collect();
+    let leaves = !asked.is_empty()
+        && names.changes().iter().any(|p| {
+            let (Change::Partition(PartitionChange::DetachPartition { uid, .. })
+            | Change::Table(TableChange::DropTable { uid, .. })) = &p.change
+            else {
+                return false;
+            };
+            names
+                .table_at(uid, At::Start)
+                .and_then(|start| baseline.tables.get(start))
+                .and_then(|table| table.partition_of.as_ref())
+                .is_some_and(|of| asked_parents.contains(&of.parent))
+        });
+    if !leaves {
         return out;
     }
     let Ok(physical) = PhysicalSources::of(names.clone(), baseline, baseline_ids) else {
