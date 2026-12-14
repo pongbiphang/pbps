@@ -41,5 +41,9 @@ pub(super) fn emit(table: &TableChange) -> Sql {
             dialect: crate::types::DIALECT,
             feature: "a table rebuild, which is SQLite's".to_owned(),
         }),
+        TableChange::EditStoredTypes { .. } => Err(DialectError::Unsupported {
+            dialect: crate::types::DIALECT,
+            feature: "an edit of a table's stored types, which is SQLite's".to_owned(),
+        }),
     }
 }

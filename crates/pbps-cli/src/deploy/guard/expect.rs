@@ -299,6 +299,8 @@ impl<'a> TableChanges<'a> {
                 Change::Table(TableChange::CreateTable { .. })
                 // What a rebuild leaves is what its parts promise.
                 | Change::Table(TableChange::RebuildTable { .. })
+                // Each column's type is promised and held as a retype's is.
+                | Change::Table(TableChange::EditStoredTypes { .. })
                 | Change::Table(TableChange::DropTable { .. })
                 | Change::Partition(PartitionChange::DetachPartition { .. })
                 | Change::Partition(PartitionChange::AttachPartition { .. })

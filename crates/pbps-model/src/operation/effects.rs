@@ -1015,6 +1015,18 @@ impl Cx<'_> {
                     }
                 }
             }
+            // Each column's definition is written again, and no value: what
+            // reads the column follows, as after a retype (#3485).
+            Change::Table(TableChange::EditStoredTypes { uid, columns, .. }) => {
+                self.exists(ObjectKey::Table(Recorded(uid.clone())));
+                for retype in columns {
+                    let column = ColumnKey::Recorded(Recorded(retype.uid.clone()));
+                    self.rewrites(Resource::Object(
+                        ObjectKey::Column(column),
+                        Incarnation::Final,
+                    ));
+                }
+            }
             Change::Table(TableChange::RenameTable { uid, .. }) => {
                 let owner = Recorded(uid.clone());
                 self.exists(ObjectKey::Table(owner.clone()));

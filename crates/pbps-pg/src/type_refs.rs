@@ -79,6 +79,7 @@ fn reference_uses<'a>(
             | Change::Partition(PartitionChange::AnalyzeTableTree(_))
             | Change::Search(_)
             | Change::Extension(_)
+            | Change::Table(TableChange::EditStoredTypes { .. })
             | Change::Table(TableChange::RebuildTable { .. }) => {}
             Change::Table(TableChange::CreateTable { table, .. })
             | Change::Partition(PartitionChange::AttachPartition { shape: table, .. })

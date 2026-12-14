@@ -780,7 +780,9 @@ is not read is left out with it.
   default, a primary key or unique constraint, the drop of an unnamed
   constraint). Refused by name beside a column added, dropped or renamed, or the
   table renamed (DEC-2950.42), and for a table with a foreign key in or out,
-  until the cross-table slice of #2950.
+  until the cross-table slice of #2950. A retype that moves no value is not one
+  of these: it is written into the table's stored text, gated as `schema-text`
+  (DEC-3485.1).
 - **Named by pull as properties of held tables:** `STRICT`, `WITHOUT ROWID`,
   `AUTOINCREMENT`, column collations, generated columns; constraints or indexes
   with conflict clauses, key collations, key directions on constraints,

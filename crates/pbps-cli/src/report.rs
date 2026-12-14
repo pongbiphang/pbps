@@ -2401,6 +2401,24 @@ fn describe_step(c: &Change, revalidate: pbps_model::Revalidate) -> String {
             from = from.shown(),
             to = to.shown()
         ),
+        Change::Table(TableChange::EditStoredTypes { name, columns, .. }) => {
+            let retyped = columns
+                .iter()
+                .map(|c| {
+                    format!(
+                        "{} {} -> {}",
+                        c.column.shown(),
+                        c.from.shown(),
+                        c.to.shown()
+                    )
+                })
+                .collect::<Vec<_>>()
+                .join(", ");
+            format!(
+                "~ edit the stored types of {name}: {retyped} (no row is rewritten)",
+                name = name.shown()
+            )
+        }
         Change::Table(TableChange::RebuildTable {
             name,
             statistics,

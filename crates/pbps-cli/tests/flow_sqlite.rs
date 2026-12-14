@@ -1438,6 +1438,238 @@ fn a_retype_is_planned_as_a_table_rebuild_and_applied() {
     );
 }
 
+const PARTS_INDEXED: &str = "indexes:\n  parts_name: {columns: [name]}\n";
+const KID_OF_PARTS: &str =
+    "foreign_keys:\n  kid_part:\n    columns: [part]\n    references: main.parts(id)\n";
+
+/// `main.parts` with an index, a trigger and a child's key to it, and rows
+/// whose rowids are their own.
+fn parts_with_a_child(tag: &str) -> SqliteProject {
+    let p = SqliteProject::new(tag);
+    p.write_schema(
+        "main.parts_audit.yml",
+        "trigger: main.parts_audit\non: main.parts\ndefinition: AFTER INSERT ON parts BEGIN SELECT 1; END\n",
+    );
+    declare(&p, &parts("varchar(10)"), &[]);
+    assert_eq!(code(&p.pbps(&["plan"])), 0);
+    let boot = p.pbps(&["bootstrap", "--db", p.db_str(), "--create"]);
+    assert_eq!(code(&boot), 0, "{}", stderr(&boot));
+    exec_sqlite(
+        &p.db,
+        "INSERT INTO parts VALUES (7, 'seven'), (3, 'three'); INSERT INTO kid VALUES (1, 7)",
+    );
+    p
+}
+
+fn parts(name: &str) -> [(&'static str, &'static str, &'static str); 2] {
+    let columns = match name {
+        "varchar(10)" => "  name: {type: varchar(10)}\n",
+        "text" => "  name: {type: text}\n",
+        "integer" => "  name: {type: integer}\n",
+        other => panic!("{other}"),
+    };
+    [
+        ("parts", columns, PARTS_INDEXED),
+        ("kid", "  part: {type: integer}\n", KID_OF_PARTS),
+    ]
+}
+
+/// The stored text of `table`, and the counter of the schema's changes.
+fn stored(db: &Path, table: &str) -> (Vec<String>, Vec<String>) {
+    (
+        names(
+            db,
+            &format!("SELECT sql FROM sqlite_schema WHERE name = '{table}'"),
+        ),
+        names(db, "SELECT schema_version || '' FROM pragma_schema_version"),
+    )
+}
+
+/// A retype within one affinity edits the stored text: no row is written, and
+/// the index, the trigger and the key to the table stand, which would each
+/// refuse or be lost in a rebuild.
+#[test]
+fn a_retype_that_moves_no_value_edits_the_stored_text_and_rewrites_no_row() {
+    let p = parts_with_a_child("edit-retype");
+    let others = "SELECT sql FROM sqlite_schema WHERE name <> 'parts' AND name NOT LIKE '__pbps%' \
+                  ORDER BY name";
+    let rows = "SELECT rowid || ':' || name FROM parts ORDER BY rowid";
+    let (before, held, cookie) = (
+        names(&p.db, others),
+        names(&p.db, rows),
+        stored(&p.db, "parts").1,
+    );
+    declare(&p, &parts("text"), &[]);
+
+    let (plan, said) = planned(&p, "edit.plan.json", &[]);
+    let line = "~ edit the stored types of main.parts: name varchar(10) -> text (no row is \
+                rewritten)";
+    assert!(said.contains(line), "{said}");
+    assert!(said.contains("[schema-text]"), "{said}");
+    assert!(!said.contains("rebuild table"), "{said}");
+    let explained = p.pbps(&["explain", "--plan", plan.to_str().unwrap()]);
+    assert!(stdout(&explained).contains(line), "{}", stdout(&explained));
+    let staged = p.pbps(&["plan", "--db", p.db_str(), "--staged"]);
+    assert_ne!(code(&staged), 0);
+    assert!(
+        stderr(&staged).contains("transactional"),
+        "{}",
+        stderr(&staged)
+    );
+
+    let gated = apply_saved(&p, &plan, "");
+    assert_ne!(code(&gated), 0, "the edit needs its --allow");
+    assert!(stderr(&gated).contains("schema-text"), "{}", stderr(&gated));
+    applies_and_settles(&p, &plan, "schema-text");
+
+    assert_eq!(names(&p.db, rows), held);
+    assert_eq!(names(&p.db, others), before);
+    assert_ne!(
+        stored(&p.db, "parts").1,
+        cookie,
+        "other connections read again"
+    );
+    let now = &stored(&p.db, "parts").0[0];
+    assert!(now.contains("text") && !now.contains("varchar"), "{now}");
+    assert_eq!(names(&p.db, "PRAGMA integrity_check"), ["ok"]);
+    assert!(names(&p.db, "SELECT \"table\" FROM pragma_foreign_key_check").is_empty());
+}
+
+/// What fails after the write leaves the text and the counter as they were, and
+/// a text that moved since planning is not written over.
+#[test]
+fn an_edit_that_cannot_finish_leaves_the_stored_text_as_it_was() {
+    let p = parts_with_a_child("edit-undone");
+    declare(&p, &parts("text"), &[]);
+    let (plan, _) = planned(&p, "edit.plan.json", &[]);
+
+    // A comment in the text is nothing the model holds, so no drift is seen.
+    let text = stored(&p.db, "parts").0[0].replace("CREATE TABLE", "CREATE /* kept */ TABLE");
+    exec_sqlite(
+        &p.db,
+        &format!(
+            "PRAGMA writable_schema = ON; UPDATE sqlite_schema SET sql = '{}' WHERE name = \
+             'parts'; PRAGMA writable_schema = RESET",
+            text.replace('\'', "''")
+        ),
+    );
+    let before = stored(&p.db, "parts");
+    let refused = apply_saved(&p, &plan, "schema-text");
+    assert_ne!(code(&refused), 0);
+    assert!(
+        stderr(&refused).contains("not the one the plan was made against"),
+        "{}",
+        stderr(&refused)
+    );
+    assert_eq!(stored(&p.db, "parts"), before);
+
+    // Planned again over the text as it stands, with a row only a scan finds.
+    exec_sqlite(
+        &p.db,
+        "CREATE TABLE IF NOT EXISTS probe (x); DROP TABLE probe; PRAGMA ignore_check_constraints = ON; \
+         UPDATE parts SET name = NULL WHERE 0",
+    );
+    let (plan, _) = planned(&p, "again.plan.json", &[]);
+    applies_and_settles(&p, &plan, "schema-text");
+    assert!(stored(&p.db, "parts").0[0].contains("/* kept */"));
+}
+
+/// A row the table's own check refuses, written around it: the last statement's
+/// scan fails after the text was written.
+#[test]
+fn an_edit_whose_scan_fails_is_rolled_back() {
+    let columns = |ty: &str| format!("  n: {{type: {ty}}}\n");
+    let rest = "checks:\n  positive: {expression: n > 0}\n";
+    let p = built_from("edit-scan", &[("t", &columns("int"), rest)]);
+    exec_sqlite(
+        &p.db,
+        "PRAGMA ignore_check_constraints = ON; INSERT INTO t VALUES (1, -1); \
+         PRAGMA ignore_check_constraints = OFF",
+    );
+    let before = stored(&p.db, "t");
+    declare(&p, &[("t", &columns("bigint"), rest)], &[]);
+    // The rehearsal asks the same checks of its copy.
+    let (rc, said, wrote) = plan_db(&p, "rehearsed.plan.json");
+    assert_ne!(rc, 0, "{said}");
+    assert!(said.contains("quick_check") && !wrote, "{said}");
+    assert_eq!(stored(&p.db, "t"), before);
+    let (plan, _) = planned(&p, "edit.plan.json", &["--no-rehearse"]);
+    let refused = apply_saved(&p, &plan, "schema-text");
+    assert_ne!(code(&refused), 0);
+    assert!(
+        stderr(&refused).contains("quick_check"),
+        "{}",
+        stderr(&refused)
+    );
+    assert_eq!(stored(&p.db, "t"), before);
+    assert_eq!(
+        names(
+            &p.db,
+            "SELECT type FROM pragma_table_xinfo('t') WHERE name = 'n'"
+        ),
+        ["INT"]
+    );
+}
+
+/// A key holds a table from a rebuild, so where another table of the plan needs
+/// one, the retype that alone would be an edit is refused and says so.
+#[test]
+fn a_keyed_table_retyped_beside_a_rebuild_is_refused_and_named_the_way_out() {
+    let p = parts_with_a_child("edit-beside");
+    declare(&p, &parts("text"), &[]);
+    let other = [("other", "  v: {type: text}\n", "")];
+    declare(&p, &other, &[]);
+    assert_eq!(code(&p.pbps(&["plan"])), 0);
+    let (plan, _) = planned(&p, "first.plan.json", &[]);
+    applies_and_settles(&p, &plan, "schema-text");
+
+    // The other table's rebuild takes the edit away from this one's retype.
+    declare(&p, &parts("varchar(10)"), &[]);
+    declare(&p, &[("other", "  v: {type: integer}\n", "")], &[]);
+    let (rc, said, wrote) = plan_db(&p, "both.plan.json");
+    assert_ne!(rc, 0, "{said}");
+    assert!(!wrote, "{said}");
+    assert!(said.contains("Its retypes alone need no rebuild"), "{said}");
+
+    // Negative: a retype that does need the rebuild is told no such thing.
+    declare(&p, &parts("integer"), &[]);
+    let (rc, said, _) = plan_db(&p, "moving.plan.json");
+    assert_ne!(rc, 0, "{said}");
+    assert!(said.contains("not built yet"), "{said}");
+    assert!(!said.contains("need no rebuild"), "{said}");
+}
+
+/// A `STRICT` table and a generated column are what the model has no field for,
+/// so the reading of the database refuses before any edit or rebuild is planned.
+/// The admission's own rules for both stand for a saved plan.
+#[test]
+fn a_strict_table_or_a_generated_column_is_refused_before_any_plan() {
+    for (tag, made, named) in [
+        (
+            "edit-strict",
+            "CREATE TABLE t (id integer NOT NULL, n int, PRIMARY KEY (id)) STRICT",
+            "STRICT",
+        ),
+        (
+            "edit-generated",
+            "CREATE TABLE t (id integer NOT NULL, n int AS (id), PRIMARY KEY (id))",
+            "generated",
+        ),
+    ] {
+        let p = built_from(tag, &[("t", "  n: {type: int}\n", "")]);
+        let before = "SELECT sql FROM sqlite_schema WHERE name = 't'";
+        exec_sqlite(&p.db, &format!("DROP TABLE t; {made}"));
+        let held = names(&p.db, before);
+        declare(&p, &[("t", "  n: {type: integer}\n", "")], &[]);
+        let (rc, said, wrote) = plan_db(&p, "kept.plan.json");
+        assert_ne!(rc, 0, "{said}");
+        assert!(!wrote, "{said}");
+        assert!(!said.contains("edit the stored types"), "{said}");
+        assert!(said.contains(named), "{named}: {said}");
+        assert_eq!(names(&p.db, before), held);
+    }
+}
+
 /// An offline plan reads no database, so it cannot say what a rebuild writes
 /// back, and names where one is planned instead. Negative: a change SQLite does
 /// in place is planned offline as before.

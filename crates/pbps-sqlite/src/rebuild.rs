@@ -190,6 +190,8 @@ pub struct RebuildBaseline {
     /// `sqlite_schema`. A rebuild makes its table the newest, so rebuilding in
     /// this order leaves the tables' order as it was (DEC-3291.3, DEC-3291.5).
     pub age: u64,
+    /// The stored `CREATE TABLE` text (#3485).
+    pub text: Option<String>,
 }
 
 /// What a plan's rebuild of the table `table` of `main` is made from, beside
@@ -307,6 +309,11 @@ impl Snapshot {
         self.raw.tables.get(*at)
     }
 
+    /// The stored `CREATE TABLE` of `table`, where `main` holds it.
+    pub fn text(&self, table: &str) -> Option<&str> {
+        self.stored(table).map(|table| table.sql.as_str())
+    }
+
     /// [`baseline`] of one table.
     pub fn baseline(
         &self,
@@ -326,6 +333,7 @@ impl Snapshot {
             ))
         })?;
         Ok(Some(RebuildBaseline {
+            text: stored.map(|table| table.sql.clone()),
             layout,
             statistics: self.statistics(c)?.contains(runs_as),
             age: *age,

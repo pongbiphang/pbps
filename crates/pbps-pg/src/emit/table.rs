@@ -34,6 +34,10 @@ pub(super) fn emit(pg: &Postgres, table: &TableChange) -> Sql {
             dialect: DIALECT,
             feature: "a table rebuild, which is SQLite's".to_owned(),
         }),
+        TableChange::EditStoredTypes { .. } => Err(DialectError::Unsupported {
+            dialect: DIALECT,
+            feature: "an edit of a table's stored types, which is SQLite's".to_owned(),
+        }),
         TableChange::DropTable {
             name,
             detach_from: Some(parent),

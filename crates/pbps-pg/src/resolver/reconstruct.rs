@@ -262,6 +262,12 @@ impl Reconstruction {
                     )));
                 }
                 // SQLite's, which has no resolver.
+                Change::Table(TableChange::EditStoredTypes { name, .. }) => {
+                    return Err(ReconstructError::Unsupported(format!(
+                        "an edit of stored types, which is SQLite's, for `{}`",
+                        name.shown()
+                    )));
+                }
                 Change::Table(TableChange::RebuildTable { name, .. }) => {
                     return Err(ReconstructError::Unsupported(format!(
                         "a table rebuild, which is SQLite's, for `{}`",

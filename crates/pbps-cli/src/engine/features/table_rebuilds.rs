@@ -259,8 +259,8 @@ impl Feature<pbps_sqlite::dialect::Sqlite> for Sqlite {
     const PRESENT: bool = false;
 
     /// Refuses a partitioned-table rebuild staged or not, as the engine has no
-    /// partitions, and a staged table rebuild: its statements are one
-    /// transaction (DEC-2950.24).
+    /// partitions, and a staged table rebuild or edit of a stored text: the
+    /// statements of each are one transaction (DEC-2950.24, #3485).
     fn require_transactional(
         _dialect: &pbps_sqlite::dialect::Sqlite,
         changes: &ChangeSet,
@@ -273,6 +273,14 @@ impl Feature<pbps_sqlite::dialect::Sqlite> for Sqlite {
                     Change::Table(pbps_model::TableChange::RebuildTable { .. })
                 )),
             "a table rebuild requires a transactional plan; --staged is unsupported"
+        );
+        anyhow::ensure!(
+            !staged
+                || !changes.changes.iter().any(|planned| matches!(
+                    planned.change,
+                    Change::Table(pbps_model::TableChange::EditStoredTypes { .. })
+                )),
+            pbps_sqlite::schema_edit::STAGED_REFUSED
         );
         anyhow::ensure!(
             !has_partition_rebuild(changes),

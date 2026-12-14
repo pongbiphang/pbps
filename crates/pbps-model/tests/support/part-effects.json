@@ -196,6 +196,23 @@
     }
   },
   {
+    "name": "EditStoredTypes",
+    "change": {
+      "op": "edit_stored_types",
+      "uid": "t_aaaaaa",
+      "name": "app.t",
+      "stored": "CREATE TABLE t (id int)",
+      "columns": [
+        {
+          "uid": "c_aaaaaa",
+          "column": "id",
+          "from": "int",
+          "to": "bigint"
+        }
+      ]
+    }
+  },
+  {
     "name": "AddColumn",
     "change": {
       "op": "add_column",

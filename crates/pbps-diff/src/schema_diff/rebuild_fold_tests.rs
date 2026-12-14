@@ -14,6 +14,12 @@ use pbps_model::{
 /// change but a rename.
 struct Rebuilds;
 
+thread_local! {
+    /// How often this thread has asked [`Rebuilds`] to write a retype into a
+    /// stored text.
+    static WRITTEN: std::cell::Cell<usize> = const { std::cell::Cell::new(0) };
+}
+
 impl Dialect for Rebuilds {
     fn name(&self) -> &'static str {
         "rebuilds"
@@ -50,6 +56,23 @@ impl Dialect for Rebuilds {
                     | ConstraintChange::AddForeignKey { .. }
             )
         )
+    }
+
+    /// Writes every retype but one to `text` into the stored text, which these
+    /// tests spell as the list of what was written into it.
+    fn retype_stored(
+        &self,
+        stored: &str,
+        column: &pbps_model::ColumnName,
+        from: &pbps_model::ColumnType,
+        to: &pbps_model::ColumnType,
+    ) -> Option<String> {
+        WRITTEN.set(WRITTEN.get() + 1);
+        // Joined, not formatted: this stands for a stored text, not a message.
+        (to.base != "text").then(|| {
+            let change = [&from.base, "->", &to.base].concat();
+            [stored, ";", column.raw(), " ", &change].concat()
+        })
     }
 
     fn rebuild_performs(&self, change: &Change) -> bool {
@@ -143,6 +166,7 @@ fn facts(tables: &[(&str, u64)]) -> Hints {
         hints.rebuilds.insert(
             Uid::derived(UidKind::Table, table, 0),
             RebuildFacts {
+                text: None,
                 layout: StoredLayout::default(),
                 statistics: false,
                 age: *age,
@@ -399,6 +423,27 @@ fn edited(columns: Declared<'_>, edit: impl FnOnce(&mut Table)) -> (Schema, IdsF
     let mut side = side(&[("t", columns)]);
     edit(side.0.tables.get_mut(&name("t")).unwrap());
     side
+}
+
+fn unique_index(table: &mut Table) {
+    table.indexes.insert(
+        "i".into(),
+        pbps_model::Index {
+            columns: vec![IndexColumn {
+                key: IndexKey::Column("a".into()),
+                descending: false,
+                opclass: None,
+                collation: None,
+                opclass_parameters: Default::default(),
+            }],
+            include: Vec::new(),
+            unique: false,
+            filter: None,
+            method: Default::default(),
+            storage_parameters: Default::default(),
+            filegroup: None,
+        },
+    );
 }
 
 fn unique(table: &mut Table, column: &str) {
@@ -702,4 +747,181 @@ fn a_plan_with_no_rebuild_is_read_at_most_once_by_each_pass() {
     let compared = crate::diff_partial(from, to, &MinimalDialect, &Hints::default());
     assert_eq!(compared.changes.changes.len(), planned.len());
     assert_eq!(CHANGES_READ.get(), 0);
+}
+
+/// [`facts`] with each table's stored text read, as `plan --db` reads it.
+fn stored(tables: &[&str]) -> Hints {
+    let aged: Vec<_> = tables.iter().map(|t| (*t, 1)).collect();
+    let mut hints = facts(&aged);
+    for table in tables {
+        hints
+            .rebuilds
+            .get_mut(&Uid::derived(UidKind::Table, table, 0))
+            .expect("facts")
+            .text = Some(format!("CREATE {table}"));
+    }
+    hints
+}
+
+/// Each edit as its table, the text it is made against and its columns.
+fn edits(diffed: &Diffed) -> Vec<(&str, &str, Vec<String>)> {
+    assert_eq!(diffed.errors, []);
+    diffed
+        .changes
+        .changes
+        .iter()
+        .filter_map(|p| {
+            let Change::Table(TableChange::EditStoredTypes {
+                name,
+                stored,
+                columns,
+                ..
+            }) = &p.change
+            else {
+                return None;
+            };
+            let columns = columns
+                .iter()
+                .map(|c| [c.column.raw(), " ", &c.from.base, "->", &c.to.base].concat())
+                .collect();
+            Some((name.name.as_str(), stored.as_str(), columns))
+        })
+        .collect()
+}
+
+const HELD: Declared<'_> = &[("a", "int", "a"), ("b", "int", "b")];
+const WIDER: Declared<'_> = &[("a", "bigint", "a"), ("b", "bigint", "b")];
+
+#[test]
+fn retypes_the_dialect_can_write_into_the_stored_text_are_one_edit_a_table() {
+    let base = side(&[("t", HELD), ("u", HELD)]);
+    // Beside them: an index on an edited table, and a table the plan creates.
+    let mut declared = side(&[("t", WIDER), ("u", WIDER), ("v", HELD)]);
+    unique_index(declared.0.tables.get_mut(&name("t")).unwrap());
+    let planned = plan(&base, &declared, &stored(&["t", "u"]));
+    assert_eq!(
+        steps(&planned),
+        [
+            "create table v",
+            "edit stored types t",
+            "edit stored types u",
+            "add index t"
+        ]
+    );
+    let both = vec!["a int->bigint".to_owned(), "b int->bigint".to_owned()];
+    assert_eq!(
+        edits(&planned),
+        [("t", "CREATE t", both.clone()), ("u", "CREATE u", both)]
+    );
+    assert!(
+        unplanned_rebuilds(
+            Side {
+                schema: &base.0,
+                ids: &base.1
+            },
+            Side {
+                schema: &declared.0,
+                ids: &declared.1
+            },
+            &Rebuilds,
+            &planned.changes.changes,
+        )
+        .is_empty()
+    );
+}
+
+/// One change that the edit cannot stand for, or beside, leaves every table of
+/// the plan as a plan with no stored text has it.
+#[test]
+fn one_change_an_edit_cannot_stand_beside_leaves_the_whole_plan_as_it_was() {
+    let base = side(&[("t", HELD), ("u", HELD)]);
+    let retyped = || side(&[("t", WIDER), ("u", HELD)]);
+    let mut cases = vec![
+        // A retype the dialect refuses, on the table or on another.
+        side(&[
+            ("t", &[("a", "text", "a"), ("b", "bigint", "b")]),
+            ("u", HELD),
+        ]),
+        side(&[
+            ("t", WIDER),
+            ("u", &[("a", "text", "a"), ("b", "int", "b")]),
+        ]),
+        // What writes the stored text beside the retype, or another table's
+        // rebuild.
+        side(&[
+            (
+                "t",
+                &[("a", "bigint", "a"), ("b", "int", "b"), ("c", "int", "c")],
+            ),
+            ("u", HELD),
+        ]),
+        side(&[("t", &[("a", "bigint", "a")]), ("u", HELD)]),
+        // A rename anywhere rewrites other stored texts.
+        side(&[("t", WIDER), ("u", &[("a", "int", "a"), ("z", "int", "b")])]),
+    ];
+    let mut nulls = retyped();
+    nulls.0.tables.get_mut(&name("t")).unwrap().columns["b"].nullable = false;
+    cases.push(nulls);
+    let mut checked = retyped();
+    checked.0.tables.get_mut(&name("t")).unwrap().checks.insert(
+        "ck".into(),
+        CheckConstraint {
+            expression: "b > 0".into(),
+        },
+    );
+    cases.push(checked);
+    let mut keyed = retyped();
+    unique(keyed.0.tables.get_mut(&name("u")).unwrap(), "a");
+    cases.push(keyed);
+    // The first two are refused by the dialect. Every other is ruled out by
+    // what stands in the plan, and reads no stored text.
+    for (at, declared) in cases.iter().enumerate() {
+        WRITTEN.set(0);
+        let with = plan(&base, declared, &stored(&["t", "u"]));
+        assert_eq!(WRITTEN.get() > 0, at < 2, "case {at}: {:?}", declared.0);
+        let without = plan(&base, declared, &facts(&[("t", 1), ("u", 1)]));
+        assert_eq!(with.changes, without.changes, "{:?}", declared.0);
+        assert_eq!(with.errors, without.errors);
+        assert_eq!(
+            edits(&Diffed {
+                errors: Vec::new(),
+                ..with
+            }),
+            []
+        );
+    }
+    // And a table whose stored text was not read.
+    let declared = side(&[("t", WIDER), ("u", WIDER)]);
+    let mut partly = stored(&["t", "u"]);
+    partly
+        .rebuilds
+        .get_mut(&Uid::derived(UidKind::Table, "u", 0))
+        .unwrap()
+        .text = None;
+    assert_eq!(
+        plan(&base, &declared, &partly).changes,
+        plan(&base, &declared, &facts(&[("t", 1), ("u", 1)])).changes
+    );
+}
+
+#[test]
+fn the_retypes_of_a_rebuilt_table_are_told_apart_from_what_needs_the_rebuild() {
+    let base = side(&[("t", HELD), ("u", HELD)]);
+    let t = name("t");
+    let alone = |declared: &(Schema, IdsFile)| {
+        let planned = plan(&base, declared, &facts(&[("t", 1), ("u", 1)]));
+        retypes_alone_need_no_rebuild(&Rebuilds, &planned.changes.changes, &t, "CREATE t")
+    };
+    let mut beside = side(&[("t", WIDER), ("u", HELD)]);
+    unique(beside.0.tables.get_mut(&name("u")).unwrap(), "a");
+    assert!(alone(&beside));
+    let mut keyed = side(&[("t", WIDER), ("u", HELD)]);
+    unique(keyed.0.tables.get_mut(&name("t")).unwrap(), "a");
+    assert!(!alone(&keyed));
+    assert!(!alone(&side(&[
+        ("t", &[("a", "text", "a"), ("b", "int", "b")]),
+        ("u", HELD)
+    ])));
+    // Nothing retyped there is nothing to say it of.
+    assert!(!alone(&side(&[("t", HELD), ("u", WIDER)])));
 }

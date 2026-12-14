@@ -53,7 +53,7 @@ impl ApplySession for Sqlite {
         pbps_sqlite::drop_requirements::vet(c, table, predicate).map_err(anyhow::Error::msg)
     }
     /// Exists in `pbps-sqlite` already: asks a table rebuild's precheck of its
-    /// first statement, and evaluates the statement's drop guard in place via
+    /// first statement and an edit of a stored text its checks, and evaluates the statement's drop guard in place via
     /// `pbps_sqlite::drop_requirements::check`.
     async fn check_drop_requirement(
         &self,
@@ -64,6 +64,9 @@ impl ApplySession for Sqlite {
         let c = sqlite_conn(conn)?;
         if let Some(check) = &statement.rebuild {
             pbps_sqlite::rebuild::precheck(c, check)?;
+        }
+        if let Some(check) = &statement.schema_edit {
+            pbps_sqlite::schema_edit::precheck(c, check)?;
         }
         let Some(guard) = &statement.drop_guard else {
             return Ok(());

@@ -343,6 +343,12 @@ Change::Partition(PartitionChange::RebuildPartitionedTable(_)) | Change::Index(I
                     name.shown()
                 )));
             }
+            Change::Table(TableChange::EditStoredTypes { name, .. }) => {
+                return Err(Error::Binding(format!(
+                    "an edit of the stored types of `{}` has no binding transitions",
+                    name.shown()
+                )));
+            }
             Change::Table(TableChange::CreateTable { uid, name, .. }) => {
                 if tables.values().any(|known| known == uid)
                     || tables.insert(name.clone(), uid.clone()).is_some()

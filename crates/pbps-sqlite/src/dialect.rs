@@ -186,6 +186,16 @@ impl Dialect for Sqlite {
         types::change_risk(from, to)
     }
 
+    fn retype_stored(
+        &self,
+        stored: &str,
+        column: &pbps_model::ColumnName,
+        from: &ColumnType,
+        to: &ColumnType,
+    ) -> Option<String> {
+        crate::retype::edited(stored, column.raw(), from, to)
+    }
+
     fn rowid_column<'t>(&self, table: &'t Table) -> Option<&'t pbps_model::ColumnName> {
         crate::emit::table_rebuild::alias(table)
     }
@@ -445,6 +455,18 @@ impl Sqlite {
         if rebuild && mode == pbps_model::PlanMode::Staged {
             return Err(crate::validate::invalid(
                 "a table rebuild requires a transactional plan; --staged is unsupported".to_owned(),
+            ));
+        }
+        // Its statements leave a switch of the connection off only inside the
+        // one transaction that turns it off again on every way out.
+        if mode == pbps_model::PlanMode::Staged
+            && matches!(
+                planned.change,
+                Change::Table(pbps_model::TableChange::EditStoredTypes { .. })
+            )
+        {
+            return Err(crate::validate::invalid(
+                crate::schema_edit::STAGED_REFUSED.to_owned(),
             ));
         }
         // A rebuild and its parts are one set of statements, which the rebuild

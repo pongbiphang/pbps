@@ -492,6 +492,45 @@ fn a_part_writes_and_counts_no_statement_and_the_rebuild_counts_them_all() {
     statements(&d, changes[0].change.clone()).expect_err("no part");
 }
 
+/// An edit of a stored text beside a rebuild, or on a staged plan, is not one
+/// the differ plans, and neither is written.
+#[test]
+fn an_edit_of_stored_types_is_refused_beside_a_rebuild_and_on_a_staged_plan() {
+    let edit = PlannedChange::new(Change::Table(TableChange::EditStoredTypes {
+        uid: uid(UidKind::Table, "u"),
+        name: tn("u"),
+        stored: "CREATE TABLE u (a varchar(10))".to_owned(),
+        columns: vec![pbps_model::StoredRetype {
+            uid: uid(UidKind::Column, "u.a"),
+            column: ColumnName::from("a".to_owned()),
+            from: "varchar(10)".parse().expect("a type"),
+            to: "text".parse().expect("a type"),
+        }],
+    }));
+    let alone = std::slice::from_ref(&edit);
+    assert_eq!(emitted(alone).expect("alone").len(), 5);
+    let before = table(&[("a", col("text"))]);
+    for changes in [
+        [rebuild(&before, &before), edit.clone()],
+        [edit.clone(), rebuild(&before, &before)],
+    ] {
+        let words = refused(&changes);
+        assert!(words.contains("holds no edit"), "{words}");
+    }
+    let d = Sqlite::default();
+    let words = d
+        .emitted_at(alone, 0, PlanMode::Staged)
+        .expect_err("refused")
+        .to_string();
+    assert!(words.contains("transactional"), "{words}");
+    let ordered = pbps_diff::order::singleton(edit, PlanMode::Transactional, &d);
+    let lowered = lower_all(&ordered as &dyn PlanView<Sqlite>, &d).expect("emits");
+    let words = pbps_dialect::render_script(&lowered, &d, &pbps_model::SessionZone::utc())
+        .expect_err("refused")
+        .to_string();
+    assert!(words.contains("stored types"), "{words}");
+}
+
 #[test]
 fn a_rebuild_is_refused_on_a_staged_plan_and_names_its_intermediate_table() {
     let before = table(&[("a", col("text"))]);

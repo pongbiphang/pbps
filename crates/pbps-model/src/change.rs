@@ -109,6 +109,9 @@ pub enum RiskClass {
     StaleResults,
     /// A table is written again, every row copied (item 8 of #2950).
     TableRebuild,
+    /// The engine's own stored definition of a table is edited, by a write to
+    /// its catalog and not by a statement that alters the table (#3485).
+    SchemaText,
 }
 
 impl RiskClass {
@@ -130,6 +133,7 @@ impl RiskClass {
             RiskClass::ExtensionCode => "extension-code",
             RiskClass::StaleResults => "stale-results",
             RiskClass::TableRebuild => "table-rebuild",
+            RiskClass::SchemaText => "schema-text",
         }
     }
 
@@ -192,13 +196,16 @@ impl RiskClass {
             RiskClass::TableRebuild => {
                 "the whole table is rewritten: writers wait until the plan commits, the file needs room for a second copy, and the table's planner statistics are lost"
             }
+            RiskClass::SchemaText => {
+                "the database's stored definition of the table is edited directly, with SQLite's writable_schema switch, and the whole table is then read once by quick_check while writers wait"
+            }
             RiskClass::Numbering => {
                 "how the column is numbered changes: an insert that supplies its own value, calls the old sequence by name, or leaves the column to a source now gone fails, or one fails sooner because the numbers now end earlier"
             }
         }
     }
 
-    pub const ALL: [RiskClass; 15] = [
+    pub const ALL: [RiskClass; 16] = [
         RiskClass::Rename,
         RiskClass::Destructive,
         RiskClass::Narrowing,
@@ -214,6 +221,7 @@ impl RiskClass {
         RiskClass::ExtensionCode,
         RiskClass::StaleResults,
         RiskClass::TableRebuild,
+        RiskClass::SchemaText,
     ];
 }
 
@@ -1429,6 +1437,28 @@ pub enum TableChange {
         /// plan's lines, so that none of them judges it from a column's types.
         rowid: RowidColumns,
     },
+    /// Columns' declared types written into the table's stored `CREATE TABLE`
+    /// text, where no stored value moves (SQLite, #3485). One per table, in
+    /// place of the `AlterColumnType` of each column it names.
+    EditStoredTypes {
+        uid: Uid,
+        name: TableName,
+        /// The text the plan was made against. The new one is derived from it
+        /// where the statement is written and never carried, and the statement
+        /// runs only while the database still holds this one.
+        stored: String,
+        columns: Vec<StoredRetype>,
+    },
+}
+
+/// One column of a [`TableChange::EditStoredTypes`].
+#[derive(Debug, Clone, PartialEq, Eq, serde::Serialize, serde::Deserialize, JsonSchema)]
+#[serde(deny_unknown_fields)]
+pub struct StoredRetype {
+    pub uid: Uid,
+    pub column: ColumnName,
+    pub from: ColumnType,
+    pub to: ColumnType,
 }
 
 /// What a rebuild does to the rowid of the columns that stay, where it moves. A
@@ -2365,6 +2395,7 @@ impl Change {
             Change::Index(IndexChange::BuildPartitionedIndex(r)) => &r.parent.name,
             Change::Table(TableChange::CreateTable { name, .. })
             | Change::Table(TableChange::RebuildTable { name, .. })
+            | Change::Table(TableChange::EditStoredTypes { name, .. })
             | Change::Table(TableChange::DropTable { name, .. }) => name,
             Change::Table(TableChange::RenameTable { from, .. }) => from,
             Change::Column(ColumnChange::AddColumn { table, .. })
@@ -2476,6 +2507,7 @@ impl Change {
             // table holds no declared rows (#1544).
             Change::Table(TableChange::CreateTable { .. })
             | Change::Table(TableChange::RebuildTable { .. })
+            | Change::Table(TableChange::EditStoredTypes { .. })
             | Change::Partition(PartitionChange::DetachPartition { .. })
             | Change::Partition(PartitionChange::AttachPartition { .. })
             | Change::Table(TableChange::DropTable { .. })
@@ -2648,6 +2680,9 @@ impl Change {
             Change::Column(ColumnChange::RenameColumn {
                 table, from, to, ..
             }) => vec![table.column(from), table.column(to)],
+            Change::Table(TableChange::EditStoredTypes { name, columns, .. }) => {
+                columns.iter().map(|c| name.column(&c.column)).collect()
+            }
             Change::TypeValue(TypeValueChange::EnumRebuild {
                 step: crate::EnumRebuildStep::Retype { column, .. },
                 ..
@@ -2774,6 +2809,10 @@ impl Change {
             Change::Column(ColumnChange::SetColumnDeprecated { column, .. }) => {
                 vec![(column.clone(), ColumnField::Deprecated)]
             }
+            Change::Table(TableChange::EditStoredTypes { name, columns, .. }) => columns
+                .iter()
+                .map(|c| (name.column(&c.column), ColumnField::Type))
+                .collect(),
             Change::Table(_)
             | Change::Partition(PartitionChange::DetachPartition { .. })
             | Change::Partition(PartitionChange::AttachPartition { .. })
@@ -2829,6 +2868,7 @@ impl Change {
             // The statements drop a table and the plan does not: it stands
             // under its name when they are done.
             | Change::Table(TableChange::RebuildTable { .. })
+            | Change::Table(TableChange::EditStoredTypes { .. })
             | Change::Partition(PartitionChange::DetachPartition { .. })
             | Change::Partition(PartitionChange::AttachPartition { .. })
             | Change::Table(TableChange::RenameTable { .. })
@@ -2975,7 +3015,8 @@ impl Change {
             | Change::Partition(PartitionChange::CopyTableRows(_))
             | Change::Partition(PartitionChange::AnalyzeTableTree(_)) => Vec::new(),
             Change::Table(TableChange::CreateTable { name, .. })
-            | Change::Table(TableChange::RebuildTable { name, .. }) => {
+            | Change::Table(TableChange::RebuildTable { name, .. })
+            | Change::Table(TableChange::EditStoredTypes { name, .. }) => {
                 vec![(name, Presence::Present)]
             }
             // The table stays, as an ordinary one (#1544).
@@ -3059,6 +3100,10 @@ impl Change {
                 step: crate::EnumRebuildStep::Retype { column, to, .. },
                 ..
             }) => vec![(column.clone(), ColumnPromise::Type(to))],
+            Change::Table(TableChange::EditStoredTypes { name, columns, .. }) => columns
+                .iter()
+                .map(|c| (name.column(&c.column), ColumnPromise::Type(&c.to)))
+                .collect(),
             Change::Column(ColumnChange::AlterColumnNullability {
                 column,
                 to_nullable,
@@ -3140,6 +3185,10 @@ impl Change {
             Change::Column(ColumnChange::DropColumn { column, .. }) => {
                 vec![(column.clone(), Presence::Absent)]
             }
+            Change::Table(TableChange::EditStoredTypes { name, columns, .. }) => columns
+                .iter()
+                .map(|c| (name.column(&c.column), Presence::Present))
+                .collect(),
             Change::Column(ColumnChange::RenameColumn {
                 table, from, to, ..
             }) => vec![
@@ -3561,6 +3610,9 @@ Change::Partition(PartitionChange::CopyTableRows(_)) | Change::Partition(Partiti
                 if rowid.taken.is_some() {
                     r.insert(RiskClass::Narrowing);
                 }
+            }
+            Change::Table(TableChange::EditStoredTypes { .. }) => {
+                r.insert(RiskClass::SchemaText);
             }
             // An alteration carries the class only when the catalog could not show what stands
             // behind a function body or a dictionary it cannot read (DEC-2728.3); what the
@@ -5049,6 +5101,23 @@ mod tests {
                 [RiskClass::GrantWiden].into_iter().collect()
             );
         }
+    }
+
+    /// An edit of a stored text is classed for the edit, gated, named for
+    /// `--allow`, and says that the table is read.
+    #[test]
+    fn an_edit_of_stored_types_is_gated_under_its_own_class() {
+        let edit = Change::Table(TableChange::EditStoredTypes {
+            uid: "t_aaaaaa".parse().unwrap(),
+            name: TableName::new("main", "t"),
+            stored: "CREATE TABLE t (a int)".to_owned(),
+            columns: Vec::new(),
+        });
+        assert_eq!(edit.intrinsic_risks(), [RiskClass::SchemaText].into());
+        assert!(RiskClass::SchemaText.is_gated());
+        assert_eq!("schema-text".parse(), Ok(RiskClass::SchemaText));
+        assert!(RiskClass::ALL.contains(&RiskClass::SchemaText));
+        assert!(RiskClass::SchemaText.why().contains("quick_check"));
     }
 
     /// A rebuild is classed for the rewrite alone, and the class is gated, named

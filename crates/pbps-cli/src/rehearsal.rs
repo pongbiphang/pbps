@@ -680,6 +680,13 @@ async fn run_statements(
                 .into(),
         ));
     }
+    if framing.is_none() && statements.iter().any(|s| s.schema_edit.is_some()) {
+        return Err(Rejected::of(
+            "an edit of a table's stored types requires a transactional rehearsal; this unframed \
+             consumer cannot open the transaction it needs"
+                .into(),
+        ));
+    }
     if let Some((dialect, zone, ..)) = framed
         && let Some(pins) = dialect.session_pins(zone)
     {
@@ -809,6 +816,41 @@ mod table_rebuild_tests {
                 .await
                 .expect("framed");
             conn.execute("SELECT b FROM u").await.expect("run");
+        });
+        drop(conn);
+        std::fs::remove_dir_all(dir).expect("temporary files removed");
+    }
+
+    /// The same for an edit of a stored text, whose checks and switch belong to
+    /// the transaction.
+    #[test]
+    fn an_unframed_rehearsal_refuses_an_edit_of_stored_types() {
+        let dir = std::env::temp_dir().join(format!(
+            "pbps-rehearsal-edit-{}-{:032x}",
+            std::process::id(),
+            rand::random::<u128>()
+        ));
+        std::fs::create_dir_all(&dir).expect("a temporary directory");
+        let path = dir.join("test.db");
+        let mut conn = Conn::create(pbps_db::Driver::Sqlite, path.to_str().expect("UTF-8 path"))
+            .expect("the file is created");
+        crate::db::runtime().unwrap().block_on(async {
+            let mut statement = Statement::new("CREATE TABLE u (b)");
+            statement.schema_edit = Some(Box::new(pbps_dialect::SchemaEditCheck {
+                table: pbps_model::TableName::new("main", "t"),
+                step: pbps_dialect::SchemaEditStep::Open,
+            }));
+            let failed =
+                |_: usize, _: &str, error: &pbps_db::DbError| anyhow::anyhow!(error.to_string());
+            let refused = run_statements(&mut conn, &[statement], None, failed)
+                .await
+                .expect_err("unframed")
+                .to_string();
+            assert!(
+                refused.contains("requires a transactional rehearsal"),
+                "{refused}"
+            );
+            conn.execute("SELECT b FROM u").await.expect_err("not run");
         });
         drop(conn);
         std::fs::remove_dir_all(dir).expect("temporary files removed");

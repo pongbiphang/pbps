@@ -137,6 +137,7 @@ Change::Partition(PartitionChange::RebuildPartitionedTable(_)) | Change::Index(I
             Change::Table(TableChange::CreateTable { .. })
             // The table keeps its name.
             | Change::Table(TableChange::RebuildTable { .. })
+            | Change::Table(TableChange::EditStoredTypes { .. })
             | Change::Table(TableChange::DropTable { .. })
             | Change::Column(ColumnChange::AddColumn { .. })
             | Change::Column(ColumnChange::DropColumn { .. })

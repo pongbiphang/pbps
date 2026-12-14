@@ -293,6 +293,17 @@ fn each_rebuild_stands_whole(changes: &[PlannedChange]) -> Result<(), DialectErr
     let folded = |t: &TableName| (t.schema.to_ascii_lowercase(), t.name.to_ascii_lowercase());
     let mut rebuilds = BTreeMap::new();
     for (at, planned) in changes.iter().enumerate() {
+        // A rebuild runs on a connection held so that no statement changes a
+        // setting of it, which the edit of a stored text must. The differ plans
+        // no edit beside a rebuild (#3485).
+        if matches!(
+            planned.change,
+            Change::Table(TableChange::EditStoredTypes { .. })
+        ) {
+            return Err(invalid(
+                "a plan that rebuilds a table holds no edit of a table's stored types".to_owned(),
+            ));
+        }
         if let Some(name) = rebuilt(&planned.change)
             && rebuilds.insert(folded(name), (at, name)).is_some()
         {

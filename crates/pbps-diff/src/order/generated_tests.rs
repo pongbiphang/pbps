@@ -314,6 +314,17 @@ fn every_change_kind_has_its_complete_shape_and_row_write_classification_pinned(
         None,
     );
     pin(
+        Change::Table(TableChange::EditStoredTypes {
+            uid: uid.clone(),
+            name: table.clone(),
+            stored: String::new(),
+            columns: vec![],
+        }),
+        vec![],
+        vec![],
+        None,
+    );
+    pin(
         Change::Column(ColumnChange::AddColumn {
             uid: column_uid.clone(),
             table: table.clone(),

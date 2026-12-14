@@ -119,7 +119,8 @@ pub use change::{
     ModuleAfter, ModuleChange, ModuleEdit, NumberingKind, Part, PartAfter, PartChange,
     PartDefinition, PartitionChange, PermissionChange, PlannedChange, PolicyChange, Presence,
     Provenance, PublicAccess, RiskClass, RoleChange, RoutineOrigin, RowAfter, RowChange,
-    RowSecurityOrigin, RowidColumns, SearchChange, TableChange, TablePropertyChange, TypeChange,
+    RowSecurityOrigin, RowidColumns, SearchChange, StoredRetype, TableChange, TablePropertyChange,
+    TypeChange,
     TypeValueChange,
 };
 pub use data::{

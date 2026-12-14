@@ -703,6 +703,20 @@ mod effects_of_each_kind {
                 }),
             ),
             (
+                "EditStoredTypes",
+                Change::Table(TableChange::EditStoredTypes {
+                    uid: t.clone(),
+                    name: tn("t"),
+                    stored: "CREATE TABLE t (x int)".to_owned(),
+                    columns: vec![pbps_model::StoredRetype {
+                        uid: x.clone(),
+                        column: "x".into(),
+                        from: int(),
+                        to: "bigint".parse().unwrap(),
+                    }],
+                }),
+            ),
+            (
                 "AddColumn",
                 Change::Column(ColumnChange::AddColumn {
                     uid: uid(UidKind::Column, "t.z"),

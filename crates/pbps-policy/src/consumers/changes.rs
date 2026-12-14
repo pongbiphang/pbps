@@ -207,6 +207,11 @@ pub(super) fn classify(
                     && !pair.supplied()
             }))
         }
+        // Judged as the retypes it replaces, each of which keeps its column's
+        // nullability and collation (#3485).
+        Change::Table(TableChange::EditStoredTypes { columns, .. }) => columns
+            .iter()
+            .find_map(|retyped| retype(&retyped.uid, false, false)),
         Change::Column(ColumnChange::AlterColumnType { uid, .. }) => retype(
             uid,
             interfaces

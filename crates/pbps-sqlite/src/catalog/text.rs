@@ -241,6 +241,10 @@ pub(crate) struct TableText {
     /// quoted empty name (`a ""`) is a type word to the text and an empty
     /// type to the pragma, so the pragma alone cannot tell it from no type.
     pub typed: Vec<bool>,
+    /// For each column, the bytes of the text its type is written in: from its
+    /// first word to the end of its last word or argument list. `None` where
+    /// `typed` is false and no argument list stands either.
+    pub type_spans: Vec<Option<std::ops::Range<usize>>>,
     pub constraints: Vec<Constraint>,
     pub markers: Vec<Marked>,
     /// Generated column expressions `(column_index, expr)` as stored.
@@ -830,11 +834,18 @@ fn conflict(p: &mut Parser<'_>, out: &mut TableText, key: usize) -> Result<(), U
     Ok(())
 }
 
+/// Widens a type's span to hold the bytes from `start` to `end`.
+fn extend(span: &mut Option<std::ops::Range<usize>>, start: usize, end: usize) {
+    let start = span.as_ref().map_or(start, |s| s.start);
+    *span = Some(start..end);
+}
+
 fn column(p: &mut Parser<'_>, out: &mut TableText) -> Result<(), Unread> {
     let name = p.name("a column's name")?;
     let at = out.columns.len();
     out.columns.push(name.clone());
     out.typed.push(false);
+    out.type_spans.push(None);
     // The type is skipped: the pragma has it. Its words end at the first one
     // that starts a constraint, and a word that cannot be in a type and does
     // not start a constraint is text this module does not understand.
@@ -860,6 +871,8 @@ fn column(p: &mut Parser<'_>, out: &mut TableText) -> Result<(), Unread> {
                 if !plain || p.tokens_between(from, to).next().is_none() {
                     return Err(p.fail("a type argument that is not a number"));
                 }
+                // `to` is the closing parenthesis, one byte.
+                extend(&mut out.type_spans[at], tok.start, to + 1);
             }
             Class::Word if starts_constraint(tok.text) => break,
             Class::Word if keywords::ends_type(tok.text) => {
@@ -870,6 +883,7 @@ fn column(p: &mut Parser<'_>, out: &mut TableText) -> Result<(), Unread> {
             }
             Class::Word | Class::Name | Class::Str => {
                 out.typed[at] = true;
+                extend(&mut out.type_spans[at], tok.start, tok.end);
                 p.at += 1;
             }
             Class::Number | Class::Punct => {
