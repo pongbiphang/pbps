@@ -273,24 +273,17 @@ pub fn tables_gone_by_the_rename(
     baseline: &Schema,
 ) -> Vec<Vec<TableName>> {
     let mut out = vec![Vec::new(); targets.len()];
-    // A plan that renames no column walks no membership: nothing to read.
-    if !targets.iter().any(|t| matches!(t, RenameTarget::Column(_))) {
-        return out;
-    }
-    let parents: BTreeSet<&TableName> = baseline
-        .tables
-        .values()
-        .filter_map(|t| t.partition_of.as_ref().map(|of| &of.parent))
-        .collect();
-    // The targets a cut can concern, found once: a plan of many renames looks
-    // each rename up here, not in the whole list.
+    // The column targets, found once: a plan of many renames looks each rename
+    // up here, not in the whole list. Nothing of the baseline is read until a
+    // step of the plan asks for one table of it, so the cost is the plan's and
+    // not the schema's.
     let mut asked: BTreeMap<&ColumnRef, usize> = BTreeMap::new();
     for (at, target) in targets.iter().enumerate() {
-        let on_a_parent = matches!(target, RenameTarget::Column(c) if parents.contains(&c.table));
-        if let (true, RenameTarget::Column(c)) = (on_a_parent, target) {
+        if let RenameTarget::Column(c) = target {
             asked.entry(c).or_insert(at);
         }
     }
+    // A plan that renames no column walks no membership.
     if asked.is_empty() {
         return out;
     }
