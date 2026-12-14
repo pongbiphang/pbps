@@ -3654,7 +3654,12 @@ rewritten, but the catalog is written past the engine's `ALTER TABLE`.
   table renamed away leaves there, and `DROP VIEW` leaves them (measured).
 - **The switch outlives a rollback** (measured), so the guard that owns the
   plan's transaction turns it off on every way out, and the rehearsal refuses an
-  edit outside such a transaction.
+  edit outside such a transaction. The guard also rolls back what a way out left
+  open, then resets, and closes the connection if either fails: an open
+  transaction could be committed with an edit that was never confirmed. The
+  reset follows the rollback: after a rollback alone, a connection that had read
+  the edited text between the reset and the view still answers the edited type
+  (measured).
 - **The text is compared where it is written.** The `UPDATE` names the planned
   text in its `WHERE`, and the check before it refuses another text, so an edit
   made since planning is not written over even where the model sees no

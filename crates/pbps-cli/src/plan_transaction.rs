@@ -28,15 +28,24 @@ pub(crate) enum PlanTransaction<'a> {
     },
 }
 
-/// The connection of a transaction that edits a stored text. A rollback leaves
-/// `writable_schema` on, so it is turned off where this is dropped: after a
-/// commit, a rollback, or a refusal that left by neither.
-pub(crate) struct Switched<'a>(&'a mut Conn);
+/// The connection of a transaction that edits a stored text. Where this is
+/// dropped, after a commit, a rollback or a way out by neither, whatever is
+/// still open is rolled back and `writable_schema`, which a rollback leaves on,
+/// is turned off. A connection on which either fails is closed, so that an edit
+/// nobody confirmed cannot be committed through it.
+pub(crate) struct Switched<'a>(&'a mut Conn, TransactionFraming);
 
 impl Drop for Switched<'_> {
     fn drop(&mut self) {
         if let Some(c) = self.0.sqlite() {
-            let _ = pbps_sqlite::schema_edit::reset(c);
+            // The rollback first: after a rollback alone a connection can
+            // still answer the edited text, which the reset that follows
+            // drops. With nothing left open, the rollback is no error.
+            let ended = c.rollback(&self.1);
+            let reset = pbps_sqlite::schema_edit::reset(c);
+            if ended.is_err() || reset.is_err() {
+                c.close();
+            }
         }
     }
 }
@@ -84,7 +93,7 @@ impl<'a> PlanTransaction<'a> {
                 .any(|statement| statement.schema_edit.is_some())
             {
                 return Ok(Self::Editing {
-                    conn: Switched(conn),
+                    conn: Switched(conn, framing.clone()),
                     framing,
                 });
             }
@@ -188,7 +197,7 @@ mod tests {
         }
     }
 
-    fn file(setup: &[&str]) -> File {
+    fn file(setup: &[impl AsRef<str>]) -> File {
         let dir = std::env::temp_dir().join(format!(
             "pbps-plan-transaction-{}-{:032x}",
             std::process::id(),
@@ -200,7 +209,7 @@ mod tests {
         let mut conn = Conn::create(pbps_db::Driver::Sqlite, path.to_str().expect("UTF-8 path"))
             .expect("the file is created");
         run(async {
-            for sql in setup {
+            for sql in setup.iter().map(AsRef::as_ref) {
                 conn.execute(sql).await.expect(sql);
             }
         });
@@ -226,19 +235,18 @@ mod tests {
         statement
     }
 
-    /// The statements of an edit of `t`'s stored text, up to and including the
-    /// one that writes it: the switch is on where the last has run.
-    fn half_an_edit() -> Vec<Statement> {
+    /// The statements of an edit of the stored text of `table`.
+    fn edit_of(table: &str) -> Vec<Statement> {
         let edit = pbps_model::StoredRetype {
-            uid: pbps_model::Uid::derived(pbps_model::UidKind::Column, "t.a", 0),
+            uid: pbps_model::Uid::derived(pbps_model::UidKind::Column, table, 1),
             column: "a".to_owned().into(),
             from: "varchar(10)".parse().expect("a type"),
             to: "text".parse().expect("a type"),
         };
         let change = pbps_model::Change::Table(pbps_model::TableChange::EditStoredTypes {
-            uid: pbps_model::Uid::derived(pbps_model::UidKind::Table, "main.t", 0),
-            name: pbps_model::TableName::new("main", "t"),
-            stored: "CREATE TABLE t (a varchar(10))".to_owned(),
+            uid: pbps_model::Uid::derived(pbps_model::UidKind::Table, table, 0),
+            name: pbps_model::TableName::new("main", table),
+            stored: format!("CREATE TABLE {table} (a varchar(10))"),
             columns: vec![edit],
         });
         let dialect = pbps_sqlite::dialect::Sqlite::default();
@@ -254,13 +262,26 @@ mod tests {
             .to_vec()
     }
 
+    /// What every way out of an edit's transaction leaves: the switch off, no
+    /// transaction open, and `a` of `table` read as `declared`.
+    fn assert_left(conn: &mut Conn, table: &str, declared: &str, way: &str) {
+        assert_eq!(number(conn, "PRAGMA writable_schema"), 0, "{way}");
+        run(conn.begin(&framing())).expect(way);
+        let read = format!("SELECT type FROM pragma_table_info('{table}')");
+        let read = conn.sqlite().expect("SQLite").query(&read, &[]).expect(way);
+        assert_eq!(read[0].text(0).expect(way), declared, "{way}: {table}");
+        run(conn.rollback(&framing())).expect(way);
+    }
+
     /// A rollback does not turn `writable_schema` off, so every way out of the
-    /// transaction does: a commit, a rollback, and leaving by neither.
+    /// transaction does: a commit, a rollback, and leaving by neither, which an
+    /// unwind does too. None leaves the transaction open.
     #[test]
     fn the_switch_an_edit_turns_on_is_off_however_its_transaction_ends() {
-        for way in ["commit", "rollback", "neither"] {
+        for way in ["commit", "rollback", "neither", "panic"] {
             let mut file = file(&["CREATE TABLE t (a varchar(10))"]);
-            let statements = half_an_edit();
+            // Up to and including the write: the switch is on here.
+            let statements = edit_of("t");
             run(async {
                 let mut transaction = PlanTransaction::open(&mut file.conn, framing(), &statements)
                     .await
@@ -281,11 +302,103 @@ mod tests {
                             .expect("commits");
                     }
                     "rollback" => transaction.rollback().await,
+                    "neither" => drop(transaction),
+                    _ => {
+                        std::panic::catch_unwind(std::panic::AssertUnwindSafe(move || {
+                            let _held = transaction;
+                            panic!("between the write and the confirm");
+                        }))
+                        .expect_err("unwinds");
+                    }
+                }
+            });
+            let declared = if way == "commit" {
+                "TEXT"
+            } else {
+                "varchar(10)"
+            };
+            assert_left(&mut file.conn, "t", declared, way);
+        }
+    }
+
+    /// A confirm has read the edited schema when it refuses, and the runs
+    /// before it have confirmed theirs: none of it stays.
+    #[test]
+    fn a_refused_confirm_between_two_runs_leaves_nothing_of_either() {
+        let tables = ["t", "u", "v"];
+        for way in ["rollback", "neither"] {
+            let mut file = file(&tables.map(|t| format!("CREATE TABLE {t} (a varchar(10))")));
+            let mut statements: Vec<Statement> = tables.into_iter().flat_map(edit_of).collect();
+            // The second run's confirm expects a type the edit does not write.
+            let Some(pbps_dialect::SchemaEditCheck::Confirm(expected)) =
+                statements[9].schema_edit.as_deref_mut()
+            else {
+                panic!("the second run's last statement confirms");
+            };
+            expected[0].types[0].1 = "integer".parse().expect("a type");
+            run(async {
+                let mut transaction = PlanTransaction::open(&mut file.conn, framing(), &statements)
+                    .await
+                    .expect("opens");
+                let mut refused = None;
+                for statement in &statements {
+                    if let Some(check) = &statement.schema_edit {
+                        let c = transaction.conn().sqlite().expect("SQLite");
+                        if let Err(error) = pbps_sqlite::schema_edit::precheck(c, check) {
+                            refused = Some(error.to_string());
+                            break;
+                        }
+                    }
+                    transaction
+                        .conn()
+                        .execute(&statement.sql)
+                        .await
+                        .expect("runs");
+                }
+                let refused = refused.expect("refused");
+                assert!(refused.contains("is not read as `integer`"), "{refused}");
+                match way {
+                    "rollback" => transaction.rollback().await,
                     _ => drop(transaction),
                 }
             });
-            assert_eq!(number(&mut file.conn, "PRAGMA writable_schema"), 0, "{way}");
+            for table in tables {
+                assert_left(&mut file.conn, table, "varchar(10)", way);
+            }
         }
+    }
+
+    #[test]
+    fn an_edit_whose_rollback_fails_closes_the_connection() {
+        let mut file = file(&["CREATE TABLE t (a varchar(10))"]);
+        let statements = edit_of("t");
+        let failing = TransactionFraming {
+            rollback: "ROLLBACK TO nowhere".into(),
+            ..framing()
+        };
+        run(async {
+            let mut transaction = PlanTransaction::open(&mut file.conn, failing, &statements)
+                .await
+                .expect("opens");
+            for statement in &statements[..2] {
+                transaction
+                    .conn()
+                    .execute(&statement.sql)
+                    .await
+                    .expect("runs");
+            }
+        });
+        let refused = file.conn.sqlite().expect("SQLite").query("SELECT 1", &[]);
+        let refused = refused.expect_err("closed").to_string();
+        assert!(refused.contains("was closed"), "{refused}");
+        // Closing ended the transaction: another writer takes the lock.
+        let path = file._dir.0.join("test.db");
+        let mut other = run(Conn::connect(
+            pbps_db::Driver::Sqlite,
+            path.to_str().expect("UTF-8 path"),
+        ))
+        .expect("opens");
+        assert_left(&mut other, "t", "varchar(10)", "closed");
     }
 
     fn framing() -> TransactionFraming {

@@ -296,8 +296,9 @@ impl Drop for PrepareGuard<'_> {
 ///
 /// `Send` and not `Sync`, as the library's own connection is.
 pub struct Connection {
-    /// `None` once the connection was closed because the switches of a
-    /// [`ForeignKeysOff`] transaction could not be confirmed restored. Reached
+    /// `None` once the connection was closed, because the switches of a
+    /// [`ForeignKeysOff`] transaction could not be confirmed restored or a
+    /// guard asked for it through [`Connection::close`]. Reached
     /// only through [`Connection::inner`] and [`Connection::inner_mut`], so no
     /// call can run on a connection left in that state, or on one whose
     /// guarded transaction has ended.
@@ -367,8 +368,8 @@ fn hold(inner: &mut rusqlite::Connection, own: Arc<AtomicBool>) -> Result<(), Db
 
 fn closed() -> DbError {
     DbError::Refused(
-        "this SQLite connection was closed: `foreign_keys` and `legacy_alter_table` could not be \
-         confirmed restored after a transaction that ran with foreign keys off"
+        "this SQLite connection was closed: it could not be confirmed restored after a \
+         transaction that changed its switches or the schema text"
             .into(),
     )
 }
@@ -518,6 +519,12 @@ impl Connection {
         self.inner()?
             .busy_timeout(timeout)
             .map_err(|e| driver_error(e).context("setting the SQLite busy timeout"))
+    }
+
+    /// Closes the connection, which rolls back whatever is open on it: for a
+    /// guard that could not end its transaction.
+    pub fn close(&mut self) {
+        self.inner = None;
     }
 
     /// Whether a transaction is open on this connection.

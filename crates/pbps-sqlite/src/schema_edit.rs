@@ -256,7 +256,9 @@ pub fn precheck(c: &Connection, check: &SchemaEditCheck) -> Result<(), DbError> 
     Ok(())
 }
 
-/// Turns the switch off where an edit may have left it on: a rollback does not.
+/// Turns the switch off where an edit may have left it on, which a rollback does
+/// not, and drops the schema as read. After a rollback alone a connection can
+/// still answer the edited text, so this follows one.
 pub fn reset(c: &Connection) -> Result<(), DbError> {
     c.execute_batch("PRAGMA writable_schema = RESET")
 }
