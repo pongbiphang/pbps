@@ -846,3 +846,25 @@ own type: `DbError::DeadlineExceeded` replaces the `Refused` sentence PR A's two
 code matches message text. The default timeout is the manifest's
 `assertion_ms` default. Assertions are an observation: a row added after `plan`
 is not caught at apply, and the docs' guarantee table says so (SPEC §14.1).
+
+<a id="dec-2511-1"></a>
+
+**DEC-2511.1. An empty `.git` directory is not checkout metadata (#2511).**
+When git answers "not a git repository", the ancestry check (DEC-2397.1) reads
+that as no checkout only if no `.git` in the project or in any ancestor could
+hold metadata; otherwise git failed to read a repository, and the answer stays
+unreadable. An empty `.git` directory does not count, and the search goes on
+above it. Git's own discovery skips one (measured, git 2.53.0), so it holds no
+history that could have been read. It is also what a restricted shell leaves in
+a shared parent: its sandbox creates `/tmp/.git` as a mountpoint while it
+lives, and every gitless project under `/tmp` had its removals refused.
+
+Everything else still refuses as unreadable evidence: a `.git` directory with
+any entry, one that cannot be listed, a `.git` file, a `.git` link (even to an
+empty directory, or to nothing), and a `.git` that cannot be stat'ed. There is
+no retry, and `GIT_DIR` is read as before. A `.git` directory that is gone by
+the time it is listed is absent, as one that was never there.
+
+Giving the test runners a private `TMPDIR` was rejected. It covers only those
+runners: a user's project is still refused when a placeholder stands in an
+ancestor of it, for instance the working directory of a sandboxed session.
