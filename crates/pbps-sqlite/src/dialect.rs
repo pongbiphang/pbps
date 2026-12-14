@@ -422,8 +422,11 @@ impl Sqlite {
         changes: &'a [pbps_model::PlannedChange],
         mode: pbps_model::PlanMode,
     ) -> impl Fn(usize) -> Result<Vec<Statement>, DialectError> + 'a {
-        let heads = emit::table_rebuild::heads(changes);
-        move |position| self.emitted(changes, position, heads[position].is_some(), mode)
+        let heads = emit::table_rebuild::part_heads(changes);
+        move |position| {
+            let part = heads.get(position).copied().flatten().is_some();
+            self.emitted(changes, position, part, mode)
+        }
     }
 
     /// [`Self::emitted_at`], told whether a rebuild performs the change.

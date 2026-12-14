@@ -658,7 +658,8 @@ fn a_plan_of_rebuilds_is_not_read_again_for_each_part_or_table() {
 
 /// A plan's own lowering and its count take which changes a rebuild performs
 /// from one pass: neither walks back for any, and both give what asking one
-/// position at a time does.
+/// position at a time does. Negative: a plan with no rebuild builds no list of
+/// parts, and counts the same.
 #[test]
 fn a_plan_of_rebuilds_is_lowered_and_counted_without_walking_back_for_a_part() {
     use table_rebuild::HEAD_WALKS;
@@ -707,6 +708,14 @@ fn a_plan_of_rebuilds_is_lowered_and_counted_without_walking_back_for_a_part() {
     assert_eq!(HEAD_WALKS.with(std::cell::Cell::get), walks);
     assert_eq!(lowered.statements(), one_by_one);
     assert_eq!(counted, one_by_one.len());
+
+    assert_eq!(table_rebuild::part_heads(&changes).len(), changes.len());
+    let plain = [drop_column("b"), drop_column("c")];
+    assert_eq!(table_rebuild::part_heads(&plain).capacity(), 0);
+    let count = d.prepare_statement_count(&plain, PlanMode::Transactional);
+    let counted: usize = (0..plain.len()).map(|at| count(at).expect("counted")).sum();
+    assert_eq!(counted, emitted(&plain).expect("emits").len());
+    assert_eq!(counted, 2);
 }
 
 /// A rebuild of `table` that retypes each of its three columns.

@@ -270,6 +270,19 @@ pub(crate) fn heads(changes: &[PlannedChange]) -> Vec<Option<usize>> {
         .collect()
 }
 
+/// [`heads`] for a loop that only asks which changes are parts. A plan with no
+/// rebuild has none, and gets no list as long as itself to say so.
+pub(crate) fn part_heads(changes: &[PlannedChange]) -> Vec<Option<usize>> {
+    if changes
+        .iter()
+        .any(|planned| rebuilt(&planned.change).is_some())
+    {
+        heads(changes)
+    } else {
+        Vec::new()
+    }
+}
+
 /// Refuses a plan that rebuilds a table twice, or holds a change of a rebuilt
 /// table apart from its rebuild: written on its own, it would act on the table
 /// before the copy or after, which is not the plan that was reviewed.
