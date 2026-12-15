@@ -651,9 +651,10 @@ mod tests {
         };
         let judged = recorded_state_failed(Driver::Postgres, 0, "SELECT", &failed(Some("42601")));
         assert!(judged.downcast_ref::<Rejected>().is_some(), "{judged:#}");
-        // Negative: a statement timeout, a lost connection and a failure that
-        // never reached the server are errors, not a rejected recorded state.
-        for code in [Some("57014"), Some("08006"), None] {
+        // Negative: a statement timeout, a lock timeout, a lost connection and
+        // a failure that never reached the server are errors, not a rejected
+        // recorded state.
+        for code in [Some("57014"), Some("55P03"), Some("08006"), None] {
             let error = recorded_state_failed(Driver::Postgres, 0, "SELECT", &failed(code));
             assert!(
                 error.downcast_ref::<Rejected>().is_none(),
