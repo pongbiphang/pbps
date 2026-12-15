@@ -1959,7 +1959,17 @@
         "managed_types::the_preflight_runs_a_reviewed_conversion_at_apply_and_never_at_plan",
         "rebuild2298b::a_copy_conversions_reviewed_routine_runs_at_apply_and_never_at_plan",
         "an_apply_on_a_database_whose_ledger_was_dropped_refuses_before_recreating_it",
-        "a_database_holding_declared_objects_without_a_ledger_is_named_both_ways"
+        "a_database_holding_declared_objects_without_a_ledger_is_named_both_ways",
+        "module_replace3438::a_proven_edit_replaces_the_routine_in_place_on_pg16",
+        "module_replace3438::a_proven_edit_replaces_the_routine_in_place_on_pg18",
+        "module_replace3438::a_check_added_with_the_edit_judges_with_the_new_body_on_pg16",
+        "module_replace3438::a_check_added_with_the_edit_judges_with_the_new_body_on_pg18",
+        "module_replace3438::an_edit_the_scratch_cannot_prove_keeps_the_rebuild_on_pg16",
+        "module_replace3438::an_edit_the_scratch_cannot_prove_keeps_the_rebuild_on_pg18",
+        "module_replace3438::apply_refuses_a_replace_the_target_no_longer_allows_on_pg16",
+        "module_replace3438::apply_refuses_a_replace_the_target_no_longer_allows_on_pg18",
+        "module_replace3438::a_staged_replace_asks_the_target_again_on_pg16",
+        "module_replace3438::a_staged_replace_asks_the_target_again_on_pg18"
       ]
     },
     {

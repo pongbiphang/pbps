@@ -77,9 +77,18 @@ pub(crate) async fn account_for_module_dependents<
     let pg = dialect.with_planning_version(version);
     let dialect = &pg;
     let mut found = module_dependents(conn, &changes).await?;
-    let untouched = crate::dependents::untouched_module_dependents(&changes, &found, declared);
-    if !untouched.is_empty() {
-        changes = rediff(&untouched)?;
+    // Planned again until nothing more has to come down: a module replaced in
+    // place that turns out to stand on a module the plan drops is rebuilt
+    // with it (#3438), and what stands on that one in turn is then read.
+    let mut also = BTreeSet::new();
+    loop {
+        let mut more = crate::dependents::untouched_module_dependents(&changes, &found, declared);
+        more.extend(replaced_holders(&changes, &found));
+        if more.is_subset(&also) {
+            break;
+        }
+        also.extend(more);
+        changes = rediff(&also)?;
         found = module_dependents(conn, &changes).await?;
     }
     // Every reordering pass, in one place (#1955): `weave` over what the
@@ -185,14 +194,59 @@ pub(crate) async fn account_for_module_dependents<
     ))
 }
 
+/// The modules this engine replaces where they stand (#3438). Nothing that
+/// holds one is taken down for it.
+#[allow(clippy::wildcard_enum_match_arm)]
+fn replaced_in_place(changes: &ChangeSet) -> BTreeSet<&pbps_model::ModuleId> {
+    changes
+        .changes
+        .iter()
+        .filter_map(|p| match &p.change {
+            pbps_model::Change::Module(pbps_model::ModuleChange::AlterModule {
+                id,
+                edit: pbps_model::ModuleEdit::Replace,
+                ..
+            }) => Some(id),
+            _ => None,
+        })
+        .collect()
+}
+
+/// The modules replaced in place that stand on a module the plan drops: that
+/// drop is refused while they do, so each comes down with it and is planned as
+/// a rebuild.
+fn replaced_holders(
+    changes: &ChangeSet,
+    found: &BTreeMap<pbps_model::ModuleId, Vec<pbps_pg::modules::Dependent>>,
+) -> BTreeSet<pbps_model::ModuleId> {
+    let replaced = replaced_in_place(changes);
+    found
+        .values()
+        .flatten()
+        .filter_map(|dependent| match &dependent.holds {
+            pbps_pg::modules::Holds::Module(holder) => {
+                replaced.contains(holder).then(|| holder.clone())
+            }
+            pbps_pg::modules::Holds::TablePart { .. }
+            | pbps_pg::modules::Holds::DomainCheck { .. }
+            | pbps_pg::modules::Holds::Unrepresentable(_) => None,
+        })
+        .collect()
+}
+
 /// Every dependent of every module this plan drops, read inside the caller's
-/// transaction (`modules::dependents` refuses outside one).
+/// transaction (`modules::dependents` refuses outside one). A module replaced
+/// in place is not dropped.
 pub(in crate::engine) async fn module_dependents(
     conn: &mut Conn,
     changes: &ChangeSet,
 ) -> anyhow::Result<BTreeMap<pbps_model::ModuleId, Vec<pbps_pg::modules::Dependent>>> {
     let mut found = BTreeMap::new();
+    let replaced = replaced_in_place(changes);
     for (id, kind) in crate::dependents::dropped_modules(changes) {
+        if replaced.contains(&id) {
+            continue;
+        }
         let deps = pbps_pg::modules::dependents(conn, &id, kind).await?;
         found.insert(id, deps);
     }

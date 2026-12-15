@@ -179,6 +179,11 @@ same projector; an annotation edit alone adds no DDL. Each existing settlement
 reprojects the transient contract onto its current operation identities, and
 the generic verifier checks the resulting hard edges.
 
+On an engine that rebuilds modules, a proven PostgreSQL `Replace` (DEC-3438.2)
+is not woven: it removes nothing, so no dependent is taken down before it, and
+it is a root of no deployment weave. It keeps its place among the module
+alters, so a CHECK the same plan adds runs the new body.
+
 A provider's reverse removal edge is suppressed only when its `AlterModule`'s
 own `edit` is `Replace`, which proves availability survives. A module rebuilt
 by DROP/CREATE retains that edge. Installation and removal boundaries at the

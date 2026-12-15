@@ -3841,6 +3841,17 @@ pub trait Dialect {
         pbps_model::ModuleEdit::Replace
     }
 
+    /// Whether an engine whose module edit is a rebuild may still replace a
+    /// module of this kind where it stands, once a connected plan has proved
+    /// that one edit safe (#3438). Saved-plan admission asks, so that a `Replace`
+    /// the engine cannot perform is refused from the file.
+    ///
+    /// The default answers `false`: the edit is [`Dialect::module_edit`] always.
+    fn replaces_proven_modules(&self, kind: pbps_model::ModuleKind) -> bool {
+        let _ = kind;
+        false
+    }
+
     /// Whether an `AlterModule` of this kind changes the object in place, with
     /// no drop. SQL Server's `CREATE OR ALTER` does, for every kind it has.
     ///

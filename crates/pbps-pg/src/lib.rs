@@ -2843,6 +2843,16 @@ impl Dialect for Postgres {
         pbps_model::ModuleEdit::Rebuild
     }
 
+    /// Functions and procedures, which a scratch can prove (#3438). A view or a
+    /// trigger is rebuilt.
+    fn replaces_proven_modules(&self, kind: pbps_model::ModuleKind) -> bool {
+        use pbps_model::ModuleKind::{Function, Procedure, Trigger, View};
+        match kind {
+            Function | Procedure => true,
+            View | Trigger => false,
+        }
+    }
+
     /// **Yes.** `pbps rebuild-table` builds the replacement in the one
     /// transaction PostgreSQL's transactional DDL allows, and the catalog
     /// reader and the recipes in this crate cover the rewrite end to end.

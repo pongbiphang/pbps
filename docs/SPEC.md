@@ -860,6 +860,31 @@ Three more rules, all consequences of the model rather than choices:
   pairs, beside the schema and outside drift comparison. The state always
   writes the list; the plan omits it when empty, like its other collections
   (DEC-2469.7, DEC-2469.8).
+- **On PostgreSQL an edited function or procedure is replaced where it stands
+  when a scratch proved it** (DEC-3438.2, DEC-3438.3). With a resolver entry
+  selected and rehearsal on, `plan --db` runs `CREATE OR REPLACE` for the
+  routine on a scratch holding the recorded state and rolls it back. The plan
+  replaces the routine only when the engine took the statement, it is the same
+  object with no second one of its name, the new body uses nothing that already
+  depends on it, and nothing stored was computed by the old body. A CHECK (of a
+  table or a domain), an index or exclusion constraint, a stored generated
+  column, a partition key or a materialized view keeps the drop and create,
+  reached directly or through another routine, view or aggregate, and so does
+  a dependent `pbps` has no rule for. Column and domain defaults, row security
+  policies, views, triggers, aggregates and `BEGIN ATOMIC` callers stay in
+  place. Grants, ownership and comments stay with the object, and
+  `DEPENDS ON EXTENSION`, which the engine drops on a replace, is written
+  again. A routine with `SUPPORT` or a non-default `ROWS`, one that belongs to
+  an extension, and a procedure that is `VARIADIC` or `LEAKPROOF` or whose
+  argument modes or `COST` change are dropped and created, those cases not
+  being measured. `apply` asks the target again under the lock, before and
+  after the statement. The plan reads `restate` or `drop and create` for each
+  routine, gives the reason where a scratch was asked and the rebuild stays,
+  and says to run `ANALYZE` where expression statistics were computed with the
+  old body. Views and triggers are always dropped and created, and so is every
+  routine without a resolver entry, with `rehearse: false` or with
+  `--no-rehearse`. A staged plan may carry a replace and still refuses a
+  rebuild.
 - **`public_execute:` is an annotation too, and its absence is the closed
   answer.** On an engine whose `CREATE` hands every new routine to `PUBLIC` —
   PostgreSQL does; SQL Server does not — a plan that creates a procedure or a
@@ -896,8 +921,8 @@ Three more rules, all consequences of the model rather than choices:
 
   The consequence of being an annotation is worth stating: adding or removing
   the key is not itself a change, because nothing compares it. It takes effect
-  the next time the plan creates or rebuilds the routine, which on PostgreSQL
-  is any edit to its definition. `pull` writes the key for the routines the
+  the next time the plan creates, rebuilds or replaces the routine, which on
+  PostgreSQL is any edit to its definition. `pull` writes the key for the routines the
   database has open, so a project adopted from a database starts out saying
   what that database already does.
 

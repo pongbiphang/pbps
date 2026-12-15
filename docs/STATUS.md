@@ -1050,6 +1050,9 @@ prefix is not the SQL Server shape: this grammar puts the table after the event
 list, so the table is in the identity **and** in the body, and a declaration
 where the two disagree is refused offline — measured, the engine accepts it
 without a word and the mismatch only surfaces a plan later (DECISIONS 302).
+Since #3438 one change is not a drop and a create: an edited function or
+procedure is replaced where it stands when a scratch holding the recorded state
+accepted `CREATE OR REPLACE` and nothing stored depends on it (DEC-3438.2).
 A routine argument became its own text type, which closes issue #59: measured,
 of one function's twelve identity arguments the column catalogue knows three by
 name, and the rest are arrays, a quoted name whose case the engine keeps, and a

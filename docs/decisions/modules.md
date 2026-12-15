@@ -3063,5 +3063,36 @@ Pinned by `the_trigger_verdict_is_the_table_of_the_decision_record`, `a_trigger_
 
 - **Why on the change.** `Dialect::rebuilds_modules` answered for a whole plan, so two edits of one plan could not be reached differently, and the answer was not in what the checksum covers. It is removed, with the plan-wide `ModuleEdits` argument the operation builders took; no behaviour changes, because every edit an engine's differ builds still carries that engine's one answer.
 - **The scheduler still asks the dialect.** It picks the route of a whole deployment before it has a change to ask, so it asks `module_edit`. A change that differs from its engine's answer has to revisit that choice.
-- **A saved plan's `edit` is checked, not believed.** An emitter performs one edit per engine whatever the change says, so admission refuses an `AlterModule` whose `edit` is not `module_edit`. Under another label a matching checksum would approve a PostgreSQL routine as replaced, owing no `PUBLIC` decision, while its SQL still dropped and created it. PR 2 widens this to what a scratch proved.
+- **A saved plan's `edit` is checked, not believed.** An emitter performs one edit per engine whatever the change says, so admission refuses an `AlterModule` whose `edit` is not `module_edit`. Under another label a matching checksum would approve a PostgreSQL routine as replaced, owing no `PUBLIC` decision, while its SQL still dropped and created it. Since DEC-3438.2 the one other edit admitted is a `Replace` of a module the dialect can have proven, which `apply` checks again.
 - **SQLite stays `Replace`** although its emit drops and creates the view or trigger. `Replace` there is an ordering classification, the answer `false` of `rebuilds_modules`: both statements are one operation, and no grant, comment or dependent's identity is bound to either. It is not a promise that SQLite keeps what is attached: an `INSTEAD OF` trigger on a view is dropped with the view (measured in review). `view_dependents` (`pbps-sqlite/src/catalog/inventory.rs`) finds such a trigger at `plan --db`. A declared one is put back by the plan, and an undeclared one refuses the plan, so nothing attached is lost silently.
+
+<a id="dec-3438-2"></a>
+
+**DEC-3438.2. A PostgreSQL routine is replaced only on the proof of a scratch that holds the recorded state (#3438).** With a resolver entry selected and rehearsal on, `plan --db` lowers the recorded state on that entry, and for each edited function or procedure runs the emitter's own `CREATE OR REPLACE` under a savepoint. An accepted candidate stays, so the next is judged beside it. A refused one is rolled back and its reason goes into the plan's findings (`plan.module-rebuild-kept`). Accepted ones reach the differ as `Hints::replaceable`, which writes `edit: Replace`.
+
+- **Why its own run.** The resolver's scratch is compiled from the desired declarations, where replacing the new text with itself proves nothing, and the resolver runs only when a binding question is open (DEC-1515.1). This costs one more scratch build per plan with a candidate.
+- **The limit that follows.** A new body that needs something the same plan creates or changes is refused on the recorded state and the routine is rebuilt. Applying the rest of the plan first would make the order depend on the edit and the edit on the order.
+- **Acceptance alone is not a replace.** `CREATE OR REPLACE` answers a changed argument list with a second routine, so the same OID and the same set of objects under the name are read, on the scratch and again at `apply`. A new body that uses what already depends on the routine is kept a rebuild too: no environment built from nothing could create the pair.
+- **A rebuild still wins.** A routine that reads what the plan drops or rebuilds, a module rebuilt around an enum, and one rebuilt only to rebind are rebuilt whatever was proven. The first is found by the dependency read of the plan itself, repeated until no replaced routine holds a module that goes.
+- **`apply` asks again, under the lock.** A hand-edited plan passes admission, so before the statement the stored dependents and the restated ties are read from the target, and after it the same object with no second one. A staged plan carries a replace in the step's own transaction. What a dependent committed between the second read and `COMMIT` holds is not seen.
+- **No saved plan changes its meaning.** No earlier build writes or admits a PostgreSQL `Replace`, so every plan that exists keeps every check.
+
+Pinned by `a_proven_edit_replaces_the_routine_in_place`, `an_edit_the_scratch_cannot_prove_keeps_the_rebuild`, `apply_refuses_a_replace_the_target_no_longer_allows`, `a_staged_replace_asks_the_target_again`, `a_probe_leaves_the_scratch_catalog_as_it_was`, `a_proven_routine_is_replaced_and_every_other_one_keeps_the_dialects_edit`, `saved_admission_holds_postgres_to_the_edits_it_performs` and `saved_admission_refuses_a_restatement_no_statement_would_write`.
+
+<a id="dec-3438-3"></a>
+
+**DEC-3438.3. What holds a value computed by the old body keeps the rebuild, and so does anything the walk has no rule for (#3438).** The walk follows `pg_depend` backwards from the routine, through routines, aggregates and views. A CHECK of a table or domain, an index, an exclusion constraint, a stored generated column, a partition key and a materialized view are stored results. A column or domain default, a policy, a view, a trigger and a `BEGIN ATOMIC` caller are computed when used. Expression statistics only steer the planner, so the plan advises `ANALYZE` (`plan.module-replaced-analyze`) and replaces.
+
+- **Why the default is to rebuild.** A catalog class the walk does not list keeps today's behaviour, which is correct if slower. Treating it as free would leave a stale value with no error.
+- **Why not the walk of a rebuild.** That walk asks whether a dependent can be restored and stops at what it cannot. This one must continue through an aggregate to the routine and the CHECK behind it.
+- **A CHECK added by the same plan is no dependent.** It goes on after the replace and judges the rows with the new body.
+- **What has no edge is not seen.** A CHECK that reaches the routine through a PL/pgSQL or string body records nothing in `pg_depend`, as for every other decision that reads it.
+
+Pinned by `the_replace_walk_classifies_every_dependent` and `a_check_added_with_the_edit_judges_with_the_new_body`.
+
+<a id="dec-3438-4"></a>
+
+**DEC-3438.4. A replace writes `DEPENDS ON EXTENSION` again, and what was not measured is rebuilt (#3438).** `CREATE OR REPLACE` keeps the owner, the ACL and the comment and drops the extension tie (measured on 16 and 18). The plan records the ties on the change (`restate`), the emitter writes them after the statement, and `apply` refuses when the target's differ. A routine with `SUPPORT` or a non-default `ROWS`, a member of an extension, and a procedure that is `VARIADIC` or `LEAKPROOF` or whose argument modes or `COST` change are rebuilt: a replace of each has not been measured.
+
+Pinned by `a_proven_replace_drops_nothing_and_restates_the_extension_tie`.
+

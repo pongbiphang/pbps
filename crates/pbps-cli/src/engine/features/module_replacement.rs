@@ -2,12 +2,33 @@
 //! (DEC-2798.21), and the module replacement's part of the staging gate
 //! (DEC-2798.38).
 
+use std::collections::BTreeMap;
+
 use pbps_cli::resolver::server::PlanningDialect;
 use pbps_db::Conn;
-use pbps_model::ChangeSet;
+use pbps_model::{Change, ChangeSet, Module, ModuleChange, ModuleId, ModuleRestate};
+
+use pbps_model::Schema;
 
 use super::Features;
 use crate::engine::{ConnectedCheck, plan_session, rebuilt_modules};
+use crate::rehearsal::connected::{self, Recorded};
+
+/// What a connected plan proved about the modules it edits (#3438).
+#[derive(Debug, Default)]
+pub(crate) struct Proven {
+    /// The modules to replace where they stand, each with what the replace
+    /// writes again.
+    pub(crate) replaceable: BTreeMap<ModuleId, ModuleRestate>,
+    /// What the plan has to say about an edited module: why it is still
+    /// rebuilt, or what a replace leaves to be done by hand.
+    pub(crate) notes: Vec<(ModuleId, &'static str, String)>,
+}
+
+/// The finding id of a module that stays a rebuild.
+pub(crate) const REBUILD_KEPT: &str = "plan.module-rebuild-kept";
+/// The finding id of the statistics a replace leaves stale.
+pub(crate) const REPLACED_ANALYZE: &str = "plan.module-replaced-analyze";
 
 /// Whether engine `E` has this check. An engine that only says why it has
 /// nothing to check, or refuses the input, does not.
@@ -35,6 +56,51 @@ pub(crate) trait Feature<E: crate::emission::Engine + PlanningDialect> {
     /// module replacement's part of the staging gate
     /// (`require_transactional_rebuilds`).
     fn require_transactional(dialect: &E, changes: &ChangeSet, staged: bool) -> anyhow::Result<()>;
+
+    /// Which of the modules `changes` edits may be replaced where they stand,
+    /// proved on the entry's scratch and the target's catalog.
+    async fn prove_replaceable(
+        dialect: &E,
+        entry: &mut crate::resolution::Entry<'_>,
+        conn: &mut Conn,
+        target: &crate::db::Target,
+        changes: &ChangeSet,
+        recorded: &Recorded<'_>,
+    ) -> anyhow::Result<Proven>;
+
+    /// Asks again what [`Feature::prove_replaceable`] asked of the target,
+    /// inside the transaction of the statement that replaces `id`: before it
+    /// runs, and after.
+    async fn check_replaced(
+        dialect: &E,
+        conn: &mut Conn,
+        changes: &ChangeSet,
+        id: &ModuleId,
+        after: bool,
+    ) -> anyhow::Result<()>;
+}
+
+/// Dispatches [`Feature::prove_replaceable`] from a concrete `dialect` value.
+pub(crate) async fn prove_replaceable<E: Features>(
+    dialect: &E,
+    entry: &mut crate::resolution::Entry<'_>,
+    conn: &mut Conn,
+    target: &crate::db::Target,
+    changes: &ChangeSet,
+    recorded: &Recorded<'_>,
+) -> anyhow::Result<Proven> {
+    E::ModuleReplacement::prove_replaceable(dialect, entry, conn, target, changes, recorded).await
+}
+
+/// Dispatches [`Feature::check_replaced`] from a concrete `dialect` value.
+pub(crate) async fn check_replaced<E: Features>(
+    dialect: &E,
+    conn: &mut Conn,
+    changes: &ChangeSet,
+    id: &ModuleId,
+    after: bool,
+) -> anyhow::Result<()> {
+    E::ModuleReplacement::check_replaced(dialect, conn, changes, id, after).await
 }
 
 /// Dispatches [`Feature::check_module_rebuilds`] from a concrete `dialect` value.
@@ -107,10 +173,120 @@ impl<E: crate::emission::Engine + PlanningDialect> Feature<E> for Absent {
         );
         Ok(())
     }
+
+    async fn prove_replaceable(
+        _dialect: &E,
+        _entry: &mut crate::resolution::Entry<'_>,
+        _conn: &mut Conn,
+        _target: &crate::db::Target,
+        _changes: &ChangeSet,
+        _recorded: &Recorded<'_>,
+    ) -> anyhow::Result<Proven> {
+        Ok(Proven::default())
+    }
+
+    async fn check_replaced(
+        _dialect: &E,
+        _conn: &mut Conn,
+        _changes: &ChangeSet,
+        id: &ModuleId,
+        _after: bool,
+    ) -> anyhow::Result<()> {
+        anyhow::bail!(
+            "{} has no step that checks a module replaced in place: `{}`",
+            E::NAME,
+            id.shown()
+        )
+    }
 }
 
 /// PostgreSQL's catalog check for replaced modules.
 pub(crate) struct Postgres;
+
+/// The modules `changes` replaces in place, which keep their catalog state.
+#[allow(clippy::wildcard_enum_match_arm)]
+fn replaced(changes: &ChangeSet) -> impl Iterator<Item = (&ModuleId, &Module, &ModuleRestate)> {
+    changes.changes.iter().filter_map(|p| match &p.change {
+        Change::Module(ModuleChange::AlterModule {
+            id,
+            module,
+            edit: pbps_model::ModuleEdit::Replace,
+            restate,
+        }) if matches!(
+            module.kind,
+            pbps_model::ModuleKind::Function | pbps_model::ModuleKind::Procedure
+        ) =>
+        {
+            Some((id, &**module, restate))
+        }
+        _ => None,
+    })
+}
+
+/// [`rebuilt_modules`] without what is replaced in place (#3438).
+fn taken_down(
+    changes: &ChangeSet,
+) -> BTreeMap<ModuleId, (pbps_model::ModuleKind, pbps_model::ModuleKind)> {
+    let mut rebuilt = rebuilt_modules(changes);
+    for (id, ..) in replaced(changes) {
+        rebuilt.remove(id);
+    }
+    rebuilt
+}
+
+/// The edited modules a replace could serve: the plan restates each because its
+/// declaration differs, not only to bind it again, and the engine can prove its
+/// kind.
+#[allow(clippy::wildcard_enum_match_arm)]
+fn candidates<'a>(
+    dialect: &pbps_pg::Postgres,
+    changes: &'a ChangeSet,
+    recorded: &Schema,
+) -> Vec<(&'a ModuleId, &'a Module)> {
+    use pbps_dialect::Dialect;
+    changes
+        .changes
+        .iter()
+        .filter_map(|p| match &p.change {
+            Change::Module(ModuleChange::AlterModule { id, module, .. })
+                if dialect.replaces_proven_modules(module.kind)
+                    && recorded.modules.get(id).is_some_and(|old| {
+                        old.options != module.options
+                            || dialect.normalize_definition(&old.definition)
+                                != dialect.normalize_definition(&module.definition)
+                    }) =>
+            {
+                Some((id, &**module))
+            }
+            _ => None,
+        })
+        .collect()
+}
+
+/// What the target says about each candidate, read in one transaction.
+async fn target_facts(
+    dialect: &pbps_pg::Postgres,
+    conn: &mut Conn,
+    candidates: &[(&ModuleId, &Module)],
+) -> anyhow::Result<Vec<pbps_pg::modules::replace::TargetFacts>> {
+    use pbps_dialect::Dialect;
+    let zone = conn
+        .session_zone()
+        .cloned()
+        .unwrap_or_else(pbps_model::SessionZone::utc);
+    let framing = dialect.read_transaction_framing(&zone);
+    conn.begin(&framing).await?;
+    let read = async {
+        let mut read = Vec::new();
+        for (id, module) in candidates {
+            read.push(pbps_pg::modules::replace::target_facts(conn, id, module.kind).await?);
+        }
+        Ok::<_, pbps_db::DbError>(read)
+    }
+    .await;
+    conn.rollback(&framing).await?;
+    Ok(read?)
+}
 
 impl Feature<pbps_pg::Postgres> for Postgres {
     const PRESENT: bool = true;
@@ -121,7 +297,7 @@ impl Feature<pbps_pg::Postgres> for Postgres {
         changes: &ChangeSet,
         after: bool,
     ) -> anyhow::Result<ConnectedCheck> {
-        let rebuilt = rebuilt_modules(changes);
+        let rebuilt = taken_down(changes);
         for (id, (before_kind, after_kind)) in &rebuilt {
             let found = pbps_pg::modules::before_a_rebuild(
                 conn,
@@ -155,13 +331,105 @@ impl Feature<pbps_pg::Postgres> for Postgres {
         changes: &ChangeSet,
         staged: bool,
     ) -> anyhow::Result<()> {
-        if staged && !rebuilt_modules(changes).is_empty() {
+        if staged && !taken_down(changes).is_empty() {
             anyhow::bail!(
                 "PostgreSQL module rebuilds require a transaction to preserve their catalog state \
                  (ADR-0009 §3); remove --staged and plan again"
             );
         }
         Ok(())
+    }
+
+    async fn prove_replaceable(
+        dialect: &pbps_pg::Postgres,
+        entry: &mut crate::resolution::Entry<'_>,
+        conn: &mut Conn,
+        target: &crate::db::Target,
+        changes: &ChangeSet,
+        recorded: &Recorded<'_>,
+    ) -> anyhow::Result<Proven> {
+        let candidates = candidates(dialect, changes, recorded.base.schema);
+        let mut proven = Proven::default();
+        if candidates.is_empty() {
+            return Ok(proven);
+        }
+        let facts = target_facts(dialect, conn, &candidates).await?;
+        let mut open = Vec::new();
+        for ((id, module), facts) in candidates.into_iter().zip(facts) {
+            match &facts.rebuild {
+                Some(why) => proven.notes.push((id.clone(), REBUILD_KEPT, why.clone())),
+                None => open.push((id, module, facts)),
+            }
+        }
+        if open.is_empty() {
+            return Ok(proven);
+        }
+        let answered =
+            connected::on_recorded_state(entry, conn, target, dialect, recorded, async |scratch| {
+                let mut said = Vec::new();
+                for (id, module, _) in &open {
+                    said.push(
+                        pbps_pg::modules::replace::probe(scratch, dialect, id, module).await?,
+                    );
+                }
+                Ok(said)
+            })
+            .await?;
+        let said = match answered {
+            Ok(said) => said,
+            Err(why) => open
+                .iter()
+                .map(|_| {
+                    pbps_pg::modules::replace::Probed::Rebuild(format!(
+                        "no scratch could be made to hold the recorded state: {why}"
+                    ))
+                })
+                .collect(),
+        };
+        for ((id, _, facts), said) in open.into_iter().zip(said) {
+            match said {
+                pbps_pg::modules::replace::Probed::Rebuild(why) => {
+                    proven.notes.push((id.clone(), REBUILD_KEPT, why));
+                }
+                pbps_pg::modules::replace::Probed::Replaced => {
+                    for (statistics, table) in &facts.statistics {
+                        proven.notes.push((
+                            id.clone(),
+                            REPLACED_ANALYZE,
+                            format!(
+                                "{} was computed with the old body; after applying, run \
+                                 `ANALYZE` on {}",
+                                pbps_model::escape::Escaped(statistics),
+                                pbps_model::escape::Escaped(table)
+                            ),
+                        ));
+                    }
+                    proven.replaceable.insert(id.clone(), facts.restate);
+                }
+            }
+        }
+        Ok(proven)
+    }
+
+    async fn check_replaced(
+        _dialect: &pbps_pg::Postgres,
+        conn: &mut Conn,
+        changes: &ChangeSet,
+        id: &ModuleId,
+        after: bool,
+    ) -> anyhow::Result<()> {
+        let (_, module, restate) = replaced(changes)
+            .find(|(replaced, ..)| *replaced == id)
+            .ok_or_else(|| anyhow::anyhow!("no change of this plan replaces `{}`", id.shown()))?;
+        pbps_pg::modules::replace::recheck(conn, id, module.kind, restate, after)
+            .await
+            .map_err(|refused| {
+                anyhow::anyhow!(
+                    "replacing `{}` in place: {refused}\nRecompute the plan with `pbps plan --db \
+                     ... --out ...`.",
+                    id.shown()
+                )
+            })
     }
 }
 
@@ -192,6 +460,28 @@ impl Feature<pbps_mssql::Mssql> for Mssql {
         _dialect: &pbps_mssql::Mssql,
         _changes: &ChangeSet,
         _staged: bool,
+    ) -> anyhow::Result<()> {
+        Ok(())
+    }
+
+    /// Every SQL Server module edit is already in place.
+    async fn prove_replaceable(
+        _dialect: &pbps_mssql::Mssql,
+        _entry: &mut crate::resolution::Entry<'_>,
+        _conn: &mut Conn,
+        _target: &crate::db::Target,
+        _changes: &ChangeSet,
+        _recorded: &Recorded<'_>,
+    ) -> anyhow::Result<Proven> {
+        Ok(Proven::default())
+    }
+
+    async fn check_replaced(
+        _dialect: &pbps_mssql::Mssql,
+        _conn: &mut Conn,
+        _changes: &ChangeSet,
+        _id: &ModuleId,
+        _after: bool,
     ) -> anyhow::Result<()> {
         Ok(())
     }
@@ -272,6 +562,27 @@ impl Feature<pbps_sqlite::dialect::Sqlite> for Sqlite {
              the view absent between two commits; SQLite runs DDL in a transaction, so apply \
              without --staged"
         );
+        Ok(())
+    }
+
+    async fn prove_replaceable(
+        _dialect: &pbps_sqlite::dialect::Sqlite,
+        _entry: &mut crate::resolution::Entry<'_>,
+        _conn: &mut Conn,
+        _target: &crate::db::Target,
+        _changes: &ChangeSet,
+        _recorded: &Recorded<'_>,
+    ) -> anyhow::Result<Proven> {
+        Ok(Proven::default())
+    }
+
+    async fn check_replaced(
+        _dialect: &pbps_sqlite::dialect::Sqlite,
+        _conn: &mut Conn,
+        _changes: &ChangeSet,
+        _id: &ModuleId,
+        _after: bool,
+    ) -> anyhow::Result<()> {
         Ok(())
     }
 }

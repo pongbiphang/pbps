@@ -4,10 +4,84 @@ use super::*;
 use crate::engine::PlanSession as _;
 use crate::engine::features::{
     cluster_roles, column_collations, cross_database, data_triggers, database_principals,
-    declared_types, dependency_facts, extensions, filegroups, operational_cost, system_versioning,
-    target_names, type_prerequisites, type_rebuilds,
+    declared_types, dependency_facts, extensions, filegroups, module_replacement, operational_cost,
+    system_versioning, target_names, type_prerequisites, type_rebuilds,
 };
 use pbps_diff::order::finish;
+
+/// What the plan says about each edited module it was asked to prove (#3438),
+/// attached to the change it is about.
+#[allow(clippy::wildcard_enum_match_arm)]
+fn replacement_notes(
+    changes: &pbps_model::ChangeSet,
+    proven: &module_replacement::Proven,
+) -> Vec<(usize, pbps_model::Finding)> {
+    use pbps_model::{Change, ModuleChange, ModuleEdit, ModuleId};
+    // A module taken down around another one is split into a drop and a
+    // create, and its note then stands on the create.
+    let written = |id: &ModuleId| {
+        changes
+            .changes
+            .iter()
+            .enumerate()
+            .find_map(|(at, p)| match &p.change {
+                Change::Module(ModuleChange::AlterModule { id: x, edit, .. }) if x == id => {
+                    Some((at, *edit))
+                }
+                Change::Module(ModuleChange::CreateModule { id: x, .. }) if x == id => {
+                    Some((at, ModuleEdit::Rebuild))
+                }
+                _ => None,
+            })
+    };
+    let note = |id: &ModuleId, finding: &str, message: String| {
+        pbps_model::Finding::new(
+            finding,
+            pbps_model::finding::Severity::Note,
+            message,
+            Some(id.shown().to_string()),
+        )
+    };
+    let mut out = Vec::new();
+    for (id, finding, message) in &proven.notes {
+        let Some((at, edit)) = written(id) else {
+            continue;
+        };
+        if *finding == module_replacement::REBUILD_KEPT {
+            out.push((
+                at,
+                note(
+                    id,
+                    finding,
+                    format!("`{}` is dropped and created again: {message}", id.shown()),
+                ),
+            ));
+        } else if edit == ModuleEdit::Replace {
+            out.push((
+                at,
+                note(id, finding, format!("`{}`: {message}", id.shown())),
+            ));
+        }
+    }
+    // Proved, and then taken down by a pass that ran after the proof.
+    for id in proven.replaceable.keys() {
+        if let Some((at, ModuleEdit::Rebuild)) = written(id) {
+            out.push((
+                at,
+                note(
+                    id,
+                    module_replacement::REBUILD_KEPT,
+                    format!(
+                        "`{}` is dropped and created again: another change of this plan has to \
+                         take it down",
+                        id.shown()
+                    ),
+                ),
+            ));
+        }
+    }
+    out
+}
 
 /// Advisory only: a reused name supplies no identity intent (SPEC 14.3).
 pub(crate) fn type_replacement_warnings(
@@ -935,10 +1009,14 @@ pub(super) async fn plan_db_selected(
         // arrival of this plan can rebind (DEC-2987.5), likewise kept for
         // every plan that follows.
         let rebinding_proven = std::cell::RefCell::new(std::collections::BTreeSet::new());
+        // The edited modules proved replaceable where they stand (#3438). A
+        // plan asked to have one rebuilt drops it from the answer, in `also`.
+        let replaceable = std::cell::RefCell::new(std::collections::BTreeMap::new());
         let diff_here = |also: &std::collections::BTreeSet<pbps_model::ModuleId>| {
             let mut planning = hints.clone();
             planning.enum_dependents = enum_dependents.borrow().clone();
             planning.rebinding_proven = rebinding_proven.borrow().clone();
+            planning.replaceable = replaceable.borrow().clone();
             pbps_diff::diff_read_back(
                 pbps_diff::Side {
                     schema: &base,
@@ -982,6 +1060,40 @@ pub(super) async fn plan_db_selected(
             if json {
                 carried.clone_from(&findings);
             }
+        }
+        // Asked of the plan as the differ first writes it, on a scratch that
+        // holds what the target records: only a plan that is rehearsed has one.
+        let proven = match scratch.as_mut() {
+            Some(entry)
+                if dialect.rehearsal_course(
+                    true,
+                    crate::rehearsal::connected::switched_off(
+                        project,
+                        target.environment(),
+                        no_rehearse,
+                    ),
+                ) == crate::rehearsal::connected::Course::Rehearse =>
+            {
+                Box::pin(module_replacement::prove_replaceable(
+                    &dialect,
+                    entry,
+                    &mut conn,
+                    target,
+                    cs.changes(),
+                    &crate::rehearsal::connected::Recorded {
+                        base: pbps_diff::Side { schema: &base, ids: &recorded_ids },
+                        desired: pbps_diff::Side { schema: &declared, ids: &resolved.ids },
+                        hints: &hints,
+                        dependencies: &loaded.dependencies,
+                    },
+                ))
+                .await?
+            }
+            _ => Default::default(),
+        };
+        if !proven.replaceable.is_empty() {
+            replaceable.borrow_mut().clone_from(&proven.replaceable);
+            cs = diff_here(&std::collections::BTreeSet::new()).map_err(crate::Unexpressible)?;
         }
         findings.extend(type_replacement_warnings(&recorded_ids, &resolved.ids, cs.changes(), json));
         findings.extend(domain_check_not_valid_warnings(&dialect, &mut conn, &base, json).await?);
@@ -1080,6 +1192,10 @@ pub(super) async fn plan_db_selected(
                         }
                         Err(crate::resolution::Refused::Unanswerable(error)) => return Err(error),
                     };
+                // The resolver plans from the same answers, and rebuilds what
+                // its own evidence says must be.
+                let mut resolver_hints = hints.clone();
+                resolver_hints.replaceable.clone_from(&proven.replaceable);
                 let request = crate::resolution::Request {
                     sources: Some(&loaded.sources),
                     dependencies: &loaded.dependencies,
@@ -1089,7 +1205,7 @@ pub(super) async fn plan_db_selected(
                     project,
                     base: base_side,
                     desired: desired_side,
-                    hints: &hints,
+                    hints: &resolver_hints,
                     target_identity: identity.as_deref(),
                 };
                 let asked = crate::resolution::named(&assessment);
@@ -1403,6 +1519,19 @@ pub(super) async fn plan_db_selected(
         );
         if let Some(step_findings) = step_findings {
             cs = finish::record_findings(cs, &step_findings);
+        }
+        // Read from the plan as it will run: a proof the passes above overrode
+        // is a rebuild, and says so.
+        let module_notes = replacement_notes(cs.changes(), &proven);
+        cs = finish::record_findings(cs, &module_notes);
+        for (_, note) in &module_notes {
+            if !json {
+                eprintln!("note: {}", note.message);
+            }
+            findings.push(crate::output::Finding::note(
+                note.id.clone(),
+                note.message.clone(),
+            ));
         }
         if !json {
             for f in &policy {

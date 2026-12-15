@@ -1402,3 +1402,32 @@ grant".
   expressible at all: a column-level grant (`pg_attribute.attacl`), `WITH
   GRANT OPTION`, an owner a rebuild would transfer, `reloptions`, a view
   column default, and a trigger's `tgenabled`.
+
+## Amendment — a routine replaced where it stands (#3438)
+
+§3 makes every module change a drop and a create, because which edits `CREATE OR
+REPLACE` can express is decided by text the tool does not parse. For functions
+and procedures that question is now put to the engine instead, on a scratch that
+holds the recorded state (DEC-3438.2). Where no scratch is selected, rehearsal is
+off, or any rule below fails, the change is the drop and create of §3. Views and
+triggers are unchanged.
+
+A routine is replaced when all five hold:
+
+1. the scratch accepts `CREATE OR REPLACE` with `check_function_bodies` on;
+2. it is the same OID afterwards, with no second object under the name;
+3. the engine's own refusals (a changed return type, for one) are the boundary:
+   nothing about them is predicted;
+4. nothing stored was computed by the old body (DEC-3438.3);
+5. the new body uses nothing that already depends on the routine.
+
+Limits, each stated because no rule closes it:
+
+- A dependent committed by another session after `apply`'s last read and before
+  `COMMIT` is not seen.
+- A new body that needs what the same plan creates or changes is rebuilt.
+- A CHECK or index that reaches the routine through a body the catalog keeps as
+  text has no `pg_depend` edge, so nothing connects the two.
+- `apply`'s pre-flight judges a CHECK the plan adds with the body that is
+  standing before the plan runs, as it does for a rebuild.
+

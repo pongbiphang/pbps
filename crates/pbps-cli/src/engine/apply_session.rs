@@ -295,6 +295,10 @@ pub(crate) trait ApplySession: Features {
                 features::rehearsal_replay::hold_rehearsed(self, conn, &plan.changes, pinned)
                     .await?;
             }
+            if let Some(id) = &stmt.replaces {
+                features::module_replacement::check_replaced(self, conn, &plan.changes, id, false)
+                    .await?;
+            }
         }
         Ok(())
     }
@@ -496,6 +500,14 @@ pub(crate) async fn before_statement<S: ApplySession>(
     if let Some(extension) = &stmt.extension {
         crate::deploy::vet_before_extension(conn, extension, plan).await?;
     }
+    if let Some(id) = &stmt.replaces {
+        // Never skipped for want of the plan that says what to restate.
+        let plan = plan.ok_or_else(|| {
+            anyhow::anyhow!("a statement that replaces a module runs only from its saved plan")
+        })?;
+        features::module_replacement::check_replaced(session, conn, &plan.changes, id, false)
+            .await?;
+    }
     Ok(())
 }
 
@@ -526,6 +538,9 @@ pub(crate) async fn after_statement<S: ApplySession>(
     }
     if let Some(extension) = &stmt.extension {
         crate::deploy::vet_after_extension(conn, extension, plan).await?;
+    }
+    if let Some(id) = &stmt.replaces {
+        features::module_replacement::check_replaced(session, conn, changes, id, true).await?;
     }
     Ok(())
 }

@@ -8235,6 +8235,17 @@ mod tests {
         edit: pbps_model::ModuleEdit,
         decided: bool,
     ) -> Result<(), String> {
+        admit_restated_edit(dialect, kind, id, edit, &Default::default(), decided)
+    }
+
+    fn admit_restated_edit(
+        dialect: &dyn Dialect,
+        kind: pbps_model::ModuleKind,
+        id: &str,
+        edit: pbps_model::ModuleEdit,
+        restate: &pbps_model::ModuleRestate,
+        decided: bool,
+    ) -> Result<(), String> {
         use pbps_model::{
             Change, ChangeSet, GrantChange, IdsFile, ModuleChange, ModuleId, PlanBaseline,
             PlanOrigin, PlannedChange, PublicAccess, RoutineOrigin, SavedPlan,
@@ -8251,7 +8262,7 @@ mod tests {
                     options: Default::default(),
                 }),
                 edit,
-                restate: Default::default(),
+                restate: restate.clone(),
             },
         ))];
         if decided {
@@ -8299,23 +8310,64 @@ mod tests {
     }
 
     /// An emitter performs one module edit per engine whatever the change
-    /// says, so admission holds each `AlterModule` to it (#3438). Under a
-    /// matching checksum, a PostgreSQL routine labelled `replace` would
-    /// otherwise owe no `PUBLIC` decision and still be dropped and created.
+    /// says, so admission holds each `AlterModule` to it (#3438). The one
+    /// other edit is a PostgreSQL routine's replace, which its emitter writes
+    /// and `apply` asks the target about again; a view or a trigger labelled so
+    /// would owe no decision and still be dropped and created.
     #[test]
-    fn saved_admission_refuses_a_replace_that_postgres_would_rebuild() {
-        use pbps_model::{ModuleEdit, ModuleKind::Function};
+    fn saved_admission_holds_postgres_to_the_edits_it_performs() {
+        use pbps_model::{ModuleEdit, ModuleKind};
+        let pg = pbps_pg::Postgres::new();
+        let f = "app.f(integer)";
+        for kind in [ModuleKind::Function, ModuleKind::Procedure] {
+            assert_eq!(
+                admit_module_edit(&pg, kind, f, ModuleEdit::Rebuild, true),
+                Ok(())
+            );
+            assert_eq!(
+                admit_module_edit(&pg, kind, f, ModuleEdit::Replace, false),
+                Ok(())
+            );
+        }
+        for (kind, id) in [
+            (ModuleKind::View, "app.v"),
+            (ModuleKind::Trigger, "app.t.x"),
+        ] {
+            assert_eq!(
+                admit_module_edit(&pg, kind, id, ModuleEdit::Replace, false),
+                module_edit_refusal(id, "replace", "postgres", "rebuild")
+            );
+        }
+    }
+
+    /// Only the proven replace writes a statement that restates anything, so a
+    /// list recorded on any other edit would be approved and never performed.
+    #[test]
+    fn saved_admission_refuses_a_restatement_no_statement_would_write() {
+        use pbps_model::{ModuleEdit, ModuleKind::Function, ModuleKind::View};
+        let restate = pbps_model::ModuleRestate {
+            depends_on_extensions: [pbps_model::ObjectLocalName::from("plpgsql")].into(),
+        };
         let pg = pbps_pg::Postgres::new();
         let f = "app.f(integer)";
         assert_eq!(
-            admit_module_edit(&pg, Function, f, ModuleEdit::Rebuild, true),
+            admit_restated_edit(&pg, Function, f, ModuleEdit::Replace, &restate, false),
             Ok(())
         );
-        // No decision: what the label would excuse the routine from.
-        assert_eq!(
-            admit_module_edit(&pg, Function, f, ModuleEdit::Replace, false),
-            module_edit_refusal(f, "replace", "postgres", "rebuild")
-        );
+        for refused in [
+            admit_restated_edit(&pg, Function, f, ModuleEdit::Rebuild, &restate, true),
+            admit_restated_edit(
+                &pbps_mssql::Mssql,
+                View,
+                "dbo.v",
+                ModuleEdit::Replace,
+                &restate,
+                false,
+            ),
+        ] {
+            let why = refused.unwrap_err();
+            assert!(why.contains("something to restate"), "{why}");
+        }
     }
 
     #[test]

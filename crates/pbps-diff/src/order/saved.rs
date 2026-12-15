@@ -350,13 +350,12 @@ pub fn logical_changes(cs: &pbps_model::ChangeSet) -> usize {
 /// Refuses a module edit the engine would not perform.
 ///
 /// `edit` is an input to the plan's order and to its `PUBLIC` decisions that
-/// the file itself supplies, so it is checked and never believed. An emitter
-/// performs one edit per engine today, whatever the change says: under another
-/// label, ordering and the `PUBLIC` decision would describe statements that
-/// never run. A PostgreSQL routine labelled `replace` is still dropped and
-/// created, and would owe no `PUBLIC` decision. The checksum pins the label,
-/// not that the SQL honors it. #3438's second PR widens this to what a scratch
-/// proved could be replaced.
+/// the file itself supplies, so it is checked and never believed: under a label
+/// the emitter does not perform, ordering and the `PUBLIC` decision would
+/// describe statements that never run. An engine performs its own edit, and
+/// PostgreSQL also a `replace` of a kind a scratch can prove (#3438). Whether
+/// this one was safe is not in the file, so apply asks the target again.
+/// Only such a replace restates anything.
 fn module_edits_are_what_the_engine_performs(
     cs: &pbps_model::ChangeSet,
     dialect: &(impl Dialect + ?Sized),
@@ -369,9 +368,29 @@ fn module_edits_are_what_the_engine_performs(
     };
     let performed = dialect.module_edit();
     for planned in &cs.changes {
-        if let Change::Module(ModuleChange::AlterModule { id, edit, .. }) = &planned.change
-            && *edit != performed
-        {
+        let Change::Module(ModuleChange::AlterModule {
+            id,
+            module,
+            edit,
+            restate,
+        }) = &planned.change
+        else {
+            continue;
+        };
+        let proven = *edit == ModuleEdit::Replace
+            && performed == ModuleEdit::Rebuild
+            && dialect.replaces_proven_modules(module.kind);
+        if !proven && !restate.is_empty() {
+            refuse!(
+                "`alter_module` on `{}` records something to restate, and only a replace that \
+                 {} has to prove writes one.\n\
+                 Recompute the plan with `pbps plan --db ... --out ...` on this build and review \
+                 the new artifact for approval.",
+                id.shown(),
+                dialect.name()
+            );
+        }
+        if !proven && *edit != performed {
             refuse!(
                 "`alter_module` on `{}` records the edit `{}`, and {} performs `{}`.\n\
                  Recompute the plan with `pbps plan --db ... --out ...` on this build and review \
