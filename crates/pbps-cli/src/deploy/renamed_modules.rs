@@ -243,6 +243,12 @@ mod tests {
             ModuleChange::AlterModule {
                 id: view("app.v"),
                 module: Box::new(module()),
+                edit: pbps_model::ModuleEdit::Rebuild,
+            },
+            ModuleChange::AlterModule {
+                id: view("app.v"),
+                module: Box::new(module()),
+                edit: pbps_model::ModuleEdit::Replace,
             },
         ] {
             let plan = ChangeSet {

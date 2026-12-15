@@ -5249,6 +5249,7 @@ mod tests {
                 PlannedChange::new(Change::Module(ModuleChange::AlterModule {
                     id: id("dbo.altered"),
                     module: Box::new(a_view()),
+                    edit: ModuleEdit::Rebuild,
                 })),
                 PlannedChange::new(Change::Module(ModuleChange::DropModule {
                     id: id("dbo.dropped"),
