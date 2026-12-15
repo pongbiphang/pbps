@@ -979,12 +979,36 @@ pub fn format_identity() -> &'static str {
         identity_of(
             crate::fingerprint::saved_plan(),
             &state_checksum(&schema, &ids),
+            PLAN_RULES,
         )
     })
 }
 
-fn identity_of(shape: &str, state_checksum: &str) -> String {
-    digest_of(&("shape", shape, "state_checksum", state_checksum))
+/// What `apply` trusts `plan` to have refused, as a number moved by hand
+/// (DEC-3439.2).
+///
+/// The shape and the checksums of a saved plan can stay the same while `plan`
+/// learns to refuse something that `apply` then stops checking. A plan written
+/// before that refusal went through neither, and nothing computed can tell: the
+/// change is in what a build promises, not in what a file holds. Folding this
+/// number into the recorded identity makes such a plan another build's, refused
+/// with the remedy every foreign plan gets: plan again on this build. Move it by
+/// one in the pull request that removes the check `apply` made.
+///
+/// - 1: a row delete beside a change to the schema of what references the rows
+///   (DEC-3439.1). PostgreSQL's pre-delete count no longer simulates the keys and
+///   columns such a plan changes.
+const PLAN_RULES: u32 = 1;
+
+fn identity_of(shape: &str, state_checksum: &str, plan_rules: u32) -> String {
+    digest_of(&(
+        "shape",
+        shape,
+        "state_checksum",
+        state_checksum,
+        "plan_rules",
+        plan_rules,
+    ))
 }
 
 /// A fixed table whose columns are declared out of order, with its identity.
@@ -1288,22 +1312,48 @@ mod tests {
     /// folds in the checksum of a fixed sample, and an algorithm that changes
     /// while the shape stays moves the identity too (DEC-2412.2). Nothing is
     /// pinned as a literal.
+    /// A plan written by a build that refused less is another build's, though
+    /// its shape and checksums are this build's: `apply` no longer checks what
+    /// `plan` now refuses (DEC-3439.2).
+    #[test]
+    fn a_plan_written_under_other_plan_rules_is_another_builds() {
+        let (schema, ids) = checksum_sample();
+        let checksum = state_checksum(&schema, &ids);
+        let shape = crate::fingerprint::saved_plan();
+        let earlier = identity_of(shape, &checksum, PLAN_RULES - 1);
+        assert_ne!(earlier, format_identity());
+        let error = crate::format::PLAN
+            .check(CURRENT_VERSION, Some(&earlier))
+            .expect_err("a plan under the earlier rules is refused");
+        assert!(error.to_string().contains(&earlier[..12]), "{error}");
+        // Negative: the same rules are the same build.
+        assert_eq!(identity_of(shape, &checksum, PLAN_RULES), format_identity());
+        assert!(
+            crate::format::PLAN
+                .check(CURRENT_VERSION, Some(format_identity()))
+                .is_ok()
+        );
+    }
+
     #[test]
     fn the_recorded_identity_folds_in_the_state_checksum_of_the_fixed_sample() {
         let (schema, ids) = checksum_sample();
         let checksum = state_checksum(&schema, &ids);
         assert_eq!(
             format_identity(),
-            identity_of(crate::fingerprint::saved_plan(), &checksum)
+            identity_of(crate::fingerprint::saved_plan(), &checksum, PLAN_RULES)
         );
         assert_ne!(format_identity(), crate::fingerprint::saved_plan());
         // Negative: the same shape under another checksum, or the same checksum
         // under another shape, is another identity.
         assert_ne!(
-            identity_of(crate::fingerprint::saved_plan(), "another"),
+            identity_of(crate::fingerprint::saved_plan(), "another", PLAN_RULES),
             format_identity()
         );
-        assert_ne!(identity_of("another", &checksum), format_identity());
+        assert_ne!(
+            identity_of("another", &checksum, PLAN_RULES),
+            format_identity()
+        );
         // The sample is declared out of order, so a checksum that stopped
         // sorting columns would move the identity.
         let reordered = schema_of(&["email", "note", "id"]);

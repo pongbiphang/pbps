@@ -1160,29 +1160,22 @@ DECISIONS 124 asks (331). The probe reads every key the delete will meet: a
 relation only where its key reaches it, `ONLY` for an inheritance parent and
 in full for a partitioned one (334); a table the session cannot count through,
 filtered by a policy or unreadable outright, as a refusal rather than a zero
-(333, 335); and every key this plan itself adds, asked about from the plan
-alone — the synthetic catalog row of 335 gave way to it (345) — counted
-through the value a column it adds is backfilled with, against the parent rows
-the plan leaves there, through the column's type and the type the plan gives
-it (336–341, 345); and a session is refused for what its grants leave it unable to
+(333, 335); and a session is refused for what its grants leave it unable to
 count — the schema first, then the table or its columns — not for lacking a
-grant on the whole table (340, 342). Every probe answers in `int4`, the width
-the runner reads, clamped rather than overflowing (342, 343); a child the plan
-creates is counted for the rows it inserts before its key exists, and a key
+grant on the whole table (340, 342). The count is over stored keys and
+columns: a plan that deletes rows of a table and also changes what references
+it is refused at plan time rather than simulated (DEC-3439.1). Every probe answers in `int4`, the width
+the runner reads, clamped rather than overflowing (342, 343); a key
 column an insert leaves to an identity is refused (343); a key whose delete
 action this session will not run — triggers disabled, or the replica role —
 is not one the delete meets (344); and the guard's own policy check asks
 about the referencing relations, not the catalog's per-partition copies of
-their keys (346); and whether a row the plan writes holds a NULL in a key is
-decided from that row, not from what the table is backfilled with (347),
-and a stored row's from its own stored columns, so a NULL there is never
-refused for a backfill it cannot meet (348); a NULL an update leaves alone
+their keys (346); a NULL an update leaves alone
 is a NULL of the tuple it writes (349), and a default spelled `CAST(NULL AS
 type)` is that NULL (350) — and, this engine keeping no NULL default at all, a
 column declaring one is refused at the declaration (351). A stored key is
 compared under the referenced column's collation and through the operator the
-constraint records (352), a planned key under the referenced column's collation
-spliced in by the engine (353), and the parent's own readability is asked before
+constraint records (352), and the parent's own readability is asked before
 its children are counted (354); a default is a literal in every spelling this
 engine reads one (355), `UESCAPE` included (356), and the cast scanners read a
 string as the engine does (357), a comment in a default being whitespace (358), inside a cast too (359), and a
