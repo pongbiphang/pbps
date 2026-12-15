@@ -120,8 +120,7 @@ pub use change::{
     PartDefinition, PartitionChange, PermissionChange, PlannedChange, PolicyChange, Presence,
     Provenance, PublicAccess, RiskClass, RoleChange, RoutineOrigin, RowAfter, RowChange,
     RowSecurityOrigin, RowidColumns, SearchChange, StoredRetype, TableChange, TablePropertyChange,
-    TypeChange,
-    TypeValueChange,
+    TypeChange, TypeValueChange,
 };
 pub use data::{
     Cell, DataMode, DataScope, DataScopes, ObservedRow, ObservedRows, ObservedTable, Row,

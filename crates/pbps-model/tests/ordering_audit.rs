@@ -1485,11 +1485,7 @@ mod effects_of_each_kind {
             let plan = [PlannedChange::new(change)];
             let names = PlanNames::of(&plan, &w.ids).unwrap();
             let owners = PlanOwners::new(names, &w.ids, &w.ids);
-            let ops = Operations::expanded(
-                1,
-                [(Origin::Whole(0), plan[0].clone())],
-                ModuleEdits::InPlace,
-            );
+            let ops = Operations::expanded(1, [(Origin::Whole(0), plan[0].clone())]);
             effects(
                 &ops.as_slice()[0],
                 &owners,
