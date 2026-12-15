@@ -423,14 +423,22 @@ impl Feature<pbps_pg::Postgres> for Postgres {
             .ok_or_else(|| anyhow::anyhow!("no change of this plan replaces `{}`", id.shown()))?;
         pbps_pg::modules::replace::recheck(conn, id, module.kind, restate, after)
             .await
-            .map_err(|refused| {
-                anyhow::anyhow!(
-                    "replacing `{}` in place: {refused}\nRecompute the plan with `pbps plan --db \
-                     ... --out ...`.",
-                    id.shown()
-                )
-            })
+            .map_err(|refused| replace_refused(id, refused))
     }
+}
+
+/// What `apply` reports when the target no longer allows a replace.
+///
+/// `.context()`, not the error interpolated into the text: a catalog read that
+/// fails here is a driver error, and kept as the source it stays a frame that
+/// `crate::engine::ledger_safe_reason` can redact before the failed
+/// deployment is recorded or handed to a hook (DECISIONS 455). The operator
+/// still reads the whole sentence through `{:#}`.
+fn replace_refused(id: &ModuleId, refused: pbps_db::DbError) -> anyhow::Error {
+    anyhow::Error::new(refused).context(format!(
+        "replacing `{}` in place; recompute the plan with `pbps plan --db ... --out ...`",
+        id.shown()
+    ))
 }
 
 /// SQL Server's `CREATE OR ALTER` retains module state, so the PostgreSQL
@@ -595,6 +603,35 @@ mod tests {
     use pbps_model::{
         Change, Module, ModuleChange, ModuleId, ModuleKind, PlannedChange, TableName,
     };
+
+    #[test]
+    fn a_failed_second_ask_keeps_the_driver_error_redactable() {
+        let id = ModuleId::Routine("app.f(integer)".parse().unwrap());
+        let refused = replace_refused(
+            &id,
+            pbps_db::DbError::Driver {
+                diagnostic: None,
+                message: "permission denied for table secret-abc".to_owned(),
+                code: Some("42501".to_owned()),
+            },
+        );
+        let recorded = crate::engine::ledger_safe_reason(&refused);
+        assert!(!recorded.contains("secret-abc"), "{recorded}");
+        assert!(
+            recorded.contains("42501") && recorded.contains("app.f"),
+            "{recorded}"
+        );
+        // Negative: a refusal of this tool's own words reaches the record whole.
+        let own = replace_refused(
+            &id,
+            pbps_db::DbError::Refused("a stored dependent holds the old body".to_owned()),
+        );
+        assert!(
+            crate::engine::ledger_safe_reason(&own)
+                .contains("a stored dependent holds the old body"),
+            "{own:#}"
+        );
+    }
 
     const fn present_of<E: Features>(_: &E) -> bool {
         is_present::<E>()
