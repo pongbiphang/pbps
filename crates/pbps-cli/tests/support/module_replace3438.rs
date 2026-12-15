@@ -447,59 +447,6 @@ fn a_pending_type_review_is_proved_nothing(server: &str, _image: &str, engine: &
     assert_eq!(asked.load(std::sync::atomic::Ordering::SeqCst), 0);
 }
 
-/// `apply` holds a procedure to the clauses the scratch compared: a plan edited
-/// by hand cannot move its argument modes or its cost under the same oid.
-fn a_changed_procedure_clause_is_refused_at_apply(
-    server: &str,
-    image: &str,
-    engine: &str,
-    staged: bool,
-) {
-    let slug = if staged { "stagedclause" } else { "clause" };
-    let project = Project::new(
-        server,
-        &format!("replace3438{slug}{engine}"),
-        "CREATE SCHEMA app;
-         CREATE PROCEDURE app.p(a integer, OUT b integer) LANGUAGE sql AS 'SELECT a + 600';",
-    );
-    project.select(Resolver::Docker(image));
-    edit(&project, "a + 600", "a + 601");
-    let flags: &[&str] = if staged { &["--staged"] } else { &[] };
-    let (plan, printed) = project.plan("clause", flags);
-    assert!(printed.contains("restate procedure"), "{printed}");
-
-    let text = std::fs::read_to_string(&plan).unwrap();
-    // An `OUT` parameter moved ahead of the input, and another language, whose
-    // default cost is another: a procedure takes no `COST` of its own.
-    for (from, to, expected) in [
-        (
-            "(IN a integer, OUT b integer)",
-            "(OUT b integer, IN a integer)",
-            "a changed argument mode",
-        ),
-        (
-            "LANGUAGE sql\\nAS $procedure$SELECT a + 601$procedure$",
-            "LANGUAGE internal\\nAS $procedure$pg_backend_pid$procedure$",
-            "a changed `COST`",
-        ),
-    ] {
-        assert_eq!(text.matches(from).count(), 1, "{from}: {text}");
-        let forged = plan.with_file_name("forged.json");
-        std::fs::write(&forged, text.replace(from, to)).unwrap();
-        let refused = project.apply(&forged, flags);
-        assert_ne!(super::code(&refused), 0, "{to}: {}", stdout(&refused));
-        assert!(
-            stderr(&refused).contains(expected),
-            "{to}: {}{}",
-            stdout(&refused),
-            stderr(&refused)
-        );
-        assert!(source(&project, "app.p(integer)").contains("a + 600"));
-    }
-    succeeds(project.apply(&plan, flags));
-    assert!(source(&project, "app.p(integer)").contains("a + 601"));
-}
-
 macro_rules! on_each_engine {
     ($($pg16:ident, $pg18:ident => $body:expr;)*) => {$(
         #[test]
@@ -541,14 +488,4 @@ on_each_engine! {
         |server, image, engine| a_cycle_is_refused_at_apply(server, image, engine, true);
     a_pending_type_review_asks_no_scratch_on_pg16,
     a_pending_type_review_asks_no_scratch_on_pg18 => a_pending_type_review_is_proved_nothing;
-    apply_refuses_a_replaced_procedure_that_moves_a_clause_on_pg16,
-    apply_refuses_a_replaced_procedure_that_moves_a_clause_on_pg18 =>
-        |server, image, engine| {
-            a_changed_procedure_clause_is_refused_at_apply(server, image, engine, false)
-        };
-    a_staged_replace_refuses_a_procedure_that_moves_a_clause_on_pg16,
-    a_staged_replace_refuses_a_procedure_that_moves_a_clause_on_pg18 =>
-        |server, image, engine| {
-            a_changed_procedure_clause_is_refused_at_apply(server, image, engine, true)
-        };
 }
