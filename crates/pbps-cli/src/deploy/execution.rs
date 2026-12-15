@@ -405,7 +405,7 @@ async fn execute_statement_with_session<D: crate::engine::ApplySession>(
     if let Some(progress) = progress {
         progress.started.set(true);
     }
-    if let Err(e) = conn.execute(&stmt.sql).await {
+    if let Err(e) = crate::engine::apply_session::send_statement(conn, stmt).await {
         // `.context()`, not `anyhow::anyhow!("...{e}")`: interpolating the
         // driver error into the message text would bake its `Display`
         // into an opaque string with no error left inside to find. Kept

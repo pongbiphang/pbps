@@ -57,10 +57,6 @@ struct Reach {
     /// this walk has no rule for, as the catalog describes them.
     stored: Vec<String>,
     statistics: Vec<(String, String)>,
-    /// `(catalog, oid)` of everything a new dependency would close a cycle
-    /// with: the routine, its callers, the views over them, and the tables and
-    /// domains a default of which is computed through them.
-    owners: BTreeSet<(i64, i64)>,
 }
 
 #[derive(Debug, Clone, Copy, PartialEq, Eq, PartialOrd, Ord)]
@@ -119,25 +115,7 @@ fn edges(node: Node) -> (String, i64) {
 
 /// The transitive dependents of the routine at `oid`.
 async fn reach(conn: &mut Conn, oid: i64) -> Result<Reach, DbError> {
-    let classes = conn
-        .query(
-            "SELECT 'pg_catalog.pg_proc'::regclass::int8 AS routine,
-                    'pg_catalog.pg_class'::regclass::int8 AS relation,
-                    'pg_catalog.pg_type'::regclass::int8 AS domain",
-        )
-        .await?;
-    let class = |column: &str| -> Result<i64, DbError> {
-        classes
-            .first()
-            .map(|r| r.try_get::<i64>(column))
-            .transpose()?
-            .flatten()
-            .ok_or_else(|| DbError::Refused("the catalog classes could not be read".to_owned()))
-    };
-    let (routine, relation, domain) = (class("routine")?, class("relation")?, class("domain")?);
-
     let mut out = Reach::default();
-    out.owners.insert((routine, oid));
     let mut seen: BTreeSet<Node> = BTreeSet::from([Node::Routine(oid)]);
     let mut frontier = vec![Node::Routine(oid)];
     while let Some(node) = frontier.pop() {
@@ -148,15 +126,7 @@ async fn reach(conn: &mut Conn, oid: i64) -> Result<Reach, DbError> {
             let next = match text(&row, "what")?.as_str() {
                 "routine" => Some(Node::Routine(dependent)),
                 "view" => Some(Node::Relation(dependent)),
-                "free" => None,
-                "default" => {
-                    out.owners.insert((relation, dependent));
-                    None
-                }
-                "domain_default" => {
-                    out.owners.insert((domain, dependent));
-                    None
-                }
+                "free" | "default" | "domain_default" => None,
                 "statistics" => {
                     out.statistics.push((described, text(&row, "on_table")?));
                     None
@@ -167,14 +137,10 @@ async fn reach(conn: &mut Conn, oid: i64) -> Result<Reach, DbError> {
                     None
                 }
             };
-            if let Some(next) = next {
-                out.owners.insert(match next {
-                    Node::Routine(o) => (routine, o),
-                    Node::Relation(o) => (relation, o),
-                });
-                if seen.insert(next) {
-                    frontier.push(next);
-                }
+            if let Some(next) = next
+                && seen.insert(next)
+            {
+                frontier.push(next);
             }
         }
     }
@@ -183,6 +149,58 @@ async fn reach(conn: &mut Conn, oid: i64) -> Result<Reach, DbError> {
     out.statistics.sort();
     out.statistics.dedup();
     Ok(out)
+}
+
+/// Everything the routine at `oid` is needed to create, itself included, each
+/// as [`uses`] names it. A new use of one of these is a dependency cycle, which
+/// no environment built from nothing could create.
+///
+/// Every reverse edge of `pg_depend`, followed to the end. It is apart from
+/// [`reach`], which stops wherever its own question is answered: a domain's
+/// default, say, is not stored, and what uses the domain still needs the
+/// routine. A trigger and a policy are left out, since each is made after its
+/// table and its routine both stand and so ties neither to the other.
+async fn required_by(conn: &mut Conn, oid: i64) -> Result<BTreeSet<(i64, i64)>, DbError> {
+    let rows = conn
+        .query_with(
+            "WITH RECURSIVE needs(class, oid) AS (
+                 SELECT 'pg_catalog.pg_proc'::regclass::oid, ($1::int8)::oid
+               UNION
+                 SELECT CASE WHEN c.relkind = 'c' OR con.contypid <> 0
+                               THEN 'pg_catalog.pg_type'::regclass::oid
+                             WHEN c.oid IS NOT NULL THEN 'pg_catalog.pg_class'::regclass::oid
+                             ELSE d.classid END,
+                        CASE WHEN c.relkind = 'c' THEN c.reltype
+                             WHEN con.contypid <> 0 THEN con.contypid
+                             ELSE COALESCE(c.oid, d.objid) END
+                   FROM needs n
+                   JOIN pg_catalog.pg_depend d
+                     ON d.refclassid = n.class AND d.refobjid = n.oid
+                   LEFT JOIN pg_catalog.pg_rewrite r
+                     ON d.classid = 'pg_catalog.pg_rewrite'::regclass AND r.oid = d.objid
+                   LEFT JOIN pg_catalog.pg_attrdef ad
+                     ON d.classid = 'pg_catalog.pg_attrdef'::regclass AND ad.oid = d.objid
+                   LEFT JOIN pg_catalog.pg_constraint con
+                     ON d.classid = 'pg_catalog.pg_constraint'::regclass AND con.oid = d.objid
+                   LEFT JOIN pg_catalog.pg_class c
+                     ON c.oid = COALESCE(
+                            r.ev_class, ad.adrelid, NULLIF(con.conrelid, 0),
+                            CASE WHEN d.classid = 'pg_catalog.pg_class'::regclass THEN d.objid END)
+                  WHERE d.classid NOT IN ('pg_catalog.pg_trigger'::regclass,
+                                          'pg_catalog.pg_policy'::regclass)
+             )
+             SELECT class::int8 AS class, oid::int8 AS oid FROM needs",
+            &[Param::I64(oid)],
+        )
+        .await?;
+    rows.iter()
+        .map(|row| {
+            Ok((
+                row.try_get::<i64>("class")?.unwrap_or_default(),
+                row.try_get::<i64>("oid")?.unwrap_or_default(),
+            ))
+        })
+        .collect()
 }
 
 /// The catalog attributes of a routine that the measurements did not cover.
@@ -252,18 +270,15 @@ pub async fn target_facts(
     id: &ModuleId,
     kind: ModuleKind,
 ) -> Result<TargetFacts, DbError> {
-    Ok(inspect(conn, id, kind).await?.facts)
+    Ok(inspect(conn, id, kind).await?.0)
 }
 
-/// [`TargetFacts`], with the two things the same reads learn on the way.
-struct Inspected {
-    facts: TargetFacts,
-    oid: i64,
-    /// [`Reach::owners`].
-    owners: BTreeSet<(i64, i64)>,
-}
-
-async fn inspect(conn: &mut Conn, id: &ModuleId, kind: ModuleKind) -> Result<Inspected, DbError> {
+/// [`TargetFacts`], with the oid the same reads resolve on the way.
+async fn inspect(
+    conn: &mut Conn,
+    id: &ModuleId,
+    kind: ModuleKind,
+) -> Result<(TargetFacts, i64), DbError> {
     require_the_callers_transaction(conn).await?;
     conn.query(CANONICAL_PATH).await?;
     let Some(oid) = module_oid(conn, id, kind).await? else {
@@ -315,11 +330,7 @@ async fn inspect(conn: &mut Conn, id: &ModuleId, kind: ModuleKind) -> Result<Ins
     } else {
         unmeasured_clause(kind, &attributes(conn, oid).await?).map(keeps_the_rebuild)
     };
-    Ok(Inspected {
-        facts,
-        oid,
-        owners: found.owners,
-    })
+    Ok((facts, oid))
 }
 
 /// Where [`recheck`] keeps, for the length of one transaction, what stood
@@ -374,18 +385,18 @@ impl Standing {
     }
 
     /// Asked after the statement: what the routine uses now, and did not
-    /// before, that already depends on it. `owners` is [`Reach::owners`].
-    async fn cycle(
-        &self,
-        conn: &mut Conn,
-        owners: &BTreeSet<(i64, i64)>,
-    ) -> Result<Option<String>, DbError> {
-        let back: Vec<String> = uses(conn, self.oid)
-            .await?
+    /// before, that already depends on it. What depends on it is the same
+    /// before and after: a replace changes only what the routine itself uses.
+    async fn cycle(&self, conn: &mut Conn) -> Result<Option<String>, DbError> {
+        let mut added = uses(conn, self.oid).await?;
+        added.retain(|(class, object, _)| !self.used.contains(&(*class, *object)));
+        if added.is_empty() {
+            return Ok(None);
+        }
+        let needing = required_by(conn, self.oid).await?;
+        let back: Vec<String> = added
             .into_iter()
-            .filter(|(class, object, _)| {
-                !self.used.contains(&(*class, *object)) && owners.contains(&(*class, *object))
-            })
+            .filter(|(class, object, _)| needing.contains(&(*class, *object)))
             .map(|(_, _, described)| pbps_model::escape::Escaped(&described).to_string())
             .collect();
         Ok((!back.is_empty()).then(|| {
@@ -413,7 +424,7 @@ pub async fn recheck(
     restate: &ModuleRestate,
     after: bool,
 ) -> Result<(), DbError> {
-    let Inspected { facts, oid, owners } = inspect(conn, id, kind).await?;
+    let (facts, oid) = inspect(conn, id, kind).await?;
     if let Some(why) = facts.rebuild {
         return Err(DbError::Refused(why));
     }
@@ -456,7 +467,7 @@ pub async fn recheck(
             "the statement did not replace the routine that stood there: {why}"
         )));
     }
-    match standing.cycle(conn, &owners).await? {
+    match standing.cycle(conn).await? {
         Some(why) => Err(DbError::Refused(why)),
         None => Ok(()),
     }
@@ -545,11 +556,14 @@ pub async fn probe(
     };
     let standing = Standing::read(conn, id, oid).await?;
     let old = attributes(conn, oid).await?;
-    let owners = reach(conn, oid).await?.owners;
 
     conn.execute("SAVEPOINT pbps_replace_probe").await?;
     let verdict = async {
-        if let Err(error) = conn.execute(&statement.sql).await {
+        // By native command: a tail hidden in the declaration is refused
+        // here, before it can run on the scratch (DEC-2520.1).
+        if let Err(crate::statement::Failure { error, .. }) =
+            crate::statement::execute(conn, &statement).await
+        {
             return if judged_the_statement(&error) {
                 Ok(Some(format!(
                     "a scratch holding the recorded state refused the replace: {error}"
@@ -574,7 +588,7 @@ pub async fn probe(
         if module.kind == ModuleKind::Procedure && new.cost != old.cost {
             return Ok(Some(keeps_the_rebuild("a changed `COST`")));
         }
-        standing.cycle(conn, &owners).await
+        standing.cycle(conn).await
     }
     .await;
     match verdict {

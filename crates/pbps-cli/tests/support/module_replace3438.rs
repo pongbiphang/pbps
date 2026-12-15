@@ -287,25 +287,53 @@ fn a_cycle_is_refused_at_apply(server: &str, image: &str, engine: &str, staged: 
     let flags: &[&str] = if staged { &["--staged"] } else { &[] };
     let (plan, printed) = project.plan("cycle", flags);
     assert!(printed.contains("restate function"), "{printed}");
+    // A caller, and a routine that needs `app.f` only through the default of a
+    // domain it casts to.
     on_server(
         project.connection(),
         "CREATE FUNCTION app.calls(n integer) RETURNS integer LANGUAGE sql
-             BEGIN ATOMIC SELECT app.f(n); END",
+             BEGIN ATOMIC SELECT app.f(n); END;
+         CREATE DOMAIN app.defaulted AS integer DEFAULT app.f(1);
+         CREATE FUNCTION app.casts() RETURNS integer LANGUAGE sql
+             BEGIN ATOMIC SELECT (1::app.defaulted)::integer; END",
     );
 
     let text = std::fs::read_to_string(&plan).unwrap();
     let written = "AS $function$SELECT x + 601$function$";
     assert_eq!(text.matches(written).count(), 1, "{text}");
-    let forged = plan.with_file_name("forged.json");
-    let body = "BEGIN ATOMIC SELECT app.calls(x) + 601; END";
-    std::fs::write(&forged, text.replace(written, body)).unwrap();
-    let refused = project.apply(&forged, flags);
-    assert_ne!(super::code(&refused), 0, "{}", stdout(&refused));
-    assert!(
-        stderr(&refused).contains("the new body uses what already depends on it"),
-        "{}{}",
-        stdout(&refused),
-        stderr(&refused)
+    // Each body closes a cycle; the last carries a second statement after the
+    // declaration, which the one-command executor refuses before it runs.
+    for (body, expected) in [
+        (
+            "BEGIN ATOMIC SELECT app.calls(x) + 601; END",
+            "the new body uses what already depends on it",
+        ),
+        (
+            "BEGIN ATOMIC SELECT app.casts() + 601; END",
+            "the new body uses what already depends on it",
+        ),
+        (
+            "AS $function$SELECT x + 601$function$; CREATE TABLE app.leak(i integer)",
+            "multiple commands",
+        ),
+    ] {
+        let forged = plan.with_file_name("forged.json");
+        std::fs::write(&forged, text.replace(written, body)).unwrap();
+        let refused = project.apply(&forged, flags);
+        assert_ne!(super::code(&refused), 0, "{body}: {}", stdout(&refused));
+        assert!(
+            stderr(&refused).contains(expected),
+            "{body}: {}{}",
+            stdout(&refused),
+            stderr(&refused)
+        );
+    }
+    assert_eq!(
+        text_of(
+            project.connection(),
+            "SELECT (pg_catalog.to_regclass('app.leak') IS NULL)::text",
+        ),
+        "true"
     );
     assert!(source(&project, "app.f(integer)").contains("x + 600"));
     succeeds(project.apply(&plan, flags));

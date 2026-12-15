@@ -1517,9 +1517,16 @@ pub(super) async fn plan_db_selected(
             cs = finish::record_findings(cs, &step_findings);
         }
         // Read from the plan as it will run: a proof the passes above overrode
-        // is a rebuild, and says so.
-        let module_notes = replacement_notes(cs.changes(), &proven);
-        cs = finish::record_findings(cs, &module_notes);
+        // is a rebuild, and says so. A plan nothing was asked for is left as
+        // it is: recording findings refreshes its ordering proof.
+        let module_notes = if proven.replaceable.is_empty() && proven.notes.is_empty() {
+            Vec::new()
+        } else {
+            replacement_notes(cs.changes(), &proven)
+        };
+        if !module_notes.is_empty() {
+            cs = finish::record_findings(cs, &module_notes);
+        }
         for (_, note) in &module_notes {
             if !json {
                 eprintln!("note: {}", note.message);

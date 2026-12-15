@@ -1424,6 +1424,10 @@ A routine is replaced when all five hold:
 4. nothing stored was computed by the old body (DEC-3438.3);
 5. the new body uses nothing that already depends on the routine.
 
+The statement is one native command, on the scratch and at `apply`: a
+definition can carry a second statement after the declaration, and neither may
+run it.
+
 `apply` holds the target to 2 and 5 again, around the statement itself: a saved
 plan can be edited by hand. A row version is `ctid` with `xmin`. **Measured** on
 16 and 18: every `CREATE OR REPLACE`, an identical one too, writes a new one, and

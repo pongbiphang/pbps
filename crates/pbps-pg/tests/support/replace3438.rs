@@ -194,6 +194,13 @@ const PROBED: &str = "
     CREATE PROCEDURE app.run(x integer) LANGUAGE sql AS 'SELECT x';
     CREATE FUNCTION app.two(x integer) RETURNS integer LANGUAGE sql AS 'SELECT x';
     CREATE FUNCTION app.two(x bigint) RETURNS integer LANGUAGE sql AS 'SELECT 2';
+    CREATE FUNCTION app.based(x integer) RETURNS integer LANGUAGE sql AS 'SELECT x';
+    CREATE DOMAIN app.defaulted AS integer DEFAULT app.based(1);
+    CREATE FUNCTION app.casts() RETURNS integer LANGUAGE sql
+        BEGIN ATOMIC SELECT (1::app.defaulted)::integer; END;
+    CREATE TABLE app.holding(v app.defaulted);
+    CREATE FUNCTION app.reads_holding() RETURNS bigint LANGUAGE sql
+        BEGIN ATOMIC SELECT pg_catalog.count(*) FROM app.holding; END;
 ";
 
 async fn a_probe(variable: &str, tag: &str) {
@@ -248,6 +255,21 @@ async fn a_probe(variable: &str, tag: &str) {
             "function app.f(integer)",
         ),
         (
+            "app.based(integer)",
+            function(
+                "(x integer) RETURNS integer LANGUAGE sql BEGIN ATOMIC SELECT app.casts(); END",
+            ),
+            "function app.casts()",
+        ),
+        (
+            "app.based(integer)",
+            function(
+                "(x integer) RETURNS integer LANGUAGE sql \
+                 BEGIN ATOMIC SELECT app.reads_holding()::integer; END",
+            ),
+            "function app.reads_holding()",
+        ),
+        (
             "app.few()",
             function("() RETURNS SETOF integer LANGUAGE sql ROWS 10 AS 'SELECT 2'"),
             "`ROWS`",
@@ -270,6 +292,28 @@ async fn a_probe(variable: &str, tag: &str) {
         assert!(why.contains(expected), "{signature}: {why}");
         assert_eq!(routines(&mut db.conn).await, start, "{why}");
     }
+    for tail in [
+        "CREATE TABLE app.leak(i integer)",
+        "GRANT EXECUTE ON FUNCTION app.f(integer) TO pg_monitor",
+    ] {
+        let module = function(&format!(
+            "(x integer) RETURNS integer LANGUAGE sql AS 'SELECT x'; {tail}"
+        ));
+        let said = replace::probe(&mut db.conn, &pg, &routine("app.f(integer)"), &module)
+            .await
+            .unwrap();
+        let Probed::Rebuild(why) = said else {
+            panic!("{tail}: replaced");
+        };
+        assert!(why.contains("multiple commands"), "{why}");
+        assert_eq!(routines(&mut db.conn).await, start, "{why}");
+        let leaked = db
+            .conn
+            .query("SELECT pg_catalog.to_regclass('app.leak')::text AS made")
+            .await
+            .unwrap();
+        assert_eq!(leaked[0].try_get::<&str>("made").unwrap(), None);
+    }
     // A dependency the old body already had is not one the replace adds, and
     // an accepted replace stays for the next candidate to be judged beside.
     for (signature, module) in [
@@ -285,6 +329,10 @@ async fn a_probe(variable: &str, tag: &str) {
         ),
         (
             "app.two(integer)",
+            function("(x integer) RETURNS integer LANGUAGE sql AS 'SELECT x + 1'"),
+        ),
+        (
+            "app.based(integer)",
             function("(x integer) RETURNS integer LANGUAGE sql AS 'SELECT x + 1'"),
         ),
     ] {
