@@ -201,14 +201,16 @@ pub(in crate::engine) async fn module_dependents(
 
 /// Predicts existing table, column and key `DROP` dependencies in the caller's
 /// transaction (issue 254); apply asks it again (`ApplySession::drop_blockers`).
+///
+/// Over the plan's name history, which the caller built and which this takes: a
+/// caller that also asks [`check_renamed_modules`] asks it first, with a borrow,
+/// and builds the index once.
 pub(crate) async fn check_drop_blockers(
     conn: &mut Conn,
-    changes: &ChangeSet,
-    ids: &pbps_model::IdsFile,
+    names: pbps_model::plan_names::PlanNames<'_>,
     stored: &pbps_model::Schema,
     stored_ids: &pbps_model::IdsFile,
 ) -> anyhow::Result<ConnectedCheck> {
-    let names = pbps_model::plan_names::PlanNames::of(&changes.changes, ids)?;
     let sources = pbps_model::physical_sources::PhysicalSources::of(names, stored, stored_ids)?;
     let reports = pbps_pg::impact::drop_blockers(conn, &sources).await?;
     refuse_drop_reports("PostgreSQL", &reports)?;
@@ -256,10 +258,14 @@ pub(crate) async fn check_left_out_parts(
 /// is one the plan itself changes or drops: the refusal keeps no other, and a
 /// target absent from the catalog is refused earlier by the drift check (plan)
 /// and the baseline check (apply), which run before this one.
+///
+/// `names` is the plan's name history, built once by the caller for this check
+/// and the drop-blocker check beside it; this one only borrows it, and returns
+/// before it reads it when it has nothing to ask.
 pub(crate) async fn check_renamed_modules(
     conn: &mut Conn,
+    names: &pbps_model::plan_names::PlanNames<'_>,
     changes: &ChangeSet,
-    written_ids: &pbps_model::IdsFile,
     recorded: pbps_diff::Side<'_>,
     label: &str,
 ) -> anyhow::Result<()> {
@@ -267,18 +273,19 @@ pub(crate) async fn check_renamed_modules(
     // module the plan does not itself change or drop there is nothing the
     // refusal could keep, so the catalog is not asked. The one place for both
     // callers: `plan --db` and `apply`'s preflight.
-    if !crate::deploy::renames_anything(changes)
-        || !crate::deploy::a_module_could_be_left_behind(changes, recorded.schema)
-    {
+    if !crate::deploy::renames_anything(changes) {
         return Ok(());
     }
-    let names = pbps_model::plan_names::PlanNames::of(&changes.changes, written_ids)?;
-    let targets = pbps_pg::impact::rename_targets(&names);
-    let moved = pbps_pg::rename_followers::moved_tables(&names);
+    let touched = changes.touched_modules();
+    if !crate::deploy::a_module_could_be_left_behind(&touched, recorded.schema) {
+        return Ok(());
+    }
+    let targets = pbps_pg::impact::rename_targets(names);
+    let moved = pbps_pg::rename_followers::moved_tables(names);
     let gone =
-        pbps_pg::rename_followers::tables_gone_by_the_rename(&names, &targets, recorded.schema);
+        pbps_pg::rename_followers::tables_gone_by_the_rename(names, &targets, recorded.schema);
     let edges = pbps_pg::rename_followers::edges(conn, &targets, &moved, &gone).await?;
-    crate::deploy::refuse_unfollowed_modules(&targets, &edges, changes, recorded.schema, label)
+    crate::deploy::refuse_unfollowed_modules(&targets, &edges, &touched, recorded.schema, label)
 }
 
 /// The checks of apply's module-dependent refusal over a bare change set:
@@ -566,24 +573,12 @@ impl PlanSession for pbps_pg::Postgres {
         // which tables a rename reaches depends on what the plan did to them
         // before the rename: the order the plan runs in, which `apply` asks
         // the same question of.
-        check_renamed_modules(
-            conn,
-            changes,
-            frame.written.ids,
-            frame.recorded,
-            frame.label,
-        )
-        .await?;
+        let names = pbps_model::plan_names::PlanNames::of(&changes.changes, frame.written.ids)?;
+        check_renamed_modules(conn, &names, changes, frame.recorded, frame.label).await?;
         let rebuilds =
             features::module_replacement::check_module_rebuilds(self, conn, changes, false).await?;
-        let drop_blockers = check_drop_blockers(
-            conn,
-            changes,
-            frame.written.ids,
-            frame.recorded.schema,
-            frame.recorded.ids,
-        )
-        .await?;
+        let drop_blockers =
+            check_drop_blockers(conn, names, frame.recorded.schema, frame.recorded.ids).await?;
         let logical_slots =
             features::logical_replication::logical_slots(self, conn, changes).await?;
         let numbered_column_fills = features::logical_replication::numbered_column_fills(
@@ -849,7 +844,10 @@ mod tests {
             schema: recorded,
             ids: &ids,
         };
-        now(check_renamed_modules(&mut conn, &changes, &ids, side, "db"))
+        let names = pbps_model::plan_names::PlanNames::of(&changes.changes, &ids)?;
+        now(check_renamed_modules(
+            &mut conn, &names, &changes, side, "db",
+        ))
     }
 
     fn recorded_view(name: &str) -> Schema {

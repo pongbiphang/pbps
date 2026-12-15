@@ -70,9 +70,12 @@ macro_rules! names_relation {
 /// that pins its delimiter on the text a real server prints.
 pub const NAMES_RELATION: &str = names_relation!("$1::text", "$2::oid");
 
-/// Every target asked at once. `$1` is a JSON array of `{ord, rel, col, moves}`,
-/// so that no name is spliced into the statement and the number of targets does
-/// not change its shape. A target the catalog does not know still produces a
+/// Every target asked at once. `$1` is one JSON document: `asked`, an array of
+/// `{ord, rel, col, moves, list}`, and `lists`, the distinct lists of partitions
+/// that have left a target's table, each once, which a target names by its
+/// position (`list`, or null). So no name is spliced into the statement, the
+/// number of targets does not change its shape, and a list shared by many
+/// renames of one parent is resolved once and not once per rename. A target the catalog does not know still produces a
 /// row, flagged `unresolved`: absent is not empty.
 ///
 /// The `key` rows are what `pg_depend` is joined on, so that the join is one
@@ -100,21 +103,25 @@ pub const NAMES_RELATION: &str = names_relation!("$1::text", "$2::oid");
 /// matrix tests on both servers are what notice (DEC-3325.12).
 const EDGES: &str = concat!(
     "\
-WITH RECURSIVE asked AS (
-  SELECT q.ord, q.col, q.moves, pg_catalog.to_regclass(q.rel)::oid AS rel,
-         ARRAY(SELECT g.o FROM (SELECT pg_catalog.to_regclass(x)::oid AS o
-                                  FROM pg_catalog.jsonb_array_elements_text(q.gone) AS x) AS g
-                WHERE g.o IS NOT NULL) AS gone
-    FROM pg_catalog.jsonb_to_recordset(($1::text)::jsonb)
-           AS q(ord int4, rel text, col text, moves bool, gone jsonb)
-), tree(ord, col, moves, rel, gone) AS (
-  SELECT ord, col, moves, rel, gone FROM asked
+WITH RECURSIVE doc AS (
+  SELECT ($1::text)::jsonb AS j
+), gone AS (
+  SELECT l.n - 1 AS list, pg_catalog.to_regclass(x)::oid AS rel
+    FROM doc, pg_catalog.jsonb_array_elements(doc.j -> 'lists') WITH ORDINALITY AS l(names, n),
+         pg_catalog.jsonb_array_elements_text(l.names) AS x
+), asked AS (
+  SELECT q.ord, q.col, q.moves, pg_catalog.to_regclass(q.rel)::oid AS rel, q.list
+    FROM doc,
+         pg_catalog.jsonb_to_recordset(doc.j -> 'asked')
+           AS q(ord int4, rel text, col text, moves bool, list int4)
+), tree(ord, col, moves, rel, list) AS (
+  SELECT ord, col, moves, rel, list FROM asked
   UNION ALL
-  SELECT t.ord, t.col, t.moves, i.inhrelid, t.gone
+  SELECT t.ord, t.col, t.moves, i.inhrelid, t.list
     FROM tree t
     JOIN pg_catalog.pg_inherits i ON i.inhparent = t.rel
    WHERE t.col IS NOT NULL
-     AND NOT (i.inhrelid = ANY (t.gone))
+     AND NOT EXISTS (SELECT 1 FROM gone g WHERE g.list = t.list AND g.rel = i.inhrelid)
 ), target AS (
   SELECT t.ord, t.rel, t.moves,
          CASE WHEN t.col IS NULL THEN 0 ELSE a.attnum::int4 END AS attnum
@@ -247,6 +254,41 @@ pub fn moved_tables(names: &PlanNames<'_>) -> BTreeSet<TableName> {
         .collect()
 }
 
+/// The partitions each target's walk skips: every distinct list once, and for
+/// each target the position of its list, if any ([`tables_gone_by_the_rename`]).
+///
+/// Lists are made per *snapshot* of a parent (a detach, a drop or an attach
+/// between two renames makes another), not per target: P partitions and C renamed
+/// columns of one parent hold P names, not P x C.
+#[derive(Debug, Default, Clone, PartialEq, Eq)]
+pub struct Gone {
+    /// The lists, by start name; none is empty.
+    pub lists: Vec<Vec<TableName>>,
+    /// For each target, its list in `lists`.
+    pub of: Vec<Option<usize>>,
+}
+
+impl Gone {
+    /// The tables the walk of target `at` skips.
+    #[must_use]
+    pub fn list(&self, at: usize) -> &[TableName] {
+        self.of
+            .get(at)
+            .copied()
+            .flatten()
+            .and_then(|list| self.lists.get(list))
+            .map_or(&[], Vec::as_slice)
+    }
+}
+
+/// What has left one parent so far, by identity, at its start name, and the
+/// place its current snapshot has in [`Gone::lists`] once a rename asked for it.
+#[derive(Default)]
+struct Left<'a> {
+    tables: BTreeMap<&'a Uid, &'a TableName>,
+    listed: Option<usize>,
+}
+
 /// For each target, the tables below its relation in the catalog that the plan
 /// has already taken out of it when the rename runs, by the name each has at the
 /// start (empty for every other target).
@@ -271,8 +313,11 @@ pub fn tables_gone_by_the_rename(
     names: &PlanNames<'_>,
     targets: &[RenameTarget],
     baseline: &Schema,
-) -> Vec<Vec<TableName>> {
-    let mut out = vec![Vec::new(); targets.len()];
+) -> Gone {
+    let mut out = Gone {
+        lists: Vec::new(),
+        of: vec![None; targets.len()],
+    };
     // The column targets, found once: a plan of many renames looks each rename
     // up here, not in the whole list. Nothing of the baseline is read until a
     // step of the plan asks for one table of it, so the cost is the plan's and
@@ -288,9 +333,8 @@ pub fn tables_gone_by_the_rename(
         return out;
     }
     let asked_parents: BTreeSet<&TableName> = asked.keys().map(|c| &c.table).collect();
-    // What has left each asked parent so far, by identity, at its start name;
     // `home` finds the parent of one that comes back.
-    let mut left: BTreeMap<&TableName, BTreeMap<&Uid, &TableName>> = BTreeMap::new();
+    let mut left: BTreeMap<&TableName, Left<'_>> = BTreeMap::new();
     let mut home: BTreeMap<&Uid, &TableName> = BTreeMap::new();
     for planned in names.changes() {
         if let Change::Partition(PartitionChange::DetachPartition { uid, .. })
@@ -303,14 +347,19 @@ pub fn tables_gone_by_the_rename(
                 .map(|of| &of.parent)
                 .filter(|parent| asked_parents.contains(parent));
             if let (Some(start), Some(parent)) = (start, parent) {
-                left.entry(parent).or_default().insert(uid, start);
+                let now = left.entry(parent).or_default();
+                if now.tables.insert(uid, start).is_none() {
+                    now.listed = None;
+                }
                 home.insert(uid, parent);
             }
         } else if let Change::Partition(PartitionChange::AttachPartition { uid, .. }) =
             &planned.change
         {
-            if let Some(tables) = home.remove(uid).and_then(|parent| left.get_mut(parent)) {
-                tables.remove(uid);
+            if let Some(now) = home.remove(uid).and_then(|parent| left.get_mut(parent))
+                && now.tables.remove(uid).is_some()
+            {
+                now.listed = None;
             }
         } else if let Change::Column(ColumnChange::RenameColumn { uid, .. }) = &planned.change {
             let target = names
@@ -320,9 +369,16 @@ pub fn tables_gone_by_the_rename(
             let Some((target, at)) = target.and_then(|t| asked.remove_entry(&t)) else {
                 continue;
             };
-            if let Some(tables) = left.get(&target.table) {
-                out[at] = tables.values().map(|&name| name.clone()).collect();
-            }
+            let Some(now) = left.get_mut(&target.table).filter(|n| !n.tables.is_empty()) else {
+                continue;
+            };
+            // One list per snapshot, made when a rename first asks for it.
+            let list = *now.listed.get_or_insert_with(|| {
+                out.lists
+                    .push(now.tables.values().map(|&name| name.clone()).collect());
+                out.lists.len() - 1
+            });
+            out.of[at] = Some(list);
         }
     }
     out
@@ -330,7 +386,7 @@ pub fn tables_gone_by_the_rename(
 
 /// The edges the renames of `targets` travel along, in one statement.
 /// `moved` is [`moved_tables`] of the same plan; `gone` is
-/// [`tables_gone_by_the_rename`] (empty, or one list per target).
+/// [`tables_gone_by_the_rename`] (`Gone::default()` for none).
 ///
 /// Read-only; the caller's transaction decides what snapshot it reads. A
 /// target that is not in the catalog, or a column that is not in its table, is
@@ -339,33 +395,12 @@ pub async fn edges(
     conn: &mut Conn,
     targets: &[RenameTarget],
     moved: &BTreeSet<TableName>,
-    gone: &[Vec<TableName>],
+    gone: &Gone,
 ) -> Result<Vec<Edge>, ImpactError> {
     if targets.is_empty() {
         return Ok(Vec::new());
     }
-    let mut asked = Vec::with_capacity(targets.len());
-    for (ord, target) in targets.iter().enumerate() {
-        if matches!(target, RenameTarget::Module(_)) {
-            return Err(ImpactError::Name(DialectError::Invalid {
-                dialect: crate::types::DIALECT,
-                message: format!("{target} is not a rename target on this engine"),
-            }));
-        }
-        let gone = gone
-            .get(ord)
-            .map(|tables| tables.iter().map(qualified).collect::<Result<Vec<_>, _>>())
-            .transpose()?
-            .unwrap_or_default();
-        asked.push(serde_json::json!({
-            "ord": ord,
-            "gone": gone,
-            "rel": qualified(target.table())?,
-            "col": target.column(),
-            "moves": matches!(target, RenameTarget::Table(table) if moved.contains(table)),
-        }));
-    }
-    let asked = serde_json::Value::Array(asked).to_string();
+    let asked = asked_document(targets, moved, gone)?;
     let mut out = Vec::new();
     for row in conn.query_with(EDGES, &[asked.as_str().into()]).await? {
         let ord = row
@@ -398,6 +433,37 @@ pub async fn edges(
         });
     }
     Ok(out)
+}
+
+/// The one JSON text parameter of [`EDGES`]: the targets, and the distinct lists
+/// of [`Gone`] once each.
+fn asked_document(
+    targets: &[RenameTarget],
+    moved: &BTreeSet<TableName>,
+    gone: &Gone,
+) -> Result<String, ImpactError> {
+    let mut asked = Vec::with_capacity(targets.len());
+    for (ord, target) in targets.iter().enumerate() {
+        if matches!(target, RenameTarget::Module(_)) {
+            return Err(ImpactError::Name(DialectError::Invalid {
+                dialect: crate::types::DIALECT,
+                message: format!("{target} is not a rename target on this engine"),
+            }));
+        }
+        asked.push(serde_json::json!({
+            "ord": ord,
+            "list": gone.of.get(ord).copied().flatten(),
+            "rel": qualified(target.table())?,
+            "col": target.column(),
+            "moves": matches!(target, RenameTarget::Table(table) if moved.contains(table)),
+        }));
+    }
+    let lists = gone
+        .lists
+        .iter()
+        .map(|tables| tables.iter().map(qualified).collect::<Result<Vec<_>, _>>())
+        .collect::<Result<Vec<_>, _>>()?;
+    Ok(serde_json::json!({ "asked": asked, "lists": lists }).to_string())
 }
 
 #[cfg(test)]
@@ -534,11 +600,12 @@ mod tests {
         let names = PlanNames::of(&changes, &after).unwrap();
         let targets = crate::impact::rename_targets(&names);
         // The answer for the column targets only: a table rename is a target too.
-        tables_gone_by_the_rename(&names, &targets, &before)
-            .into_iter()
-            .zip(&targets)
+        let gone = tables_gone_by_the_rename(&names, &targets, &before);
+        targets
+            .iter()
+            .enumerate()
             .filter(|(_, target)| matches!(target, RenameTarget::Column(_)))
-            .map(|(list, _)| list)
+            .map(|(at, _)| gone.list(at).to_vec())
             .collect()
     }
 
@@ -686,6 +753,130 @@ mod tests {
                 },
             ),
             vec![Vec::<TableName>::new()]
+        );
+    }
+
+    fn rename_column(id: &str, on: &str, from: &str, to: &str) -> Change {
+        Change::Column(ColumnChange::RenameColumn {
+            uid: uid(id),
+            table: table(on),
+            from: from.into(),
+            to: to.into(),
+            table_was: None,
+        })
+    }
+
+    /// `app.p` (partitions `a`, `b`) and `app.q` (partition `c`), each with the
+    /// columns `k` and `n`, and the final ids that rename `p.n`, `p.k` and `q.n`
+    /// to `m`, `j` and `r`.
+    fn two_parents() -> (Schema, IdsFile) {
+        let (mut before, _, mut after) = baseline();
+        let mut q = plain();
+        q.partition_by = before.tables[&table("p")].partition_by.clone();
+        before.tables.insert(table("q"), q);
+        before.tables.insert(table("c"), child("q"));
+        for (id, name) in [("t_dddddd", "q"), ("t_eeeeee", "c")] {
+            after.tables.insert(uid(id), table(name));
+        }
+        after
+            .columns
+            .insert(uid("c_dddddd"), table("q").column("k"));
+        after
+            .columns
+            .insert(uid("c_eeeeee"), table("q").column("r"));
+        after
+            .columns
+            .insert(uid("c_aaaaaa"), table("p").column("j"));
+        (before, after)
+    }
+
+    /// The lists and the JSON parameter for `changes` over [`two_parents`].
+    fn listed(changes: Vec<Change>) -> (Gone, serde_json::Value) {
+        let (before, after) = two_parents();
+        let changes: Vec<_> = changes.into_iter().map(PlannedChange::new).collect();
+        let names = PlanNames::of(&changes, &after).unwrap();
+        let targets = crate::impact::rename_targets(&names);
+        let gone = tables_gone_by_the_rename(&names, &targets, &before);
+        let text = asked_document(&targets, &BTreeSet::new(), &gone).unwrap();
+        (gone, serde_json::from_str(&text).unwrap())
+    }
+
+    #[test]
+    fn several_renames_of_one_parent_after_the_same_detaches_share_one_list() {
+        let (gone, document) = listed(vec![
+            detach("a", "t_bbbbbb"),
+            rename_column("c_bbbbbb", "p", "n", "m"),
+            rename_column("c_aaaaaa", "p", "k", "j"),
+        ]);
+        assert_eq!(gone.lists, vec![vec![table("a")]]);
+        assert_eq!(gone.of, vec![Some(0), Some(0)]);
+        // The parameter holds the partition once, however many renames skip it.
+        assert_eq!(document["lists"].as_array().unwrap().len(), 1);
+        let name = serde_json::to_string(&qualified(&table("a")).unwrap()).unwrap();
+        assert_eq!(document.to_string().matches(&name).count(), 1, "{document}");
+        let asked = document["asked"].as_array().unwrap();
+        assert!(asked.iter().all(|t| t["list"] == 0), "{document}");
+    }
+
+    #[test]
+    fn a_detach_between_two_renames_and_a_second_parent_make_their_own_lists() {
+        // Negative: the second rename follows another detach, so its list is
+        // another snapshot and holds both partitions.
+        let (gone, document) = listed(vec![
+            detach("a", "t_bbbbbb"),
+            rename_column("c_bbbbbb", "p", "n", "m"),
+            detach("b", "t_cccccc"),
+            rename_column("c_aaaaaa", "p", "k", "j"),
+        ]);
+        assert_eq!(
+            gone.lists,
+            vec![vec![table("a")], vec![table("a"), table("b")]]
+        );
+        assert_eq!(gone.of, vec![Some(0), Some(1)]);
+        assert_eq!(document["lists"].as_array().unwrap().len(), 2);
+        // Negative: another parent has a list of its own, and a rename of a
+        // parent nothing left has none.
+        let (gone, document) = listed(vec![
+            detach("a", "t_bbbbbb"),
+            Change::Partition(PartitionChange::DetachPartition {
+                uid: uid("t_eeeeee"),
+                table: table("c"),
+                parent: table("q"),
+                names: vec![],
+                shape: Box::new(plain()),
+            }),
+            rename_column("c_bbbbbb", "p", "n", "m"),
+            rename_column("c_eeeeee", "q", "n", "r"),
+            rename_column("c_aaaaaa", "p", "k", "j"),
+        ]);
+        assert_eq!(gone.lists, vec![vec![table("a")], vec![table("c")]]);
+        assert_eq!(gone.of, vec![Some(0), Some(1), Some(0)]);
+        assert_eq!(document["lists"].as_array().unwrap().len(), 2);
+        // Negative: an attach between two renames is a snapshot too: the second
+        // rename must not reuse the list that still holds the partition that came
+        // back.
+        let (gone, _) = listed(vec![
+            detach("a", "t_bbbbbb"),
+            detach("b", "t_cccccc"),
+            rename_column("c_bbbbbb", "p", "n", "m"),
+            attach("a", "t_bbbbbb"),
+            rename_column("c_aaaaaa", "p", "k", "j"),
+        ]);
+        assert_eq!(
+            gone.lists,
+            vec![vec![table("a"), table("b")], vec![table("b")]]
+        );
+        assert_eq!(gone.of, vec![Some(0), Some(1)]);
+        let (gone, _) = listed(vec![
+            rename_column("c_bbbbbb", "p", "n", "m"),
+            detach("a", "t_bbbbbb"),
+        ]);
+        assert_eq!(
+            gone,
+            Gone {
+                lists: vec![],
+                of: vec![None]
+            }
         );
     }
 }

@@ -22,31 +22,39 @@ impl ApplySession for pbps_pg::Postgres {
         stored_ids: &IdsFile,
         label: &str,
     ) -> anyhow::Result<()> {
-        plan_session::postgres::check_drop_blockers(
+        let names = pbps_model::plan_names::PlanNames::of(&plan.changes.changes, &plan.ids)?;
+        drop_checks(conn, names, plan, stored, stored_ids, label).await
+    }
+    /// The two questions of a fresh run over one name history: the rename check
+    /// borrows it, then the drop check takes it, so the index of every table and
+    /// column of the plan is built once and not once for each. The rename check
+    /// comes first, as at plan time. A module a rename rewrites and the plan does
+    /// not restate would only be found by the comparison after the statements ran
+    /// (#3325).
+    async fn fresh_run_questions(
+        &self,
+        conn: &mut Conn,
+        plan: &pbps_model::SavedPlan,
+        stored: &Schema,
+        stored_ids: &IdsFile,
+        label: &str,
+    ) -> anyhow::Result<()> {
+        let names = pbps_model::plan_names::PlanNames::of(&plan.changes.changes, &plan.ids)?;
+        plan_session::postgres::check_renamed_modules(
             conn,
+            &names,
             &plan.changes,
-            &plan.ids,
-            stored,
-            stored_ids,
-        )
-        .await?;
-        // A part the managed read leaves out can appear after the plan was
-        // made, and nothing above sees it (DEC-3286.1).
-        plan_session::postgres::check_left_out_parts(
-            conn,
-            &plan.changes,
-            &plan.ids,
             pbps_diff::Side {
                 schema: stored,
                 ids: stored_ids,
             },
             label,
         )
-        .await
+        .await?;
+        drop_checks(conn, names, plan, stored, stored_ids, label).await
     }
-    /// Fresh runs only: a resume reads a catalog the plan's first statements
-    /// have already moved, where the renames are done and their targets are
-    /// under their new names.
+    /// Fresh runs ask it through [`Self::fresh_run_questions`], which shares the
+    /// name history with the drop check; asked alone it builds its own.
     async fn refuse_unfollowed_renames(
         &self,
         conn: &mut Conn,
@@ -55,12 +63,11 @@ impl ApplySession for pbps_pg::Postgres {
         stored_ids: &IdsFile,
         label: &str,
     ) -> anyhow::Result<()> {
-        // A module a rename rewrites and the plan does not restate would
-        // only be found by the comparison after the statements ran (#3325).
+        let names = pbps_model::plan_names::PlanNames::of(&plan.changes.changes, &plan.ids)?;
         plan_session::postgres::check_renamed_modules(
             conn,
+            &names,
             &plan.changes,
-            &plan.ids,
             pbps_diff::Side {
                 schema: stored,
                 ids: stored_ids,
@@ -149,4 +156,29 @@ impl ApplySession for pbps_pg::Postgres {
             stored_ids,
         )
     }
+}
+
+/// What `drop_blockers` asks, over a name history the caller built.
+async fn drop_checks(
+    conn: &mut Conn,
+    names: pbps_model::plan_names::PlanNames<'_>,
+    plan: &pbps_model::SavedPlan,
+    stored: &Schema,
+    stored_ids: &IdsFile,
+    label: &str,
+) -> anyhow::Result<()> {
+    plan_session::postgres::check_drop_blockers(conn, names, stored, stored_ids).await?;
+    // A part the managed read leaves out can appear after the plan was
+    // made, and nothing above sees it (DEC-3286.1).
+    plan_session::postgres::check_left_out_parts(
+        conn,
+        &plan.changes,
+        &plan.ids,
+        pbps_diff::Side {
+            schema: stored,
+            ids: stored_ids,
+        },
+        label,
+    )
+    .await
 }

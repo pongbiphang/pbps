@@ -1122,6 +1122,67 @@ pub(crate) fn a_view_over_a_partition_detached_before_the_rename_is_not_refused(
     );
 }
 
+/// Two columns of one parent renamed after the same detach: the list of what
+/// left is made once and both renames skip it, so a view over the detached
+/// partition is refused for neither and the views over the partition that stays
+/// are refused for both.
+pub(crate) fn two_renames_of_one_parent_after_a_detach_both_skip_the_detached_partition(pg: Pg) {
+    let (own, d) = adopted(
+        pg,
+        "followers_two_renames",
+        "\
+CREATE TABLE app.p (k int NOT NULL, d int, n int, PRIMARY KEY (k)) PARTITION BY RANGE (k);
+CREATE TABLE app.a PARTITION OF app.p FOR VALUES FROM (0) TO (10);
+CREATE TABLE app.b PARTITION OF app.p FOR VALUES FROM (10) TO (20);
+CREATE VIEW app.v_a_d AS SELECT d FROM app.a;
+CREATE VIEW app.v_a_n AS SELECT n FROM app.a;
+CREATE VIEW app.v_b_d AS SELECT d FROM app.b;
+CREATE VIEW app.v_b_n AS SELECT n FROM app.b;
+",
+    );
+    let connection = own.connection();
+    let parent = d.dir.join("schema/app.p.yml");
+    let text = std::fs::read_to_string(&parent).unwrap();
+    let kept: Vec<_> = text.lines().filter(|l| !l.starts_with("  a:")).collect();
+    std::fs::write(&parent, kept.join("\n") + "\n").unwrap();
+    std::fs::write(
+        d.dir.join("schema/app.a.yml"),
+        "table: app.a\ncolumns:\n  k: {type: integer, nullable: false}\n  d: {type: integer}\n  \
+         n: {type: integer}\nprimary_key:\n  name: a_pkey\n  columns: [k]\n",
+    )
+    .unwrap();
+    succeeds(d.run(&["rename", "app.p.d", "e"]));
+    succeeds(d.run(&["rename", "app.p.n", "f"]));
+    let refused = plan_to(&d, connection).0;
+    assert_eq!(
+        left_behind(&refused),
+        set(&["view app.v_b_d", "view app.v_b_n"]),
+        "{}",
+        stderr(&refused)
+    );
+    forget(&d, "view app.v_b_d");
+    forget(&d, "view app.v_b_n");
+    let (planned, plan) = plan_to(&d, connection);
+    assert_eq!(code(&planned), 0, "{}", stderr(&planned));
+    succeeds(approved_apply(
+        &d,
+        connection,
+        &plan,
+        &["--allow", "rename", "--allow", "destructive"],
+    ));
+    for view in ["v_a_d", "v_a_n"] {
+        assert_eq!(
+            scalar(
+                connection,
+                &format!(
+                    "SELECT (pg_get_viewdef('app.{view}'::regclass) LIKE '%FROM app.a%')::int::bigint"
+                )
+            ),
+            1
+        );
+    }
+}
+
 /// The membership is the one at the rename and not at the end of the plan: a
 /// partition declared with the new column name is renamed with its parent, the
 /// plan renames first and detaches after, and both views are refused.
@@ -1257,7 +1318,7 @@ CREATE TRIGGER trg_all BEFORE INSERT ON app.t FOR EACH ROW EXECUTE FUNCTION app.
             &mut conn,
             &[column.clone(), table.clone()],
             &none,
-            &[],
+            &Default::default(),
         )
         .await
         .unwrap();
@@ -1296,7 +1357,7 @@ CREATE TRIGGER trg_all BEFORE INSERT ON app.t FOR EACH ROW EXECUTE FUNCTION app.
         );
         // Nothing asked, nothing read.
         assert!(
-            pbps_pg::rename_followers::edges(&mut conn, &[], &none, &[])
+            pbps_pg::rename_followers::edges(&mut conn, &[], &none, &Default::default())
                 .await
                 .unwrap()
                 .is_empty()
@@ -1306,15 +1367,109 @@ CREATE TRIGGER trg_all BEFORE INSERT ON app.t FOR EACH ROW EXECUTE FUNCTION app.
             RenameTarget::Table("app.nope".parse().unwrap()),
             RenameTarget::Column("app.t.nope".parse().unwrap()),
         ] {
-            let error =
-                pbps_pg::rename_followers::edges(&mut conn, &[column.clone(), missing], &none, &[])
-                    .await
-                    .unwrap_err();
+            let error = pbps_pg::rename_followers::edges(
+                &mut conn,
+                &[column.clone(), missing],
+                &none,
+                &Default::default(),
+            )
+            .await
+            .unwrap_err();
             assert!(
                 error.to_string().contains("not in this database"),
                 "{error}"
             );
         }
+    });
+}
+
+/// The modules each target's edges reach, by target, for `gone`.
+async fn modules_by_target(
+    conn: &mut pbps_db::Conn,
+    targets: &[pbps_db::impact::RenameTarget],
+    gone: pbps_pg::rename_followers::Gone,
+) -> Vec<BTreeSet<String>> {
+    let edges = pbps_pg::rename_followers::edges(conn, targets, &BTreeSet::new(), &gone)
+        .await
+        .unwrap();
+    (0..targets.len())
+        .map(|at| {
+            edges
+                .iter()
+                .filter(|e| e.target == at)
+                .filter_map(|e| e.module())
+                .map(|(_, id)| id.shown().to_string())
+                .collect()
+        })
+        .collect()
+}
+
+/// The statement's own reading of the lists of [`pbps_pg::rename_followers::Gone`]:
+/// a target skips exactly the partitions of the list it names, two targets that
+/// name one list skip the same, and a target that names none skips none.
+pub(crate) fn a_target_walks_past_the_partitions_of_its_own_list(pg: Pg) {
+    use pbps_db::impact::RenameTarget;
+    use pbps_pg::rename_followers::Gone;
+    let own = OwnDatabase::new(&pg.url(), &format!("followers_lists{}", pg.major()));
+    on_server(
+        own.connection(),
+        "CREATE SCHEMA app;
+CREATE TABLE app.p (k int NOT NULL, d int, n int, PRIMARY KEY (k)) PARTITION BY RANGE (k);
+CREATE TABLE app.a PARTITION OF app.p FOR VALUES FROM (0) TO (10);
+CREATE TABLE app.b PARTITION OF app.p FOR VALUES FROM (10) TO (20);
+CREATE VIEW app.v_a AS SELECT d, n FROM app.a;
+CREATE VIEW app.v_b AS SELECT d, n FROM app.b;
+",
+    );
+    let rt = tokio::runtime::Builder::new_current_thread()
+        .enable_all()
+        .build()
+        .unwrap();
+    rt.block_on(async {
+        let mut conn = pbps_db::Conn::connect(pbps_db::Driver::Postgres, own.connection())
+            .await
+            .unwrap();
+        let targets = [
+            RenameTarget::Column("app.p.d".parse().unwrap()),
+            RenameTarget::Column("app.p.n".parse().unwrap()),
+        ];
+        let table = |name: &str| -> pbps_model::TableName { name.parse().unwrap() };
+        let both = |names: &[&str]| -> BTreeSet<String> {
+            names.iter().map(|n| (*n).to_owned()).collect()
+        };
+        // Two lists: each target skips its own partition and reaches the other.
+        let two = Gone {
+            lists: vec![vec![table("app.a")], vec![table("app.b")]],
+            of: vec![Some(0), Some(1)],
+        };
+        assert_eq!(
+            modules_by_target(&mut conn, &targets, two).await,
+            vec![both(&["app.v_b"]), both(&["app.v_a"])]
+        );
+        // One list named twice is resolved for both.
+        let shared = Gone {
+            lists: vec![vec![table("app.a")]],
+            of: vec![Some(0), Some(0)],
+        };
+        assert_eq!(
+            modules_by_target(&mut conn, &targets, shared).await,
+            vec![both(&["app.v_b"]), both(&["app.v_b"])]
+        );
+        // A name that is not in the database skips nothing, and no list skips
+        // nothing.
+        let unknown = Gone {
+            lists: vec![vec![table("app.gone")]],
+            of: vec![Some(0), None],
+        };
+        let both_views = both(&["app.v_a", "app.v_b"]);
+        assert_eq!(
+            modules_by_target(&mut conn, &targets, unknown).await,
+            vec![both_views.clone(), both_views.clone()]
+        );
+        assert_eq!(
+            modules_by_target(&mut conn, &targets, Gone::default()).await,
+            vec![both_views.clone(), both_views]
+        );
     });
 }
 

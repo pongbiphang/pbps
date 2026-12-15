@@ -2513,7 +2513,13 @@ carried.
   its identity, listed by its start name) that the plan detaches or drops has left; an
   `AttachPartition` of that identity takes it out of the list again; the target's first
   `RenameColumn` takes the list as it stands. One detached after the rename was renamed
-  along with it and is still walked. It is one statement and one round trip as before. The
+  along with it and is still walked. **Each distinct list travels once** (#3550 round 14):
+  a list belongs to a *snapshot* of its parent, which a detach, a drop or an attach changes,
+  not to a target, so C renamed columns of one parent after the same detaches share one list
+  of P names and not C copies (`Gone { lists, of }`). The JSON parameter is one document,
+  `{asked: [..., list], lists: [[names]]}`, and the statement resolves each list's names
+  once (`gone` CTE) and the walk skips a partition by `(list, relation)`. It is one
+  statement and one round trip as before. The
   question is therefore asked of the plan in its final order (`check_final_order` at plan
   time, the saved plan's order in `apply`): asked with the names, where the changes are
   still in the differ's order, the rename came before the detach it follows and the
@@ -2526,7 +2532,11 @@ carried.
   partition between parents in one plan is refused as "pbps can create one but not change
   it yet"). No under-refusal against the projection was found.
 - **A plan with no rename asks nothing.** The check returns before anything is allocated or
-  read when no change renames a table or a column.
+  read when no change renames a table or a column. The plan's name history
+  (`PlanNames::of`) is built once by the caller, which asks the rename check first with a
+  borrow and then hands the history to the drop-blocker check: `check_final_order` at plan
+  time and a fresh run's preflight (`ApplySession::fresh_run_questions`); a resume asks only
+  the drop check. `touched_modules` is likewise taken once.
 - **Apply asks again, before the first statement of a fresh run,** through
   `ApplySession::refuse_unfollowed_renames` in `preflight`, with the same function and
   words, so a plan file the check never saw is refused by name with nothing applied. A

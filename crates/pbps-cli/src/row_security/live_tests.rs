@@ -949,7 +949,8 @@ async fn policy_owner_teardowns(conn: &mut Conn) {
                 &ids,
             )
             .await?;
-            crate::engine::check_drop_blockers(conn, &plan, &final_ids, &before, &ids).await?;
+            let names = pbps_model::plan_names::PlanNames::of(&plan.changes, &final_ids)?;
+            crate::engine::check_drop_blockers(conn, names, &before, &ids).await?;
             let order: Vec<_> = plan
                 .changes
                 .iter()

@@ -45,8 +45,10 @@ pub(crate) fn renames_anything(changes: &ChangeSet) -> bool {
 /// keeps no other (`refuse_unfollowed_modules`), so when there is none, whatever
 /// the catalog holds the answer is "nothing to refuse" and the catalog need not
 /// be asked. `recorded.modules` holds views, routines and triggers alike.
-pub(crate) fn a_module_could_be_left_behind(changes: &ChangeSet, recorded: &Schema) -> bool {
-    let touched = changes.touched_modules();
+pub(crate) fn a_module_could_be_left_behind(
+    touched: &BTreeSet<&ModuleId>,
+    recorded: &Schema,
+) -> bool {
     recorded.modules.keys().any(|id| !touched.contains(id))
 }
 
@@ -109,11 +111,10 @@ impl std::error::Error for RenamedModulesLeftBehind {}
 pub(crate) fn refuse_unfollowed_modules(
     targets: &[RenameTarget],
     edges: &[Edge],
-    changes: &ChangeSet,
+    touched: &BTreeSet<&ModuleId>,
     recorded: &Schema,
     label: &str,
 ) -> anyhow::Result<()> {
-    let touched = changes.touched_modules();
     let mut left: BTreeMap<&ModuleId, (ModuleKind, BTreeSet<usize>)> = BTreeMap::new();
     for edge in edges {
         let Some((kind, id)) = edge.module() else {
@@ -195,7 +196,7 @@ mod tests {
         let error = refuse_unfollowed_modules(
             &[target()],
             &[edge("app.v")],
-            &ChangeSet::default(),
+            &BTreeSet::new(),
             &recorded(&["app.v"]),
             "db",
         )
@@ -216,7 +217,7 @@ mod tests {
             refuse_unfollowed_modules(
                 &[target],
                 &[edge("app.v")],
-                &ChangeSet::default(),
+                &BTreeSet::new(),
                 &recorded(&["app.v"]),
                 "db",
             )
@@ -250,7 +251,7 @@ mod tests {
             refuse_unfollowed_modules(
                 &[target()],
                 &[edge("app.v")],
-                &plan,
+                &plan.touched_modules(),
                 &recorded(&["app.v"]),
                 "db",
             )
@@ -263,7 +264,7 @@ mod tests {
         refuse_unfollowed_modules(
             &[target()],
             &[edge("app.undeclared")],
-            &ChangeSet::default(),
+            &BTreeSet::new(),
             &recorded(&["app.v"]),
             "db",
         )
@@ -276,7 +277,7 @@ mod tests {
         refuse_unfollowed_modules(
             &[target()],
             &[part],
-            &ChangeSet::default(),
+            &BTreeSet::new(),
             &recorded(&["app.v"]),
             "db",
         )
@@ -286,11 +287,11 @@ mod tests {
     #[test]
     fn no_recorded_module_is_no_module_that_could_be_left_behind() {
         assert!(!a_module_could_be_left_behind(
-            &ChangeSet::default(),
+            &BTreeSet::new(),
             &Schema::default()
         ));
         assert!(a_module_could_be_left_behind(
-            &ChangeSet::default(),
+            &BTreeSet::new(),
             &recorded(&["app.v"])
         ));
     }
@@ -305,10 +306,13 @@ mod tests {
                 },
             ))],
         };
-        assert!(!a_module_could_be_left_behind(&plan, &recorded(&["app.v"])));
+        assert!(!a_module_could_be_left_behind(
+            &plan.touched_modules(),
+            &recorded(&["app.v"])
+        ));
         // Negative: a second module the plan does not touch can be.
         assert!(a_module_could_be_left_behind(
-            &plan,
+            &plan.touched_modules(),
             &recorded(&["app.v", "app.w"])
         ));
     }
@@ -316,7 +320,6 @@ mod tests {
     #[test]
     fn no_edges_and_no_rename_ask_nothing() {
         assert!(!renames_anything(&ChangeSet::default()));
-        refuse_unfollowed_modules(&[], &[], &ChangeSet::default(), &Schema::default(), "db")
-            .unwrap();
+        refuse_unfollowed_modules(&[], &[], &BTreeSet::new(), &Schema::default(), "db").unwrap();
     }
 }

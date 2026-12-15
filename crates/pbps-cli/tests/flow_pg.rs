@@ -356,6 +356,8 @@ on_both_servers! {
     a_view_with_a_cast_and_an_inherited_column_is_left_to_apply => |pg| rename_followers3325::a_view_with_a_cast_and_an_inherited_column_is_left_to_apply(pg),
     a_view_over_a_partition_detached_before_the_rename_is_not_refused => |pg| rename_followers3325::a_view_over_a_partition_detached_before_the_rename_is_not_refused(pg),
     a_view_over_a_partition_detached_after_the_rename_is_refused => |pg| rename_followers3325::a_view_over_a_partition_detached_after_the_rename_is_refused(pg),
+    a_target_walks_past_the_partitions_of_its_own_list => |pg| rename_followers3325::a_target_walks_past_the_partitions_of_its_own_list(pg),
+    two_renames_of_one_parent_after_a_detach_both_skip_the_detached_partition => |pg| rename_followers3325::two_renames_of_one_parent_after_a_detach_both_skip_the_detached_partition(pg),
     a_plan_without_a_rename_is_not_asked => |pg| rename_followers3325::a_plan_without_a_rename_is_not_asked(pg),
     a_stored_tree_names_a_relation_by_its_oid_and_a_space => |pg| rename_followers3325::a_stored_tree_names_a_relation_by_its_oid_and_a_space(pg),
     the_edges_of_every_target_are_read_in_one_statement => |pg| rename_followers3325::the_edges_of_every_target_are_read_in_one_statement(pg),
