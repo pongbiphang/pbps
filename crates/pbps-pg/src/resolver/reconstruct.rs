@@ -1010,7 +1010,7 @@ impl Reconstruction {
 ///
 /// Every other class, such as `42` syntax or access rule, `0A` not
 /// supported or `22` data exception, is the statement's.
-pub(crate) fn judged_the_statement(error: &pbps_db::DbError) -> bool {
+pub fn judged_the_statement(error: &pbps_db::DbError) -> bool {
     error.server_error_code().is_some_and(|code| {
         !matches!(code.as_str(), "25P03" | "25P04")
             && !matches!(

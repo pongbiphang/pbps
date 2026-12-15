@@ -266,6 +266,32 @@ pub struct Recorded<'a> {
     pub dependencies: &'a pbps_model::dependency::Dependencies,
 }
 
+/// What a statement of the recorded state that failed on the scratch says.
+///
+/// Only a statement the engine judged is the recorded state's refusal: the
+/// proof then keeps the rebuild, as for any edit it cannot prove. A scratch
+/// that timed out or lost its connection judged nothing, and is an error the
+/// operator retries, not a rebuild the plan quietly proposes instead.
+fn recorded_state_failed(
+    driver: pbps_db::Driver,
+    i: usize,
+    sql: &str,
+    e: &pbps_db::DbError,
+) -> anyhow::Error {
+    if crate::engine::judged_the_statement(driver, e) {
+        Rejected::of(format!(
+            "the scratch rejected statement {} of the recorded state:\n{sql}\n\n{e}",
+            i + 1
+        ))
+    } else {
+        anyhow::anyhow!(
+            "the scratch failed while it built the recorded state, at statement {}: {e}\n\
+             Nothing was judged; run the plan again.",
+            i + 1
+        )
+    }
+}
+
 /// Runs `ask` on the entry's scratch while it holds the target's recorded
 /// state, built as a rehearsal builds its base (#3438), inside a transaction
 /// that is rolled back afterwards.
@@ -349,16 +375,12 @@ where
             )?;
             let statements = local_statements(&built, &built_from);
             let unchanged = pbps_model::ChangeSet::default();
+            let driver = session.driver();
             if let Err(error) = super::run_statements(
                 session,
                 &statements,
                 Some((engine, &zone, true, &unchanged)),
-                |i, sql, e| {
-                    Rejected::of(format!(
-                        "the scratch rejected statement {} of the recorded state:\n{sql}\n\n{e}",
-                        i + 1
-                    ))
-                },
+                |i, sql, e| recorded_state_failed(driver, i, sql, e),
             )
             .await
             {
@@ -615,6 +637,32 @@ mod tests {
                 std::path::Path::new("pbps.yml"),
             )
             .unwrap(),
+        }
+    }
+
+    /// The replace proof falls back to a rebuild only on the engine's own
+    /// refusal; a scratch that failed under the statement answers nothing.
+    #[test]
+    fn only_a_judged_statement_of_the_recorded_state_is_a_refusal() {
+        let failed = |code: Option<&str>| pbps_db::DbError::Driver {
+            diagnostic: None,
+            message: "boom".to_owned(),
+            code: code.map(str::to_owned),
+        };
+        let judged = recorded_state_failed(Driver::Postgres, 0, "SELECT", &failed(Some("42601")));
+        assert!(judged.downcast_ref::<Rejected>().is_some(), "{judged:#}");
+        // Negative: a statement timeout, a lost connection and a failure that
+        // never reached the server are errors, not a rejected recorded state.
+        for code in [Some("57014"), Some("08006"), None] {
+            let error = recorded_state_failed(Driver::Postgres, 0, "SELECT", &failed(code));
+            assert!(
+                error.downcast_ref::<Rejected>().is_none(),
+                "{code:?}: {error:#}"
+            );
+            assert!(
+                error.to_string().contains("run the plan again"),
+                "{error:#}"
+            );
         }
     }
 

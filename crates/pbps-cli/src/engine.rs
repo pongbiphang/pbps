@@ -550,6 +550,20 @@ pub(crate) async fn send_statement(
     }
 }
 
+/// Whether the engine judged the statement it refused, rather than the session
+/// failing under it: a timeout or a lost connection answers nothing about the
+/// SQL, and read as a judgement it would quietly change what a plan proposes
+/// (AGENTS.md: unreadable is not absent).
+///
+/// Only PostgreSQL's replace proof asks today. The other engines answer `false`,
+/// so an error there surfaces rather than standing in for a verdict.
+pub(crate) fn judged_the_statement(driver: Driver, error: &DbError) -> bool {
+    match driver {
+        Driver::Postgres => pbps_pg::resolver::reconstruct::judged_the_statement(error),
+        Driver::Mssql | Driver::Sqlite => false,
+    }
+}
+
 /// How a target's refused or failed read of its engine lineage identity is
 /// reported.
 ///
