@@ -740,6 +740,7 @@ impl Operation {
             Change::Table(TableChange::CreateTable { uid, .. })
             | Change::Table(TableChange::DropTable { uid, .. })
             | Change::Table(TableChange::RebuildTable { uid, .. })
+            | Change::Table(TableChange::EditStoredTypes { uid, .. })
             | Change::Partition(PartitionChange::DetachPartition { uid, .. })
             | Change::Partition(PartitionChange::AttachPartition { uid, .. })
             | Change::Table(TableChange::RenameTable { uid, .. })
@@ -911,7 +912,9 @@ impl Operation {
 Change::Partition(PartitionChange::RebuildPartitionedTable(_)) | Change::Partition(PartitionChange::CopyTableRows(_)) | Change::Partition(PartitionChange::AnalyzeTableTree(_)) => Vec::new(),
             // What a rebuild leaves different is what its parts make: they
             // produce it, and it stays theirs.
-            Change::Table(TableChange::RebuildTable { .. }) => Vec::new(),
+            Change::Table(TableChange::RebuildTable { .. })
+            // It makes no object: its columns stand before and after it.
+            | Change::Table(TableChange::EditStoredTypes { .. }) => Vec::new(),
             Change::Table(TableChange::CreateTable {
                 uid, name, table, ..
             }) => {

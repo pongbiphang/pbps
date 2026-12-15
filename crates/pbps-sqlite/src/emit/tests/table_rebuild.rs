@@ -492,6 +492,124 @@ fn a_part_writes_and_counts_no_statement_and_the_rebuild_counts_them_all() {
     statements(&d, changes[0].change.clone()).expect_err("no part");
 }
 
+/// An edit of a stored text beside a rebuild, or on a staged plan, is not one
+/// the differ plans, and neither is written.
+#[test]
+fn an_edit_of_stored_types_is_refused_beside_a_rebuild_and_on_a_staged_plan() {
+    let edit = PlannedChange::new(Change::Table(TableChange::EditStoredTypes {
+        uid: uid(UidKind::Table, "u"),
+        name: tn("u"),
+        stored: "CREATE TABLE u (a varchar(10))".to_owned(),
+        columns: vec![pbps_model::StoredRetype {
+            uid: uid(UidKind::Column, "u.a"),
+            column: ColumnName::from("a".to_owned()),
+            from: "varchar(10)".parse().expect("a type"),
+            to: "text".parse().expect("a type"),
+        }],
+    }));
+    let alone = std::slice::from_ref(&edit);
+    assert_eq!(emitted(alone).expect("alone").len(), 5);
+    let before = table(&[("a", col("text"))]);
+    for changes in [
+        [rebuild(&before, &before), edit.clone()],
+        [edit.clone(), rebuild(&before, &before)],
+    ] {
+        let words = refused(&changes);
+        assert!(words.contains("holds no edit"), "{words}");
+    }
+    let d = Sqlite::default();
+    // Edits that stand together are written by the first of them.
+    let other = {
+        let mut other = edit.clone();
+        if let Change::Table(TableChange::EditStoredTypes { name, .. }) = &mut other.change {
+            *name = tn("v");
+        }
+        other
+    };
+    let between = PlannedChange::new(Change::Table(TableChange::DropTable {
+        uid: uid(UidKind::Table, "w"),
+        name: tn("w"),
+        detach_from: None,
+    }));
+    let counts = |changes: &[PlannedChange]| -> Vec<usize> {
+        (0..changes.len())
+            .map(|at| {
+                d.emitted_at(changes, at, PlanMode::Transactional)
+                    .expect("emits")
+                    .len()
+            })
+            .collect()
+    };
+    assert_eq!(counts(&[edit.clone(), other.clone()]), [5, 0]);
+    let both = emitted(&[edit.clone(), other.clone()]).expect("emits");
+    let Some(pbps_dialect::SchemaEditCheck::Write(tables)) = both[1].schema_edit.as_deref() else {
+        panic!("the second statement writes the texts");
+    };
+    let named: Vec<_> = tables.iter().map(|(name, _)| name.clone()).collect();
+    assert_eq!(named, [tn("u"), tn("v")]);
+    assert_eq!(
+        counts(&[
+            between.clone(),
+            edit.clone(),
+            other.clone(),
+            between.clone()
+        ]),
+        [1, 5, 0, 1]
+    );
+    // A change between two edits splits them: nothing is moved across it, and
+    // each edit writes its own tables where the plan has it.
+    let apart = [edit.clone(), between.clone(), other.clone()];
+    assert_eq!(counts(&apart), [5, 1, 5]);
+    let statements = emitted(&apart).expect("emits");
+    let written: Vec<Vec<TableName>> = statements
+        .iter()
+        .filter_map(|s| match s.schema_edit.as_deref() {
+            Some(pbps_dialect::SchemaEditCheck::Write(tables)) => {
+                Some(tables.iter().map(|(name, _)| name.clone()).collect())
+            }
+            Some(_) | None => None,
+        })
+        .collect();
+    assert_eq!(written, [vec![tn("u")], vec![tn("v")]]);
+    assert!(
+        statements[5].sql.contains("DROP TABLE"),
+        "{}",
+        statements[5].sql
+    );
+    // A run is read forward only to the next other change.
+    let third = {
+        let mut third = edit.clone();
+        if let Change::Table(TableChange::EditStoredTypes { name, .. }) = &mut third.change {
+            *name = tn("w2");
+        }
+        third
+    };
+    assert_eq!(counts(&[edit.clone(), other, between, third]), [5, 0, 1, 5]);
+    let many: Vec<PlannedChange> = (0..600)
+        .map(|at| {
+            let mut one = edit.clone();
+            if let Change::Table(TableChange::EditStoredTypes { name, .. }) = &mut one.change {
+                *name = tn(&format!("t{at}"));
+            }
+            one
+        })
+        .collect();
+    let counted = counts(&many);
+    assert_eq!(counted[0], 5);
+    assert!(counted[1..].iter().all(|n| *n == 0), "{counted:?}");
+    let words = d
+        .emitted_at(alone, 0, PlanMode::Staged)
+        .expect_err("refused")
+        .to_string();
+    assert!(words.contains("transactional"), "{words}");
+    let ordered = pbps_diff::order::singleton(edit, PlanMode::Transactional, &d);
+    let lowered = lower_all(&ordered as &dyn PlanView<Sqlite>, &d).expect("emits");
+    let words = pbps_dialect::render_script(&lowered, &d, &pbps_model::SessionZone::utc())
+        .expect_err("refused")
+        .to_string();
+    assert!(words.contains("stored types"), "{words}");
+}
+
 #[test]
 fn a_rebuild_is_refused_on_a_staged_plan_and_names_its_intermediate_table() {
     let before = table(&[("a", col("text"))]);

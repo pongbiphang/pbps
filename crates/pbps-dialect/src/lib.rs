@@ -474,6 +474,10 @@ pub struct Statement {
     /// asked what this holds (DEC-2950.25, DEC-2950.27). An executor that opens
     /// no such transaction refuses the statement.
     pub rebuild: Option<RebuildCheck>,
+
+    /// What must hold before this statement of an edit of stored table texts
+    /// runs (#3485).
+    pub schema_edit: Option<Box<SchemaEditCheck>>,
 }
 
 /// What a table rebuild assumes of the database, which its statements cannot
@@ -507,6 +511,33 @@ pub struct RebuildCheck {
     pub sequence: Option<RebuildSequence>,
     /// The column that becomes the table's rowid.
     pub new_key: Option<NewKey>,
+}
+
+/// What must hold before one statement of an edit of stored table texts runs
+/// (SQLite, #3485). One edit holds every table retyped by edits that stand
+/// together in the plan. Whoever runs the statements asks it, the rehearsal as
+/// apply does.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub enum SchemaEditCheck {
+    /// Before the switch is turned on: the view the edit creates and drops has
+    /// its name free.
+    Open,
+    /// Before the texts are written: the switch is on, and each table's stored
+    /// text is the one the plan was made against.
+    Write(Vec<(TableName, String)>),
+    /// Before the last statement: the switch is off, and each table is as its
+    /// [`EditedText`] says and passes the engine's quick check.
+    Confirm(Vec<EditedText>),
+}
+
+/// What one table of an edit is held to afterwards.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct EditedText {
+    pub table: TableName,
+    /// The stored text as edited.
+    pub text: String,
+    /// Each retyped column and the type it is now read under.
+    pub types: Vec<(pbps_model::ColumnName, ColumnType)>,
 }
 
 /// What a plan's rebuilds do to the order the tables of a schema were made in:
@@ -690,6 +721,7 @@ impl Statement {
             scan_check: None,
             rehearsal_pin: None,
             rebuild: None,
+            schema_edit: None,
         }
     }
 
@@ -3844,6 +3876,20 @@ pub trait Dialect {
         false
     }
 
+    /// The stored definition `stored` of a table with each column of `retypes`
+    /// declared as asked, where the engine can write that text in place of the
+    /// old one with no stored value moving (SQLite, #3485). The differ asks it
+    /// to plan a table's retypes as that edit, and the emitter asks again for
+    /// the text it writes; each asks once a table. `None`, the default, is that
+    /// one of them cannot be written so.
+    fn retype_stored(
+        &self,
+        _stored: &str,
+        _retypes: &[pbps_model::StoredRetype],
+    ) -> Option<String> {
+        None
+    }
+
     /// The column of `table` that is its rowid, where the engine has such a
     /// thing: the number each row is stored under. The differ asks it of both
     /// sides of a table rebuild ([`pbps_model::RowidColumns`]). `None`, the
@@ -5877,6 +5923,16 @@ fn render_statements(
             dialect: dialect.name(),
             message: "standalone SQL export cannot open the transaction a table rebuild needs; \
                       use plan/apply"
+                .into(),
+        });
+    }
+    // A script neither asks what stands before each statement nor turns the
+    // switch off where one fails.
+    if statements.iter().any(|s| s.schema_edit.is_some()) {
+        return Err(DialectError::Invalid {
+            dialect: dialect.name(),
+            message: "standalone SQL export cannot run the checks an edit of a table's stored \
+                      types needs; use plan/apply"
                 .into(),
         });
     }

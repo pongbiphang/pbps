@@ -305,7 +305,8 @@ fn identity_change(step: usize, change: &Change) -> IdentityChange {
         | Change::Partition(PartitionChange::CopyTableRows(_))
         | Change::Partition(PartitionChange::AnalyzeTableTree(_))
         // The table and its columns keep their identities and their names.
-        | Change::Table(TableChange::RebuildTable { .. }) => Other,
+        | Change::Table(TableChange::RebuildTable { .. })
+        | Change::Table(TableChange::EditStoredTypes { .. }) => Other,
         Change::Table(TableChange::CreateTable {
             uid, name, table, ..
         }) => Table(

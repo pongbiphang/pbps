@@ -2539,6 +2539,7 @@ name (DEC-1818.1).
 | `type-rebuild` | An enum's label is removed or retained labels are reordered, so the type is rebuilt under its uid (DEC-1635.7) | Every table with a column of the type is rewritten under an ACCESS EXCLUSIVE lock, even for a pure reorder, and the defaults, checks, foreign keys, indexes, views, bodies and triggers that name it are dropped and restored |
 | `stale-results` | A text search configuration or dictionary is altered in place while a stored dependent (an expression index, a stored generated column, a check or a materialized view) reaches a function with a text body (`LANGUAGE sql` string body or a procedural language), or a dictionary the model does not hold that may name the object, which the catalog cannot see into (DEC-2728.4); the plan lists each dependent and the node | A stored result may keep the old text search behaviour. **Gated**: the operator has read the list; it is not a claim that nothing is stale. What the catalog proves stale is refused by name instead |
 | `table-rebuild` | A table is written again under another name, every row copied, and put in the old one's place (SQLite, for what it cannot change in place; DEC-2950.24) | Writers wait until the plan commits, the file needs room for a second copy, and the table's planner statistics are lost. **Gated**; the changes the rebuild performs carry their own classes beside it |
+| `schema-text` | A retype that moves no stored value is made by editing the table's stored definition, with SQLite's `writable_schema` switch, in place of a rebuild (DEC-3485.1) | The definition is written directly, past the engine's own `ALTER TABLE`. No row is written, but `PRAGMA quick_check` reads the whole table while writers wait, so the time grows with the table. **Gated** |
 
 On standing tables, ENABLE, FORCE, creating a restrictive policy and dropping a
 permissive policy carry `revoke`. Every policy replacement carries both `revoke`
@@ -3587,7 +3588,8 @@ column additions and constraint drops. `plan --db` (or `--env`) writes them as
 one `rebuild table` step per table: every row is copied into the table as it is
 declared, and the changes the step performs are listed under it as its parts,
 each with its own risk classes, beside the step's `table-rebuild`. A rebuild
-keeps the table's name and columns.
+keeps the table's name and columns. A retype that moves no value needs no
+rebuild; see the next section.
 
 The copy converts values by SQLite's type affinity and checks none, which the
 plan line says. A change of length alone moves no value, since SQLite enforces
@@ -3625,6 +3627,50 @@ The plan is refused by name, and no plan file is written:
   `oid`, it says that rebuild is not built yet.
 
 A trigger on a table the plan only changes in place refuses nothing.
+
+#### Retypes written into the stored text (SQLite, DEC-3485.1)
+
+A retype that leaves every stored value as it is, such as `varchar(10)` to
+`text` or `int` to `bigint`, is planned as one `edit the stored types` step for
+the table: the type words of the column in the table's stored `CREATE TABLE` are
+replaced, and every other byte, comments included, stays. No row is written and
+the table is never dropped, so its rows, rowids, indexes, triggers and the
+foreign keys into it stand, and the row cap does not apply. The step is classed
+`schema-text`, and no `narrowing`.
+
+A column's retype is written this way only where:
+
+- the old and new types have the same affinity;
+- the table is not `STRICT`, and the column is not generated (the model holds
+  neither, so a plan against the database refuses such a table before this);
+- the column is not the sole primary key with `integer` on either side;
+- the stored type is bare words with at most an argument list, with no comment
+  among them, that reads as the planned old type, and the edited text reads as
+  the same table but for that type.
+
+It is written only where the whole plan holds no rebuild and no rename of a
+table or column, every retype of every retyped table can be written, and
+nothing else is changed of those tables' columns or constraints: indexes, rows,
+comments and deprecation marks may stand beside it. Otherwise every change is
+planned as before. A table a foreign key holds from a rebuild, beside another
+table that needs one, is refused, and the refusal says the retype alone needs
+no rebuild.
+
+`apply` runs the edits that stand together in the plan as one edit inside the
+plan's transaction; a `depends_on` line that puts another change between two
+of them makes two such edits. A line that puts an edit after an index over a
+column that edit retypes is refused, naming the line. An edit turns SQLite's
+`writable_schema` switch on, updates the rows of `sqlite_schema` of every
+table edited where each text is still the one the plan read, turns the switch
+off, then makes and drops a view named `__pbps_schema_cookie`, which is what
+has every other connection read the schema again. Before committing it reads
+back each table's text and columns' types and runs `PRAGMA quick_check` on the
+table, which reads every row, so the time grows with the tables. A failure
+rolls all of it back, and however the transaction is left, it is ended and the
+switch turned off, or the connection is closed. A database that already holds a
+table, view or index named `__pbps_schema_cookie`, a connection that does not
+let the switch be turned on, and a stored text other than the planned one are
+refused. A staged plan and `plan --sql` cannot carry the step.
 
 #### The connected rehearsal (SQLite)
 

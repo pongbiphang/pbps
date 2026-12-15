@@ -43,6 +43,16 @@ pub(super) fn emit(change: &TableChange) -> Sql {
         TableChange::RebuildTable { .. } => Err(invalid(
             "a table rebuild is emitted with its plan, not on its own".to_owned(),
         )),
+        TableChange::EditStoredTypes {
+            name,
+            stored,
+            columns,
+            ..
+        } => crate::schema_edit::statements(&[crate::schema_edit::Edit {
+            name,
+            stored,
+            columns,
+        }]),
     }
 }
 

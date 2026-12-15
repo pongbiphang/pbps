@@ -10,6 +10,7 @@ pub(super) fn preflight(table: &TableChange) -> Result<Vec<Probe>, DialectError>
         | TableChange::DropTable { .. }
         | TableChange::RenameTable { .. }
         // SQLite's, and refused by this engine's emitter.
-        | TableChange::RebuildTable { .. } => Ok(Vec::new()),
+        | TableChange::RebuildTable { .. }
+        | TableChange::EditStoredTypes { .. } => Ok(Vec::new()),
     }
 }

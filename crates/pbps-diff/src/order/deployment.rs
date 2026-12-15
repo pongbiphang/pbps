@@ -2771,7 +2771,8 @@ fn passable_by_a_leaving_partition(c: &Change, partition: &TableName, parent: &T
         | Change::TableProperty(TablePropertyChange::SetStorageParameters { table, .. }) => {
             other(table)
         }
-        Change::Table(TableChange::DropTable { name, .. }) => other(name),
+        Change::Table(TableChange::DropTable { name, .. })
+        | Change::Table(TableChange::EditStoredTypes { name, .. }) => other(name),
         Change::Column(ColumnChange::AlterColumnType { column, .. })
         | Change::Column(ColumnChange::AlterColumnNullability { column, .. })
         | Change::Column(ColumnChange::AlterColumnDefault { column, .. })
@@ -3768,6 +3769,9 @@ fn names_column(
         | Change::Column(ColumnChange::AlterColumnNullability { column: c, .. })
         | Change::Column(ColumnChange::SetColumnDeprecated { column: c, .. }) => {
             c.name == column.into()
+        }
+        Change::Table(TableChange::EditStoredTypes { columns, .. }) => {
+            columns.iter().any(|c| c.column == column.into())
         }
         Change::Constraint(ConstraintChange::AddCheck { constraint, .. }) => {
             named(&constraint.expression)

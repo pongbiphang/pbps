@@ -103,6 +103,23 @@ fn refuse_rebuilds(
             .next()
             .context("the foreign keys of a rebuilt table were not judged")?;
         let why = match key {
+            // Its retypes may have asked for a rebuild only because the plan
+            // rebuilds something else, or changes what an edit cannot stand
+            // beside (#3485).
+            Some(why)
+                if snapshot.text(&name.name).is_some_and(|stored| {
+                    pbps_diff::retypes_alone_need_no_rebuild(
+                        dialect,
+                        &changes.changes,
+                        name,
+                        stored,
+                    )
+                }) =>
+            {
+                Some(format!(
+                    "{why}. Its retypes alone need no rebuild: plan them without the other changes"
+                ))
+            }
             Some(why) => Some(why),
             None => snapshot.refusal_to_plan(c, name, layout, max_rows)?,
         };
@@ -475,6 +492,7 @@ impl PlanSession for Sqlite {
                     layout: found.layout,
                     statistics: found.statistics,
                     age: found.age,
+                    text: found.text,
                 };
                 hints.rebuilds.insert(uid.clone(), facts);
             }

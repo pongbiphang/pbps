@@ -1185,6 +1185,9 @@ pub struct RebuildFacts {
     /// How many tables were made before this one. A rebuild makes its table the
     /// newest, so a plan rebuilds in this order, oldest first (DEC-3291.3).
     pub age: u64,
+    /// The table's `CREATE TABLE` as the database stores it, which an edit of
+    /// its stored types is written from (#3485). `None` where none was read.
+    pub text: Option<String>,
 }
 
 impl Hints {

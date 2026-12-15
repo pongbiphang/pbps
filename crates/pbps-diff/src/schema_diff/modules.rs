@@ -170,6 +170,7 @@ pub(super) fn rebind_modules(
             // A rebuilt table keeps its name: nothing arrives.
             Change::Table(TableChange::DropTable { .. })
             | Change::Table(TableChange::RebuildTable { .. })
+            | Change::Table(TableChange::EditStoredTypes { .. })
             | Change::Partition(PartitionChange::DetachPartition { .. })
             | Change::Partition(PartitionChange::AttachPartition { .. })
             | Change::Column(_)

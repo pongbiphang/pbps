@@ -510,6 +510,7 @@ pub(crate) fn estimate(change: &Change, strategy: Strategy) -> Option<Estimate> 
         | Change::Partition(PartitionChange::CopyTableRows(_))
         | Change::Partition(PartitionChange::AnalyzeTableTree(_))
         // SQLite's, which this engine's emitter refuses.
+        | Change::Table(TableChange::EditStoredTypes { .. })
         | Change::Table(TableChange::RebuildTable { .. }) => None,
         Change::Column(ColumnChange::AlterColumnType {
             column,

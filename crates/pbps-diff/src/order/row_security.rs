@@ -201,6 +201,7 @@ pub fn edges<'a>(changes: impl IntoIterator<Item = &'a Change>) -> Vec<(usize, u
             Change::Module(ModuleChange::DropModule { .. })
                 | Change::Column(ColumnChange::DropColumn { .. })
                 | Change::Column(ColumnChange::AlterColumnType { .. })
+                | Change::Table(TableChange::EditStoredTypes { .. })
         ) {
             out.extend(drops.iter().map(|&earlier| (earlier, later)));
         }

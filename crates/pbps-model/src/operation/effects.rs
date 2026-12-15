@@ -473,6 +473,28 @@ impl<'a> Cx<'a> {
         self.rewrites(Resource::Column(column));
     }
 
+    /// What giving the column `uid` another type rewrites and requires.
+    fn retypes(&mut self, owner: &Recorded, uid: &crate::Uid) -> Result<(), OwnerError> {
+        let key = ColumnKey::Recorded(Recorded(uid.clone()));
+        self.rewrites(Resource::Object(
+            ObjectKey::Column(key.clone()),
+            Incarnation::Final,
+        ));
+        self.writes_values(ObjectKey::Column(key.clone()), owner);
+        // A default written for the old type blocks the retype, and one
+        // written for the new type follows it (DEC-1168.1).
+        self.requires(Requirement::ReleaseGap(ObjectKey::Default(key.clone())));
+        self.partition_default_gaps(owner, &key)?;
+        if self.default_goes(owner, &key) {
+            self.requires(Requirement::Absent(ObjectKey::Default(key)));
+        }
+        // A foreign key the plan drops, over the column or into it, goes
+        // first: the engine refuses a retype that leaves the key's two sides
+        // incompatible. One that stands throughout is no order (it is
+        // rebuilt or kept by the engine).
+        self.requires_foreign_keys_over_column_gone(owner, uid)
+    }
+
     fn part(owner: &Recorded, part: PartKey) -> ObjectKey {
         ObjectKey::Part {
             table: owner.clone(),
@@ -632,6 +654,11 @@ impl Cx<'_> {
                 self.type_input(&column.ty)?
             }
             Change::Column(ColumnChange::AlterColumnType { to, .. }) => self.type_input(to)?,
+            Change::Table(TableChange::EditStoredTypes { columns, .. }) => {
+                for retype in columns {
+                    self.type_input(&retype.to)?;
+                }
+            }
             _ => {}
         }
         Ok(())
@@ -1015,6 +1042,15 @@ impl Cx<'_> {
                     }
                 }
             }
+            // Each column is retyped, and answers what its own retype would,
+            // so that an edge a retype draws is drawn to the edit (#3485).
+            Change::Table(TableChange::EditStoredTypes { uid, columns, .. }) => {
+                let owner = Recorded(uid.clone());
+                self.exists(ObjectKey::Table(owner.clone()));
+                for retype in columns {
+                    self.retypes(&owner, &retype.uid)?;
+                }
+            }
             Change::Table(TableChange::RenameTable { uid, .. }) => {
                 let owner = Recorded(uid.clone());
                 self.exists(ObjectKey::Table(owner.clone()));
@@ -1072,24 +1108,8 @@ impl Cx<'_> {
                 let owner = self.table(&column.table)?.subject()?;
                 self.exists(ObjectKey::Table(owner.clone()));
                 let key = ColumnKey::Recorded(Recorded(uid.clone()));
-                self.rewrites(Resource::Object(
-                    ObjectKey::Column(key.clone()),
-                    Incarnation::Final,
-                ));
-                self.writes_values(ObjectKey::Column(key.clone()), &owner);
                 self.nullability_moves(&key, *from_nullable, *to_nullable);
-                // A default written for the old type blocks the retype, and
-                // one written for the new type follows it (DEC-1168.1).
-                self.requires(Requirement::ReleaseGap(ObjectKey::Default(key.clone())));
-                self.partition_default_gaps(&owner, &key)?;
-                if self.default_goes(&owner, &key) {
-                    self.requires(Requirement::Absent(ObjectKey::Default(key)));
-                }
-                // A foreign key the plan drops, over the column or into it,
-                // goes first: the engine refuses a retype that leaves the
-                // key's two sides incompatible. One that stands throughout is
-                // no order (it is rebuilt or kept by the engine).
-                self.requires_foreign_keys_over_column_gone(&owner, uid)?;
+                self.retypes(&owner, uid)?;
             }
             Change::Column(ColumnChange::AlterColumnNullability {
                 uid,

@@ -128,7 +128,10 @@ impl<'p> PlanFacts<'p> {
                 | Change::Partition(PartitionChange::AnalyzeTableTree(_))
                 // No row event: a rebuild copies every row as it stands, and
                 // its parts say what becomes of columns and constraints.
-                | Change::Table(TableChange::RebuildTable { .. }) => continue,
+                | Change::Table(TableChange::RebuildTable { .. })
+                // No value moves and none is compared differently: the edit
+                // keeps each column's affinity and collation (#3485).
+                | Change::Table(TableChange::EditStoredTypes { .. }) => continue,
                 Change::Table(TableChange::CreateTable { name, table, .. }) => {
                     Event::CreateTable { name, table }
                 }

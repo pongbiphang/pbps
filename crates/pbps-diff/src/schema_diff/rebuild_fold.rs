@@ -14,9 +14,13 @@
 //!
 //! A rebuild is planned only where the plan leaves its table's name and columns
 //! as they are ([`refuse_beside_columns`], DEC-2950.42).
+//!
+//! Where all a plan would rebuild for is retypes the dialect can write into the
+//! stored definitions ([`Dialect::retype_stored`]), it gets one
+//! `TableChange::EditStoredTypes` a table in their place and no rebuild (#3485).
 
 use super::*;
-use pbps_model::{Column, DEFAULT_REBUILD_MAX_ROWS, RowidColumns};
+use pbps_model::{Column, DEFAULT_REBUILD_MAX_ROWS, RowidColumns, StoredRetype};
 
 #[cfg(test)]
 thread_local! {
@@ -60,8 +64,34 @@ pub(super) fn add_heads(
         return false;
     }
     let before = changes.len();
-    // Read once, for each table to look itself up in.
-    let moving: BTreeSet<TableName> = read(changes.iter()).filter_map(moved).cloned().collect();
+    // A table the plan creates takes what is asked of it inside its `CREATE`,
+    // and has no stored text to edit.
+    let stored: BTreeSet<&TableName> = asked
+        .iter()
+        .filter(|name| standing(base, identity, name).is_some())
+        .collect();
+    // Read once, for each table to look itself up in; and for whether edits of
+    // stored text can stand for every rebuild asked. One change anywhere rules
+    // that out for all of them, so that a plan is either edits or what it
+    // would be with none, and no text is read until nothing has.
+    let mut moving: BTreeSet<TableName> = BTreeSet::new();
+    let mut editable = !stored.is_empty();
+    for change in read(changes.iter()) {
+        if let Some(table) = moved(change) {
+            moving.insert(table.clone());
+        }
+        editable = editable && stands_beside_an_edit(change, &stored);
+    }
+    if editable && let Some(edits) = stored_edits(base, identity, dialect, hints, &stored, changes)
+    {
+        changes.retain(|change| {
+            !matches!(change, Change::Column(ColumnChange::AlterColumnType { column, .. })
+                if stored.contains(&column.table))
+        });
+        changes.extend(edits);
+        // No rebuild, so no part for a later pass to see to.
+        return false;
+    }
     for name in asked {
         // Refused by `refuse_beside_columns`, where this is a plan.
         if moving.contains(&name) {
@@ -95,6 +125,143 @@ pub(super) fn add_heads(
         }));
     }
     changes.len() > before
+}
+
+/// Whether `change` leaves it possible to edit the stored text of the tables
+/// `edited`. A rename anywhere rewrites other stored texts (a parent's rewrites
+/// its child's `REFERENCES`), and of an edited table only what writes nothing
+/// into that text may stand beside the retypes.
+fn stands_beside_an_edit(change: &Change, edited: &BTreeSet<&TableName>) -> bool {
+    if matches!(
+        change,
+        Change::Table(TableChange::RenameTable { .. })
+            | Change::Column(ColumnChange::RenameColumn { .. })
+    ) {
+        return false;
+    }
+    if !change.table().is_some_and(|table| edited.contains(table)) {
+        return true;
+    }
+    keeps_the_type_alone(change)
+        || matches!(
+            change,
+            Change::Column(ColumnChange::SetColumnDeprecated { .. })
+                | Change::Index(IndexChange::AddIndex { .. } | IndexChange::DropIndex { .. })
+                | Change::Row(_)
+                | Change::TableProperty(TablePropertyChange::SetComment { .. })
+        )
+}
+
+/// Whether `change` retypes a column and says nothing else of it.
+fn keeps_the_type_alone(change: &Change) -> bool {
+    matches!(
+        change,
+        Change::Column(ColumnChange::AlterColumnType {
+            from_nullable,
+            to_nullable,
+            from_collation,
+            to_collation,
+            using: None,
+            ..
+        }) if from_nullable == to_nullable && from_collation == to_collation
+    )
+}
+
+/// One edit for each table of `edited`, where every one of them can have all
+/// its retypes written into its stored text; `None` where one cannot.
+fn stored_edits(
+    base: Side<'_>,
+    identity: &pbps_model::IdsIndex<'_>,
+    dialect: &(impl Dialect + ?Sized),
+    hints: &Hints,
+    edited: &BTreeSet<&TableName>,
+    changes: &[Change],
+) -> Option<Vec<Change>> {
+    // Each table: its identity, the stored text, and its retypes.
+    let mut tables = edited
+        .iter()
+        .map(|&name| {
+            let (uid, _) = standing(base, identity, name)?;
+            let text = hints.rebuilds.get(uid)?.text.as_deref()?;
+            Some((name, (uid, text, Vec::new())))
+        })
+        .collect::<Option<BTreeMap<_, _>>>()?;
+    for change in read(changes.iter()) {
+        let Change::Column(ColumnChange::AlterColumnType {
+            uid,
+            column,
+            from,
+            to,
+            ..
+        }) = change
+        else {
+            continue;
+        };
+        if let Some((_, _, retypes)) = tables.get_mut(&column.table) {
+            retypes.push(stored_retype(uid, &column.name, from, to));
+        }
+    }
+    tables
+        .into_iter()
+        .map(|(name, (uid, stored, mut columns))| {
+            // By name: the order the retypes were found in follows identities.
+            columns.sort_by(|a, b| a.column.cmp(&b.column));
+            // Asked once a table, which reads its text once for all of them.
+            dialect.retype_stored(stored, &columns)?;
+            Some(Change::Table(TableChange::EditStoredTypes {
+                uid: uid.clone(),
+                name: name.clone(),
+                stored: stored.to_owned(),
+                columns,
+            }))
+        })
+        .collect()
+}
+
+fn stored_retype(
+    uid: &Uid,
+    column: &ColumnName,
+    from: &ColumnType,
+    to: &ColumnType,
+) -> StoredRetype {
+    StoredRetype {
+        uid: uid.clone(),
+        column: column.clone(),
+        from: from.clone(),
+        to: to.clone(),
+    }
+}
+
+/// Whether the retypes of `table` in `planned` would by themselves be an edit of
+/// its stored text `stored`, so that a plan of them alone needs no rebuild of
+/// it. Asked where a rebuild is being refused.
+pub fn retypes_alone_need_no_rebuild(
+    dialect: &(impl Dialect + ?Sized),
+    planned: &[PlannedChange],
+    table: &TableName,
+    stored: &str,
+) -> bool {
+    let mut retypes = Vec::new();
+    for p in planned {
+        if p.change.table() != Some(table) || !dialect.needs_table_rebuild(&p.change) {
+            continue;
+        }
+        let Change::Column(ColumnChange::AlterColumnType {
+            uid,
+            column,
+            from,
+            to,
+            ..
+        }) = &p.change
+        else {
+            return false;
+        };
+        if !keeps_the_type_alone(&p.change) {
+            return false;
+        }
+        retypes.push(stored_retype(uid, &column.name, from, to));
+    }
+    !retypes.is_empty() && dialect.retype_stored(stored, &retypes).is_some()
 }
 
 /// The tables `changes` hold a change of that the dialect has no statement for,

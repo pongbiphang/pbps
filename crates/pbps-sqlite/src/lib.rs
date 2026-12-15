@@ -57,6 +57,8 @@ mod pragma;
 pub mod preflight;
 pub mod rebuild;
 pub mod rehearsal;
+mod retype;
+pub mod schema_edit;
 mod stale;
 pub mod state;
 #[cfg(test)]

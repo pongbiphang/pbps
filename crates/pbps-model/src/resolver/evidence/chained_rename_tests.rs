@@ -43,6 +43,7 @@ fn chain(column: bool, intermediate: bool, rename_table: bool) -> (ChangeSet, Re
         | Change::Partition(PartitionChange::AttachPartition { .. })
         | Change::Table(TableChange::DropTable { .. })
         | Change::Table(TableChange::RebuildTable { .. })
+        | Change::Table(TableChange::EditStoredTypes { .. })
         | Change::Column(ColumnChange::AddColumn { .. })
         | Change::Column(ColumnChange::AddComputedColumn { .. })
         | Change::Policy(_)

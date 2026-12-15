@@ -547,6 +547,7 @@ impl Build<'_, '_> {
             Change::Table(TableChange::CreateTable { uid, .. })
             | Change::Table(TableChange::DropTable { uid, .. })
             | Change::Table(TableChange::RebuildTable { uid, .. })
+            | Change::Table(TableChange::EditStoredTypes { uid, .. })
             | Change::Partition(PartitionChange::AttachPartition { uid, .. })
             | Change::Partition(PartitionChange::DetachPartition { uid, .. }) => {
                 self.view.excluded.contains(uid)
@@ -572,7 +573,9 @@ impl Build<'_, '_> {
             | Change::Partition(PartitionChange::AnalyzeTableTree(_))
             // Every row and column value is copied across: a read after the
             // rebuild still finds what the column held before it.
-            | Change::Table(TableChange::RebuildTable { .. }) => {}
+            | Change::Table(TableChange::RebuildTable { .. })
+            // No value moves and no name does.
+            | Change::Table(TableChange::EditStoredTypes { .. }) => {}
             Change::Table(TableChange::CreateTable { uid, table, .. }) => {
                 self.view
                     .table_births

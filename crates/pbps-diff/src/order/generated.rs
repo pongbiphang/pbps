@@ -128,6 +128,7 @@ Change::Partition(PartitionChange::AnalyzeTableTree(a)) => TableUse { complete: 
         | Change::Column(ColumnChange::AlterColumnExpression { column, .. })
         | Change::Column(ColumnChange::AlterColumnNumbering { column, .. })
         | Change::Column(ColumnChange::SetColumnDeprecated { column, .. }) => complete(&column.table),
+        Change::Table(TableChange::EditStoredTypes { name, .. }) => complete(name),
         Change::Module(ModuleChange::CreateModule { id, .. }) | Change::Module(ModuleChange::AlterModule { id, .. }) => TableUse {
             // Installing a trigger binds its table but does not run its body.
             // Invoking it is row work, ordered through the DML arm above.
@@ -1144,6 +1145,11 @@ fn gather(change: &Change, types: Types) -> Vec<&str> {
         }
         Change::Column(ColumnChange::AlterColumnType { from, to, .. }) => [from, to]
             .into_iter()
+            .filter_map(|t| spelling(t, types))
+            .collect(),
+        Change::Table(TableChange::EditStoredTypes { columns, .. }) => columns
+            .iter()
+            .flat_map(|c| [&c.from, &c.to])
             .filter_map(|t| spelling(t, types))
             .collect(),
         Change::Constraint(ConstraintChange::AddCheck { constraint, .. }) => {

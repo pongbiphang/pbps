@@ -97,6 +97,101 @@ impl Fixture {
     }
 }
 
+/// An edit of stored types is its table's step, and a line that puts one of its
+/// columns after another change is followed (#3485): the column is installed by
+/// the edit as by its own retype. The table's one edit follows, its other
+/// columns with it.
+#[test]
+fn a_line_on_an_edited_column_orders_the_edit_after_what_it_names() {
+    let mut f = Fixture::new();
+    let table = |names: &[&str]| Table {
+        columns: names
+            .iter()
+            .map(|n| ((*n).into(), Column::new("text".parse().unwrap())))
+            .collect(),
+        ..Default::default()
+    };
+    let mut c = table(&["k"]);
+    c.indexes.insert(
+        "ix".into(),
+        pbps_model::Index {
+            columns: vec![pbps_model::IndexColumn::column("k")],
+            include: vec![],
+            unique: false,
+            filter: None,
+            method: pbps_model::IndexMethod::Btree,
+            storage_parameters: Default::default(),
+            filegroup: None,
+        },
+    );
+    f.after = Schema::default();
+    for (name, shape) in [
+        ("app.a", table(&["x"])),
+        ("app.b", table(&["x", "y"])),
+        ("app.c", c.clone()),
+    ] {
+        f.after.tables.insert(name.parse().unwrap(), shape);
+    }
+    f.ids = IdsFile {
+        tables: [
+            ("t_aaaaaa".parse().unwrap(), "app.a".parse().unwrap()),
+            ("t_bbbbbb".parse().unwrap(), "app.b".parse().unwrap()),
+            ("t_cccccc".parse().unwrap(), "app.c".parse().unwrap()),
+        ]
+        .into(),
+        columns: [
+            ("c_aaaaaa".parse().unwrap(), "app.a.x".parse().unwrap()),
+            ("c_bbbbbb".parse().unwrap(), "app.b.x".parse().unwrap()),
+            ("c_bbbbbc".parse().unwrap(), "app.b.y".parse().unwrap()),
+            ("c_cccccc".parse().unwrap(), "app.c.k".parse().unwrap()),
+        ]
+        .into(),
+        ..Default::default()
+    };
+    f.before = f.after.clone();
+    f.base = f.ids.clone();
+    let edit = |uid: &str, name: &str, columns: &[(&str, &str)]| {
+        Change::Table(TableChange::EditStoredTypes {
+            uid: uid.parse().unwrap(),
+            name: name.parse().unwrap(),
+            stored: String::new(),
+            columns: columns
+                .iter()
+                .map(|(uid, column)| pbps_model::StoredRetype {
+                    uid: uid.parse().unwrap(),
+                    column: (*column).into(),
+                    from: "varchar(10)".parse().unwrap(),
+                    to: "text".parse().unwrap(),
+                })
+                .collect(),
+        })
+    };
+    let changes = vec![
+        edit("t_aaaaaa", "app.a", &[("c_aaaaaa", "x")]),
+        edit("t_bbbbbb", "app.b", &[("c_bbbbbb", "x"), ("c_bbbbbc", "y")]),
+        Change::Index(pbps_model::IndexChange::AddIndex {
+            table: "app.c".parse().unwrap(),
+            name: "ix".into(),
+            index: Box::new(c.indexes.values().next().unwrap().clone()),
+            clustered: false,
+            rehearsal: None,
+        }),
+    ];
+    let order = |goal: &ObjectDeps| {
+        let plan = f
+            .plan(changes.clone(), &ObjectDeps::default(), goal)
+            .unwrap();
+        Schedule::new(3).settle(plan).unwrap().sequence
+    };
+    assert_eq!(order(&ObjectDeps::default()), [0, 1, 2]);
+    for column in ["column::app.b.x", "column::app.b.y"] {
+        let goal = dependencies(&[(column, &["index::app.c.ix"])]);
+        assert_eq!(order(&goal), [0, 2, 1], "{column}");
+    }
+    let first = dependencies(&[("column::app.a.x", &["index::app.c.ix"])]);
+    assert_eq!(order(&first), [1, 2, 0]);
+}
+
 #[test]
 fn explicit_intent_displaces_a_text_guess_but_never_a_typed_or_catalog_fact() {
     let f = Fixture::new();

@@ -3604,3 +3604,68 @@ plan is asked when it is made, and the message says so.
 The excluded shapes are follow-up work under #2950, held by #3544. Planning them
 in one rebuild needs the engine asked what each kept text binds (#3540).
 
+<a id="dec-3485-1"></a>
+
+**DEC-3485.1. A SQLite retype that moves no stored value is written into the table's stored text, not rebuilt (#3485).**
+A rebuild copies every row, drops the table with its triggers, and is refused
+for a foreign key and above the row cap. A retype within one affinity changes
+only the declared type words, which the engine has no statement for, so
+`TableChange::EditStoredTypes` edits `sqlite_schema.sql` with
+`writable_schema`. It is gated under its own class `schema-text`: nothing is
+rewritten, but the catalog is written past the engine's `ALTER TABLE`.
+
+- **One admission, asked twice.** `pbps-sqlite`'s `retype::edited` decides what
+  text the retypes of one table make, or that there is none. The differ asks it
+  to choose the edit and the emitter asks it again, so a saved plan cannot widen
+  it. Each asks once a table: the text is parsed once, only the parser's spans of
+  the types change, and the result is parsed once more and compared with the
+  stored table but for those types.
+- **Edits that stand together are one edit.** The first of a run of edits,
+  adjacent in plan order, writes the statements for the run, and the others
+  write none. A change between two edits splits them, so no statement moves
+  across a change the plan orders between, a `depends_on` line's included. The
+  usual plan is one run; a plan ordered apart pays one reset a run. A table
+  has one edit, so columns of one table that are ordered apart move together,
+  to the later place. A line that puts the edit after an index over a column
+  it retypes is refused, naming the line, since the index waits for that
+  rewrite. Each `writable_schema = RESET` makes the connection read the whole
+  schema again, so one a table cost the square of the tables inside the write
+  transaction (measured: 463 of 748 ms for 800 tables, release build). The
+  texts are written by one joined `UPDATE` and checked from one reading, since
+  `sqlite_schema` has no index and a look at it a table reads all of it: the
+  join is indexed by the engine, one `UPDATE` a table is not. What stays
+  quadratic is inside the engine: each `quick_check(table)` walks the schema
+  (measured 16 ms of 37 at 800 tables, 262 ms at 3200), and the other way to
+  ask it, of the whole database, reads every row of every table and refuses
+  for a table no plan touched.
+- **An edit answers ordering as its retypes would.** Effects, annotation
+  boundaries and every pass that orders a retype read the same of each column
+  the edit names.
+- **All or nothing for a plan.** A plan that holds a rebuild carries no edit (the
+  maintainer's decision on #3485): the rebuild's ordering and admission stay as
+  they are. Likewise a plan with a rename, or with a retype that cannot be
+  written, is planned as before.
+- **A view made and dropped moves the schema cookie.** Measured on the bundled
+  3.54.1 in both rollback-journal and WAL mode: after `writable_schema = RESET`
+  alone, a second connection that had read the schema still answers the old type
+  once the transaction has committed, and after the view it reads the new one.
+  `PRAGMA schema_version` is not written by hand. Not a table: `DROP TABLE` also
+  deletes the `sqlite_stat1` and `sqlite_stat4` rows held under its name, which a
+  table renamed away leaves there, and `DROP VIEW` leaves them (measured).
+- **The switch outlives a rollback** (measured), so the guard that owns the
+  plan's transaction turns it off on every way out, and the rehearsal refuses an
+  edit outside such a transaction. The guard also rolls back what a way out left
+  open, then resets, and closes the connection if either fails: an open
+  transaction could be committed with an edit that was never confirmed. The
+  reset follows the rollback: after a rollback alone, a connection that had read
+  the edited text between the reset and the view still answers the edited type
+  (measured).
+- **The text is compared where it is written.** The `UPDATE` names the planned
+  text in its `WHERE`, and the check before it refuses another text, so an edit
+  made since planning is not written over even where the model sees no
+  difference. After the edit, the text, the types as `pragma_table_xinfo`
+  answers them, and `quick_check` of the table are read before the commit.
+  `quick_check` is linear in the table; it is what catches a row the table's own
+  constraints refuse. Both pragmas are asked as statements (DEC-2994.1). The
+  table's name is quoted: a bare `quick_check(2024_orders)` reads the digits as
+  a count of errors and checks the whole database (measured).

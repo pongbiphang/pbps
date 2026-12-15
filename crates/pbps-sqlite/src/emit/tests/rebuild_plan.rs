@@ -59,6 +59,7 @@ fn applied(ddl: &str, seeds: &[(&str, &str)], edit: impl FnOnce(&mut Schema)) ->
         hints.rebuilds.insert(
             base_ids.table_uid(name).expect("recorded").clone(),
             RebuildFacts {
+                text: None,
                 layout: facts.layout,
                 statistics: facts.statistics,
                 age: facts.age,

@@ -217,6 +217,25 @@ pub(crate) fn emit_at(dialect: &Sqlite, changes: &[PlannedChange], position: usi
         kept_text(dialect, &statements)?;
         return Ok(statements);
     }
+    if crate::schema_edit::Edit::of(change).is_some() {
+        // Edits of stored texts that stand together in the plan are one edit
+        // (#3485): the first of the run writes it for all of the run. An edit
+        // with another change before it starts its own, so that no statement
+        // is moved across a change the plan orders between two edits.
+        if position
+            .checked_sub(1)
+            .is_some_and(|before| crate::schema_edit::Edit::of(&changes[before].change).is_some())
+        {
+            return Ok(Vec::new());
+        }
+        let edits: Vec<_> = changes[position..]
+            .iter()
+            .map_while(|p| crate::schema_edit::Edit::of(&p.change))
+            .collect();
+        let statements = crate::schema_edit::statements(&edits)?;
+        kept_text(dialect, &statements)?;
+        return Ok(statements);
+    }
     if need::written_inside_create(changes, change) {
         return Ok(Vec::new());
     }
@@ -264,15 +283,20 @@ pub(crate) fn emit_under(gate: Gate, dialect: &Sqlite, change: &Change) -> Sql {
 /// written, so a default, a check, an index's filter and a view's body are held
 /// alike and a new statement cannot forget to ask. The read is of code only:
 /// a string, a quoted name and a comment are not the words.
+/// An edit's text is such a string, and is read from the check that carries it.
 fn kept_text(dialect: &Sqlite, statements: &[Statement]) -> Result<(), DialectError> {
     if dialect.at_least(BOOLEAN_WORDS) {
         return Ok(());
     }
     for word in ["TRUE", "FALSE"] {
-        if statements
-            .iter()
-            .any(|statement| lexis::has_bare_word(&statement.sql, word))
-        {
+        if statements.iter().any(|statement| {
+            let edited = match statement.schema_edit.as_deref() {
+                Some(pbps_dialect::SchemaEditCheck::Confirm(tables)) => &tables[..],
+                _ => &[],
+            };
+            lexis::has_bare_word(&statement.sql, word)
+                || edited.iter().any(|t| lexis::has_bare_word(&t.text, word))
+        }) {
             return Err(not_built(format!(
                 "`{word}` in text kept in the file, for a project whose floor is {}: SQLite reads \
                  TRUE and FALSE as constants from {BOOLEAN_WORDS}, and as names before it (write 1 \

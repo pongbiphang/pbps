@@ -903,6 +903,18 @@ impl Contract {
         owners: &dyn Owners,
         names: &PlanNames<'_>,
     ) -> Result<(), String> {
+        // An edit's operation is its table's, and what it installs is each
+        // column it retypes, as that column's own retype would (#3485).
+        if let Change::Table(TableChange::EditStoredTypes { columns, .. }) = op.change() {
+            for retype in columns {
+                let reference = ObjectRef {
+                    root: BoundRoot::Recorded(retype.uid.clone()),
+                    part: Selector::Whole,
+                };
+                self.record(index, reference, at, Transition::Produces);
+            }
+            return Ok(());
+        }
         let key = op.key(owners).map_err(|e| e.to_string())?;
         let Some(mut reference) = self.reference(&key, op, owners, names)? else {
             return Ok(());

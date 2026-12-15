@@ -148,7 +148,9 @@ impl Change {
             )],
 Change::Partition(PartitionChange::RebuildPartitionedTable(_)) | Change::Partition(PartitionChange::CopyTableRows(_)) | Change::Partition(PartitionChange::AnalyzeTableTree(_)) => Vec::new(),
             // No dependency part moves but those the rebuild's parts name.
-            Change::Table(TableChange::RebuildTable { .. }) => Vec::new(),
+            Change::Table(TableChange::RebuildTable { .. })
+            // Its columns' new types are appended below.
+            | Change::Table(TableChange::EditStoredTypes { .. }) => Vec::new(),
             Change::Table(TableChange::CreateTable { name, table, .. }) => {
                 let mut parts = vec![direct(Part::Table(name), Effect::Created)];
                 let mut contained = |part| {

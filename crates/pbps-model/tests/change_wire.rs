@@ -41,6 +41,7 @@ const OPS: &[&str] = &[
     "attach_partition",
     "rename_table",
     "rebuild_table",
+    "edit_stored_types",
     "add_column",
     "drop_column",
     "rename_column",
@@ -102,6 +103,11 @@ const ACCEPTED: &[(&str, &str, &str)] = &[
         r"a table rebuild",
         r#"{"op":"rebuild_table","uid":"t_aaaaaa","name":"main.t","before":{"columns":{"id":{"type":"integer","nullable":false}}},"after":{"columns":{"id":{"type":"integer","nullable":true}}},"layout":{"keys":[],"checks":[],"foreign_keys":[],"indexes":[]},"statistics":false,"max_rows":1000000,"rowid":{"taken":null,"given_up":null}}"#,
         r#"{"op":"rebuild_table","uid":"t_aaaaaa","name":"main.t","before":{"columns":{"id":{"type":"integer","nullable":false}}},"after":{"columns":{"id":{"type":"integer","nullable":true}}},"layout":{"keys":[],"checks":[],"foreign_keys":[],"indexes":[]},"statistics":false,"max_rows":1000000,"rowid":{"taken":null,"given_up":null}}"#,
+    ),
+    (
+        r"an edit of stored types",
+        r#"{"op":"edit_stored_types","uid":"t_aaaaaa","name":"main.t","stored":"CREATE TABLE t (id int)","columns":[{"uid":"c_aaaaaa","column":"id","from":"int","to":"bigint"}]}"#,
+        r#"{"op":"edit_stored_types","uid":"t_aaaaaa","name":"main.t","stored":"CREATE TABLE t (id int)","columns":[{"uid":"c_aaaaaa","column":"id","from":"int","to":"bigint"}]}"#,
     ),
     (
         r"ext create",
@@ -211,7 +217,7 @@ const REFUSED: &[(&str, &str, &str, &str)] = &[
     (
         r"planned ext create bad risk",
         r#"{"op":"create_extension","uid":"e_aaaaaa","name":"citext","definition":{"schema":"public","version":"1.6"},"risks":["nope"]}"#,
-        r"unknown variant `nope`, expected one of `rename`, `destructive`, `narrowing`, `not-null`, `constraint`, `data-update`, `data-delete`, `revoke`, `grant-widen`, `numbering`, `row-security`, `type-rebuild`, `extension-code`, `stale-results`, `table-rebuild` at line 1 column 122",
+        r"unknown variant `nope`, expected one of `rename`, `destructive`, `narrowing`, `not-null`, `constraint`, `data-update`, `data-delete`, `revoke`, `grant-widen`, `numbering`, `row-security`, `type-rebuild`, `extension-code`, `stale-results`, `table-rebuild`, `schema-text` at line 1 column 122",
         r"unknown field `risks`, expected one of `uid`, `name`, `definition`, `requires`",
     ),
     (

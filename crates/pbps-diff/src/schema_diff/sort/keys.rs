@@ -170,7 +170,9 @@ pub(in super::super) fn dependency_rank(
         // the dependency is a layering, not a graph. A type change never needs
         // a default that is already there, and the nullability travels inside
         // the type change rather than beside it.
-        Change::Column(ColumnChange::AlterColumnType { .. }) => -1,
+        Change::Column(ColumnChange::AlterColumnType { .. })
+        // It stands where the retypes it replaces would.
+        | Change::Table(TableChange::EditStoredTypes { .. }) => -1,
         // And the old default goes before the type, which makes the three
         // phases a column can need one rank each: drop the default the old
         // type gave meaning to, change the type, install the default written
@@ -439,6 +441,7 @@ pub(in super::super) fn order_key(c: &Change) -> u8 {
         Change::Table(TableChange::CreateTable { .. }) | Change::Partition(PartitionChange::AttachPartition { .. }) => 7,
         Change::Column(ColumnChange::AddColumn { .. }) => 8,
         Change::Column(ColumnChange::AlterColumnType { .. })
+        | Change::Table(TableChange::EditStoredTypes { .. })
         | Change::Column(ColumnChange::AlterColumnNullability { .. })
         | Change::Column(ColumnChange::AlterColumnDefault { .. })
         | Change::Column(ColumnChange::AlterColumnNumbering { .. })
