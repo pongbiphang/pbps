@@ -373,8 +373,12 @@ async fn check(connection: String, owner: String) {
 // These older delete guards remain beside the lazy constraint-count wrapper.
 // Exercise each relation they ask about so removing one cannot borrow another
 // relation's refusal and keep this test green.
+//
+// Only keys the target already holds: a plan that deletes rows beside a key it
+// adds is refused before it is written (DEC-3439.1), so the guard no longer
+// reads the plan's own keys.
 async fn delete_visibility_guards(conn: &mut Conn, owner: &str) {
-    for (planned, parent_filtered) in [(false, false), (true, false), (false, true)] {
+    for parent_filtered in [false, true] {
         conn.execute("SAVEPOINT delete_visibility").await.unwrap();
         let parent = TableName::new("app", "delete_parent");
         let child = TableName::new("app", "delete_child");
@@ -395,9 +399,7 @@ async fn delete_visibility_guards(conn: &mut Conn, owner: &str) {
         ))
         .await
         .unwrap();
-        if !planned {
-            conn.execute("ALTER TABLE app.delete_child ADD CONSTRAINT delete_fk FOREIGN KEY(refid) REFERENCES app.delete_parent(id) ON DELETE CASCADE").await.unwrap();
-        }
+        conn.execute("ALTER TABLE app.delete_child ADD CONSTRAINT delete_fk FOREIGN KEY(refid) REFERENCES app.delete_parent(id) ON DELETE CASCADE").await.unwrap();
         let mut ids = IdsFile::default();
         for table in [&parent, &child] {
             ids.tables
@@ -411,7 +413,7 @@ async fn delete_visibility_guards(conn: &mut Conn, owner: &str) {
             Uid::derived(UidKind::Column, "delete_child.refid", 0),
             child.column("refid"),
         );
-        let mut changes = ChangeSet {
+        let changes = ChangeSet {
             changes: vec![PlannedChange::new(Change::Row(RowChange::DeleteRow {
                 table: parent.clone(),
                 key_column: "id".into(),
@@ -424,21 +426,6 @@ async fn delete_visibility_guards(conn: &mut Conn, owner: &str) {
                 key_type: None,
             }))],
         };
-        if planned {
-            changes.changes.push(PlannedChange::new(Change::Constraint(
-                ConstraintChange::AddForeignKey {
-                    table: child.clone(),
-                    name: "delete_fk".into(),
-                    constraint: Box::new(ForeignKey {
-                        columns: vec!["refid".into()],
-                        references_table: parent.clone(),
-                        references_columns: vec!["id".into()],
-                        on_delete: pbps_model::ReferentialAction::Cascade,
-                        on_update: Default::default(),
-                    }),
-                },
-            )));
-        }
         let names = pbps_model::plan_names::PlanNames::of(&changes.changes, &ids).unwrap();
         let pg = pbps_pg::Postgres::new();
         let probes = pg.preflight_with(&names, &Default::default());
@@ -456,10 +443,10 @@ async fn delete_visibility_guards(conn: &mut Conn, owner: &str) {
                 .try_get_at::<i32>(0)
                 .unwrap(),
             Some(1),
-            "planned={planned}, parent_filtered={parent_filtered}: {}",
+            "parent_filtered={parent_filtered}: {}",
             visibility.sql
         );
-        if !planned && !parent_filtered {
+        if !parent_filtered {
             let delete = pbps_diff::order::singleton(
                 changes.changes[0].clone(),
                 pbps_model::PlanMode::Transactional,
