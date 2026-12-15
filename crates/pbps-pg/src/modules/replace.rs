@@ -7,18 +7,19 @@
 //! four are read from the catalog:
 //!
 //! - [`probe`] asks a scratch holding the recorded state: the statement is
-//!   accepted, the same object is updated with no second one beside it, and no
-//!   new dependency leads back to what depends on the routine;
+//!   accepted, that routine's row is written again with none beside it added or
+//!   rewritten, and no new dependency leads back to what depends on it;
 //! - [`target_facts`] asks the target: nothing stored was computed by the old
 //!   body, no clause the measurements did not cover, and what the replace drops
 //!   and the same plan has to write again.
 //!
 //! Both run inside the caller's transaction.
 
-use std::collections::BTreeSet;
+use std::collections::{BTreeMap, BTreeSet};
 
 use pbps_db::{Conn, DbError, Param};
 use pbps_model::{Module, ModuleId, ModuleKind, ModuleRestate, ObjectLocalName};
+use serde::{Deserialize, Serialize};
 
 use super::{
     CANONICAL_PATH, module_oid, not_in_the_catalog, require_the_callers_transaction, reverse_edge,
@@ -251,6 +252,18 @@ pub async fn target_facts(
     id: &ModuleId,
     kind: ModuleKind,
 ) -> Result<TargetFacts, DbError> {
+    Ok(inspect(conn, id, kind).await?.facts)
+}
+
+/// [`TargetFacts`], with the two things the same reads learn on the way.
+struct Inspected {
+    facts: TargetFacts,
+    oid: i64,
+    /// [`Reach::owners`].
+    owners: BTreeSet<(i64, i64)>,
+}
+
+async fn inspect(conn: &mut Conn, id: &ModuleId, kind: ModuleKind) -> Result<Inspected, DbError> {
     require_the_callers_transaction(conn).await?;
     conn.query(CANONICAL_PATH).await?;
     let Some(oid) = module_oid(conn, id, kind).await? else {
@@ -302,18 +315,94 @@ pub async fn target_facts(
     } else {
         unmeasured_clause(kind, &attributes(conn, oid).await?).map(keeps_the_rebuild)
     };
-    Ok(facts)
+    Ok(Inspected {
+        facts,
+        oid,
+        owners: found.owners,
+    })
 }
 
-/// Where [`recheck`] keeps, for the length of one transaction, which object the
-/// statement is about to replace and which stood beside it.
+/// Where [`recheck`] keeps, for the length of one transaction, what stood
+/// before the statement that replaces `id`.
 const REPLACING: &str = "pbps.replacing_routine";
+
+/// What stood before one replace: what the catalog is held to after it.
+#[derive(Debug, Serialize, Deserialize)]
+struct Standing {
+    /// The routine the statement is said to replace.
+    oid: i64,
+    /// Every routine under its name, by oid, with the version of its row.
+    overloads: BTreeMap<i64, String>,
+    /// What it already used, each as `(catalog, oid)`.
+    used: BTreeSet<(i64, i64)>,
+}
+
+impl Standing {
+    async fn read(conn: &mut Conn, id: &ModuleId, oid: i64) -> Result<Self, DbError> {
+        Ok(Self {
+            oid,
+            overloads: overloads(conn, id).await?,
+            used: uses(conn, oid)
+                .await?
+                .into_iter()
+                .map(|(class, object, _)| (class, object))
+                .collect(),
+        })
+    }
+
+    /// Asked after the statement: why it was not a replace of this routine.
+    ///
+    /// `CREATE OR REPLACE` takes the signature from the definition, not from
+    /// the id, so it can rewrite a sibling overload and leave every oid as it
+    /// was. Only the row versions say which routine it wrote.
+    async fn elsewhere(
+        &self,
+        conn: &mut Conn,
+        id: &ModuleId,
+    ) -> Result<Option<&'static str>, DbError> {
+        let now = overloads(conn, id).await?;
+        Ok(if !now.keys().eq(self.overloads.keys()) {
+            Some("it creates a second routine beside it")
+        } else if now
+            .iter()
+            .any(|(oid, version)| (self.overloads.get(oid) != Some(version)) != (*oid == self.oid))
+        {
+            Some("it rewrites another overload of the name")
+        } else {
+            None
+        })
+    }
+
+    /// Asked after the statement: what the routine uses now, and did not
+    /// before, that already depends on it. `owners` is [`Reach::owners`].
+    async fn cycle(
+        &self,
+        conn: &mut Conn,
+        owners: &BTreeSet<(i64, i64)>,
+    ) -> Result<Option<String>, DbError> {
+        let back: Vec<String> = uses(conn, self.oid)
+            .await?
+            .into_iter()
+            .filter(|(class, object, _)| {
+                !self.used.contains(&(*class, *object)) && owners.contains(&(*class, *object))
+            })
+            .map(|(_, _, described)| pbps_model::escape::Escaped(&described).to_string())
+            .collect();
+        Ok((!back.is_empty()).then(|| {
+            format!(
+                "the new body uses what already depends on it, which no environment built from \
+                 nothing could create: {}",
+                back.join(", ")
+            )
+        }))
+    }
+}
 
 /// The checks an apply repeats inside the transaction of the statement that
 /// replaces `id`, under its lock: nothing stored was computed by the old body,
 /// what the plan restates is still what the object has, and, asked again
-/// after the statement, the same object is standing with no second one beside
-/// it.
+/// after the statement, that routine alone was written again and the new body
+/// closed no dependency cycle.
 ///
 /// A dependent committed by another session between the second ask and the
 /// commit is not seen (ADR-0009 §3).
@@ -324,7 +413,7 @@ pub async fn recheck(
     restate: &ModuleRestate,
     after: bool,
 ) -> Result<(), DbError> {
-    let facts = target_facts(conn, id, kind).await?;
+    let Inspected { facts, oid, owners } = inspect(conn, id, kind).await?;
     if let Some(why) = facts.rebuild {
         return Err(DbError::Refused(why));
     }
@@ -335,11 +424,11 @@ pub async fn recheck(
                 .to_owned(),
         ));
     }
-    let oid = module_oid(conn, id, kind)
-        .await?
-        .ok_or_else(|| not_in_the_catalog(id))?;
-    let standing = format!("{oid}:{:?}", overloads(conn, id).await?);
+    let unreadable =
+        || DbError::Refused("what stood before the replace could not be kept".to_owned());
     if !after {
+        let standing = serde_json::to_string(&Standing::read(conn, id, oid).await?)
+            .map_err(|_| unreadable())?;
         conn.query_with(
             "SELECT pg_catalog.set_config($1, $2, true) AS was_set",
             &[Param::Str(REPLACING), Param::Str(&standing)],
@@ -354,14 +443,23 @@ pub async fn recheck(
         )
         .await?;
     let was = rows.first().map(|r| text(r, "was")).transpose()?;
-    if was.as_deref() != Some(standing.as_str()) {
-        return Err(DbError::Refused(
-            "the statement did not replace the routine that stood there: it created a second one, \
-             or another object"
-                .to_owned(),
-        ));
+    let standing: Standing = was
+        .and_then(|was| serde_json::from_str(&was).ok())
+        .ok_or_else(unreadable)?;
+    let elsewhere = if standing.oid == oid {
+        standing.elsewhere(conn, id).await?
+    } else {
+        Some("another object stands under its signature")
+    };
+    if let Some(why) = elsewhere {
+        return Err(DbError::Refused(format!(
+            "the statement did not replace the routine that stood there: {why}"
+        )));
     }
-    Ok(())
+    match standing.cycle(conn, &owners).await? {
+        Some(why) => Err(DbError::Refused(why)),
+        None => Ok(()),
+    }
 }
 
 /// The objects a routine's body and signature are recorded as using, each as
@@ -398,12 +496,16 @@ async fn uses(conn: &mut Conn, oid: i64) -> Result<Vec<(i64, i64, String)>, DbEr
         .collect()
 }
 
-/// The objects of one kind under the routine's schema and name.
-async fn overloads(conn: &mut Conn, id: &ModuleId) -> Result<BTreeSet<i64>, DbError> {
+/// The routines under the routine's schema and name, each with the version of
+/// its catalog row. **Measured** on 16 and 18: every `CREATE OR REPLACE`, an
+/// identical one too, writes a new row version. `xmin` alone does not show it
+/// where the transaction had already written the row; `ctid` does.
+async fn overloads(conn: &mut Conn, id: &ModuleId) -> Result<BTreeMap<i64, String>, DbError> {
     let name = id.object_name();
     let rows = conn
         .query_with(
-            "SELECT p.oid::int8 AS oid
+            "SELECT p.oid::int8 AS oid,
+                    p.ctid::text || ' ' || p.xmin::text AS version
                FROM pg_catalog.pg_proc p
                JOIN pg_catalog.pg_namespace n ON n.oid = p.pronamespace
               WHERE n.nspname = $1 AND p.proname = $2",
@@ -411,7 +513,12 @@ async fn overloads(conn: &mut Conn, id: &ModuleId) -> Result<BTreeSet<i64>, DbEr
         )
         .await?;
     rows.iter()
-        .map(|row| Ok(row.try_get::<i64>("oid")?.unwrap_or_default()))
+        .map(|row| {
+            Ok((
+                row.try_get::<i64>("oid")?.unwrap_or_default(),
+                text(row, "version")?,
+            ))
+        })
         .collect()
 }
 
@@ -436,12 +543,7 @@ pub async fn probe(
             "the recorded state this plan starts from does not hold it".to_owned(),
         ));
     };
-    let before = overloads(conn, id).await?;
-    let used: BTreeSet<(i64, i64)> = uses(conn, oid)
-        .await?
-        .into_iter()
-        .map(|(class, object, _)| (class, object))
-        .collect();
+    let standing = Standing::read(conn, id, oid).await?;
     let old = attributes(conn, oid).await?;
     let owners = reach(conn, oid).await?.owners;
 
@@ -457,13 +559,10 @@ pub async fn probe(
             };
         }
         conn.query(CANONICAL_PATH).await?;
-        if overloads(conn, id).await? != before
-            || module_oid(conn, id, module.kind).await? != Some(oid)
-        {
-            return Ok(Some(
-                "`CREATE OR REPLACE` creates a second routine beside it rather than replacing it"
-                    .to_owned(),
-            ));
+        if let Some(why) = standing.elsewhere(conn, id).await? {
+            return Ok(Some(format!(
+                "`CREATE OR REPLACE` does not replace it: {why}"
+            )));
         }
         let new = attributes(conn, oid).await?;
         if let Some(clause) = unmeasured_clause(module.kind, &new) {
@@ -475,21 +574,7 @@ pub async fn probe(
         if module.kind == ModuleKind::Procedure && new.cost != old.cost {
             return Ok(Some(keeps_the_rebuild("a changed `COST`")));
         }
-        let back: Vec<String> = uses(conn, oid)
-            .await?
-            .into_iter()
-            .filter(|(class, object, _)| {
-                !used.contains(&(*class, *object)) && owners.contains(&(*class, *object))
-            })
-            .map(|(_, _, described)| pbps_model::escape::Escaped(&described).to_string())
-            .collect();
-        Ok((!back.is_empty()).then(|| {
-            format!(
-                "the new body uses what already depends on it, which no environment built from \
-                 nothing could create: {}",
-                back.join(", ")
-            )
-        }))
+        standing.cycle(conn, &owners).await
     }
     .await;
     match verdict {

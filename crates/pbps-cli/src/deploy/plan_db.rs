@@ -17,23 +17,19 @@ fn replacement_notes(
     proven: &module_replacement::Proven,
 ) -> Vec<(usize, pbps_model::Finding)> {
     use pbps_model::{Change, ModuleChange, ModuleEdit, ModuleId};
-    // A module taken down around another one is split into a drop and a
-    // create, and its note then stands on the create.
-    let written = |id: &ModuleId| {
-        changes
-            .changes
-            .iter()
-            .enumerate()
-            .find_map(|(at, p)| match &p.change {
-                Change::Module(ModuleChange::AlterModule { id: x, edit, .. }) if x == id => {
-                    Some((at, *edit))
-                }
-                Change::Module(ModuleChange::CreateModule { id: x, .. }) if x == id => {
-                    Some((at, ModuleEdit::Rebuild))
-                }
-                _ => None,
-            })
-    };
+    // Where the plan writes each module, read in one pass. A module taken down
+    // around another one is split into a drop and a create, and its note then
+    // stands on the create.
+    let mut written: std::collections::BTreeMap<&ModuleId, (usize, ModuleEdit)> =
+        Default::default();
+    for (at, planned) in changes.changes.iter().enumerate() {
+        let (id, edit) = match &planned.change {
+            Change::Module(ModuleChange::AlterModule { id, edit, .. }) => (id, *edit),
+            Change::Module(ModuleChange::CreateModule { id, .. }) => (id, ModuleEdit::Rebuild),
+            _ => continue,
+        };
+        written.entry(id).or_insert((at, edit));
+    }
     let note = |id: &ModuleId, finding: &str, message: String| {
         pbps_model::Finding::new(
             finding,
@@ -44,7 +40,7 @@ fn replacement_notes(
     };
     let mut out = Vec::new();
     for (id, finding, message) in &proven.notes {
-        let Some((at, edit)) = written(id) else {
+        let Some(&(at, edit)) = written.get(id) else {
             continue;
         };
         if *finding == module_replacement::REBUILD_KEPT {
@@ -65,7 +61,7 @@ fn replacement_notes(
     }
     // Proved, and then taken down by a pass that ran after the proof.
     for id in proven.replaceable.keys() {
-        if let Some((at, ModuleEdit::Rebuild)) = written(id) {
+        if let Some(&(at, ModuleEdit::Rebuild)) = written.get(id) {
             out.push((
                 at,
                 note(

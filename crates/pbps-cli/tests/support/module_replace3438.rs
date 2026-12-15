@@ -202,7 +202,8 @@ fn the_target_is_asked_again(server: &str, image: &str, engine: &str, staged: bo
         "CREATE SCHEMA app;
          CREATE FUNCTION app.f(x integer) RETURNS integer LANGUAGE sql IMMUTABLE AS 'SELECT x + 600';
          CREATE TABLE app.t(y integer);
-         CREATE STATISTICS app.s ON (app.f(y)) FROM app.t;",
+         CREATE STATISTICS app.s ON (app.f(y)) FROM app.t;
+         CREATE FUNCTION app.f(x bigint) RETURNS integer LANGUAGE sql IMMUTABLE AS 'SELECT 700';",
     );
     project.select(Resolver::Docker(image));
     edit(&project, "x + 600", "x + 601");
@@ -227,31 +228,87 @@ fn the_target_is_asked_again(server: &str, image: &str, engine: &str, staged: bo
 
     on_server(project.connection(), "DROP MATERIALIZED VIEW app.m");
     // A plan edited by hand passes admission, so the statement is asked about
-    // once it has run: this one declares another signature under the same
-    // name, which `CREATE OR REPLACE` answers with a second routine.
+    // once it has run. Each edit is one `CREATE OR REPLACE` accepts: it
+    // declares a signature no routine of the name has, or a sibling's.
     let text = std::fs::read_to_string(&plan).unwrap();
-    assert_eq!(text.matches("(x integer)").count(), 1, "{text}");
+    for (from, to, expected) in [
+        (
+            "(x integer)",
+            "(x smallint)",
+            "it creates a second routine beside it",
+        ),
+        ("(x integer)", "(x bigint)", "it rewrites another overload"),
+    ] {
+        assert_eq!(text.matches(from).count(), 1, "{from}: {text}");
+        let forged = plan.with_file_name("forged.json");
+        std::fs::write(&forged, text.replace(from, to)).unwrap();
+        let refused = project.apply(&forged, flags);
+        assert_ne!(super::code(&refused), 0, "{to}: {}", stdout(&refused));
+        assert!(
+            stderr(&refused).contains(expected),
+            "{to}: {}{}",
+            stdout(&refused),
+            stderr(&refused)
+        );
+        assert_eq!(
+            text_of(
+                project.connection(),
+                "SELECT pg_catalog.count(*)::text FROM pg_catalog.pg_proc
+                  WHERE proname = 'f' AND pronamespace = 'app'::pg_catalog.regnamespace",
+            ),
+            "2"
+        );
+        assert!(source(&project, "app.f(integer)").contains("x + 600"));
+        assert!(source(&project, "app.f(bigint)").contains("SELECT 700"));
+    }
+    let before = oid(&project, "app.f(integer)");
+    succeeds(project.apply(&plan, flags));
+    assert_eq!(oid(&project, "app.f(integer)"), before);
+    assert!(source(&project, "app.f(integer)").contains("x + 601"));
+}
+
+/// The scratch refuses a body that uses what depends on the routine; a saved
+/// plan edited by hand is held to the same rule once the statement has run.
+///
+/// The caller arrives after the plan: one that was there when it was made
+/// puts an ordering proof over the plan's statements, which refuses the edit
+/// before any of them runs.
+fn a_cycle_is_refused_at_apply(server: &str, image: &str, engine: &str, staged: bool) {
+    let slug = if staged { "stagedcycle" } else { "cycle" };
+    let project = Project::new(
+        server,
+        &format!("replace3438{slug}{engine}"),
+        "CREATE SCHEMA app;
+         CREATE FUNCTION app.f(x integer) RETURNS integer LANGUAGE sql IMMUTABLE
+             AS 'SELECT x + 600';",
+    );
+    project.select(Resolver::Docker(image));
+    edit(&project, "x + 600", "x + 601");
+    let flags: &[&str] = if staged { &["--staged"] } else { &[] };
+    let (plan, printed) = project.plan("cycle", flags);
+    assert!(printed.contains("restate function"), "{printed}");
+    on_server(
+        project.connection(),
+        "CREATE FUNCTION app.calls(n integer) RETURNS integer LANGUAGE sql
+             BEGIN ATOMIC SELECT app.f(n); END",
+    );
+
+    let text = std::fs::read_to_string(&plan).unwrap();
+    let written = "AS $function$SELECT x + 601$function$";
+    assert_eq!(text.matches(written).count(), 1, "{text}");
     let forged = plan.with_file_name("forged.json");
-    std::fs::write(&forged, text.replace("(x integer)", "(x bigint)")).unwrap();
+    let body = "BEGIN ATOMIC SELECT app.calls(x) + 601; END";
+    std::fs::write(&forged, text.replace(written, body)).unwrap();
     let refused = project.apply(&forged, flags);
     assert_ne!(super::code(&refused), 0, "{}", stdout(&refused));
     assert!(
-        stderr(&refused).contains("did not replace the routine that stood there"),
+        stderr(&refused).contains("the new body uses what already depends on it"),
         "{}{}",
         stdout(&refused),
         stderr(&refused)
     );
-    assert_eq!(
-        text_of(
-            project.connection(),
-            "SELECT pg_catalog.count(*)::text FROM pg_catalog.pg_proc
-              WHERE proname = 'f' AND pronamespace = 'app'::pg_catalog.regnamespace",
-        ),
-        "1"
-    );
-    let before = oid(&project, "app.f(integer)");
+    assert!(source(&project, "app.f(integer)").contains("x + 600"));
     succeeds(project.apply(&plan, flags));
-    assert_eq!(oid(&project, "app.f(integer)"), before);
     assert!(source(&project, "app.f(integer)").contains("x + 601"));
 }
 
@@ -288,4 +345,10 @@ on_each_engine! {
     a_staged_replace_asks_the_target_again_on_pg16,
     a_staged_replace_asks_the_target_again_on_pg18 =>
         |server, image, engine| the_target_is_asked_again(server, image, engine, true);
+    apply_refuses_a_replaced_body_that_closes_a_cycle_on_pg16,
+    apply_refuses_a_replaced_body_that_closes_a_cycle_on_pg18 =>
+        |server, image, engine| a_cycle_is_refused_at_apply(server, image, engine, false);
+    a_staged_replace_refuses_a_body_that_closes_a_cycle_on_pg16,
+    a_staged_replace_refuses_a_body_that_closes_a_cycle_on_pg18 =>
+        |server, image, engine| a_cycle_is_refused_at_apply(server, image, engine, true);
 }

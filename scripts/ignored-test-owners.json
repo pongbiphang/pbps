@@ -1969,7 +1969,11 @@
         "module_replace3438::apply_refuses_a_replace_the_target_no_longer_allows_on_pg16",
         "module_replace3438::apply_refuses_a_replace_the_target_no_longer_allows_on_pg18",
         "module_replace3438::a_staged_replace_asks_the_target_again_on_pg16",
-        "module_replace3438::a_staged_replace_asks_the_target_again_on_pg18"
+        "module_replace3438::a_staged_replace_asks_the_target_again_on_pg18",
+        "module_replace3438::apply_refuses_a_replaced_body_that_closes_a_cycle_on_pg16",
+        "module_replace3438::apply_refuses_a_replaced_body_that_closes_a_cycle_on_pg18",
+        "module_replace3438::a_staged_replace_refuses_a_body_that_closes_a_cycle_on_pg16",
+        "module_replace3438::a_staged_replace_refuses_a_body_that_closes_a_cycle_on_pg18"
       ]
     },
     {
@@ -3748,7 +3752,9 @@
         "replace3438::the_replace_walk_classifies_every_dependent_on_pg16",
         "replace3438::the_replace_walk_classifies_every_dependent_on_pg18",
         "replace3438::a_probe_leaves_the_scratch_catalog_as_it_was_on_pg16",
-        "replace3438::a_probe_leaves_the_scratch_catalog_as_it_was_on_pg18"
+        "replace3438::a_probe_leaves_the_scratch_catalog_as_it_was_on_pg18",
+        "replace3438::the_second_ask_follows_a_row_the_transaction_already_wrote_on_pg16",
+        "replace3438::the_second_ask_follows_a_row_the_transaction_already_wrote_on_pg18"
       ]
     },
     {

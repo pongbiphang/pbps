@@ -921,10 +921,11 @@ Three more rules, all consequences of the model rather than choices:
 
   The consequence of being an annotation is worth stating: adding or removing
   the key is not itself a change, because nothing compares it. It takes effect
-  the next time the plan creates, rebuilds or replaces the routine, which on
-  PostgreSQL is any edit to its definition. `pull` writes the key for the routines the
-  database has open, so a project adopted from a database starts out saying
-  what that database already does.
+  the next time the plan creates or rebuilds the routine. A PostgreSQL routine
+  replaced in place keeps the access it had, so a changed `public_execute:`
+  takes effect on its next create or rebuild. `pull` writes the key for the
+  routines the database has open, so a project adopted from a database starts
+  out saying what that database already does.
 
 - **A module name may not collide with a table or another module.** SQL Server
   keeps them in one `sys.objects` namespace per schema, so `pbps validate`

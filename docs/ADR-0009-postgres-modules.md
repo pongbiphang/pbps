@@ -1415,11 +1415,19 @@ triggers are unchanged.
 A routine is replaced when all five hold:
 
 1. the scratch accepts `CREATE OR REPLACE` with `check_function_bodies` on;
-2. it is the same OID afterwards, with no second object under the name;
+2. it writes that routine's row and no other under the name: the same OID, no
+   second object, and no sibling overload rewritten. The statement takes its
+   signature from the definition, so a sibling can be rewritten with every OID
+   left as it was; only the row versions say which was written;
 3. the engine's own refusals (a changed return type, for one) are the boundary:
    nothing about them is predicted;
 4. nothing stored was computed by the old body (DEC-3438.3);
 5. the new body uses nothing that already depends on the routine.
+
+`apply` holds the target to 2 and 5 again, around the statement itself: a saved
+plan can be edited by hand. A row version is `ctid` with `xmin`. **Measured** on
+16 and 18: every `CREATE OR REPLACE`, an identical one too, writes a new one, and
+where the transaction had already written the row only `ctid` moves.
 
 Limits, each stated because no rule closes it:
 

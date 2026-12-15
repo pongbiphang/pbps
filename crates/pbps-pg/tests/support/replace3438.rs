@@ -2,7 +2,7 @@
 //! proves about replacing it. Both pinned engines.
 
 use super::*;
-use pbps_model::{Module, ModuleId, ModuleKind};
+use pbps_model::{Module, ModuleId, ModuleKind, ModuleRestate};
 use pbps_pg::modules::replace::{self, Probed};
 
 /// A database of its own on one server, holding `setup`.
@@ -192,6 +192,8 @@ const PROBED: &str = "
     CREATE FUNCTION app.many() RETURNS SETOF integer LANGUAGE sql ROWS 10 AS 'SELECT 1';
     CREATE FUNCTION app.few() RETURNS SETOF integer LANGUAGE sql AS 'SELECT 1';
     CREATE PROCEDURE app.run(x integer) LANGUAGE sql AS 'SELECT x';
+    CREATE FUNCTION app.two(x integer) RETURNS integer LANGUAGE sql AS 'SELECT x';
+    CREATE FUNCTION app.two(x bigint) RETURNS integer LANGUAGE sql AS 'SELECT 2';
 ";
 
 async fn a_probe(variable: &str, tag: &str) {
@@ -220,6 +222,11 @@ async fn a_probe(variable: &str, tag: &str) {
             "app.f(integer)",
             function("(x bigint) RETURNS integer LANGUAGE sql AS 'SELECT 1'"),
             "second routine",
+        ),
+        (
+            "app.two(integer)",
+            function("(x bigint) RETURNS integer LANGUAGE sql AS 'SELECT 3'"),
+            "another overload",
         ),
         (
             "app.f(integer)",
@@ -276,6 +283,10 @@ async fn a_probe(variable: &str, tag: &str) {
             "app.f(integer)",
             function("(x integer) RETURNS integer LANGUAGE sql AS 'SELECT x + 1'"),
         ),
+        (
+            "app.two(integer)",
+            function("(x integer) RETURNS integer LANGUAGE sql AS 'SELECT x + 1'"),
+        ),
     ] {
         assert_eq!(
             replace::probe(&mut db.conn, &pg, &routine(signature), &module)
@@ -293,6 +304,45 @@ async fn a_probe(variable: &str, tag: &str) {
             .collect::<std::collections::BTreeSet<_>>()
     };
     assert_eq!(oids(&after), oids(&start));
+    db.conn.execute("ROLLBACK").await.unwrap();
+    db.drop().await;
+}
+
+/// The statement an apply runs between its two asks, written by hand.
+async fn asked_around(conn: &mut Conn, statement: &str) -> Result<(), String> {
+    let id = routine("app.two(integer)");
+    let restate = ModuleRestate::default();
+    replace::recheck(conn, &id, ModuleKind::Function, &restate, false)
+        .await
+        .map_err(|e| e.to_string())?;
+    conn.execute(statement).await.map_err(|e| e.to_string())?;
+    replace::recheck(conn, &id, ModuleKind::Function, &restate, true)
+        .await
+        .map_err(|e| e.to_string())
+}
+
+async fn the_second_ask(variable: &str, tag: &str) {
+    let mut db = Fixture::new(variable, tag, PROBED).await;
+    db.conn.execute("BEGIN").await.unwrap();
+    // A statement of the same transaction wrote the row first, so its `xmin`
+    // is this transaction's already when the replace writes it again.
+    db.conn
+        .execute("GRANT EXECUTE ON FUNCTION app.two(integer) TO pg_monitor")
+        .await
+        .unwrap();
+    asked_around(
+        &mut db.conn,
+        "CREATE OR REPLACE FUNCTION app.two(x integer) RETURNS integer LANGUAGE sql AS 'SELECT x'",
+    )
+    .await
+    .unwrap();
+    let refused = asked_around(
+        &mut db.conn,
+        "CREATE OR REPLACE FUNCTION app.two(x bigint) RETURNS integer LANGUAGE sql AS 'SELECT 3'",
+    )
+    .await
+    .unwrap_err();
+    assert!(refused.contains("another overload"), "{refused}");
     db.conn.execute("ROLLBACK").await.unwrap();
     db.drop().await;
 }
@@ -319,4 +369,16 @@ async fn a_probe_leaves_the_scratch_catalog_as_it_was_on_pg16() {
 #[ignore = "needs a live PostgreSQL 18; set PBPS_TEST_PG_DB"]
 async fn a_probe_leaves_the_scratch_catalog_as_it_was_on_pg18() {
     a_probe("PBPS_TEST_PG_DB", "probe3438").await;
+}
+
+#[tokio::test]
+#[ignore = "requires a PostgreSQL 16 fixture"]
+async fn the_second_ask_follows_a_row_the_transaction_already_wrote_on_pg16() {
+    the_second_ask("PBPS_TEST_PG_OLD_DB", "replace3438b16").await;
+}
+
+#[tokio::test]
+#[ignore = "requires a PostgreSQL 18 fixture"]
+async fn the_second_ask_follows_a_row_the_transaction_already_wrote_on_pg18() {
+    the_second_ask("PBPS_TEST_PG_DB", "replace3438b18").await;
 }
