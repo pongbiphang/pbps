@@ -1691,6 +1691,7 @@ mod tests {
                     id: "app.v".parse().unwrap(),
                     module: Box::new(view("SELECT id FROM app.t")),
                     edit: pbps_model::ModuleEdit::Replace,
+                    restate: Default::default(),
                 }),
             ],
         );
@@ -1756,6 +1757,7 @@ mod tests {
                         id: "app.v".parse().unwrap(),
                         module: Box::new(view(definition)),
                         edit: pbps_model::ModuleEdit::Replace,
+                        restate: Default::default(),
                     }),
                 ]
                 .into_iter()
@@ -3995,6 +3997,7 @@ mod dependency_facts_tests {
                     id: "app.v_t".parse().unwrap(),
                     module: Box::new(view("SELECT id, k FROM app.t")),
                     edit: pbps_model::ModuleEdit::Replace,
+                    restate: Default::default(),
                 })),
             ],
         };

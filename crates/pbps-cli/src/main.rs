@@ -7585,6 +7585,7 @@ mod tests {
             id: "app.f(integer)".parse().unwrap(),
             module: routine_module(),
             edit: pbps_model::ModuleEdit::Rebuild,
+            restate: Default::default(),
         })
     }
 
@@ -8250,6 +8251,7 @@ mod tests {
                     options: Default::default(),
                 }),
                 edit,
+                restate: Default::default(),
             },
         ))];
         if decided {

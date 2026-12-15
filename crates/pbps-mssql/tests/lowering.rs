@@ -148,6 +148,7 @@ fn a_module_drop_releases_the_module_and_a_create_does_not() {
             id,
             module: Box::new(module),
             edit: pbps_model::ModuleEdit::Replace,
+            restate: Default::default(),
         }),
         Strategy::default(),
     );

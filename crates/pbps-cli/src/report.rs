@@ -3331,6 +3331,7 @@ mod tests {
                 id: id.clone(),
                 module: module(ModuleKind::Trigger),
                 edit: pbps_model::ModuleEdit::Replace,
+                restate: Default::default(),
             })),
             "~ restate trigger"
         );

@@ -576,6 +576,7 @@ fn a_released_input_is_retyped_or_dropped_after_its_release() {
                 options: Default::default(),
             }),
             edit: pbps_model::ModuleEdit::Rebuild,
+            restate: Default::default(),
         })
     };
     for change in [drop_trigger("app.t"), alter_trigger()] {

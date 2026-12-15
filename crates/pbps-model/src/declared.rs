@@ -1758,6 +1758,7 @@ mod tests {
                 id: "dbo.v".parse().unwrap(),
                 module: Box::new(view("SELECT 2")),
                 edit: crate::ModuleEdit::Replace,
+                restate: Default::default(),
             }),
             Change::Module(ModuleChange::CreateModule {
                 id: "dbo.w".parse().unwrap(),

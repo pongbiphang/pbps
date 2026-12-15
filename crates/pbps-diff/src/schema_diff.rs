@@ -706,6 +706,8 @@ pub(crate) fn diff_partial_rebuilding(
         declared.schema,
         &names_changing_hands(base, declared),
         dialect,
+        hints,
+        also,
         &mut changes,
     );
     refuse_computed_dependencies(

@@ -84,11 +84,13 @@ fn assert_observational(shape: Shape) {
             id: f.clone(),
             module: Box::new(after.modules[&f].clone()),
             edit: pbps_model::ModuleEdit::Replace,
+            restate: Default::default(),
         })),
         PlannedChange::new(Change::Module(ModuleChange::AlterModule {
             id: g.clone(),
             module: Box::new(after.modules[&g].clone()),
             edit: pbps_model::ModuleEdit::Replace,
+            restate: Default::default(),
         })),
         PlannedChange::new(Change::Column(ColumnChange::AlterColumnType {
             uid: cid,

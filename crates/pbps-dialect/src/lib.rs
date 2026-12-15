@@ -359,6 +359,10 @@ pub struct Statement {
     /// The declared type this statement leaves, vetted before its transaction commits.
     pub declared_type: Option<DeclaredTypeStatement>,
 
+    /// The routine this statement replaces where it stands, whose conditions
+    /// for that are asked again around it, in its transaction (#3438).
+    pub replaces: Option<Box<pbps_model::ModuleId>>,
+
     /// The package this statement installs, vetted before its transaction commits.
     pub extension: Option<ExtensionStatement>,
 
@@ -706,6 +710,7 @@ impl Statement {
             drop_guard: None,
             execution: None,
             declared_type: None,
+            replaces: None,
             extension: None,
             search: None,
             introduces: None,

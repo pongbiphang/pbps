@@ -506,6 +506,7 @@ fn tracked_in_place_module_edits_keep_annotation_removal_boundaries() {
                     id: "app.f".parse().unwrap(),
                     module: Box::new(f.after.modules[&"app.f".parse().unwrap()].clone()),
                     edit: pbps_model::ModuleEdit::Replace,
+                    restate: Default::default(),
                 }),
                 Change::Module(ModuleChange::DropModule {
                     id: "app.g".parse().unwrap(),

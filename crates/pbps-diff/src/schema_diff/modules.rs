@@ -76,11 +76,37 @@ pub fn module_delta(
     }
 }
 
+/// The change for a module that keeps its identity and is stated again: in
+/// place where the caller proved a replace (#3438), and otherwise the dialect's
+/// edit. A module the caller asks to have rebuilt, or one an enum's swap takes
+/// down, is rebuilt whatever was proved of its own text.
+fn altered(
+    id: &ModuleId,
+    module: &Module,
+    dialect: &(impl Dialect + ?Sized),
+    hints: &Hints,
+    also: &BTreeSet<ModuleId>,
+) -> Change {
+    let proven = hints.replaceable.get(id).filter(|_| !also.contains(id));
+    let (edit, restate) = match proven {
+        Some(restate) => (ModuleEdit::Replace, restate.clone()),
+        None => (dialect.module_edit(), Default::default()),
+    };
+    Change::Module(ModuleChange::AlterModule {
+        id: id.clone(),
+        module: Box::new(module.clone()),
+        edit,
+        restate,
+    })
+}
+
 pub(super) fn diff_modules(
     base: &Schema,
     declared: &Schema,
     changing_hands: &BTreeSet<TableName>,
     dialect: &(impl Dialect + ?Sized),
+    hints: &Hints,
+    also: &BTreeSet<ModuleId>,
     changes: &mut Vec<Change>,
 ) {
     for (id, module) in &declared.modules {
@@ -106,11 +132,7 @@ pub(super) fn diff_modules(
             }
             Some(before) => match module_delta(before, module, dialect) {
                 ModuleDelta::Unchanged => {}
-                ModuleDelta::Alter => changes.push(Change::Module(ModuleChange::AlterModule {
-                    id: id.clone(),
-                    module: Box::new(module.clone()),
-                    edit: dialect.module_edit(),
-                })),
+                ModuleDelta::Alter => changes.push(altered(id, module, dialect, hints, also)),
                 ModuleDelta::Rebuild => {
                     changes.push(Change::Module(ModuleChange::DropModule {
                         id: id.clone(),
@@ -223,11 +245,8 @@ pub(super) fn rebind_modules(
             && base.schema.modules.contains_key(&id)
             && let Some(module) = declared.schema.modules.get(&id)
         {
-            changes.push(Change::Module(ModuleChange::AlterModule {
-                id,
-                module: Box::new(module.clone()),
-                edit: dialect.module_edit(),
-            }));
+            // An unchanged declaration: nothing was proved of it.
+            changes.push(altered(&id, module, dialect, &Hints::default(), also));
         }
     }
     // A module over a rebuilt enum's column cannot be restated in place after

@@ -863,6 +863,7 @@ mod tests {
                     options: Default::default(),
                 }),
                 edit: pbps_model::ModuleEdit::Rebuild,
+                restate: Default::default(),
             })]);
             let v = verdict(
                 level,

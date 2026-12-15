@@ -98,6 +98,7 @@ fn altering_a_function_while_a_computed_column_calling_it_stands_is_refused_by_n
                 id: id.clone(),
                 module: Box::new(module.clone()),
                 edit: pbps_model::ModuleEdit::Replace,
+                restate: Default::default(),
             }),
             Change::Column(ColumnChange::AddComputedColumn {
                 table: t(),
@@ -254,6 +255,7 @@ fn a_computed_column_rewritten_off_a_function_does_not_hold_the_function_back() 
                 id: id.clone(),
                 module: Box::new(module.clone()),
                 edit: pbps_model::ModuleEdit::Replace,
+                restate: Default::default(),
             }),
         ]
     };
@@ -1725,6 +1727,7 @@ fn connected_call_candidates_include_payloads_and_old_bindings_without_computed_
                 id: caller,
                 module: Box::new(payload),
                 edit: pbps_model::ModuleEdit::Replace,
+                restate: Default::default(),
             },
         ))],
     };

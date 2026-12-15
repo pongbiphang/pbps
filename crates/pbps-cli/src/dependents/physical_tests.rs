@@ -97,6 +97,7 @@ fn changes(detach: bool, rebuild_first: bool) -> ChangeSet {
             options: Default::default(),
         }),
         edit: pbps_model::ModuleEdit::Rebuild,
+        restate: Default::default(),
     });
     let changes = if rebuild_first {
         vec![rebuild, transition]
@@ -479,6 +480,7 @@ async fn inherited_scope_case(rebuild_first: bool, conflicting_function: bool) {
         id: root,
         module: Box::new(module),
         edit: pbps_model::ModuleEdit::Rebuild,
+        restate: Default::default(),
     });
     let attach = Change::Partition(PartitionChange::AttachPartition {
         uid: uid("t_bbbbbb"),

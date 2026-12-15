@@ -107,6 +107,8 @@ mod index_gist2448;
 mod index_policy2448;
 #[path = "support/last_column2963.rs"]
 mod last_column2963;
+#[path = "support/replace3438.rs"]
+mod replace3438;
 #[path = "support/sequences2721.rs"]
 mod sequences2721;
 #[path = "support/text_search2728.rs"]
@@ -32474,6 +32476,7 @@ async fn drop_blockers_follow_prior_renames_and_refuse_missing_existing_targets(
                 options: Default::default(),
             }),
             edit: pbps_model::ModuleEdit::Rebuild,
+            restate: Default::default(),
         }),
         dropping_column(&s, "id"),
     ]);

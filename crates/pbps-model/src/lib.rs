@@ -140,8 +140,8 @@ pub use ids::{
 pub use intent::Intent;
 pub use managed_type::{DomainDelta, DomainHalf, EnumPlacement, EnumRebuildStep, ManagedType};
 pub use module::{
-    Hints, Module, ModuleDeps, ModuleId, ModuleIdError, ModuleKind, ModuleOptions, ObjectName,
-    PublicExecute, RebuildFacts, RoutineArg, RoutineArgError, RoutineId,
+    Hints, Module, ModuleDeps, ModuleId, ModuleIdError, ModuleKind, ModuleOptions, ModuleRestate,
+    ObjectName, PublicExecute, RebuildFacts, RoutineArg, RoutineArgError, RoutineId,
 };
 pub use name::{
     ColumnName, ColumnRef, NameError, ObjectLocalName, RoleName, TableName, check_segment,

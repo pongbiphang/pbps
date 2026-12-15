@@ -1767,6 +1767,7 @@ fn drop_blockers_allows_unreferenced_drops_and_self_fks_and_clears_earlier_plan_
                     options: Default::default(),
                 }),
                 edit: pbps_model::ModuleEdit::Replace,
+                restate: Default::default(),
             }),
             Change::Module(ModuleChange::DropModule {
                 id: ModuleId::Named(TableName::new("main", "v_safe")),
@@ -3104,6 +3105,7 @@ fn an_edit_of_a_managed_trigger_does_not_collide_with_its_own_row() {
                 id: trigger_id("g", table),
                 module: Box::new(a_trigger(table)),
                 edit: pbps_model::ModuleEdit::Replace,
+                restate: Default::default(),
             })],
         ] {
             names_check(&catalog, &[("g", table)], &desired, changes).expect("its own name");

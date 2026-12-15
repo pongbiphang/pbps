@@ -2260,6 +2260,7 @@ mod tests {
                         id,
                         module,
                         edit: pbps_model::ModuleEdit::Replace,
+                        restate: Default::default(),
                     })
                 } else {
                     Change::Module(ModuleChange::CreateModule { id, module })

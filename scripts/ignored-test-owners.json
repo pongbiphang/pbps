@@ -3734,7 +3734,11 @@
         "drop_requirements2400::the_drop_lock_covers_partitions_and_blocks_a_writer_through_the_drop_on_postgres_18",
         "drop_requirements2400::the_drop_lock_covers_partitions_and_blocks_a_writer_through_the_drop_on_postgres_16",
         "drop_requirements2400::requirements_and_conversions_admit_a_function_with_a_built_in_only_body",
-        "dependency_facts2987::differential_dependency_facts_never_answer_unaffected_when_a_surface_rebinds"
+        "dependency_facts2987::differential_dependency_facts_never_answer_unaffected_when_a_surface_rebinds",
+        "replace3438::the_replace_walk_classifies_every_dependent_on_pg16",
+        "replace3438::the_replace_walk_classifies_every_dependent_on_pg18",
+        "replace3438::a_probe_leaves_the_scratch_catalog_as_it_was_on_pg16",
+        "replace3438::a_probe_leaves_the_scratch_catalog_as_it_was_on_pg18"
       ]
     },
     {

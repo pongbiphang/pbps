@@ -1425,6 +1425,7 @@ fn the_sequence_names_the_triggers_a_plan_drops_and_the_tables_of_those_it_makes
             id: trigger("altered", "a"),
             module: body("altered"),
             edit: pbps_model::ModuleEdit::Replace,
+            restate: Default::default(),
         }),
         planned(pbps_model::ModuleChange::CreateModule {
             id: view(),

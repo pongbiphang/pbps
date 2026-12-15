@@ -1361,6 +1361,7 @@ mod tests {
                     options: Default::default(),
                 }),
                 edit: pbps_model::ModuleEdit::Replace,
+                restate: Default::default(),
             },
         )]);
         assert!(!pbps_diff::order::deployment::dropped_modules(&rebuilt).is_empty());

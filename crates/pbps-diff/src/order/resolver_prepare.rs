@@ -417,6 +417,7 @@ pub(crate) fn changes(
                 id,
                 module,
                 edit: ModuleEdit::Rebuild,
+                ..
             }) => {
                 vec![
                     Change::Module(ModuleChange::DropModule {

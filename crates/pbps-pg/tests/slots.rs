@@ -215,6 +215,7 @@ fn a_constraint_trigger_releases_its_own_and_its_clones_constraint_slots() {
                 id: trigger.clone(),
                 module: Box::new(module(will)),
                 edit: pbps_model::ModuleEdit::Rebuild,
+                restate: Default::default(),
             }),
         ]
         .into_iter()
@@ -359,6 +360,7 @@ fn an_arriving_partition_claims_a_constraint_clone_only_until_its_parent_release
                     id: id.clone(),
                     module: Box::new(trigger(will)),
                     edit: pbps_model::ModuleEdit::Rebuild,
+                    restate: Default::default(),
                 }),
             ]
             .into_iter()
@@ -514,6 +516,7 @@ fn an_attach_claims_its_standing_checks_instead_of_its_final_checks() {
             id: id.clone(),
             module: Box::new(module(false)),
             edit: pbps_model::ModuleEdit::Rebuild,
+            restate: Default::default(),
         }));
         let changes: Vec<_> = changes.into_iter().map(PlannedChange::new).collect();
         let names = PlanNames::of(&changes, &ids).unwrap();

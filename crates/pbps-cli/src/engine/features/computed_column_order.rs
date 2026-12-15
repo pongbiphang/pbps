@@ -464,6 +464,7 @@ mod tests {
             id: ModuleId::Named(table("f")),
             module: function(),
             edit: pbps_model::ModuleEdit::Replace,
+            restate: Default::default(),
         })
     }
 

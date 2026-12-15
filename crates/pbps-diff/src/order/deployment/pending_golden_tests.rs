@@ -97,6 +97,7 @@ fn dependent_meetings_keep_the_reference_pending_default_templates() {
                         id: id.clone(),
                         module: Box::new(s.after.modules[&id].clone()),
                         edit: pbps_model::ModuleEdit::Rebuild,
+                        restate: Default::default(),
                     }));
                     let mut plan = crate::order::propose(ChangeSet {
                         changes: changes.into_iter().map(PlannedChange::new).collect(),

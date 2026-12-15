@@ -142,6 +142,7 @@ fn policy_setup_follows_modules_and_columns_for_both_origins() {
             id: "app.allowed(integer)".parse().unwrap(),
             module,
             edit: pbps_model::ModuleEdit::Replace,
+            restate: Default::default(),
         }),
         Change::Permission(GrantChange::PublicExecution {
             routine: "app.allowed(integer)".parse().unwrap(),

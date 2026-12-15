@@ -448,6 +448,7 @@ fn a_module_edit_is_a_new_instance_only_where_its_change_rebuilds_it() {
             id: id.clone(),
             module: Box::new(module.clone()),
             edit,
+            restate: Default::default(),
         }))
     };
     let logical = [

@@ -25,7 +25,7 @@ use std::collections::{BTreeMap, BTreeSet};
 use std::fmt;
 
 use crate::data::{Cell, DataMode, Row, RowKey, Value};
-use crate::module::{Module, ModuleId, ModuleKind, ObjectName, RoutineId};
+use crate::module::{Module, ModuleId, ModuleKind, ModuleRestate, ObjectName, RoutineId};
 use crate::name::{ColumnRef, TableName};
 use crate::role::{GrantTarget, Permission};
 use crate::schema::{
@@ -715,6 +715,10 @@ pub enum ModuleChange {
         id: ModuleId,
         module: Box<Module>,
         edit: ModuleEdit,
+        /// What the edit drops and the same statement writes again (#3438).
+        /// Empty for a rebuild, which carries what it can by other changes.
+        #[serde(default, skip_serializing_if = "ModuleRestate::is_empty")]
+        restate: ModuleRestate,
     },
     DropModule {
         id: ModuleId,
@@ -4792,6 +4796,7 @@ mod tests {
             id: "dbo.active_customer".parse().unwrap(),
             module: Box::new(a_view()),
             edit: crate::ModuleEdit::Replace,
+            restate: Default::default(),
         });
         let drop = Change::Module(ModuleChange::DropModule {
             id: "dbo.active_customer".parse().unwrap(),
@@ -4872,6 +4877,7 @@ mod tests {
                 id: id.clone(),
                 module: Box::new(a_view()),
                 edit: crate::ModuleEdit::Replace,
+                restate: Default::default(),
             });
             let dropped = Change::Module(ModuleChange::DropModule {
                 id,

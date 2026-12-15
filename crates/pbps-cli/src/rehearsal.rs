@@ -1605,6 +1605,7 @@ mod tests {
                 id: name.clone(),
                 module: Box::new(view("SELECT 2 AS two")),
                 edit: pbps_model::ModuleEdit::Rebuild,
+                restate: Default::default(),
             }))],
         };
         let (structural, spelling) = classify(&remaining, &engine, &pbps_pg::Postgres::new());
@@ -2053,6 +2054,7 @@ mod tests {
                 id: "app.v".parse().unwrap(),
                 module: Box::new(view("SELECT 1 AS one")),
                 edit: pbps_model::ModuleEdit::Rebuild,
+                restate: Default::default(),
             }))],
         };
         assert!(respelt(&module, &Schema::default(), &pbps_pg::Postgres::new()).is_empty());

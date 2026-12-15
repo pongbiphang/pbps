@@ -1917,6 +1917,7 @@ mod tests {
             id: view_id.clone(),
             module: view_module("SELECT 1"),
             edit: pbps_model::ModuleEdit::Replace,
+            restate: Default::default(),
         })]);
         gate(&alter_view, false).expect("unstaged view edit passes");
 
@@ -4049,6 +4050,7 @@ mod tests {
                     id: v_id,
                     module: view_module("SELECT 2"),
                     edit: pbps_model::ModuleEdit::Replace,
+                    restate: Default::default(),
                 })],
             )
             .expect("edit view alone passes every PlanSession position");
@@ -4083,6 +4085,7 @@ mod tests {
                     id: v_id,
                     module: view_module("SELECT id + 1 AS id FROM items"),
                     edit: pbps_model::ModuleEdit::Replace,
+                    restate: Default::default(),
                 })],
             )
             .expect("edit view with managed reader passes every PlanSession position");
@@ -4334,6 +4337,7 @@ mod tests {
                     id: solo.clone(),
                     module: view_module("SELECT id + 1 AS id FROM items"),
                     edit: pbps_model::ModuleEdit::Replace,
+                    restate: Default::default(),
                 })],
             )
             .expect("unreferenced edit passes");
@@ -4535,6 +4539,7 @@ mod tests {
             id: v.clone(),
             module: view_module("SELECT a + 1 AS a FROM t"),
             edit: pbps_model::ModuleEdit::Replace,
+            restate: Default::default(),
         })];
         let drop_v = vec![Change::Module(ModuleChange::DropModule {
             id: v.clone(),
@@ -4842,6 +4847,7 @@ mod tests {
                 id: ModuleId::Named(TableName::new("main", "v_solo")),
                 module: view_module("SELECT id FROM solo"),
                 edit: pbps_model::ModuleEdit::Replace,
+                restate: Default::default(),
             })],
         )
         .expect("view edit passes");
@@ -4938,6 +4944,7 @@ mod tests {
                     id: ModuleId::Named(TableName::new("main", "v_solo")),
                     module: opt_mod,
                     edit: pbps_model::ModuleEdit::Replace,
+                    restate: Default::default(),
                 }),
             ),
             (
@@ -5113,6 +5120,7 @@ mod tests {
             id: id("main.v"),
             module: written.clone(),
             edit: pbps_model::ModuleEdit::Replace,
+            restate: Default::default(),
         }]);
         assert!(rewritten(&before, &before, &after, &restated).is_empty());
         let made_again = of_modules(vec![
@@ -5131,6 +5139,7 @@ mod tests {
             id: id("main.w"),
             module: written,
             edit: pbps_model::ModuleEdit::Replace,
+            restate: Default::default(),
         }]);
         assert_eq!(rewritten(&before, &before, &after, &another).len(), 1);
     }
@@ -5178,6 +5187,7 @@ mod tests {
                 id: id("main.v"),
                 module: Box::new(view("SELECT 3")),
                 edit: pbps_model::ModuleEdit::Replace,
+                restate: Default::default(),
             },
             ModuleChange::DropModule {
                 id: id("main.w"),
@@ -5200,6 +5210,7 @@ mod tests {
             id: id("main.v"),
             module: Box::new(view("SELECT 3")),
             edit: pbps_model::ModuleEdit::Replace,
+            restate: Default::default(),
         }]);
         let kept = left_unwritten(&managed, &one);
         assert_eq!(kept, BTreeSet::from([&id("main.w")]));
