@@ -12,8 +12,9 @@
 //! entry is left as the changes found it, so the engine refuses them by name:
 //! an offline plan writes no rebuild.
 //!
-//! A rebuild is planned only where the plan leaves its table's name and columns
-//! as they are ([`refuse_beside_columns`], DEC-2950.42).
+//! A rebuild is planned only where the plan keeps its table's name and every
+//! standing column under its name ([`refuse_beside_columns`], DEC-2950.42). A
+//! column `ADD COLUMN` takes may be added beside it (DEC-3544.1).
 //!
 //! Where all a plan would rebuild for is retypes the dialect can write into the
 //! stored definitions ([`Dialect::retype_stored`]), it gets one
@@ -77,10 +78,10 @@ pub(super) fn add_heads(
     let mut moving: BTreeSet<TableName> = BTreeSet::new();
     let mut editable = !stored.is_empty();
     for change in read(changes.iter()) {
-        if let Some(table) = moved(change) {
+        if let Some(table) = moved(change, dialect) {
             moving.insert(table.clone());
         }
-        editable = editable && stands_beside_an_edit(change, &stored);
+        editable = editable && stands_beside_an_edit(change, dialect, &stored);
     }
     if editable && let Some(edits) = stored_edits(base, identity, dialect, hints, &stored, changes)
     {
@@ -130,8 +131,14 @@ pub(super) fn add_heads(
 /// Whether `change` leaves it possible to edit the stored text of the tables
 /// `edited`. A rename anywhere rewrites other stored texts (a parent's rewrites
 /// its child's `REFERENCES`), and of an edited table only what writes nothing
-/// into that text may stand beside the retypes.
-fn stands_beside_an_edit(change: &Change, edited: &BTreeSet<&TableName>) -> bool {
+/// into that text may stand beside the retypes, or what writes into it after
+/// them: the sort puts every edit ahead of the columns a plan adds
+/// (DEC-3544.1).
+fn stands_beside_an_edit(
+    change: &Change,
+    dialect: &(impl Dialect + ?Sized),
+    edited: &BTreeSet<&TableName>,
+) -> bool {
     if matches!(
         change,
         Change::Table(TableChange::RenameTable { .. })
@@ -143,6 +150,8 @@ fn stands_beside_an_edit(change: &Change, edited: &BTreeSet<&TableName>) -> bool
         return true;
     }
     keeps_the_type_alone(change)
+        || (matches!(change, Change::Column(ColumnChange::AddColumn { .. }))
+            && !dialect.needs_table_rebuild(change))
         || matches!(
             change,
             Change::Column(ColumnChange::SetColumnDeprecated { .. })
@@ -325,13 +334,14 @@ pub fn unplanned_rebuilds(
         .collect()
 }
 
-/// The table whose columns, column names or own name `change` moves, under the
-/// name the plan declares.
-fn moved(change: &Change) -> Option<&TableName> {
-    if let Change::Column(
-        ColumnChange::AddColumn { table, .. } | ColumnChange::RenameColumn { table, .. },
-    ) = change
-    {
+/// The table whose standing columns, column names or own name `change` moves,
+/// under the name the plan declares. A column `ADD COLUMN` takes is appended
+/// and moves none; one that only a rebuild could add counts (DEC-3544.1).
+fn moved<'a>(change: &'a Change, dialect: &(impl Dialect + ?Sized)) -> Option<&'a TableName> {
+    if let Change::Column(ColumnChange::AddColumn { table, .. }) = change {
+        return dialect.needs_table_rebuild(change).then_some(table);
+    }
+    if let Change::Column(ColumnChange::RenameColumn { table, .. }) = change {
         return Some(table);
     }
     if let Change::Column(ColumnChange::DropColumn { column, .. }) = change {
@@ -344,9 +354,10 @@ fn moved(change: &Change) -> Option<&TableName> {
 }
 
 /// A rebuild writes the whole table again from the declared text, so what that
-/// text binds moves with any name or column the same plan moves, and SQLite says
-/// nothing of it. It is planned only where they stand, and each other plan is
-/// refused (DEC-2950.42).
+/// text binds moves with any name or standing column the same plan moves, and
+/// SQLite says nothing of it. It is planned only where they stand, and each
+/// other plan is refused (DEC-2950.42). A column appended as `ADD COLUMN` would
+/// append it binds what it would bind there, and stands beside (DEC-3544.1).
 ///
 /// Asked of the changes alone, so that an offline plan and a connected one
 /// answer alike; and of a plan, never of a comparison, which writes nothing.
@@ -363,7 +374,7 @@ pub(super) fn refuse_beside_columns(
     // a table that stands has anything that moves.
     let mut tables: BTreeMap<&TableName, (Vec<&Change>, Vec<&Change>)> = BTreeMap::new();
     for change in read(changes()) {
-        let moving = moved(change);
+        let moving = moved(change, dialect);
         if let Some(table) = moving.or_else(|| change.table())
             && asked.contains_key(table)
         {
@@ -421,9 +432,9 @@ fn why_beside(moves: &[&Change], rest: &[&Change], dialect: &(impl Dialect + ?Si
     }
     format!(
         "the plan would {said}, beside what needs the table rebuilt ({}), and a rebuild is planned \
-         only where the table keeps its name and its columns; make the column or name change and \
-         the other changes in separate plans; each plan is checked when it is made, and may itself \
-         be refused (#3544)",
+         only where the table keeps its name and every column under its name; make the column or \
+         name change and the other changes in separate plans; each plan is checked when it is \
+         made, and may itself be refused (#3544)",
         needing.join(", ")
     )
 }

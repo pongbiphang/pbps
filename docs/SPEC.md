@@ -3632,9 +3632,11 @@ The plan is refused by name, and no plan file is written:
   holds, or anything else in its stored text that a rebuild would not write
   back;
 - for a table with more rows than the cap on the step, 1,000,000;
-- where the plan also adds, drops or renames a column of the table, or renames
-  the table: a rebuild is planned only where the table keeps its name and its
-  columns (DEC-2950.42). Offline too. The refusal asks for the column or name
+- where the plan also drops or renames a column of the table, renames the
+  table, or adds a column `ADD COLUMN` does not take: a rebuild is planned only
+  where the table keeps its name and every column under its name (DEC-2950.42).
+  A column `ADD COLUMN` takes is added by the same plan, as a part of the
+  rebuild (DEC-3544.1). Offline too. The refusal asks for the column or name
   change and the other changes in separate plans, and promises nothing about
   them: each is checked when it is made, and may itself be refused (#3544).
   Where the add or drop can itself be made only by a rebuild, as a column
@@ -3664,10 +3666,12 @@ A column's retype is written this way only where:
   the same table but for that type.
 
 It is written only where the whole plan holds no rebuild and no rename of a
-table or column, every retype of every retyped table can be written, and
-nothing else is changed of those tables' columns or constraints: indexes, rows,
-comments and deprecation marks may stand beside it. Otherwise every change is
-planned as before. A table a foreign key holds from a rebuild, beside another
+table or column, every retype of every retyped table can be written, and no
+standing column or constraint of those tables is otherwise changed: columns
+`ADD COLUMN` takes, indexes, rows, comments and deprecation marks may stand
+beside it. Such a column is added after the edit, which is made against the
+stored text the plan read (DEC-3544.1). Otherwise every change is planned as
+before. A table a foreign key holds from a rebuild, beside another
 table that needs one, is refused, and the refusal says the retype alone needs
 no rebuild.
 

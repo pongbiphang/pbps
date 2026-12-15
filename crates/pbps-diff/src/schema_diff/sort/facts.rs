@@ -979,6 +979,13 @@ impl SortFacts<'_> {
             declared,
             ..
         } = self;
+        // The edit is made against the whole stored text the plan read, which
+        // an added column changes, so every edit goes ahead of every add
+        // (DEC-3544.1). A rank of its own, which keeps the edits of one run
+        // together (DEC-3485.1).
+        if matches!(c, Change::Table(TableChange::EditStoredTypes { .. })) {
+            return (order_key(c), 0);
+        }
         if matches!(
             c,
             Change::Type(TypeChange::CreateType { .. })

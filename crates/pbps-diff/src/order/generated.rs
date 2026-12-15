@@ -1317,6 +1317,32 @@ pub(super) fn plan_constraints<S>(
     )
 }
 
+/// An edit of stored type words is made against the whole stored text the plan
+/// read, which a column added to the table changes: what holds the edit back
+/// holds those columns back with it (DEC-3544.1).
+#[allow(clippy::wildcard_enum_match_arm)]
+fn stored_edits_first(cs: &ChangeSet, out: &mut Schedule) {
+    let edits: BTreeMap<&TableName, usize> = cs
+        .changes
+        .iter()
+        .enumerate()
+        .filter_map(|(at, p)| match &p.change {
+            Change::Table(TableChange::EditStoredTypes { name, .. }) => Some((name, at)),
+            _ => None,
+        })
+        .collect();
+    if edits.is_empty() {
+        return;
+    }
+    for (at, p) in cs.changes.iter().enumerate() {
+        if let Change::Column(ColumnChange::AddColumn { table, .. }) = &p.change
+            && let Some(&edit) = edits.get(table)
+        {
+            out.edge(edit, at, Source::Effect, OrderReason::Structural);
+        }
+    }
+}
+
 /// [`constraints`], and when `scratch` the rules only the resolver's scratch
 /// reconstruction has (DEC-2389.1), over parts that every new table was split
 /// into.
@@ -1349,6 +1375,7 @@ pub(super) fn constraints_in(
     };
     let modules = modules(&cs.changes);
     domains::constraints(cs, declared, empty, &mut out);
+    stored_edits_first(cs, &mut out);
     for (part, planned) in cs.changes.iter().enumerate().filter(|(_, p)| is_part(p)) {
         if matches!(
             planned.change,

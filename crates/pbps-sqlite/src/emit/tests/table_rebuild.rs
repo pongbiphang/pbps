@@ -210,6 +210,29 @@ fn a_rebuild_keeps_rows_rowids_and_indexes_and_orders_columns_as_the_database_do
     assert_eq!(rows(c, "SELECT a FROM v ORDER BY a", &[]).len(), 2);
 }
 
+/// An added column's part carries the type as declared and the head's tables
+/// carry this engine's spelling of it: the replay compares the two as one type.
+/// A part of another type still makes another table.
+#[test]
+fn an_added_column_under_another_spelling_of_its_type_is_the_same_column() {
+    let before = table(&[("a", col("integer"))]);
+    let after = table(&[("a", col("text")), ("n", col("varchar(10)"))]);
+    let added = |ty: &str| {
+        [
+            rebuild(&before, &after),
+            add_column("n", col(ty)),
+            retype("a", "integer", "text"),
+        ]
+    };
+    let out = emitted(&added("character varying(10)")).expect("emits");
+    assert!(sql_text(&out)[0].contains("\"n\" varchar(10)"), "{out:?}");
+    let other = refused(&added("integer"));
+    assert!(
+        other.contains("do not make the whole difference"),
+        "{other}"
+    );
+}
+
 /// The columns the copy lists, and what the database is to be asked first.
 fn copy(
     before: &Table,

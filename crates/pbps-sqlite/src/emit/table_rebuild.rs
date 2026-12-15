@@ -7,7 +7,7 @@
 //! foldable changes of its table that follow it with nothing between. A part
 //! writes no statement, and its rebuild writes them all.
 
-use std::collections::BTreeMap;
+use std::collections::{BTreeMap, BTreeSet};
 
 use pbps_dialect::{Created, DialectError, NewKey, RebuildCheck, RebuildSequence, WrittenTable};
 use pbps_model::{
@@ -404,14 +404,15 @@ pub(crate) fn emit(changes: &[PlannedChange], head: usize) -> Sql {
     }
     let made = replayed(before, parts(changes, head, name))
         .map_err(|why| invalid(format!("the rebuild of `{shown}`: {why}")))?;
-    if undescribed(&made) != undescribed(after) {
+    if compared(&made) != compared(after) {
         return Err(invalid(format!(
             "the rebuild of `{shown}`: the changes that follow it do not make the whole difference \
              between the table as it stands and as it is declared"
         )));
     }
 
-    let added: Vec<&ColumnName> = parts(changes, head, name)
+    // A set: each column of a wide table asks it.
+    let added: BTreeSet<&ColumnName> = parts(changes, head, name)
         .filter_map(|planned| {
             if let Change::Column(ColumnChange::AddColumn { name, .. }) = &planned.change {
                 Some(name)
@@ -643,11 +644,17 @@ fn key_columns(table: &Table) -> Option<&[ColumnName]> {
     table.primary_key.as_ref().map(|key| &key.columns[..])
 }
 
-fn undescribed(table: &Table) -> Table {
+/// `table` as the replay compares it: without what a rebuild does not write,
+/// and every type in this engine's one spelling. The head's tables carry that
+/// spelling, while an added column carries the declared one.
+fn compared(table: &Table) -> Table {
     let mut table = table.clone();
     table.description = None;
     for column in table.columns.values_mut() {
         column.description = None;
+        if let Ok(normal) = types::normalize(&column.ty) {
+            column.ty = normal;
+        }
     }
     table
 }
