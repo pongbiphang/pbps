@@ -292,6 +292,20 @@ async fn a_probe(variable: &str, tag: &str) {
         assert!(why.contains(expected), "{signature}: {why}");
         assert_eq!(routines(&mut db.conn).await, start, "{why}");
     }
+    // A rejected candidate leaves no savepoint behind it. Releasing one that
+    // was left would succeed, so the name must be unknown by now.
+    db.conn.execute("SAVEPOINT after_rejections").await.unwrap();
+    let left = db
+        .conn
+        .execute("RELEASE SAVEPOINT pbps_replace_probe")
+        .await
+        .expect_err("a rejected candidate left its savepoint open");
+    assert_eq!(left.server_error_code().as_deref(), Some("3B001"), "{left}");
+    db.conn
+        .execute("ROLLBACK TO SAVEPOINT after_rejections")
+        .await
+        .unwrap();
+    // A tail after the declaration is refused before any of it runs.
     for tail in [
         "CREATE TABLE app.leak(i integer)",
         "GRANT EXECUTE ON FUNCTION app.f(integer) TO pg_monitor",

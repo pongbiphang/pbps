@@ -4,6 +4,8 @@
 //! Both pinned engines, each over a Docker scratch of its own image.
 
 use super::rehearsal1671::{Project, Resolver};
+use super::type_refs::{leave_with_untrusted_role, opt_in};
+use super::{Demo, OwnDatabase};
 use super::{on_server, stderr, stdout, succeeds, text_of};
 
 /// Replaces `from` with `to` in the one declaration that holds it.
@@ -340,6 +342,164 @@ fn a_cycle_is_refused_at_apply(server: &str, image: &str, engine: &str, staged: 
     assert!(source(&project, "app.f(integer)").contains("x + 601"));
 }
 
+/// A scratch runs the recorded schema's SQL, a type's input routine included,
+/// so a plan whose routine still awaits review is asked nothing (DEC-2181.2).
+///
+/// The scratch is a listener that only counts who calls, so that "asked
+/// nothing" is observed and not inferred. The fixture is DEC-2181.2's: a column
+/// of an unmanaged domain added in front of `id` under a kept view makes the
+/// resolver required, which the pending review then refuses.
+fn a_pending_type_review_is_proved_nothing(server: &str, _image: &str, engine: &str) {
+    let own = OwnDatabase::new(server, &format!("replace3438review{engine}"));
+    let db = own.connection();
+    on_server(
+        db,
+        "CREATE SCHEMA app;
+         CREATE FUNCTION app.root(varchar) RETURNS boolean LANGUAGE plpgsql
+             SET search_path = pg_catalog AS $$ BEGIN RETURN lower($1) = 'x'; END $$;
+         CREATE DOMAIN app.checked AS varchar CHECK (app.root(VALUE));",
+    );
+    let d = Demo::new(&format!("replace3438-review-{engine}"));
+    d.keyed(db);
+    let id = "  id: {type: integer, nullable: false}\n";
+    let table = |columns: &str| {
+        d.table(&format!(
+            "table: app.t\ncolumns:\n{columns}primary_key: [id]\n"
+        ));
+    };
+    let routine = |body: u32| {
+        std::fs::write(
+            d.dir.join("schema/f.yml"),
+            format!(
+                "function: app.f()\ndefinition: |\n  () RETURNS integer LANGUAGE sql AS 'SELECT {body}'\n"
+            ),
+        )
+        .unwrap();
+    };
+    table(id);
+    routine(600);
+    std::fs::write(
+        d.dir.join("schema/v.yml"),
+        "view: app.v\ndefinition: SELECT id FROM app.t\n",
+    )
+    .unwrap();
+    succeeds(d.run(&["plan"]));
+    d.commit();
+    succeeds(d.run(&["bootstrap", "--db", db]));
+    table(&format!(
+        "  n: {{type: app.checked, default: \"'X'\"}}\n{id}"
+    ));
+    routine(601);
+    succeeds(d.run(&["plan"]));
+    d.commit();
+
+    let listener = std::net::TcpListener::bind("127.0.0.1:0").unwrap();
+    let port = listener.local_addr().unwrap().port();
+    let asked = std::sync::Arc::new(std::sync::atomic::AtomicUsize::new(0));
+    let counted = asked.clone();
+    std::thread::spawn(move || {
+        for stream in listener.incoming() {
+            counted.fetch_add(1, std::sync::atomic::Ordering::SeqCst);
+            drop(stream);
+        }
+    });
+    let scratch = format!("host=127.0.0.1 port={port} user=nobody dbname=none");
+    let config = d.dir.join("pbps.yml");
+    let text = std::fs::read_to_string(&config).unwrap();
+    std::fs::write(
+        &config,
+        format!(
+            "{text}\nresolve_with: scratch\nresolvers:\n  scratch:\n    kind: server\n    url_env: PBPS_REPLACE3438_SCRATCH\n"
+        ),
+    )
+    .unwrap();
+    let plan = || {
+        asked.store(0, std::sync::atomic::Ordering::SeqCst);
+        d.run_with_env(
+            &["plan", "--db", db],
+            &[("PBPS_REPLACE3438_SCRATCH", &scratch)],
+        )
+    };
+
+    // Nothing awaits review: the scratch is called.
+    let answered = plan();
+    assert!(
+        asked.load(std::sync::atomic::Ordering::SeqCst) > 0,
+        "{}{}",
+        stdout(&answered),
+        stderr(&answered)
+    );
+
+    leave_with_untrusted_role(
+        db,
+        &format!("replace3438-review-{engine}"),
+        "app.root(varchar)",
+    );
+    opt_in(&d, db, true);
+    let refused = plan();
+    assert_ne!(super::code(&refused), 0, "{}", stdout(&refused));
+    assert!(
+        stderr(&refused).contains("resolver execution would run unreviewed type routines"),
+        "{}{}",
+        stdout(&refused),
+        stderr(&refused)
+    );
+    assert_eq!(asked.load(std::sync::atomic::Ordering::SeqCst), 0);
+}
+
+/// `apply` holds a procedure to the clauses the scratch compared: a plan edited
+/// by hand cannot move its argument modes or its cost under the same oid.
+fn a_changed_procedure_clause_is_refused_at_apply(
+    server: &str,
+    image: &str,
+    engine: &str,
+    staged: bool,
+) {
+    let slug = if staged { "stagedclause" } else { "clause" };
+    let project = Project::new(
+        server,
+        &format!("replace3438{slug}{engine}"),
+        "CREATE SCHEMA app;
+         CREATE PROCEDURE app.p(a integer, OUT b integer) LANGUAGE sql AS 'SELECT a + 600';",
+    );
+    project.select(Resolver::Docker(image));
+    edit(&project, "a + 600", "a + 601");
+    let flags: &[&str] = if staged { &["--staged"] } else { &[] };
+    let (plan, printed) = project.plan("clause", flags);
+    assert!(printed.contains("restate procedure"), "{printed}");
+
+    let text = std::fs::read_to_string(&plan).unwrap();
+    // An `OUT` parameter moved ahead of the input, and another language, whose
+    // default cost is another: a procedure takes no `COST` of its own.
+    for (from, to, expected) in [
+        (
+            "(IN a integer, OUT b integer)",
+            "(OUT b integer, IN a integer)",
+            "a changed argument mode",
+        ),
+        (
+            "LANGUAGE sql\\nAS $procedure$SELECT a + 601$procedure$",
+            "LANGUAGE internal\\nAS $procedure$pg_backend_pid$procedure$",
+            "a changed `COST`",
+        ),
+    ] {
+        assert_eq!(text.matches(from).count(), 1, "{from}: {text}");
+        let forged = plan.with_file_name("forged.json");
+        std::fs::write(&forged, text.replace(from, to)).unwrap();
+        let refused = project.apply(&forged, flags);
+        assert_ne!(super::code(&refused), 0, "{to}: {}", stdout(&refused));
+        assert!(
+            stderr(&refused).contains(expected),
+            "{to}: {}{}",
+            stdout(&refused),
+            stderr(&refused)
+        );
+        assert!(source(&project, "app.p(integer)").contains("a + 600"));
+    }
+    succeeds(project.apply(&plan, flags));
+    assert!(source(&project, "app.p(integer)").contains("a + 601"));
+}
+
 macro_rules! on_each_engine {
     ($($pg16:ident, $pg18:ident => $body:expr;)*) => {$(
         #[test]
@@ -379,4 +539,16 @@ on_each_engine! {
     a_staged_replace_refuses_a_body_that_closes_a_cycle_on_pg16,
     a_staged_replace_refuses_a_body_that_closes_a_cycle_on_pg18 =>
         |server, image, engine| a_cycle_is_refused_at_apply(server, image, engine, true);
+    a_pending_type_review_asks_no_scratch_on_pg16,
+    a_pending_type_review_asks_no_scratch_on_pg18 => a_pending_type_review_is_proved_nothing;
+    apply_refuses_a_replaced_procedure_that_moves_a_clause_on_pg16,
+    apply_refuses_a_replaced_procedure_that_moves_a_clause_on_pg18 =>
+        |server, image, engine| {
+            a_changed_procedure_clause_is_refused_at_apply(server, image, engine, false)
+        };
+    a_staged_replace_refuses_a_procedure_that_moves_a_clause_on_pg16,
+    a_staged_replace_refuses_a_procedure_that_moves_a_clause_on_pg18 =>
+        |server, image, engine| {
+            a_changed_procedure_clause_is_refused_at_apply(server, image, engine, true)
+        };
 }

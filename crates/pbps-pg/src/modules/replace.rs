@@ -204,7 +204,7 @@ async fn required_by(conn: &mut Conn, oid: i64) -> Result<BTreeSet<(i64, i64)>, 
 }
 
 /// The catalog attributes of a routine that the measurements did not cover.
-#[derive(Debug, PartialEq, Eq)]
+#[derive(Debug, PartialEq, Eq, Serialize, Deserialize)]
 struct Attributes {
     support: bool,
     rows: bool,
@@ -257,6 +257,27 @@ fn unmeasured_clause(kind: ModuleKind, one: &Attributes) -> Option<&'static str>
     } else {
         None
     }
+}
+
+/// The clause that keeps the rebuild of a routine that had `old` and would be
+/// left with `new`: one the new side carries, or a change of one that was not
+/// measured.
+///
+/// **Measured** on 16 and 18: a procedure takes no `COST`, so its cost moves
+/// with its language alone, and its argument modes by moving an `OUT`
+/// parameter, under the same oid either way.
+fn unmeasured_change(kind: ModuleKind, old: &Attributes, new: &Attributes) -> Option<&'static str> {
+    unmeasured_clause(kind, new).or_else(|| {
+        if kind != ModuleKind::Procedure {
+            None
+        } else if new.modes != old.modes {
+            Some("a changed argument mode")
+        } else if new.cost != old.cost {
+            Some("a changed `COST`")
+        } else {
+            None
+        }
+    })
 }
 
 fn keeps_the_rebuild(clause: &str) -> String {
@@ -346,6 +367,8 @@ struct Standing {
     overloads: BTreeMap<i64, String>,
     /// What it already used, each as `(catalog, oid)`.
     used: BTreeSet<(i64, i64)>,
+    /// The clauses a replace may not change unmeasured.
+    attributes: Attributes,
 }
 
 impl Standing {
@@ -358,6 +381,7 @@ impl Standing {
                 .into_iter()
                 .map(|(class, object, _)| (class, object))
                 .collect(),
+            attributes: attributes(conn, oid).await?,
         })
     }
 
@@ -382,6 +406,12 @@ impl Standing {
         } else {
             None
         })
+    }
+
+    /// Asked after the statement: the clause it left that keeps the rebuild.
+    async fn clause(&self, conn: &mut Conn, kind: ModuleKind) -> Result<Option<String>, DbError> {
+        let new = attributes(conn, self.oid).await?;
+        Ok(unmeasured_change(kind, &self.attributes, &new).map(keeps_the_rebuild))
     }
 
     /// Asked after the statement: what the routine uses now, and did not
@@ -466,6 +496,9 @@ pub async fn recheck(
         return Err(DbError::Refused(format!(
             "the statement did not replace the routine that stood there: {why}"
         )));
+    }
+    if let Some(why) = standing.clause(conn, kind).await? {
+        return Err(DbError::Refused(why));
     }
     match standing.cycle(conn).await? {
         Some(why) => Err(DbError::Refused(why)),
@@ -555,7 +588,6 @@ pub async fn probe(
         ));
     };
     let standing = Standing::read(conn, id, oid).await?;
-    let old = attributes(conn, oid).await?;
 
     conn.execute("SAVEPOINT pbps_replace_probe").await?;
     let verdict = async {
@@ -578,15 +610,8 @@ pub async fn probe(
                 "`CREATE OR REPLACE` does not replace it: {why}"
             )));
         }
-        let new = attributes(conn, oid).await?;
-        if let Some(clause) = unmeasured_clause(module.kind, &new) {
-            return Ok(Some(keeps_the_rebuild(clause)));
-        }
-        if module.kind == ModuleKind::Procedure && new.modes != old.modes {
-            return Ok(Some(keeps_the_rebuild("a changed argument mode")));
-        }
-        if module.kind == ModuleKind::Procedure && new.cost != old.cost {
-            return Ok(Some(keeps_the_rebuild("a changed `COST`")));
+        if let Some(why) = standing.clause(conn, module.kind).await? {
+            return Ok(Some(why));
         }
         standing.cycle(conn).await
     }
@@ -599,6 +624,7 @@ pub async fn probe(
         Ok(Some(reason)) => {
             conn.execute("ROLLBACK TO SAVEPOINT pbps_replace_probe")
                 .await?;
+            conn.execute("RELEASE SAVEPOINT pbps_replace_probe").await?;
             Ok(Probed::Rebuild(reason))
         }
         Err(error) => Err(error),

@@ -34,7 +34,7 @@ fn hand_over(db: &str, role: &UntrustedRole, routine: &str) {
 
 /// [`hand_over`] to a role of its own, left to the cluster: the fixture's
 /// builder cannot hold it, and its name is unique to the process and the call.
-fn leave_with_untrusted_role(db: &str, slug: &str, routine: &str) {
+pub(super) fn leave_with_untrusted_role(db: &str, slug: &str, routine: &str) {
     static NEXT: std::sync::atomic::AtomicUsize = std::sync::atomic::AtomicUsize::new(0);
     let n = NEXT.fetch_add(1, std::sync::atomic::Ordering::Relaxed);
     let role = UntrustedRole::new(db, &format!("{}_{n}", slug.replace('-', "_")));
@@ -1983,7 +1983,7 @@ fn polymorphic_index_defaults_survive_multiple_domain_layers() {
 }
 
 /// The setting belongs to the review policy, not to the measured fill shape.
-fn opt_in(d: &Demo, db: &str, enabled: bool) {
+pub(super) fn opt_in(d: &Demo, db: &str, enabled: bool) {
     if !std::fs::read_to_string(d.dir.join("pbps.yml"))
         .unwrap()
         .contains("environments:")

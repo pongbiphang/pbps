@@ -1973,7 +1973,13 @@
         "module_replace3438::apply_refuses_a_replaced_body_that_closes_a_cycle_on_pg16",
         "module_replace3438::apply_refuses_a_replaced_body_that_closes_a_cycle_on_pg18",
         "module_replace3438::a_staged_replace_refuses_a_body_that_closes_a_cycle_on_pg16",
-        "module_replace3438::a_staged_replace_refuses_a_body_that_closes_a_cycle_on_pg18"
+        "module_replace3438::a_staged_replace_refuses_a_body_that_closes_a_cycle_on_pg18",
+        "module_replace3438::a_pending_type_review_asks_no_scratch_on_pg16",
+        "module_replace3438::a_pending_type_review_asks_no_scratch_on_pg18",
+        "module_replace3438::apply_refuses_a_replaced_procedure_that_moves_a_clause_on_pg16",
+        "module_replace3438::apply_refuses_a_replaced_procedure_that_moves_a_clause_on_pg18",
+        "module_replace3438::a_staged_replace_refuses_a_procedure_that_moves_a_clause_on_pg16",
+        "module_replace3438::a_staged_replace_refuses_a_procedure_that_moves_a_clause_on_pg18"
       ]
     },
     {

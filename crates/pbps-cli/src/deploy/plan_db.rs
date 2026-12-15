@@ -1057,18 +1057,34 @@ pub(super) async fn plan_db_selected(
                 carried.clone_from(&findings);
             }
         }
+        findings.extend(type_replacement_warnings(&recorded_ids, &resolved.ids, cs.changes(), json));
+        findings.extend(domain_check_not_valid_warnings(&dialect, &mut conn, &base, json).await?);
+        let needs_review = type_prerequisites::seal_plan_type_review(
+            &dialect,
+            &mut conn,
+            pbps_diff::Side { schema: &base, ids: &recorded_ids },
+            pbps_diff::Side { schema: &declared, ids: &resolved.ids },
+            &cs,
+            &project.config.trusted_roles,
+            project.config.pin_type_routines,
+        )
+        .await?;
         // Asked of the plan as the differ first writes it, on a scratch that
         // holds what the target records: only a plan that is rehearsed has one.
+        // The scratch runs the recorded schema's SQL, type input routines
+        // included, so a plan whose routines await review is asked nothing, as
+        // the resolver is refused it below (DEC-2181.2).
         let proven = match scratch.as_mut() {
             Some(entry)
-                if dialect.rehearsal_course(
-                    true,
-                    crate::rehearsal::connected::switched_off(
-                        project,
-                        target.environment(),
-                        no_rehearse,
-                    ),
-                ) == crate::rehearsal::connected::Course::Rehearse =>
+                if !needs_review
+                    && dialect.rehearsal_course(
+                        true,
+                        crate::rehearsal::connected::switched_off(
+                            project,
+                            target.environment(),
+                            no_rehearse,
+                        ),
+                    ) == crate::rehearsal::connected::Course::Rehearse =>
             {
                 Box::pin(module_replacement::prove_replaceable(
                     &dialect,
@@ -1091,18 +1107,6 @@ pub(super) async fn plan_db_selected(
             replaceable.borrow_mut().clone_from(&proven.replaceable);
             cs = diff_here(&std::collections::BTreeSet::new()).map_err(crate::Unexpressible)?;
         }
-        findings.extend(type_replacement_warnings(&recorded_ids, &resolved.ids, cs.changes(), json));
-        findings.extend(domain_check_not_valid_warnings(&dialect, &mut conn, &base, json).await?);
-        let needs_review = type_prerequisites::seal_plan_type_review(
-            &dialect,
-            &mut conn,
-            pbps_diff::Side { schema: &base, ids: &recorded_ids },
-            pbps_diff::Side { schema: &declared, ids: &resolved.ids },
-            &cs,
-            &project.config.trusted_roles,
-            project.config.pin_type_routines,
-        )
-        .await?;
         // DEC-1515.1's three cases, decided from this ordinary plan before any
         // pass asks the catalog about it: case 2 then opens nothing a
         // resolver owns, and case 3 hands the resolver the plan it re-derives.
