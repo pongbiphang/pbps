@@ -471,24 +471,6 @@ pub(crate) fn selected(driver: Driver) -> crate::emission::SelectedDialect {
     crate::dialect_for(crate::db::dialect_of(driver))
 }
 
-/// Sends one statement of a plan.
-///
-/// A statement that replaces a module goes by native command, so that a tail
-/// hidden in its declaration is refused as the probe refused it (DEC-3438.2):
-/// what was proven is the one command. Every other statement is the approved
-/// batch, sent whole.
-pub(crate) async fn send_statement(
-    conn: &mut Conn,
-    stmt: &pbps_dialect::Statement,
-) -> Result<(), pbps_db::DbError> {
-    if stmt.replaces.is_none() {
-        return conn.execute(&stmt.sql).await;
-    }
-    pbps_pg::statement::execute(conn, stmt)
-        .await
-        .map_err(|failure| failure.error)
-}
-
 // Bootstrap keeps its trusted-only admission, and staged keeps its own hooks.
 // These adapters preserve the statement annotations' original reachability.
 pub(crate) async fn before_statement<S: ApplySession>(

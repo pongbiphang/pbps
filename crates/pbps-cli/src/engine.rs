@@ -531,6 +531,25 @@ pub(crate) fn scratch_compiles_base_namespace(driver: Driver) -> bool {
     profile::profile(driver).scratch_compiles_base_namespace
 }
 
+/// Sends one statement of a plan.
+///
+/// A statement that replaces a module goes by native command, so that a tail
+/// hidden in its declaration is refused as the probe refused it (DEC-3438.2):
+/// what was proven is the one command. Every other statement is the approved
+/// batch, sent whole. Routed by the connection, because only PostgreSQL's
+/// executor knows the command boundaries the emitter recorded.
+pub(crate) async fn send_statement(
+    conn: &mut Conn,
+    stmt: &pbps_dialect::Statement,
+) -> Result<(), DbError> {
+    match conn.driver() {
+        Driver::Postgres if stmt.replaces.is_some() => pbps_pg::statement::execute(conn, stmt)
+            .await
+            .map_err(|failure| failure.error),
+        Driver::Postgres | Driver::Mssql | Driver::Sqlite => conn.execute(&stmt.sql).await,
+    }
+}
+
 /// How a target's refused or failed read of its engine lineage identity is
 /// reported.
 ///

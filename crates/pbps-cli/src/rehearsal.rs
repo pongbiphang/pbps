@@ -717,7 +717,7 @@ async fn run_statements(
                 .await
         });
         let executed = match checked {
-            Ok(()) => crate::engine::apply_session::send_statement(conn, statement).await,
+            Ok(()) => crate::engine::send_statement(conn, statement).await,
             Err(error) => Err(error),
         };
         if let Err(e) = executed {
