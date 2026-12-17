@@ -11,9 +11,12 @@ declared names that used the old one, and change the declaration's own key
 themselves when the user did not (#3325 part a, DEC-3325.1 to DEC-3325.7; SPEC
 6.1), as does a rename answered at the interactive prompt (SPEC 6.3). They list
 what they left as written and the errors `validate` still reports, and refuse a
-state they cannot take before writing anything. SQL text is never rewritten. Not
-yet: the plan-time refusal on PostgreSQL of a rename a managed view did not follow
-(#3325 part a2).
+state they cannot take before writing anything. SQL text is never rewritten. On
+PostgreSQL, `plan --db` refuses a rename that the engine carries into a managed
+view, routine or trigger the plan does not restate, by name and with the rename
+that did it, and `apply` asks the same before its first statement (#3325 part
+a2, DEC-3325.11). Not yet: the same refusal for a table's own CHECK, index or
+generated column.
 
 PostgreSQL extension adoption is available (#2447 PR A, DEC-2447.1), and
 `plan --db` plans a pinned `CREATE EXTENSION` (#2447 PR B, DEC-2447.6): rehearsed

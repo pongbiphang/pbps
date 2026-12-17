@@ -1065,8 +1065,10 @@ pub(crate) async fn preflight<D: crate::engine::ApplySession>(
     pin_session(conn, dialect).await?;
     conn.begin(&dialect.transaction_framing(&pin_zone(conn)))
         .await?;
+    // The renames are asked here and not in `drop_preflight`, which a resume
+    // also runs.
     let result = dialect
-        .drop_blockers(conn, plan, stored, stored_ids, &approved.target.label)
+        .fresh_run_questions(conn, plan, stored, stored_ids, &approved.target.label)
         .await;
     let rollback = conn
         .rollback(&dialect.transaction_framing(&pin_zone(conn)))

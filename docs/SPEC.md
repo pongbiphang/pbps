@@ -2653,6 +2653,21 @@ Server stores definition text and `sp_rename` **does not**. That is exactly why
 connected rename-impact queries belong in the engine crates, routed through
 `pbps-cli::engine` (see [ARCHITECTURE.md](ARCHITECTURE.md)).
 
+On PostgreSQL the rewrite is the problem and not the cure: the view, `BEGIN ATOMIC`
+routine or trigger the engine rewrites no longer matches its declaration, and the
+declaration is what `apply` compares the database with. `plan --db` therefore
+refuses a rename whose rewritten module the plan neither restates nor drops, naming
+the module and the rename, and `apply` asks the same before its first statement
+(DEC-3325.11). A name mentioned only inside a routine body kept as text is not
+rewritten and is not refused; it stays an advisory of this report. The routine is still
+refused where its parameter or return type names the renamed or moved table
+(`RETURNS app.t`): that is an edge the routine itself holds.
+A module that reads a renamed column only through a column alias list keeps its text, and
+the refusal covers it all the same, because `plan` runs no rename to tell the two apart; the
+refusal says so and names the way through. A view that names a renamed table's type only in
+an empty array (`ARRAY[]::app.t[]`) holds no edge the plan can follow and no table in its tree,
+so `apply` refuses it and the plan does not (DEC-3325.12, #3552).
+
 Declared external consumer contracts (§4.1) are checked at plan time. Other
 impact outside the database — applications, reports, downstream ELT — remains
 invisible; a checklist is printed for a human to sign off.

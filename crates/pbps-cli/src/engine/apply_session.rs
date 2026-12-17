@@ -370,6 +370,38 @@ pub(crate) trait ApplySession: Features {
         stored_ids: &IdsFile,
         label: &str,
     ) -> anyhow::Result<()>;
+    /// Refuses a plan whose renames rewrite a module the plan does not restate,
+    /// in the caller's transaction, before the first statement of a fresh run
+    /// (#3325). Not asked of a resume: by then the plan's first statements have
+    /// run and moved the catalog it would read. Required, for the reason of
+    /// [`permission_support`](features::permission_support::check).
+    async fn refuse_unfollowed_renames(
+        &self,
+        conn: &mut Conn,
+        plan: &pbps_model::SavedPlan,
+        stored: &Schema,
+        stored_ids: &IdsFile,
+        label: &str,
+    ) -> anyhow::Result<()>;
+    /// The catalog questions a **fresh** run asks before its first statement:
+    /// the drop blockers, then the renames. A resume asks only the first, through
+    /// `drop_blockers`: it reads a catalog the plan's first statements have
+    /// already moved, where the renames are done and their targets are under
+    /// their new names. An engine whose two questions can share work overrides
+    /// it; the default asks one after the other.
+    async fn fresh_run_questions(
+        &self,
+        conn: &mut Conn,
+        plan: &pbps_model::SavedPlan,
+        stored: &Schema,
+        stored_ids: &IdsFile,
+        label: &str,
+    ) -> anyhow::Result<()> {
+        self.drop_blockers(conn, plan, stored, stored_ids, label)
+            .await?;
+        self.refuse_unfollowed_renames(conn, plan, stored, stored_ids, label)
+            .await
+    }
     /// What the connected server can take of a saved plan, asked again where the
     /// plan runs. An engine that asks [`features::unlogged_relations`] here asks
     /// it first, of a catalog read in the caller's transaction (a failed read is

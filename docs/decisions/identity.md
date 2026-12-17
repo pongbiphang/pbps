@@ -2454,3 +2454,174 @@ does exactly this and failed in the merge group). So the edited-first form recor
 did before this change; `rename.partition` is said only where the command would have to
 write the key itself, which it does not do for a partition. The rebuilt-partition exception
 of round 6 goes with the refusal it was an exception to.
+
+<a id="dec-3325-11"></a>
+
+**DEC-3325.11. On PostgreSQL the plan refuses a rename that rewrites a module it does not
+restate, by one function asked at plan time and again before apply's first statement
+(#3325 part a2).** A column or table rename rewrites the views, `BEGIN ATOMIC` routines
+and triggers that read it, so the database then holds text the declarations do not. The
+plan used to pass and `apply` refused after its statements ran, with a `failed` ledger
+entry, under "moved while this plan was running, and not because of it". Measured on 16.15
+and 18.6 through `pbps` (`#3325 a2` measure notes): the refusal set is what `apply`'s
+comparison refuses, which is smaller and in one case larger than what `rename_impact` calls
+carried.
+- **The rule is one sentence:** the plan refuses exactly what `apply`'s comparison would
+  refuse because of this plan's renames. A column rename travels along the catalog edges that
+  name the column (`refobjsubid = attnum`), also in every table below it (`pg_inherits`: a
+  view over a partition holds its edge on the partition) **as the plan has the tables when
+  the rename runs**: a partition the plan detaches or drops before the rename is not renamed
+  with its parent's column, and a view that reads it keeps its text (measured on 16.15 and
+  18.6: `apply` passes it, which the plan used to refuse); one detached after the rename
+  was renamed along with it. A partition the plan attaches before the rename is not added
+  (the walk would need the column's name in that table at the start): that is the stated
+  direction, left to `apply` (measured: the plan passes and `apply` refuses it); a table
+  rename or a move to another
+  schema travels along the edges to the table, whole or per column (DEC-3325.12 says which
+  column edges), **and to its row type and that type's array
+  type** (`pg_type`: a cast, a parameter, `RETURNS app.t` or `app.t[]`, which `apply` also
+  refuses, as a routine named by the table in its arguments changes identity); a column
+  rename does not follow the row type. A move also travels along the edges to the table's
+  indexes and its owned and identity sequences, which `SET SCHEMA` takes along (a
+  `'app.t_id_seq'::regclass` literal, `nextval(...)`, an index by its oid: measured on 16.15
+  and 18.6, `apply` refuses each after a move and none after a rename in the same schema,
+  which keeps their names); the constraints it takes along are reached only through a routine
+  that also reads the table, and a toast table, an extended statistics object and the
+  partitions stay where they are. A policy, a sequence the table owns and a publication
+  are no module and move nothing. A user rule on a view moves nothing of the
+  view's own text, a materialized view and a module the recorded state does not hold are not
+  compared, and a name only inside a routine body kept as text is never rewritten, so none
+  of them is refused. (Such a routine's parameter and return types are edges it holds itself
+  and are followed: `RETURNS app.t` refuses a rename or move of `app.t`.)
+- **One read, kept apart from the filter.** `pbps_pg::rename_followers::edges` reads every
+  target of the plan in one statement (the targets travel as one JSON text parameter, so no
+  name is spliced and the statement does not change shape with the plan), and returns the
+  rows that are not modules too: a reader of a table's own CHECK, index or generated
+  expressions can join the same rows (they fail the same way through another comparison, and
+  are not part of a2). `rename_impact` stays the apply-time report; it asks one target at a
+  time and scans every routine body, about 59 ms a target measured on 300 routines, and the
+  text half only feeds an advisory.
+- **The excuse is shared, not re-derived.** `ChangeSet::touched_modules` is the set the
+  comparison excuses and the set the refusal excuses: a module the plan creates, alters or
+  drops answers for itself.
+- **The membership is the plan's, at the step of the rename.** The statement walks
+  `pg_inherits` as the database holds it, which is the membership before the plan; the
+  plan passes it, per column target, the partitions that have left the target's table by
+  the target's first rename, and the walk does not go through them
+  (`rename_followers::tables_gone_by_the_rename`). The list is read off the plan in one
+  pass, in the plan's order, with no projection: a partition of the recorded state (found by
+  its identity, listed by its start name) that the plan detaches or drops has left; an
+  `AttachPartition` of that identity takes it out of the list again; the target's first
+  `RenameColumn` takes the list as it stands. One detached after the rename was renamed
+  along with it and is still walked. **Each distinct list travels once** (#3550 round 14):
+  a list belongs to a *snapshot* of its parent, which a detach, a drop or an attach changes,
+  not to a target, so C renamed columns of one parent after the same detaches share one list
+  of P names and not C copies (`Gone { lists, of }`). The JSON parameter is one document,
+  `{asked: [..., list], lists: [[names]]}`, and the statement resolves each list's names
+  once (`gone` CTE) and the walk skips a partition by `(list, relation)`. It is one
+  statement and one round trip as before. The
+  question is therefore asked of the plan in its final order (`check_final_order` at plan
+  time, the saved plan's order in `apply`): asked with the names, where the changes are
+  still in the differ's order, the rename came before the detach it follows and the
+  partition counted as a member. The first version took the list from
+  `PhysicalSources::members_at` at the start and before the step, which cost the whole
+  baseline and two reads per renamed column (#3550 rounds 8 to 10); that is gone, and with it the fallback for a projection that could not be read: nothing is
+  read that can be unavailable. **Where the two differ:** a partition
+  detached and attached to *another* parent before the rename counts as a member here
+  (over-refusal); the model cannot make that plan (measured on 16.15 and 18.6: moving a
+  partition between parents in one plan is refused as "pbps can create one but not change
+  it yet"). No under-refusal against the projection was found.
+- **A plan with no rename asks nothing.** The check returns before anything is allocated or
+  read when no change renames a table or a column. The plan's name history
+  (`PlanNames::of`) is built once by the caller, which asks the rename check first with a
+  borrow and then hands the history to the drop-blocker check: `check_final_order` at plan
+  time and a fresh run's preflight (`ApplySession::fresh_run_questions`); a resume asks only
+  the drop check. `touched_modules` is likewise taken once.
+- **Apply asks again, before the first statement of a fresh run,** through
+  `ApplySession::refuse_unfollowed_renames` in `preflight`, with the same function and
+  words, so a plan file the check never saw is refused by name with nothing applied. A
+  resume does not ask: by then the plan's first statements have run and moved the catalog,
+  and a target that was renamed is under its new name (the first placement, inside
+  `drop_blockers`, which a resume also runs, failed two staged-resume live tests with
+  "table app.t is not in this database"). The comparison's own message is unchanged: after
+  this check the modules a rename rewrote cannot be in it, so "another session" is true of
+  what remains.
+
+<a id="dec-3325-12"></a>
+
+**DEC-3325.12. The plan-time refusal follows the edges a rewrite goes along, and a column
+edge only when the depender's stored tree names the table; what it leaves to `apply` and what
+it over-refuses are named and counted (#3325 part a2).** The rule of DEC-3325.11 follows a
+catalog edge, and an edge is not a rewrite. PostgreSQL stores a view, a `BEGIN ATOMIC` body
+and a trigger as parse trees and deparses them on read, so a rename changes the text only
+where the deparser prints the name, and the plan cannot run the deparser. The rule below is
+the set of edges that predicts the text best without it. It was reached by measurement
+(16.15 and 18.6, 60 modules over three renames of tables, the same moved, and eight column
+renames, one live test for each, rows in `rename_followers3325.rs`) after rounds of patching
+a discriminator over the edges, and it replaces them.
+- **Followed, a table target (rename or move), never discriminated:** the whole-relation
+  edges (`refobjsubid = 0`: `count(*)`, a whole-row read, a `regclass` literal); the edges to
+  the row type and its array type **held by the rule, routine or trigger itself** (a cast,
+  `coalesce(r, NULL)`, a parameter, `RETURNS app.t`); for a move, the edges to the table's
+  indexes and owned and identity sequences. A user rule on a view is never followed and
+  never consulted: the view's own `_RETURN` decides.
+- **Followed if the tree names the table, a table target's column edges** (`refobjsubid >
+  0`: `SELECT b FROM app.t`, `count(b)`, `ON CONFLICT ON CONSTRAINT`, a trigger `UPDATE OF
+  b`): the edge is followed only when the stored tree of the depender holds a range-table
+  entry of the table, `:relid <oid> ` in the node text of `pg_rewrite.ev_action`,
+  `pg_proc.prosqlbody` or `pg_trigger.tgqual`, chosen by the depender's class. **Why the
+  tree and not the edges:** a field read of a row, `(r).a` over a view whose column `r` has
+  the row type, records the very edge of a column read, `SELECT a FROM app.t`, and only the
+  second changes text under a rename. Nothing in the edge tells them apart, and an earlier
+  rule that looked at the depender's other edges was wrong by depender, not by expression
+  (a module that reads the column and takes a row of the type from elsewhere lost its edge).
+  The tree does tell them apart: a column read puts the table in the range table, a field
+  read puts the other view there. Measured on all 60 modules and both servers, the tree
+  names a renamed table for 17 modules, and the text of every one of them changes: it never
+  names one for a module whose text stays.
+- **The match is exact, and its failure is a miss.** The oid is followed by a space in every
+  stored tree of both servers (about 250 trees each in the fixture database: no other
+  character, none at the end of the text), so the predicate is `position(':relid ' || oid || ' ' IN tree)`, and
+  `:relid 123` does not match `:relid 1234`. `:relid` is printed by a range-table entry and by
+  its permission entry (the same oid), and `:relid 0` by a subquery entry, which no table
+  has. If a server prints the tree in another form, **nothing matches**, the column edges are
+  not followed and the module is left to `apply`: a miss, never a refusal of an unchanged
+  module, and the matrix tests on both servers are what notice. A view over a partition or
+  an inheritance child names the child, which a rename of the parent does not rename or move,
+  so it is not followed (`v_pt1`); a view over the parent is (`v_ptw`).
+- **Not followed:** the type of a view's own column (`pg_class`, `objsubid > 0`); `CARRIED` is
+  as on master. **A column target** follows the edges that name the column and nothing else.
+- **Left to `apply`, counted from the matrix (the plan lets it through, `apply`'s read-back
+  refuses and rolls back):** four shapes, on a rename of tables and on a move, all
+  `ARRAY[]::app.t[]`: with no other reference (`v_array`, `v_arr_u`, `v_arr_from`) or beside
+  a column of the row type (`v_both`). The empty array node records no edge, only the view's
+  own column does, and the table is not in the tree. The node prints `:array_typeid`, which
+  holds for exactly these four in the matrix, but also for `ARRAY[r]` over an inherited
+  column, whose text a rename does not change (measured), so it is not used: it would
+  over-refuse. A trigger is never one of these: it holds the whole-relation edge to its
+  table, and a trigger on a renamed table is refused earlier, by `validate`, because the
+  declarations still say it is on the old name. #3552 is the exact answer.
+- **Over-refused, counted from the matrix:** none for a table or a move (the 27 and 35
+  modules the plan refuses are the 31 and 39 that `apply` refuses, less the four above). For
+  a column rename, three modules that read the column through an alias list keep their text,
+  `apply` passes them and the plan refuses them (a view `SELECT x.stable FROM app.t AS
+  x(stable)`, the same in a `BEGIN ATOMIC` routine, and a list that covers only the renamed
+  column). Restating the identical definition clears nothing. The refusal says so after its
+  remedy, only for a column rename (a table rename or a move always rewrites), and names the
+  way through today: drop the module in this plan and create it again in the next. The live
+  test `an_alias_list_view_is_refused_by_the_edge_rule_and_dropped_then_recreated_passes` pins
+  it, and #3552 flips it.
+- **Why the engine is not asked.** The exact answer is to run the rename in a savepoint of the
+  planning transaction and read the definitions back. Measured: that takes ACCESS EXCLUSIVE
+  on every renamed table (an ordinary reader that arrived behind a queued rename waited 4 s
+  on a 5 s query), needs ownership of the table (a role with only SELECT plans today and
+  would fail with "must be owner"), fails in a read-only transaction and on a hot standby, and
+  fires the site's `ddl_command_start` event triggers. `plan` takes only ACCESS SHARE today
+  and runs no rename, so it keeps doing neither.
+- **Pinned as one matrix.** `the_refusal_of_a_table_rename_is_the_matrix_set`,
+  `the_refusal_of_a_schema_move_is_the_matrix_set` and
+  `the_refusal_of_a_column_rename_is_the_matrix_set` assert the refused set equal to the rows
+  of one table, each with its reason in a word and the known disagreements marked, and refuse
+  a fixture object that has no row. The two table tests then drop what the plan refuses and
+  apply. `a_stored_tree_names_a_relation_by_its_oid_and_a_space` pins the delimiter on the
+  text each server prints and on made-up text for the prefix case.

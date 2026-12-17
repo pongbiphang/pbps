@@ -341,6 +341,29 @@ mod plan_test1165;
 #[path = "support/drop_intent2414.rs"]
 mod drop_intent2414;
 
+#[path = "support/rename_followers3325.rs"]
+mod rename_followers3325;
+
+on_both_servers! {
+    what_apply_does_not_refuse_is_not_refused_at_plan => |pg| rename_followers3325::what_apply_does_not_refuse_is_not_refused_at_plan(pg),
+    a_restated_or_dropped_module_is_excused_one_by_one => |pg| rename_followers3325::a_restated_or_dropped_module_is_excused_one_by_one(pg),
+    a_policy_a_sequence_and_a_publication_do_not_refuse_a_table_rename => |pg| rename_followers3325::a_policy_a_sequence_and_a_publication_do_not_refuse_a_table_rename(pg),
+    an_alias_list_view_is_refused_by_the_edge_rule_and_dropped_then_recreated_passes => |pg| rename_followers3325::an_alias_list_view_is_refused_by_the_edge_rule_and_dropped_then_recreated_passes(pg),
+    a_table_rename_in_the_same_schema_keeps_what_hangs_off_it_and_applies => |pg| rename_followers3325::a_table_rename_in_the_same_schema_keeps_what_hangs_off_it_and_applies(pg),
+    the_refusal_of_a_table_rename_is_the_matrix_set => |pg| rename_followers3325::the_refusal_of_a_table_rename_is_the_matrix_set(pg),
+    the_refusal_of_a_schema_move_is_the_matrix_set => |pg| rename_followers3325::the_refusal_of_a_schema_move_is_the_matrix_set(pg),
+    the_refusal_of_a_column_rename_is_the_matrix_set => |pg| rename_followers3325::the_refusal_of_a_column_rename_is_the_matrix_set(pg),
+    a_view_with_a_cast_and_an_inherited_column_is_left_to_apply => |pg| rename_followers3325::a_view_with_a_cast_and_an_inherited_column_is_left_to_apply(pg),
+    a_view_over_a_partition_detached_before_the_rename_is_not_refused => |pg| rename_followers3325::a_view_over_a_partition_detached_before_the_rename_is_not_refused(pg),
+    a_view_over_a_partition_detached_after_the_rename_is_refused => |pg| rename_followers3325::a_view_over_a_partition_detached_after_the_rename_is_refused(pg),
+    a_target_walks_past_the_partitions_of_its_own_list => |pg| rename_followers3325::a_target_walks_past_the_partitions_of_its_own_list(pg),
+    two_renames_of_one_parent_after_a_detach_both_skip_the_detached_partition => |pg| rename_followers3325::two_renames_of_one_parent_after_a_detach_both_skip_the_detached_partition(pg),
+    a_plan_without_a_rename_is_not_asked => |pg| rename_followers3325::a_plan_without_a_rename_is_not_asked(pg),
+    a_stored_tree_names_a_relation_by_its_oid_and_a_space => |pg| rename_followers3325::a_stored_tree_names_a_relation_by_its_oid_and_a_space(pg),
+    the_edges_of_every_target_are_read_in_one_statement => |pg| rename_followers3325::the_edges_of_every_target_are_read_in_one_statement(pg),
+    apply_asks_the_same_question_before_its_first_statement => |pg| rename_followers3325::apply_asks_the_same_question_before_its_first_statement(pg),
+}
+
 #[path = "support/partition_identity.rs"]
 mod partition_identity;
 

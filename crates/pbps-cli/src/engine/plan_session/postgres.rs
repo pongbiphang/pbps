@@ -201,14 +201,16 @@ pub(in crate::engine) async fn module_dependents(
 
 /// Predicts existing table, column and key `DROP` dependencies in the caller's
 /// transaction (issue 254); apply asks it again (`ApplySession::drop_blockers`).
+///
+/// Over the plan's name history, which the caller built and which this takes: a
+/// caller that also asks [`check_renamed_modules`] asks it first, with a borrow,
+/// and builds the index once.
 pub(crate) async fn check_drop_blockers(
     conn: &mut Conn,
-    changes: &ChangeSet,
-    ids: &pbps_model::IdsFile,
+    names: pbps_model::plan_names::PlanNames<'_>,
     stored: &pbps_model::Schema,
     stored_ids: &pbps_model::IdsFile,
 ) -> anyhow::Result<ConnectedCheck> {
-    let names = pbps_model::plan_names::PlanNames::of(&changes.changes, ids)?;
     let sources = pbps_model::physical_sources::PhysicalSources::of(names, stored, stored_ids)?;
     let reports = pbps_pg::impact::drop_blockers(conn, &sources).await?;
     refuse_drop_reports("PostgreSQL", &reports)?;
@@ -244,6 +246,46 @@ pub(crate) async fn check_left_out_parts(
     let managed: std::collections::BTreeSet<_> =
         recorded.ids.extensions.values().cloned().collect();
     crate::deploy::refuse_left_out_parts(&found, &changed, recorded.schema, &managed, label)
+}
+
+/// Refuses a plan whose renames rewrite a module the plan leaves as it was
+/// (#3325), read in the caller's transaction. `plan --db` asks it of the plan
+/// it makes and `apply`'s preflight of the plan it runs, through this one
+/// function: the catalog edges of every rename in one statement, then the
+/// excuse `apply`'s own comparison makes (a module the plan changes or drops).
+///
+/// Nothing is asked when the plan renames nothing, or when every recorded module
+/// is one the plan itself changes or drops: the refusal keeps no other, and a
+/// target absent from the catalog is refused earlier by the drift check (plan)
+/// and the baseline check (apply), which run before this one.
+///
+/// `names` is the plan's name history, built once by the caller for this check
+/// and the drop-blocker check beside it; this one only borrows it, and returns
+/// before it reads it when it has nothing to ask.
+pub(crate) async fn check_renamed_modules(
+    conn: &mut Conn,
+    names: &pbps_model::plan_names::PlanNames<'_>,
+    changes: &ChangeSet,
+    recorded: pbps_diff::Side<'_>,
+    label: &str,
+) -> anyhow::Result<()> {
+    // Before anything is built: most plans rename nothing, and with no recorded
+    // module the plan does not itself change or drop there is nothing the
+    // refusal could keep, so the catalog is not asked. The one place for both
+    // callers: `plan --db` and `apply`'s preflight.
+    if !crate::deploy::renames_anything(changes) {
+        return Ok(());
+    }
+    let touched = changes.touched_modules();
+    if !crate::deploy::a_module_could_be_left_behind(&touched, recorded.schema) {
+        return Ok(());
+    }
+    let targets = pbps_pg::impact::rename_targets(names);
+    let moved = pbps_pg::rename_followers::moved_tables(names);
+    let gone =
+        pbps_pg::rename_followers::tables_gone_by_the_rename(names, &targets, recorded.schema);
+    let edges = pbps_pg::rename_followers::edges(conn, &targets, &moved, &gone).await?;
+    crate::deploy::refuse_unfollowed_modules(&targets, &edges, &touched, recorded.schema, label)
 }
 
 /// The checks of apply's module-dependent refusal over a bare change set:
@@ -525,16 +567,18 @@ impl PlanSession for pbps_pg::Postgres {
         changes: &ChangeSet,
         frame: Frame<'_>,
     ) -> anyhow::Result<FinalOrderChecks> {
+        // A module a rename of this plan rewrites, which the plan does not
+        // restate, is what `apply` would otherwise refuse after the
+        // statements ran (#3325). Asked here and not with the names, because
+        // which tables a rename reaches depends on what the plan did to them
+        // before the rename: the order the plan runs in, which `apply` asks
+        // the same question of.
+        let names = pbps_model::plan_names::PlanNames::of(&changes.changes, frame.written.ids)?;
+        check_renamed_modules(conn, &names, changes, frame.recorded, frame.label).await?;
         let rebuilds =
             features::module_replacement::check_module_rebuilds(self, conn, changes, false).await?;
-        let drop_blockers = check_drop_blockers(
-            conn,
-            changes,
-            frame.written.ids,
-            frame.recorded.schema,
-            frame.recorded.ids,
-        )
-        .await?;
+        let drop_blockers =
+            check_drop_blockers(conn, names, frame.recorded.schema, frame.recorded.ids).await?;
         let logical_slots =
             features::logical_replication::logical_slots(self, conn, changes).await?;
         let numbered_column_fills = features::logical_replication::numbered_column_fills(
@@ -785,5 +829,75 @@ mod tests {
             "{error}"
         );
         order(Vec::new()).expect("nothing to release or to name");
+    }
+
+    /// `check_renamed_modules` over a connection that is not PostgreSQL's: the
+    /// edge read is refused with [`FOREIGN_QUERY`], so an `Ok` proves the
+    /// catalog was not asked and the error proves it was.
+    fn rename_check(
+        recorded: &Schema,
+        plan: Option<(ChangeSet, pbps_model::IdsFile)>,
+    ) -> anyhow::Result<()> {
+        let (_tmp, mut conn) = TempDb::create();
+        let (changes, ids) = plan.unwrap_or_else(crate::plan_fixture::chain);
+        let side = pbps_diff::Side {
+            schema: recorded,
+            ids: &ids,
+        };
+        let names = pbps_model::plan_names::PlanNames::of(&changes.changes, &ids)?;
+        now(check_renamed_modules(
+            &mut conn, &names, &changes, side, "db",
+        ))
+    }
+
+    fn recorded_view(name: &str) -> Schema {
+        let mut schema = Schema::default();
+        schema.modules.insert(
+            pbps_model::ModuleId::Named(name.parse().unwrap()),
+            pbps_model::Module {
+                kind: pbps_model::ModuleKind::View,
+                description: None,
+                options: Default::default(),
+                definition: "SELECT 1".to_owned(),
+            },
+        );
+        schema
+    }
+
+    #[test]
+    fn renames_over_a_project_with_no_module_ask_the_catalog_nothing() {
+        // The plan renames a table and a column; no view, routine or trigger is
+        // recorded, so nothing could be refused and nothing is read.
+        rename_check(&Schema::default(), None).expect("nothing is asked");
+        // Negative: with one view recorded the edges are read, once.
+        let error = rename_check(&recorded_view("app.v"), None).expect_err("the edges are read");
+        assert!(format!("{error:#}").contains(FOREIGN_QUERY), "{error:#}");
+    }
+
+    #[test]
+    fn a_recorded_module_the_plan_drops_leaves_nothing_to_ask() {
+        let (mut changes, ids) = crate::plan_fixture::chain();
+        changes.changes.push(PlannedChange::new(Change::Module(
+            pbps_model::ModuleChange::DropModule {
+                id: pbps_model::ModuleId::Named("app.v".parse().unwrap()),
+                kind: pbps_model::ModuleKind::View,
+            },
+        )));
+        rename_check(
+            &recorded_view("app.v"),
+            Some((changes.clone(), ids.clone())),
+        )
+        .expect("the plan answers for the only module");
+        // Negative: a second module it does not touch is asked about.
+        let mut two = recorded_view("app.v");
+        two.modules.extend(recorded_view("app.w").modules);
+        assert!(rename_check(&two, Some((changes, ids))).is_err());
+    }
+
+    #[test]
+    fn a_plan_with_no_rename_asks_nothing_whatever_is_recorded() {
+        let (_changes, ids) = crate::plan_fixture::chain();
+        rename_check(&recorded_view("app.v"), Some((ChangeSet::default(), ids)))
+            .expect("nothing is renamed");
     }
 }
