@@ -105,12 +105,14 @@ async fn exercise(connection: String, (owner, group, reader): (String, String, S
         .await
         .unwrap();
 
-    // Every subset of the historical optional timeline columns is supported;
-    // capture must not call the migration just to make its validator happy.
+    // A ledger without the projected columns, all of them or one, is not a
+    // baseline, and capture leaves its shape alone (DEC-3406.3).
+    const SHAPE: &str = "SELECT count(*)::text AS count FROM pg_attribute WHERE attrelid='public.__pbps_state'::regclass AND attnum>0 AND NOT attisdropped";
     for columns in [
-        "state_version, tables_count",
-        "modules_count, staged_completed, staged_total",
+        "state_version, tables_count, modules_count, staged_completed, staged_total",
+        "staged_total",
     ] {
+        genuine(&mut conn).await;
         let clauses = columns
             .split(", ")
             .map(|c| format!("DROP COLUMN {c}"))
@@ -119,12 +121,12 @@ async fn exercise(connection: String, (owner, group, reader): (String, String, S
         conn.execute(&format!("ALTER TABLE public.__pbps_state {clauses}"))
             .await
             .unwrap();
-        let count = conn.query("SELECT count(*)::text AS count FROM pg_attribute WHERE attrelid='public.__pbps_state'::regclass AND attnum>0 AND NOT attisdropped").await.unwrap();
-        assert!(matches!(
-            baseline(&mut conn).await,
-            Ok(Baseline::Recorded { .. })
-        ));
-        let after = conn.query("SELECT count(*)::text AS count FROM pg_attribute WHERE attrelid='public.__pbps_state'::regclass AND attnum>0 AND NOT attisdropped").await.unwrap();
+        let count = conn.query(SHAPE).await.unwrap();
+        assert!(
+            matches!(baseline(&mut conn).await, Err(Failure::Coverage(_))),
+            "without {columns}"
+        );
+        let after = conn.query(SHAPE).await.unwrap();
         assert_eq!(
             count[0].try_get::<&str>("count").unwrap(),
             after[0].try_get::<&str>("count").unwrap()

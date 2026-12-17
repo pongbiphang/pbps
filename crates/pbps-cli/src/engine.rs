@@ -1117,8 +1117,9 @@ fn unreleased(
 /// PostgreSQL's answer is `pbps_pg::state::ledger_problems` (issue #313):
 /// there, a role with `CREATE` on `public` can make the ledger tables first
 /// and attach code the deployment account would run. SQL Server's ledger
-/// lives in `dbo`, and whether it needs the same check is not this issue's
-/// question, so it reports none. An engine that answers nothing is an `Err`,
+/// lives in `dbo` and that check is not made there; its one answer is a state
+/// table without the projected columns, which its writes refuse
+/// (DEC-3406.3). An engine that answers nothing is an `Err`,
 /// which `doctor` reports as unknown, never as a clean ledger.
 pub async fn ledger_problems(conn: &mut Conn) -> Result<Vec<String>, DbError> {
     of(conn.driver()).ledger_problems(conn).await

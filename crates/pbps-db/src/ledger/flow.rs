@@ -242,18 +242,9 @@ pub fn stored_entry_from_row(row: &Row) -> Result<StoredEntry, LedgerError> {
 }
 
 /// A ledger row's projected columns, without `state_json` (DECISIONS 435):
-/// the engine's timeline statement never asks for it. `state` is `None`
-/// exactly when this row predates issue #103's migration —
-/// `state_version IS NULL` — and `timeline` must still ask the legacy
-/// `state_json` statement for it.
-///
-/// `Some(Err(_))` is a third shape, distinct from `None`: a row whose columns
-/// *are* populated but whose version this build does not read — a row a
-/// newer pbps wrote. That is not "legacy" and must never reach the JSON
-/// fallback, which would find nothing wrong with a `state_json` this build
-/// simply has not been asked to parse; refusing it here, before the fallback
-/// even runs, is what [`TimelineState::from_projected`] makes unavoidable (a
-/// round-1 review finding on #103's own PR).
+/// the engine's timeline statement never asks for it. `state` is `Err` for a
+/// row this build cannot read, whose other columns are still shown
+/// (DECISIONS 218).
 pub struct ProjectedRow {
     pub id: i64,
     pub applied_at: String,
@@ -262,7 +253,7 @@ pub struct ProjectedRow {
     pub plan_checksum: Option<String>,
     pub operator: String,
     pub reason: Option<String>,
-    pub state: Option<Result<TimelineState, Unreadable>>,
+    pub state: Result<TimelineState, Unreadable>,
 }
 
 /// A count or a version read back from an `integer` column. Negative is
@@ -287,7 +278,7 @@ fn as_version(n: i32, column: &str) -> Result<u32, Unreadable> {
     u32::try_from(n).map_err(|_| Unreadable::Malformed(format!("`{column}` is {n}, not a version")))
 }
 
-/// A count column of a migrated row: NULL beside a non-NULL `state_version`
+/// A count column of a row: NULL beside a non-NULL `state_version`
 /// is a row `record` never writes, and is carried as malformed with the same
 /// disposition as a negative count — two routes into one kind of bad row
 /// (#372). Only a failure to read the column at all is thrown.
@@ -300,25 +291,39 @@ fn count(row: &Row, column: &str) -> Result<Result<usize, Unreadable>, DbError> 
     })
 }
 
-/// A row from the engine's timeline statement, with the timeline columns.
+/// A row from the engine's timeline statement.
 pub fn projected_row(row: &Row) -> Result<ProjectedRow, LedgerError> {
     let id: i64 = number(row, "id")?;
 
-    // `state_version` is the migration's own marker: written by every
-    // `record` from here on, and NULL on every row from before it. It is the
-    // one column this test asks about rather than `tables_count` or the
-    // staged pair, because those three project independently of whether a
-    // row is staged and would each need their own "is this really absent"
-    // rule; `state_version` has only one meaning either way.
+    // `state_version` is written by every `record`, so a row without it was
+    // not written at this build's ledger shape (DEC-3406.3). It is carried
+    // like a row at a version this build does not read, and its `state_json`
+    // is not asked for. It is the one column asked about here: the other four
+    // are NULL or not independently of it.
     let state = match optional_i32(row, "state_version")? {
-        None => None,
-        Some(version) => Some(migrated_state(row, version)?),
+        None => Err(Unreadable::UnsupportedVersion(
+            "this row has no `state_version`, so it was not written by this build, \
+             which cannot read it"
+                .to_owned(),
+        )),
+        Some(version) => projected_state(row, version)?,
     };
 
-    ledger_row(row, id, state)
+    Ok(ProjectedRow {
+        id,
+        applied_at: text(row, "applied_at")?,
+        // The projected columns, which are what makes an unreadable row still
+        // a row worth showing.
+        kind: text(row, "kind")?,
+        git_sha: optional_text(row, "git_sha")?,
+        plan_checksum: optional_text(row, "plan_checksum")?,
+        operator: text(row, "operator")?,
+        reason: optional_text(row, "reason")?,
+        state,
+    })
 }
 
-/// The state of a migrated row, or why this build cannot read it.
+/// The state of a row that names its version, or why this build cannot read it.
 ///
 /// Every value `record` never writes — a negative or NULL count, a negative
 /// version, a half-populated staged pair — is carried as this row's
@@ -329,12 +334,12 @@ pub fn projected_row(row: &Row) -> Result<ProjectedRow, LedgerError> {
 /// not only before `TimelineState` is built from them (a round-3 review
 /// finding on #103's own PR): `from_projected` already refuses an
 /// unsupported version, but a newer pbps that wrote both an unsupported
-/// version and a count this build cannot parse must refuse just that row —
-/// the one ordering the JSON fallback never got wrong (`read_json` checks
-/// the version before it touches the rest of the document at all). This is a
+/// version and a count this build cannot parse must refuse just that row for
+/// its version (`read_json` likewise checks the version before it touches the
+/// rest of the document at all). This is a
 /// second call to the same `check_readable_version` `from_projected` already
 /// calls, not a second check that could disagree with it.
-fn migrated_state(row: &Row, version: i32) -> Result<Result<TimelineState, Unreadable>, DbError> {
+fn projected_state(row: &Row, version: i32) -> Result<Result<TimelineState, Unreadable>, DbError> {
     let version = match as_version(version, "state_version") {
         Ok(v) => v,
         Err(e) => return Ok(Err(e)),
@@ -355,8 +360,8 @@ fn migrated_state(row: &Row, version: i32) -> Result<Result<TimelineState, Unrea
     // the JSON side's `Option<StagedProgress>`, where `completed`/`total` are
     // one field, not two, and cannot come apart (a round-4 review finding on
     // #103's own PR). These two independently nullable columns can still
-    // represent a pair no write path produces — a hand-edited row, or a
-    // migration gone wrong — and it is refused as `Malformed` rather than read
+    // represent a pair no write path produces — a hand-edited row — and it is
+    // refused as `Malformed` rather than read
     // as "not staged" the same as a genuine `(None, None)`, by the same
     // reasoning `read_json`'s strict parse refuses an inconsistent document.
     let staged = match (
@@ -370,7 +375,7 @@ fn migrated_state(row: &Row, version: i32) -> Result<Result<TimelineState, Unrea
             (Ok(completed), Ok(total)) => Some(TimelineStaged { completed, total }),
             (Err(e), _) | (_, Err(e)) => return Ok(Err(e)),
         },
-        // A migrated row that is not a staged checkpoint: both are NULL
+        // A row that is not a staged checkpoint: both are NULL
         // together, which is what "not mid-deployment" means
         // (`pbps_model::StagedProgress`'s own doc comment).
         (None, None) => None,
@@ -389,37 +394,6 @@ fn migrated_state(row: &Row, version: i32) -> Result<Result<TimelineState, Unrea
         version, tables, modules, staged,
     )
     .expect("the version was already checked as readable above")))
-}
-
-/// A row from the engine's unmigrated timeline statement: the six columns a
-/// `__pbps_state` from before issue #103 has, and nothing else — `state` is
-/// always `None`, because a table with no timeline columns has no row that
-/// could be anything but legacy.
-pub fn projected_row_unmigrated(row: &Row) -> Result<ProjectedRow, LedgerError> {
-    let id: i64 = number(row, "id")?;
-    ledger_row(row, id, None)
-}
-
-/// The six columns every shape of `__pbps_state` this crate reads has, shared
-/// by [`projected_row`] and [`projected_row_unmigrated`] so the two never
-/// drift on how one of them is read.
-fn ledger_row(
-    row: &Row,
-    id: i64,
-    state: Option<Result<TimelineState, Unreadable>>,
-) -> Result<ProjectedRow, LedgerError> {
-    Ok(ProjectedRow {
-        id,
-        applied_at: text(row, "applied_at")?,
-        // The projected columns, which are what makes an unreadable row still
-        // a row worth showing.
-        kind: text(row, "kind")?,
-        git_sha: optional_text(row, "git_sha")?,
-        plan_checksum: optional_text(row, "plan_checksum")?,
-        operator: text(row, "operator")?,
-        reason: optional_text(row, "reason")?,
-        state,
-    })
 }
 
 #[cfg(test)]

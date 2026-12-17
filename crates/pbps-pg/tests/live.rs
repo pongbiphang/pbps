@@ -12278,74 +12278,6 @@ struct TestDb {
     _live: LiveLedger,
 }
 
-#[tokio::test]
-#[ignore = "needs live PostgreSQL"]
-async fn an_owner_trigger_permission_failure_does_not_claim_missing_ownership() {
-    let mut db = TestDb::create("migration_trigger455").await;
-    on_public(&mut db.conn).await;
-    state::ensure_tables(&mut db.conn).await.unwrap();
-    db.conn
-        .execute("ALTER TABLE public.__pbps_state DROP COLUMN state_version;")
-        .await
-        .unwrap();
-    db.conn.execute("CREATE FUNCTION deny_migration() RETURNS event_trigger LANGUAGE plpgsql AS $$ BEGIN RAISE EXCEPTION 'migration denied by event trigger' USING ERRCODE = '42501'; END $$; CREATE EVENT TRIGGER deny_migration ON ddl_command_start WHEN TAG IN ('ALTER TABLE') EXECUTE FUNCTION deny_migration();").await.unwrap();
-    let error = state::ensure_tables(&mut db.conn).await.unwrap_err();
-    let message = error.to_string();
-    assert!(
-        message.contains("timeline-column migration failed"),
-        "{message}"
-    );
-    // Before issue #167 this seam rendered the event trigger's own refusal as
-    // the literal `db error`; the server's own sentence is what makes this
-    // distinguishable from the ownership refusal `!message.contains("needs
-    // ownership")` below rules out.
-    assert!(
-        !message.contains("migration denied by event trigger"),
-        "{message}"
-    );
-    assert_eq!(
-        std::error::Error::source(&error).unwrap().to_string(),
-        "migration denied by event trigger"
-    );
-    assert!(!message.contains("needs ownership"), "{message}");
-    assert!(!message.contains("right it reports"), "{message}");
-    assert_eq!(error.server_error_code().as_deref(), Some("42501"));
-    db.drop().await;
-}
-
-#[tokio::test]
-#[ignore = "needs live PostgreSQL"]
-async fn an_authorized_migration_connection_failure_does_not_claim_missing_rights() {
-    let mut db = TestDb::create("migration_disconnect445").await;
-    on_public(&mut db.conn).await;
-    state::ensure_tables(&mut db.conn).await.unwrap();
-    db.conn
-        .execute("ALTER TABLE public.__pbps_state DROP COLUMN state_version;")
-        .await
-        .unwrap();
-    // The owner reaches ALTER successfully; this fixture terminates its session
-    // at execution, after the catalog probe and savepoint handling succeeded.
-    db.conn.execute("CREATE FUNCTION disconnect_migration() RETURNS event_trigger LANGUAGE plpgsql AS $$ BEGIN PERFORM pg_terminate_backend(pg_backend_pid()); END $$; CREATE EVENT TRIGGER disconnect_migration ON ddl_command_start WHEN TAG IN ('ALTER TABLE') EXECUTE FUNCTION disconnect_migration();").await.unwrap();
-    let error = state::ensure_tables(&mut db.conn).await.unwrap_err();
-    let message = error.to_string();
-    assert!(
-        message.contains("timeline-column migration failed"),
-        "{message}"
-    );
-    assert!(!message.contains("right it reports"), "{message}");
-    assert!(!message.contains("needs ownership"), "{message}");
-    // Before issue #167 this seam rendered the killed connection's own error as
-    // the literal `db error`; the server's actual sentence is what a reader
-    // needs to tell this apart from the ownership refusal above it.
-    assert!(!message.contains("terminating connection"), "{message}");
-    assert_eq!(
-        std::error::Error::source(&error).unwrap().to_string(),
-        "terminating connection due to administrator command"
-    );
-    assert_eq!(error.server_error_code().as_deref(), Some("57P01"));
-    db.drop().await;
-}
-
 // Pull helpers require the owning fixture, so a shared connection cannot
 // accidentally reintroduce another test's catalog churn. Dereferencing keeps
 // the ordinary SQL helpers usable without opening an extra connection.
@@ -12649,6 +12581,94 @@ async fn a_ledger_this_role_may_not_read_is_not_an_uninitialized_one() {
         .await
         .expect_err("a lock table this role cannot read is not an empty one");
     assert_eq!(sqlstate(&error), "42501", "{error:?}");
+
+    db.drop().await;
+}
+
+/// A snapshot read names three columns, and those are what it asks of a role.
+/// One granted them and none of the projected columns has a ledger and reads
+/// an entry by id: the presence question names no projected column. The read
+/// that does name them is the engine's own denial, never the sentence about a
+/// table without them; that sentence is for a column that is not there, and
+/// names resolve before permissions (DEC-3406.3).
+#[tokio::test]
+#[ignore = "needs a live PostgreSQL; set PBPS_TEST_PG_DB (see scripts/live-tests-pg.sh)"]
+async fn a_role_granted_only_the_snapshot_columns_reads_an_entry() {
+    let mut db = TestDb::create("column_grant").await;
+    let id = state::record(&mut db.conn, &snapshot(StateKind::Baseline))
+        .await
+        .expect("record");
+    let role = least_privilege_role(&mut db, "colgrant").await;
+    let columns = format!("(id, applied_at, state_json) ON {}", state::STATE_TABLE);
+    db.conn
+        .execute(&format!("GRANT SELECT {columns} TO {role}"))
+        .await
+        .expect("grant the snapshot's columns");
+    let mut theirs = Conn::connect(Driver::Postgres, &conn_str_as(&role, "live-test", &db.name))
+        .await
+        .expect("connect as the column-granted role");
+
+    // The premise: a projected column is there and this role may not read it.
+    let denied = theirs
+        .query(&format!("SELECT state_version FROM {}", state::STATE_TABLE))
+        .await
+        .err()
+        .expect("the premise is wrong if state_version is readable");
+    assert_eq!(sqlstate(&denied), "42501", "{denied:?}");
+
+    assert!(
+        state::is_initialized(&mut theirs)
+            .await
+            .expect("a ledger this role reads in part is still a ledger")
+    );
+    let entry = state::entry(&mut theirs, Some(id))
+        .await
+        .expect("a snapshot read names only granted columns")
+        .expect("the entry recorded above");
+    assert_eq!(entry.id, id);
+    assert!(entry.read().is_ok(), "the recorded state reads back");
+
+    // The read that names the projected columns: the engine's denial, and
+    // not the sentence about a table without them. The columns are there.
+    let lacks = pbps_db::ledger::state_lacks_projected_columns(state::STATE_TABLE);
+    let timeline = state::timeline(&mut theirs, 10)
+        .await
+        .expect_err("the timeline names columns this role may not read");
+    assert_ne!(timeline.to_string(), lacks);
+    assert!(
+        matches!(&timeline, LedgerError::Db(e) if sqlstate(e) == "42501"),
+        "{timeline:?}"
+    );
+
+    // Nothing granted at all stays "you may not look": never an absent ledger.
+    db.conn
+        .execute(&format!("REVOKE SELECT {columns} FROM {role}"))
+        .await
+        .expect("revoke the columns");
+    let hidden = state::is_initialized(&mut theirs)
+        .await
+        .expect_err("a ledger this role may not read at all is not an absent one");
+    assert_eq!(sqlstate(&hidden), "42501", "{hidden:?}");
+
+    // A column that is not there is that to this role too: names resolve
+    // before permissions, so its timeline says the sentence, and its ledger
+    // is still a ledger.
+    db.conn
+        .execute(&format!(
+            "GRANT SELECT {columns} TO {role}; ALTER TABLE {} DROP COLUMN staged_total",
+            state::STATE_TABLE
+        ))
+        .await
+        .expect("grant again and drop a projected column");
+    assert!(
+        state::is_initialized(&mut theirs)
+            .await
+            .expect("the presence question names no projected column")
+    );
+    let timeline = state::timeline(&mut theirs, 10)
+        .await
+        .expect_err("the timeline names a column that is not there");
+    assert_eq!(timeline.to_string(), lacks);
 
     db.drop().await;
 }
@@ -12977,11 +12997,14 @@ async fn an_entry_from_a_newer_build_is_refused_by_its_version_and_still_appears
     state::ensure_tables(&mut db.conn).await.expect("create");
 
     // A row written by a pbps that does not exist yet. Only the version is
-    // needed: the reader asks for it before it asks about the shape.
+    // needed: each reader asks for it before it asks about the shape, the
+    // timeline from the projected column (with the counts beside it that a
+    // row carries).
     db.conn
         .execute_with(
-            "INSERT INTO public.__pbps_state (kind, state_json, operator, reason) \
-             VALUES ('apply', $1, 'a-later-pbps', 'from the future')",
+            "INSERT INTO public.__pbps_state (kind, state_json, operator, reason, \
+             state_version, tables_count, modules_count) \
+             VALUES ('apply', $1, 'a-later-pbps', 'from the future', 999, 0, 0)",
             &[r#"{"version":999}"#.into()],
         )
         .await
@@ -13958,8 +13981,8 @@ async fn a_dropped_role_crowd_removes_its_roles_and_releases_the_namespace() {
 /// pbps does and attaches a trigger. The deployment account must refuse
 /// before its first write, so the trigger never runs — the marker it would
 /// insert stays absent. Each other way the tables can differ from the recipe
-/// is refused too, by name; and a correctly owned least-privilege ledger, and
-/// one from before issue #103, still work.
+/// is refused too, by name; and a correctly owned least-privilege ledger still
+/// works.
 #[tokio::test]
 #[ignore = "needs a live PostgreSQL; set PBPS_TEST_PG_DB (see scripts/live-tests-pg.sh)"]
 async fn a_ledger_pbps_did_not_create_is_refused_before_any_write() {
@@ -14380,32 +14403,6 @@ async fn a_ledger_pbps_did_not_create_is_refused_before_any_write() {
         .expect("a SET-capable owner's ledger records");
     drop(deploying);
 
-    // ...and so does one pbps created itself before issue #103, which the
-    // migration then completes.
-    db.conn
-        .execute("DROP TABLE public.__pbps_state, public.__pbps_lock;")
-        .await
-        .unwrap();
-    state::ensure_tables(&mut db.conn)
-        .await
-        .expect("fresh tables");
-    db.conn
-        .execute(
-            "ALTER TABLE public.__pbps_state DROP COLUMN state_version, DROP COLUMN tables_count, \
-             DROP COLUMN modules_count, DROP COLUMN staged_completed, DROP COLUMN staged_total;",
-        )
-        .await
-        .unwrap();
-    assert!(
-        state::ledger_problems(&mut db.conn)
-            .await
-            .unwrap()
-            .is_empty()
-    );
-    state::record(&mut db.conn, &snapshot(StateKind::Baseline))
-        .await
-        .expect("a pre-#103 ledger still records");
-
     // #862: `NOLOGIN` ends no session. An attacker that connected first and
     // was then made `NOLOGIN` still holds its `TRIGGER` grant in that
     // session, so it is still an editor; once the session is gone it is not.
@@ -14572,49 +14569,6 @@ async fn a_foreign_key_onto_an_ordinary_ledger_table_refuses_prune_and_unlock() 
     db.conn.execute("DROP TABLE public.pbps_app").await.unwrap();
     assert_eq!(state::prune(&mut db.conn, 1).await.unwrap(), 1);
     assert!(state::unlock(&mut db.conn).await.unwrap());
-    db.drop().await;
-}
-
-#[tokio::test]
-#[ignore = "needs a live PostgreSQL; set PBPS_TEST_PG_DB (see scripts/live-tests-pg.sh)"]
-async fn only_an_owner_migrates_an_existing_ledger() {
-    let mut db = TestDb::create("doctor_migration").await;
-    let role = least_privilege_role(&mut db, "migration").await;
-    state::ensure_tables(&mut db.conn).await.unwrap();
-    db.conn.execute(&format!("ALTER TABLE public.__pbps_state DROP COLUMN state_version, DROP COLUMN tables_count, DROP COLUMN modules_count, DROP COLUMN staged_completed, DROP COLUMN staged_total;
-        GRANT SELECT, INSERT, DELETE ON public.__pbps_state, public.__pbps_lock TO {role};")).await.unwrap();
-    for (owner, migrated) in [(false, false), (true, false), (false, true)] {
-        if owner {
-            db.conn
-                .execute(&format!("ALTER TABLE public.__pbps_state OWNER TO {role}"))
-                .await
-                .unwrap();
-        }
-        if migrated {
-            db.conn
-                .execute("ALTER TABLE public.__pbps_state OWNER TO postgres")
-                .await
-                .unwrap();
-            // Transferring ownership rewrites the old owner's ACL entry.
-            db.conn
-                .execute(&format!(
-                    "GRANT SELECT, INSERT, DELETE ON public.__pbps_state TO {role}"
-                ))
-                .await
-                .unwrap();
-        }
-        let mut theirs =
-            Conn::connect(Driver::Postgres, &conn_str_as(&role, "live-test", &db.name))
-                .await
-                .unwrap();
-        if !owner && !migrated {
-            assert!(state::ensure_tables(&mut theirs).await.is_err());
-        } else {
-            state::ensure_tables(&mut theirs)
-                .await
-                .expect("ownership authorizes migration, and is spent afterwards");
-        }
-    }
     db.drop().await;
 }
 
@@ -32502,25 +32456,7 @@ async fn drop_blockers_follow_prior_renames_and_refuse_missing_existing_targets(
 // Issue #103: the timeline reads projected columns, not `state_json`.
 // ---------------------------------------------------------------------------
 
-/// The `public.__pbps_state` DDL from before issue #103's migration — no
-/// `state_version`/`tables_count`/`modules_count`/`staged_completed`/
-/// `staged_total`. Kept as a literal rather than derived from `CREATE_STATE`,
-/// because the whole point of this test is to meet the table the way a
-/// database upgraded across this change actually does.
-const PRE_103_CREATE_STATE: &str = "\
-CREATE TABLE public.__pbps_state (
-    id            bigint GENERATED ALWAYS AS IDENTITY
-                  CONSTRAINT pk___pbps_state PRIMARY KEY,
-    applied_at    timestamp(3)   NOT NULL DEFAULT (clock_timestamp() AT TIME ZONE 'UTC'),
-    kind          varchar(16)    NOT NULL,
-    git_sha       varchar(40)    NULL,
-    plan_checksum varchar(64)    NULL,
-    state_json    text           NOT NULL,
-    operator      varchar(128)   NOT NULL,
-    reason        varchar(1000)  NULL
-)";
-
-fn schema_103(tables: usize, modules: usize) -> Schema {
+fn timeline_schema(tables: usize, modules: usize) -> Schema {
     let mut schema = Schema::default();
     for i in 0..tables {
         let mut t = Table::default();
@@ -32552,100 +32488,11 @@ fn schema_103(tables: usize, modules: usize) -> Schema {
     schema
 }
 
-/// A `__pbps_state` created before issue #103 is migrated in place by
-/// `ensure_tables`, a row it already held keeps listing its counts through
-/// the JSON fallback, and a row recorded afterwards reads them from the new
-/// columns instead.
-#[tokio::test]
-#[ignore = "needs a live PostgreSQL; set PBPS_TEST_PG_DB (see scripts/live-tests-pg.sh)"]
-async fn a_pre_issue_103_ledger_is_migrated_in_place_and_legacy_rows_still_list_their_counts() {
-    let mut db = TestDb::create("migrate103").await;
-    db.conn
-        .execute(PRE_103_CREATE_STATE)
-        .await
-        .expect("create the pre-#103 ledger");
-
-    let schema = schema_103(2, 1);
-    let ids = mint_ids(&schema, &IdsFile::default(), &[]);
-    let legacy = StateSnapshot::new(
-        StateKind::Apply,
-        "postgres",
-        schema.clone(),
-        ids,
-        "pre-103-operator",
-    );
-    let legacy_json = serde_json::to_string(&legacy).expect("serialize");
-    db.conn
-        .execute_with(
-            "INSERT INTO public.__pbps_state (kind, git_sha, plan_checksum, state_json, \
-             operator, reason) VALUES ($1, $2, $3, $4, $5, $6)",
-            &[
-                "apply".into(),
-                None::<&str>.into(),
-                None::<&str>.into(),
-                legacy_json.as_str().into(),
-                "pre-103-operator".into(),
-                None::<&str>.into(),
-            ],
-        )
-        .await
-        .expect("write the legacy row by hand");
-
-    state::ensure_tables(&mut db.conn).await.expect("migrate");
-    state::ensure_tables(&mut db.conn)
-        .await
-        .expect("migrate again");
-
-    let columns = db
-        .conn
-        .query(
-            "SELECT count(*)::int8 AS present
-               FROM information_schema.columns
-              WHERE table_schema = 'public' AND table_name = '__pbps_state'
-                AND column_name IN ('state_version', 'tables_count', 'modules_count', \
-                                     'staged_completed', 'staged_total')",
-        )
-        .await
-        .expect("ask the catalog");
-    assert_eq!(
-        columns[0].try_get::<i64>("present").unwrap(),
-        Some(5),
-        "all five columns must exist after migration"
-    );
-
-    let rows = state::timeline(&mut db.conn, 10).await.expect("timeline");
-    assert_eq!(rows.len(), 1);
-    let read_back = rows[0].state.as_ref().expect("the legacy row parses");
-    assert_eq!(read_back.tables, schema.tables.len());
-    assert_eq!(read_back.modules, schema.modules.len());
-    assert_eq!(read_back.version, legacy.version);
-
-    let fresh_id = state::record(&mut db.conn, &legacy).await.expect("record");
-    let row = db
-        .conn
-        .query_with(
-            "SELECT tables_count, modules_count FROM public.__pbps_state WHERE id = $1",
-            &[fresh_id.into()],
-        )
-        .await
-        .expect("read back");
-    assert_eq!(
-        row[0].try_get::<i32>("tables_count").unwrap(),
-        Some(schema.tables.len() as i32),
-        "tables_count must be populated by record, not left NULL"
-    );
-
-    let rows = state::timeline(&mut db.conn, 10).await.expect("timeline");
-    assert_eq!(rows.len(), 2);
-    assert!(rows[0].state.is_ok());
-    assert!(rows[1].state.is_ok());
-
-    db.drop().await;
-}
-
-/// The sharp test issue #103 names: a fully-migrated ledger whose
-/// `state_json` this role may not see still answers `state list`, because
-/// `select_timeline` never asks for that column.
+/// The sharp test issue #103 names: a ledger whose `state_json` this role may
+/// not see still answers `state list`, because `select_timeline` never asks
+/// for that column. Not even for a row with no `state_version`: that row is
+/// carried as one this build cannot read, beside the readable one, though its
+/// `state_json` is a snapshot this build would parse (DEC-3406.3).
 ///
 /// PostgreSQL has no `DENY`; a role that is granted `SELECT` on every column
 /// except `state_json` — never a table-wide `GRANT` — is refused exactly
@@ -32654,9 +32501,9 @@ async fn a_pre_issue_103_ledger_is_migrated_in_place_and_legacy_rows_still_list_
 /// it).
 #[tokio::test]
 #[ignore = "needs a live PostgreSQL; set PBPS_TEST_PG_DB (see scripts/live-tests-pg.sh)"]
-async fn a_fully_migrated_ledger_answers_the_timeline_without_reading_state_json() {
+async fn the_timeline_never_reads_state_json_even_for_a_row_without_a_state_version() {
     let mut db = TestDb::create("denied103").await;
-    let schema = schema_103(2, 1);
+    let schema = timeline_schema(2, 1);
     let ids = mint_ids(&schema, &IdsFile::default(), &[]);
     let snap = StateSnapshot::new(
         StateKind::Apply,
@@ -32666,6 +32513,18 @@ async fn a_fully_migrated_ledger_answers_the_timeline_without_reading_state_json
         "live-test",
     );
     state::record(&mut db.conn, &snap).await.expect("record");
+    let state_json = serde_json::to_string(&snap).expect("serialize");
+    db.conn
+        .execute_with(
+            "INSERT INTO public.__pbps_state (kind, state_json, operator) VALUES ($1, $2, $3)",
+            &[
+                "apply".into(),
+                state_json.as_str().into(),
+                "no-version".into(),
+            ],
+        )
+        .await
+        .expect("a row with no state_version");
 
     let role = format!("pbps_denied103_{}", std::process::id());
     let password = "pbpsDenied103!1";
@@ -32704,8 +32563,18 @@ async fn a_fully_migrated_ledger_answers_the_timeline_without_reading_state_json
     let rows = state::timeline(&mut lp, 10)
         .await
         .expect("state list must succeed without reading state_json");
-    assert_eq!(rows.len(), 1);
-    let read_back = rows[0].state.as_ref().expect("read from the columns");
+    assert_eq!(rows.len(), 2);
+    assert_eq!(rows[0].operator, "no-version", "newest first: {rows:?}");
+    assert_eq!(rows[0].kind, "apply");
+    assert!(
+        matches!(
+            &rows[0].state,
+            Err(pbps_model::Unreadable::UnsupportedVersion(why)) if why.contains("state_version")
+        ),
+        "{:?}",
+        rows[0].state
+    );
+    let read_back = rows[1].state.as_ref().expect("read from the columns");
     assert_eq!(read_back.tables, schema.tables.len());
     assert_eq!(read_back.modules, schema.modules.len());
 
@@ -32713,200 +32582,6 @@ async fn a_fully_migrated_ledger_answers_the_timeline_without_reading_state_json
     db.drop().await;
     let mut admin = connect().await;
     let _ = admin.execute(&format!("DROP ROLE IF EXISTS {role}")).await;
-}
-
-/// Builds a role that can read and write `public.__pbps_state` and
-/// `public.__pbps_lock` — the ordinary deployment grant, per `doctor` today —
-/// but does not own either, and returns a connection to it. The caller
-/// creates both tables (in whatever shape it wants migrated) before calling
-/// this, as the admin connection, so this role is never their owner.
-async fn role_without_ownership(db: &mut TestDb, role: &str, password: &str) -> Conn {
-    let _ = db
-        .conn
-        .execute(&format!("DROP ROLE IF EXISTS {role}"))
-        .await;
-    db.conn
-        .execute(&format!("CREATE ROLE {role} LOGIN PASSWORD '{password}'"))
-        .await
-        .expect("create role");
-    db.conn
-        .execute(&format!(
-            "GRANT SELECT, INSERT, DELETE ON public.__pbps_state TO {role}; \
-             GRANT SELECT, INSERT, DELETE ON public.__pbps_lock TO {role};"
-        ))
-        .await
-        .expect("grant SELECT/INSERT/DELETE, and nothing wider");
-    Conn::connect(Driver::Postgres, &conn_str_as(role, password, &db.name))
-        .await
-        .expect("connect as the role")
-}
-
-/// Condition 4's ruling, pinned: a role that can read and write the ledger
-/// but does not own it meets a pre-#103 `public.__pbps_state` and is refused
-/// by name, not by a bare "must be owner of table" driver error. The diagnostic
-/// points to `doctor`'s migration readiness check while retaining that refusal.
-#[tokio::test]
-#[ignore = "needs a live PostgreSQL; set PBPS_TEST_PG_DB (see scripts/live-tests-pg.sh)"]
-async fn a_role_without_ownership_is_refused_by_name_on_a_pre_migration_ledger() {
-    let mut db = TestDb::create("noaltermigrate103").await;
-    db.conn
-        .execute(PRE_103_CREATE_STATE)
-        .await
-        .expect("create the pre-#103 ledger");
-    // Pre-create the lock table too, in the shape `ensure_tables` itself
-    // would create it, so its `ledger_present` check sees both tables and
-    // never runs `CREATE_STATE`/`CREATE_LOCK` at all — the failure under
-    // test is the migration `ALTER`, not a different permission this test
-    // did not mean to exercise.
-    db.conn
-        .execute(
-            "CREATE TABLE public.__pbps_lock (\
-                 id integer NOT NULL CONSTRAINT pk___pbps_lock PRIMARY KEY \
-                     CONSTRAINT ck___pbps_lock_single CHECK (id = 1), \
-                 locked_by varchar(256) NOT NULL, \
-                 locked_at timestamp(3) NOT NULL DEFAULT (clock_timestamp() AT TIME ZONE 'UTC'))",
-        )
-        .await
-        .expect("create the lock table");
-
-    let role = format!("pbps_noalter103_{}", std::process::id());
-    let password = "pbpsNoAlter103!1";
-    let mut lp = role_without_ownership(&mut db, &role, password).await;
-
-    let err = state::ensure_tables(&mut lp)
-        .await
-        .expect_err("a role without ownership cannot migrate a pre-#103 ledger");
-    let message = err.to_string();
-    assert!(
-        message.contains("public.__pbps_state is missing the timeline columns"),
-        "the error must name the ledger: {message}"
-    );
-    assert!(
-        message.contains("state_version")
-            && message.contains("tables_count")
-            && message.contains("modules_count")
-            && message.contains("staged_completed")
-            && message.contains("staged_total"),
-        "the error must name the columns: {message}"
-    );
-    assert!(
-        message.contains("needs ownership of public.__pbps_state"),
-        "the error must name the right needed: {message}"
-    );
-    assert!(
-        message.contains("Connect as the table's owner, or as a role that inherits its privileges"),
-        "the error must recommend the current readiness check: {message}"
-    );
-    assert!(
-        !message.contains("until that is fixed") && !message.contains("asks for today"),
-        "the error must not describe doctor as incomplete: {message}"
-    );
-    // Before issue #167 this seam rendered the underlying refusal as the
-    // literal `db error`; the server's own sentence is what makes this
-    // distinguishable from any other 42501 this migration could hit.
-    assert!(!message.contains("must be owner of table"), "{message}");
-    assert_eq!(
-        std::error::Error::source(&err).unwrap().to_string(),
-        "must be owner of table __pbps_state"
-    );
-    assert_eq!(err.server_error_code().as_deref(), Some("42501"));
-
-    drop(lp);
-    db.drop().await;
-    let mut admin = connect().await;
-    let _ = admin.execute(&format!("DROP ROLE IF EXISTS {role}")).await;
-}
-
-/// The other half of condition 4's ruling: the same role, meeting a ledger
-/// that is already migrated, succeeds — because
-/// [`state::timeline_columns_present`]'s catalog probe says the columns are
-/// already there and `ALTER TABLE` is never sent. This is what stops the
-/// ruling above from demanding ownership nobody needs once the one-time
-/// migration has already run.
-#[tokio::test]
-#[ignore = "needs a live PostgreSQL; set PBPS_TEST_PG_DB (see scripts/live-tests-pg.sh)"]
-async fn a_role_without_ownership_succeeds_on_an_already_migrated_ledger() {
-    let mut db = TestDb::create("noalterok103").await;
-    // An owner-run `ensure_tables` first, so both tables exist and already
-    // carry the timeline columns before the low-privilege role ever
-    // connects.
-    state::ensure_tables(&mut db.conn)
-        .await
-        .expect("migrate as the owner");
-
-    let role = format!("pbps_noalterok103_{}", std::process::id());
-    let password = "pbpsNoAlterOk103!1";
-    let mut lp = role_without_ownership(&mut db, &role, password).await;
-
-    state::ensure_tables(&mut lp)
-        .await
-        .expect("a role without ownership succeeds once the ledger is already migrated");
-
-    drop(lp);
-    db.drop().await;
-    let mut admin = connect().await;
-    let _ = admin.execute(&format!("DROP ROLE IF EXISTS {role}")).await;
-}
-
-/// Finding 1 from #353's round-1 review: `state list` is a read and must
-/// succeed against a ledger nobody has migrated yet, without ever calling
-/// `ensure_tables` — the same path `engine::timeline` actually takes. The
-/// condition-3 test above
-/// (`a_pre_issue_103_ledger_is_migrated_in_place_and_legacy_rows_still_list_their_counts`)
-/// calls `ensure_tables` before `timeline`, which is exactly why the original
-/// version of this change never caught the bug this test pins: the first
-/// `select_timeline` against a table with none of the five new columns dies
-/// outright, not per-row through the fallback.
-#[tokio::test]
-#[ignore = "needs a live PostgreSQL; set PBPS_TEST_PG_DB (see scripts/live-tests-pg.sh)"]
-async fn timeline_answers_a_never_migrated_ledger_without_ever_calling_ensure_tables() {
-    let mut db = TestDb::create("nevermigrated103").await;
-    db.conn
-        .execute(PRE_103_CREATE_STATE)
-        .await
-        .expect("create the pre-#103 ledger");
-
-    let schema = schema_103(2, 1);
-    let ids = mint_ids(&schema, &IdsFile::default(), &[]);
-    let legacy = StateSnapshot::new(
-        StateKind::Apply,
-        "postgres",
-        schema.clone(),
-        ids,
-        "pre-103-operator",
-    );
-    let legacy_json = serde_json::to_string(&legacy).expect("serialize");
-    db.conn
-        .execute_with(
-            "INSERT INTO public.__pbps_state (kind, git_sha, plan_checksum, state_json, \
-             operator, reason) VALUES ($1, $2, $3, $4, $5, $6)",
-            &[
-                "apply".into(),
-                None::<&str>.into(),
-                None::<&str>.into(),
-                legacy_json.as_str().into(),
-                "pre-103-operator".into(),
-                None::<&str>.into(),
-            ],
-        )
-        .await
-        .expect("write a row the way a pre-#103 build would, on a table it never migrated");
-
-    // No `ensure_tables` call anywhere above this line — that omission is
-    // the whole point of the test.
-    let rows = state::timeline(&mut db.conn, 10)
-        .await
-        .expect("state list must succeed against a ledger nobody has migrated yet");
-    assert_eq!(rows.len(), 1);
-    let state = rows[0]
-        .state
-        .as_ref()
-        .expect("the row parses through the fallback");
-    assert_eq!(state.tables, schema.tables.len());
-    assert_eq!(state.modules, schema.modules.len());
-    assert_eq!(state.version, legacy.version);
-
-    db.drop().await;
 }
 
 /// Finding 2 from #353's round-1 review: a row a newer pbps wrote populates
@@ -32922,7 +32597,7 @@ async fn timeline_answers_a_never_migrated_ledger_without_ever_calling_ensure_ta
 #[ignore = "needs a live PostgreSQL; set PBPS_TEST_PG_DB (see scripts/live-tests-pg.sh)"]
 async fn a_projected_row_from_a_newer_pbps_is_unsupported_not_ordinary_data() {
     let mut db = TestDb::create("futureversion103").await;
-    let schema = schema_103(2, 1);
+    let schema = timeline_schema(2, 1);
     let ids = mint_ids(&schema, &IdsFile::default(), &[]);
 
     let ok = StateSnapshot::new(
@@ -33196,80 +32871,6 @@ async fn a_query_may_bind_the_most_parameters_the_extended_protocol_represents()
         .await
         .err()
         .expect("65,536 are refused — the count no longer fits in the protocol's own field");
-}
-
-/// Round-2 review finding on #103's own PR, mirroring mssql's
-/// `the_legacy_fallback_batches_past_sql_servers_parameter_ceiling`: more
-/// legacy rows than one bound statement may carry, on a ledger `ensure_tables`
-/// has never touched, and `timeline` must still answer every one of them.
-#[tokio::test]
-#[ignore = "needs a live PostgreSQL; set PBPS_TEST_PG_DB (see scripts/live-tests-pg.sh)"]
-async fn the_legacy_fallback_batches_past_postgresqls_parameter_ceiling() {
-    let mut db = TestDb::create("manylegacy103").await;
-    db.conn
-        .execute(PRE_103_CREATE_STATE)
-        .await
-        .expect("create the pre-#103 ledger");
-
-    // One row's worth of `state_json`, reused for every row: this test is
-    // about the count of legacy ids the fallback has to ask for, not about
-    // what each row's recorded state says.
-    let schema = schema_103(2, 1);
-    let ids = mint_ids(&schema, &IdsFile::default(), &[]);
-    let legacy = StateSnapshot::new(
-        StateKind::Apply,
-        "postgres",
-        schema.clone(),
-        ids,
-        "bulk-legacy-operator",
-    );
-    let legacy_json = serde_json::to_string(&legacy).expect("serialize");
-
-    // More than the extended protocol's 65,535-parameter ceiling, so the
-    // setup itself is inserted in chunks well under that same ceiling (one
-    // bound parameter per row here) — this loop is not what the test is
-    // about, and must not trip the very limit the assertion below exists to
-    // cross.
-    const ROWS: usize = 65_600;
-    const INSERT_CHUNK: usize = 1000;
-    let mut inserted = 0;
-    while inserted < ROWS {
-        let chunk = INSERT_CHUNK.min(ROWS - inserted);
-        let mut sql = String::from(
-            "INSERT INTO public.__pbps_state \
-             (kind, git_sha, plan_checksum, state_json, operator, reason) VALUES ",
-        );
-        let mut params: Vec<pbps_db::Param<'_>> = Vec::with_capacity(chunk);
-        for i in 0..chunk {
-            if i > 0 {
-                sql.push_str(", ");
-            }
-            let p = i + 1;
-            sql.push_str(&format!(
-                "('apply', NULL, NULL, ${p}, 'bulk-legacy-operator', NULL)"
-            ));
-            params.push(legacy_json.as_str().into());
-        }
-        sql.push(';');
-        db.conn
-            .execute_with(&sql, &params)
-            .await
-            .expect("bulk-insert a chunk of legacy rows");
-        inserted += chunk;
-    }
-
-    // No `ensure_tables` call: every one of these rows is legacy on a table
-    // that has never been migrated, exactly like the case above.
-    let rows = state::timeline(&mut db.conn, ROWS as u32)
-        .await
-        .expect("state list must succeed past the parameter ceiling, batched or not");
-    assert_eq!(rows.len(), ROWS);
-    assert!(
-        rows.iter().all(|r| r.state.is_ok()),
-        "every legacy row must parse, not just the ones inside one batch"
-    );
-
-    db.drop().await;
 }
 
 #[tokio::test]
@@ -33977,38 +33578,156 @@ async fn an_inheriting_table_is_neither_read_nor_pruned_as_the_ledger() {
     db.drop().await;
 }
 
-/// #841: a `__pbps_state` holding `state_version` and lacking another timeline
-/// column is migrated, not skipped, so `record` succeeds rather than failing
-/// on its INSERT.
+/// A `__pbps_state` without the projected columns is a table of another shape.
+/// Every write refuses it as it refuses any table that is not the recipe,
+/// naming each missing column, and `ledger_problems` gives `doctor` the same
+/// lines. The timeline, the one read that names those columns, refuses it
+/// with a sentence that names the table, so it is never a raw error about a
+/// column, an absent ledger or an empty one. A read that names none of the
+/// columns answers as it does on any ledger, and the table is left as it was
+/// found (DEC-3406.3). All five columns gone or one gone, the same (#841). A
+/// table that lost another column is not this: the timeline's failure stays
+/// the engine's own.
 #[tokio::test]
 #[ignore = "needs a live PostgreSQL; set PBPS_TEST_PG_DB (see scripts/live-tests-pg.sh)"]
-async fn a_ledger_lacking_one_timeline_column_is_migrated_before_the_record() {
-    let mut db = TestDb::create("timeline841").await;
-    state::ensure_tables(&mut db.conn).await.unwrap();
+async fn a_state_table_without_the_projected_columns_is_refused_where_they_are_needed() {
+    const SHAPE: &str = "SELECT count(*)::int FROM pg_catalog.pg_attribute
+          WHERE attrelid = 'public.__pbps_state'::regclass AND attnum > 0 AND NOT attisdropped";
+    let mut db = TestDb::create("unprojected3406").await;
+    let lacks = pbps_db::ledger::state_lacks_projected_columns(state::STATE_TABLE);
+    for dropped in [
+        &[
+            "state_version",
+            "tables_count",
+            "modules_count",
+            "staged_completed",
+            "staged_total",
+        ][..],
+        &["staged_total"][..],
+    ] {
+        db.conn
+            .execute("DROP TABLE IF EXISTS public.__pbps_state, public.__pbps_lock")
+            .await
+            .unwrap();
+        for _ in 0..2 {
+            state::record(&mut db.conn, &snapshot(StateKind::Baseline))
+                .await
+                .unwrap();
+        }
+        // The positive case: the table as this build made it has no problem.
+        assert_eq!(
+            state::ledger_problems(&mut db.conn).await.unwrap(),
+            Vec::<String>::new()
+        );
+        let clauses: Vec<String> = dropped.iter().map(|c| format!("DROP COLUMN {c}")).collect();
+        db.conn
+            .execute(&format!(
+                "ALTER TABLE public.__pbps_state {}",
+                clauses.join(", ")
+            ))
+            .await
+            .unwrap();
+        let columns = number(&mut db.conn, SHAPE).await;
+
+        // One line for each missing column, and no other difference.
+        let problems = state::ledger_problems(&mut db.conn).await.unwrap();
+        assert_eq!(problems.len(), dropped.len(), "{problems:?}");
+        for column in dropped {
+            let line = format!("{} lacks column {column} integer", state::STATE_TABLE);
+            assert!(problems.contains(&line), "{line}: {problems:?}");
+        }
+        let untrusted = state::untrusted_ledger_message(&problems);
+        assert!(
+            untrusted.contains("another build of pbps made them"),
+            "{untrusted}"
+        );
+
+        let conn = &mut db.conn;
+        // The reads that name none of the columns: this build's own rows.
+        assert!(state::is_initialized(conn).await.expect("it is there"));
+        let latest = state::latest(conn).await.expect("latest").expect("a row");
+        let by_id = state::entry(conn, Some(latest.id)).await.expect("entry");
+        assert_eq!(by_id.map(|e| e.id), Some(latest.id), "{dropped:?}");
+        assert_eq!(state::history(conn, 10).await.expect("history").len(), 2);
+
+        let timeline = state::timeline(conn, 10)
+            .await
+            .expect_err("the timeline names the columns");
+        assert_eq!(timeline.to_string(), lacks, "without {dropped:?}");
+
+        let writes: [(&str, Result<(), String>); 5] = [
+            (
+                "ensure_tables",
+                state::ensure_tables(conn).await.map_err(|e| e.to_string()),
+            ),
+            (
+                "lock",
+                state::lock(conn, "live-test")
+                    .await
+                    .map_err(|e| e.to_string()),
+            ),
+            (
+                "record",
+                state::record(conn, &snapshot(StateKind::Apply))
+                    .await
+                    .map(drop)
+                    .map_err(|e| e.to_string()),
+            ),
+            (
+                "prune",
+                state::prune(conn, 1)
+                    .await
+                    .map(drop)
+                    .map_err(|e| e.to_string()),
+            ),
+            (
+                "unlock",
+                state::unlock(conn)
+                    .await
+                    .map(drop)
+                    .map_err(|e| e.to_string()),
+            ),
+        ];
+        for (call, answer) in writes {
+            assert_eq!(
+                answer,
+                Err(untrusted.clone()),
+                "{call}, without {dropped:?}"
+            );
+        }
+        assert_eq!(number(&mut db.conn, SHAPE).await, columns, "{dropped:?}");
+        assert_eq!(
+            number(
+                &mut db.conn,
+                "SELECT count(*)::int FROM public.__pbps_state"
+            )
+            .await,
+            2
+        );
+    }
+
+    // The negative case: a table that lost a column the sentence does not
+    // name. The engine's code is the same, and the sentence is not said.
     db.conn
-        .execute("ALTER TABLE public.__pbps_state DROP COLUMN staged_total")
+        .execute("DROP TABLE IF EXISTS public.__pbps_state, public.__pbps_lock")
         .await
         .unwrap();
-    assert!(
-        state::ledger_problems(&mut db.conn)
-            .await
-            .unwrap()
-            .is_empty(),
-        "a subset of the timeline columns is still the recipe"
-    );
     state::record(&mut db.conn, &snapshot(StateKind::Baseline))
         .await
-        .expect("the migration adds the missing column before the insert");
-    assert_eq!(
-        number(
-            &mut db.conn,
-            "SELECT count(*)::int FROM pg_catalog.pg_attribute
-              WHERE attrelid = 'public.__pbps_state'::regclass AND attname = 'staged_total'
-                AND NOT attisdropped"
-        )
-        .await,
-        1
+        .unwrap();
+    db.conn
+        .execute("ALTER TABLE public.__pbps_state DROP COLUMN reason")
+        .await
+        .unwrap();
+    let other = state::timeline(&mut db.conn, 10)
+        .await
+        .expect_err("the timeline names the column");
+    assert!(
+        matches!(&other, pbps_db::LedgerError::Db(e)
+            if e.server_error_code().as_deref() == Some("42703")),
+        "{other:?}"
     );
+    assert_ne!(other.to_string(), lacks);
     db.drop().await;
 }
 
@@ -34047,95 +33766,6 @@ async fn the_ledger_is_created_on_heap_whatever_the_default_access_method() {
         .await
         .unwrap();
     db.drop().await;
-}
-
-/// #361. The legacy `state_json` fallback handles a `42501` denial by carrying
-/// it as `Unreadable::Denied` and returning `Ok`. A failed statement aborts a
-/// caller's open transaction, so without rewinding it that `Ok` left the next
-/// statement to fail with `25P02` and the `COMMIT` to roll back in silence.
-/// Called inside a transaction, the timeline must leave the transaction usable,
-/// and must still report the denied row.
-#[tokio::test]
-#[ignore = "needs a live PostgreSQL; set PBPS_TEST_PG_DB (see scripts/live-tests-pg.sh)"]
-async fn a_denied_legacy_row_leaves_the_callers_transaction_usable() {
-    let mut db = TestDb::create("denied361").await;
-    db.conn
-        .execute(PRE_103_CREATE_STATE)
-        .await
-        .expect("create the pre-#103 ledger");
-    let schema = schema_103(1, 0);
-    let ids = mint_ids(&schema, &IdsFile::default(), &[]);
-    let legacy = StateSnapshot::new(
-        StateKind::Apply,
-        "postgres",
-        schema,
-        ids,
-        "pre-103-operator",
-    );
-    let legacy_json = serde_json::to_string(&legacy).expect("serialize");
-    db.conn
-        .execute_with(
-            "INSERT INTO public.__pbps_state (kind, state_json, operator) VALUES ($1, $2, $3)",
-            &[
-                "apply".into(),
-                legacy_json.as_str().into(),
-                "pre-103-operator".into(),
-            ],
-        )
-        .await
-        .expect("a legacy row");
-
-    let role = format!("pbps_denied361_{}", std::process::id());
-    let password = "pbpsDenied361!1";
-    let _ = db
-        .conn
-        .execute(&format!("DROP ROLE IF EXISTS {role}"))
-        .await;
-    db.conn
-        .execute(&format!("CREATE ROLE {role} LOGIN PASSWORD '{password}'"))
-        .await
-        .expect("create role");
-    db.conn
-        .execute(&format!(
-            "GRANT SELECT (id, applied_at, kind, git_sha, plan_checksum, operator, reason) \
-             ON public.__pbps_state TO {role}"
-        ))
-        .await
-        .expect("grant every column except state_json");
-    let mut lp = Conn::connect(
-        pbps_db::Driver::Postgres,
-        &conn_str_as(&role, password, &db.name),
-    )
-    .await
-    .expect("connect as the role");
-
-    lp.execute("BEGIN").await.expect("begin");
-    let rows = state::timeline(&mut lp, 10)
-        .await
-        .expect("the denial is carried, not thrown");
-    assert_eq!(rows.len(), 1);
-    assert!(
-        matches!(&rows[0].state, Err(pbps_model::Unreadable::Denied(_))),
-        "{:?}",
-        rows[0].state
-    );
-    // The transaction is still usable, and commits.
-    lp.query("SELECT 1 AS one")
-        .await
-        .expect("the caller's transaction was left aborted");
-    lp.execute("COMMIT").await.expect("commit");
-
-    // Outside a transaction the same call is unchanged.
-    let rows = state::timeline(&mut lp, 10).await.expect("timeline");
-    assert!(matches!(
-        &rows[0].state,
-        Err(pbps_model::Unreadable::Denied(_))
-    ));
-
-    drop(lp);
-    db.drop().await;
-    let mut admin = connect().await;
-    let _ = admin.execute(&format!("DROP ROLE IF EXISTS {role}")).await;
 }
 
 /// #419, DEC-419.1. Narrowing `timestamp`/`timestamptz` precision never makes

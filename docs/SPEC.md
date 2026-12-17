@@ -3007,8 +3007,8 @@ CREATE TABLE dbo.__pbps_state (
     -- The timeline's own projection (issue #103, DECISIONS 435): the same move
     -- this table already makes for kind/git_sha/plan_checksum/operator/reason,
     -- so `state list` can read counts without parsing `state_json`. Nullable
-    -- because a row recorded before these existed has none; the reader falls
-    -- back to `state_json` for exactly that row rather than refusing the call.
+    -- as a column; pbps writes `state_version`, `tables_count` and
+    -- `modules_count` on every row, and the staged pair on a staged one.
     state_version    INT NULL,
     tables_count     INT NULL,
     modules_count    INT NULL,
@@ -3085,9 +3085,14 @@ The last five columns hold no fact `state_json` does not already carry — they
 are read back out of the snapshot at `record` time, never set independently,
 so they cannot come to disagree with it. They exist only so `state list` can
 answer `state_version`, a table count, a module count and staged progress
-without transferring or parsing the whole snapshot for every row it lists; a
-ledger from before they existed keeps working via a fallback that parses
-`state_json` for exactly the rows that still need it (DECISIONS 435).
+without transferring or parsing the whole snapshot for every row it lists
+(DECISIONS 435). On SQL Server and PostgreSQL `state list` never reads
+`state_json`: a row with no `state_version` is listed as one this build cannot
+read. A `__pbps_state` without these columns is refused by `state list` and
+by every command that writes to the ledger, reported by `doctor`, and left as
+it was found (DEC-3406.3). SQLite,
+whose ledger was created with the columns, reads `state_json` for a row with no
+`state_version` alone, in the timeline's one statement (DEC-2950.12).
 
 `__pbps_lock` stops two pipelines applying at once.
 

@@ -135,7 +135,7 @@ async fn read_entry(
         .map_err(|error| {
             let finding = match &error {
                 Unreadable::UnsupportedVersion(_) => "state.entry-unsupported-version",
-                Unreadable::Malformed(_) | Unreadable::Denied(_) => "state.unreadable",
+                Unreadable::Malformed(_) => "state.unreadable",
             };
             Refusal::new(
                 finding,

@@ -92,7 +92,6 @@ pub(super) async fn read(
                 super::Uncovered::class("recorded-baseline", "state format is not supported"),
             ),
             pbps_model::Unreadable::Malformed(_) => Failure::Incomplete,
-            pbps_model::Unreadable::Denied(_) => Failure::Read,
         },
     )?;
     let state = serde_json::from_str(text).map_err(|_| Failure::Incomplete)?;

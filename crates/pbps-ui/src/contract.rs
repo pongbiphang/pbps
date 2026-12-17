@@ -342,7 +342,6 @@ pub struct Entry {
 pub enum Unreadable {
     UnsupportedVersion { detail: String },
     Malformed { detail: String },
-    Denied { detail: String },
 }
 
 #[derive(Debug, Deserialize, Serialize)]
