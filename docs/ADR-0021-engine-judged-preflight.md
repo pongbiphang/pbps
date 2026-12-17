@@ -33,11 +33,10 @@ that is always rolled back, before the plan's own transaction opens.
 1. **Build the shape.** Create an empty temporary table from the stored one
    (`CREATE TEMP TABLE … AS SELECT <columns> FROM ONLY <table> WITH NO DATA`),
    which keeps each column's type, length and collation. Emit the plan's own
-   change against it, through the ordinary emitter, under the copy's name. Its
-   `USING` goes with it: without one, the engine refuses even the empty shape for
-   a pair that has no assignment cast (42804).
+   change against it, through the ordinary emitter, under the copy's name. The
+   shape takes the change's types and none of its expressions.
 2. **Pour the rows under `READ ONLY`.** `INSERT INTO <shape> SELECT <columns>
-   FROM ONLY <table>`, with the `USING` expression in the place of its column.
+   FROM ONLY <table>`, with a conversion's expression in the place of its column.
    The engine converts each value as it would in the plan's `ALTER`, and refuses
    the first one it cannot.
 3. **Count over what was poured.** A check, a `NOT NULL`, a unique key and a
@@ -67,20 +66,31 @@ way.
 release and on rollback. So a plan's steps replay in order: one savepoint builds
 the next shape and pours into it.
 
-One gap is left. DDL on an empty table still evaluates a call whose arguments
-are all constants, if the function is declared `IMMUTABLE`. A function that is
-declared so and calls `nextval` moved the sequence. A `USING`, a generated column
-or a default can hold such a call. The routine has passed the admission of
-DEC-2563.2 before any probe runs, and the plan's own statement would evaluate it
-next.
+### No expression runs on the shape
 
-A `CHECK` does not add to the gap. It goes on a shape only as `NOT VALID`, which
-evaluates nothing, to ask the engine which columns it reads
-(`pg_constraint.conkey`). That is done in a savepoint of its own and rolled back
-before the pour: `NOT VALID` still holds for new rows, so a check left on the
-shape stops the pour at the first violation instead of leaving it to be counted.
-Asking the engine also ends decision 410's coarse rule, which gives up every
-check on a table of which any column is retyped.
+DDL on an empty table still evaluates a call whose arguments are all constants,
+if the function is declared `IMMUTABLE`. A function that is declared so and calls
+`nextval` moved the sequence from the empty shape. So each expression of the plan
+waits for the pour, where the same call is refused with 25006:
+
+| On the shape, evaluated | Instead, not evaluated |
+|---|---|
+| `ALTER COLUMN … TYPE … USING <expression>` | `USING NULL` on the shape, the expression in the pour's `SELECT` |
+| `ADD COLUMN … DEFAULT <expression>` | `ADD COLUMN`, then `SET DEFAULT`; the pour fills it in |
+| A generated column, in `ADD COLUMN` or `CREATE TABLE` | A plain column of the same type, the expression in the pour's `SELECT` |
+| `ADD CHECK` | Counted over the poured rows |
+
+The `USING NULL` is needed. Without a `USING`, the engine refuses even the empty
+shape for a pair that has no assignment cast (42804), which would stop a valid
+recorded conversion.
+
+A `CHECK` goes on a shape only as `NOT VALID`, which evaluates nothing, to ask
+the engine which columns it reads (`pg_constraint.conkey`). That is done in a
+savepoint of its own and rolled back before the pour: `NOT VALID` still holds for
+new rows, so a check left on the shape stops the pour at the first violation
+instead of leaving it to be counted. Asking the engine also ends decision 410's
+coarse rule, which gives up every check on a table of which any column is
+retyped.
 
 ### `INSERT` converts as `ALTER` does
 
@@ -111,7 +121,7 @@ A step counts only if it reaches a copied column or the rows that hold it.
 | Earlier step | On the copy |
 |---|---|
 | Column retyped, with or without a recorded conversion | The next shape, and a pour into it |
-| Column added | The next shape. The pour leaves the column out, so the engine fills in its default |
+| Column added | The next shape. The pour leaves the column out, so the engine fills in its default; a generated column is computed in the pour |
 | Column dropped | Not poured |
 | Column or table renamed, table moved | The name map |
 | Default or nullability changed | Emitted on the shape |
@@ -121,6 +131,9 @@ A step counts only if it reaches a copied column or the rows that hold it.
 | Constraint, index, policy, grant, comment, module | Nothing: the rows are the same |
 | A partition attached or detached | The pour reads the tables that the tree holds at that step, as `reach_partitions` answers now |
 | Any other kind | The question is **unchecked**, and named |
+
+A generated column is plain on the copy, so a question that reads one after the
+plan wrote rows to the table is unchecked.
 
 The list is an exhaustive `match` on `Change`, so that a new kind has to choose.
 
@@ -244,7 +257,8 @@ The bound:
 - `CREATE TEMP TABLE` and the `ALTER`s on it fire the database's event triggers,
   in the `READ WRITE` part. One that calls `nextval` keeps its number after the
   rollback. The plan's own DDL fires the same triggers; a refused apply now fires
-  them too.
+  them too, and a pour in batches fires them once for each batch. This is the one
+  kind of user code that runs outside `READ ONLY`.
 - The role needs `TEMPORARY` on the database, which `PUBLIC` has by default.
   Without it the engine answers 42501 and the conversion is unchecked.
 - Row security: the pour would silently copy only the visible rows. Today's rule
@@ -307,7 +321,9 @@ Live on 16 and 18:
    refused on 18 and applied on 16.
 4. While a pour runs, `pg_locks` shows nothing stronger than `ACCESS SHARE` on
    the target. After it, no temporary relation is left.
-5. A sequence that a check, a default or a conversion reaches is unmoved.
+5. A sequence that a check, a default, a generated column or a conversion reaches
+   is unmoved, also through a function falsely declared `IMMUTABLE` and called
+   with constants.
 6. A conversion followed by a check, a unique key and a foreign key on the same
    column is judged on the converted value, which 410 does not ask today.
 7. A bad row in the last batch is found. A child in one batch whose parent was

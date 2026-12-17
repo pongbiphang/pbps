@@ -6800,7 +6800,8 @@ poured in, under `READ ONLY`, in a transaction that is always rolled back.
 
 - **The shape first, then the rows.** DDL needs `READ WRITE`, and a rollback does
   not undo `nextval`. Altering a copy that already held rows would bring back
-  what decision 537 closed.
+  what decision 537 closed. No expression of the plan goes on the shape either:
+  one with constant arguments is evaluated there, with no row present.
 - **The pour judges conversions; the shared counts judge the rest.** A unique key
   or a foreign key built on the copy gives the same answer as `count_probes` and
   costs five to eleven times as much.
