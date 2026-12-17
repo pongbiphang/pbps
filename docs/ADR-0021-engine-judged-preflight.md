@@ -1,6 +1,6 @@
 # ADR-0021: The engine judges a pre-flight data probe on a rolled-back copy
 
-Status: Proposed (#3442). PostgreSQL only. Nothing is implemented yet.
+Status: Accepted design; implementation in progress (#3442). PostgreSQL only.
 
 Every measurement below was taken on PostgreSQL 16.15 and 18.6. Where one
 number is given, both agreed; where the two differ, both are given.

@@ -6791,8 +6791,9 @@ Pinned by `only_a_code_that_states_its_cause_is_reworded` and
 
 **DEC-3442.1. PostgreSQL's pre-flight asks the engine about a value, on an empty copy filled under `READ ONLY` (#3442).**
 
-Proposed; nothing is implemented yet. The design, its measurements and the
-alternatives are [ADR-0021](../ADR-0021-engine-judged-preflight.md).
+Accepted by the maintainer; the implementation follows in later PRs. The design,
+its measurements and the alternatives are
+[ADR-0021](../ADR-0021-engine-judged-preflight.md).
 
 Whether a stored value converts is the engine's to say. An empty temporary table
 is created with the types the plan's change leads to, and only then are the rows
