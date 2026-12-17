@@ -101,6 +101,9 @@ mod removal_names_tests;
 #[path = "support/null_predelete.rs"]
 mod null_predelete_tests;
 
+#[path = "support/stored_delete_count3439.rs"]
+mod stored_delete_count_tests;
+
 #[tokio::test]
 #[ignore = "needs live SQL Server"]
 async fn an_authorized_migration_connection_failure_does_not_claim_missing_rights() {

@@ -4,7 +4,7 @@ use pbps_model::ConstraintChange;
 use pbps_model::RowChange;
 use pbps_model::{Cell, Change, ChangeSet, PlannedChange, RowKey, Value};
 
-fn changes(changes: Vec<Change>) -> ChangeSet {
+pub(super) fn changes(changes: Vec<Change>) -> ChangeSet {
     ChangeSet {
         changes: changes.into_iter().map(PlannedChange::new).collect(),
     }
@@ -24,7 +24,7 @@ fn delete_parent() -> Change {
     })
 }
 
-async fn rolled_back(conn: &mut Conn, cs: &ChangeSet) -> Result<(), String> {
+pub(super) async fn rolled_back(conn: &mut Conn, cs: &ChangeSet) -> Result<(), String> {
     conn.begin(&Mssql.transaction_framing(&pbps_model::SessionZone::utc()))
         .await
         .unwrap();

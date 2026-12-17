@@ -1152,8 +1152,14 @@ such a key refuses the delete there and the transaction rolls back. It is not a
 pre-flight refusal: the count before the first statement reads the stored cells,
 and a column the plan converts can move a value onto the deleted row's after it.
 
-On PostgreSQL, the simulation terms it makes unreachable are removed in the
-next PR; SQL Server's are removed after that, behind the same refusal.
+On PostgreSQL the simulation terms it makes unreachable are removed. SQL Server
+had none to remove: its delete probes never counted through a key the plan adds.
+What both engines' probes still read of the plan's schema steps (a key or table
+it removes, the stored name behind a renamed one) serves a key the declarations
+do not hold, which the refusal cannot see.
+
+Pinned on SQL Server by `a_delete_counts_its_stored_children_whatever_the_delete_action`
+and `a_staged_delete_a_stored_child_refuses_never_starts`.
 
 The entries of this file before this one:
 
