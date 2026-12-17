@@ -340,8 +340,8 @@ async fn pour_batches(conn: &mut Conn, pour: &pbps_dialect::Pour) -> PourAnswer 
     }
     let mut totals = vec![0i64; pour.counts.len()];
     for batch in &batches {
-        if let Some(reason) = batch.try_get_at::<String>(2).ok().flatten() {
-            return PourAnswer::Unchecked(reason);
+        if let Some(reason) = batch.try_get_at::<&str>(2).ok().flatten() {
+            return PourAnswer::Unchecked(reason.to_owned());
         }
         let (Some(first), Some(end)) = (
             batch.try_get_at::<i64>(0).ok().flatten(),

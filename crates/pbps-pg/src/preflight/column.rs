@@ -130,8 +130,7 @@ pub(super) fn preflight<'v, 'p: 'v>(
             };
             // The engine judges the conversion where it meets the stored
             // values: the rows poured into a copy of the new type (ADR-0021).
-            // A rebuilt type's values are the type change's own question.
-            if sources.is_none() && names.values_as_stored(column) && change.value_change().is_none() {
+            if sources.is_none() && names.values_as_stored(column) {
                 let Ok(target) = crate::types::normalize(to) else {
                     return Ok(skip(change, "the conversion's target type cannot be normalized", unchecked));
                 };
