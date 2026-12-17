@@ -176,16 +176,21 @@ fn add_column(table: &TableName, name: &ColumnName, column: &Column) -> Option<S
             "adding the column `{shown}` with the default `{text}`: ADD COLUMN refuses CURRENT_TIME, CURRENT_DATE, CURRENT_TIMESTAMP and every expression as a default"
         ));
     }
-    let valued = constant
-        .as_ref()
-        .and_then(Option::as_ref)
-        .is_some_and(|text| !text.eq_ignore_ascii_case("null"));
-    (!column.nullable && !valued).then(|| {
+    (!column.nullable && !fills(column)).then(|| {
         let shown = shown();
         format!(
             "adding the NOT NULL column `{shown}` without a default: SQLite takes it only on an empty table. Give the column a default if the table has rows"
         )
     })
+}
+
+/// Whether `ADD COLUMN` gives the rows that stand a value: the column has a
+/// constant default other than NULL.
+pub(super) fn fills(column: &Column) -> bool {
+    let ValueSource::Default(text) = &column.value_source else {
+        return false;
+    };
+    validate::default_constant(&closed(text)).is_some_and(|text| !text.eq_ignore_ascii_case("null"))
 }
 
 pub(super) fn constraint(change: &ConstraintChange) -> Option<String> {

@@ -3683,6 +3683,11 @@ refused as before, and the refusal still names no route.
   rebuild of its own. One that does not is appended and moves no standing name:
   the rebuild writes it as one of its parts. A new key, unique constraint or
   check over the column is what needs the rebuild and is made by the same plan.
+  Its statements begin with the engine's own `ADD COLUMN`, on the table that
+  stands, and the column is then copied with the rest: an insert that leaves the
+  column out reads some defaults otherwise (a text column with `DEFAULT 1.00`
+  holds `1.00` after `ADD COLUMN` and `1.0` after the insert; measured), and a
+  new integer key would have no value where its default gives one.
   The emitter's replay compares types in the engine's spelling, since the added
   column's part carries the declared one.
 - **Beside an edit of stored types** (DEC-3485.1) the edit is made against the

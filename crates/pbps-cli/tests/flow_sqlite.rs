@@ -2394,8 +2394,8 @@ fn readings(p: &SqliteProject) -> Vec<Vec<String>> {
     [
         "SELECT sql FROM sqlite_schema WHERE sql IS NOT NULL \
          AND substr(name, 1, 7) <> '__pbps_' ORDER BY name",
-        "SELECT rowid || ':' || quote(a) || quote(b) || quote(c) || quote(d) FROM t \
-         ORDER BY rowid",
+        "SELECT rowid || ':' || quote(a) || quote(b) || quote(c) || quote(d) || quote(e) \
+         FROM t ORDER BY rowid",
         "SELECT name FROM pragma_table_xinfo('t')",
         "SELECT a || b FROM v ORDER BY a",
         "SELECT v FROM log",
@@ -2408,11 +2408,12 @@ fn readings(p: &SqliteProject) -> Vec<Vec<String>> {
 /// Columns added beside what needs the table rebuilt are made by one plan, and
 /// it leaves what the two plans leave: the column first, then the rebuild
 /// (DEC-3544.1). One of them is declared under another spelling of its type,
-/// takes a default and refuses NULL.
+/// takes a default and refuses NULL; one has a default that `ADD COLUMN` and an
+/// insert read apart.
 #[test]
 fn one_plan_adds_columns_beside_a_rebuild_as_the_two_plans_do() {
     let columns = "  c: {type: character varying(10), nullable: false, default: \"'k'\"}\n  \
-                   d: {type: integer}\n";
+                   d: {type: integer}\n  e: {type: text, default: \"1.00\"}\n";
     let check = "  ck_c: {expression: \"c <> ''\"}\n";
 
     let one = read_from_elsewhere("one-add");
@@ -2435,8 +2436,8 @@ fn one_plan_adds_columns_beside_a_rebuild_as_the_two_plans_do() {
 
     let made = readings(&one);
     assert_eq!(made, readings(&two));
-    assert_eq!(made[1], ["7:'1''x''k'NULL", "40:'2''y''k'NULL"]);
-    assert_eq!(made[2], ["a", "b", "c", "d"]);
+    assert_eq!(made[1], ["7:'1''x''k'NULL'1.00'", "40:'2''y''k'NULL'1.00'"]);
+    assert_eq!(made[2], ["a", "b", "c", "d", "e"]);
     assert_eq!(made[4], ["y"]);
 }
 

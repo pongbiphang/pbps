@@ -15,7 +15,7 @@ use pbps_model::{
     ModuleKind, PlannedChange, RowidColumns, Table, TableChange, TableName, ValueSource,
 };
 
-use super::{Sql, index, local, qualified, statement, table};
+use super::{Sql, column, index, local, need, qualified, statement, table};
 use crate::catalog::text;
 use crate::validate::{self, invalid};
 use crate::{ident, layout, types};
@@ -411,16 +411,21 @@ pub(crate) fn emit(changes: &[PlannedChange], head: usize) -> Sql {
         )));
     }
 
-    // A set: each column of a wide table asks it.
-    let added: BTreeSet<&ColumnName> = parts(changes, head, name)
-        .filter_map(|planned| {
-            if let Change::Column(ColumnChange::AddColumn { name, .. }) = &planned.change {
-                Some(name)
-            } else {
-                None
+    // Sets: each column of a wide table asks them. What `ADD COLUMN` takes is
+    // added by it, to the table that stands, and copied with the rest: a row's
+    // default is the engine's own reading there, which is not what an insert
+    // that leaves the column out writes (`DEFAULT 1.00` of a text column gives
+    // `1.00` and `1.0`, DEC-3544.1).
+    let mut added: BTreeSet<&ColumnName> = BTreeSet::new();
+    let mut in_place: BTreeSet<&ColumnName> = BTreeSet::new();
+    for planned in parts(changes, head, name) {
+        if let Change::Column(ColumnChange::AddColumn { name, .. }) = &planned.change {
+            added.insert(name);
+            if need::reason(&planned.change).is_none() {
+                in_place.insert(name);
             }
-        })
-        .collect();
+        }
+    }
     // The risk gate reads the plan's statement, so it is held to the tables.
     if *rowid != RowidColumns::between(alias(before), alias(after)) {
         return Err(invalid(format!(
@@ -467,6 +472,9 @@ pub(crate) fn emit(changes: &[PlannedChange], head: usize) -> Sql {
 
     let new_key = alias(after)
         .filter(|column| alias(before) != Some(*column) || added.contains(column))
+        // A default that fills the column is every row's key: a second row or a
+        // value that is no integer fails the copy, and none of them is NULL.
+        .filter(|column| !(in_place.contains(column) && need::fills(&after.columns[*column])))
         .map(|column| {
             if added.contains(&column) {
                 NewKey::Unfilled(column.clone())
@@ -481,7 +489,7 @@ pub(crate) fn emit(changes: &[PlannedChange], head: usize) -> Sql {
     let order = layout::arranged(stored, before, &written);
     let mut create = table::body(&between, &written, &order)?;
     create.creates.push(Created::Table(between.clone()));
-    create.rebuild = Some(RebuildCheck {
+    let check = RebuildCheck {
         table: name.clone(),
         columns: before.columns.keys().cloned().collect(),
         layout: (**stored).clone(),
@@ -490,7 +498,7 @@ pub(crate) fn emit(changes: &[PlannedChange], head: usize) -> Sql {
         key_changes: key_columns(before) != key_columns(after),
         sequence: first.then(|| sequence(changes)),
         new_key,
-    });
+    };
 
     // Where the new table has a key that *is* the rowid, the key's column
     // carries it, and naming both would be two values for one. A column that was
@@ -515,7 +523,16 @@ pub(crate) fn emit(changes: &[PlannedChange], head: usize) -> Sql {
         // Bare: the three are names SQLite gives the rowid, not columns.
         columns.push(free.to_owned());
     }
-    for column in &kept {
+    // In the order the new table has them, as two plans would leave them.
+    let filled = written
+        .columns
+        .keys()
+        .filter(|column| in_place.contains(column));
+    let mut out = Vec::new();
+    for column in filled.clone() {
+        out.extend(column::add(name, column, &written.columns[column])?);
+    }
+    for column in kept.iter().copied().chain(filled) {
         columns.push(local(column.raw())?);
     }
     // Nothing to list: no column stays and an added column is the rowid. The
@@ -543,7 +560,7 @@ pub(crate) fn emit(changes: &[PlannedChange], head: usize) -> Sql {
         )
     });
 
-    let mut out = vec![create];
+    out.push(create);
     out.extend(copy);
     out.extend([
         statement(["DROP TABLE ", &from].concat()),
@@ -567,6 +584,8 @@ pub(crate) fn emit(changes: &[PlannedChange], head: usize) -> Sql {
     if *statistics {
         out.push(statement(["ANALYZE ", &from].concat()));
     }
+    // Asked before the rebuild's first statement, whichever that is.
+    out[0].rebuild = Some(check);
     Ok(out)
 }
 
