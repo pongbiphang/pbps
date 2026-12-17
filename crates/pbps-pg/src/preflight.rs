@@ -2274,6 +2274,7 @@ fn build<'v, 'p: 'v>(
     unchecked: &mut Vec<Unchecked>,
     label_arrays: usize,
     sources: Option<&[ColumnRef]>,
+    earlier: &[pbps_model::PlannedChange],
 ) -> Result<Vec<Probe>, DialectError> {
     if reads_recomputed(names, change) {
         return Ok(skip(
@@ -2296,7 +2297,7 @@ fn build<'v, 'p: 'v>(
         Change::Module(module) => module::preflight(module),
         Change::Permission(permission) => permission::preflight(permission),
         Change::TypeValue(type_value) => {
-            type_value::preflight(change, type_value, names, unchecked, label_arrays)
+            type_value::preflight(change, type_value, names, unchecked, label_arrays, earlier)
         }
         // Roles and grants are Phase 5 step 6, and `emit` refuses every one of
         // them by name until it lands. The securable probe the other dialect
@@ -2675,6 +2676,7 @@ pub(crate) fn probes(
                 &mut unchecked,
                 relabel_arrays(&p.change, plan_names),
                 selected,
+                &plan_names.changes()[..step],
             ),
         };
         match built {

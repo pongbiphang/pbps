@@ -9,6 +9,7 @@ pub(super) fn preflight<'v, 'p: 'v>(
     names: &impl Deref<Target = AsStored<'v, 'p>>,
     unchecked: &mut Vec<Unchecked>,
     label_arrays: usize,
+    earlier: &[pbps_model::PlannedChange],
 ) -> Result<Vec<Probe>, DialectError> {
     match type_value {
         // The cast to the replacement refuses a label it does not have, naming
@@ -27,6 +28,12 @@ pub(super) fn preflight<'v, 'p: 'v>(
             };
             let table = qualified(&stored.table)?;
             let quoted = quote(stored.name.raw())?;
+            // The engine judges the values where they meet the replacement.
+            if names.values_as_stored(column) {
+                if let Some(poured) = pour::rebuild(change, earlier, &table, &quoted) {
+                    return Ok(vec![poured]);
+                }
+            }
             let verdict = crate::Postgres::new().value_change(values, &quoted);
             let mut probes = Vec::new();
             let removed = match values.as_ref() {

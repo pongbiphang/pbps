@@ -14,6 +14,9 @@ use super::*;
 /// The copy, one per batch. The batch's rollback drops it with its file.
 const COPY: &str = "pg_temp.pbps_pour";
 
+/// A rebuilt type's replacement, made beside the copy and dropped with it.
+const TYPE: &str = "pg_temp.pbps_pour_type";
+
 /// Pages read per batch: 512 MB of the stored table at the default block size.
 /// Measured on ten million rows, batches cost 6% more time than one pour, and
 /// the copy stays a few hundred MB at most whatever the table's size.
@@ -52,11 +55,12 @@ fn batches(table: &str) -> String {
 }
 
 /// The values of `value`, read from `table`, poured into a copy of type
-/// `target`. `setup` runs first, in the read-write part: the temporary types a
-/// rebuilt type's copy needs. `counts` are asked of the copy's column `v`.
+/// `target`, as SQL spells it. `setup` runs first, in the read-write part: the
+/// replacement a rebuilt type's copy needs. `counts` are asked of the copy's
+/// column `v`.
 pub(super) fn conversion(
     table: &str,
-    target: &pbps_model::ColumnType,
+    target: &str,
     value: &str,
     setup: Vec<String>,
     counts: Vec<Probe>,
@@ -64,8 +68,7 @@ pub(super) fn conversion(
     let mut before = vec!["SAVEPOINT pbps_pour;".to_owned()];
     before.extend(setup);
     before.push(format!(
-        "CREATE TEMP TABLE pbps_pour AS SELECT CAST(NULL AS {}) AS v WITH NO DATA;",
-        target.raw()
+        "CREATE TEMP TABLE pbps_pour AS SELECT CAST(NULL AS {target}) AS v WITH NO DATA;"
     ));
     before.push("SET TRANSACTION READ ONLY;".to_owned());
     pbps_dialect::Pour {
@@ -90,6 +93,87 @@ pub(super) fn conversion(
         ],
         refusing: REFUSING,
     }
+}
+
+/// A rebuild's retype poured into its replacement, made in `pg_temp` from the
+/// plan's own `Create` step (ADR-0021).
+///
+/// `None` keeps today's probe where the stored values are not yet what the
+/// retype meets, until the copy replays earlier steps: a label an earlier step
+/// renames is stored under its old name now, and a replacement built over
+/// another replacement needs that one made first.
+pub(super) fn rebuild(
+    change: &Change,
+    earlier: &[pbps_model::PlannedChange],
+    table: &str,
+    quoted: &str,
+) -> Option<Probe> {
+    let Change::TypeValue(TypeValueChange::EnumRebuild {
+        uid,
+        name,
+        step:
+            pbps_model::EnumRebuildStep::Retype {
+                column,
+                array,
+                values,
+                ..
+            },
+        ..
+    }) = change
+    else {
+        return None;
+    };
+    let renamed = earlier.iter().any(|p| {
+        matches!(&p.change, Change::TypeValue(TypeValueChange::RenameEnumValue { uid: of, .. }) if of == uid)
+    });
+    if renamed {
+        return None;
+    }
+    let definition = earlier.iter().find_map(|p| match &p.change {
+        Change::TypeValue(TypeValueChange::EnumRebuild {
+            uid: of,
+            step: pbps_model::EnumRebuildStep::Create { definition, over: None, .. },
+            ..
+        }) if of == uid => Some(definition),
+        _ => None,
+    })?;
+    let setup = match definition.as_ref() {
+        pbps_model::ManagedType::Enum { values } => vec![format!(
+            "CREATE TYPE {TYPE} AS ENUM ({});",
+            values
+                .iter()
+                .map(|v| crate::emit::literal(v))
+                .collect::<Vec<_>>()
+                .join(", ")
+        )],
+        // On the domain's own path, as the plan's `Create` is, so its checks
+        // bind the same functions. The path is put back to empty inside the
+        // batch, whose rollback undoes both.
+        pbps_model::ManagedType::Domain { .. } => {
+            let address = TableName::new("pg_temp", "pbps_pour_type");
+            let sql = crate::emit::domain_sql(&address, definition).ok()?;
+            let statement = crate::emit::scoped(&crate::Postgres::new(), name.schema(), &sql).ok()?;
+            match statement.execution {
+                Some(run) => run.commands.into_iter().chain(run.cleanup).collect(),
+                None => vec![statement.sql],
+            }
+        }
+    };
+    let target = format!("{TYPE}{}", if *array { "[]" } else { "" });
+    // As the plan converts: a relabel through the label's text, a domain by
+    // the engine's own assignment.
+    let value = match values.as_ref() {
+        pbps_model::ValueChange::Relabel { .. } => format!("{quoted}::pg_catalog.text::{target}"),
+        pbps_model::ValueChange::Cast { .. } => quoted.to_owned(),
+    };
+    Some(Probe::poured(
+        format!(
+            "the conversion of {} to the rebuilt {}",
+            column.shown(),
+            name.shown()
+        ),
+        conversion(table, &target, &value, setup, Vec::new()),
+    ))
 }
 
 /// The NULLs the conversion leaves, for a target that is `NOT NULL`.

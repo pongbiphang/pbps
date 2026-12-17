@@ -158,7 +158,7 @@ pub(super) fn preflight<'v, 'p: 'v>(
                         quoted,
                     ),
                 };
-                out.push(Probe::poured(what, pour::conversion(&table, &target, &value, Vec::new(), counts)));
+                out.push(Probe::poured(what, pour::conversion(&table, &target.raw().to_string(), &value, Vec::new(), counts)));
                 return Ok(out);
             }
             let mut out = Vec::new();
