@@ -33,10 +33,13 @@ that is always rolled back, before the plan's own transaction opens.
 1. **Build the shape.** Create an empty temporary table from the stored one
    (`CREATE TEMP TABLE … AS SELECT <columns> FROM ONLY <table> WITH NO DATA`),
    which keeps each column's type, length and collation. Emit the plan's own
-   change against it, through the ordinary emitter, under the copy's name.
+   change against it, through the ordinary emitter, under the copy's name. Its
+   `USING` goes with it: without one, the engine refuses even the empty shape for
+   a pair that has no assignment cast (42804).
 2. **Pour the rows under `READ ONLY`.** `INSERT INTO <shape> SELECT <columns>
-   FROM ONLY <table>`. The engine converts each value as it would in the plan's
-   `ALTER`, and refuses the first one it cannot.
+   FROM ONLY <table>`, with the `USING` expression in the place of its column.
+   The engine converts each value as it would in the plan's `ALTER`, and refuses
+   the first one it cannot.
 3. **Count over what was poured.** A check, a `NOT NULL`, a unique key and a
    foreign key's orphans are counted by the statements `count_probes` already
    holds (DEC-2988.2), with the copy in the place of the hand-written
@@ -66,19 +69,18 @@ the next shape and pours into it.
 
 One gap is left. DDL on an empty table still evaluates a call whose arguments
 are all constants, if the function is declared `IMMUTABLE`. A function that is
-declared so and calls `nextval` moved the sequence. Two rules close what they
-can:
+declared so and calls `nextval` moved the sequence. A `USING`, a generated column
+or a default can hold such a call. The routine has passed the admission of
+DEC-2563.2 before any probe runs, and the plan's own statement would evaluate it
+next.
 
-- A `CHECK` is added to a shape only as `NOT VALID`, which evaluates nothing, to
-  ask the engine which columns it reads (`pg_constraint.conkey`). The check
-  itself is counted over the rows. This also ends decision 410's coarse rule,
-  which gives up every check on a table of which any column is retyped.
-- A conversion with an expression (a recorded one, or the `USING` an enum rebuild
-  emits) has that expression in the pour's `SELECT`, never on the shape.
-
-What remains is a generated column, or a default, over a falsely declared
-function. Such a routine has passed the admission of DEC-2563.2 before any
-probe runs, and the plan's own statement would evaluate it next.
+A `CHECK` does not add to the gap. It goes on a shape only as `NOT VALID`, which
+evaluates nothing, to ask the engine which columns it reads
+(`pg_constraint.conkey`). That is done in a savepoint of its own and rolled back
+before the pour: `NOT VALID` still holds for new rows, so a check left on the
+shape stops the pour at the first violation instead of leaving it to be counted.
+Asking the engine also ends decision 410's coarse rule, which gives up every
+check on a table of which any column is retyped.
 
 ### `INSERT` converts as `ALTER` does
 
@@ -197,10 +199,19 @@ is rolled back, which drops the copy with its file:
 The batches share one `REPEATABLE READ` snapshot, and the last is open-ended, so
 that no row is missed between them.
 
-So conversions, checks, `NOT NULL` and orphans go in batches and **need no size
-bound**. Two cases pour whole, and they get the bound: a unique key, which has to
-see every row at once, and a question asked after the plan wrote `data:` rows to
-the table, whose statements address the table as a whole.
+So conversions, checks and `NOT NULL` go in batches and **need no size bound**.
+So does the referencing side of an orphan count. A copy is poured whole, and gets
+the bound, where rows are compared with each other:
+
+- a unique key, which has to see every row at once;
+- the referenced key of an orphan count, when an earlier step changes it. Each
+  batch of children is looked up in all the parents; with both sides in batches,
+  925 valid children were counted as orphans. Where no step changes the
+  referenced key, the stored table is read and nothing is copied;
+- a question asked after the plan wrote `data:` rows to the table, whose
+  statements address the table as a whole.
+
+The bound:
 
 - `max_preflight_copy_mb` in `pbps.yml`, 1,024 by default.
 - The table's own size (`pg_table_size`) is compared first. It needs no
@@ -299,8 +310,11 @@ Live on 16 and 18:
 5. A sequence that a check, a default or a conversion reaches is unmoved.
 6. A conversion followed by a check, a unique key and a foreign key on the same
    column is judged on the converted value, which 410 does not ask today.
-7. A bad row in the last batch is found.
-8. A unique key over the bound is unchecked and says so; a conversion on the same
+7. A bad row in the last batch is found. A child in one batch whose parent was
+   converted from another page is no orphan.
+8. A conversion that needs its `USING` is accepted where its values convert, and
+   refused where one does not.
+9. A unique key over the bound is unchecked and says so; a conversion on the same
    table is still judged.
-9. A role without `TEMPORARY`, and a session that row security filters, give
+10. A role without `TEMPORARY`, and a session that row security filters, give
    "unchecked" and never a pass.

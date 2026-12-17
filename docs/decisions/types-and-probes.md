@@ -6806,7 +6806,8 @@ poured in, under `READ ONLY`, in a transaction that is always rolled back.
   costs five to eleven times as much.
 - **Only what must be whole is bounded.** A question each row answers for itself
   is poured in batches that are dropped one by one, so a large table keeps its
-  check.
+  check. A unique key and a converted referenced key compare rows with each
+  other, and are poured whole.
 
 Nothing is copied where no earlier step touches what the question reads, nor at
 `plan --db`.
