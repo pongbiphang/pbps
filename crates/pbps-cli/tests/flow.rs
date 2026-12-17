@@ -16415,6 +16415,107 @@ fn a_declared_child_row_survives_a_parent_delete_with_and_without_a_retype() {
     }
 }
 
+/// A staged apply commits as it goes, so a delete that a stored row refuses has
+/// to be found before the first statement and not at it (#3439, DECISIONS 333).
+#[test]
+#[ignore = "needs a live SQL Server; set PBPS_TEST_DB (see scripts/live-tests.sh)"]
+fn a_staged_delete_a_stored_child_refuses_never_starts() {
+    let Ok(server) = std::env::var("PBPS_TEST_DB") else {
+        panic!("PBPS_TEST_DB is not set");
+    };
+    let own = OwnDatabase::new(&server, "stagedchild3439");
+    let connection = own.connection().to_owned();
+    let rt = tokio::runtime::Builder::new_current_thread()
+        .enable_all()
+        .build()
+        .unwrap();
+    let execute = |sql: &str| {
+        rt.block_on(async {
+            let mut c = connect_live(&connection).await.expect("connect");
+            c.execute(sql).await.expect(sql);
+        })
+    };
+    let count = |sql: &str| {
+        rt.block_on(async {
+            let mut c = connect_live(&connection).await.expect("connect");
+            let r = c.query(sql).await.expect(sql);
+            r[0].try_get_at::<i32>(0).unwrap().unwrap()
+        })
+    };
+
+    let d = Demo::new("stagedchild3439");
+    let parent = |rows: &str| {
+        std::fs::write(
+            d.dir.join("schema/dbo.parent.yml"),
+            format!(
+                "table: dbo.parent\ncolumns:\n  code: {{type: int, nullable: false}}\n\
+                 primary_key: {{name: pk_parent, columns: [code]}}\n\
+                 data:\n  mode: exact\n  rows:\n{rows}"
+            ),
+        )
+        .unwrap();
+    };
+    parent("    \"1\": {}\n    \"2\": {}\n");
+    // No `data:` here: the rows are the application's, and no plan names them.
+    std::fs::write(
+        d.dir.join("schema/dbo.child.yml"),
+        "table: dbo.child\ncolumns:\n  id: {type: int, nullable: false}\n  \
+         parent_code: {type: int}\nprimary_key: {name: pk_child, columns: [id]}\n\
+         foreign_keys:\n  fk_child_parent:\n    columns: [parent_code]\n    \
+         references: dbo.parent(code)\n",
+    )
+    .unwrap();
+    assert_eq!(code(&d.run(&["plan"])), 0);
+    d.commit();
+    let o = d.run(&["bootstrap", "--db", &connection]);
+    assert_eq!(code(&o), 0, "{}{}", stdout(&o), stderr(&o));
+    execute("INSERT INTO dbo.child (id, parent_code) VALUES (10, 1);");
+
+    parent("    \"2\": {}\n");
+    d.commit();
+    let plan = d.dir.join("staged.json");
+    let o = d.run(&[
+        "plan",
+        "--db",
+        &connection,
+        "--staged",
+        "--out",
+        plan.to_str().unwrap(),
+    ]);
+    assert_eq!(code(&o), 0, "{}{}", stdout(&o), stderr(&o));
+    let apply = || {
+        d.run(&[
+            "apply",
+            "--db",
+            &connection,
+            "--plan",
+            plan.to_str().unwrap(),
+            "--checksum",
+            &plan_checksum(&plan),
+            "--staged",
+            "--allow",
+            "data-delete",
+        ])
+    };
+    let o = apply();
+    let out = format!("{}{}", stdout(&o), stderr(&o));
+    assert_ne!(code(&o), 0, "{out}");
+    assert!(
+        out.contains("still reference dbo.parent row `1`"),
+        "the refusal must name the row it protects: {out}"
+    );
+    assert_eq!(count("SELECT COUNT(*) FROM dbo.parent;"), 2, "{out}");
+
+    // Negative, and the proof that nothing had started: with the child gone the
+    // same plan runs from its first step, with nothing to resume.
+    execute("DELETE FROM dbo.child;");
+    let o = apply();
+    assert_eq!(code(&o), 0, "{}{}", stdout(&o), stderr(&o));
+    assert_eq!(count("SELECT COUNT(*) FROM dbo.parent;"), 1);
+    let v = d.run(&["verify", "--db", &connection]);
+    assert_eq!(code(&v), 0, "{}{}", stdout(&v), stderr(&v));
+}
+
 /// A foreign key held by a table this project does not declare is named by
 /// `plan --db`, and named again before `apply` runs a single statement — even
 /// though the widening drops no key for the older check to inspect (#503).
