@@ -878,8 +878,10 @@ Three more rules, all consequences of the model rather than choices:
   an extension, and a procedure that is `VARIADIC` or `LEAKPROOF` or whose
   argument modes or `COST` change are dropped and created, those cases not
   being measured. `apply` asks the target again under the lock, before and
-  after the statement. The plan reads `restate` or `drop and create` for each
-  routine, gives the reason where a scratch was asked and the rebuild stays,
+  after the statement. An extension tie or a stored dependent that another
+  session commits while those checks run is not seen (#3562). The plan reads
+  `restate` or `drop and create` for each routine, gives the reason where a
+  scratch was asked and the rebuild stays,
   and says to run `ANALYZE` where expression statistics were computed with the
   old body. Views and triggers are always dropped and created, and so is every
   routine without a resolver entry, with `rehearse: false` or with

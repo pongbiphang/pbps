@@ -1435,8 +1435,11 @@ where the transaction had already written the row only `ctid` moves.
 
 Limits, each stated because no rule closes it:
 
-- A dependent committed by another session after `apply`'s last read and before
-  `COMMIT` is not seen.
+- `apply`'s reads are not serialized against another session, as §3 records for
+  a rebuild. A dependent committed after its last read and before `COMMIT` is
+  not seen. A `DEPENDS ON EXTENSION` tie committed after its first read is
+  dropped by the statement, and both reads then agree with the plan. #3562 holds
+  the design that closes both, with the lock an owner can take.
 - A new body that needs what the same plan creates or changes is rebuilt.
 - A CHECK or index that reaches the routine through a body the catalog keeps as
   text has no `pg_depend` edge, so nothing connects the two.
