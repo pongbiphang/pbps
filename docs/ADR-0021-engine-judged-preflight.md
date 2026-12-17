@@ -121,7 +121,7 @@ A step counts only if it reaches a copied column or the rows that hold it.
 | Earlier step | On the copy |
 |---|---|
 | Column retyped, with or without a recorded conversion | The next shape, and a pour into it |
-| Column added | The next shape. The pour leaves the column out, so the engine fills in its default; a generated column is computed in the pour |
+| Column added | The next shape. The pour leaves the column out, so the engine fills in its default; a generated column is computed in the pour. A column the plan numbers is left out (below) |
 | Column dropped | Not poured |
 | Column or table renamed, table moved | The name map |
 | Default or nullability changed | Emitted on the shape |
@@ -132,17 +132,33 @@ A step counts only if it reaches a copied column or the rows that hold it.
 | A partition attached or detached | The pour reads the tables that the tree holds at that step, as `reach_partitions` answers now |
 | Any other kind | The question is **unchecked**, and named |
 
-A generated column is plain on the copy, so a question that reads one after the
-plan wrote rows to the table is unchecked.
-
 The list is an exhaustive `match` on `Change`, so that a new kind has to choose.
-
-A default that numbers its rows from a permanent sequence is refused under
-`READ ONLY`; that question is unchecked. An identity column is not: its sequence
-belongs to the copy.
 
 Triggers of the stored table do not fire on the copy. They are not modelled
 today either.
+
+### What the copy cannot know
+
+A copy answers a later question only if it holds the value that the plan's own
+statement will store. For some columns it cannot, and a question that reads one
+of them is unchecked. Today's pre-flight does not answer these either:
+
+- **A column numbered by the plan:** an added identity column, or a default that
+  calls `nextval`. Each batch would start again: 2,000 rows in two batches ended
+  at 904 and 1,096. Nor is the order of the numbers promised. Such a column is
+  left out of the copy.
+- **A column filled by an expression that the catalog does not certify
+  `IMMUTABLE`,** such as a default of `now()` or `random()`, or a recorded
+  conversion that calls such a function. It gives another value when the plan
+  runs. Whether a conversion fails is still asked.
+- **A generated column, after the plan wrote rows to the table.** It is plain on
+  the copy, and the write does not compute it again.
+- **The whole row or a system column,** read by a check after an earlier step.
+  The copy holds a few columns under its own `tableoid`. The engine names both in
+  `conkey`: 0 for the whole row, a negative number for a system column.
+
+Without an earlier step none of this applies: the question reads the stored
+table.
 
 ## Coverage
 
@@ -332,5 +348,8 @@ Live on 16 and 18:
    refused where one does not.
 9. A unique key over the bound is unchecked and says so; a conversion on the same
    table is still judged.
-10. A role without `TEMPORARY`, and a session that row security filters, give
-   "unchecked" and never a pass.
+10. Each case of "What the copy cannot know" is unchecked by name: an added
+    identity under a check that only the second batch would break, a `now()`
+    default, a check over the whole row and one over `tableoid`.
+11. A role without `TEMPORARY`, and a session that row security filters, give
+    "unchecked" and never a pass.
