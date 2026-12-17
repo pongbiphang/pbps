@@ -94,7 +94,7 @@ for the pour, where the same calls are refused with 25006:
 
 - a conversion's expression, and a generated column's, go in the pour's `SELECT`;
 - an added column's default is put on the shape by `SET DEFAULT`, and the pour
-  leaves the column out. A domain's own default needs no statement;
+  leaves the column out. A domain's own default travels with its type;
 - a check is counted over the poured rows.
 
 A `CHECK` goes on a shape only as `NOT VALID`, to ask the engine which columns it
@@ -139,9 +139,9 @@ A step counts only if it reaches a copied column or the rows that hold it.
 | Column added | A shape that has it. The pour leaves it out, so the engine fills in its default; a generated column is computed in the pour. A column the plan numbers is left out of the copy (below) |
 | Column dropped | Not poured |
 | Column or table renamed, table moved | The name map |
-| Default changed | `SET DEFAULT` on the shape |
+| Default changed | The default in force for a later write (below) |
 | Nullability changed | Nothing: the rows are the same |
-| Rows written by `data:` | The emitter's own `INSERT`, `UPDATE` or `DELETE`, on the copy, under `READ ONLY` |
+| Rows written by `data:` | A plain `INSERT`, `UPDATE` or `DELETE` by key on the copy, under `READ ONLY` (below) |
 | Table created | A shape with its columns, then the plan's rows |
 | Enum or domain rebuilt | The new type is created in `pg_temp`, then as for a retype |
 | Constraint, index, policy, grant, comment, module | Nothing: the rows are the same |
@@ -149,6 +149,18 @@ A step counts only if it reaches a copied column or the rows that hold it.
 | Any other kind | The question is **unchecked**, and named |
 
 The list is an exhaustive `match` on `Change`, so that a new kind has to choose.
+
+**Declared rows.** The emitter's own row statement is not run on the copy. It is a
+block that holds the whole row to what the plan recorded, and the copy holds only
+the key and the columns a question reads. The copy gets a plain statement over
+those columns, with each value written by the emitter's `cell_sql`. The recorded
+state is still checked by the plan's own statement.
+
+Such a write can leave a column to its default, or set it to `DEFAULT`. `CREATE
+TABLE AS` keeps no defaults, so before a write each copied column is given the
+default in force at that step, by `SET DEFAULT`. Measured on a plan that inserts
+a row without `n`, whose default is 7, and then makes `n` unique: without the
+default the copy showed no duplicate, with it the one that the plan meets.
 
 Triggers of the stored table do not fire on the copy. They are not modelled
 today either.
@@ -256,8 +268,8 @@ the bound, where rows are compared with each other:
   batch of children is looked up in all the parents; with both sides in batches,
   925 valid children were counted as orphans. Where no step changes the
   referenced key, the stored table is read and nothing is copied;
-- a question asked after the plan wrote `data:` rows to the table, whose
-  statements address the table as a whole.
+- a question asked after the plan wrote `data:` rows to the table. Those tables
+  are usually small, and in batches a write by key would have to run in each.
 
 The bound:
 
@@ -280,6 +292,11 @@ The bound:
 - **A refused conversion** gives the change, the column and the SQLSTATE. It
   gives no count, because the engine stops at the first value. The engine's
   message is never shown: it quotes the value (decision 455).
+- **Each conversion has a pour of its own,** with only the columns it needs. For
+  an overflow (22003) or a string that is too long (22001) the engine names no
+  column, so two conversions in one pour could not be told apart.
+- **A question that reads a column whose conversion was refused is not asked.**
+  The refusal already stops the apply, and the message names the conversion.
 - **Every other class** keeps its count.
 - SPEC §7.5's "reporting the real number" changes to say so, in the PR that
   changes the behaviour.
@@ -297,8 +314,8 @@ The bound:
   admission as today's probes (`conversions::vet`, `table_sites`) and is skipped
   exactly where those skip them.
 - `CREATE TEMP TABLE` and the other DDL on a shape fire the database's event
-  triggers, in the `READ WRITE` part. One that calls `nextval` keeps its number after the
-  rollback. The plan's own DDL fires the same triggers; a refused apply now fires
+  triggers, in the `READ WRITE` part. One that calls `nextval` keeps its number
+  after the rollback. The plan's own DDL fires the same triggers; a refused apply now fires
   them too, and a pour in batches fires them once for each batch. This is the one
   kind of user code that runs outside `READ ONLY`.
 - The role needs `TEMPORARY` on the database, which `PUBLIC` has by default.
@@ -341,9 +358,9 @@ The bound:
 
 | PR | Content |
 |---|---|
-| 2 | The shape builder, the pour in batches, the refusal mapping; column conversions, enum labels and domains. `cannot_become` goes |
+| 2 | The shape builder, the pour in batches, the refusal mapping; column conversions, enum labels and domains |
 | 3 | The replay of earlier steps; `CHECK`, `NOT NULL` and unique over the copy, with the bound |
-| 4 | Orphans, and the key check on empty shapes; `rows_after` and its helpers go |
+| 4 | Orphans, and the key check on empty shapes; `rows_after`, its helpers and `cannot_become` go |
 
 The functions that go are about 750 lines without their comments, and the arms
 that call them shrink. `AsStored` stays in part, because the partition and
@@ -377,8 +394,10 @@ Live on 16 and 18:
 9. A unique key over the bound is unchecked and says so; a conversion on the same
    table is still judged. The same for a partitioned table whose partitions
    together pass the bound.
-10. Each case of "What the copy cannot know" is unchecked by name: an added
+10. A declared row that leaves a column to an existing default, followed by a
+    unique key on that column, is counted with the default's value.
+11. Each case of "What the copy cannot know" is unchecked by name: an added
     identity under a check that only the second batch would break, a `now()`
     default, a check over the whole row and one over `tableoid`.
-11. A role without `TEMPORARY`, and a session that row security filters, give
+12. A role without `TEMPORARY`, and a session that row security filters, give
     "unchecked" and never a pass.
