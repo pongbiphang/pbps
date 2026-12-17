@@ -6786,3 +6786,27 @@ Pinned by `only_a_code_that_states_its_cause_is_reworded` and
 `a_leftover_journal_in_a_write_protected_directory_stays_the_engines_io_error`
 (`pbps-sqlite`); and `an_apply_in_a_write_protected_directory_is_named_by_the_step_that_meets_it`
 (`flow_sqlite`).
+
+<a id="dec-3442-1"></a>
+
+**DEC-3442.1. PostgreSQL's pre-flight asks the engine about a value, on an empty copy filled under `READ ONLY` (#3442).**
+
+Proposed; nothing is implemented yet. The design, its measurements and the
+alternatives are [ADR-0021](../ADR-0021-engine-judged-preflight.md).
+
+Whether a stored value converts is the engine's to say. The plan's change is
+emitted against an empty temporary copy of the table, and only then are the rows
+poured in, under `READ ONLY`, in a transaction that is always rolled back.
+
+- **The shape first, then the rows.** DDL needs `READ WRITE`, and a rollback does
+  not undo `nextval`. Altering a copy that already held rows would bring back
+  what decision 537 closed.
+- **The pour judges conversions; the shared counts judge the rest.** A unique key
+  or a foreign key built on the copy gives the same answer as `count_probes` and
+  costs five to eleven times as much.
+- **Only what must be whole is bounded.** A question each row answers for itself
+  is poured in batches that are dropped one by one, so a large table keeps its
+  check.
+
+Nothing is copied where no earlier step touches what the question reads, nor at
+`plan --db`.

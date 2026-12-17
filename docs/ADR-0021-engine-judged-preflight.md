@@ -1,0 +1,306 @@
+# ADR-0021: The engine judges a pre-flight data probe on a rolled-back copy
+
+Status: Proposed (#3442). PostgreSQL only. Nothing is implemented yet.
+
+Every measurement below was taken on PostgreSQL 16.15 and 18.6. Where one
+number is given, both agreed; where the two differ, both are given.
+
+## Context
+
+Before the first statement of an apply, PostgreSQL's pre-flight counts the
+stored rows a change will fail on (SPEC §7.5). To do so it predicts, in SQL
+written by hand, what the engine will do with each value: how a cast rounds,
+what overflows, where `NaN` sorts, what an earlier step of the plan leaves in a
+column. Each place where the prediction and the engine disagreed became an entry
+in `decisions/types-and-probes.md`: 387 to 393, 406, 410 to 415, 449, 476, 480
+and 516 among them. Disagreements went both ways: some refused valid plans,
+others passed rows the engine then refused.
+
+They are not finished either. Decision 476's probe refuses a foreign key between
+two collations of which one is nondeterministic. PostgreSQL 18 refuses that key
+(42P21). PostgreSQL 16 accepts it and enforces it, so on 16 the probe stops a
+valid plan (#3565).
+
+The probe still has to exist. Without it, `ALTER COLUMN … TYPE` takes
+`ACCESS EXCLUSIVE` and rewrites the table before it meets the bad row. Its value
+is the answer **before the first lock**.
+
+## Decision
+
+The engine is asked the same question, about the same values, in a transaction
+that is always rolled back, before the plan's own transaction opens.
+
+1. **Build the shape.** Create an empty temporary table from the stored one
+   (`CREATE TEMP TABLE … AS SELECT <columns> FROM ONLY <table> WITH NO DATA`),
+   which keeps each column's type, length and collation. Emit the plan's own
+   change against it, through the ordinary emitter, under the copy's name.
+2. **Pour the rows under `READ ONLY`.** `INSERT INTO <shape> SELECT <columns>
+   FROM ONLY <table>`. The engine converts each value as it would in the plan's
+   `ALTER`, and refuses the first one it cannot.
+3. **Count over what was poured.** A check, a `NOT NULL`, a unique key and a
+   foreign key's orphans are counted by the statements `count_probes` already
+   holds (DEC-2988.2), with the copy in the place of the hand-written
+   projection.
+
+Where no earlier step changes the columns a question reads, or the rows that hold
+them, nothing is copied: the same count runs over the stored table itself, as it
+does today for that case. Only a conversion, or a question asked after such a
+step, pours.
+
+### Why the shape comes first
+
+The plan attached to the issue copied the rows first and then ran the `ALTER` on
+the copy. DDL needs a `READ WRITE` transaction (25006 otherwise), and decision
+537 holds every probe to `READ ONLY` because a rollback does not undo
+`nextval`. Measured: adding `CHECK (nextval('s') > 0)` to a copy of 100 rows and
+rolling back left the sequence at 100.
+
+With the shape first, no row exists while the transaction is `READ WRITE`, and
+the rows arrive under `READ ONLY`. The same check is then refused with 25006 and
+the sequence is unmoved. A function that writes to a table is refused the same
+way.
+
+`SET TRANSACTION READ ONLY` inside a savepoint ends with the savepoint, on
+release and on rollback. So a plan's steps replay in order: one savepoint builds
+the next shape and pours into it.
+
+One gap is left. DDL on an empty table still evaluates a call whose arguments
+are all constants, if the function is declared `IMMUTABLE`. A function that is
+declared so and calls `nextval` moved the sequence. Two rules close what they
+can:
+
+- A `CHECK` is added to a shape only as `NOT VALID`, which evaluates nothing, to
+  ask the engine which columns it reads (`pg_constraint.conkey`). The check
+  itself is counted over the rows. This also ends decision 410's coarse rule,
+  which gives up every check on a table of which any column is retyped.
+- A conversion with an expression (a recorded one, or the `USING` an enum rebuild
+  emits) has that expression in the pour's `SELECT`, never on the shape.
+
+What remains is a generated column, or a default, over a falsely declared
+function. Such a routine has passed the admission of DEC-2563.2 before any
+probe runs, and the plan's own statement would evaluate it next.
+
+### `INSERT` converts as `ALTER` does
+
+Both are assignments, so they agree where a cast does not (decision 387). 35
+pairs of a value and a target type were converted both ways, by `ALTER` on a full
+table and by a pour into an empty shape. The stored value or the SQLSTATE was the
+same for every pair, on both engines. They cover:
+
+- overflow and rounding of `numeric`, integers and floats, at the edge and past
+  it (22003);
+- `NaN` and the infinities, each where the target keeps it and where it does not
+  (22003, and 0A000 for `NaN` into an integer);
+- strings and bit strings that are too long (22001, 22026), and trailing spaces
+  that fit once trimmed;
+- a domain's check (23514) and an enum label the new type lacks (22P02);
+- array elements, which no probe checks today;
+- a pair with no assignment cast, which both refuse (42804).
+
+A cast to a domain over `varchar(4)` is explicit and cuts the value. It cannot
+stand in for the pour.
+
+## What an earlier step of the plan does to the copy
+
+This replaces `rows_after`, the projection that decisions 151 and 175 describe.
+The shared walk of DEC-1775.1 still says which steps come before the question.
+A step counts only if it reaches a copied column or the rows that hold it.
+
+| Earlier step | On the copy |
+|---|---|
+| Column retyped, with or without a recorded conversion | The next shape, and a pour into it |
+| Column added | The next shape. The pour leaves the column out, so the engine fills in its default |
+| Column dropped | Not poured |
+| Column or table renamed, table moved | The name map |
+| Default or nullability changed | Emitted on the shape |
+| Rows written by `data:` | The emitter's own `INSERT`, `UPDATE` or `DELETE`, on the copy, under `READ ONLY` |
+| Table created | The emitter's `CREATE TABLE`, then the plan's rows |
+| Enum or domain rebuilt | The new type is created in `pg_temp` and the column retyped to it |
+| Constraint, index, policy, grant, comment, module | Nothing: the rows are the same |
+| A partition attached or detached | The pour reads the tables that the tree holds at that step, as `reach_partitions` answers now |
+| Any other kind | The question is **unchecked**, and named |
+
+The list is an exhaustive `match` on `Change`, so that a new kind has to choose.
+
+A default that numbers its rows from a permanent sequence is refused under
+`READ ONLY`; that question is unchecked. An identity column is not: its sequence
+belongs to the copy.
+
+Triggers of the stored table do not fire on the copy. They are not modelled
+today either.
+
+## Coverage
+
+| Question | Who answers | Entries whose rule goes |
+|---|---|---|
+| A value that does not convert | The pour | 387 to 390, 406, 411, 412 |
+| An enum label or a domain check | The pour | the predicates of `preflight/type_value.rs` |
+| A type pair or a key the engine does not allow at all | The empty shape, at no cost in rows | 476 |
+| `CHECK`, `NOT NULL`, unique, primary key, unique index, orphans | `count_probes`, over the stored table or the copy | 410, 413, 414, 449, 480, 516, DEC-2394.1 |
+
+Two rules stay written by hand, both inside the shared count: a unique key lets
+`NULL`s repeat (391), and an orphan is compared under the parent's collation
+(393).
+
+These probes stay as they are:
+
+- **Partition ranges, `DEFAULT` partitions, attach and detach.** The question is
+  about the real tree. A copy would have to copy the tree.
+- **The count beside a delete of declared rows** (DEC-3439.1). It asks what the
+  rest of the database holds, not whether a value converts.
+- **Decisions 299 and 493.** They are SQL Server's.
+- **What is not a probe.** The risk class of a type change stays static (438,
+  DEC-419.1), and so do the cost estimates (399 to 405, 409, 479). The session
+  pins of 415 hold for the copy's transaction as for every probe.
+
+## Cost
+
+Ten million rows, a 1,663 MB table, default settings, the median of three runs,
+no violation in the data. Time in milliseconds, 16.15 / 18.6:
+
+| Question | Today | Real constraint on the shape | Pour, then count |
+|---|---:|---:|---:|
+| `numeric(12,4)` to `numeric(8,2)` | 487 / 435 | – | 2,340 / 2,138 (pour only) |
+| `CHECK`, after a retype | not asked (410) | 2,431 / 2,226 | 3,430 / 3,212 |
+| Unique, after a retype | 3,221 / 2,929 | 26,222 / 25,440 | 4,760 / 4,938 |
+| Foreign key, after a retype | 424 / 368 | 23,466 / 23,879 | 2,289 / 2,080 |
+| The three, from one pour | – | – | 8,339 / 8,659 |
+
+The middle column was measured without the retype, which favours it.
+
+The `ALTER TABLE` itself took 7,283 / 7,047 ms, under `ACCESS EXCLUSIVE`.
+
+- **A conversion costs about five times today's count**, and a third of the
+  statement it protects. It takes `ACCESS SHARE` on the table and its index,
+  and no other lock outside the copy.
+- **A unique key or a foreign key is counted, not built.** On a shape that
+  already has them, the engine fills the index and fires the foreign key's
+  trigger row by row. Building the index after the pour is better (10,706 /
+  10,230 ms) and still more than twice the count.
+- **Everything else costs what it costs today**, because nothing is copied.
+
+### Space
+
+The copy of one `numeric` column was 413 MB; of three columns, 575 MB.
+`temp_file_limit` does not bound a temporary table.
+
+A question that each row answers for itself needs no whole copy. The pour can go
+in batches of pages (`WHERE ctid >= … AND ctid < …`), each in a savepoint that
+is rolled back, which drops the copy with its file:
+
+| Conversion of ten million rows | Time | Largest copy |
+|---|---:|---:|
+| One pour | 2,300 / 2,139 | 413 MB |
+| Batches of 65,536 pages | 2,457 / 2,235 | 130 MB |
+| Batches of 2,048 pages | 2,479 / 2,254 | 4 MB |
+
+The batches share one `REPEATABLE READ` snapshot, and the last is open-ended, so
+that no row is missed between them.
+
+So conversions, checks, `NOT NULL` and orphans go in batches and **need no size
+bound**. Two cases pour whole, and they get the bound: a unique key, which has to
+see every row at once, and a question asked after the plan wrote `data:` rows to
+the table, whose statements address the table as a whole.
+
+- `max_preflight_copy_mb` in `pbps.yml`, 1,024 by default.
+- The table's own size (`pg_table_size`) is compared first. It needs no
+  statistics, and a table under the bound is always asked.
+- Over it, the estimate is `reltuples × (28 + Σ avg_width)` of the copied
+  columns. It gave 496 MB for the 575 MB copy.
+- Over the bound by that estimate, or with no statistics, the question is
+  unchecked. The message gives the estimate and names the setting.
+
+## What is reported
+
+- **A refused conversion** gives the change, the column and the SQLSTATE. It
+  gives no count, because the engine stops at the first value. The engine's
+  message is never shown: it quotes the value (decision 455).
+- **Every other class** keeps its count.
+- SPEC §7.5's "reporting the real number" changes to say so, in the PR that
+  changes the behaviour.
+- **Which failures refuse.** Only those the plan's own statement would meet too:
+  classes 22 and 23 and 0A000 from the pour, and 42804 and 42P21 from the shape.
+  Every other failure is unchecked, never a pass: no space (53100), no right
+  (42501), a write that `READ ONLY` stopped (25006), a name the copy does not
+  hold (42703, 42P01), a timeout. A lost connection stops the apply, as now.
+
+## What runs, and as whom
+
+- Casts, domain checks and input functions run as the deployer, on the same
+  values the plan's statement will give them. The copy runs after the same
+  admission as today's probes (`conversions::vet`, `table_sites`) and is skipped
+  exactly where those skip them.
+- `CREATE TEMP TABLE` and the `ALTER`s on it fire the database's event triggers,
+  in the `READ WRITE` part. One that calls `nextval` keeps its number after the
+  rollback. The plan's own DDL fires the same triggers; a refused apply now fires
+  them too.
+- The role needs `TEMPORARY` on the database, which `PUBLIC` has by default.
+  Without it the engine answers 42501 and the conversion is unchecked.
+- Row security: the pour would silently copy only the visible rows. Today's rule
+  stays: where `row_security_active` says the session is filtered, the question
+  is unchecked.
+- **`plan --db` makes no copy.** It stays read-only. Its one data probe, labels a
+  removed enum value would strand, stays a count.
+- **Staged plans and `CONCURRENTLY`:** the copy runs once, before the first
+  stage, and answers for every stage. A row written between two stages is the
+  engine's to refuse, as today.
+
+## Other users
+
+- **#3424** builds its stand-ins from the same shape builder. It needs only step
+  1, without rows.
+- **SQL Server** has the same class of code (`conversion_probe` and its own
+  `rows_after`). It is out of scope. `SELECT … INTO #t` has different locking
+  and different rules for what survives a rollback, so it needs its own
+  measurements and its own issue.
+
+## Alternatives rejected
+
+- **No probe; let the statement roll back.** The failure then comes after the
+  lock and the rewrite.
+- **Copy the rows, then `ALTER` the copy.** Breaks decision 537 (above), writes
+  the rows twice, and was slower: 3,304 / 2,872 ms.
+- **Build every constraint on the shape.** Five to eleven times the cost of the
+  count for a unique key and a foreign key, and no number.
+- **One size bound for every question.** The largest tables would lose a check
+  they have today, and they are the ones where a failed rewrite holds its lock
+  longest.
+- **A cast in a `SELECT`, with no copy.** It is explicit: it cuts a string that
+  the `ALTER` refuses (decision 387).
+
+## Implementation
+
+| PR | Content |
+|---|---|
+| 2 | The shape builder, the pour in batches, the refusal mapping; column conversions, enum labels and domains. `cannot_become` goes |
+| 3 | The replay of earlier steps; `CHECK`, `NOT NULL` and unique over the copy, with the bound |
+| 4 | Orphans, and the key check on empty shapes; `rows_after` and its helpers go |
+
+The functions that go are about 750 lines without their comments, and the arms
+that call them shrink. `AsStored` stays in part, because the partition and
+delete probes read it.
+
+A class that a PR does not reach keeps its present probe until its own PR, so
+none is silent in between.
+
+## Acceptance tests
+
+Live on 16 and 18:
+
+1. Each value pinned today for 387 to 390, 406, 411, 412 and DEC-419.1, and an
+   array's elements, get the same answer from the pour as from the plan's
+   `ALTER`.
+2. A value whose old predicate wrongly refused it is accepted, and a value it
+   wrongly passed is refused before the first lock.
+3. A foreign key between a deterministic and a nondeterministic collation is
+   refused on 18 and applied on 16.
+4. While a pour runs, `pg_locks` shows nothing stronger than `ACCESS SHARE` on
+   the target. After it, no temporary relation is left.
+5. A sequence that a check, a default or a conversion reaches is unmoved.
+6. A conversion followed by a check, a unique key and a foreign key on the same
+   column is judged on the converted value, which 410 does not ask today.
+7. A bad row in the last batch is found.
+8. A unique key over the bound is unchecked and says so; a conversion on the same
+   table is still judged.
+9. A role without `TEMPORARY`, and a session that row security filters, give
+   "unchecked" and never a pass.
