@@ -6794,14 +6794,15 @@ Pinned by `only_a_code_that_states_its_cause_is_reworded` and
 Proposed; nothing is implemented yet. The design, its measurements and the
 alternatives are [ADR-0021](../ADR-0021-engine-judged-preflight.md).
 
-Whether a stored value converts is the engine's to say. The plan's change is
-emitted against an empty temporary copy of the table, and only then are the rows
+Whether a stored value converts is the engine's to say. An empty temporary table
+is created with the types the plan's change leads to, and only then are the rows
 poured in, under `READ ONLY`, in a transaction that is always rolled back.
 
 - **The shape first, then the rows.** DDL needs `READ WRITE`, and a rollback does
   not undo `nextval`. Altering a copy that already held rows would bring back
-  what decision 537 closed. No expression of the plan goes on the shape either:
-  one with constant arguments is evaluated there, with no row present.
+  what decision 537 closed. Nor is the plan's `ALTER` run on the empty table: it
+  evaluates constant expressions and domain defaults with no row present, where
+  `CREATE TABLE AS … WITH NO DATA` evaluates nothing.
 - **The pour judges conversions; the shared counts judge the rest.** A unique key
   or a foreign key built on the copy gives the same answer as `count_probes` and
   costs five to eleven times as much.

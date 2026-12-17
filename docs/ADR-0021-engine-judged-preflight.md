@@ -30,15 +30,20 @@ is the answer **before the first lock**.
 The engine is asked the same question, about the same values, in a transaction
 that is always rolled back, before the plan's own transaction opens.
 
-1. **Build the shape.** Create an empty temporary table from the stored one
-   (`CREATE TEMP TABLE … AS SELECT <columns> FROM ONLY <table> WITH NO DATA`),
-   which keeps each column's type, length and collation. Emit the plan's own
-   change against it, through the ordinary emitter, under the copy's name. The
-   shape takes the change's types and none of its expressions.
+1. **Build the shape.** One statement creates an empty temporary table. A column
+   the change leaves alone is read off the stored table, which keeps its type,
+   length and collation; one it adds or retypes is `NULL` cast to its new type:
+
+   ```sql
+   CREATE TEMP TABLE <shape> AS
+   SELECT <column>, CAST(NULL AS <new type>) AS <column>, …
+   FROM ONLY <table> WITH NO DATA
+   ```
+
 2. **Pour the rows under `READ ONLY`.** `INSERT INTO <shape> SELECT <columns>
-   FROM ONLY <table>`, with a conversion's expression in the place of its column.
-   The engine converts each value as it would in the plan's `ALTER`, and refuses
-   the first one it cannot.
+   FROM ONLY <table>`, with a conversion's expression in the place of its column,
+   and once for each partition of a partitioned table. The engine converts each
+   value as it would in the plan's `ALTER`, and refuses the first one it cannot.
 3. **Count over what was poured.** A check, a `NOT NULL`, a unique key and a
    foreign key's orphans are counted by the statements `count_probes` already
    holds (DEC-2988.2), with the copy in the place of the hand-written
@@ -66,31 +71,41 @@ way.
 release and on rollback. So a plan's steps replay in order: one savepoint builds
 the next shape and pours into it.
 
-### No expression runs on the shape
+### Nothing runs while the shape is built
 
-DDL on an empty table still evaluates a call whose arguments are all constants,
-if the function is declared `IMMUTABLE`. A function that is declared so and calls
-`nextval` moved the sequence from the empty shape. So each expression of the plan
-waits for the pour, where the same call is refused with 25006:
+`CREATE TABLE … AS … WITH NO DATA` defines the table and evaluates nothing, not
+even a function called in its `SELECT`. Changing an empty table by the plan's own
+`ALTER` is not as quiet. DDL evaluates an expression that has only constants in
+it, with no row present, and a function that is declared `IMMUTABLE` and calls
+`nextval` moved the sequence:
 
-| On the shape, evaluated | Instead, not evaluated |
+| On an empty table | Sequence |
 |---|---|
-| `ALTER COLUMN … TYPE … USING <expression>` | `USING NULL` on the shape, the expression in the pour's `SELECT` |
-| `ADD COLUMN … DEFAULT <expression>` | `ADD COLUMN`, then `SET DEFAULT`; the pour fills it in |
-| A generated column, in `ADD COLUMN` or `CREATE TABLE` | A plain column of the same type, the expression in the pour's `SELECT` |
-| `ADD CHECK` | Counted over the poured rows |
+| `ALTER … TYPE … USING f(1)` | moved |
+| `ADD COLUMN … DEFAULT f(1)` | moved |
+| `CREATE TABLE` with a generated column over `f(1)` | moved |
+| `ADD COLUMN` of a domain whose default or check calls `f(1)` | moved |
+| `CREATE TABLE AS … WITH NO DATA` with any of these types or calls | unmoved |
+| `SET DEFAULT f(1)`, `ADD CHECK … NOT VALID`, `CREATE DOMAIN` | unmoved |
 
-The `USING NULL` is needed. Without a `USING`, the engine refuses even the empty
-shape for a pair that has no assignment cast (42804), which would stop a valid
-recorded conversion.
+So the plan's `ALTER` is never run on a shape. The shape states the resulting
+types, written as the emitter writes them, and every expression of the plan waits
+for the pour, where the same calls are refused with 25006:
 
-A `CHECK` goes on a shape only as `NOT VALID`, which evaluates nothing, to ask
-the engine which columns it reads (`pg_constraint.conkey`). That is done in a
-savepoint of its own and rolled back before the pour: `NOT VALID` still holds for
-new rows, so a check left on the shape stops the pour at the first violation
-instead of leaving it to be counted. Asking the engine also ends decision 410's
-coarse rule, which gives up every check on a table of which any column is
-retyped.
+- a conversion's expression, and a generated column's, go in the pour's `SELECT`;
+- an added column's default is put on the shape by `SET DEFAULT`, and the pour
+  leaves the column out. A domain's own default needs no statement;
+- a check is counted over the poured rows.
+
+A `CHECK` goes on a shape only as `NOT VALID`, to ask the engine which columns it
+reads (`pg_constraint.conkey`). That is done in a savepoint of its own and rolled
+back before the pour: `NOT VALID` still holds for new rows, so a check left on
+the shape stops the pour at the first violation instead of leaving it to be
+counted. Asking the engine also ends decision 410's coarse rule, which gives up
+every check on a table of which any column is retyped.
+
+A key goes on an empty shape only to ask whether the engine allows it at all, and
+only over plain columns.
 
 ### `INSERT` converts as `ALTER` does
 
@@ -120,14 +135,15 @@ A step counts only if it reaches a copied column or the rows that hold it.
 
 | Earlier step | On the copy |
 |---|---|
-| Column retyped, with or without a recorded conversion | The next shape, and a pour into it |
-| Column added | The next shape. The pour leaves the column out, so the engine fills in its default; a generated column is computed in the pour. A column the plan numbers is left out (below) |
+| Column retyped, with or without a recorded conversion | A shape with the new type, and a pour into it from the one before |
+| Column added | A shape that has it. The pour leaves it out, so the engine fills in its default; a generated column is computed in the pour. A column the plan numbers is left out of the copy (below) |
 | Column dropped | Not poured |
 | Column or table renamed, table moved | The name map |
-| Default or nullability changed | Emitted on the shape |
+| Default changed | `SET DEFAULT` on the shape |
+| Nullability changed | Nothing: the rows are the same |
 | Rows written by `data:` | The emitter's own `INSERT`, `UPDATE` or `DELETE`, on the copy, under `READ ONLY` |
-| Table created | The emitter's `CREATE TABLE`, then the plan's rows |
-| Enum or domain rebuilt | The new type is created in `pg_temp` and the column retyped to it |
+| Table created | A shape with its columns, then the plan's rows |
+| Enum or domain rebuilt | The new type is created in `pg_temp`, then as for a retype |
 | Constraint, index, policy, grant, comment, module | Nothing: the rows are the same |
 | A partition attached or detached | The pour reads the tables that the tree holds at that step, as `reach_partitions` answers now |
 | Any other kind | The question is **unchecked**, and named |
@@ -166,7 +182,7 @@ table.
 |---|---|---|
 | A value that does not convert | The pour | 387 to 390, 406, 411, 412 |
 | An enum label or a domain check | The pour | the predicates of `preflight/type_value.rs` |
-| A type pair or a key the engine does not allow at all | The empty shape, at no cost in rows | 476 |
+| A type pair or a key the engine does not allow at all | The pour before its first row, or the key on an empty shape | 476 |
 | `CHECK`, `NOT NULL`, unique, primary key, unique index, orphans | `count_probes`, over the stored table or the copy | 410, 413, 414, 449, 480, 516, DEC-2394.1 |
 
 Two rules stay written by hand, both inside the shared count: a unique key lets
@@ -226,7 +242,10 @@ is rolled back, which drops the copy with its file:
 | Batches of 2,048 pages | 2,479 / 2,254 | 4 MB |
 
 The batches share one `REPEATABLE READ` snapshot, and the last is open-ended, so
-that no row is missed between them.
+that no row is missed between them. Each savepoint is released after its
+rollback. Left open, they nest, and past 64 the session's list of
+subtransactions overflows, which can slow the visibility checks of other sessions;
+released, 200 batches left none.
 
 So conversions, checks and `NOT NULL` go in batches and **need no size bound**.
 So does the referencing side of an orphan count. A copy is poured whole, and gets
@@ -243,12 +262,18 @@ the bound, where rows are compared with each other:
 The bound:
 
 - `max_preflight_copy_mb` in `pbps.yml`, 1,024 by default.
-- The table's own size (`pg_table_size`) is compared first. It needs no
-  statistics, and a table under the bound is always asked.
+- It is compared with the sum over the tables that are poured. A partitioned
+  table has no storage of its own (`pg_table_size` is 0), so its partitions are
+  added up, as they stand at that step.
+- The size on disk (`pg_table_size`) comes first. It needs no statistics, and
+  tables under the bound are always asked.
 - Over it, the estimate is `reltuples × (28 + Σ avg_width)` of the copied
   columns. It gave 496 MB for the 575 MB copy.
-- Over the bound by that estimate, or with no statistics, the question is
-  unchecked. The message gives the estimate and names the setting.
+- Over the bound by that estimate, or where one of the tables has no statistics,
+  the question is unchecked. The message gives the estimate and names the
+  setting.
+- It is a bound on an estimate, not on the disk: an expression that makes its
+  value longer can pass it.
 
 ## What is reported
 
@@ -259,10 +284,11 @@ The bound:
 - SPEC §7.5's "reporting the real number" changes to say so, in the PR that
   changes the behaviour.
 - **Which failures refuse.** Only those the plan's own statement would meet too:
-  classes 22 and 23 and 0A000 from the pour, and 42804 and 42P21 from the shape.
-  Every other failure is unchecked, never a pass: no space (53100), no right
-  (42501), a write that `READ ONLY` stopped (25006), a name the copy does not
-  hold (42703, 42P01), a timeout. A lost connection stops the apply, as now.
+  classes 22 and 23, 0A000 and 42804 from the pour, and 42804 and 42P21 from a
+  key put on an empty shape. Every other failure is unchecked, never a pass: no
+  space (53100), no right (42501), a write that `READ ONLY` stopped (25006), a
+  name the copy does not hold (42703, 42P01), a timeout. A lost connection stops
+  the apply, as now.
 
 ## What runs, and as whom
 
@@ -270,8 +296,8 @@ The bound:
   values the plan's statement will give them. The copy runs after the same
   admission as today's probes (`conversions::vet`, `table_sites`) and is skipped
   exactly where those skip them.
-- `CREATE TEMP TABLE` and the `ALTER`s on it fire the database's event triggers,
-  in the `READ WRITE` part. One that calls `nextval` keeps its number after the
+- `CREATE TEMP TABLE` and the other DDL on a shape fire the database's event
+  triggers, in the `READ WRITE` part. One that calls `nextval` keeps its number after the
   rollback. The plan's own DDL fires the same triggers; a refused apply now fires
   them too, and a pour in batches fires them once for each batch. This is the one
   kind of user code that runs outside `READ ONLY`.
@@ -301,6 +327,8 @@ The bound:
   lock and the rewrite.
 - **Copy the rows, then `ALTER` the copy.** Breaks decision 537 (above), writes
   the rows twice, and was slower: 3,304 / 2,872 ms.
+- **Run the plan's `ALTER` on the empty copy.** It evaluates constant expressions
+  and domain defaults outside `READ ONLY` (above).
 - **Build every constraint on the shape.** Five to eleven times the cost of the
   count for a unique key and a foreign key, and no number.
 - **One size bound for every question.** The largest tables would lose a check
@@ -339,7 +367,7 @@ Live on 16 and 18:
    the target. After it, no temporary relation is left.
 5. A sequence that a check, a default, a generated column or a conversion reaches
    is unmoved, also through a function falsely declared `IMMUTABLE` and called
-   with constants.
+   with constants, and through a domain's own default and check.
 6. A conversion followed by a check, a unique key and a foreign key on the same
    column is judged on the converted value, which 410 does not ask today.
 7. A bad row in the last batch is found. A child in one batch whose parent was
@@ -347,7 +375,8 @@ Live on 16 and 18:
 8. A conversion that needs its `USING` is accepted where its values convert, and
    refused where one does not.
 9. A unique key over the bound is unchecked and says so; a conversion on the same
-   table is still judged.
+   table is still judged. The same for a partitioned table whose partitions
+   together pass the bound.
 10. Each case of "What the copy cannot know" is unchecked by name: an added
     identity under a check that only the second batch would break, a `now()`
     default, a check over the whole row and one over `tableoid`.
