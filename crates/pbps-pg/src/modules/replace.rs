@@ -22,8 +22,7 @@ use pbps_model::{Module, ModuleId, ModuleKind, ModuleRestate, ObjectLocalName};
 use serde::{Deserialize, Serialize};
 
 use super::{
-    CANONICAL_PATH, module_oid, not_in_the_catalog, require_the_callers_transaction, reverse_edge,
-    text,
+    CANONICAL_PATH, module_oid, not_in_the_catalog, require_the_callers_transaction, text,
 };
 use crate::Postgres;
 use crate::resolver::reconstruct::judged_the_statement;
@@ -59,95 +58,96 @@ struct Reach {
     statistics: Vec<(String, String)>,
 }
 
-#[derive(Debug, Clone, Copy, PartialEq, Eq, PartialOrd, Ord)]
-enum Node {
-    Routine(i64),
-    /// A view, reached by name or through its row type.
-    Relation(i64),
-}
+/// The `pg_depend` rows that point at a node of the walk, `node(class, oid)`.
+///
+/// A node is a routine or a view, and a view is also held through its row type
+/// and the array of it (measured, [`reverse_edge`]). `v` is the view an edge
+/// comes from, and null for every other dependent: a materialized view stores
+/// its rows, and a rule beside a view's own is not the view.
+///
+/// [`reverse_edge`]: super::reverse_edge
+const EDGES: &str = "
+      FROM node n
+      CROSS JOIN LATERAL (
+            SELECT n.class, n.oid
+          UNION ALL
+            SELECT 'pg_catalog.pg_type'::regclass::oid, held.oid
+              FROM pg_catalog.pg_class c
+              JOIN pg_catalog.pg_type t ON t.oid = c.reltype
+              CROSS JOIN LATERAL (VALUES (t.oid), (t.typarray)) held(oid)
+             WHERE n.class = 'pg_catalog.pg_class'::regclass AND c.oid = n.oid) ref(class, oid)
+      JOIN pg_catalog.pg_depend d
+        ON d.refclassid = ref.class AND d.refobjid = ref.oid AND d.deptype <> 'i'
+      LEFT JOIN pg_catalog.pg_rewrite r
+        ON d.classid = 'pg_catalog.pg_rewrite'::regclass AND r.oid = d.objid
+       AND r.rulename = '_RETURN'
+      LEFT JOIN pg_catalog.pg_class v ON v.oid = r.ev_class AND v.relkind = 'v'";
 
-/// The reverse edges of one node, each classified by what it holds. Anything
-/// the walk has no arm for is `stored`: it keeps today's rebuild.
-fn edges(node: Node) -> (String, i64) {
-    let (refclass, oid) = match node {
-        Node::Routine(oid) => ("pg_catalog.pg_proc", oid),
-        Node::Relation(oid) => ("pg_catalog.pg_class", oid),
-    };
-    let edge = reverse_edge(refclass);
-    let sql = format!(
-        "SELECT DISTINCT
-                CASE d.classid
-                  WHEN 'pg_catalog.pg_proc'::regclass THEN 'routine'
-                  WHEN 'pg_catalog.pg_rewrite'::regclass THEN
-                       CASE WHEN r.rulename = '_RETURN' AND v.relkind = 'v' THEN 'view'
-                            ELSE 'stored' END
-                  WHEN 'pg_catalog.pg_trigger'::regclass THEN 'free'
-                  WHEN 'pg_catalog.pg_policy'::regclass THEN 'free'
-                  WHEN 'pg_catalog.pg_attrdef'::regclass THEN
-                       CASE WHEN a.attgenerated = '' THEN 'default' ELSE 'stored' END
-                  WHEN 'pg_catalog.pg_type'::regclass THEN
-                       CASE WHEN t.typtype = 'd' THEN 'domain_default' ELSE 'stored' END
-                  WHEN 'pg_catalog.pg_statistic_ext'::regclass THEN 'statistics'
-                  ELSE 'stored'
-                END AS what,
-                d.classid::int8 AS class,
-                COALESCE(v.oid, ad.adrelid, s.stxrelid, d.objid)::int8 AS oid,
-                pg_catalog.pg_describe_object(d.classid, d.objid, d.objsubid) AS described,
-                COALESCE(pg_catalog.pg_describe_object(
-                    'pg_catalog.pg_class'::regclass, s.stxrelid, 0), '') AS on_table
-           FROM pg_catalog.pg_depend d
-           LEFT JOIN pg_catalog.pg_rewrite r
-             ON d.classid = 'pg_catalog.pg_rewrite'::regclass AND r.oid = d.objid
-           LEFT JOIN pg_catalog.pg_class v ON v.oid = r.ev_class
-           LEFT JOIN pg_catalog.pg_attrdef ad
-             ON d.classid = 'pg_catalog.pg_attrdef'::regclass AND ad.oid = d.objid
-           LEFT JOIN pg_catalog.pg_attribute a
-             ON a.attrelid = ad.adrelid AND a.attnum = ad.adnum
-           LEFT JOIN pg_catalog.pg_type t
-             ON d.classid = 'pg_catalog.pg_type'::regclass AND t.oid = d.objid
-           LEFT JOIN pg_catalog.pg_statistic_ext s
-             ON d.classid = 'pg_catalog.pg_statistic_ext'::regclass AND s.oid = d.objid
-          WHERE {edge} AND d.deptype <> 'i'
-          ORDER BY described"
-    );
-    (sql, oid)
-}
+/// The edges the walk follows: those that come from another node.
+const FOLLOWED: &str = "(d.classid = 'pg_catalog.pg_proc'::regclass OR v.oid IS NOT NULL)";
 
-/// The transitive dependents of the routine at `oid`.
+/// The transitive dependents of the routine at `oid`, each classified by what
+/// it holds. Anything the walk has no arm for is `stored`: it keeps today's
+/// rebuild.
+///
+/// One query, because `apply` asks under its lock, before and after the
+/// statement. **Measured** on 16 and 18, with 1,000 dependent views: 6 ms, and
+/// 550 ms for a query per view, before any network between them.
 async fn reach(conn: &mut Conn, oid: i64) -> Result<Reach, DbError> {
+    let rows = conn
+        .query_with(
+            &format!(
+                "WITH RECURSIVE node(class, oid) AS (
+                     SELECT 'pg_catalog.pg_proc'::regclass::oid, ($1::int8)::oid
+                   UNION
+                     SELECT CASE WHEN v.oid IS NULL THEN d.classid
+                                 ELSE 'pg_catalog.pg_class'::regclass::oid END,
+                            COALESCE(v.oid, d.objid)
+                       {EDGES}
+                      WHERE {FOLLOWED}
+                 )
+                 SELECT DISTINCT
+                        CASE d.classid
+                          WHEN 'pg_catalog.pg_trigger'::regclass THEN 'free'
+                          WHEN 'pg_catalog.pg_policy'::regclass THEN 'free'
+                          WHEN 'pg_catalog.pg_attrdef'::regclass THEN
+                               CASE WHEN a.attgenerated = '' THEN 'free' ELSE 'stored' END
+                          WHEN 'pg_catalog.pg_type'::regclass THEN
+                               CASE WHEN t.typtype = 'd' THEN 'free' ELSE 'stored' END
+                          WHEN 'pg_catalog.pg_statistic_ext'::regclass THEN 'statistics'
+                          ELSE 'stored'
+                        END AS what,
+                        pg_catalog.pg_describe_object(d.classid, d.objid, d.objsubid) AS described,
+                        COALESCE(pg_catalog.pg_describe_object(
+                            'pg_catalog.pg_class'::regclass, s.stxrelid, 0), '') AS on_table
+                   {EDGES}
+                   LEFT JOIN pg_catalog.pg_attrdef ad
+                     ON d.classid = 'pg_catalog.pg_attrdef'::regclass AND ad.oid = d.objid
+                   LEFT JOIN pg_catalog.pg_attribute a
+                     ON a.attrelid = ad.adrelid AND a.attnum = ad.adnum
+                   LEFT JOIN pg_catalog.pg_type t
+                     ON d.classid = 'pg_catalog.pg_type'::regclass AND t.oid = d.objid
+                   LEFT JOIN pg_catalog.pg_statistic_ext s
+                     ON d.classid = 'pg_catalog.pg_statistic_ext'::regclass AND s.oid = d.objid
+                  WHERE NOT {FOLLOWED}"
+            ),
+            &[Param::I64(oid)],
+        )
+        .await?;
     let mut out = Reach::default();
-    let mut seen: BTreeSet<Node> = BTreeSet::from([Node::Routine(oid)]);
-    let mut frontier = vec![Node::Routine(oid)];
-    while let Some(node) = frontier.pop() {
-        let (sql, from) = edges(node);
-        for row in conn.query_with(&sql, &[Param::I64(from)]).await? {
-            let dependent = row.try_get::<i64>("oid")?.unwrap_or_default();
-            let described = text(&row, "described")?;
-            let next = match text(&row, "what")?.as_str() {
-                "routine" => Some(Node::Routine(dependent)),
-                "view" => Some(Node::Relation(dependent)),
-                "free" | "default" | "domain_default" => None,
-                "statistics" => {
-                    out.statistics.push((described, text(&row, "on_table")?));
-                    None
-                }
-                // `stored`, and a class this match has not heard of.
-                _ => {
-                    out.stored.push(described);
-                    None
-                }
-            };
-            if let Some(next) = next
-                && seen.insert(next)
-            {
-                frontier.push(next);
-            }
+    for row in rows {
+        let described = text(&row, "described")?;
+        match text(&row, "what")?.as_str() {
+            // Computed when used: a trigger, a policy, a column's or a domain's
+            // default.
+            "free" => {}
+            "statistics" => out.statistics.push((described, text(&row, "on_table")?)),
+            // `stored`, and a class this match has not heard of.
+            _ => out.stored.push(described),
         }
     }
     out.stored.sort();
-    out.stored.dedup();
     out.statistics.sort();
-    out.statistics.dedup();
     Ok(out)
 }
 

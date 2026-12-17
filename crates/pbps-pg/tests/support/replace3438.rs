@@ -90,6 +90,14 @@ const DEPENDENTS: &str = "
     CREATE FUNCTION app.reads_through() RETURNS integer LANGUAGE sql IMMUTABLE
         BEGIN ATOMIC SELECT one FROM app.through; END;
     CREATE TABLE app.v(x integer CHECK (x > app.reads_through()));
+    CREATE FUNCTION app.typed(x integer) RETURNS integer LANGUAGE sql IMMUTABLE AS 'SELECT x';
+    CREATE VIEW app.shape AS SELECT app.typed(1) AS one;
+    CREATE FUNCTION app.takes_row(r app.shape) RETURNS integer LANGUAGE sql IMMUTABLE AS 'SELECT 1';
+    CREATE TABLE app.r(x integer CHECK (x > app.takes_row(NULL)));
+    CREATE FUNCTION app.listed(x integer) RETURNS integer LANGUAGE sql IMMUTABLE AS 'SELECT x';
+    CREATE VIEW app.item AS SELECT app.listed(1) AS one;
+    CREATE FUNCTION app.takes_list(r app.item[]) RETURNS integer LANGUAGE sql IMMUTABLE AS 'SELECT 1';
+    CREATE TABLE app.l(x integer CHECK (x > app.takes_list(NULL)));
     CREATE FUNCTION app.free(x integer) RETURNS integer LANGUAGE sql IMMUTABLE AS 'SELECT x';
     CREATE TABLE app.f(x integer DEFAULT app.free(1), y integer);
     CREATE DOMAIN app.defaulted AS integer DEFAULT app.free(2);
@@ -122,6 +130,8 @@ async fn the_walk_classifies(variable: &str, tag: &str) {
         ("app.wrapped(integer)", "w_x_check"),
         ("app.folded(integer,integer)", "a_x_check"),
         ("app.viewed(integer)", "v_x_check"),
+        ("app.typed(integer)", "r_x_check"),
+        ("app.listed(integer)", "l_x_check"),
     ] {
         let facts = replace::target_facts(&mut db.conn, &routine(signature), ModuleKind::Function)
             .await
