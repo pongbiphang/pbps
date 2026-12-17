@@ -107,7 +107,7 @@ fn declared_default(column: &Column) -> Result<Option<String>, pbps_dialect::Dia
 
 /// `ADD COLUMN`, written only when SQLite takes it without looking at the rows;
 /// [`need::column`] has already refused what it does not take.
-fn add(table: &TableName, name: &ColumnName, column: &Column) -> Sql {
+pub(super) fn add(table: &TableName, name: &ColumnName, column: &Column) -> Sql {
     let at = qualified(table)?;
     let mut found = Vec::new();
     validate::column_errors(&table.shown().to_string(), name, column, &mut found);

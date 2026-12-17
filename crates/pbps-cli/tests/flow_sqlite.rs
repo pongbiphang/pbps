@@ -2286,10 +2286,10 @@ fn dropped(p: &SqliteProject, object: &str) {
 
 /// What every refusal beside a column or name change ends with, but where the
 /// change is itself what only a rebuild makes. It promises no other plan.
-const SEPARATE: &str = "and a rebuild is planned only where the table keeps its name and its \
-                        columns; make the column or name change and the other changes in \
-                        separate plans; each plan is checked when it is made, and may itself be \
-                        refused (#3544) (DEC-2950.42)";
+const SEPARATE: &str = "and a rebuild is planned only where the table keeps its name and every \
+                        column under its name; make the column or name change and the other \
+                        changes in separate plans; each plan is checked when it is made, and may \
+                        itself be refused (#3544) (DEC-2950.42)";
 
 fn not_built(said: &str) -> String {
     format!(
@@ -2298,34 +2298,12 @@ fn not_built(said: &str) -> String {
     )
 }
 
-/// A rebuild is planned only where the table keeps its name and its columns
-/// (DEC-2950.42). Here two plans make the same difference, which the refusal
-/// does not promise.
+/// A rebuild is planned only where the table keeps its name and every column
+/// under its name (DEC-2950.42). Here two plans make the same difference, which
+/// the refusal does not promise.
 #[test]
 fn a_column_or_name_change_beside_a_rebuild_is_refused_and_two_plans_make_it() {
     let retyped = "  a: {type: text}\n  b: {type: text}\n";
-    let added = "  a: {type: text}\n  b: {type: text}\n  c: {type: text}\n";
-
-    // An added column: the column first, then the retype.
-    let p = a_and_b("two-add", "");
-    let column = "  a: {type: integer}\n  b: {type: text}\n  c: {type: text}\n";
-    declare(&p, &[("t", column, "")], &[]);
-    assert_eq!(code(&p.pbps(&["plan"])), 0);
-    declare(&p, &[("t", added, "")], &[]);
-    refused_beside(
-        &p,
-        "the plan would add the column `c`, beside what needs the table rebuilt (alter column \
-         type), and a rebuild is planned only where the table keeps its name and its columns",
-    );
-    refused_beside(&p, SEPARATE);
-    declare(&p, &[("t", column, "")], &[]);
-    one_plan(&p, "column.plan.json", "");
-    declare(&p, &[("t", added, "")], &[]);
-    one_plan(&p, "retype.plan.json", "narrowing,table-rebuild");
-    assert_eq!(
-        names(&p.db, "SELECT typeof(a) || ifnull(c, 'none') FROM t"),
-        ["textnone"]
-    );
 
     // A renamed column: the rename first, then the retype.
     let renamed = "  a: {type: text}\n  z: {type: text}\n";
@@ -2363,9 +2341,267 @@ fn a_column_or_name_change_beside_a_rebuild_is_refused_and_two_plans_make_it() {
     );
 }
 
-/// No refusal names a route: a drop that a constraint holds, a column with a
-/// constraint of its own, and one only a rebuild adds are each refused by what
-/// they would do.
+/// A table with no key of its own, so that a row's rowid is no column's value;
+/// a view over it, and a trigger on another table that reads it.
+fn read_from_elsewhere(tag: &str) -> SqliteProject {
+    let p = SqliteProject::new(tag);
+    declare_read_table(&p, "integer", "", "");
+    p.write_schema(
+        "main.u.yml",
+        "table: main.u\ncolumns:\n  k: {type: integer}\n",
+    );
+    p.write_schema(
+        "main.log.yml",
+        "table: main.log\ncolumns:\n  v: {type: text}\n",
+    );
+    p.write_schema(
+        "main.v.yml",
+        "view: main.v\ndefinition: |-\n  SELECT a, b FROM main.t\n",
+    );
+    p.write_schema(
+        "main.u_log.yml",
+        "trigger: main.u_log\non: main.u\ndefinition: AFTER INSERT ON u BEGIN INSERT INTO log \
+         SELECT b FROM t WHERE a = NEW.k; END\n",
+    );
+    assert_eq!(code(&p.pbps(&["plan"])), 0);
+    let boot = p.pbps(&["bootstrap", "--db", p.db_str(), "--create"]);
+    assert_eq!(code(&boot), 0, "{}", stderr(&boot));
+    exec_sqlite(
+        &p.db,
+        "INSERT INTO t(rowid, a, b) VALUES (7, 1, 'x'), (40, 2, 'y')",
+    );
+    committed(&p);
+    p
+}
+
+/// `main.t` of [`read_from_elsewhere`], with `a` of type `a`, then `columns`,
+/// and `checks` beside its own.
+fn declare_read_table(p: &SqliteProject, a: &str, columns: &str, checks: &str) {
+    p.write_schema(
+        "main.t.yml",
+        &format!(
+            "table: main.t\ncolumns:\n  a: {{type: {a}}}\n  b: {{type: text}}\n{columns}\
+             indexes:\n  t_a: {{columns: [a], where: \"b <> 'z'\"}}\n\
+             checks:\n  ck_b: {{expression: \"b <> ''\"}}\n{checks}"
+        ),
+    );
+}
+
+/// What the database of [`read_from_elsewhere`] holds and answers, with its
+/// trigger fired once.
+fn readings(p: &SqliteProject) -> Vec<Vec<String>> {
+    exec_sqlite(&p.db, "INSERT INTO u VALUES (2)");
+    [
+        "SELECT sql FROM sqlite_schema WHERE sql IS NOT NULL \
+         AND substr(name, 1, 7) <> '__pbps_' ORDER BY name",
+        "SELECT rowid || ':' || quote(a) || quote(b) || quote(c) || quote(d) || quote(e) \
+         FROM t ORDER BY rowid",
+        "SELECT name FROM pragma_table_xinfo('t')",
+        "SELECT a || b FROM v ORDER BY a",
+        "SELECT v FROM log",
+    ]
+    .iter()
+    .map(|sql| names(&p.db, sql))
+    .collect()
+}
+
+/// Columns added beside what needs the table rebuilt are made by one plan, and
+/// it leaves what the two plans leave: the column first, then the rebuild
+/// (DEC-3544.1). One of them is declared under another spelling of its type,
+/// takes a default and refuses NULL; one has a default that `ADD COLUMN` and an
+/// insert read apart.
+#[test]
+fn one_plan_adds_columns_beside_a_rebuild_as_the_two_plans_do() {
+    let columns = "  c: {type: character varying(10), nullable: false, default: \"'k'\"}\n  \
+                   d: {type: integer}\n  e: {type: text, default: \"1.00\"}\n";
+    let check = "  ck_c: {expression: \"c <> ''\"}\n";
+
+    let one = read_from_elsewhere("one-add");
+    declare_read_table(&one, "text", columns, check);
+    // Records the new columns; offline, the rebuild itself is refused after.
+    one.pbps(&["plan"]);
+    let (plan, said) = planned(&one, "one.plan.json", &[]);
+    assert!(said.contains("rebuild table main.t"), "{said}");
+    applies_and_settles(&one, &plan, "narrowing,constraint,table-rebuild");
+
+    let two = read_from_elsewhere("two-add");
+    declare_read_table(&two, "integer", columns, "");
+    one_plan(&two, "column.plan.json", "");
+    declare_read_table(&two, "text", columns, check);
+    one_plan(
+        &two,
+        "rebuild.plan.json",
+        "narrowing,constraint,table-rebuild",
+    );
+
+    let made = readings(&one);
+    assert_eq!(made, readings(&two));
+    assert_eq!(made[1], ["7:'1''x''k'NULL'1.00'", "40:'2''y''k'NULL'1.00'"]);
+    assert_eq!(made[2], ["a", "b", "c", "d", "e"]);
+    assert_eq!(made[4], ["y"]);
+}
+
+/// A key over the added column is what needs the rebuild, and one plan makes
+/// both. Over rows its default leaves alike, the rehearsal refuses the plan.
+#[test]
+fn one_plan_adds_a_column_and_the_key_over_it() {
+    let columns = "  a: {type: integer}\n  b: {type: text}\n  c: {type: text}\n";
+    let key = "unique:\n  uq: [c]\n";
+    let held = "SELECT sql FROM sqlite_schema WHERE name = 't'";
+    let p = a_and_b("add-key", "");
+    exec_sqlite(&p.db, "INSERT INTO t VALUES (2, 3, 'w')");
+    declare(&p, &[("t", columns, key)], &[]);
+    one_plan(&p, "key.plan.json", "constraint,table-rebuild");
+    assert_eq!(
+        names(
+            &p.db,
+            "SELECT \"unique\" || origin FROM pragma_index_list('t')"
+        ),
+        ["1u"]
+    );
+    assert_eq!(
+        names(&p.db, "SELECT id || ':' || quote(c) FROM t ORDER BY id"),
+        ["1:NULL", "2:NULL"]
+    );
+
+    let p = a_and_b("add-key-alike", "");
+    exec_sqlite(&p.db, "INSERT INTO t VALUES (2, 3, 'w')");
+    let before = names(&p.db, held);
+    let alike = "  a: {type: integer}\n  b: {type: text}\n  c: {type: text, default: \"'k'\"}\n";
+    declare(&p, &[("t", alike, key)], &[]);
+    p.pbps(&["plan"]);
+    refused_against_the_database(&p, "UNIQUE constraint failed");
+    assert_eq!(names(&p.db, held), before);
+}
+
+/// The steps of the plan at `plan`, each its kind and the table it changes.
+fn plan_steps(plan: &Path) -> Vec<String> {
+    let json: serde_json::Value = serde_json::from_slice(&std::fs::read(plan).unwrap()).unwrap();
+    json["changes"]["changes"]
+        .as_array()
+        .unwrap()
+        .iter()
+        .map(|c| {
+            let table = c["table"].as_str().or_else(|| c["name"].as_str());
+            [c["op"].as_str().unwrap(), " ", table.unwrap()].concat()
+        })
+        .collect()
+}
+
+/// A column added beside a retype the stored text takes: the edit goes first,
+/// being made against the text the plan read, and no row is rewritten. A column
+/// only a rebuild adds is refused there still (DEC-3544.1).
+#[test]
+fn a_column_added_beside_a_retype_in_place_follows_the_edit() {
+    let p = parts_with_a_child("edit-add");
+    let rows = "SELECT rowid || ':' || name FROM parts ORDER BY rowid";
+    let held = names(&p.db, rows);
+    let declared = |note: &str| {
+        let columns = format!("  name: {{type: text}}\n  note: {note}\n");
+        declare(&p, &[("parts", &columns, PARTS_INDEXED)], &[]);
+    };
+    declared("{type: text, nullable: false}");
+    assert_eq!(code(&p.pbps(&["plan"])), 0);
+    refused_against_the_database(&p, &not_built("add the column `note`"));
+
+    declared("{type: text}");
+    let (plan, said) = planned(&p, "edit.plan.json", &[]);
+    assert!(!said.contains("rebuild table"), "{said}");
+    assert_eq!(
+        plan_steps(&plan),
+        ["edit_stored_types main.parts", "add_column main.parts"]
+    );
+    applies_and_settles(&p, &plan, "schema-text");
+    assert_eq!(names(&p.db, rows), held);
+    assert_eq!(
+        names(&p.db, "SELECT name FROM pragma_table_xinfo('parts')"),
+        ["id", "name", "note"]
+    );
+    let now = &stored(&p.db, "parts").0[0];
+    assert!(now.contains("text") && !now.contains("varchar"), "{now}");
+}
+
+/// A `depends_on` line holds one table's edit behind a new index: the column
+/// added to that table waits for the edit, and the other table's stays where the
+/// sort put it (DEC-3485.1, DEC-3544.1).
+#[test]
+fn a_column_added_beside_an_edit_a_line_holds_back_waits_for_it() {
+    let p = SqliteProject::new("edit-add-held");
+    let k = "  k: {type: integer}\n";
+    let columns = |ty: &str, more: &str| format!("  x: {{type: {ty}}}\n{more}");
+    let declared = |x: &str, indexes: &str| {
+        declare(&p, &[("a", x, ""), ("b", x, ""), ("c", k, indexes)], &[]);
+    };
+    declared(&columns("varchar(10)", ""), "");
+    assert_eq!(code(&p.pbps(&["plan"])), 0);
+    let boot = p.pbps(&["bootstrap", "--db", p.db_str(), "--create"]);
+    assert_eq!(code(&boot), 0, "{}", stderr(&boot));
+
+    declared(
+        &columns("text", "  y: {type: integer}\n"),
+        "indexes:\n  c_k: {columns: [k]}\n",
+    );
+    let b = p.root.join("schema/main.b.yml");
+    let annotated = std::fs::read_to_string(&b).unwrap().replace(
+        "columns:\n",
+        "depends_on:\n  \"column::main.b.x\": [\"index::main.c.c_k\"]\ncolumns:\n",
+    );
+    std::fs::write(&b, annotated).unwrap();
+
+    assert_eq!(code(&p.pbps(&["plan"])), 0);
+    let (plan, _) = planned(&p, "held.plan.json", &[]);
+    assert_eq!(
+        plan_steps(&plan),
+        [
+            "edit_stored_types main.a",
+            "add_column main.a",
+            "add_index main.c",
+            "edit_stored_types main.b",
+            "add_column main.b",
+        ]
+    );
+    applies_and_settles(&p, &plan, "schema-text");
+}
+
+/// An added column can take the name a kept text already spells, which SQLite
+/// reads as that column from then on. One plan beside a rebuild leaves what the
+/// two plans leave; refusing it is #3540's question, not this pair's
+/// (DEC-3544.1).
+#[test]
+fn a_name_an_added_column_takes_is_read_alike_by_one_plan_and_two() {
+    let seen = "SELECT x FROM v";
+    let with_view = |tag: &str| {
+        let p = a_and_b(tag, "");
+        p.write_schema(
+            "main.v.yml",
+            "view: main.v\ndefinition: |-\n  SELECT \"label\" AS x FROM main.t\n",
+        );
+        one_plan(&p, "view.plan.json", "");
+        assert_eq!(names(&p.db, seen), ["label"]);
+        p
+    };
+    let table = |a: &str| {
+        format!(
+            "  a: {{type: {a}}}\n  b: {{type: text}}\n  label: {{type: text, default: \"'z'\"}}\n"
+        )
+    };
+
+    let one = with_view("capture-one");
+    declare(&one, &[("t", &table("text"), "")], &[]);
+    one_plan(&one, "one.plan.json", "narrowing,table-rebuild");
+    let two = with_view("capture-two");
+    declare(&two, &[("t", &table("integer"), "")], &[]);
+    one_plan(&two, "column.plan.json", "");
+    declare(&two, &[("t", &table("text"), "")], &[]);
+    one_plan(&two, "rebuild.plan.json", "narrowing,table-rebuild");
+
+    assert_eq!(names(&one.db, seen), ["z"]);
+    assert_eq!(names(&two.db, seen), ["z"]);
+}
+
+/// No refusal names a route: a drop that a constraint holds, a key on a new
+/// column, and a column only a rebuild adds are each refused by what they would
+/// do.
 #[test]
 fn a_refusal_beside_a_column_change_promises_no_route() {
     let both = "  a: {type: integer}\n  b: {type: text}\n";
@@ -2395,20 +2631,18 @@ fn a_refusal_beside_a_column_change_promises_no_route() {
     dropped(&p, "main.t.b");
     said_beside(&p, "drop the column `b`");
 
-    // A new column with a key, and one with a foreign key, on it.
-    for (tag, constraint) in [
-        ("route-new-key", "unique:\n  uq: [c]\n"),
-        (
-            "route-new-reference",
-            "foreign_keys:\n  fk:\n    columns: [c]\n    references: main.t(id)\n",
-        ),
-    ] {
-        let p = a_and_b(tag, "");
-        declare(&p, &[("t", c, "")], &[]);
-        assert_eq!(code(&p.pbps(&["plan"])), 0);
-        declare(&p, &[("t", c, constraint)], &[]);
-        said_beside(&p, "add the column `c`");
-    }
+    // A new column with a foreign key on it: the column stands beside a
+    // rebuild (DEC-3544.1), and the rebuild of a table with such a key is what
+    // no statement is written for yet.
+    let p = a_and_b("route-new-reference", "");
+    declare(&p, &[("t", c, "")], &[]);
+    assert_eq!(code(&p.pbps(&["plan"])), 0);
+    let key = "foreign_keys:\n  fk:\n    columns: [c]\n    references: main.t(id)\n";
+    declare(&p, &[("t", c, key)], &[]);
+    refused_against_the_database(
+        &p,
+        "a rebuild of a table with a foreign key is not built yet",
+    );
 
     // A column `ADD COLUMN` does not take as declared, alone or beside a retype.
     for (tag, rest, declared) in [
@@ -2464,7 +2698,7 @@ fn a_refusal_beside_a_column_change_promises_no_route() {
         "main.t.yml",
         "table: main.t\ncolumns:\n  k: {type: text}\n  j: {type: text}\n",
     );
-    refused_against_the_database(&p, "the plan would drop the column `k`, add the column `k`");
+    refused_against_the_database(&p, "the plan would drop the column `k`, beside what needs");
     refused_against_the_database(&p, SEPARATE);
     let was = "columns:\n  k: {type: text}\n";
     let without = "columns:\n  z: {type: text}\n";

@@ -164,6 +164,7 @@ fn a_rebuild_keeps_rows_rowids_and_indexes_and_orders_columns_as_the_database_do
     assert_eq!(
         sql_text(&out),
         vec![
+            "ALTER TABLE main.\"t\" ADD COLUMN \"n\" integer;".to_owned(),
             [
                 "CREATE TABLE main.\"",
                 &between,
@@ -173,7 +174,7 @@ fn a_rebuild_keeps_rows_rowids_and_indexes_and_orders_columns_as_the_database_do
             [
                 "INSERT INTO main.\"",
                 &between,
-                "\" (rowid, \"b\", \"a\") SELECT rowid, \"b\", \"a\" FROM main.\"t\";"
+                "\" (rowid, \"b\", \"a\", \"n\") SELECT rowid, \"b\", \"a\", \"n\" FROM main.\"t\";"
             ]
             .concat(),
             "DROP TABLE main.\"t\";".to_owned(),
@@ -183,7 +184,7 @@ fn a_rebuild_keeps_rows_rowids_and_indexes_and_orders_columns_as_the_database_do
             "CREATE INDEX main.\"t_a\" ON \"t\" (\"a\");".to_owned(),
         ]
     );
-    assert_eq!(out[4].renames, vec![(tn(&between), tn("t"))]);
+    assert_eq!(out[5].renames, vec![(tn(&between), tn("t"))]);
 
     let mut fresh = crate::tests::Fresh::memory();
     let c = fresh.connection();
@@ -208,6 +209,110 @@ fn a_rebuild_keeps_rows_rowids_and_indexes_and_orders_columns_as_the_database_do
         vec![vec!["t_a"]]
     );
     assert_eq!(rows(c, "SELECT a FROM v ORDER BY a", &[]).len(), 2);
+}
+
+/// An added column's part carries the type as declared and the head's tables
+/// carry this engine's spelling of it: the replay compares the two as one type.
+/// A part of another type still makes another table.
+#[test]
+fn an_added_column_under_another_spelling_of_its_type_is_the_same_column() {
+    let before = table(&[("a", col("integer"))]);
+    let after = table(&[("a", col("text")), ("n", col("varchar(10)"))]);
+    let added = |ty: &str| {
+        [
+            rebuild(&before, &after),
+            add_column("n", col(ty)),
+            retype("a", "integer", "text"),
+        ]
+    };
+    let out = emitted(&added("character varying(10)")).expect("emits");
+    assert!(sql_text(&out)[0].contains("\"n\" varchar(10)"), "{out:?}");
+    let other = refused(&added("integer"));
+    assert!(
+        other.contains("do not make the whole difference"),
+        "{other}"
+    );
+}
+
+/// A column `ADD COLUMN` takes is added by it and then copied, so the rows hold
+/// what two plans would leave them. An insert that leaves the column out reads
+/// some defaults otherwise, and gives a key no value at all (DEC-3544.1).
+#[test]
+fn the_rows_hold_what_add_column_gives_an_added_column() {
+    let with = |ty: &str, default: &str| {
+        let mut added = col(ty);
+        added.value_source = ValueSource::Default(default.into());
+        added
+    };
+    let held = |statements: &[pbps_dialect::Statement], rows_held: &str| {
+        let mut fresh = crate::tests::Fresh::memory();
+        let c = fresh.connection();
+        c.execute_batch(&["CREATE TABLE t(a integer);", rows_held].concat())
+            .unwrap();
+        let ran = run(c, statements);
+        (
+            ran,
+            rows(c, "SELECT rowid, quote(a), quote(n) FROM t ORDER BY 2", &[]),
+        )
+    };
+    const TWO: &str = "INSERT INTO t(rowid, a) VALUES (7, 1), (40, 2)";
+    let before = table(&[("a", col("integer"))]);
+    for (ty, default, value) in [
+        ("text", "1.00", "'1.00'"),
+        ("text", "1e3", "'1e3'"),
+        ("text", "-1.50", "'-1.50'"),
+        ("text", "9223372036854775808", "'9223372036854775808'"),
+        ("integer", "'1.0'", "1"),
+        ("text", "'k'", "'k'"),
+    ] {
+        let widened = table(&[("a", col("integer")), ("n", with(ty, default))]);
+        let mut after = widened.clone();
+        after.columns["a"] = col("text");
+        let add = || add_column("n", with(ty, default));
+        let retyped = || retype("a", "integer", "text");
+        let one = emitted(&[rebuild(&before, &after), add(), retyped()]).expect("emits");
+        let mut two = emitted(&[add()]).expect("emits");
+        two.extend(emitted(&[rebuild(&widened, &after), retyped()]).expect("emits"));
+        // The marks are asked before the first statement, whichever it is.
+        assert!(one[0].rebuild.is_some() && one[0].sql.contains(" ADD COLUMN "));
+        let (ran, left) = held(&one, TWO);
+        ran.expect("runs");
+        assert_eq!(
+            left,
+            vec![vec!["7", "'1'", value], vec!["40", "'2'", value]],
+            "{default}"
+        );
+        assert_eq!(left, held(&two, TWO).1, "{default}");
+    }
+
+    // The key the default fills is the one row's rowid; two rows cannot share
+    // it, and the plan is refused with the table as it stood.
+    let keyed = |default: &str| {
+        let mut added = with("integer", default);
+        added.nullable = default == "NULL";
+        let mut after = table(&[("a", col("integer")), ("n", added.clone())]);
+        after.primary_key = Some(key("n"));
+        emitted(&[
+            rebuild(&before, &after),
+            add_column("n", added),
+            set_key(None, Some(key("n"))),
+        ])
+        .expect("emits")
+    };
+    let out = keyed("42");
+    assert_eq!(out[0].rebuild.as_ref().expect("marked").new_key, None);
+    let (ran, left) = held(&out, "INSERT INTO t(rowid, a) VALUES (7, 1)");
+    ran.expect("runs");
+    assert_eq!(left, vec![vec!["42", "1", "42"]]);
+    let why = held(&out, TWO).0.expect_err("a duplicate");
+    assert!(why.contains("UNIQUE constraint failed"), "{why}");
+    let why = held(&keyed("'x'"), TWO).0.expect_err("no integer");
+    assert!(why.contains("datatype mismatch"), "{why}");
+    // NULL fills nothing: the mark asks for a table with no row.
+    assert_eq!(
+        keyed("NULL")[0].rebuild.as_ref().expect("marked").new_key,
+        Some(NewKey::Unfilled("n".into()))
+    );
 }
 
 /// The columns the copy lists, and what the database is to be asked first.
@@ -931,9 +1036,11 @@ fn an_empty_table_whose_every_column_gives_way_to_a_new_rowid_key_has_no_copy() 
     .expect("emits");
     assert!(out[0].rebuild.as_ref().expect("marked").new_key.is_none());
     assert!(
-        out[1].sql.contains("(rowid) SELECT rowid FROM"),
+        out[2]
+            .sql
+            .contains("(rowid, \"id\") SELECT rowid, \"id\" FROM"),
         "{}",
-        out[1].sql
+        out[2].sql
     );
 }
 

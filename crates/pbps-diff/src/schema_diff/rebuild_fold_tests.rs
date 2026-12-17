@@ -484,9 +484,11 @@ fn refused(base: &(Schema, IdsFile), declared: &(Schema, IdsFile), table: &str) 
     connected
 }
 
-/// A rebuild is planned only where the table keeps its name and its columns, and
-/// each other plan is refused by what it would do and what needs the rebuild,
-/// with no route named (DEC-2950.42).
+/// A rebuild is planned only where the table keeps its name and every column
+/// under its name, and each other plan is refused by what it would do and what
+/// needs the rebuild, with no route named (DEC-2950.42). A column added as
+/// `ADD COLUMN` takes it is no such change (DEC-3544.1); one only a rebuild
+/// could add is.
 #[test]
 fn a_change_of_name_or_column_beside_a_rebuild_is_refused_by_name() {
     let plain = edited(AB, |_| {});
@@ -494,9 +496,9 @@ fn a_change_of_name_or_column_beside_a_rebuild_is_refused_by_name() {
     let separate = |said: &str, needing: &str| {
         format!(
             "the plan would {said}, beside what needs the table rebuilt ({needing}), and a \
-             rebuild is planned only where the table keeps its name and its columns; make the \
-             column or name change and the other changes in separate plans; each plan is \
-             checked when it is made, and may itself be refused (#3544)"
+             rebuild is planned only where the table keeps its name and every column under its \
+             name; make the column or name change and the other changes in separate plans; each \
+             plan is checked when it is made, and may itself be refused (#3544)"
         )
     };
     // The add or drop is itself what only a rebuild makes.
@@ -520,9 +522,18 @@ fn a_change_of_name_or_column_beside_a_rebuild_is_refused_by_name() {
         "t",
         &[("a", "bigint", "a"), ("b", "int", "b"), ("c", "int", "c")],
     )]);
+    let dropping = side(&[("t", &[("a", "bigint", "a"), ("c", "int", "c")])]);
     assert_eq!(
-        refused(&plain, &added, "t"),
-        separate("add the column `c`", "alter column type")
+        refused(&plain, &dropping, "t"),
+        separate("drop the column `b`", "alter column type")
+    );
+    let renaming = side(&[(
+        "t",
+        &[("a", "bigint", "a"), ("z", "int", "b"), ("c", "int", "c")],
+    )]);
+    assert_eq!(
+        refused(&plain, &renaming, "t"),
+        separate("rename the column `b` to `z`", "alter column type")
     );
     let dropped = side(&[("t", &[("a", "bigint", "a")])]);
     assert_eq!(
@@ -547,17 +558,11 @@ fn a_change_of_name_or_column_beside_a_rebuild_is_refused_by_name() {
         separate("rename the table from `app.t`", "alter column type")
     );
 
-    // A key's column with its constraint, and a new column with one.
+    // A key's column with its constraint.
     let without = side(&[("t", &[("a", "int", "a")])]);
     assert_eq!(
         refused(&held, &without, "t"),
         separate("drop the column `b`", "drop unique")
-    );
-    let mut keyed = c(|_| {});
-    unique(keyed.0.tables.get_mut(&name("t")).unwrap(), "c");
-    assert_eq!(
-        refused(&plain, &keyed, "t"),
-        separate("add the column `c`", "add unique")
     );
     // A named check holds the dropped column, and its drop asks no rebuild.
     let check = |name: &str| {
@@ -580,28 +585,6 @@ fn a_change_of_name_or_column_beside_a_rebuild_is_refused_by_name() {
     assert_eq!(
         refused(&check("unnamed_ck"), &without, "t"),
         separate("drop the column `b`", "drop check")
-    );
-    // A foreign key on the new column, which no rebuild takes yet.
-    let mut referring = c(|_| {});
-    referring
-        .0
-        .tables
-        .get_mut(&name("t"))
-        .unwrap()
-        .foreign_keys
-        .insert(
-            "fk".into(),
-            pbps_model::ForeignKey {
-                columns: vec!["c".into()],
-                references_table: name("t"),
-                references_columns: vec!["a".into()],
-                on_delete: Default::default(),
-                on_update: Default::default(),
-            },
-        );
-    assert_eq!(
-        refused(&plain, &referring, "t"),
-        separate("add the column `c`", "add foreign key")
     );
     // A column no statement adds or drops as declared.
     for declared in [
@@ -631,14 +614,123 @@ fn a_change_of_name_or_column_beside_a_rebuild_is_refused_by_name() {
         refused(&rowid, &plain, "t"),
         not_built("drop the column `rowid`")
     );
-    // Replaced under its name: another identity.
+    // Replaced under its name: another identity, and the drop is what moves.
     let replaced = side(&[("t", &[("a", "bigint", "a"), ("b", "int", "again")])]);
     assert_eq!(
         refused(&plain, &replaced, "t"),
-        separate(
-            "drop the column `b`, add the column `b`",
-            "alter column type"
-        )
+        separate("drop the column `b`", "alter column type")
+    );
+    // Beside a column only a rebuild could add, one `ADD COLUMN` takes is not
+    // named.
+    let mut both = side(&[(
+        "t",
+        &[
+            ("a", "int", "a"),
+            ("b", "int", "b"),
+            ("c", "int", "c"),
+            ("d", "int", "d"),
+        ],
+    )]);
+    both.0.tables.get_mut(&name("t")).unwrap().columns[3].nullable = false;
+    assert_eq!(refused(&plain, &both, "t"), not_built("add the column `d`"));
+}
+
+/// `ADD COLUMN` appends a column and moves no name, so a rebuild beside it is
+/// planned, with the add as one of its parts, whatever needs the rebuild: a
+/// retype, or a key over the added column itself (DEC-3544.1).
+#[test]
+fn a_column_added_in_place_is_a_part_of_the_rebuild_beside_it() {
+    let plain = edited(AB, |_| {});
+    let with_c = |edit: fn(&mut Table)| {
+        let mut declared = side(&[(
+            "t",
+            &[("a", "int", "a"), ("b", "int", "b"), ("c", "int", "c")],
+        )]);
+        edit(declared.0.tables.get_mut(&name("t")).unwrap());
+        declared
+    };
+    for (declared, needing) in [
+        (
+            with_c(|t| t.columns[0].ty = "bigint".parse().unwrap()),
+            "alter column type",
+        ),
+        (with_c(|t| unique(t, "c")), "add unique"),
+        (
+            with_c(|t| {
+                t.columns[1].value_source = ValueSource::Default("1".into());
+                t.columns[2].nullable = false;
+                t.columns[2].value_source = ValueSource::Default("0".into());
+            }),
+            "alter column default",
+        ),
+    ] {
+        let planned = steps(&plan(&plain, &declared, &facts(&[("t", 1)])));
+        assert_eq!(planned[0], "rebuild table t", "{planned:?}");
+        assert!(planned.contains(&"add column t".to_owned()), "{planned:?}");
+        assert!(planned.contains(&[needing, " t"].concat()), "{planned:?}");
+        // Offline there is no head, and the refusal is that of any rebuild.
+        let offline = plan(&plain, &declared, &Hints::default());
+        assert_eq!(offline.errors, [], "{needing}");
+        assert_eq!(
+            unplanned_rebuilds(
+                Side {
+                    schema: &plain.0,
+                    ids: &plain.1
+                },
+                Side {
+                    schema: &declared.0,
+                    ids: &declared.1
+                },
+                &Rebuilds,
+                &offline.changes.changes,
+            )
+            .len(),
+            1,
+            "{needing}"
+        );
+    }
+}
+
+/// A column added in place may stand beside an edit of stored type words, which
+/// is made against the text the plan read: every edit goes ahead of every added
+/// column, and the edits stay one run, whatever else the plan holds
+/// (DEC-3544.1). A column only a rebuild could add stands beside none.
+#[test]
+fn an_edit_stands_ahead_of_the_columns_added_beside_it() {
+    let base = side(&[("t", HELD), ("u", HELD), ("w", HELD)]);
+    const ADDED: Declared<'_> = &[
+        ("a", "bigint", "a"),
+        ("b", "bigint", "b"),
+        ("c", "int", "c"),
+    ];
+    const OTHER: Declared<'_> = &[("a", "int", "a"), ("b", "int", "b"), ("c", "int", "c")];
+    // Two edited tables with a column each, a third with a column alone, a table
+    // the plan creates and an index.
+    let mut declared = side(&[("t", ADDED), ("u", ADDED), ("w", OTHER), ("v", HELD)]);
+    unique_index(declared.0.tables.get_mut(&name("t")).unwrap());
+    let planned = plan(&base, &declared, &stored(&["t", "u", "w"]));
+    assert_eq!(
+        steps(&planned),
+        [
+            "create table v",
+            "edit stored types t",
+            "edit stored types u",
+            "add column t",
+            "add column u",
+            "add column w",
+            "add index t"
+        ]
+    );
+
+    let mut needs = side(&[("t", ADDED), ("u", HELD), ("w", HELD)]);
+    needs.0.tables.get_mut(&name("t")).unwrap().columns[2].nullable = false;
+    let refused = plan(&base, &needs, &stored(&["t", "u", "w"]));
+    assert_eq!(
+        edits(&Diffed {
+            errors: Vec::new(),
+            ..refused
+        }),
+        []
     );
 }
 
@@ -846,17 +938,20 @@ fn one_change_an_edit_cannot_stand_beside_leaves_the_whole_plan_as_it_was() {
         ]),
         // What writes the stored text beside the retype, or another table's
         // rebuild.
-        side(&[
-            (
-                "t",
-                &[("a", "bigint", "a"), ("b", "int", "b"), ("c", "int", "c")],
-            ),
-            ("u", HELD),
-        ]),
         side(&[("t", &[("a", "bigint", "a")]), ("u", HELD)]),
         // A rename anywhere rewrites other stored texts.
         side(&[("t", WIDER), ("u", &[("a", "int", "a"), ("z", "int", "b")])]),
     ];
+    // A column only a rebuild could add.
+    let mut required = side(&[
+        (
+            "t",
+            &[("a", "bigint", "a"), ("b", "int", "b"), ("c", "int", "c")],
+        ),
+        ("u", HELD),
+    ]);
+    required.0.tables.get_mut(&name("t")).unwrap().columns[2].nullable = false;
+    cases.push(required);
     let mut nulls = retyped();
     nulls.0.tables.get_mut(&name("t")).unwrap().columns["b"].nullable = false;
     cases.push(nulls);

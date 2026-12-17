@@ -3577,7 +3577,8 @@ indexes and all.
 A plan that holds a change needing a rebuild, and also adds, drops or renames a
 column of that table or renames the table, is refused by name, offline and
 connected alike (`rebuild_fold::refuse_beside_columns`). It is said of a plan
-and never of a comparison, which writes nothing.
+and never of a comparison, which writes nothing. Amended by DEC-3544.1: a
+column `ADD COLUMN` takes may be added beside the rebuild.
 
 Why. A rebuild writes the whole table again from the declared text, so what that
 text binds moves with any name or column the same plan moves, and SQLite reports
@@ -3669,3 +3670,45 @@ rewritten, but the catalog is written past the engine's `ALTER TABLE`.
   constraints refuse. Both pragmas are asked as statements (DEC-2994.1). The
   table's name is quoted: a bare `quick_check(2024_orders)` reads the digits as
   a count of errors and checks the whole database (measured).
+
+<a id="dec-3544-1"></a>
+
+**DEC-3544.1. A column `ADD COLUMN` takes may be added beside a table rebuild, or beside an edit of the table's stored types (#3544).**
+This amends DEC-2950.42 for one shape, the added column. A drop, a rename of a
+column or of the table, and a column only a rebuild could add (a name of the
+rowid, a default that is not a constant, `NOT NULL` with no default) are
+refused as before, and the refusal still names no route.
+
+- **Scope.** The differ asks the dialect whether the `AddColumn` needs a
+  rebuild of its own. One that does not is appended and moves no standing name:
+  the rebuild writes it as one of its parts. A new key, unique constraint or
+  check over the column is what needs the rebuild and is made by the same plan.
+  Its statements begin with the engine's own `ADD COLUMN`, on the table that
+  stands, and the column is then copied with the rest: an insert that leaves the
+  column out reads some defaults otherwise (a text column with `DEFAULT 1.00`
+  holds `1.00` after `ADD COLUMN` and `1.0` after the insert; measured), and a
+  new integer key would have no value where its default gives one.
+  The emitter's replay compares types in the engine's spelling, since the added
+  column's part carries the declared one.
+- **Beside an edit of stored types** (DEC-3485.1) the edit is made against the
+  whole stored text the plan read, which an added column changes. Every edit is
+  sorted ahead of every add, at a position of its own that keeps the edits of
+  one run together, and where a `depends_on` line holds an edit back, the adds
+  to its table wait with it. A line that asks for the edit after such an add is
+  a cycle, refused by name.
+- **Acceptance.** One plan behaves exactly as the two plans do: the column
+  first, then the rest. It is not that an added name can capture nothing, which
+  is how the issue first put it (the maintainer's decision, 2026-12-15).
+  `ADD COLUMN` alone has SQLite read a kept text again: a double-quoted word,
+  `TRUE`, a name in a subquery, a `NATURAL JOIN` or a trigger body can come to
+  mean the new column, with no error and a clean `verify`, so a plan that adds
+  a column and rebuilds nothing has this already. Refusing it is #3540's
+  question, for both routes.
+- **Measured** on the bundled SQLite. Added columns applied by one plan and by
+  two gave identical readings, rowids unchanged, the capture shapes included.
+  Where a check the new name is read into fails on the rows, the one plan is
+  refused whole, while the first of two plans applies and leaves the check
+  false. Beside an edit, the add made first has the edit refused at apply (the
+  stored text is not the planned one); the edit made first applies and rewrites
+  no row.
+
