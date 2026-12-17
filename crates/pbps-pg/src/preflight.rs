@@ -140,6 +140,7 @@ mod module;
 mod partition;
 mod permission;
 mod policy;
+mod pour;
 mod row;
 mod table;
 mod table_property;
@@ -492,6 +493,23 @@ struct AsStored<'v, 'p> {
     /// put on such a table may be ordered after the deletes, so the values
     /// it continues past are not all the ones stored now (#1930 review).
     deleted_from: BTreeSet<TableName>,
+}
+
+impl AsStored<'_, '_> {
+    /// Whether the values a change of `column` meets are the stored ones: no
+    /// earlier step adds, converts or recomputes it, or writes, deletes or
+    /// attaches rows of its table. Only then may the stored table be read in
+    /// their place (ADR-0021); otherwise the change keeps today's probe.
+    fn values_as_stored(&self, column: &ColumnRef) -> bool {
+        !self.columns_added.contains_key(column)
+            && !self.retyped.contains_key(column)
+            && !self.recorded.contains_key(column)
+            && !self.enum_rebuilt.contains(column)
+            && !self.recomputed.contains(column)
+            && !self.moved.contains_key(&column.table)
+            && !self.attached.contains_key(&column.table)
+            && !self.deleted_from.contains(&column.table)
+    }
 }
 
 /// A column this plan adds, as the probes need it.
@@ -2679,7 +2697,9 @@ pub(crate) fn probes(
             }
             Ok(probes) => {
                 for (ordinal, mut probe) in probes.into_iter().enumerate() {
-                    if counter_probe(&p.change, ordinal) {
+                    // A pour asks row security itself, before it copies
+                    // anything (`pour::batches`).
+                    if counter_probe(&p.change, ordinal) || probe.pour.is_some() {
                         out.push(probe);
                         continue;
                     }

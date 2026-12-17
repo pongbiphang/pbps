@@ -830,6 +830,10 @@ pub struct Probe {
     /// renames; a recorded conversion's expression is evaluated over every
     /// row, and an error there is a row it cannot convert (#2331).
     pub refuses_when_it_fails: bool,
+
+    /// Asked by pouring the rows into an empty copy instead of by `sql`
+    /// (ADR-0021). `sql` then only describes it, for messages and tests.
+    pub pour: Option<Box<Pour>>,
 }
 
 impl Probe {
@@ -838,6 +842,7 @@ impl Probe {
             description: description.into(),
             sql: sql.into(),
             refuses_when_it_fails: false,
+            pour: None,
         }
     }
 
@@ -845,6 +850,67 @@ impl Probe {
     pub fn refusing_when_it_fails(mut self) -> Self {
         self.refuses_when_it_fails = true;
         self
+    }
+
+    /// A question the engine answers by converting the rows itself.
+    pub fn poured(description: impl Into<String>, pour: Pour) -> Self {
+        Self {
+            description: description.into(),
+            sql: pour.shown(),
+            refuses_when_it_fails: true,
+            pour: Some(Box::new(pour)),
+        }
+    }
+}
+
+/// Rows poured into an empty copy under a read-only transaction, so that the
+/// engine, not a predicate written here, says which values a change refuses
+/// (ADR-0021).
+///
+/// The runner opens `framing`, reads `batches`, and for each batch runs
+/// `before`, then `rows` with the batch's two bounds as parameters, then each
+/// of `counts`, then `after`, and closes `framing` with its rollback. Every
+/// statement is the engine's own spelling: the runner adds none.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct Pour {
+    /// A transaction that keeps one snapshot across the batches, so that no
+    /// row moves out of one batch and into another unread.
+    pub framing: TransactionFraming,
+    /// One row per batch: its first bound, its end, and a reason that is NULL
+    /// unless the question cannot be asked at all. A reason makes the probe
+    /// unchecked before any copy is made.
+    pub batches: String,
+    /// Opens the batch and builds the copy. Evaluates no expression of the
+    /// plan, and ends by making the transaction read-only.
+    pub before: Vec<String>,
+    /// Pours one batch: two parameters, the bounds a row of `batches` gave.
+    pub rows: String,
+    /// Asked of the poured copy, each returning one integer; summed over the
+    /// batches.
+    pub counts: Vec<Probe>,
+    /// Drops the copy and closes the batch, so the next starts with nothing.
+    pub after: Vec<String>,
+    /// The error codes of `rows` that are a value the change refuses, by
+    /// prefix. Any other failure leaves the question unchecked: a copy the
+    /// role may not make, or a write the read-only transaction stopped, is no
+    /// answer about the data.
+    pub refusing: &'static [&'static str],
+}
+
+impl Pour {
+    /// The statements of one batch, in order, as one text.
+    fn shown(&self) -> String {
+        let mut lines = vec![self.batches.clone()];
+        lines.extend(self.before.iter().cloned());
+        lines.push(self.rows.clone());
+        lines.extend(self.counts.iter().map(|c| c.sql.clone()));
+        lines.extend(self.after.iter().cloned());
+        lines.join("\n")
+    }
+
+    /// Whether `code`, from pouring the rows, is the data's refusal.
+    pub fn refuses(&self, code: &str) -> bool {
+        self.refusing.iter().any(|prefix| code.starts_with(prefix))
     }
 }
 

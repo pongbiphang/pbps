@@ -128,6 +128,40 @@ pub(super) fn preflight<'v, 'p: 'v>(
                 Some(sources) => scalar_read(sources)?,
                 None => (qualified(&stored.table)?, quote(stored.name.raw())?),
             };
+            // The engine judges the conversion where it meets the stored
+            // values: the rows poured into a copy of the new type (ADR-0021).
+            // A rebuilt type's values are the type change's own question.
+            if sources.is_none() && names.values_as_stored(column) && change.value_change().is_none() {
+                let Ok(target) = crate::types::normalize(to) else {
+                    return Ok(skip(change, "the conversion's target type cannot be normalized", unchecked));
+                };
+                let mut out = Vec::new();
+                let mut counts = Vec::new();
+                // What `NOT NULL` meets is the converted value, so with an
+                // expression it is counted over the copy. Without one a NULL
+                // converts to a NULL, and the stored column answers.
+                if !*to_nullable && using.is_some() {
+                    counts.push(pour::nulls(column));
+                } else if *from_nullable && !*to_nullable {
+                    out.push(count_probes::nulls(&COUNTS, column, &table, &quoted));
+                }
+                let (what, value) = match using {
+                    Some(expression) => (
+                        format!(
+                            "the conversion `USING {}` of {column}",
+                            pbps_model::escape::Escaped(expression),
+                            column = column.shown(),
+                        ),
+                        format!("({expression})"),
+                    ),
+                    None => (
+                        format!("the conversion of {} to {}", column.shown(), target.shown()),
+                        quoted,
+                    ),
+                };
+                out.push(Probe::poured(what, pour::conversion(&table, &target, &value, Vec::new(), counts)));
+                return Ok(out);
+            }
             let mut out = Vec::new();
             // A recorded conversion is evaluated over every stored row, and
             // the probe fails when the engine does: a value the expression
