@@ -2459,6 +2459,11 @@ fn with_a_column_to_drop(
 ) -> SqliteProject {
     let p = SqliteProject::new(tag);
     declare_step(&p, start);
+    deployed(p, rows, others)
+}
+
+/// `p`, whose `main.t` is declared, deployed with `others` beside it and `rows`.
+fn deployed(p: SqliteProject, rows: &str, others: &[(&str, &str)]) -> SqliteProject {
     p.write_schema(
         "main.u.yml",
         "table: main.u\ncolumns:\n  k: {type: integer}\n",
@@ -2793,6 +2798,70 @@ fn a_view_that_reads_the_dropped_column_in_quotes_reads_alike_after_one_plan_and
         &["SELECT x FROM vq ORDER BY x"],
     );
     assert_eq!(made[6], ["c", "c"]);
+}
+
+/// A column dropped and added again under a name SQLite reads as the same, one
+/// that differs in case, is the replaced column the plan refuses by name beside a
+/// rebuild; planned, its add would run ahead of the drop and the engine would
+/// fail with a duplicate name (DEC-3544.2).
+#[test]
+fn a_column_dropped_and_added_in_another_case_beside_a_rebuild_is_refused_by_name() {
+    let start: Step = ("integer", B_TEXT, Some(C_TEXT), "", "");
+    let p = with_a_column_to_drop("replaced-case", ROWS, start, &[]);
+    p.write_schema(
+        "main.t.yml",
+        "table: main.t\ncolumns:\n  a: {type: text}\n  b: {type: text}\n  C: {type: text}\n",
+    );
+    dropped(&p, "main.t.c");
+    refused_against_the_database(
+        &p,
+        "the plan would drop the column `c`, add the column `C`, beside what needs",
+    );
+}
+
+/// A check that reads the dropped column by a quoted name holding a double
+/// quote holds it as much as one that spells it bare: the drop waits behind the
+/// rebuild, and one plan leaves what two leave (DEC-3544.2).
+#[test]
+fn a_column_a_check_reads_by_a_quoted_name_is_dropped_behind_the_rebuild() {
+    let name = "b\"c";
+    let columns = |a: &str, tail: &str| {
+        format!("table: main.t\ncolumns:\n  a: {{type: {a}}}\n  b: {{type: text}}\n{tail}")
+    };
+    let held =
+        format!("  '{name}': {{type: text}}\nchecks:\n  ck: {{expression: '\"b\"\"c\" <> b'}}\n");
+    let make = |tag: &str| {
+        let p = SqliteProject::new(tag);
+        p.write_schema("main.t.yml", &columns("integer", &held));
+        deployed(
+            p,
+            "INSERT INTO t(rowid, a, b, \"b\"\"c\") VALUES (7, 1, 'x', 'p'), (40, 2, 'y', 'q')",
+            &[],
+        )
+    };
+    let gone = format!("main.t.{name}");
+    let one = make("quoted-one");
+    one.write_schema("main.t.yml", &columns("text", ""));
+    dropped(&one, &gone);
+    one_plan(&one, "one.plan.json", REBUILD);
+    let two = make("quoted-two");
+    two.write_schema(
+        "main.t.yml",
+        &columns(
+            "integer",
+            &held.replace("checks:\n  ck: {expression: '\"b\"\"c\" <> b'}\n", ""),
+        ),
+    );
+    two.write_schema(
+        "main.t.yml",
+        &columns("text", &format!("  '{name}': {{type: text}}\n")),
+    );
+    one_plan(&two, "first.plan.json", REBUILD);
+    two.write_schema("main.t.yml", &columns("text", ""));
+    dropped(&two, &gone);
+    one_plan(&two, "second.plan.json", "destructive");
+    assert_eq!(after_a_drop(&one, &[]), after_a_drop(&two, &[]));
+    assert_eq!(after_a_drop(&one, &[])[2], ["a", "b"]);
 }
 
 /// A key over the added column is what needs the rebuild, and one plan makes

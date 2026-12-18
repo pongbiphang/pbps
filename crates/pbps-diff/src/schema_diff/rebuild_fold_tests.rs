@@ -70,6 +70,11 @@ impl Dialect for Rebuilds {
         })
     }
 
+    /// As SQLite reads a name: with case ignored.
+    fn fold_ident<'a>(&self, ident: &'a str) -> std::borrow::Cow<'a, str> {
+        std::borrow::Cow::Owned(ident.to_ascii_lowercase())
+    }
+
     fn rebuild_performs(&self, change: &Change) -> bool {
         !matches!(change, Change::Column(ColumnChange::RenameColumn { .. }))
             && matches!(
@@ -98,7 +103,7 @@ impl Dialect for Rebuilds {
 
     pbps_dialect::answers_of!(
         MinimalDialect =>
-        normalize_type, type_change_risk, fold_ident, quote_ident, lexicon, validate_table,
+        normalize_type, type_change_risk, quote_ident, lexicon, validate_table,
         transaction_framing, probe_framing, implied_grants, retype_dependents,
         enum_rebuild_dependents, recollate_dependents, nullability_dependents,
         foreign_key_types_compatible, holds_descriptions, records_conversions,
@@ -732,6 +737,13 @@ fn a_column_dropped_in_place_is_a_part_of_the_rebuild_beside_it() {
     let plain = edited(AB, |_| {});
     let again = side(&[("t", &[("a", "bigint", "a"), ("b", "int", "again")])]);
     assert!(refused(&plain, &again, "t").contains("drop the column `b`, add the column `b`"),);
+    // The same name in another case is the same name to the engine.
+    let upper = side(&[("t", &[("a", "bigint", "a"), ("B", "int", "again")])]);
+    assert!(refused(&plain, &upper, "t").contains("drop the column `b`, add the column `B`"),);
+    // Negative: a name that differs in more than case is a column of its own.
+    let other = side(&[("t", &[("a", "bigint", "a"), ("bb", "int", "again")])]);
+    let planned = steps(&plan(&plain, &other, &facts(&[("t", 1)])));
+    assert_eq!(planned[0], "rebuild table t", "{planned:?}");
 }
 
 /// A column added in place may stand beside an edit of stored type words, which

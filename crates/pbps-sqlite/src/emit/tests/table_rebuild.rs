@@ -507,6 +507,42 @@ fn a_column_a_key_holds_is_copied_by_the_rebuild_and_dropped_behind_it() {
     .to_string();
     assert!(replaced.contains("dropped and added"), "{replaced}");
 
+    // The same name in another case is one name, and a check that reads a column
+    // by a quoted name holding a double quote holds it as the bare spelling does.
+    let mut recased = checked.clone();
+    recased.columns.shift_remove("c");
+    recased.columns.insert("C".into(), col("text"));
+    let upper = emitted(&[
+        rebuild(&checked, &recased),
+        drop_column("c"),
+        add_column("C", col("text")),
+    ])
+    .expect_err("replaced")
+    .to_string();
+    assert!(upper.contains("dropped and added"), "{upper}");
+    let mut quoted = table(&[("a", col("text")), ("b\"c", col("text"))]);
+    quoted.checks.insert(
+        "ck".into(),
+        CheckConstraint {
+            expression: "\"b\"\"c\" <> ''".into(),
+        },
+    );
+    let out = emitted(&[
+        rebuild(&quoted, &table(&[("a", col("text"))])),
+        PlannedChange::new(Change::Constraint(ConstraintChange::DropCheck {
+            table: tn("t"),
+            name: "ck".into(),
+        })),
+        drop_column("b\"c"),
+    ])
+    .expect("emits");
+    assert!(
+        out[0].sql.starts_with("CREATE TABLE"),
+        "{:?}",
+        sql_text(&out)
+    );
+    assert!(out.last().expect("last").sql.contains("DROP COLUMN"));
+
     // Negative: a column nothing holds is not left for later.
     let plain = table(&[("a", col("text")), ("c", col("text"))]);
     let out = emitted(&[

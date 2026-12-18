@@ -77,7 +77,7 @@ pub(super) fn add_heads(
     // would be with none, and no text is read until nothing has.
     let mut moving: BTreeSet<TableName> = BTreeSet::new();
     let mut editable = !stored.is_empty();
-    let replaced = replaced(changes.iter());
+    let replaced = replaced(dialect, changes.iter());
     for change in read(changes.iter()) {
         if let Some(table) = moved(change, dialect, &replaced) {
             moving.insert(table.clone());
@@ -305,19 +305,21 @@ pub fn unplanned_rebuilds(
 
 /// The columns a plan drops and adds again under one name, of the tables they
 /// are in: a column that is a new one by identity and the old one by name, which
-/// no plan of this module writes (DEC-3544.2).
+/// no plan of this module writes (DEC-3544.2). A name is the dialect's, so one
+/// that differs in case is the same where the engine reads it so.
 fn replaced<'a>(
+    dialect: &(impl Dialect + ?Sized),
     changes: impl Iterator<Item = &'a Change>,
-) -> BTreeSet<(&'a TableName, &'a ColumnName)> {
+) -> BTreeSet<(&'a TableName, std::borrow::Cow<'a, str>)> {
     let (mut added, mut dropped) = (BTreeSet::new(), BTreeSet::new());
     for change in changes {
         if let Change::Column(ColumnChange::AddColumn { table, name, .. }) = change {
-            added.insert((table, name));
+            added.insert((table, dialect.fold_ident(name.raw())));
         } else if let Change::Column(ColumnChange::DropColumn { column, .. }) = change {
-            dropped.insert((&column.table, &column.name));
+            dropped.insert((&column.table, dialect.fold_ident(column.name.raw())));
         }
     }
-    added.intersection(&dropped).copied().collect()
+    added.intersection(&dropped).cloned().collect()
 }
 
 /// The table whose standing columns, column names or own name `change` moves,
@@ -329,19 +331,20 @@ fn replaced<'a>(
 fn moved<'a>(
     change: &'a Change,
     dialect: &(impl Dialect + ?Sized),
-    replaced: &BTreeSet<(&TableName, &ColumnName)>,
+    replaced: &BTreeSet<(&TableName, std::borrow::Cow<'_, str>)>,
 ) -> Option<&'a TableName> {
+    let again = |table: &TableName, name: &ColumnName| {
+        replaced.contains(&(table, dialect.fold_ident(name.raw())))
+    };
     if let Change::Column(ColumnChange::AddColumn { table, name, .. }) = change {
-        return (dialect.needs_table_rebuild(change) || replaced.contains(&(table, name)))
-            .then_some(table);
+        return (dialect.needs_table_rebuild(change) || again(table, name)).then_some(table);
     }
     if let Change::Column(ColumnChange::RenameColumn { table, .. }) = change {
         return Some(table);
     }
     if let Change::Column(ColumnChange::DropColumn { column, .. }) = change {
-        return (dialect.needs_table_rebuild(change)
-            || replaced.contains(&(&column.table, &column.name)))
-        .then_some(&column.table);
+        return (dialect.needs_table_rebuild(change) || again(&column.table, &column.name))
+            .then_some(&column.table);
     }
     if let Change::Table(TableChange::RenameTable { to, .. }) = change {
         return Some(to);
@@ -369,7 +372,7 @@ pub(super) fn refuse_beside_columns(
     // Of each table something asks a rebuild of: what moves, and the rest. Only
     // a table that stands has anything that moves.
     let mut tables: BTreeMap<&TableName, (Vec<&Change>, Vec<&Change>)> = BTreeMap::new();
-    let replaced = replaced(changes());
+    let replaced = replaced(dialect, changes());
     for change in read(changes()) {
         let moving = moved(change, dialect, &replaced);
         if let Some(table) = moving.or_else(|| change.table())

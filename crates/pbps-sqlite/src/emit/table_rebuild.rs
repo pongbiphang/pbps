@@ -445,7 +445,11 @@ pub(crate) fn emit(changes: &[PlannedChange], head: usize) -> Sql {
     }
     // One name dropped and added is a replaced column, which the differ refuses
     // beside a rebuild; a plan written by hand would list it twice in the copy.
-    if let Some(column) = early.iter().chain(&late).find(|c| added.contains(**c)) {
+    if let Some(column) = early
+        .iter()
+        .chain(&late)
+        .find(|c| listed(added.iter().copied(), c))
+    {
         return Err(invalid(format!(
             "the rebuild of `{shown}`: the column `{}` is dropped and added in one plan (#3544)",
             column.shown()
@@ -458,7 +462,7 @@ pub(crate) fn emit(changes: &[PlannedChange], head: usize) -> Sql {
         && before
             .columns
             .keys()
-            .all(|column| early.contains(&column) || late.contains(&column))
+            .all(|column| listed(early.iter().chain(&late).copied(), column))
     {
         return Err(invalid(format!(
             "the rebuild of `{shown}`: it drops every column the table has and adds none that              `ADD COLUMN` takes, and SQLite refuses to drop the last column (#3544)"
@@ -478,7 +482,7 @@ pub(crate) fn emit(changes: &[PlannedChange], head: usize) -> Sql {
         .keys()
         .filter(|column| {
             (after.columns.contains_key(*column) && !added.contains(column))
-                || late.contains(column)
+                || listed(late.iter().copied(), column)
         })
         .collect();
     let mut written = (**after).clone();
@@ -645,14 +649,13 @@ pub(crate) fn emit(changes: &[PlannedChange], head: usize) -> Sql {
 /// Whether `table` holds `column` in a key, a foreign key, a check or an index:
 /// what the rebuild takes away with the column, and what the engine's own
 /// `DROP COLUMN` refuses while it stands. A check or a predicate is read as
-/// text, so a name it merely contains is held too, which only moves the drop
-/// behind the rebuild, where it is as right.
+/// text, by the scanner the order uses, which may hold more than reads (it only
+/// moves the drop behind the rebuild, where it is as right) and holds a name in
+/// any of the engine's spellings of it.
 fn held(table: &Table, column: &ColumnName) -> bool {
     let names = |list: &[ColumnName]| list.iter().any(|c| ident::same(c.raw(), column.raw()));
-    let spelled = |text: &str| {
-        text.to_ascii_lowercase()
-            .contains(&column.raw().to_ascii_lowercase())
-    };
+    // The one reading of "this text reads that column", the order's own.
+    let spelled = |text: &str| crate::ordering::may_read_column(text, column.raw());
     table
         .primary_key
         .as_ref()
@@ -668,6 +671,12 @@ fn held(table: &Table, column: &ColumnName) -> bool {
                     IndexKey::Expression(text) => spelled(text),
                 })
         })
+}
+
+/// Whether `column` is one of `list`, as SQLite compares names: with ASCII case
+/// ignored.
+fn listed<'a>(mut list: impl Iterator<Item = &'a ColumnName>, column: &ColumnName) -> bool {
+    list.any(|found| ident::same(found.raw(), column.raw()))
 }
 
 /// What the plan does to the order of the tables and to the keys between them,
