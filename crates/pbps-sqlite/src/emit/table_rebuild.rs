@@ -767,10 +767,12 @@ pub(crate) enum Step<'a> {
 /// and a column that is added again under its name is gone before it is added,
 /// except where every standing column is an early drop: one KEEPER then stays
 /// until another stands. It is a column the plan does not add again if there is
-/// one, else the last. The adds go next, all but the keeper's own name; then the
-/// keeper's drop; then the keeper's name. No order exists only where the plan
-/// adds no column but the keeper's own name, or none (proven against the engine
-/// by exhaustion, in the tests).
+/// one, else the last. It leaves right after the first add that is not under its
+/// own name, and the rest of the adds follow in the order given, its own name
+/// among them. No order exists only where the plan adds no column but the
+/// keeper's own name, or none. The peak is the running maximum of the sequence,
+/// and is the least that any valid order reaches (proven against the engine by
+/// exhaustion, in the tests).
 pub(crate) fn order_of_drops_and_adds<'a>(
     standing: &[&'a ColumnName],
     early: &[&'a ColumnName],
@@ -800,23 +802,23 @@ pub(crate) fn order_of_drops_and_adds<'a>(
         .filter(|column| !is_keeper(column))
         .map(Step::Drop)
         .collect();
-    steps.extend(
-        adds.iter()
-            .copied()
-            .filter(|column| !is_keeper(column))
-            .map(Step::Add),
-    );
-    if let Some(keeper) = keeper {
-        if steps.iter().all(|step| matches!(step, Step::Drop(_))) {
-            return None;
+    match keeper {
+        None => steps.extend(adds.iter().copied().map(Step::Add)),
+        Some(keeper) => {
+            // The keeper leaves as soon as another column stands: after the
+            // first add that is not under its own name, so that the table is
+            // never wider than that one add makes it. The rest follow in the
+            // order given, its own name among them.
+            let first = adds.iter().position(|column| !is_keeper(column))?;
+            steps.push(Step::Add(adds[first]));
+            steps.push(Step::Drop(keeper));
+            steps.extend(
+                adds.iter()
+                    .enumerate()
+                    .filter(|(at, _)| *at != first)
+                    .map(|(_, column)| Step::Add(column)),
+            );
         }
-        steps.push(Step::Drop(keeper));
-        steps.extend(
-            adds.iter()
-                .copied()
-                .filter(|column| is_keeper(column))
-                .map(Step::Add),
-        );
     }
     let (mut width, mut most) = (standing.len(), standing.len());
     for step in &steps {

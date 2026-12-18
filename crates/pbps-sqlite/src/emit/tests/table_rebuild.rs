@@ -1654,7 +1654,11 @@ fn a_table_whose_every_column_is_replaced_never_holds_all_of_both_at_once() {
         Some(&"drop a"),
         "the drops but the last come first"
     );
-    assert_eq!(order.last(), Some(&"drop b"), "the last waits for the adds");
+    assert_eq!(
+        order[..3],
+        ["drop a", "add", "drop b"],
+        "the last leaves after the first add"
+    );
     assert_eq!(order.iter().filter(|o| **o == "add").count(), 1999);
     let mut fresh = crate::tests::Fresh::memory();
     let c = fresh.connection();
@@ -2812,7 +2816,7 @@ fn a_replaced_column_is_dropped_then_added_ahead_of_the_rebuild_and_copied_once(
     );
 }
 
-/// Where every column goes, the one that waits for the adds is the last that the
+/// Where every column goes, the one that stays until another stands is the last that the
 /// plan does not add again under its name; the replaced ones go first and are
 /// added at once (DEC-3544.3).
 #[test]
@@ -2837,8 +2841,8 @@ fn the_column_that_waits_for_the_adds_is_one_that_is_not_replaced() {
         [
             "ALTER TABLE main.\"t\" DROP COLUMN \"b\";",
             "ALTER TABLE main.\"t\" ADD COLUMN \"b\" integer;",
-            "ALTER TABLE main.\"t\" ADD COLUMN \"d\" text;",
-            "ALTER TABLE main.\"t\" DROP COLUMN \"a\";"
+            "ALTER TABLE main.\"t\" DROP COLUMN \"a\";",
+            "ALTER TABLE main.\"t\" ADD COLUMN \"d\" text;"
         ]
     );
     // The same name in another case is the same column.
@@ -2857,7 +2861,40 @@ fn the_column_that_waits_for_the_adds_is_one_that_is_not_replaced() {
         .filter(|sql| sql.contains("ADD COLUMN") || sql.contains("DROP COLUMN"))
         .collect();
     assert!(engine[0].contains("DROP COLUMN \"b\""), "{engine:?}");
-    assert!(engine[3].contains("DROP COLUMN \"a\""), "{engine:?}");
+    assert!(engine[2].contains("DROP COLUMN \"a\""), "{engine:?}");
+}
+
+/// What SQLite lets an order of drops and adds do, in three rules: it will not
+/// drop a table's last column, will not add a name that stands, and the table
+/// is as wide as the order makes it. Returns the widest the table gets, or none
+/// where the order breaks a rule. The test checks it against the engine.
+fn simulated_peak(standing: &[&ColumnName], order: &[table_rebuild::Step]) -> Option<usize> {
+    let mut names: Vec<String> = standing
+        .iter()
+        .map(|c| c.raw().to_ascii_lowercase())
+        .collect();
+    let mut most = names.len();
+    for step in order {
+        match step {
+            table_rebuild::Step::Drop(c) => {
+                let at = names
+                    .iter()
+                    .position(|n| *n == c.raw().to_ascii_lowercase())?;
+                if names.len() == 1 {
+                    return None;
+                }
+                names.remove(at);
+            }
+            table_rebuild::Step::Add(c) => {
+                if names.contains(&c.raw().to_ascii_lowercase()) {
+                    return None;
+                }
+                names.push(c.raw().to_ascii_lowercase());
+            }
+        }
+        most = most.max(names.len());
+    }
+    Some(most)
 }
 
 /// Every permutation of `items`.
@@ -2895,7 +2932,7 @@ fn the_order_of_drops_and_adds_runs_where_it_is_given_and_no_order_runs_where_it
         // Held by a unique the rebuild takes away: stands while the adds run.
         Late,
     }
-    let (mut ran, mut refused, mut permutations_tried) = (0, 0, 0);
+    let (mut ran, mut refused, mut permutations_tried, mut checked) = (0, 0, 0, 0);
     for width in 1..=3usize {
         let mut states = vec![Vec::new()];
         for _ in 0..width {
@@ -2956,8 +2993,38 @@ fn the_order_of_drops_and_adds_runs_where_it_is_given_and_no_order_runs_where_it
                     }
                 };
                 let tag = format!("{state:?} + {fresh_adds} fresh");
+                let statements: Vec<table_rebuild::Step> = early
+                    .iter()
+                    .copied()
+                    .map(table_rebuild::Step::Drop)
+                    .chain(adds.iter().copied().map(table_rebuild::Step::Add))
+                    .collect();
+                let orders = permutations(&statements);
+                // The simulator is the engine's rules for the one and two column
+                // tables: what it calls valid runs, and what it does not fails.
+                if width <= 2 {
+                    for order in &orders {
+                        let mut fresh_db = crate::tests::Fresh::memory();
+                        let c = fresh_db.connection();
+                        table(c);
+                        let runs = order.iter().all(|step| c.execute_batch(&sql(step)).is_ok());
+                        assert_eq!(
+                            runs,
+                            simulated_peak(&standing, order).is_some(),
+                            "{tag}: {order:?}"
+                        );
+                        checked += 1;
+                    }
+                }
+                // The least width any valid order reaches.
+                let narrowest = orders
+                    .iter()
+                    .filter_map(|order| simulated_peak(&standing, order))
+                    .min();
                 match table_rebuild::order_of_drops_and_adds(&standing, &early, &adds) {
                     Some((steps, most)) => {
+                        assert_eq!(Some(most), narrowest, "{tag}: not the narrowest peak");
+                        assert_eq!(simulated_peak(&standing, &steps), Some(most), "{tag}");
                         let mut fresh_db = crate::tests::Fresh::memory();
                         let c = fresh_db.connection();
                         table(c);
@@ -2987,13 +3054,8 @@ fn the_order_of_drops_and_adds_runs_where_it_is_given_and_no_order_runs_where_it
                         ran += 1;
                     }
                     None => {
-                        let statements: Vec<table_rebuild::Step> = early
-                            .iter()
-                            .copied()
-                            .map(table_rebuild::Step::Drop)
-                            .chain(adds.iter().copied().map(table_rebuild::Step::Add))
-                            .collect();
-                        for order in permutations(&statements) {
+                        assert_eq!(narrowest, None, "{tag}: an order exists");
+                        for order in orders {
                             let mut fresh_db = crate::tests::Fresh::memory();
                             let c = fresh_db.connection();
                             table(c);
@@ -3007,7 +3069,9 @@ fn the_order_of_drops_and_adds_runs_where_it_is_given_and_no_order_runs_where_it
             }
         }
     }
-    eprintln!("cases: {ran} ran, {refused} refused, {permutations_tried} permutations tried");
+    eprintln!(
+        "cases: {ran} ran, {refused} refused, {permutations_tried} permutations tried, {checked} checked against the simulator"
+    );
     assert!(ran > 0 && refused > 0);
 }
 
@@ -3118,4 +3182,51 @@ fn a_replaced_column_waits_for_the_rebuild_where_a_fact_holds_it_and_not_where_a
             "{label}: {said}"
         );
     }
+}
+
+/// The keeper leaves after the first add, so the table is never wider than the
+/// plan makes it: `t(a, b)` with `a` replaced, `b` dropped and fresh columns
+/// added peaks at the width it ends with, and not one column more (DEC-3544.3).
+/// The function's peak is the limit's to judge, and the emitter's own counts
+/// refuse the copy (which lists the rowid too) one column sooner.
+#[test]
+fn the_keeper_leaves_after_the_first_add_so_the_peak_is_the_width_the_plan_ends_with() {
+    let (a, b): (ColumnName, ColumnName) = ("a".into(), "b".into());
+    let fresh = |n: usize| -> Vec<ColumnName> { (0..n).map(|i| format!("f{i}").into()).collect() };
+    let peak = |n: usize| {
+        let fresh = fresh(n);
+        let standing = [&a, &b];
+        let adds: Vec<&ColumnName> = std::iter::once(&a).chain(fresh.iter()).collect();
+        table_rebuild::order_of_drops_and_adds(&standing, &[&a, &b], &adds).map(|(_, most)| most)
+    };
+    // 1,999 fresh columns and `a` end at 2,000; 2,000 end at 2,001.
+    assert_eq!(peak(1999), Some(2000));
+    assert_eq!(peak(2000), Some(2001));
+    assert_eq!(peak(1), Some(2));
+
+    // The emitter, at the copy's limit (the rowid is listed too): 1,998 fresh
+    // columns and `a` are 1,999 columns, and the plan is emitted; one more is
+    // refused by name with the count.
+    let before = table(&[("a", col("text")), ("b", col("text"))]);
+    let plan = |n: usize| {
+        let mut columns = vec![("a".to_owned(), col("integer"))];
+        columns.extend((0..n).map(|i| (format!("f{i}"), col("text"))));
+        let after = table(
+            &columns
+                .iter()
+                .map(|(name, c)| (name.as_str(), c.clone()))
+                .collect::<Vec<_>>(),
+        );
+        let mut changes = vec![
+            rebuild(&before, &after),
+            drop_column("a"),
+            drop_column("b"),
+            add_column("a", col("integer")),
+        ];
+        changes.extend((0..n).map(|i| add_column(&format!("f{i}"), col("text"))));
+        emitted(&changes)
+    };
+    plan(1998).expect("emits at the limit");
+    let said = plan(1999).expect_err("one more").to_string();
+    assert!(said.contains("SQLite allows 2000"), "{said}");
 }

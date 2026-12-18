@@ -3834,8 +3834,9 @@ refuses to drop) are refused as before, by name.
 - **The column limit** (2,000 by default; the bundled library has it). The
   drops that go early are written before the adds, but one of them where they
   would take every column (the engine refuses to drop the last while none
-  stands): a keeper, which waits for the adds (DEC-3544.3), so the table holds at
-  most one old column beside the new ones. A column that what the rebuild takes away holds
+  stands): a keeper, which leaves right after the first add (DEC-3544.3), so the
+  table holds at most one old column beside one new one, and is never wider than
+  the plan makes it. A column that what the rebuild takes away holds
   stays in the written table until the rebuild is done, and the copy lists the
   rowid too, so one plan can need more room than the two plans it replaces. The
   emitter counts the table while the adds run, the table it writes and the
@@ -3920,16 +3921,22 @@ nothing, and then the trait drops the defaults.
   that stands, and it holds a table to a column limit. So every early drop goes
   first, and a replaced column is gone before it is added; but where every
   standing column is an early drop, one KEEPER stays until another stands: a
-  column the plan does not add again if there is one, else the last. The adds
-  follow, all but the keeper's own name; then the keeper's drop; then the keeper's
-  name. The peak for the column limit is the running maximum of that sequence. No
+  column the plan does not add again if there is one, else the last. It leaves
+  right after the first add that is not under its own name; the other adds follow
+  in the order given, its own name among them. The peak for the column limit is
+  the running maximum of that sequence, and the test proves it the least any valid
+  order reaches. No
   order exists only where the plan adds no column in place but the keeper's own
   name (or none): then the plan is refused with the fact, naming no other plans.
   The unit test takes every table of one to three columns, every assignment of
   each column to kept, dropped, replaced or held (stands while the adds run), and
   zero to two fresh adds: where an order is given it runs on a table with rows
   and leaves the declared columns, where none is given no permutation of the same
-  statements runs (the case count is printed).
+  statements runs (the case count is printed). The same test lists every
+  permutation of the statements, keeps those valid by the three rules (a small
+  simulator, itself checked against the engine for the tables of one and two
+  columns: what it calls valid runs, the rest fails) and asserts that the
+  function's peak is the least of theirs.
 - **Two shapes are refused by name before the order is asked** (the emitter, at
   the plan): (1) the old column is held by a FACT the rebuild takes away (a name
   in the primary key, a unique constraint, a foreign key, an index's columns or
