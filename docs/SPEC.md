@@ -3667,16 +3667,22 @@ The plan is refused by name, and no plan file is written:
   holds, or anything else in its stored text that a rebuild would not write
   back;
 - for a table with more rows than the cap on the step, 1,000,000;
-- where the plan also drops or renames a column of the table, renames the
-  table, or adds a column `ADD COLUMN` does not take: a rebuild is planned only
-  where the table keeps its name and every column under its name (DEC-2950.42).
-  A column `ADD COLUMN` takes is added by the same plan, as a part of the
-  rebuild (DEC-3544.1). Offline too. The refusal asks for the column or name
-  change and the other changes in separate plans, and promises nothing about
-  them: each is checked when it is made, and may itself be refused (#3544).
-  Where the add or drop can itself be made only by a rebuild, as a column
-  `ADD COLUMN` does not take as declared or one named `rowid`, `_rowid_` or
-  `oid`, it says that rebuild is not built yet.
+- where the plan also renames a column of the table, renames the table, drops
+  and adds a column of one name, or adds or drops a column SQLite has no
+  statement for: a rebuild is planned only where the table keeps its name and
+  every column under its name (DEC-2950.42). A column `ADD COLUMN` takes is added
+  by the same plan, and a column `DROP COLUMN` takes is dropped by it, each as a
+  part of the rebuild (DEC-3544.1, DEC-3544.2). Offline too. The refusal asks
+  for the column or name change and the other changes in separate plans, and
+  promises nothing about them: each is checked when it is made, and may itself
+  be refused (#3544). Where the add or drop can itself be made only by a
+  rebuild, as a column `ADD COLUMN` does not take as declared or one named
+  `rowid`, `_rowid_` or `oid`, it says that rebuild is not built yet.
+
+A drop leaves what two plans leave, the drop first and the rebuild after, with
+the engine's own refusals: the rebuild begins with `ALTER TABLE .. DROP COLUMN`,
+or, where a key, a unique constraint, a check or an index the rebuild takes away
+holds the column, ends with it, on the rebuilt table (DEC-3544.2).
 
 A trigger on a table the plan only changes in place refuses nothing.
 

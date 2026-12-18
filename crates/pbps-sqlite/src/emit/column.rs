@@ -163,11 +163,18 @@ fn rename(
 /// rule and the effect that verifies it (#2963, DEC-2963.1).
 fn drop(dialect: &Sqlite, gate: Gate, column: &pbps_model::ColumnRef) -> Sql {
     allowed(dialect, gate, Form::DropColumn, "dropping a column")?;
+    drop_column(&column.table, &column.name)
+}
+
+/// `DROP COLUMN` with no gate, for a rebuild that begins or ends with it: the
+/// gate is [`GATE`]'s, which lets every form through (DEC-2950.4), as for
+/// [`add`].
+pub(super) fn drop_column(table: &TableName, name: &ColumnName) -> Sql {
     let sql = [
         "ALTER TABLE ",
-        &qualified(&column.table)?,
+        &qualified(table)?,
         " DROP COLUMN ",
-        &local(column.name.raw())?,
+        &local(name.raw())?,
     ]
     .concat();
     Ok(vec![statement(sql)])

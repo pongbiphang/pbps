@@ -77,8 +77,9 @@ pub(super) fn add_heads(
     // would be with none, and no text is read until nothing has.
     let mut moving: BTreeSet<TableName> = BTreeSet::new();
     let mut editable = !stored.is_empty();
+    let replaced = replaced(changes.iter());
     for change in read(changes.iter()) {
-        if let Some(table) = moved(change, dialect) {
+        if let Some(table) = moved(change, dialect, &replaced) {
             moving.insert(table.clone());
         }
         editable = editable && stands_beside_an_edit(change, dialect, &stored);
@@ -302,18 +303,45 @@ pub fn unplanned_rebuilds(
         .collect()
 }
 
+/// The columns a plan drops and adds again under one name, of the tables they
+/// are in: a column that is a new one by identity and the old one by name, which
+/// no plan of this module writes (DEC-3544.2).
+fn replaced<'a>(
+    changes: impl Iterator<Item = &'a Change>,
+) -> BTreeSet<(&'a TableName, &'a ColumnName)> {
+    let (mut added, mut dropped) = (BTreeSet::new(), BTreeSet::new());
+    for change in changes {
+        if let Change::Column(ColumnChange::AddColumn { table, name, .. }) = change {
+            added.insert((table, name));
+        } else if let Change::Column(ColumnChange::DropColumn { column, .. }) = change {
+            dropped.insert((&column.table, &column.name));
+        }
+    }
+    added.intersection(&dropped).copied().collect()
+}
+
 /// The table whose standing columns, column names or own name `change` moves,
 /// under the name the plan declares. A column `ADD COLUMN` takes is appended
-/// and moves none; one that only a rebuild could add counts (DEC-3544.1).
-fn moved<'a>(change: &'a Change, dialect: &(impl Dialect + ?Sized)) -> Option<&'a TableName> {
-    if let Change::Column(ColumnChange::AddColumn { table, .. }) = change {
-        return dialect.needs_table_rebuild(change).then_some(table);
+/// and moves none; one that only a rebuild could add counts (DEC-3544.1). A
+/// column `DROP COLUMN` takes leaves the others where they are and moves none
+/// either, unless the plan adds one of that name again, or it is named like the
+/// rowid (DEC-3544.2).
+fn moved<'a>(
+    change: &'a Change,
+    dialect: &(impl Dialect + ?Sized),
+    replaced: &BTreeSet<(&TableName, &ColumnName)>,
+) -> Option<&'a TableName> {
+    if let Change::Column(ColumnChange::AddColumn { table, name, .. }) = change {
+        return (dialect.needs_table_rebuild(change) || replaced.contains(&(table, name)))
+            .then_some(table);
     }
     if let Change::Column(ColumnChange::RenameColumn { table, .. }) = change {
         return Some(table);
     }
     if let Change::Column(ColumnChange::DropColumn { column, .. }) = change {
-        return Some(&column.table);
+        return (dialect.needs_table_rebuild(change)
+            || replaced.contains(&(&column.table, &column.name)))
+        .then_some(&column.table);
     }
     if let Change::Table(TableChange::RenameTable { to, .. }) = change {
         return Some(to);
@@ -341,8 +369,9 @@ pub(super) fn refuse_beside_columns(
     // Of each table something asks a rebuild of: what moves, and the rest. Only
     // a table that stands has anything that moves.
     let mut tables: BTreeMap<&TableName, (Vec<&Change>, Vec<&Change>)> = BTreeMap::new();
+    let replaced = replaced(changes());
     for change in read(changes()) {
-        let moving = moved(change, dialect);
+        let moving = moved(change, dialect, &replaced);
         if let Some(table) = moving.or_else(|| change.table())
             && asked.contains_key(table)
         {

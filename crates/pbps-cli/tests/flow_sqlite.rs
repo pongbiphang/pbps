@@ -2315,14 +2315,7 @@ fn a_column_or_name_change_beside_a_rebuild_is_refused_and_two_plans_make_it() {
     one_plan(&p, "retype.plan.json", "narrowing,table-rebuild");
     assert_eq!(names(&p.db, "SELECT z || typeof(a) FROM t"), ["xtext"]);
 
-    // A dropped column, and a renamed table.
-    let p = a_and_b("two-drop", "");
-    declare(&p, &[("t", "  a: {type: text}\n", "")], &[]);
-    dropped(&p, "main.t.b");
-    refused_beside(
-        &p,
-        "the plan would drop the column `b`, beside what needs the table rebuilt",
-    );
+    // A renamed table. A dropped column stands beside the rebuild (DEC-3544.2).
     let p = a_and_b("two-table", "");
     p.remove_schema("main.t.yml");
     p.write_schema("main.u.yml", &renaming_table("u", retyped, ""));
@@ -2434,6 +2427,374 @@ fn one_plan_adds_columns_beside_a_rebuild_as_the_two_plans_do() {
     assert_eq!(made[4], ["y"]);
 }
 
+/// One declaration of `main.t`: the type of `a`, the spec of `b`, the spec of
+/// `c` where it stands, the rest of the file, and what the plan that makes it
+/// may be allowed.
+type Step<'a> = (&'a str, &'a str, Option<&'a str>, &'a str, &'a str);
+
+const B_TEXT: &str = "{type: text}";
+const C_TEXT: &str = "{type: text}";
+const ROWS: &str = "INSERT INTO t(rowid, a, b, c) VALUES (7, 1, 'x', 'p'), (40, 2, 'y', 'q')";
+
+fn declare_step(p: &SqliteProject, (a, b, c, rest, _): Step) {
+    // A `c` spec that begins with `^` stands first among the columns.
+    let (first, last) = match c {
+        Some(c) if c.starts_with('^') => (format!("  c: {}\n", &c[1..]), String::new()),
+        Some(c) => (String::new(), format!("  c: {c}\n")),
+        None => (String::new(), String::new()),
+    };
+    p.write_schema(
+        "main.t.yml",
+        &format!("table: main.t\ncolumns:\n{first}  a: {{type: {a}}}\n  b: {b}\n{last}{rest}"),
+    );
+}
+
+/// The file a drop beside a rebuild starts from: `main.t(a, b, c)` as `start`
+/// declares it, `others` beside it, and `rows` in it, deployed.
+fn with_a_column_to_drop(
+    tag: &str,
+    rows: &str,
+    start: Step,
+    others: &[(&str, &str)],
+) -> SqliteProject {
+    let p = SqliteProject::new(tag);
+    declare_step(&p, start);
+    p.write_schema(
+        "main.u.yml",
+        "table: main.u\ncolumns:\n  k: {type: integer}\n",
+    );
+    for (file, yaml) in others {
+        p.write_schema(file, yaml);
+    }
+    assert_eq!(code(&p.pbps(&["plan"])), 0);
+    let boot = p.pbps(&["bootstrap", "--db", p.db_str(), "--create"]);
+    assert_eq!(code(&boot), 0, "{}", stderr(&boot));
+    exec_sqlite(&p.db, rows);
+    committed(&p);
+    p
+}
+
+/// Each step as a plan of its own, applied, verified and committed. The column
+/// leaves the declarations with a recorded reason.
+fn made_by(p: &SqliteProject, steps: &[Step]) {
+    let mut standing = true;
+    for (at, step) in steps.iter().enumerate() {
+        declare_step(p, *step);
+        if standing && step.2.is_none() {
+            dropped(p, "main.t.c");
+        }
+        standing = step.2.is_some();
+        one_plan(p, &format!("step{at}.plan.json"), step.4);
+    }
+}
+
+/// What a database holds and answers after a drop: every stored text, the rows
+/// with their rowids, the columns, and what the engine's own checks find.
+fn after_a_drop(p: &SqliteProject, more: &[&str]) -> Vec<Vec<String>> {
+    exec_sqlite(&p.db, "INSERT INTO u VALUES (2)");
+    [
+        "SELECT sql FROM sqlite_schema WHERE sql IS NOT NULL \
+         AND substr(name, 1, 7) <> '__pbps_' ORDER BY name",
+        "SELECT rowid || ':' || quote(a) || quote(b) FROM t ORDER BY rowid",
+        "SELECT name FROM pragma_table_xinfo('t')",
+        "SELECT count(*) || '' FROM pragma_foreign_key_check",
+        "SELECT integrity_check FROM pragma_integrity_check",
+        "SELECT name || '=' || seq FROM sqlite_sequence WHERE substr(name, 1, 7) <> '__pbps_'",
+    ]
+    .iter()
+    .chain(more)
+    .map(|sql| {
+        if sql.contains("sqlite_sequence")
+            && names(
+                &p.db,
+                "SELECT name FROM sqlite_schema WHERE name = 'sqlite_sequence'",
+            )
+            .is_empty()
+        {
+            return Vec::new();
+        }
+        names(&p.db, sql)
+    })
+    .collect()
+}
+
+/// The one plan and the two plans, each on a file of its own: what they leave
+/// is the same, and is returned.
+fn one_against_two(
+    tag: &str,
+    rows: &str,
+    start: Step,
+    others: &[(&str, &str)],
+    one: &[Step],
+    two: &[Step],
+    more: &[&str],
+) -> Vec<Vec<String>> {
+    let first = with_a_column_to_drop(&format!("{tag}-one"), rows, start, others);
+    made_by(&first, one);
+    let second = with_a_column_to_drop(&format!("{tag}-two"), rows, start, others);
+    made_by(&second, two);
+    let made = after_a_drop(&first, more);
+    assert_eq!(made, after_a_drop(&second, more), "{tag}");
+    made
+}
+
+/// A view and an index over the dropped column are taken down ahead of the
+/// block that drops it and rebuilds the table, in an order the plan's own check
+/// finds right, and the plan applies (DEC-3544.2).
+#[test]
+fn a_column_dropped_beside_a_rebuild_has_its_readers_taken_down_around_the_block() {
+    let view = (
+        "main.vc.yml",
+        "view: main.vc\ndefinition: |-\n  SELECT a, c FROM main.t\n",
+    );
+    let index = "indexes:\n  ic: {columns: [c]}\n";
+    let start = ("integer", B_TEXT, Some(C_TEXT), index, "");
+    let p = with_a_column_to_drop("drop-order", ROWS, start, &[view]);
+    p.remove_schema("main.vc.yml");
+    let end = (
+        "text",
+        B_TEXT,
+        None,
+        "",
+        "destructive,narrowing,table-rebuild",
+    );
+    declare_step(&p, end);
+    dropped(&p, "main.t.c");
+    let (plan, said) = planned(&p, "order.plan.json", &[]);
+    assert_eq!(
+        plan_steps(&plan),
+        [
+            "drop_module main.vc",
+            "rebuild_table main.t",
+            "drop_index main.t",
+            "drop_column ?",
+            "alter_column_type ?"
+        ],
+        "{said}"
+    );
+    applies_and_settles(&p, &plan, end.4);
+}
+
+const REBUILD: &str = "destructive,narrowing,constraint,table-rebuild";
+const B_DEFAULT: &str = "{type: text, default: \"'z'\"}";
+const UNIQUE_B: &str = "unique:\n  uq: [b]\n";
+const UNIQUE_C: &str = "unique:\n  uq: [c]\n";
+const KEY_C: &str = "primary_key: [c]\n";
+const KEY_B: &str = "primary_key: [b]\n";
+const INDEX_C: &str = "indexes:\n  ic: {columns: [c]}\n";
+const FK_A: &str = "foreign_keys:\n  fk:\n    columns: [a]\n    references: main.p(id)\n";
+
+/// A column dropped beside what needs the table rebuilt is made by one plan, and
+/// it leaves what the two plans leave: the column first, then the rebuild; and,
+/// where a key, a unique constraint or an index holds the column, the rebuild
+/// first and then the column (DEC-3544.2).
+#[test]
+fn one_plan_drops_a_column_beside_a_rebuild_as_the_two_plans_do() {
+    let start = |a, b, rest| (a, b, Some(C_TEXT), rest, "");
+    // Row 2: the rebuild's reason lies over other columns.
+    let two = |first: Step<'static>, second: Step<'static>| vec![first, second];
+    let parent = (
+        "main.p.yml",
+        "table: main.p\ncolumns:\n  id: {type: integer, nullable: false}\nprimary_key: [id]\n",
+    );
+    let rows_p = ["INSERT INTO p VALUES (1), (2)", ROWS].join("; ");
+    let row2 = [
+        (
+            "retype",
+            ROWS,
+            start("integer", B_TEXT, ""),
+            ("text", B_TEXT, None, "", REBUILD),
+            ("integer", B_TEXT, None, "", "destructive"),
+            vec![],
+        ),
+        (
+            "default-set",
+            ROWS,
+            start("integer", B_TEXT, ""),
+            ("integer", B_DEFAULT, None, "", REBUILD),
+            ("integer", B_TEXT, None, "", "destructive"),
+            vec![],
+        ),
+        (
+            "default-dropped",
+            ROWS,
+            start("integer", B_DEFAULT, ""),
+            ("integer", B_TEXT, None, "", REBUILD),
+            ("integer", B_DEFAULT, None, "", "destructive"),
+            vec![],
+        ),
+        (
+            "unique-added",
+            ROWS,
+            start("integer", B_TEXT, ""),
+            ("integer", B_TEXT, None, UNIQUE_B, REBUILD),
+            ("integer", B_TEXT, None, "", "destructive"),
+            vec![],
+        ),
+        (
+            "unique-removed",
+            ROWS,
+            start("integer", B_TEXT, UNIQUE_B),
+            ("integer", B_TEXT, None, "", REBUILD),
+            ("integer", B_TEXT, None, UNIQUE_B, "destructive"),
+            vec![],
+        ),
+        (
+            "key-added",
+            ROWS,
+            start("integer", B_TEXT, ""),
+            ("integer", B_TEXT, None, KEY_B, REBUILD),
+            ("integer", B_TEXT, None, "", "destructive"),
+            vec![],
+        ),
+        (
+            "foreign-key-added",
+            &rows_p,
+            start("integer", B_TEXT, ""),
+            ("integer", B_TEXT, None, FK_A, REBUILD),
+            ("integer", B_TEXT, None, "", "destructive"),
+            vec![parent],
+        ),
+    ];
+    for (tag, rows, start, one, first, others) in row2 {
+        let made = one_against_two(
+            &format!("r2-{tag}"),
+            rows,
+            start,
+            &others,
+            &[one],
+            &two(first, one),
+            &[],
+        );
+        assert_eq!(made[2], ["a", "b"], "{tag}");
+        assert_eq!(made[3], ["0"], "{tag}");
+        assert_eq!(made[4], ["ok"], "{tag}");
+    }
+}
+
+/// What holds the column and goes with it: the rebuild comes first, which
+/// writes the table with the column still there and without the key, the unique
+/// constraint or the index, and the column is dropped from the rebuilt table
+/// (DEC-3544.2). Rowids stay what they were, the column that was the rowid
+/// included.
+#[test]
+fn one_plan_drops_the_column_a_key_holds_as_the_two_plans_do() {
+    let held = |tag: &str, rows: &str, c: &'static str, rest: &'static str, a: &'static str| {
+        let start: Step = ("integer", B_TEXT, Some(c), rest, "");
+        let end: Step = (a, B_TEXT, None, "", REBUILD);
+        let first: Step = (a, B_TEXT, Some(c), "", REBUILD);
+        let then: Step = (a, B_TEXT, None, "", "destructive");
+        one_against_two(tag, rows, start, &[], &[end], &[first, then], &[])
+    };
+    for (tag, c, rest) in [
+        ("unique", C_TEXT, UNIQUE_C),
+        ("key", "{type: text, nullable: false}", KEY_C),
+        ("index", C_TEXT, INDEX_C),
+        ("unique-first", "^{type: text}", UNIQUE_C),
+        (
+            "check",
+            C_TEXT,
+            "checks:\n  ck: {expression: \"c <> ''\"}\n",
+        ),
+    ] {
+        for a in ["integer", "text"] {
+            let made = held(&format!("r5-{tag}-{a}"), ROWS, c, rest, a);
+            assert_eq!(made[1].len(), 2, "{tag}");
+            assert_eq!(made[2], ["a", "b"], "{tag}");
+            assert_eq!(made[3], ["0"], "{tag}");
+            assert_eq!(made[4], ["ok"], "{tag}");
+        }
+    }
+    // The column is the rowid: the rows keep the numbers it held.
+    let alias = "{type: integer, nullable: false}";
+    let rows = "INSERT INTO t(a, b, c) VALUES (1, 'x', 7), (2, 'y', 40)";
+    let made = held("r5-rowid-alias", rows, alias, KEY_C, "integer");
+    assert_eq!(made[1], ["7:1'x'", "40:2'y'"]);
+}
+
+/// The words a plan is refused in, planned or applied, and the database as it
+/// stood: a refusal changes nothing.
+fn refused_at_plan_or_apply(p: &SqliteProject, file: &str, allow: &str) -> String {
+    let before = after_a_drop(p, &[]);
+    let plan = p.dir.join(file);
+    let out = p.pbps(&["plan", "--db", p.db_str(), "--out", plan.to_str().unwrap()]);
+    let mut said = format!("{}{}", stdout(&out), stderr(&out));
+    if code(&out) == 0 {
+        let applied = apply_saved(p, &plan, allow);
+        assert_ne!(code(&applied), 0, "{said}");
+        said = format!("{}{}", stdout(&applied), stderr(&applied));
+    }
+    assert_eq!(
+        after_a_drop(p, &[]),
+        before,
+        "a refusal changes nothing: {said}"
+    );
+    said
+}
+
+/// What holds the dropped column in a check or an index predicate that stays,
+/// the one plan refuses as the first of two plans does: at the plan, in the same
+/// words, with nothing changed (DEC-3272.1, DEC-3544.2).
+#[test]
+fn a_kept_reader_of_the_dropped_column_refuses_the_one_plan_as_it_refuses_the_two() {
+    let check = "checks:\n  ck: {expression: \"c <> b\"}\n";
+    let quoted = "checks:\n  ck: {expression: \"\\\"c\\\" <> b\"}\n";
+    let predicate = "indexes:\n  ip: {columns: [b], where: \"c > 'a'\"}\n";
+    for (tag, rest, words) in [
+        (
+            "check",
+            check,
+            "column `c` is dropped while the check holds it",
+        ),
+        (
+            "check-quoted",
+            quoted,
+            "column `c` is dropped while the check holds it",
+        ),
+        (
+            "predicate",
+            predicate,
+            "column `c` is dropped while the index holds it",
+        ),
+    ] {
+        let start: Step = ("integer", B_TEXT, Some(C_TEXT), rest, "");
+        let one = with_a_column_to_drop(&format!("kept-{tag}-one"), ROWS, start, &[]);
+        declare_step(&one, ("text", B_TEXT, None, rest, ""));
+        dropped(&one, "main.t.c");
+        let by_one = refused_at_plan_or_apply(&one, "one.plan.json", REBUILD);
+        let two = with_a_column_to_drop(&format!("kept-{tag}-two"), ROWS, start, &[]);
+        declare_step(&two, ("integer", B_TEXT, None, rest, ""));
+        dropped(&two, "main.t.c");
+        let by_two = refused_at_plan_or_apply(&two, "two.plan.json", "destructive");
+        assert!(by_one.contains(words), "{tag}: {by_one}");
+        assert!(by_two.contains(words), "{tag}: {by_two}");
+    }
+}
+
+/// What SQLite's `DROP COLUMN` does not notice, a view that reads `"c"` in
+/// double quotes (now the text `c`), reads the same after the one plan and after
+/// the two: the shape is #3540's, in both routes alike (DEC-3544.2).
+#[test]
+fn a_view_that_reads_the_dropped_column_in_quotes_reads_alike_after_one_plan_and_two() {
+    let view = (
+        "main.vq.yml",
+        "view: main.vq\ndefinition: |-\n  SELECT \"c\" AS x FROM main.t\n",
+    );
+    let start: Step = ("integer", B_TEXT, Some(C_TEXT), "", "");
+    let one: Step = ("text", B_TEXT, None, "", REBUILD);
+    let first: Step = ("integer", B_TEXT, None, "", "destructive");
+    let made = one_against_two(
+        "silent-quoted",
+        ROWS,
+        start,
+        &[view],
+        &[one],
+        &[first, one],
+        &["SELECT x FROM vq ORDER BY x"],
+    );
+    assert_eq!(made[6], ["c", "c"]);
+}
+
 /// A key over the added column is what needs the rebuild, and one plan makes
 /// both. Over rows its default leaves alike, the rehearsal refuses the plan.
 #[test]
@@ -2475,8 +2836,12 @@ fn plan_steps(plan: &Path) -> Vec<String> {
         .unwrap()
         .iter()
         .map(|c| {
-            let table = c["table"].as_str().or_else(|| c["name"].as_str());
-            [c["op"].as_str().unwrap(), " ", table.unwrap()].concat()
+            let table = c["table"]
+                .as_str()
+                .or_else(|| c["name"].as_str())
+                .or_else(|| c["id"].as_str())
+                .unwrap_or("?");
+            [c["op"].as_str().unwrap(), " ", table].concat()
         })
         .collect()
 }
@@ -2592,37 +2957,13 @@ fn a_name_an_added_column_takes_is_read_alike_by_one_plan_and_two() {
     assert_eq!(names(&two.db, seen), ["z"]);
 }
 
-/// No refusal names a route: a drop that a constraint holds, a key on a new
-/// column, and a column only a rebuild adds are each refused by what they would
-/// do.
+/// No refusal names a route: a column only a rebuild adds or drops is refused by
+/// what it would do.
 #[test]
 fn a_refusal_beside_a_column_change_promises_no_route() {
     let both = "  a: {type: integer}\n  b: {type: text}\n";
     let retyped = "  a: {type: text}\n  b: {type: text}\n";
     let c = "  a: {type: integer}\n  b: {type: text}\n  c: {type: text}\n";
-    let said_beside = |p: &SqliteProject, said: &str| {
-        refused_beside(p, &format!("the plan would {said}, beside what needs"));
-        refused_beside(p, SEPARATE);
-    };
-
-    // A key's column. Two plans make it, the constraint first.
-    let unique = "unique:\n  uq: [b]\n";
-    let p = a_and_b("route-held", unique);
-    declare(&p, &[("t", "  a: {type: integer}\n", "")], &[]);
-    dropped(&p, "main.t.b");
-    said_beside(&p, "drop the column `b`");
-    let p = a_and_b("route-held-apply", unique);
-    declare(&p, &[("t", both, "")], &[]);
-    one_plan(&p, "constraint.plan.json", "destructive,table-rebuild");
-    declare(&p, &[("t", "  a: {type: integer}\n", "")], &[]);
-    dropped(&p, "main.t.b");
-    one_plan(&p, "column.plan.json", "destructive");
-
-    // A column a named check holds, beside a retype.
-    let p = a_and_b("route-checked", "checks:\n  ck: 'b <> \"\"'\n");
-    declare(&p, &[("t", "  a: {type: text}\n", "")], &[]);
-    dropped(&p, "main.t.b");
-    said_beside(&p, "drop the column `b`");
 
     // A new column with a foreign key on it: the column stands beside a
     // rebuild (DEC-3544.1) and the rebuild of a table with such a key is planned
@@ -2688,7 +3029,10 @@ fn a_refusal_beside_a_column_change_promises_no_route() {
         "main.t.yml",
         "table: main.t\ncolumns:\n  k: {type: text}\n  j: {type: text}\n",
     );
-    refused_against_the_database(&p, "the plan would drop the column `k`, beside what needs");
+    refused_against_the_database(
+        &p,
+        "the plan would drop the column `k`, add the column `k`, beside what needs",
+    );
     refused_against_the_database(&p, SEPARATE);
     let was = "columns:\n  k: {type: text}\n";
     let without = "columns:\n  z: {type: text}\n";

@@ -2175,10 +2175,11 @@ fn a_part_that_needs_a_rebuild_is_not_refused_and_the_same_change_alone_is() {
     assert!(refused.to_string().contains("numbering"), "{refused}");
 }
 
-/// What the column and index checks still refuse inside a rebuild that also
-/// removes or replaces the thing they name. Nothing plans a rebuild yet.
+/// A rebuild that takes the primary key away frees the column the key held for
+/// the drop that follows it (DEC-3544.2); the index check still refuses a unique
+/// index the rebuild replaces.
 #[test]
-fn a_rebuild_does_not_yet_free_its_own_key_column_or_replaced_unique_index() {
+fn a_rebuild_frees_its_own_key_column_but_not_a_replaced_unique_index() {
     use pbps_model::ConstraintChange;
 
     let mut db = Fresh::file();
@@ -2207,6 +2208,26 @@ fn a_rebuild_does_not_yet_free_its_own_key_column_or_replaced_unique_index() {
         &stored,
         &stored_ids,
         vec![rebuild_of("t"), key, drop_col("t", "id")],
+    )
+    .expect("reports");
+    assert!(reports[0].blocking.is_empty(), "{reports:#?}");
+    // A key that still holds the column does not free it.
+    let kept = Change::Constraint(ConstraintChange::SetPrimaryKey {
+        table: t.clone(),
+        from: None,
+        to: Some(PrimaryKey {
+            name: None,
+            columns: vec!["id".into(), "k".into()],
+            storage_parameters: Default::default(),
+            filegroup: None,
+        }),
+        nonclustered: false,
+    });
+    let reports = drop_eval(
+        c,
+        &stored,
+        &stored_ids,
+        vec![rebuild_of("t"), kept, drop_col("t", "id")],
     )
     .expect("reports");
     assert!(

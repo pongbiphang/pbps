@@ -11,8 +11,9 @@ use std::collections::{BTreeMap, BTreeSet};
 
 use pbps_dialect::{Created, DialectError, NewKey, RebuildCheck, RebuildSequence, WrittenTable};
 use pbps_model::{
-    Change, ColumnChange, ColumnName, ConstraintChange, DropGuard, IndexChange, ModuleChange,
-    ModuleKind, PlannedChange, RowidColumns, Table, TableChange, TableName, ValueSource,
+    Change, ColumnChange, ColumnName, ConstraintChange, DropGuard, IndexChange, IndexKey,
+    ModuleChange, ModuleKind, PlannedChange, RowidColumns, Table, TableChange, TableName,
+    ValueSource,
 };
 
 use super::{Sql, column, index, local, need, qualified, statement, table};
@@ -418,6 +419,13 @@ pub(crate) fn emit(changes: &[PlannedChange], head: usize) -> Sql {
     // `1.00` and `1.0`, DEC-3544.1).
     let mut added: BTreeSet<&ColumnName> = BTreeSet::new();
     let mut in_place: BTreeSet<&ColumnName> = BTreeSet::new();
+    // `DROP COLUMN` takes the columns it can, from the table that stands, and
+    // the rebuild does not write them. Where the table holds such a column in
+    // a key, a check or an index the rebuild itself takes away, the engine
+    // refuses the drop while that stands: it is made after the rebuild, which
+    // writes the column once more where it stood, as the plan that releases
+    // the column would (DEC-3544.2).
+    let (mut early, mut late): (Vec<&ColumnName>, Vec<&ColumnName>) = (Vec::new(), Vec::new());
     for planned in parts(changes, head, name) {
         if let Change::Column(ColumnChange::AddColumn { name, .. }) = &planned.change {
             added.insert(name);
@@ -425,6 +433,28 @@ pub(crate) fn emit(changes: &[PlannedChange], head: usize) -> Sql {
                 in_place.insert(name);
             }
         }
+        if let Change::Column(ColumnChange::DropColumn { column, .. }) = &planned.change
+            && need::reason(&planned.change).is_none()
+        {
+            if held(before, &column.name) {
+                late.push(&column.name);
+            } else {
+                early.push(&column.name);
+            }
+        }
+    }
+    // The engine's `DROP COLUMN` refuses the last column, and a plan that
+    // replaces every column has no route today (#3544).
+    if (!early.is_empty() || !late.is_empty())
+        && in_place.is_empty()
+        && before
+            .columns
+            .keys()
+            .all(|column| early.contains(&column) || late.contains(&column))
+    {
+        return Err(invalid(format!(
+            "the rebuild of `{shown}`: it drops every column the table has and adds none that              `ADD COLUMN` takes, and SQLite refuses to drop the last column (#3544)"
+        )));
     }
     // The risk gate reads the plan's statement, so it is held to the tables.
     if *rowid != RowidColumns::between(alias(before), alias(after)) {
@@ -438,14 +468,23 @@ pub(crate) fn emit(changes: &[PlannedChange], head: usize) -> Sql {
     let kept: Vec<&ColumnName> = before
         .columns
         .keys()
-        .filter(|column| after.columns.contains_key(*column) && !added.contains(column))
+        .filter(|column| {
+            (after.columns.contains_key(*column) && !added.contains(column))
+                || late.contains(column)
+        })
         .collect();
     let mut written = (**after).clone();
     written.columns = kept
         .iter()
         .copied()
         .chain(after.columns.keys().filter(|column| !kept.contains(column)))
-        .map(|column| (column.clone(), after.columns[column].clone()))
+        .map(|column| {
+            let found = after
+                .columns
+                .get(column)
+                .unwrap_or_else(|| &before.columns[column]);
+            (column.clone(), found.clone())
+        })
         .collect();
 
     // The name is validated as declared: validation keeps the intermediate
@@ -532,7 +571,12 @@ pub(crate) fn emit(changes: &[PlannedChange], head: usize) -> Sql {
     for column in filled.clone() {
         out.extend(column::add(name, column, &written.columns[column])?);
     }
-    for column in kept.iter().copied().chain(filled) {
+    for column in kept
+        .iter()
+        .copied()
+        .chain(late.iter().copied())
+        .chain(filled)
+    {
         columns.push(local(column.raw())?);
     }
     // Nothing to list: no column stays and an added column is the rowid. The
@@ -560,6 +604,9 @@ pub(crate) fn emit(changes: &[PlannedChange], head: usize) -> Sql {
         )
     });
 
+    for column in &early {
+        out.extend(column::drop_column(name, column)?);
+    }
     out.push(create);
     out.extend(copy);
     out.extend([
@@ -578,6 +625,9 @@ pub(crate) fn emit(changes: &[PlannedChange], head: usize) -> Sql {
             &written.indexes[index_name],
         )?);
     }
+    for column in &late {
+        out.extend(column::drop_column(name, column)?);
+    }
     // `DROP TABLE` took the table's statistics. Inside the transaction, so a
     // later failure takes these back with the rest (DEC-3291.4). Qualified:
     // `ANALYZE "main"` alone is the whole database.
@@ -587,6 +637,34 @@ pub(crate) fn emit(changes: &[PlannedChange], head: usize) -> Sql {
     // Asked before the rebuild's first statement, whichever that is.
     out[0].rebuild = Some(check);
     Ok(out)
+}
+
+/// Whether `table` holds `column` in a key, a foreign key, a check or an index:
+/// what the rebuild takes away with the column, and what the engine's own
+/// `DROP COLUMN` refuses while it stands. A check or a predicate is read as
+/// text, so a name it merely contains is held too, which only moves the drop
+/// behind the rebuild, where it is as right.
+fn held(table: &Table, column: &ColumnName) -> bool {
+    let names = |list: &[ColumnName]| list.iter().any(|c| ident::same(c.raw(), column.raw()));
+    let spelled = |text: &str| {
+        text.to_ascii_lowercase()
+            .contains(&column.raw().to_ascii_lowercase())
+    };
+    table
+        .primary_key
+        .as_ref()
+        .is_some_and(|k| names(&k.columns))
+        || table.unique.values().any(|u| names(&u.columns))
+        || table.foreign_keys.values().any(|k| names(&k.columns))
+        || table.checks.values().any(|c| spelled(&c.expression))
+        || table.indexes.values().any(|i| {
+            names(&i.include)
+                || i.filter.as_deref().is_some_and(spelled)
+                || i.columns.iter().any(|k| match &k.key {
+                    IndexKey::Column(c) => ident::same(c.raw(), column.raw()),
+                    IndexKey::Expression(text) => spelled(text),
+                })
+        })
 }
 
 /// What the plan does to the order of the tables and to the keys between them,

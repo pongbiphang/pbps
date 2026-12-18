@@ -315,6 +315,199 @@ fn the_rows_hold_what_add_column_gives_an_added_column() {
     );
 }
 
+fn drop_unique(name: &str) -> PlannedChange {
+    PlannedChange::new(Change::Constraint(ConstraintChange::DropUnique {
+        table: tn("t"),
+        name: name.into(),
+    }))
+}
+
+/// A column `DROP COLUMN` takes is dropped by the engine on the table that
+/// stands, ahead of the rebuild, which does not copy it; and the mark is asked
+/// before that first statement, of the table as it stands (DEC-3544.2).
+#[test]
+fn a_column_dropped_in_place_begins_the_rebuild_and_is_not_copied() {
+    let before = table(&[("a", col("text")), ("b", col("text")), ("c", col("text"))]);
+    let mut after = table(&[("a", col("integer")), ("b", col("text"))]);
+    after.indexes.insert("t_b".into(), index("b"));
+    let mut before = before;
+    before.indexes.insert("t_b".into(), index("b"));
+    let changes = [
+        rebuild(&before, &after),
+        retype("a", "text", "integer"),
+        drop_column("c"),
+    ];
+    let out = emitted(&changes).expect("emits");
+    assert_eq!(out[0].sql, "ALTER TABLE main.\"t\" DROP COLUMN \"c\";");
+    let check = out[0].rebuild.as_ref().expect("marked");
+    let planned: Vec<&str> = check.columns.iter().map(ColumnName::raw).collect();
+    assert_eq!(planned, ["a", "b", "c"]);
+    let copy = out
+        .iter()
+        .find(|s| s.sql.starts_with("INSERT"))
+        .expect("copies");
+    assert!(!copy.sql.contains("\"c\""), "{}", copy.sql);
+    assert_eq!(
+        out.iter().filter(|s| s.sql.contains("DROP COLUMN")).count(),
+        1,
+        "{:?}",
+        sql_text(&out)
+    );
+    assert_eq!(counted(&changes, PlanMode::Transactional), Ok(out.len()));
+
+    let mut fresh = crate::tests::Fresh::memory();
+    let c = fresh.connection();
+    c.execute_batch(
+        "CREATE TABLE t(a text, b text, c text); CREATE INDEX t_b ON t(b); \
+         INSERT INTO t(rowid, a, b, c) VALUES (7, '1', 'x', 'p'), (40, '2', 'y', 'q');",
+    )
+    .unwrap();
+    run(c, &out).expect("runs");
+    assert_eq!(
+        rows(c, "SELECT name FROM pragma_table_xinfo('t')", &[]),
+        vec![vec!["a"], vec!["b"]]
+    );
+    assert_eq!(
+        rows(c, "SELECT rowid, quote(a) FROM t ORDER BY 1", &[]),
+        vec![vec!["7", "1"], vec!["40", "2"]]
+    );
+}
+
+/// Where a unique constraint or a key holds the column, the rebuild writes the
+/// table without it and with the column still there, and the engine drops the
+/// column from the rebuilt table, after its indexes are made; the rows keep
+/// their rowids (DEC-3544.2).
+#[test]
+fn a_column_a_key_holds_is_copied_by_the_rebuild_and_dropped_behind_it() {
+    let mut before = table(&[("a", col("text")), ("c", col("text")), ("b", col("text"))]);
+    before.unique.insert(
+        "uq".into(),
+        UniqueConstraint {
+            columns: vec!["c".into()],
+            storage_parameters: Default::default(),
+            filegroup: None,
+        },
+    );
+    before.indexes.insert("t_b".into(), index("b"));
+    let mut after = table(&[("a", col("text")), ("b", col("text"))]);
+    after.indexes.insert("t_b".into(), index("b"));
+    let changes = [
+        rebuild(&before, &after),
+        drop_unique("uq"),
+        drop_column("c"),
+    ];
+    let out = emitted(&changes).expect("emits");
+    let text = sql_text(&out);
+    let at = |needle: &str| {
+        out.iter()
+            .position(|s| s.sql.contains(needle))
+            .unwrap_or_else(|| panic!("{needle}: {text:?}"))
+    };
+    assert!(out[0].sql.starts_with("CREATE TABLE"), "{text:?}");
+    assert!(out[at("INSERT")].sql.contains("\"c\""), "{text:?}");
+    assert!(at("RENAME TO") < at("CREATE INDEX"), "{text:?}");
+    assert!(at("CREATE INDEX") < at("DROP COLUMN"), "{text:?}");
+    assert_eq!(out.len() - 1, at("DROP COLUMN"), "{text:?}");
+    assert_eq!(counted(&changes, PlanMode::Transactional), Ok(out.len()));
+
+    let mut fresh = crate::tests::Fresh::memory();
+    let c = fresh.connection();
+    c.execute_batch(
+        "CREATE TABLE t(a text, c text, b text, CONSTRAINT uq UNIQUE (c)); \
+         CREATE INDEX t_b ON t(b); \
+         INSERT INTO t(rowid, a, c, b) VALUES (7, '1', 'p', 'x'), (40, '2', 'q', 'y');",
+    )
+    .unwrap();
+    run(c, &out).expect("runs");
+    assert_eq!(
+        rows(c, "SELECT name FROM pragma_table_xinfo('t')", &[]),
+        vec![vec!["a"], vec!["b"]]
+    );
+    assert_eq!(
+        rows(c, "SELECT rowid, quote(a), quote(b) FROM t ORDER BY 1", &[]),
+        vec![vec!["7", "'1'", "'x'"], vec!["40", "'2'", "'y'"]]
+    );
+
+    // A check that spells the column holds it too: the drop waits behind the
+    // rebuild, where the engine refuses it as it would any time.
+    let mut checked = table(&[("a", col("text")), ("c", col("text"))]);
+    checked.checks.insert(
+        "ck".into(),
+        CheckConstraint {
+            expression: "c <> ''".into(),
+        },
+    );
+    let after = table(&[("a", col("text"))]);
+    let out = emitted(&[
+        rebuild(&checked, &after),
+        PlannedChange::new(Change::Constraint(ConstraintChange::DropCheck {
+            table: tn("t"),
+            name: "ck".into(),
+        })),
+        drop_column("c"),
+    ])
+    .expect("emits");
+    assert!(
+        out[0].sql.starts_with("CREATE TABLE"),
+        "{:?}",
+        sql_text(&out)
+    );
+    assert!(out.last().expect("last").sql.contains("DROP COLUMN"));
+
+    // Negative: a column nothing holds is not left for later.
+    let plain = table(&[("a", col("text")), ("c", col("text"))]);
+    let out = emitted(&[
+        rebuild(&plain, &table(&[("a", col("text"))])),
+        drop_column("c"),
+    ])
+    .expect("emits");
+    assert!(out[0].sql.contains("DROP COLUMN"), "{:?}", sql_text(&out));
+}
+
+/// The one place where the one plan is stricter than the two: what the rebuild
+/// could not write back is read from the table as it stands, the dropped
+/// column's own text included. The one plan is refused before its first
+/// statement, where the engine's drop first and the rebuild after pass
+/// (DEC-3544.2).
+#[test]
+fn a_dropped_column_the_rebuild_could_not_write_back_refuses_the_one_plan_and_not_the_two() {
+    let before = table(&[("a", col("text")), ("b", col("text")), ("c", col("text"))]);
+    let after = table(&[("a", col("integer")), ("b", col("text"))]);
+    let one = emitted(&[
+        rebuild(&before, &after),
+        retype("a", "text", "integer"),
+        drop_column("c"),
+    ])
+    .expect("emits");
+    let asked = |text: &str, check: &pbps_dialect::RebuildCheck| {
+        let mut fresh = crate::tests::Fresh::memory();
+        let c = fresh.connection();
+        c.execute_batch(&[text, ";PRAGMA foreign_keys = OFF;"].concat())
+            .unwrap();
+        crate::rebuild::precheck(c, check)
+    };
+    let check = one[0].rebuild.as_ref().expect("marked");
+    // Negative: a column with nothing to lose is no refusal.
+    asked("CREATE TABLE t(a text, b text, c text)", check).expect("passes");
+    // The column's own text holds a collation a rebuild would lose.
+    let held = "CREATE TABLE t(a text, b text, c text COLLATE NOCASE)";
+    let why = asked(held, check).expect_err("refused").to_string();
+    assert!(
+        why.contains("cannot write back what the table's own text holds"),
+        "{why}"
+    );
+
+    // The two plans: the drop, and then the rebuild of the table without it.
+    let left = table(&[("a", col("text")), ("b", col("text"))]);
+    let two = emitted(&[rebuild(&left, &after), retype("a", "text", "integer")]).expect("emits");
+    let mut fresh = crate::tests::Fresh::memory();
+    let c = fresh.connection();
+    c.execute_batch(&[held, ";PRAGMA foreign_keys = OFF;"].concat())
+        .unwrap();
+    c.execute_batch("ALTER TABLE t DROP COLUMN c").unwrap();
+    crate::rebuild::precheck(c, two[0].rebuild.as_ref().expect("marked")).expect("passes");
+}
+
 /// The columns the copy lists, and what the database is to be asked first.
 fn copy(
     before: &Table,
@@ -997,7 +1190,7 @@ fn a_check_that_qualifies_its_own_table_is_refused_and_an_index_filter_runs() {
 }
 
 #[test]
-fn an_empty_table_whose_every_column_gives_way_to_a_new_rowid_key_has_no_copy() {
+fn a_table_that_drops_every_column_for_a_rebuilt_key_is_refused_while_an_added_one_may_stay() {
     let before = table(&[("a", col("text"))]);
     let mut after = table(&[("id", required("integer"))]);
     after.primary_key = Some(key("id"));
@@ -1007,23 +1200,8 @@ fn an_empty_table_whose_every_column_gives_way_to_a_new_rowid_key_has_no_copy() 
         set_key(None, Some(key("id"))),
         drop_column("a"),
     ];
-    let out = emitted(&changes).expect("emits");
-    assert!(
-        out.iter().all(|s| !s.sql.starts_with("INSERT")),
-        "{:?}",
-        sql_text(&out)
-    );
-    let check = out[0].rebuild.as_ref().expect("marked");
-    assert_eq!(check.new_key, Some(NewKey::Unfilled("id".into())));
-    assert_eq!(counted(&changes, PlanMode::Transactional), Ok(out.len()));
-    let mut fresh = crate::tests::Fresh::memory();
-    let c = fresh.connection();
-    c.execute_batch("CREATE TABLE t(a text);").unwrap();
-    run(c, &out).expect("runs");
-    assert_eq!(
-        rows(c, "SELECT name FROM pragma_table_xinfo('t')", &[]),
-        vec![vec!["id"]]
-    );
+    let why = emitted(&changes).expect_err("no column stays").to_string();
+    assert!(why.contains("drops every column the table has"), "{why}");
 
     // Without a key the rows could not be told from none, so nothing asks the
     // table to be empty and the rows are copied by their rowids.
@@ -1035,12 +1213,16 @@ fn an_empty_table_whose_every_column_gives_way_to_a_new_rowid_key_has_no_copy() 
     ])
     .expect("emits");
     assert!(out[0].rebuild.as_ref().expect("marked").new_key.is_none());
+    // The add and the drop of the engine come first, then the copy.
+    let copy = out
+        .iter()
+        .find(|s| s.sql.starts_with("INSERT"))
+        .expect("copies");
     assert!(
-        out[2]
-            .sql
+        copy.sql
             .contains("(rowid, \"id\") SELECT rowid, \"id\" FROM"),
         "{}",
-        out[2].sql
+        copy.sql
     );
 }
 
@@ -1230,7 +1412,7 @@ fn a_table_under_another_spelling_is_the_same_table() {
                 .expect("counted")
         })
         .collect();
-    assert_eq!(counts, [6, 0, 0]);
+    assert_eq!(counts, [7, 0, 0]);
     let out = emitted(&changes).expect("emits");
     assert_eq!(
         out[0].drop_guard.as_ref().map(|g| g.requirements.len()),

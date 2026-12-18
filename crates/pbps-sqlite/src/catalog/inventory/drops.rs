@@ -213,6 +213,10 @@ struct State<'a> {
     views: Vec<(String, Option<String>)>,
     triggers: Vec<(&'a SchemaEntry, &'a str)>,
     dropped_indexes: BTreeSet<(String, String)>,
+    /// The columns a table's primary key has once the plan has changed it, by
+    /// the table's folded name: the key it stands on no longer holds a column
+    /// the plan leaves out of it (DEC-3544.2).
+    new_keys: BTreeMap<String, BTreeSet<String>>,
 }
 
 /// Evaluates catalog drop blockers for every table, column and index drop in
@@ -272,6 +276,7 @@ pub fn drop_blockers(
         views,
         triggers,
         dropped_indexes: BTreeSet::new(),
+        new_keys: BTreeMap::new(),
     };
     let mut reports = Vec::new();
     for (index, p) in changes.iter().enumerate() {
@@ -402,6 +407,14 @@ impl<'a> State<'a> {
             })
         {
             list.remove(pos);
+        } else if let Change::Constraint(KC::SetPrimaryKey { table, to, .. }) = change
+            && let Some(t) = stored_main(table)
+        {
+            let columns = to.iter().flat_map(|key| &key.columns);
+            self.new_keys.insert(
+                ident::fold(&t).into_owned(),
+                columns.map(|c| ident::fold(c.raw()).into_owned()).collect(),
+            );
         } else if let Change::Index(IndexChange::DropIndex { table, name }) = change
             && let Some(t) = stored_main(table)
         {
@@ -565,7 +578,11 @@ impl<'a> State<'a> {
     fn check_column(&self, tname: &str, col: &ColumnEntry) -> BTreeSet<String> {
         let (cname, t, c) = (col.name.as_str(), Escaped(tname), Escaped(&col.name));
         let mut blocking = BTreeSet::new();
-        if col.pk > 0 {
+        let still_in_the_key = self
+            .new_keys
+            .get(ident::fold(tname).as_ref())
+            .is_none_or(|columns| columns.contains(ident::fold(cname).as_ref()));
+        if col.pk > 0 && still_in_the_key {
             blocking.insert(format!(
                 "primary key on table `main.{t}` includes column `{c}`"
             ));

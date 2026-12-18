@@ -781,9 +781,10 @@ is not read is left out with it.
 - **Written by a table rebuild**, planned against a database only (SPEC 9,
   DEC-2950.33): changes SQLite's `ALTER TABLE` cannot express (a column's type or
   default, a primary key or unique constraint, the drop of an unnamed
-  constraint). A column `ADD COLUMN` takes may be added by the same plan
-  (DEC-3544.1). Refused by name beside a column dropped, renamed, or added only
-  by a rebuild, or the table renamed (DEC-2950.42). A table with a foreign key
+  constraint). A column `ADD COLUMN` takes may be added, and a column `DROP COLUMN` takes
+  dropped, by the same plan (DEC-3544.1, DEC-3544.2). Refused by name beside a
+  column renamed, dropped and added again under one name, or added or dropped
+  only by a rebuild, or the table renamed (DEC-2950.42). A table with a foreign key
   in or out is rebuilt like any other (DEC-2950.43); a plan that would change
   which of two children of one parent is newer, or move a key that names no
   column, is refused while it is made. A retype that moves no value is not one
