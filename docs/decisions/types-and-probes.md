@@ -6840,13 +6840,36 @@ change can refuse a value.
 
 A pour runs the deployer's casts and a domain's checks, so it runs only once the
 plan is approved, as a recorded conversion's expression does (DEC-2563.2).
-`plan --db` makes no copy. It runs apply's probes only for a rebuild that
-removes enum labels or changes a domain's base (DEC-1635.7), and there it says
-how many conversions apply will ask. An ordinary retype was never probed by the
-plan, and neither is a domain rebuilt over the same base: apply pours either
-without a word from the plan, and `explain` lists each conversion it will ask. In JSON that notice, like the
-probes' other notices, is a finding in the envelope, not a line before it. A narrowed domain whose stored
-rows do not fit is refused by apply's pre-flight, before anything runs, instead
-of by the plan (DEC-1635.9 counted it at plan time). `explain` lists each
-conversion beside the counts and says that it is converted on a copy, not
-counted.
+`plan --db` makes no copy. It runs apply's probes only for a rebuild that removes enum
+labels or changes a domain's base (DEC-1635.7), and there it says how many
+conversions apply will ask. An ordinary retype was never probed by the plan, and
+neither is a domain rebuilt over the same base: apply pours either without a
+word from the plan, and `explain` lists each conversion it will ask. In JSON
+that notice, like the probes' other notices, is a finding in the envelope, not a
+line before it. A narrowed domain whose stored rows do not fit is refused by
+apply's pre-flight, before anything runs, instead of by the plan (DEC-1635.9
+counted it at plan time). `explain` lists each conversion beside the counts and
+says that it is converted on a copy, not counted.
+
+
+<a id="dec-3442-3"></a>
+
+**DEC-3442.3. A pour that would fire an event trigger is not asked, and a count found before a stop still refuses (#3442).**
+
+The copy is made by DDL, `CREATE TEMP TABLE … AS` and, for a rebuilt domain,
+`CREATE DOMAIN`, before the batch turns read-only (DEC-3442.1). An event
+trigger on that DDL runs as the deployer, and the rollback does not undo all it
+can do: a sequence it advances stays advanced, and a write through another
+connection stays written. Pre-flight changes nothing, so a pour is not asked
+where an enabled trigger on `ddl_command_start` or `ddl_command_end` would fire
+on either tag. The batches query says so in place of the bounds, before any of
+that DDL runs, as it does for row security (DEC-1172.3), and the question is
+unchecked: the engine decides it at apply. The test is conservative: a trigger
+enabled only for replicas counts too. A disabled trigger, or one on other tags,
+does not stop the pour.
+
+A batch can stop with no answer about the data, on a timeout or an error that
+is not a value the change refuses, after earlier batches counted rows that
+break the change. Those rows still break it, so their counts are kept and the
+plan is refused by them, where an unchecked answer would let apply run into
+the same rows. The counts are of the rows read before the stop: a lower bound.

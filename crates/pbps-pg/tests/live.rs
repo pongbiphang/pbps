@@ -27446,6 +27446,25 @@ async fn a_conversion_is_poured_batch_by_batch_and_answered_by_the_engine() {
             && !why.contains("stored")),
         "{answer:?}"
     );
+    // A batch that stops with no answer keeps what the batches before it
+    // counted: those NULLs still break the NOT NULL (DEC-3442.3). A row half
+    // way stops its batch, so the count is of the rows before it: more than
+    // none, fewer than every batch would have counted.
+    let answer = conn
+        .pour(&paged(&retype(
+            "t",
+            "integer",
+            Some(&format!(
+                "CASE WHEN id % 7 = 0 THEN NULL WHEN id = 1000 THEN {s}.boom(v) ELSE v END"
+            )),
+            false,
+        )))
+        .await
+        .unwrap();
+    assert!(
+        matches!(&answer, PourAnswer::Counted(n) if n.len() == 1 && n[0] > 0 && n[0] < 2000 / 7),
+        "{answer:?}"
+    );
     assert_eq!(
         text(
             &mut conn,
@@ -27550,32 +27569,47 @@ async fn a_conversion_is_poured_batch_by_batch_and_answered_by_the_engine() {
         .await,
         "0"
     );
-    // An event trigger runs as the copy is made, and its message may quote
-    // anything: only its code is said (DECISIONS 455). Its own database keeps
-    // it from every other test's DDL.
+    // An event trigger would run as the copy is made, before the batch is
+    // read-only, and a sequence it advances stays advanced after the
+    // rollback. So a pour it would fire on is not asked, and it never fires
+    // (DEC-3442.3). Its own database keeps it from every other test's DDL.
     let mut db = TestDb::create("pour3442").await;
     db.conn
         .execute(&format!(
             "CREATE SCHEMA {s};
              CREATE TABLE {s}.t (v numeric);
              INSERT INTO {s}.t VALUES (42);
-             CREATE FUNCTION public.boom() RETURNS event_trigger LANGUAGE plpgsql
-               AS $$ BEGIN RAISE EXCEPTION 'stored 42'; END $$;
-             CREATE EVENT TRIGGER boom ON ddl_command_end WHEN TAG IN ('CREATE TABLE AS')
-               EXECUTE FUNCTION public.boom();"
+             CREATE SEQUENCE {s}.fired;
+             CREATE FUNCTION public.fire() RETURNS event_trigger LANGUAGE plpgsql
+               AS $$ BEGIN PERFORM pg_catalog.nextval('{s}.fired'); END $$;
+             CREATE EVENT TRIGGER fire ON ddl_command_end WHEN TAG IN ('CREATE TABLE AS')
+               EXECUTE FUNCTION public.fire();"
         ))
         .await
         .unwrap();
-    let answer = db
-        .conn
-        .pour(&pour_of(&retype("t", "integer", None, true)))
-        .await
-        .unwrap();
+    let pour = pour_of(&retype("t", "integer", None, true));
+    let answer = db.conn.pour(&pour).await.unwrap();
     assert!(
-        matches!(&answer, PourAnswer::Unchecked(why) if why.contains("SQLSTATE P0001")
-            && !why.contains("stored")),
+        matches!(&answer, PourAnswer::Unchecked(why) if why.contains("an event trigger would run")),
         "{answer:?}"
     );
+    let fired = format!("SELECT is_called::text FROM {s}.fired");
+    assert_eq!(text(&mut db.conn, &fired).await, "false");
+    // Negatives: a disabled trigger, or one on other commands, fires on
+    // nothing the pour runs, and the pour is asked.
+    for setup in [
+        "ALTER EVENT TRIGGER fire DISABLE",
+        "DROP EVENT TRIGGER fire; CREATE EVENT TRIGGER fire ON ddl_command_end \
+         WHEN TAG IN ('ALTER TABLE') EXECUTE FUNCTION public.fire()",
+    ] {
+        db.conn.execute(setup).await.unwrap();
+        assert_eq!(
+            db.conn.pour(&pour).await.unwrap(),
+            PourAnswer::Counted(Vec::new()),
+            "{setup}"
+        );
+    }
+    assert_eq!(text(&mut db.conn, &fired).await, "false");
     db.drop().await;
     drop_schema(&mut conn, &s).await;
 }

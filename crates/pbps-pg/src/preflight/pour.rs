@@ -40,7 +40,10 @@ const REFUSING: &[&str] = &["22", "23", "0A000", "42804"];
 /// many partitions or held by one, and there are as many batches as the pages
 /// need. The last batch runs to the end of any of them, so a row added since
 /// the sizes were read is not missed. Row security filters the copy without an
-/// error, so a table it is active on is not poured at all (DEC-1172.3).
+/// error, so a table it is active on is not poured at all (DEC-1172.3). Nor is
+/// one whose copy would fire an event trigger: it runs as the copy is made,
+/// before the batch turns read-only, and a rollback does not undo all it does
+/// (DEC-3442.3).
 fn batches(table: &str) -> String {
     let relation = format!("{}::pg_catalog.regclass", value_literal(table));
     format!(
@@ -66,7 +69,11 @@ fn batches(table: &str) -> String {
          SELECT b AS first,\n\
          \x20 COALESCE(pg_catalog.lead(b) OVER (ORDER BY b), 4294967295)::pg_catalog.int8 AS last,\n\
          \x20 CASE WHEN pg_catalog.row_security_active({relation}) THEN\n\
-         \x20   'row security would hide rows from the copy' END AS unasked\n\
+         \x20   'row security would hide rows from the copy'\n\
+         \x20 WHEN EXISTS (SELECT FROM pg_catalog.pg_event_trigger AS e WHERE e.evtenabled <> 'D'\n\
+         \x20   AND e.evtevent IN ('ddl_command_start', 'ddl_command_end')\n\
+         \x20   AND (e.evttags IS NULL OR e.evttags && ARRAY['CREATE TABLE AS', 'CREATE DOMAIN']::pg_catalog.text[]))\n\
+         \x20 THEN 'an event trigger would run as the copy is made' END AS unasked\n\
          FROM cuts ORDER BY b;"
     )
 }
