@@ -3777,3 +3777,84 @@ key the model leaves out (`DEFERRABLE`, a table the reader does not read).
   engine's effects name, which is its own definition, not changed here; a key's
   pairs in another order (#3315); and a rename of a column or of the table beside
   a rebuild (DEC-2950.42).
+
+<a id="dec-3544-2"></a>
+
+**DEC-3544.2. A column `DROP COLUMN` takes may be dropped beside a table rebuild (#3544, rows 2 and 5).**
+This amends DEC-2950.42 for one more shape, the dropped column, as DEC-3544.1
+did for the added one. A rename of a column or of the table, a column dropped and
+added again under one name, and a column named like the rowid (which SQLite
+refuses to drop) are refused as before, by name.
+
+- **Scope.** The differ asks the dialect whether the `DropColumn` needs a
+  rebuild of its own (`rebuild_fold::moved`). One that does not is a part of the
+  rebuild and moves no standing name. A name that a plan drops and adds is
+  `replaced` and moves, so the plan is refused. The order engine needed nothing
+  more: the changes that hold the column come out before the block, as for the
+  plain drop (measured with a view and an index over the column).
+- **Acceptance.** One plan behaves as two do, the drop first and the rest
+  after: the same stored texts, rows with their rowids, `foreign_key_check` and
+  `integrity_check`, and the engine's own refusals in its own words. It is a
+  rebuild that only leaves the column out that is not that: it says nothing of
+  a view, a check or an index predicate that spells the column, and leaves them
+  broken or gone. What SQLite's `DROP COLUMN` itself does not notice (a view that
+  reads `"c"` in double quotes, a name that falls to an outer scope, a
+  `NATURAL JOIN`, a trigger body) is so for a drop alone, in two plans and in
+  one, and stays #3540's.
+- **Two places.** The rebuild's statements begin with the engine's
+  `ALTER TABLE .. DROP COLUMN`, after the columns it adds, on the table that
+  stands, and the copy leaves the column out. Where the table holds the column in
+  a primary key, a unique constraint, a foreign key, a check or an index (a check
+  or a predicate is read as text, so a name it contains counts), which the
+  rebuild takes away, the engine refuses the drop while that stands: the rebuild
+  then writes the table with the column where it was, copies it, makes the
+  indexes, and the drop is the last statement but the statistics, on the rebuilt
+  table, as the second of two plans would be. The rowids stay what they were,
+  also where the column was the rowid itself; a table with `AUTOINCREMENT` is
+  not restated by a rebuild and is refused for that in both routes. A table whose
+  every column goes, with none that `ADD COLUMN` adds, is refused in the
+  emitter (SQLite refuses its last column; no route today).
+- **The drop check** (`drop_blockers`) judges a column after a rebuild of its
+  table against the table the rebuild writes (`after`), not against the stored
+  table less the removals the plan names by name: the table's own foreign keys
+  that `after` no longer holds, and the primary key it holds now, stop blocking.
+  A key the file never named has no name to match, which is why the match by
+  name was not enough. What the rebuild does not write away still blocks: the
+  keys other tables hold to the column, and the views and triggers that read it.
+  Unique constraints, indexes and checks are not the drop check's: the engine
+  refuses them, and `held()` puts the drop behind the rebuild.
+- **One place where the one plan is stricter.** What a rebuild could not write
+  back (a collation, a name on a `NOT NULL`, two defaults, a foreign key that
+  names no parent column) is read from the table as it stands, the dropped
+  column's own text included, before the first statement. Two plans read it after
+  the drop, so they pass what the one plan refuses. It is never the other way,
+  and it is the only place found. Lifting it would put the dropped columns in
+  the rebuild's check, a saved plan's format; not done (the maintainer was asked
+  and has not answered).
+- **The column limit** (2,000 by default; the bundled library has it). The
+  drops that go early are written before the adds, but the last of them where
+  they would take every column (the engine refuses to drop the last while none
+  stands): that one waits for the adds, so the table holds at most one old
+  column beside the new ones. A column that what the rebuild takes away holds
+  stays in the written table until the rebuild is done, and the copy lists the
+  rowid too, so one plan can need more room than the two plans it replaces. The
+  emitter counts the table while the adds run, the table it writes and the
+  copy's list, and refuses by name with the count and the limit, before any
+  statement. It states the fact and gives no advice: whether another sequence of
+  plans fits depends on keys and rowids it does not simulate. Measured at 1,999
+  columns for a dropped index, a partial index, a unique constraint, a primary
+  key, a foreign key and a check that read the column: one plan is refused where
+  two plans pass; at 2,000 neither passes; at 1,998 the one plan runs. A
+  standalone index the plan drops is gone only with the rebuild's `DROP TABLE`
+  (its `DropIndex` is a part and writes no statement), so it holds the column
+  like the rest.
+- **Measured** on the bundled SQLite 3.54.1: `DROP COLUMN` refuses a view,
+  an index, an index predicate, a check (also quoted), a key, a unique
+  constraint, a table-level foreign key, a generated column and a trigger on the
+  table that read the column, and lets the column-level foreign key go with it;
+  the one plan and the two plans left identical texts, rows, checks and
+  refusals for a retype, a default set and dropped, a unique and a key added and
+  removed, a foreign key added, and for a unique, a key, an index, a check and
+  the rowid alias held by the dropped column; the rebuild alone differs only
+  where the engine refuses.
+

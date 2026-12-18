@@ -206,6 +206,24 @@ fn plain_unique_key(ix: &IndexEntry) -> Option<BTreeMap<String, String>> {
     Some(map)
 }
 
+/// A foreign key as the drop check compares them: its columns, its parent, and
+/// the parent's columns, or none where the key names none.
+type ForeignKeyShape = (Vec<String>, String, Option<Vec<String>>);
+
+#[cfg(test)]
+thread_local! {
+    /// Names folded to match the stored keys of a rebuilt table against the
+    /// declared ones; what the test of its shape counts.
+    pub(super) static FOLDED: std::cell::Cell<usize> = const { std::cell::Cell::new(0) };
+}
+
+/// `ident::fold`, counted in tests.
+fn folded(name: &str) -> String {
+    #[cfg(test)]
+    FOLDED.with(|count| count.set(count.get() + 1));
+    ident::fold(name).into_owned()
+}
+
 struct State<'a> {
     inv: &'a Inventory,
     sources: &'a PhysicalSources<'a>,
@@ -213,6 +231,10 @@ struct State<'a> {
     views: Vec<(String, Option<String>)>,
     triggers: Vec<(&'a SchemaEntry, &'a str)>,
     dropped_indexes: BTreeSet<(String, String)>,
+    /// The columns a table's primary key has once the plan has changed it, by
+    /// the table's folded name: the key it stands on no longer holds a column
+    /// the plan leaves out of it (DEC-3544.2).
+    new_keys: BTreeMap<String, BTreeSet<String>>,
 }
 
 /// Evaluates catalog drop blockers for every table, column and index drop in
@@ -272,6 +294,7 @@ pub fn drop_blockers(
         views,
         triggers,
         dropped_indexes: BTreeSet::new(),
+        new_keys: BTreeMap::new(),
     };
     let mut reports = Vec::new();
     for (index, p) in changes.iter().enumerate() {
@@ -381,6 +404,61 @@ impl<'a> State<'a> {
         }
     }
 
+    /// A rebuild writes `t` as `after` declares it, so what blocks a column's
+    /// drop after it is what that table still holds, not what the stored one
+    /// held less the removals the plan names: a key the file never named has
+    /// no name to match (DEC-3544.2). The table's own foreign keys and its
+    /// primary key are judged against `after`; the keys other tables hold to
+    /// it, and the views and triggers that read it, stand whatever is written.
+    fn rebuilt(&mut self, t: &str, after: &pbps_model::Table) {
+        let columns = |names: &[pbps_model::ColumnName]| -> Vec<String> {
+            names.iter().map(|c| folded(c.raw())).collect()
+        };
+        if let Some((_, list)) = self.fks.iter_mut().find(|(c, _)| ident::same(c, t)) {
+            // The declared keys once, as a set, and each stored key looked up in
+            // it: folding every pair would grow with the square of the keys. A
+            // key that names no parent column reads as the parent's key.
+            let declared: BTreeSet<ForeignKeyShape> = after
+                .foreign_keys
+                .values()
+                .map(|declared| {
+                    (
+                        columns(&declared.columns),
+                        folded(&declared.references_table.name),
+                        (!declared.references_columns.is_empty())
+                            .then(|| columns(&declared.references_columns)),
+                    )
+                })
+                .collect();
+            list.retain(|fk| {
+                let to: Option<Option<Vec<String>>> = if fk.to.iter().all(Option::is_none) {
+                    Some(None)
+                } else {
+                    fk.to
+                        .iter()
+                        .map(|c| c.as_deref().map(folded))
+                        .collect::<Option<Vec<_>>>()
+                        .map(Some)
+                };
+                to.is_some_and(|to| {
+                    declared.contains(&(
+                        fk.from.iter().map(|c| folded(c)).collect(),
+                        folded(&fk.parent),
+                        to,
+                    ))
+                })
+            });
+        }
+        self.new_keys.insert(
+            folded(t),
+            after
+                .primary_key
+                .iter()
+                .flat_map(|key| columns(&key.columns))
+                .collect(),
+        );
+    }
+
     fn apply_step(&mut self, index: usize, change: &Change) {
         let stored_main = |t: &TableName| match self.sources.table_source(t, At::Before(index)) {
             Source::Stored(s) if ident::same(&s.schema, crate::validate::SCHEMA) => Some(s.name),
@@ -402,6 +480,10 @@ impl<'a> State<'a> {
             })
         {
             list.remove(pos);
+        } else if let Change::Table(TableChange::RebuildTable { name, after, .. }) = change
+            && let Some(t) = stored_main(name)
+        {
+            self.rebuilt(&t, after);
         } else if let Change::Index(IndexChange::DropIndex { table, name }) = change
             && let Some(t) = stored_main(table)
         {
@@ -565,7 +647,11 @@ impl<'a> State<'a> {
     fn check_column(&self, tname: &str, col: &ColumnEntry) -> BTreeSet<String> {
         let (cname, t, c) = (col.name.as_str(), Escaped(tname), Escaped(&col.name));
         let mut blocking = BTreeSet::new();
-        if col.pk > 0 {
+        let still_in_the_key = self
+            .new_keys
+            .get(ident::fold(tname).as_ref())
+            .is_none_or(|columns| columns.contains(ident::fold(cname).as_ref()));
+        if col.pk > 0 && still_in_the_key {
             blocking.insert(format!(
                 "primary key on table `main.{t}` includes column `{c}`"
             ));

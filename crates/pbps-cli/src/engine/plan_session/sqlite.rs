@@ -1141,10 +1141,11 @@ mod tests {
         ));
     }
 
-    /// A rebuild's transaction takes the verdict as it commits, so the
-    /// rehearsal gets it from where apply does and says it as its own finding.
+    /// A rebuild that drops a column the engine's `DROP COLUMN` takes begins with
+    /// that statement, so a view that reads the column is refused by it, and the
+    /// rehearsal says so as it would for the plan that only dropped the column.
     #[test]
-    fn the_rehearsal_reaches_a_rebuilds_verdict_as_apply_does() {
+    fn the_rehearsal_names_the_drop_that_begins_a_rebuild_and_the_view_that_refuses_it() {
         use pbps_model::{
             ChangeSet, ColumnChange, IdsFile, PlanBaseline, PlanOrigin, PlannedChange, SavedPlan,
             TableChange, UidKind,
@@ -1258,46 +1259,17 @@ mod tests {
         let Some(crate::rehearsal::connected::Verdict::Refused(finding)) = verdict else {
             panic!("refused");
         };
-        assert_eq!(finding.id, "rehearsal.resolution", "{}", finding.message);
-        assert!(finding.message.contains("view `v`"), "{}", finding.message);
+        // The engine's own `DROP COLUMN` that begins the rebuild refuses the
+        // view, as the first of two plans would: the rehearsal says which
+        // statement, with the engine's words (DEC-3544.2).
+        assert_eq!(finding.id, "rehearsal.statement", "{}", finding.message);
+        assert!(
+            finding.message.contains("DROP COLUMN \"b\"") && finding.message.contains("view v"),
+            "{}",
+            finding.message
+        );
         // The rehearsal ran on a copy.
         now(conn.execute("SELECT b FROM v")).expect("untouched");
-
-        // The same statements in the transaction apply opens for them.
-        let framing =
-            pbps_dialect::Dialect::transaction_framing(&dialect, &pbps_model::SessionZone::utc());
-        let broken = crate::db::runtime().expect("a runtime").block_on(async {
-            let mut transaction = crate::plan_transaction::PlanTransaction::open(
-                &mut conn,
-                framing,
-                statements.statements(),
-            )
-            .await
-            .expect("opens");
-            for statement in statements.statements() {
-                transaction
-                    .conn()
-                    .execute(&statement.sql)
-                    .await
-                    .expect("runs");
-            }
-            let refused = transaction.commit(&ordered.changes).await.err();
-            let refused = refused.expect("apply refuses it too");
-            refused
-                .downcast_ref::<crate::plan_transaction::Unresolved>()
-                .expect("by the verdict")
-                .0
-                .clone()
-        });
-        assert!(!broken.is_empty());
-        for line in broken {
-            assert!(
-                finding.message.contains(&line),
-                "{line}: {}",
-                finding.message
-            );
-        }
-        now(conn.execute("SELECT b FROM v")).expect("rolled back");
     }
 
     #[test]

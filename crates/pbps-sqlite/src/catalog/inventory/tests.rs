@@ -2060,6 +2060,160 @@ fn rebuild_of(table: &str) -> Change {
     })
 }
 
+/// A rebuild whose declared table has the primary key `key`: what blocks a
+/// column's drop after it is judged against the table it writes.
+fn rebuild_keyed(table: &str, key: &[&str]) -> Change {
+    let Change::Table(TableChange::RebuildTable { mut after, .. }) = rebuild_of(table) else {
+        unreachable!("rebuild_of makes a rebuild")
+    };
+    after.primary_key = Some(PrimaryKey {
+        name: None,
+        columns: key.iter().map(|c| (*c).into()).collect(),
+        storage_parameters: Default::default(),
+        filegroup: None,
+    });
+    Change::Table(TableChange::RebuildTable {
+        rowid: Default::default(),
+        uid: uid(UidKind::Table, &format!("main.{table}")),
+        name: TableName::new("main", table),
+        before: Box::default(),
+        after,
+        layout: Box::default(),
+        statistics: false,
+        max_rows: pbps_model::DEFAULT_REBUILD_MAX_ROWS,
+    })
+}
+
+/// A rebuild writes the table as declared, so a foreign key of the table that
+/// the declaration no longer holds does not block the drop of its column,
+/// whatever name the catalog gave it, none included; one it still holds does,
+/// and so does a key another table holds to the column.
+#[test]
+fn a_rebuild_frees_the_columns_of_the_foreign_keys_it_does_not_write_back() {
+    let mut db = Fresh::file();
+    let c = db.connection();
+    c.execute_batch(
+        "CREATE TABLE p (id INTEGER PRIMARY KEY); \
+         CREATE TABLE t (a INTEGER REFERENCES p(id), b TEXT, \
+           c INTEGER, CONSTRAINT fk_c FOREIGN KEY (c) REFERENCES p(id)); \
+         CREATE TABLE k (x INTEGER REFERENCES t(b))",
+    )
+    .expect("setup");
+    let (stored, stored_ids) =
+        seed_stored(&[("p", &["id"]), ("t", &["a", "b", "c"]), ("k", &["x"])]);
+    let rebuild_holding = |held: &[(&str, &str)]| {
+        let Change::Table(TableChange::RebuildTable { mut after, .. }) = rebuild_of("t") else {
+            unreachable!("rebuild_of makes a rebuild")
+        };
+        for (name, column) in held {
+            after.foreign_keys.insert(
+                (*name).into(),
+                pbps_model::ForeignKey {
+                    columns: vec![(*column).into()],
+                    references_table: TableName::new("main", "p"),
+                    references_columns: vec!["id".into()],
+                    on_delete: Default::default(),
+                    on_update: Default::default(),
+                },
+            );
+        }
+        Change::Table(TableChange::RebuildTable {
+            rowid: Default::default(),
+            uid: uid(UidKind::Table, "main.t"),
+            name: TableName::new("main", "t"),
+            before: Box::default(),
+            after,
+            layout: Box::default(),
+            statistics: false,
+            max_rows: pbps_model::DEFAULT_REBUILD_MAX_ROWS,
+        })
+    };
+    let blocked = |held: &[(&str, &str)], column: &str| {
+        drop_eval(
+            c,
+            &stored,
+            &stored_ids,
+            vec![rebuild_holding(held), drop_col("t", column)],
+        )
+        .expect("reports")
+        .remove(0)
+        .blocking
+    };
+    // The unnamed key and the named one, each gone from the declaration.
+    assert!(blocked(&[], "a").is_empty());
+    assert!(blocked(&[("fk_c", "c")], "a").is_empty());
+    assert!(blocked(&[("fk_a", "a")], "c").is_empty());
+    // Negative: a key the declaration still holds, whatever it is called now,
+    // and the key of another table to the column, still refuse.
+    assert!(
+        blocked(&[("kept", "a")], "a")
+            .join("\n")
+            .contains("references column")
+    );
+    assert!(blocked(&[], "b").join("\n").contains("references column"));
+}
+
+/// The step of the drop check that matches a rebuilt table's stored foreign keys
+/// with the declared ones does work in proportion to their number: it folds each
+/// name a few times, not once for each pair of keys. Pinned by the count of
+/// foldings and not by a time (#3544).
+#[test]
+fn matching_a_rebuilt_tables_foreign_keys_grows_with_their_number_not_its_square() {
+    let folded_for = |n: usize| {
+        let mut db = Fresh::file();
+        let c = db.connection();
+        let cols: Vec<String> = (0..n)
+            .map(|i| format!("f{i} INTEGER REFERENCES p(id)"))
+            .collect();
+        c.execute_batch(&format!(
+            "CREATE TABLE p (id INTEGER PRIMARY KEY); CREATE TABLE t (x INTEGER, {})",
+            cols.join(", ")
+        ))
+        .expect("setup");
+        let mut names: Vec<String> = vec!["x".into()];
+        names.extend((0..n).map(|i| format!("f{i}")));
+        let refs: Vec<&str> = names.iter().map(String::as_str).collect();
+        let (stored, stored_ids) = seed_stored(&[("p", &["id"]), ("t", &refs)]);
+        let Change::Table(TableChange::RebuildTable { mut after, .. }) = rebuild_of("t") else {
+            unreachable!("rebuild_of makes a rebuild")
+        };
+        for i in 0..n {
+            after.foreign_keys.insert(
+                format!("k{i}").as_str().into(),
+                pbps_model::ForeignKey {
+                    columns: vec![format!("f{i}").as_str().into()],
+                    references_table: TableName::new("main", "p"),
+                    references_columns: vec!["id".into()],
+                    on_delete: Default::default(),
+                    on_update: Default::default(),
+                },
+            );
+        }
+        let rebuild = Change::Table(TableChange::RebuildTable {
+            rowid: Default::default(),
+            uid: uid(UidKind::Table, "main.t"),
+            name: TableName::new("main", "t"),
+            before: Box::default(),
+            after,
+            layout: Box::default(),
+            statistics: false,
+            max_rows: pbps_model::DEFAULT_REBUILD_MAX_ROWS,
+        });
+        super::drops::FOLDED.with(|count| count.set(0));
+        let reports =
+            drop_eval(c, &stored, &stored_ids, vec![rebuild, drop_col("t", "x")]).expect("reports");
+        // Every key is kept, so nothing blocks the drop of `x`.
+        assert!(reports[0].blocking.is_empty(), "{n}: {reports:#?}");
+        super::drops::FOLDED.with(|count| count.get())
+    };
+    let (few, many) = (folded_for(50), folded_for(200));
+    assert!(few > 0, "the step folds names");
+    assert!(
+        many <= 4 * few + 50,
+        "{few} foldings at 50 keys, {many} at 200"
+    );
+}
+
 /// A rebuild writes the table without the column or index, and a view that
 /// still resolves says nothing about it, so the drop is asked about as in place.
 #[test]
@@ -2090,7 +2244,10 @@ fn a_column_or_index_a_rebuild_leaves_out_is_blocked_as_in_place() {
     ] {
         let in_place = blocked(vec![drop.clone()]);
         assert!(!in_place[0].1.is_empty(), "{in_place:?}");
-        assert_eq!(blocked(vec![rebuild_of("items"), drop]), in_place);
+        assert_eq!(
+            blocked(vec![rebuild_keyed("items", &["id"]), drop]),
+            in_place
+        );
     }
     let view = blocked(vec![rebuild_of("items"), drop_col("items", "a")]);
     assert!(
@@ -2175,10 +2332,11 @@ fn a_part_that_needs_a_rebuild_is_not_refused_and_the_same_change_alone_is() {
     assert!(refused.to_string().contains("numbering"), "{refused}");
 }
 
-/// What the column and index checks still refuse inside a rebuild that also
-/// removes or replaces the thing they name. Nothing plans a rebuild yet.
+/// A rebuild that takes the primary key away frees the column the key held for
+/// the drop that follows it (DEC-3544.2); the index check still refuses a unique
+/// index the rebuild replaces.
 #[test]
-fn a_rebuild_does_not_yet_free_its_own_key_column_or_replaced_unique_index() {
+fn a_rebuild_frees_its_own_key_column_but_not_a_replaced_unique_index() {
     use pbps_model::ConstraintChange;
 
     let mut db = Fresh::file();
@@ -2207,6 +2365,26 @@ fn a_rebuild_does_not_yet_free_its_own_key_column_or_replaced_unique_index() {
         &stored,
         &stored_ids,
         vec![rebuild_of("t"), key, drop_col("t", "id")],
+    )
+    .expect("reports");
+    assert!(reports[0].blocking.is_empty(), "{reports:#?}");
+    // A key that still holds the column does not free it.
+    let kept = Change::Constraint(ConstraintChange::SetPrimaryKey {
+        table: t.clone(),
+        from: None,
+        to: Some(PrimaryKey {
+            name: None,
+            columns: vec!["id".into(), "k".into()],
+            storage_parameters: Default::default(),
+            filegroup: None,
+        }),
+        nonclustered: false,
+    });
+    let reports = drop_eval(
+        c,
+        &stored,
+        &stored_ids,
+        vec![rebuild_keyed("t", &["id", "k"]), kept, drop_col("t", "id")],
     )
     .expect("reports");
     assert!(

@@ -70,6 +70,11 @@ impl Dialect for Rebuilds {
         })
     }
 
+    /// As SQLite reads a name: with case ignored.
+    fn fold_ident<'a>(&self, ident: &'a str) -> std::borrow::Cow<'a, str> {
+        std::borrow::Cow::Owned(ident.to_ascii_lowercase())
+    }
+
     fn rebuild_performs(&self, change: &Change) -> bool {
         !matches!(change, Change::Column(ColumnChange::RenameColumn { .. }))
             && matches!(
@@ -98,7 +103,7 @@ impl Dialect for Rebuilds {
 
     pbps_dialect::answers_of!(
         MinimalDialect =>
-        normalize_type, type_change_risk, fold_ident, quote_ident, lexicon, validate_table,
+        normalize_type, type_change_risk, quote_ident, lexicon, validate_table,
         transaction_framing, probe_framing, implied_grants, retype_dependents,
         enum_rebuild_dependents, recollate_dependents, nullability_dependents,
         foreign_key_types_compatible, holds_descriptions, records_conversions,
@@ -522,11 +527,15 @@ fn a_change_of_name_or_column_beside_a_rebuild_is_refused_by_name() {
         "t",
         &[("a", "bigint", "a"), ("b", "int", "b"), ("c", "int", "c")],
     )]);
+    // A column `DROP COLUMN` takes stands beside the rebuild (DEC-3544.2).
     let dropping = side(&[("t", &[("a", "bigint", "a"), ("c", "int", "c")])]);
-    assert_eq!(
-        refused(&plain, &dropping, "t"),
-        separate("drop the column `b`", "alter column type")
-    );
+    fn beside(base: &(Schema, IdsFile), declared: &(Schema, IdsFile)) -> Vec<String> {
+        let planned = steps(&plan(base, declared, &facts(&[("t", 1)])));
+        assert_eq!(planned[0], "rebuild table t", "{planned:?}");
+        assert!(planned.contains(&"drop column t".to_owned()), "{planned:?}");
+        planned
+    }
+    beside(&plain, &dropping);
     let renaming = side(&[(
         "t",
         &[("a", "bigint", "a"), ("z", "int", "b"), ("c", "int", "c")],
@@ -536,10 +545,7 @@ fn a_change_of_name_or_column_beside_a_rebuild_is_refused_by_name() {
         separate("rename the column `b` to `z`", "alter column type")
     );
     let dropped = side(&[("t", &[("a", "bigint", "a")])]);
-    assert_eq!(
-        refused(&plain, &dropped, "t"),
-        separate("drop the column `b`", "alter column type")
-    );
+    beside(&plain, &dropped);
     let renamed = side(&[("t", &[("a", "bigint", "a"), ("z", "int", "b")])]);
     assert_eq!(
         refused(&plain, &renamed, "t"),
@@ -560,10 +566,8 @@ fn a_change_of_name_or_column_beside_a_rebuild_is_refused_by_name() {
 
     // A key's column with its constraint.
     let without = side(&[("t", &[("a", "int", "a")])]);
-    assert_eq!(
-        refused(&held, &without, "t"),
-        separate("drop the column `b`", "drop unique")
-    );
+    let planned = beside(&held, &without);
+    assert!(planned.contains(&"drop unique t".to_owned()), "{planned:?}");
     // A named check holds the dropped column, and its drop asks no rebuild.
     let check = |name: &str| {
         let name: pbps_model::ObjectLocalName = name.into();
@@ -577,15 +581,9 @@ fn a_change_of_name_or_column_beside_a_rebuild_is_refused_by_name() {
         })
     };
     let retyped = side(&[("t", &[("a", "bigint", "a")])]);
-    assert_eq!(
-        refused(&check("ck"), &retyped, "t"),
-        separate("drop the column `b`", "alter column type")
-    );
+    beside(&check("ck"), &retyped);
     // One whose drop only a rebuild makes.
-    assert_eq!(
-        refused(&check("unnamed_ck"), &without, "t"),
-        separate("drop the column `b`", "drop check")
-    );
+    beside(&check("unnamed_ck"), &without);
     // A column no statement adds or drops as declared.
     for declared in [
         c(|c| c.value_source = ValueSource::Default("now()".into())),
@@ -614,11 +612,15 @@ fn a_change_of_name_or_column_beside_a_rebuild_is_refused_by_name() {
         refused(&rowid, &plain, "t"),
         not_built("drop the column `rowid`")
     );
-    // Replaced under its name: another identity, and the drop is what moves.
+    // Replaced under its name: another identity, so the drop and the add of the
+    // name both move.
     let replaced = side(&[("t", &[("a", "bigint", "a"), ("b", "int", "again")])]);
     assert_eq!(
         refused(&plain, &replaced, "t"),
-        separate("drop the column `b`", "alter column type")
+        separate(
+            "drop the column `b`, add the column `b`",
+            "alter column type"
+        )
     );
     // Beside a column only a rebuild could add, one `ADD COLUMN` takes is not
     // named.
@@ -689,6 +691,59 @@ fn a_column_added_in_place_is_a_part_of_the_rebuild_beside_it() {
             "{needing}"
         );
     }
+}
+
+/// `DROP COLUMN` leaves the other columns where they are, so a rebuild beside it
+/// is planned, with the drop as one of its parts, whatever needs the rebuild:
+/// a retype, or the key that holds the dropped column itself (DEC-3544.2). A
+/// column dropped and added again under one name moves the others' names, and a
+/// column named like the rowid cannot be dropped in place: both stay refused.
+#[test]
+fn a_column_dropped_in_place_is_a_part_of_the_rebuild_beside_it() {
+    let held = edited(AB, |t| unique(t, "b"));
+    let without = side(&[("t", &[("a", "int", "a")])]);
+    let retyped = side(&[("t", &[("a", "bigint", "a")])]);
+    for (base, declared, needing) in [
+        (edited(AB, |_| {}), retyped.clone(), "alter column type"),
+        (held, without.clone(), "drop unique"),
+    ] {
+        let planned = steps(&plan(&base, &declared, &facts(&[("t", 1)])));
+        assert_eq!(planned[0], "rebuild table t", "{planned:?}");
+        assert!(planned.contains(&"drop column t".to_owned()), "{planned:?}");
+        assert!(planned.contains(&[needing, " t"].concat()), "{planned:?}");
+        // Offline there is no head, and the refusal is that of any rebuild.
+        let offline = plan(&base, &declared, &Hints::default());
+        assert_eq!(offline.errors, [], "{needing}");
+        assert_eq!(
+            unplanned_rebuilds(
+                Side {
+                    schema: &base.0,
+                    ids: &base.1
+                },
+                Side {
+                    schema: &declared.0,
+                    ids: &declared.1
+                },
+                &Rebuilds,
+                &offline.changes.changes,
+            )
+            .len(),
+            1,
+            "{needing}"
+        );
+    }
+    // Negative: the same name dropped and added is a replaced column, and a
+    // rowid-named drop is the rebuild's own; both are refused by name.
+    let plain = edited(AB, |_| {});
+    let again = side(&[("t", &[("a", "bigint", "a"), ("b", "int", "again")])]);
+    assert!(refused(&plain, &again, "t").contains("drop the column `b`, add the column `b`"),);
+    // The same name in another case is the same name to the engine.
+    let upper = side(&[("t", &[("a", "bigint", "a"), ("B", "int", "again")])]);
+    assert!(refused(&plain, &upper, "t").contains("drop the column `b`, add the column `B`"),);
+    // Negative: a name that differs in more than case is a column of its own.
+    let other = side(&[("t", &[("a", "bigint", "a"), ("bb", "int", "again")])]);
+    let planned = steps(&plan(&plain, &other, &facts(&[("t", 1)])));
+    assert_eq!(planned[0], "rebuild table t", "{planned:?}");
 }
 
 /// A column added in place may stand beside an edit of stored type words, which

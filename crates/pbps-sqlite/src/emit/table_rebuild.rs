@@ -11,8 +11,9 @@ use std::collections::{BTreeMap, BTreeSet};
 
 use pbps_dialect::{Created, DialectError, NewKey, RebuildCheck, RebuildSequence, WrittenTable};
 use pbps_model::{
-    Change, ColumnChange, ColumnName, ConstraintChange, DropGuard, IndexChange, ModuleChange,
-    ModuleKind, PlannedChange, RowidColumns, Table, TableChange, TableName, ValueSource,
+    Change, ColumnChange, ColumnName, ConstraintChange, DropGuard, IndexChange, IndexKey,
+    ModuleChange, ModuleKind, PlannedChange, RowidColumns, Table, TableChange, TableName,
+    ValueSource,
 };
 
 use super::{Sql, column, index, local, need, qualified, statement, table};
@@ -326,6 +327,10 @@ fn each_rebuild_stands_whole(changes: &[PlannedChange]) -> Result<(), DialectErr
     Ok(())
 }
 
+/// What SQLite allows a table, or a list of result columns, by default
+/// (`SQLITE_MAX_COLUMN`).
+const COLUMN_LIMIT: usize = 2000;
+
 /// Whether no rebuild is ahead of the one at `head`. Read backwards: a later
 /// rebuild meets the one before it within that one's changes, so asking it of
 /// every head reads the plan once, whatever stands ahead of the first.
@@ -418,6 +423,13 @@ pub(crate) fn emit(changes: &[PlannedChange], head: usize) -> Sql {
     // `1.00` and `1.0`, DEC-3544.1).
     let mut added: BTreeSet<&ColumnName> = BTreeSet::new();
     let mut in_place: BTreeSet<&ColumnName> = BTreeSet::new();
+    // `DROP COLUMN` takes the columns it can, from the table that stands, and
+    // the rebuild does not write them. Where the table holds such a column in
+    // a key, a check or an index the rebuild itself takes away, the engine
+    // refuses the drop while that stands: it is made after the rebuild, which
+    // writes the column once more where it stood, as the plan that releases
+    // the column would (DEC-3544.2).
+    let (mut early, mut late): (Vec<&ColumnName>, Vec<&ColumnName>) = (Vec::new(), Vec::new());
     for planned in parts(changes, head, name) {
         if let Change::Column(ColumnChange::AddColumn { name, .. }) = &planned.change {
             added.insert(name);
@@ -425,6 +437,40 @@ pub(crate) fn emit(changes: &[PlannedChange], head: usize) -> Sql {
                 in_place.insert(name);
             }
         }
+        if let Change::Column(ColumnChange::DropColumn { column, .. }) = &planned.change
+            && need::reason(&planned.change).is_none()
+        {
+            if held(before, &column.name) {
+                late.push(&column.name);
+            } else {
+                early.push(&column.name);
+            }
+        }
+    }
+    // One name dropped and added is a replaced column, which the differ refuses
+    // beside a rebuild; a plan written by hand would list it twice in the copy.
+    if let Some(column) = early
+        .iter()
+        .chain(&late)
+        .find(|c| listed(added.iter().copied(), c))
+    {
+        return Err(invalid(format!(
+            "the rebuild of `{shown}`: the column `{}` is dropped and added in one plan (#3544)",
+            column.shown()
+        )));
+    }
+    // The engine's `DROP COLUMN` refuses the last column, and a plan that
+    // replaces every column has no route today (#3544).
+    if (!early.is_empty() || !late.is_empty())
+        && in_place.is_empty()
+        && before
+            .columns
+            .keys()
+            .all(|column| listed(early.iter().chain(&late).copied(), column))
+    {
+        return Err(invalid(format!(
+            "the rebuild of `{shown}`: it drops every column the table has and adds none that `ADD COLUMN` takes, and SQLite refuses to drop the last column (#3544)"
+        )));
     }
     // The risk gate reads the plan's statement, so it is held to the tables.
     if *rowid != RowidColumns::between(alias(before), alias(after)) {
@@ -438,14 +484,23 @@ pub(crate) fn emit(changes: &[PlannedChange], head: usize) -> Sql {
     let kept: Vec<&ColumnName> = before
         .columns
         .keys()
-        .filter(|column| after.columns.contains_key(*column) && !added.contains(column))
+        .filter(|column| {
+            (after.columns.contains_key(*column) && !added.contains(column))
+                || listed(late.iter().copied(), column)
+        })
         .collect();
     let mut written = (**after).clone();
     written.columns = kept
         .iter()
         .copied()
         .chain(after.columns.keys().filter(|column| !kept.contains(column)))
-        .map(|column| (column.clone(), after.columns[column].clone()))
+        .map(|column| {
+            let found = after
+                .columns
+                .get(column)
+                .unwrap_or_else(|| &before.columns[column]);
+            (column.clone(), found.clone())
+        })
         .collect();
 
     // The name is validated as declared: validation keeps the intermediate
@@ -529,11 +584,64 @@ pub(crate) fn emit(changes: &[PlannedChange], head: usize) -> Sql {
         .keys()
         .filter(|column| in_place.contains(column));
     let mut out = Vec::new();
+    // One order: the drops go ahead of the adds, so that a table at the
+    // engine's column limit has room for what is added, as the plan that drops
+    // first has, except that where they would take every column the engine
+    // refuses to drop the last one while none stands: that one waits for the
+    // adds. Either way the result is what two plans leave: an added column goes
+    // to the end and a drop moves no other.
+    let behind = before
+        .columns
+        .keys()
+        .all(|column| listed(early.iter().copied(), column))
+        .then(|| before.columns.keys().next_back())
+        .flatten();
+    let ahead: Vec<&ColumnName> = early
+        .iter()
+        .copied()
+        .filter(|column| Some(*column) != behind)
+        .collect();
+    for column in &ahead {
+        out.extend(column::drop_column(name, column)?);
+    }
     for column in filled.clone() {
         out.extend(column::add(name, column, &written.columns[column])?);
     }
+    if let Some(column) = behind {
+        out.extend(column::drop_column(name, column)?);
+    }
     for column in kept.iter().copied().chain(filled) {
         columns.push(local(column.raw())?);
+    }
+    // The engine refuses a table, and a list of result columns, of more than
+    // `SQLITE_MAX_COLUMN` (2,000 unless the library is built otherwise, as the
+    // bundled one is not). A column held by what the rebuild takes away stays in
+    // the written table until the rebuild is done, and the copy lists the rowid
+    // too, so one plan can need more room than the two plans it replaces. It is
+    // said here by name, with the count, before any statement is run, and not
+    // left to the engine's words at the rehearsal (#3544).
+    let at_the_adds = before.columns.len() - ahead.len() + in_place.len();
+    let (written_width, copy_width) = (written.columns.len(), columns.len());
+    let over = [
+        (
+            at_the_adds,
+            "the table would hold {n} columns while the adds run",
+        ),
+        (written_width, "the table it writes would hold {n} columns"),
+        (
+            copy_width,
+            "its copy would list {n} columns, the rowid included",
+        ),
+    ]
+    .into_iter()
+    .find(|(width, _)| *width > COLUMN_LIMIT);
+    if let Some((width, what)) = over {
+        // Facts only: whether another sequence of plans fits depends on keys and
+        // rowids this does not simulate.
+        return Err(invalid(format!(
+            "the rebuild of `{shown}`: {}, and SQLite allows {COLUMN_LIMIT} (#3544)",
+            what.replace("{n}", &width.to_string())
+        )));
     }
     // Nothing to list: no column stays and an added column is the rowid. The
     // table then holds no row, so there is no copy to write.
@@ -578,6 +686,9 @@ pub(crate) fn emit(changes: &[PlannedChange], head: usize) -> Sql {
             &written.indexes[index_name],
         )?);
     }
+    for column in &late {
+        out.extend(column::drop_column(name, column)?);
+    }
     // `DROP TABLE` took the table's statistics. Inside the transaction, so a
     // later failure takes these back with the rest (DEC-3291.4). Qualified:
     // `ANALYZE "main"` alone is the whole database.
@@ -587,6 +698,39 @@ pub(crate) fn emit(changes: &[PlannedChange], head: usize) -> Sql {
     // Asked before the rebuild's first statement, whichever that is.
     out[0].rebuild = Some(check);
     Ok(out)
+}
+
+/// Whether `table` holds `column` in a key, a foreign key, a check or an index:
+/// what the rebuild takes away with the column, and what the engine's own
+/// `DROP COLUMN` refuses while it stands. A check or a predicate is read as
+/// text, by the scanner the order uses, which may hold more than reads (it only
+/// moves the drop behind the rebuild, where it is as right) and holds a name in
+/// any of the engine's spellings of it.
+fn held(table: &Table, column: &ColumnName) -> bool {
+    let names = |list: &[ColumnName]| list.iter().any(|c| ident::same(c.raw(), column.raw()));
+    // The one reading of "this text reads that column", the order's own.
+    let spelled = |text: &str| crate::ordering::may_read_column(text, column.raw());
+    table
+        .primary_key
+        .as_ref()
+        .is_some_and(|k| names(&k.columns))
+        || table.unique.values().any(|u| names(&u.columns))
+        || table.foreign_keys.values().any(|k| names(&k.columns))
+        || table.checks.values().any(|c| spelled(&c.expression))
+        || table.indexes.values().any(|i| {
+            names(&i.include)
+                || i.filter.as_deref().is_some_and(spelled)
+                || i.columns.iter().any(|k| match &k.key {
+                    IndexKey::Column(c) => ident::same(c.raw(), column.raw()),
+                    IndexKey::Expression(text) => spelled(text),
+                })
+        })
+}
+
+/// Whether `column` is one of `list`, as SQLite compares names: with ASCII case
+/// ignored.
+fn listed<'a>(mut list: impl Iterator<Item = &'a ColumnName>, column: &ColumnName) -> bool {
+    list.any(|found| ident::same(found.raw(), column.raw()))
 }
 
 /// What the plan does to the order of the tables and to the keys between them,
