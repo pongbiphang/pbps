@@ -4504,8 +4504,22 @@ mod tests {
                     .any(|p| p.pour.as_ref().is_some_and(|q| q.counts.is_empty())),
             "{report:#?}"
         );
-        // `inet -> cidr` raises nothing on a host bit, so the rows it changes
-        // are still counted beside the pour; a narrowing that raises is not.
+        // `inet -> cidr` raises nothing on a host bit, so it is not poured
+        // and the rows it changes are still counted, an array's included; a
+        // narrowing that raises is poured.
+        for (from, to) in [("inet", "cidr"), ("inet[]", "cidr[]")] {
+            let mut cidr = retype(None, true);
+            if let Change::Column(ColumnChange::AlterColumnType { from: f, to: t, .. }) = &mut cidr
+            {
+                *f = ty(from);
+                *t = ty(to);
+            }
+            let report = preflight(&set(vec![cidr]));
+            assert!(
+                report.probes.iter().all(|p| p.pour.is_none()),
+                "{report:#?}"
+            );
+        }
         let mut cidr = retype(None, true);
         if let Change::Column(ColumnChange::AlterColumnType { from, to, .. }) = &mut cidr {
             *from = ty("inet");
@@ -4513,10 +4527,8 @@ mod tests {
         }
         let report = preflight(&set(vec![cidr]));
         assert!(
-            report.probes.len() == 2
-                && report.probes.iter().any(|p| p.pour.is_none()
-                    && p.description == "values in app.t.v that cannot become cidr"
-                    && p.sql.contains("::cidr::inet")),
+            matches!(report.probes.as_slice(), [p] if p.description == "values in app.t.v that cannot become cidr"
+                && p.sql.contains("::cidr::inet")),
             "{report:#?}"
         );
         assert!(
@@ -4619,9 +4631,24 @@ mod tests {
                 && pour.rows.contains("SELECT \"v\" FROM"),
             "{pour:#?}"
         );
-        // Negative: a domain over another replacement, or with no `Create`
-        // before its retype, keeps today's probe.
+        // Negative: a domain over another replacement, with no `Create` before
+        // its retype, or whose base change clears host bits without an
+        // error, keeps today's probe.
+        let inet = || pbps_model::ManagedType::Domain {
+            base: "cidr".parse().unwrap(),
+            collation: None,
+            default: None,
+            not_null: false,
+            checks: Default::default(),
+        };
+        let clears = pbps_model::ValueChange::Cast {
+            from: "inet".parse().unwrap(),
+            to: "cidr".parse().unwrap(),
+            arrays: 0,
+            using: None,
+        };
         for changes in [
+            vec![create(inet(), None), retype(false, clears)],
             vec![
                 create(domain(), Some("app.tmp2".parse().unwrap())),
                 retype(false, cast.clone()),

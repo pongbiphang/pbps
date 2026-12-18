@@ -32,25 +32,30 @@ const REFUSING: &[&str] = &["22", "23", "0A000", "42804"];
 /// question cannot be asked.
 ///
 /// Partitions and inheritance children are read through the table, as the
-/// `ALTER` reaches them, so the page bound is the largest of them. The last
-/// batch runs to the end of any of them, so a row added since the size was read
-/// is not missed. Row security filters the copy without an error, so a table
-/// it is active on is not poured at all (DEC-1172.3).
+/// `ALTER` reaches them, and one batch reads its page range from each of them.
+/// So the range is [`PAGES`] shared among the relations that hold rows, and
+/// the batches run to the largest of them. The last batch runs to the end of
+/// any of them, so a row added since the size was read is not missed. Row
+/// security filters the copy without an error, so a table it is active on is
+/// not poured at all (DEC-1172.3).
 fn batches(table: &str) -> String {
     let relation = format!("{}::pg_catalog.regclass", value_literal(table));
     format!(
         "WITH RECURSIVE tree(oid) AS (\n\
          \x20 SELECT {relation}::pg_catalog.oid\n\
          \x20 UNION ALL SELECT i.inhrelid FROM pg_catalog.pg_inherits AS i JOIN tree AS t ON i.inhparent = t.oid\n\
-         ), pages(n) AS (\n\
+         ), pages(n, step) AS (\n\
          \x20 SELECT COALESCE(pg_catalog.max(pg_catalog.pg_relation_size(t.oid)), 0)\n\
-         \x20   / pg_catalog.current_setting('block_size')::pg_catalog.int8 FROM tree AS t\n\
+         \x20     / pg_catalog.current_setting('block_size')::pg_catalog.int8,\n\
+         \x20   pg_catalog.greatest(1, {PAGES} / pg_catalog.greatest(1,\n\
+         \x20     pg_catalog.count(*) FILTER (WHERE c.relkind <> 'p')))::pg_catalog.int8\n\
+         \x20 FROM tree AS t JOIN pg_catalog.pg_class AS c ON c.oid = t.oid\n\
          )\n\
          SELECT b AS first,\n\
-         \x20 CASE WHEN b + {PAGES} > p.n THEN 4294967295 ELSE b + {PAGES} END::pg_catalog.int8 AS last,\n\
+         \x20 CASE WHEN b + p.step > p.n THEN 4294967295 ELSE b + p.step END::pg_catalog.int8 AS last,\n\
          \x20 CASE WHEN pg_catalog.row_security_active({relation}) THEN\n\
          \x20   'row security would hide rows from the copy' END AS unasked\n\
-         FROM pages AS p, pg_catalog.generate_series(0::pg_catalog.int8, p.n, {PAGES}) AS b;"
+         FROM pages AS p, pg_catalog.generate_series(0::pg_catalog.int8, p.n, p.step) AS b;"
     )
 }
 
@@ -99,7 +104,8 @@ pub(super) fn conversion(
 /// from the plan's own `Create` step (ADR-0021).
 ///
 /// `None` keeps today's probe. An enum's removed labels stay an exact count,
-/// which names the labels and the rows (DEC-3442.2). A replacement built over
+/// which names the labels and the rows, and so does a base change that clears
+/// host bits without an error (DEC-3442.2). A replacement built over
 /// another replacement needs that one made first, which waits for the copy to
 /// replay earlier steps.
 #[allow(clippy::wildcard_enum_match_arm)] // Only the rebuild's own `Create` makes its replacement.
@@ -124,9 +130,12 @@ pub(super) fn rebuild(
     else {
         return None;
     };
-    let pbps_model::ValueChange::Cast { .. } = values.as_ref() else {
+    let pbps_model::ValueChange::Cast { from, to, .. } = values.as_ref() else {
         return None;
     };
+    if crate::types::changes_silently(from, to) {
+        return None;
+    }
     let definition = earlier.iter().find_map(|p| match &p.change {
         Change::TypeValue(TypeValueChange::EnumRebuild {
             uid: of,

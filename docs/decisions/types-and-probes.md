@@ -6822,9 +6822,10 @@ Nothing is copied where no earlier step touches what the question reads, nor at
 The pour answers whether the engine refuses a value (DEC-3442.1). Two questions
 it would answer worse keep their counts:
 
-- **`inet -> cidr`** clears host bits without an error, so every row goes into
-  the copy and the pour sees nothing. The rows it changes are still counted, by
-  the one comparison of DEC-1634.1: `(v) <> (v)::cidr::inet`.
+- **`inet -> cidr`** clears host bits without an error, so every row would go
+  into the copy and the pour would see nothing. It is not poured, an array's
+  elements and a domain's base change included, and the rows it changes are
+  still counted by the one comparison of DEC-1634.1: `(v) <> (v)::cidr::inet`.
 - **An enum's removed labels** stay an exact count. It names the labels and the
   rows, where a pour could only say that one value was refused (SQLSTATE 22P02).
   The count is exact without a rule about the type: a label is in the

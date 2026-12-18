@@ -27374,6 +27374,44 @@ async fn a_conversion_is_poured_batch_by_batch_and_answered_by_the_engine() {
             .unwrap(),
         PourAnswer::Refused("22003".to_owned())
     );
+    // One batch reads its page range from every partition, so the range is
+    // shared among them: 8 pages over four partitions of several pages each
+    // is 2 pages a batch, and never 8 from each.
+    conn.execute(&format!(
+        "CREATE TABLE {s}.q (id integer, v numeric) PARTITION BY LIST (id);
+         CREATE TABLE {s}.q0 PARTITION OF {s}.q FOR VALUES IN (0) WITH (fillfactor = 10);
+         CREATE TABLE {s}.q1 PARTITION OF {s}.q FOR VALUES IN (1) WITH (fillfactor = 10);
+         CREATE TABLE {s}.q2 PARTITION OF {s}.q FOR VALUES IN (2) WITH (fillfactor = 10);
+         CREATE TABLE {s}.q3 PARTITION OF {s}.q FOR VALUES IN (3) WITH (fillfactor = 10);
+         INSERT INTO {s}.q SELECT g % 4, g FROM pg_catalog.generate_series(1, 800) AS g;"
+    ))
+    .await
+    .unwrap();
+    let mut shared = pour_of(&retype("q", "integer", None, true));
+    shared.batches = shared.batches.replace("65536", "8");
+    let ranges: Vec<(i64, i64)> = conn
+        .query(&shared.batches)
+        .await
+        .unwrap()
+        .iter()
+        .map(|r| {
+            (
+                r.try_get_at::<i64>(0).unwrap().unwrap(),
+                r.try_get_at::<i64>(1).unwrap().unwrap(),
+            )
+        })
+        .collect();
+    assert!(ranges.len() > 2, "{ranges:?}");
+    assert!(
+        ranges[..ranges.len() - 1]
+            .iter()
+            .all(|(first, last)| last - first == 2),
+        "{ranges:?}"
+    );
+    assert_eq!(
+        conn.pour(&shared).await.unwrap(),
+        PourAnswer::Counted(Vec::new())
+    );
     // Negatives: a write, or a sequence advanced, under the read-only
     // transaction is no answer about the data, and nothing is written.
     conn.execute(&format!(
@@ -27393,7 +27431,7 @@ async fn a_conversion_is_poured_batch_by_batch_and_answered_by_the_engine() {
             .await
             .unwrap();
         assert!(
-            matches!(&answer, PourAnswer::Unchecked(why) if why.contains("read-only")),
+            matches!(&answer, PourAnswer::Unchecked(why) if why.contains("SQLSTATE 25006")),
             "{using}: {answer:?}"
         );
     }

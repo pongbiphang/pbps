@@ -1051,13 +1051,20 @@ impl Conn {
                     return PourAnswer::Unchecked(e.to_string());
                 }
             }
+            // Only the code is kept: the server's text may quote a stored
+            // value, a routine's message among them (DECISIONS 455).
             if let Err(e) = self
                 .execute_with(&pour.rows, &[first.into(), end.into()])
                 .await
             {
                 return match e.server_error_code() {
                     Some(code) if pour.refuses(&code) => PourAnswer::Refused(code),
-                    _ => PourAnswer::Unchecked(e.to_string()),
+                    Some(code) => PourAnswer::Unchecked(format!(
+                        "the rows stopped on SQLSTATE {code}, which is not a value the change refuses"
+                    )),
+                    None => {
+                        PourAnswer::Unchecked("the rows stopped without an SQLSTATE".to_owned())
+                    }
                 };
             }
             for (count, total) in pour.counts.iter().zip(totals.iter_mut()) {

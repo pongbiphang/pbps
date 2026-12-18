@@ -130,7 +130,12 @@ pub(super) fn preflight<'v, 'p: 'v>(
             };
             // The engine judges the conversion where it meets the stored
             // values: the rows poured into a copy of the new type (ADR-0021).
-            if sources.is_none() && names.values_as_stored(column) {
+            // One that changes a value without an error keeps its count.
+            let silent = matches!(
+                (crate::types::normalize(from), crate::types::normalize(to)),
+                (Ok(from), Ok(to)) if crate::types::changes_silently(&from, &to)
+            );
+            if sources.is_none() && !silent && names.values_as_stored(column) {
                 let Ok(target) = crate::types::normalize(to) else {
                     return Ok(skip(change, "the conversion's target type cannot be normalized", unchecked));
                 };
@@ -153,23 +158,10 @@ pub(super) fn preflight<'v, 'p: 'v>(
                         ),
                         format!("({expression})"),
                     ),
-                    None => {
-                        // A host bit `inet -> cidr` clears raises nothing, so
-                        // the pour cannot see it and it is counted as before.
-                        let silently = crate::types::normalize(from)
-                            .ok()
-                            .and_then(|from| crate::types::changes_silently(&from, &target, &quoted));
-                        if let Some(fails) = silently {
-                            out.push(Probe::new(
-                                format!("values in {} that cannot become {}", column.shown(), target.shown()),
-                                format!(
-                                    "SELECT {} AS n FROM {table}\n WHERE {quoted} IS NOT NULL AND ({fails});",
-                                    saturated_count("count(*)")
-                                ),
-                            ));
-                        }
-                        (format!("the conversion of {} to {}", column.shown(), target.shown()), quoted)
-                    }
+                    None => (
+                        format!("the conversion of {} to {}", column.shown(), target.shown()),
+                        quoted,
+                    ),
                 };
                 out.push(Probe::poured(what, pour::conversion(&table, &target.raw().to_string(), &value, Vec::new(), counts)));
                 return Ok(out);

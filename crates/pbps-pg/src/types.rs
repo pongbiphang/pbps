@@ -1244,17 +1244,16 @@ pub(crate) fn assignment_refuses(to: &ColumnType, value: &str) -> Option<String>
     None
 }
 
-/// What `ALTER COLUMN … TYPE` changes **without an error**, over `value`:
-/// `inet -> cidr` clears the host bits (DEC-1634.1). The engine accepts every
-/// such row, so a pour into the new type cannot see it (ADR-0021), and it is
-/// counted beside the pour by the one comparison [`cannot_become`] holds.
-pub(crate) fn changes_silently(from: &ColumnType, to: &ColumnType, value: &str) -> Option<String> {
-    match (family(from), family(to)) {
-        (Family::Inet { cidr: false }, Family::Inet { cidr: true }) => {
-            cannot_become(from, to, value)
-        }
-        _ => None,
-    }
+/// Whether `ALTER COLUMN … TYPE` from `from` to `to` changes a value
+/// **without an error**: `inet -> cidr` clears the host bits (DEC-1634.1),
+/// read element by element. The engine accepts every such row, so a pour into
+/// the new type would see nothing, and the conversion keeps the count
+/// [`cannot_become`] makes (DEC-3442.2).
+pub(crate) fn changes_silently(from: &ColumnType, to: &ColumnType) -> bool {
+    matches!(
+        (family(&from.element()), family(&to.element())),
+        (Family::Inet { cidr: false }, Family::Inet { cidr: true })
+    )
 }
 
 /// What a stored value must satisfy for `ALTER COLUMN … TYPE` to **fail** on
