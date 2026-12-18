@@ -7203,8 +7203,11 @@ fn a_tables_only_column_is_replaced_under_another_name_and_not_its_own() {
     dropped(&p, "main.t.z");
     p.pbps(&["plan"]);
     committed(&p);
-    refused_against_the_database(&p, "the column `b` is dropped and added in one plan");
-    refused_against_the_database(&p, "it is the last column the table has");
+    refused_against_the_database(&p, "is dropped and added in one plan");
+    refused_against_the_database(
+        &p,
+        "every column of the table is replaced under its own name",
+    );
 }
 
 /// A view that reads a replaced column is declared before and after, so it is
@@ -7267,4 +7270,54 @@ fn a_view_over_a_replaced_column_is_made_again_over_the_new_one() {
             "{tag}"
         );
     }
+}
+
+/// Where the plan drops every column, the one that waits for the adds is a
+/// column it does not add again: `(a, b)` made `(b, d)` with a new `b` and a
+/// unique over it is `DROP b; ADD b; ADD d; DROP a`, and leaves what two plans
+/// leave (DEC-3544.3).
+#[test]
+fn every_column_dropped_with_one_replaced_waits_on_a_column_that_is_not() {
+    let both = |a: &str, b: &str, rest: &str| format!("table: main.t\ncolumns:\n{a}{b}{rest}");
+    let rows = "INSERT INTO t(rowid, a, b) VALUES (7, 'x', 'p'), (40, 'y', 'q')";
+    let end = both(
+        "  b: {type: integer}\n",
+        "  d: {type: text}\n",
+        "unique:\n  uq: [b]\n",
+    );
+    let start = both("  a: {type: text}\n", "  b: {type: text}\n", "");
+    let kept_a = both("  a: {type: text}\n", "", "");
+    let build = |tag: &str| {
+        let p = SqliteProject::new(tag);
+        p.write_schema("main.t.yml", &start);
+        let p = deployed(p, rows, &[]);
+        p.write_schema("main.t.yml", &kept_a);
+        dropped(&p, "main.t.b");
+        p
+    };
+    let read = |p: &SqliteProject| {
+        [
+            "SELECT sql FROM sqlite_schema WHERE name = 't'",
+            "SELECT rowid || ':' || quote(b) || quote(d) FROM t ORDER BY rowid",
+            "SELECT name FROM pragma_table_xinfo('t')",
+            "SELECT count(*) || '' FROM pragma_foreign_key_check",
+            "SELECT integrity_check FROM pragma_integrity_check",
+        ]
+        .map(|sql| names(&p.db, sql))
+    };
+    let one = build("every-one");
+    one.pbps(&["plan"]);
+    one.write_schema("main.t.yml", &end);
+    dropped(&one, "main.t.a");
+    one_plan(&one, "one.plan.json", REBUILD);
+    let two = build("every-two");
+    one_plan(&two, "first.plan.json", "destructive");
+    two.write_schema("main.t.yml", &end);
+    dropped(&two, "main.t.a");
+    one_plan(&two, "second.plan.json", REBUILD);
+    let made = read(&one);
+    assert_eq!(made, read(&two));
+    assert_eq!(made[1], ["7:NULLNULL", "40:NULLNULL"]);
+    assert_eq!(made[2], ["b", "d"]);
+    assert_eq!(made[4], ["ok"]);
 }

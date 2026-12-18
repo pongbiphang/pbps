@@ -3678,8 +3678,8 @@ The plan is refused by name, and no plan file is written:
   column `ADD COLUMN` takes is added by the same plan, and a column `DROP COLUMN`
   takes is dropped by it, each as a part of the rebuild (DEC-3544.1,
   DEC-3544.2); so is one dropped and added again under its own name, except
-  where what the rebuild takes away holds the old column, where it is the
-  table's last, or where the new one needs the rebuild to be written, each
+  where what the rebuild takes away holds the old column, where every
+  column of the table is replaced, or where the new one needs the rebuild to be written, each
   refused by name (DEC-3544.3). Offline too. The refusal asks
   for the column or name change and the other changes in separate plans, and
   promises nothing about them: each is checked when it is made, and may itself

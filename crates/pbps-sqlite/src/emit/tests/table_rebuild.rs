@@ -2765,8 +2765,8 @@ fn a_replaced_column_is_dropped_then_added_ahead_of_the_rebuild_and_copied_once(
             create.sql
         );
     }
-    // Negative: the last column, replaced, would be added under its own name
-    // before the engine lets it go.
+    // Negative: every column replaced under its own name has no column to wait
+    // for the adds.
     let only = table(&[("a", col("text"))]);
     let after = table(&[("a", col("integer"))]);
     let said = emitted(&[
@@ -2777,7 +2777,8 @@ fn a_replaced_column_is_dropped_then_added_ahead_of_the_rebuild_and_copied_once(
     .expect_err("last")
     .to_string();
     assert!(
-        said.contains("dropped and added in one plan") && said.contains("last column"),
+        said.contains("dropped and added in one plan")
+            && said.contains("every column of the table is replaced"),
         "{said}"
     );
     // Negative: an add only the rebuild could write would leave the name twice.
@@ -2799,4 +2800,52 @@ fn a_replaced_column_is_dropped_then_added_ahead_of_the_rebuild_and_copied_once(
         said.contains("dropped and added in one plan") && said.contains("name twice"),
         "{said}"
     );
+}
+
+/// Where every column goes, the one that waits for the adds is the last that the
+/// plan does not add again under its name; the replaced ones go first and are
+/// added at once (DEC-3544.3).
+#[test]
+fn the_column_that_waits_for_the_adds_is_one_that_is_not_replaced() {
+    let before = table(&[("a", col("text")), ("b", col("text"))]);
+    let after = table(&[("b", col("integer")), ("d", col("text"))]);
+    let out = emitted(&[
+        rebuild(&before, &after),
+        drop_column("a"),
+        drop_column("b"),
+        add_column("b", col("integer")),
+        add_column("d", col("text")),
+    ])
+    .expect("emits");
+    let order: Vec<&str> = out
+        .iter()
+        .map(|s| s.sql.as_str())
+        .filter(|sql| sql.contains("ADD COLUMN") || sql.contains("DROP COLUMN"))
+        .collect();
+    assert_eq!(
+        order,
+        [
+            "ALTER TABLE main.\"t\" DROP COLUMN \"b\";",
+            "ALTER TABLE main.\"t\" ADD COLUMN \"b\" integer;",
+            "ALTER TABLE main.\"t\" ADD COLUMN \"d\" text;",
+            "ALTER TABLE main.\"t\" DROP COLUMN \"a\";"
+        ]
+    );
+    // The same name in another case is the same column.
+    let after = table(&[("B", col("integer")), ("d", col("text"))]);
+    let out = emitted(&[
+        rebuild(&before, &after),
+        drop_column("a"),
+        drop_column("b"),
+        add_column("B", col("integer")),
+        add_column("d", col("text")),
+    ])
+    .expect("emits");
+    let engine: Vec<&str> = out
+        .iter()
+        .map(|s| s.sql.as_str())
+        .filter(|sql| sql.contains("ADD COLUMN") || sql.contains("DROP COLUMN"))
+        .collect();
+    assert!(engine[0].contains("DROP COLUMN \"b\""), "{engine:?}");
+    assert!(engine[3].contains("DROP COLUMN \"a\""), "{engine:?}");
 }

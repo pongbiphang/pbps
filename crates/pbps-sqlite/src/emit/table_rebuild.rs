@@ -448,12 +448,21 @@ pub(crate) fn emit(changes: &[PlannedChange], head: usize) -> Sql {
         }
     }
     // `behind`: where the drops would take every column, the engine refuses to
-    // drop the last one while none stands, so that one waits for the adds.
-    let behind = before
+    // drop the last one while none stands, so one waits for the adds: the last
+    // column the plan does not add again under its name, which the add would
+    // find standing. With none, every column is replaced and no order exists.
+    let every = before
         .columns
         .keys()
-        .all(|column| listed(early.iter().copied(), column))
-        .then(|| before.columns.keys().next_back())
+        .all(|column| listed(early.iter().copied(), column));
+    let behind = every
+        .then(|| {
+            before
+                .columns
+                .keys()
+                .rev()
+                .find(|column| !listed(added.iter().copied(), column))
+        })
         .flatten();
     // One name dropped and added is a replaced column: the plans that make it
     // are the drop, then the add, and one plan runs the same two statements
@@ -475,16 +484,13 @@ pub(crate) fn emit(changes: &[PlannedChange], head: usize) -> Sql {
         .filter(|c| listed(dropped.iter().copied(), c))
     {
         let why = if !in_place.contains(column) {
-            "the rebuild itself would write the new column, and the table it writes would hold the name twice: \
-             drop the column in one plan and add it in the next"
+            "the rebuild itself would write the new column, and the table it writes would hold the name twice"
         } else if listed(late.iter().copied(), column) {
             "the drop waits for the rebuild, which takes away what holds the column, and the add cannot run \
-             while the old column stands: make the plan that releases the column, then drop it and add it \
-             in the next"
-        } else if behind.is_some_and(|last| ident::same(last.raw(), column.raw())) {
-            "it is the last column the table has, which SQLite will not drop before the new one is added, \
-             and will not add under its own name: add the column under another name, drop this one, and \
-             rename in a later plan"
+             while the old column stands"
+        } else if every && behind.is_none() {
+            "every column of the table is replaced under its own name, and SQLite will not drop the last \
+             column of a table while no other stands"
         } else {
             continue;
         };

@@ -3832,9 +3832,10 @@ refuses to drop) are refused as before, by name.
   the rebuild's check, a saved plan's format; not done (the maintainer was asked
   and has not answered).
 - **The column limit** (2,000 by default; the bundled library has it). The
-  drops that go early are written before the adds, but the last of them where
-  they would take every column (the engine refuses to drop the last while none
-  stands): that one waits for the adds, so the table holds at most one old
+  drops that go early are written before the adds, but one of them where they
+  would take every column (the engine refuses to drop the last while none
+  stands), the last column the plan does not add again under its name (DEC-3544.3):
+  that one waits for the adds, so the table holds at most one old
   column beside the new ones. A column that what the rebuild takes away holds
   stays in the written table until the rebuild is done, and the copy lists the
   rowid too, so one plan can need more room than the two plans it replaces. The
@@ -3918,12 +3919,14 @@ nothing, and then the trait drops the defaults.
   the plan), each with the plans to make instead: (1) the old column is held by
   what the rebuild takes away (a key, a unique constraint, a foreign key, a check
   or an index), so its drop waits for the rebuild and the add cannot run while
-  the old column stands: release the column in one plan, add it in the next;
-  (2) the old column is the table's last when every column is replaced, which the
-  engine drops only after the adds, and the add is under the same name: add it
-  under another name, drop the old one, rename in a later plan; (3) the new
-  column is one only the rebuild could write, so the written table would hold the
-  name twice; the differ already says that column is not built yet.
+  the old column stands; (2) every column of the table is replaced under its own
+  name, so none can wait for the adds, and the engine will not drop the last
+  column of a table while no other stands (where one column is not replaced it
+  waits instead, and the plan runs); (3) the new column is one only the rebuild
+  could write, so the written table would hold the name twice; the differ already
+  says that column is not built yet. The refusals state the fact and name no
+  other plans: whether another sequence runs depends on keys and rows they do not
+  simulate.
 - **A reader of the old column.** A view declared before and after is taken down
   around the block and made again over the new column, as it is where the column
   is replaced alone; the first of two plans, which leaves it reading a gone
