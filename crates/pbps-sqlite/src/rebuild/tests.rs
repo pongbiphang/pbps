@@ -1716,3 +1716,41 @@ fn rebuilding_the_newest_of_many_children_of_one_parent_is_no_reordering() {
         assert_eq!(said, None, "{n} children");
     }
 }
+
+/// Rebuilding the older half of the children of one parent leaves their keys as
+/// they were, so no plan is refused, and what `reordered` works out for it is
+/// one answer for each table and event, however many children there are: asked
+/// again in each pair it grew with the cube of them (#3311, review of #3567). A
+/// count of work, not a time, so that a busy machine cannot fail it.
+#[test]
+fn the_kept_keys_of_each_table_are_worked_out_once_however_many_children_there_are() {
+    use ReferentialAction::NoAction;
+    let counts: Vec<usize> = [20_usize, 40, 80]
+        .into_iter()
+        .map(|n| {
+            let mut sql = String::from("CREATE TABLE p(id integer PRIMARY KEY); ");
+            for at in 0..n {
+                sql += &format!("CREATE TABLE c{at}(p integer REFERENCES p(id)); ");
+            }
+            let mut db = database(&["PRAGMA foreign_keys = OFF; ", &sql].concat());
+            let sequence = RebuildSequence {
+                rebuilds: (0..n / 2)
+                    .map(|at| WrittenTable {
+                        table: TableName::new("main", format!("c{at}")),
+                        foreign_keys: vec![written("k", &["p"], "p", &["id"], NoAction, NoAction)],
+                    })
+                    .collect(),
+                creates: Vec::new(),
+                drops: Vec::new(),
+                trigger_drops: Vec::new(),
+                trigger_tables: Vec::new(),
+            };
+            super::KEPT_COMPUTED.set(0);
+            let said = super::reordered(db.connection(), &sequence, &[]).expect("reads");
+            assert_eq!(said, None, "{n} children");
+            super::KEPT_COMPUTED.get()
+        })
+        .collect();
+    // The parent and each child, for each of the two events.
+    assert_eq!(counts, [2 * 21, 2 * 41, 2 * 81]);
+}

@@ -829,6 +829,12 @@ pub fn precheck(c: &Connection, check: &RebuildCheck) -> Result<(), DbError> {
 /// them.
 type Keys = BTreeMap<String, Vec<ForeignKeyEntry>>;
 
+#[cfg(test)]
+thread_local! {
+    /// The times [`reordered`] has worked out a table's kept keys on this thread.
+    static KEPT_COMPUTED: std::cell::Cell<usize> = const { std::cell::Cell::new(0) };
+}
+
 /// What a foreign key can react to. The order between two keys is asked about
 /// one event at a time: what a key does on one stands whatever a plan makes it
 /// do on the other.
@@ -1034,12 +1040,22 @@ fn reordered(
 
     // The keys that stand now and still do on `event` what they did when the
     // plan is done.
+    let held_by: HashMap<String, Vec<&ForeignKeyEntry>> = {
+        let mut held: HashMap<String, Vec<&ForeignKeyEntry>> = HashMap::new();
+        for (child, of_table) in &keys {
+            held.entry(child.to_ascii_lowercase())
+                .or_default()
+                .extend(of_table);
+        }
+        held
+    };
     let kept = |table: &str, event: Event| -> Vec<&ForeignKeyEntry> {
-        let stored: Vec<&ForeignKeyEntry> = keys
-            .iter()
-            .filter(|(child, _)| ident::same(child, table))
-            .flat_map(|(_, of_table)| of_table)
-            .collect();
+        #[cfg(test)]
+        KEPT_COMPUTED.with(|count| count.set(count.get() + 1));
+        let stored: Vec<&ForeignKeyEntry> = held_by
+            .get(&table.to_ascii_lowercase())
+            .cloned()
+            .unwrap_or_default();
         let Some(rebuilt) = sequence
             .rebuilds
             .iter()
@@ -1070,13 +1086,20 @@ fn reordered(
             .any(|t| triggered.iter().any(|on| ident::same(on, t)))
     };
 
+    // Each table's kept keys once, by event: asked inside the pair loops they
+    // were computed again for every pair, the cube of the children of one parent.
+    let kept_of: Vec<[(Event, Vec<&ForeignKeyEntry>); 2]> = stood
+        .iter()
+        .map(|table| Event::ALL.map(|event| (event, kept(table, event))))
+        .collect();
+
     for (at, older) in stood.iter().enumerate() {
         // Two tables the plan leaves be keep their order, so each pair has one
         // that is rebuilt (#3311).
         if !touched[at] && !touched[at + 1..].contains(&true) {
             continue;
         }
-        let mine = Event::ALL.map(|event| (event, kept(older, event)));
+        let mine = &kept_of[at];
         if mine.iter().all(|(_, keys)| keys.is_empty()) {
             continue;
         }
@@ -1087,13 +1110,17 @@ fn reordered(
             if ends(older) < ends(newer) {
                 continue;
             }
-            let Some(shared) = mine.iter().find_map(|(event, mine)| {
-                kept(newer, *event).into_iter().find(|key| {
-                    mine.iter().any(|own| {
-                        ident::same(&own.parent, &key.parent) && both_act(own, key, *event)
+            let Some(shared) =
+                mine.iter()
+                    .zip(&kept_of[other])
+                    .find_map(|((event, mine), (_, theirs))| {
+                        theirs.iter().copied().find(|key| {
+                            mine.iter().any(|own| {
+                                ident::same(&own.parent, &key.parent) && both_act(own, key, *event)
+                            })
+                        })
                     })
-                })
-            }) else {
+            else {
                 continue;
             };
             // Of two children, one's order shows to the other only through
