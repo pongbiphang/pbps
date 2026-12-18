@@ -85,6 +85,12 @@ pub struct Explanation {
     #[serde(skip_serializing_if = "Option::is_none")]
     pub plan_path: Option<String>,
     pub probes: Vec<String>,
+    /// Whether a probe converts the stored values on a copy rather than
+    /// counting them, which the text says (ADR-0021). The JSON names each
+    /// check by its description already.
+    #[serde(skip)]
+    #[schemars(skip)]
+    pub poured: bool,
     #[serde(default, skip_serializing_if = "Vec::is_empty")]
     pub drop_requirements: Vec<String>,
     /// Checks the plan implies but that cannot be asked before it runs — a
@@ -435,10 +441,23 @@ fn explain(
     };
 
     let mut preflight = dialect.preflight(&names);
+    // A conversion the engine judges on a copy carries the counts asked of
+    // that copy, and each can refuse the apply on its own: they are listed
+    // after it, as checks of their own (ADR-0021).
+    let mut poured = preflight.probes.iter().any(|p| p.pour.is_some());
+    let mut probes: Vec<String> = preflight
+        .probes
+        .drain(..)
+        .flat_map(|p| {
+            let counts = p.pour.map(|pour| pour.counts).unwrap_or_default();
+            std::iter::once(p.description).chain(counts.into_iter().map(|c| c.description))
+        })
+        .collect();
     if !plan.type_routines.is_empty() {
-        for probe in preflight.probes.drain(..) {
+        poured = false;
+        for description in probes.drain(..) {
             preflight.unchecked.push(pbps_dialect::Unchecked {
-                description: probe.description,
+                description,
                 reason: "requires reviewed type routines; checked only during apply (DEC-2181.2)"
                     .to_owned(),
             });
@@ -466,11 +485,8 @@ fn explain(
         risks,
         approve_with: approve,
         plan_path: (plan_arg == placeholder("plan path")).then_some(literal),
-        probes: preflight
-            .probes
-            .into_iter()
-            .map(|p| p.description)
-            .collect(),
+        probes,
+        poured,
         drop_requirements: plan
             .changes
             .changes
@@ -796,13 +812,17 @@ fn render(plan: &SavedPlan, e: &Explanation, dialect: &dyn pbps_dialect::Dialect
         for p in &e.probes {
             out.push_str(&format!("  - {}\n", p));
         }
-        // A conversion is asked of the engine, not counted (ADR-0021): it
+        // A conversion asked of the engine is not counted (ADR-0021): it
         // stops at the first value refused, with its SQLSTATE and no count.
-        out.push_str(
+        // Only a plan that has one is told so; SQL Server's probes count.
+        out.push_str(if e.poured {
             "  Each counts the rows that would break, or, for a conversion, converts the stored\n  \
              values on a copy that is rolled back. A non-zero count, or a value the engine\n  \
-             refuses, stops the apply before the first statement runs.\n",
-        );
+             refuses, stops the apply before the first statement runs.\n"
+        } else {
+            "  Each counts the rows that would break. A non-zero count stops the apply before\n  \
+             the first statement runs.\n"
+        });
     }
     if !e.unchecked.is_empty() {
         // Named as a gap, not folded into the list above: these were never

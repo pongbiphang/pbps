@@ -1082,6 +1082,20 @@ fn a_required_column_is_checked_for_the_nulls_its_conversion_makes() {
             b"nullif(trim(amount), '')::integer",
         ));
         let artifact = connected_artifact(&d, connection, false);
+        // The count asked of the conversion's copy is a check of its own,
+        // and explain lists it after the conversion (ADR-0021).
+        let explained = stdout(&succeeds(d.run(&[
+            "explain",
+            "--plan",
+            artifact.to_str().unwrap(),
+        ])));
+        assert!(
+            explained.contains(
+                "  - the conversion `USING nullif(trim(amount), '')::integer` of app.t.amount\n  \
+                 - existing NULLs in app.t.amount, which NOT NULL would reject\n"
+            ) && explained.contains("on a copy that is rolled back"),
+            "PG{version}: {explained}"
+        );
         on_server(connection, WITNESS);
         let refused = approved_apply(&d, connection, &artifact, GATE);
         refused_in_preflight(
