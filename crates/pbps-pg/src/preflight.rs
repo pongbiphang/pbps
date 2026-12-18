@@ -4450,6 +4450,15 @@ mod tests {
             matches!((create, read_only), (Some(c), Some(r)) if c < r),
             "the copy is made before the transaction turns read-only: {pour:#?}"
         );
+        // Only an event trigger on what the pour runs leaves it unasked; a
+        // column's copy runs no `CREATE DOMAIN` (DEC-3442.3).
+        assert!(
+            pour.batches.contains("pg_event_trigger")
+                && pour.batches.contains("CREATE TABLE AS'")
+                && !pour.batches.contains("CREATE DOMAIN"),
+            "{}",
+            pour.batches
+        );
         assert!(
             pour.rows.contains("SELECT \"v\" FROM \"app\".\"t\"")
                 && pour.rows.contains("$1")
@@ -4654,6 +4663,13 @@ mod tests {
                     .any(|s| s.contains("CAST(NULL AS pg_temp.pbps_pour_type[])"))
                 && pour.rows.contains("SELECT \"v\" FROM"),
             "{pour:#?}"
+        );
+        // The replacement is made by `CREATE DOMAIN`, so a trigger on it
+        // leaves this pour unasked too (DEC-3442.3).
+        assert!(
+            pour.batches.contains("CREATE TABLE AS'") && pour.batches.contains("CREATE DOMAIN'"),
+            "{}",
+            pour.batches
         );
         // Negative: a domain over another replacement, with no `Create` before
         // its retype, or whose base change clears host bits without an

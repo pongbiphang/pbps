@@ -6862,11 +6862,12 @@ trigger on that DDL runs as the deployer, and the rollback does not undo all it
 can do: a sequence it advances stays advanced, and a write through another
 connection stays written. Pre-flight changes nothing, so a pour is not asked
 where an enabled trigger on `ddl_command_start` or `ddl_command_end` would fire
-on either tag. The batches query says so in place of the bounds, before any of
+on a command it runs: `CREATE TABLE AS` for every copy, and `CREATE DOMAIN` as
+well for a rebuilt domain's. The batches query says so in place of the bounds, before any of
 that DDL runs, as it does for row security (DEC-1172.3), and the question is
 unchecked: the engine decides it at apply. The test is conservative: a trigger
-enabled only for replicas counts too. A disabled trigger, or one on other tags,
-does not stop the pour.
+enabled only for replicas counts too. A disabled trigger, or one on commands
+the pour does not run (`CREATE DOMAIN`, for a column's copy), does not stop it.
 
 A batch can stop with no answer about the data, on a timeout or an error that
 is not a value the change refuses, after earlier batches counted rows that

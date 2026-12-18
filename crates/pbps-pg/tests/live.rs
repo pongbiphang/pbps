@@ -27596,11 +27596,14 @@ async fn a_conversion_is_poured_batch_by_batch_and_answered_by_the_engine() {
     let fired = format!("SELECT is_called::text FROM {s}.fired");
     assert_eq!(text(&mut db.conn, &fired).await, "false");
     // Negatives: a disabled trigger, or one on other commands, fires on
-    // nothing the pour runs, and the pour is asked.
+    // nothing the pour runs, and the pour is asked. A column's copy runs no
+    // `CREATE DOMAIN`, so a trigger on it is one of those.
     for setup in [
         "ALTER EVENT TRIGGER fire DISABLE",
         "DROP EVENT TRIGGER fire; CREATE EVENT TRIGGER fire ON ddl_command_end \
          WHEN TAG IN ('ALTER TABLE') EXECUTE FUNCTION public.fire()",
+        "DROP EVENT TRIGGER fire; CREATE EVENT TRIGGER fire ON ddl_command_start \
+         WHEN TAG IN ('CREATE DOMAIN') EXECUTE FUNCTION public.fire()",
     ] {
         db.conn.execute(setup).await.unwrap();
         assert_eq!(

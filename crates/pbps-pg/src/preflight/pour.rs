@@ -41,11 +41,17 @@ const REFUSING: &[&str] = &["22", "23", "0A000", "42804"];
 /// need. The last batch runs to the end of any of them, so a row added since
 /// the sizes were read is not missed. Row security filters the copy without an
 /// error, so a table it is active on is not poured at all (DEC-1172.3). Nor is
-/// one whose copy would fire an event trigger: it runs as the copy is made,
-/// before the batch turns read-only, and a rollback does not undo all it does
-/// (DEC-3442.3).
-fn batches(table: &str) -> String {
+/// one whose copy would fire an event trigger on `tags`, the commands the pour
+/// runs: it runs as the copy is made, before the batch turns read-only, and a
+/// rollback does not undo all it does (DEC-3442.3). A trigger on other commands
+/// fires on nothing the pour runs, so it leaves the question asked.
+fn batches(table: &str, tags: &[&str]) -> String {
     let relation = format!("{}::pg_catalog.regclass", value_literal(table));
+    let tags = tags
+        .iter()
+        .map(|tag| value_literal(tag))
+        .collect::<Vec<_>>()
+        .join(", ");
     format!(
         "WITH RECURSIVE tree(oid) AS (\n\
          \x20 SELECT {relation}::pg_catalog.oid\n\
@@ -72,7 +78,7 @@ fn batches(table: &str) -> String {
          \x20   'row security would hide rows from the copy'\n\
          \x20 WHEN EXISTS (SELECT FROM pg_catalog.pg_event_trigger AS e WHERE e.evtenabled <> 'D'\n\
          \x20   AND e.evtevent IN ('ddl_command_start', 'ddl_command_end')\n\
-         \x20   AND (e.evttags IS NULL OR e.evttags && ARRAY['CREATE TABLE AS', 'CREATE DOMAIN']::pg_catalog.text[]))\n\
+         \x20   AND (e.evttags IS NULL OR e.evttags && ARRAY[{tags}]::pg_catalog.text[]))\n\
          \x20 THEN 'an event trigger would run as the copy is made' END AS unasked\n\
          FROM cuts ORDER BY b;"
     )
@@ -80,15 +86,19 @@ fn batches(table: &str) -> String {
 
 /// The values of `value`, read from `table`, poured into a copy of type
 /// `target`, as SQL spells it. `setup` runs first, in the read-write part: the
-/// replacement a rebuilt type's copy needs. `counts` are asked of the copy's
-/// column `v`.
+/// replacement a rebuilt type's copy needs, made by the commands `setup_tags`
+/// name. `counts` are asked of the copy's column `v`.
 pub(super) fn conversion(
     table: &str,
     target: &str,
     value: &str,
     setup: Vec<String>,
+    setup_tags: &[&str],
     counts: Vec<Probe>,
 ) -> pbps_dialect::Pour {
+    let tags: Vec<&str> = std::iter::once("CREATE TABLE AS")
+        .chain(setup_tags.iter().copied())
+        .collect();
     let mut before = vec!["SAVEPOINT pbps_pour;".to_owned()];
     before.extend(setup);
     before.push(format!(
@@ -101,7 +111,7 @@ pub(super) fn conversion(
             commit: "COMMIT;".into(),
             rollback: "ROLLBACK;".into(),
         },
-        batches: batches(table),
+        batches: batches(table, &tags),
         before,
         rows: format!(
             "INSERT INTO {COPY} (v) SELECT {value} FROM {table}\n\
@@ -202,7 +212,14 @@ pub(super) fn rebuild(
             column.shown(),
             name.shown()
         ),
-        conversion(table, &target, quoted, setup, Vec::new()),
+        conversion(
+            table,
+            &target,
+            quoted,
+            setup,
+            &["CREATE DOMAIN"],
+            Vec::new(),
+        ),
     ))
 }
 
