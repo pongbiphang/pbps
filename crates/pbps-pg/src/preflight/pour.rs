@@ -117,7 +117,8 @@ pub(super) fn conversion(
 ///
 /// `None` keeps today's probe. An enum's removed labels stay an exact count,
 /// which names the labels and the rows, and so does a base change that clears
-/// host bits without an error (DEC-3442.2). A replacement built over
+/// host bits without an error (DEC-3442.2). A replacement that can refuse no
+/// value keeps having none. A replacement built over
 /// another replacement needs that one made first, which waits for the copy to
 /// replay earlier steps.
 #[allow(clippy::wildcard_enum_match_arm)] // Only the rebuild's own `Create` makes its replacement.
@@ -161,6 +162,21 @@ pub(super) fn rebuild(
         }) if of == uid => Some(definition),
         _ => None,
     })?;
+    // A replacement with no check and no NOT NULL, over a base the stored
+    // values always become, cannot refuse one: it had no probe before, and
+    // pouring it would copy the table for nothing.
+    if let pbps_model::ManagedType::Domain {
+        checks, not_null, ..
+    } = definition.as_ref()
+        && checks.is_empty()
+        && !*not_null
+        && matches!(
+            crate::Postgres::new().value_change(values, quoted).probe,
+            pbps_dialect::ValueProbe::None
+        )
+    {
+        return None;
+    }
     // On the domain's own path, as the plan's `Create` is, so its checks bind
     // the same functions. The path is put back to empty inside the batch,
     // whose rollback undoes both.

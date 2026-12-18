@@ -4537,6 +4537,30 @@ mod tests {
                 .iter()
                 .any(|p| p.description.contains("cannot become")),
         );
+        // Negative: a widening the engine always accepts has no question,
+        // so nothing is poured and nothing counted, as before the pour; with
+        // an expression it is asked, since the expression can fail.
+        let mut widening = retype(None, true);
+        if let Change::Column(ColumnChange::AlterColumnType { from, to, .. }) = &mut widening {
+            *from = ty("integer");
+            *to = ty("bigint");
+        }
+        let report = preflight(&set(vec![widening]));
+        assert!(
+            report.probes.is_empty() && report.unchecked.is_empty(),
+            "{report:#?}"
+        );
+        let mut expression = retype(Some("v + 1"), true);
+        if let Change::Column(ColumnChange::AlterColumnType { from, to, .. }) = &mut expression {
+            *from = ty("integer");
+            *to = ty("bigint");
+        }
+        assert!(
+            preflight(&set(vec![expression]))
+                .probes
+                .iter()
+                .any(|p| p.pour.is_some()),
+        );
         // Negative: a column an earlier step retyped keeps today's probe.
         let mut twice = retype(None, true);
         if let Change::Column(ColumnChange::AlterColumnType { from, to, .. }) = &mut twice {
@@ -4661,6 +4685,41 @@ mod tests {
                 "{report:#?}"
             );
         }
+        // Negative: a widening into a replacement with no check and no NOT
+        // NULL can refuse nothing, and has no probe, as before; the same
+        // widening into one with a check is poured.
+        let widened = |checks: &[(&str, &str)]| pbps_model::ManagedType::Domain {
+            base: "bigint".parse().unwrap(),
+            collation: None,
+            default: None,
+            not_null: false,
+            checks: checks
+                .iter()
+                .map(|(name, check)| ((*name).into(), (*check).to_owned()))
+                .collect(),
+        };
+        let widening = || pbps_model::ValueChange::Cast {
+            from: "integer".parse().unwrap(),
+            to: "bigint".parse().unwrap(),
+            arrays: 0,
+            using: None,
+        };
+        let report = preflight(&set(vec![
+            create(widened(&[]), None),
+            retype(false, widening()),
+        ]));
+        assert!(
+            report.probes.is_empty() && report.unchecked.is_empty(),
+            "{report:#?}"
+        );
+        let report = preflight(&set(vec![
+            create(widened(&[("positive", "VALUE > 0")]), None),
+            retype(false, widening()),
+        ]));
+        assert!(
+            report.probes.iter().any(|p| p.pour.is_some()),
+            "{report:#?}"
+        );
         // Negatives: an enum's removed labels are counted, with or without a
         // rename before them, whatever stands before the retype.
         let renamed = Change::TypeValue(TypeValueChange::RenameEnumValue {

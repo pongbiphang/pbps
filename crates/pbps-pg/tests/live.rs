@@ -4096,13 +4096,8 @@ async fn numbering_sources_change_in_place_and_continue_past_the_rows() {
     assert!(at("y2") < at("y1"), "{cs:#?}");
     // The pre-flight finds nothing in the way: no value too near its type's
     // bound, and none read before the retype that rounds it.
-    for probe in Postgres::new().preflight(&names).probes {
-        assert_eq!(
-            counted(&mut db, &probe.sql).await,
-            0,
-            "{}",
-            probe.description
-        );
+    for (description, n) in measure(&mut db, &Postgres::new().preflight(&names).probes).await {
+        assert_eq!(n, 0, "{}", description);
     }
     // Nor does any catalog dependent block what the changes give up: an
     // identity's sequence is its column's own, and an owned sequence goes
@@ -4465,13 +4460,8 @@ async fn sequence_options_round_trip_and_a_counter_past_a_new_bound_is_counted()
         probes.iter().any(|p| p.description.contains("counter of")),
         "{probes:#?}"
     );
-    for probe in &probes {
-        assert_eq!(
-            counted(&mut db, &probe.sql).await,
-            0,
-            "{}",
-            probe.description
-        );
+    for (description, n) in measure(&mut db, &probes).await {
+        assert_eq!(n, 0, "{}", description);
     }
     // A counter this session cannot read is counted as in the way, never
     // read as within the bounds.
@@ -6275,13 +6265,8 @@ async fn list_and_hash_partition_trees_round_trip_and_take_rows() {
         let over_ids = mint_moving(&over, &ids);
         let step = plan(&held, &ids, &over, &over_ids);
         assert_eq!(step.changes.len(), 1, "{step:#?}");
-        for probe in pg.fixture_preflight(&step).probes {
-            assert_eq!(
-                counted(&mut conn, &probe.sql).await,
-                0,
-                "{}",
-                probe.description
-            );
+        for (description, n) in measure(&mut conn, &pg.fixture_preflight(&step).probes).await {
+            assert_eq!(n, 0, "{}", description);
         }
         apply(&mut conn, &pg, &step).await;
         assert_eq!(
@@ -6544,13 +6529,8 @@ async fn range_partitions_are_added_and_dropped_on_populated_trees() {
         );
         let added_ids = mint_moving(&added, &ids);
         let step = plan(&base, &ids, &added, &added_ids);
-        for probe in pg.fixture_preflight(&step).probes {
-            assert_eq!(
-                counted(&mut conn, &probe.sql).await,
-                0,
-                "{}",
-                probe.description
-            );
+        for (description, n) in measure(&mut conn, &pg.fixture_preflight(&step).probes).await {
+            assert_eq!(n, 0, "{}", description);
         }
         apply(&mut conn, &pg, &step).await;
         let after = read(
@@ -8148,13 +8128,8 @@ async fn a_partition_is_detached_and_kept_under_its_declared_names() {
             })
             .collect();
         assert_eq!(kinds, ["DetachPartition"], "{:?}", step.changes);
-        for probe in pg.fixture_preflight(&step).probes {
-            assert_eq!(
-                counted(&mut conn, &probe.sql).await,
-                0,
-                "{}",
-                probe.description
-            );
+        for (description, n) in measure(&mut conn, &pg.fixture_preflight(&step).probes).await {
+            assert_eq!(n, 0, "{}", description);
         }
         apply(&mut conn, &pg, &step).await;
         let after = read(

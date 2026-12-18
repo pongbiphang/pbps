@@ -630,8 +630,15 @@ async fn recorded_conversion_path(index: usize) {
         .await
         .unwrap();
     assert_eq!(probes.probes.len(), 1);
-    let rows = db.conn.query(&probes.probes[0].sql).await.unwrap();
-    assert_eq!(rows[0].try_get::<i32>("n").unwrap(), Some(0));
+    // The conversion is poured into a copy, in this same session (ADR-0021).
+    let pour = probes.probes[0]
+        .pour
+        .as_deref()
+        .expect("the conversion is poured");
+    assert_eq!(
+        db.conn.pour(pour).await.unwrap(),
+        pbps_db::PourAnswer::Counted(Vec::new())
+    );
     let expected = db
         .conn
         .query("SELECT length('123')::text::integer AS n")

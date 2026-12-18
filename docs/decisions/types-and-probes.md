@@ -6831,11 +6831,19 @@ it would answer worse keep their counts:
   The count is exact without a rule about the type: a label is in the
   replacement or it is not.
 
+A conversion that cannot refuse a value is not poured either, so a pour never
+copies a table for nothing. Without an expression, a retype is poured only when
+`types::cannot_become` has a question for the pair or cannot read it; a
+widening such as `integer -> bigint` has no probe, as before. A domain rebuild
+is poured when its replacement has a check or `NOT NULL`, or when its base
+change can refuse a value.
+
 A pour runs the deployer's casts and a domain's checks, so it runs only once the
 plan is approved, as a recorded conversion's expression does (DEC-2563.2).
 `plan --db` makes no copy. It runs apply's probes only for an enum or domain
 rebuild (DEC-1635.7), and there it says how many conversions apply will ask; an
-ordinary retype was never probed by the plan. A narrowed domain whose stored
+ordinary retype was never probed by the plan. In JSON that notice, like the
+probes' other notices, is a finding in the envelope, not a line before it. A narrowed domain whose stored
 rows do not fit is refused by apply's pre-flight, before anything runs, instead
 of by the plan (DEC-1635.9 counted it at plan time). `explain` lists each
 conversion beside the counts and says that it is converted on a copy, not

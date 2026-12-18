@@ -1422,18 +1422,24 @@ pub(super) async fn plan_db_selected(
         // anything is written (DEC-1635.7, DEC-1635.9). A conversion the
         // engine judges on a copy is the exception: the plan makes no copy,
         // and apply asks it before anything runs (ADR-0021).
+        //
+        // In JSON, stdout is the envelope, so the probes' notices are carried
+        // in it as findings, as an owned run carries them; human mode prints
+        // them as they come.
+        let carried_notices = services::Progress::default();
+        let progress = owned.or(json.then_some(&carried_notices));
         if let Some(result) = type_rebuilds::probe_stranded_rows(
             &dialect,
             &mut conn,
             dialect.site_admission(&plan_state),
             cs.changes(),
             frame,
-            owned,
+            progress,
         )
         .await?
         {
-            if let Some(owned) = owned {
-                findings.extend(owned.findings.take());
+            if let Some(progress) = progress {
+                findings.extend(progress.findings.take());
             }
             if json { carried.clone_from(&findings); }
             result?;

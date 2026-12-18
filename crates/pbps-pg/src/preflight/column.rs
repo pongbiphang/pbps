@@ -135,7 +135,25 @@ pub(super) fn preflight<'v, 'p: 'v>(
                 (crate::types::normalize(from), crate::types::normalize(to)),
                 (Ok(from), Ok(to)) if crate::types::changes_silently(&from, &to)
             );
-            if sources.is_none() && !silent && names.values_as_stored(column) {
+            // Without an expression, only a conversion that can fail has a
+            // question: a widening the engine always accepts had no probe
+            // before, and pouring it would copy the table for nothing. A pair
+            // this cannot read is poured: the engine reads it.
+            let can_fail = using.is_some()
+                || !matches!(
+                    match change.value_change() {
+                        Some(values) => crate::Postgres::new().value_change(&values, &quoted).probe,
+                        None => match (crate::types::normalize(from), crate::types::normalize(to)) {
+                            (Ok(from), Ok(to)) => crate::types::cannot_become(&from, &to, &quoted)
+                                .map_or(pbps_dialect::ValueProbe::None, |fails| {
+                                    pbps_dialect::ValueProbe::Predicate { target: to, fails }
+                                }),
+                            _ => pbps_dialect::ValueProbe::Unchecked("the conversion types cannot be normalized"),
+                        },
+                    },
+                    pbps_dialect::ValueProbe::None
+                );
+            if sources.is_none() && !silent && can_fail && names.values_as_stored(column) {
                 let Ok(target) = crate::types::normalize(to) else {
                     return Ok(skip(change, "the conversion's target type cannot be normalized", unchecked));
                 };
