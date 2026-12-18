@@ -637,7 +637,10 @@ async fn recorded_conversion_path(index: usize) {
         .expect("the conversion is poured");
     assert_eq!(
         db.conn.pour(pour).await.unwrap(),
-        pbps_db::PourAnswer::Counted(Vec::new())
+        pbps_db::ProbeAnswer::Counted {
+            totals: Vec::new(),
+            complete: true,
+        }
     );
     let expected = db
         .conn
