@@ -3677,15 +3677,21 @@ The plan is refused by name, and no plan file is written:
   the table keeps its name and every column under its name (DEC-2950.42). A
   column `ADD COLUMN` takes is added by the same plan, and a column `DROP COLUMN`
   takes is dropped by it, each as a part of the rebuild (DEC-3544.1,
-  DEC-3544.2); so is one dropped and added again under its own name, except
-  where what the rebuild takes away holds the old column, where every
-  column of the table is replaced, or where the new one needs the rebuild to be written, each
-  refused by name (DEC-3544.3). Offline too. The refusal asks
+  DEC-3544.2); so is one dropped and added again under its own name
+  (DEC-3544.3). Offline too. The refusal asks
   for the column or name change and the other changes in separate plans, and
   promises nothing about them: each is checked when it is made, and may itself
   be refused (#3544). Where the add or drop can itself be made only by a
   rebuild, as a column `ADD COLUMN` does not take as declared or one named
-  `rowid`, `_rowid_` or `oid`, it says that rebuild is not built yet.
+  `rowid`, `_rowid_` or `oid`, it says that rebuild is not built yet;
+- for a column dropped and added again under its own name beside a rebuild,
+  where no order of the engine's statements makes it: what the rebuild takes
+  away holds the old column, every column of the table is replaced, or the new
+  one needs the rebuild to be written. This refusal is made where the rebuild
+  is written, so by a plan computed against the database (an offline plan
+  says only that a rebuild cannot be planned offline). It names the column,
+  states which of the three it is, and names no other sequence of plans
+  (DEC-3544.3).
 
 A drop leaves what two plans leave, the drop first and the rebuild after, with
 the engine's own refusals: the rebuild begins with `ALTER TABLE .. DROP COLUMN`,
