@@ -365,6 +365,19 @@ fn only_what_no_definition_matched_is_paired_by_kin() {
     let order = written_as(layout.clone(), &before, &written).foreign_keys;
     // Each takes the place of the stored key it restates, which needs no kin.
     assert_eq!(order, locals(&["m", "n"]));
+    // A key renamed and edited, when it is the only one of its pairs, keeps its
+    // place ahead of a key that stands; without the pairing it would go last.
+    let xz = ["x", "z"];
+    let before = keys_to("p", &[("c", ab, xy, Cascade), ("d", ab, xz, Cascade)]);
+    let layout = StoredLayout {
+        foreign_keys: locals(&["c", "d"]),
+        ..Default::default()
+    };
+    let written = keys_to("p", &[("d", ab, xz, Cascade), ("n", ab, xy, Restrict)]);
+    assert_eq!(
+        written_as(layout, &before, &written).foreign_keys,
+        locals(&["n", "d"])
+    );
     // A check renamed and edited has no kin: it goes last.
     let before = checks(&[("a", "a > 0"), ("b", "b > 0")]);
     let written = checks(&[("a", "a > 0"), ("z", "b > 1")]);
