@@ -869,6 +869,49 @@ pub fn handovers(
     Ok(out)
 }
 
+/// A plan's dependencies between its changes, as a schedule: the edges of the
+/// effect graph the order check judges the final order by. For a pass that
+/// orders by them whole blocks of one table's rebuild (DEC-2950.43). The edges
+/// are the order engine's own, so that no pass matches "who needs whose key"
+/// again by hand. `Err` where the plan's effects cannot be read, which the final
+/// check refuses as well.
+pub fn dependencies(
+    changes: &[pbps_model::PlannedChange],
+    base: crate::Side<'_>,
+    desired: crate::Side<'_>,
+    dialect: &(impl Dialect + ?Sized),
+) -> Result<super::Schedule, String> {
+    use pbps_model::operation::{Operations, PlanOwners, Snapshot};
+    let operations = Operations::of_plan(changes);
+    let names =
+        pbps_model::plan_names::PlanNames::of(changes, desired.ids).map_err(|e| e.to_string())?;
+    let owners = PlanOwners::new(names, base.ids, desired.ids);
+    let (before, after) = (
+        Snapshot {
+            schema: base.schema,
+            ids: base.ids,
+        },
+        Snapshot {
+            schema: desired.schema,
+            ids: desired.ids,
+        },
+    );
+    let analysis = super::shadow::analyse(&operations, &owners, before, after, dialect)
+        .map_err(|e| e.to_string())?;
+    let effects = analysis.effects().map_err(|e| e.error.to_string())?;
+    let baseline = super::Baseline::of(before, &owners)
+        .map_err(|e| e.to_string())?
+        .with_symbolic(analysis.symbolic.clone());
+    let graph = super::graph(
+        operations.as_slice(),
+        effects,
+        &baseline,
+        &Default::default(),
+        super::Checks::ALL,
+    );
+    Ok(super::Schedule::of_graph(&graph, operations.as_slice()))
+}
+
 /// Why the replay refused a claim.
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub enum SlotViolation {

@@ -1024,61 +1024,163 @@ fn keyed_pair(child: &str, parent: &str, key: bool, rule: bool) -> (Schema, IdsF
     declared
 }
 
-/// A foreign key added in a block that runs before the block that makes the key
-/// it names is refused, naming both; the other way round it is planned, and a
-/// key over a rule that already stands is no dependency (DEC-2950.43).
-#[test]
-fn a_key_added_before_the_rule_it_names_is_made_in_a_later_rebuild_is_refused() {
-    let hints = facts(&[("c", 1), ("p", 2)]);
-    let base = keyed_pair("c", "p", false, false);
-    let said = plan(&base, &keyed_pair("c", "p", true, true), &hints);
-    let [DiffError::RebuildOrder { why }] = &said.errors[..] else {
-        panic!("{:?}", said.errors)
-    };
-    assert!(
-        why.contains("the rebuild of `app.p` makes the key that `app.c` needs")
-            && why.contains("`app.c`'s rebuild would run before it"),
-        "{why}"
-    );
-    // The parent is the older table: its rule is made first.
-    let older = facts(&[("c", 2), ("p", 1)]);
-    assert_eq!(
-        plan(&base, &keyed_pair("c", "p", true, true), &older).errors,
-        []
-    );
-    // The rule already stands: the key needs no other block.
-    let standing = keyed_pair("c", "p", false, true);
-    assert_eq!(
-        plan(&standing, &keyed_pair("c", "p", true, true), &hints).errors,
-        []
-    );
-    // A key to a table that is not rebuilt asks nothing of the order.
-    assert_eq!(
-        plan(&base, &keyed_pair("c", "p", true, false), &hints).errors,
-        []
-    );
+/// The tables whose rebuild heads a block, in the order the plan runs them.
+fn block_order(diffed: &Diffed) -> Vec<String> {
+    diffed
+        .changes
+        .changes
+        .iter()
+        .filter_map(|p| head(&p.change).map(|(_, name)| name.name.clone()))
+        .collect()
 }
 
-/// The same for a key dropped beside the drop of the rule it names.
+/// A foreign key added to an older child onto a rule a younger parent's rebuild
+/// makes is planned with the parent's block first, and the same plan with the
+/// parent the older table keeps the order the tables were made in: the blocks go
+/// oldest first except where one needs a part another makes (DEC-2950.43).
 #[test]
-fn a_key_dropped_after_the_rule_it_names_is_dropped_in_an_earlier_rebuild_is_refused() {
+fn a_block_that_makes_a_key_runs_before_the_block_that_names_it() {
+    let base = keyed_pair("c", "p", false, false);
+    let declared = keyed_pair("c", "p", true, true);
+    let said = plan(&base, &declared, &facts(&[("c", 1), ("p", 2)]));
+    assert_eq!(said.errors, []);
+    assert_eq!(
+        block_order(&said),
+        ["p", "c"],
+        "the parent's block moved first"
+    );
+    let said = plan(&base, &declared, &facts(&[("c", 2), ("p", 1)]));
+    assert_eq!(said.errors, []);
+    assert_eq!(block_order(&said), ["p", "c"], "the older table, as it was");
+    // A key over a rule that already stands asks nothing of the order.
+    let standing = keyed_pair("c", "p", false, true);
+    let said = plan(&standing, &declared, &facts(&[("c", 1), ("p", 2)]));
+    assert_eq!(said.errors, []);
+    assert_eq!(
+        block_order(&said),
+        ["c"],
+        "the parent stands, only the child is rebuilt"
+    );
+    // A key to a table that is not rebuilt asks nothing of it.
+    let said = plan(
+        &base,
+        &keyed_pair("c", "p", true, false),
+        &facts(&[("c", 1), ("p", 2)]),
+    );
+    assert_eq!(said.errors, []);
+    assert_eq!(block_order(&said), ["c"]);
+}
+
+/// The same for a key dropped beside the drop of the rule it names: the child's
+/// block goes first, however old the two are.
+#[test]
+fn a_block_that_drops_a_key_runs_after_the_block_that_drops_the_key_naming_it() {
     let base = keyed_pair("c", "p", true, true);
     let mut declared = keyed_pair("c", "p", false, false);
     // The child is rebuilt for a retype of its own, which the key's drop joins.
     let a = declared.0.tables.get_mut(&name("c")).unwrap();
     a.columns.get_mut(&ColumnName::from("a")).unwrap().ty = "bigint".parse().unwrap();
-    // The child is the younger table, so the parent's rule goes first.
     let said = plan(&base, &declared, &facts(&[("c", 2), ("p", 1)]));
+    assert_eq!(said.errors, []);
+    assert_eq!(
+        block_order(&said),
+        ["c", "p"],
+        "the child's block moved first"
+    );
+    let said = plan(&base, &declared, &facts(&[("c", 1), ("p", 2)]));
+    assert_eq!(said.errors, []);
+    assert_eq!(block_order(&said), ["c", "p"], "the older table, as it was");
+}
+
+/// Two tables that each name a key the other makes in the same plan have no
+/// order, and are refused by name, asking for two plans.
+#[test]
+fn two_blocks_that_each_need_a_key_the_other_makes_are_refused_by_name() {
+    let both = |keys: bool| {
+        let mut declared = side(&[("a", HELD), ("b", HELD)]);
+        for (table, parent) in [("a", "b"), ("b", "a")] {
+            let held = declared.0.tables.get_mut(&name(table)).unwrap();
+            if keys {
+                unique(held, "a");
+                held.foreign_keys.insert(
+                    "to_other".into(),
+                    pbps_model::ForeignKey {
+                        columns: vec!["b".into()],
+                        references_table: name(parent),
+                        references_columns: vec!["a".into()],
+                        on_delete: Default::default(),
+                        on_update: Default::default(),
+                    },
+                );
+            }
+        }
+        declared
+    };
+    let said = plan(&both(false), &both(true), &facts(&[("a", 1), ("b", 2)]));
     let [DiffError::RebuildOrder { why }] = &said.errors[..] else {
         panic!("{:?}", said.errors)
     };
-    assert!(
-        why.contains("the rebuild of `app.p` drops the key that `app.c` still names"),
-        "{why}"
+    assert!(why.contains("app.a") && why.contains("app.b"), "{why}");
+    // Negative: one of the two keys alone has an order.
+    let mut one = both(true);
+    one.0
+        .tables
+        .get_mut(&name("b"))
+        .unwrap()
+        .foreign_keys
+        .clear();
+    let said = plan(&both(false), &one, &facts(&[("a", 1), ("b", 2)]));
+    assert_eq!(said.errors, []);
+}
+
+/// `keyed_pair` whose parent also holds a unique rule `other` over `a`, and,
+/// when `primary`, a primary key over `a`: the key a foreign key names stands
+/// whatever the parent's rebuild does to the other.
+fn doubly_keyed(key: bool, primary: bool) -> (Schema, IdsFile) {
+    let mut declared = keyed_pair("c", "p", key, false);
+    let parent = declared.0.tables.get_mut(&name("p")).unwrap();
+    parent.unique.insert(
+        "other".into(),
+        pbps_model::UniqueConstraint {
+            columns: vec!["a".into()],
+            storage_parameters: Default::default(),
+            filegroup: None,
+        },
     );
-    // Negative: the child first drops its key, then the rule goes.
-    assert_eq!(
-        plan(&base, &declared, &facts(&[("c", 1), ("p", 2)])).errors,
-        []
+    if primary {
+        parent.primary_key = Some(pbps_model::PrimaryKey {
+            name: None,
+            columns: vec!["a".into()],
+            storage_parameters: Default::default(),
+            filegroup: None,
+        });
+    }
+    declared
+}
+
+/// A block that makes a key over the columns a foreign key names is no reason to
+/// refuse the key's block when the parent holds another key over them before and
+/// after, whichever of the two is the older table.
+#[test]
+fn a_key_over_columns_another_key_holds_on_both_sides_is_no_block_order() {
+    let hints = facts(&[("c", 1), ("p", 2)]);
+    // The parent's primary key is made beside a unique rule over the same column.
+    let said = plan(
+        &doubly_keyed(false, false),
+        &doubly_keyed(true, true),
+        &hints,
     );
+    assert_eq!(said.errors, [], "made");
+
+    // The mirror: its primary key goes while the unique rule stays, and the
+    // child's key goes with its rebuild.
+    let mut declared = doubly_keyed(false, false);
+    let child = declared.0.tables.get_mut(&name("c")).unwrap();
+    child.columns.get_mut(&ColumnName::from("a")).unwrap().ty = "bigint".parse().unwrap();
+    let said = plan(
+        &doubly_keyed(true, true),
+        &declared,
+        &facts(&[("c", 2), ("p", 1)]),
+    );
+    assert_eq!(said.errors, [], "dropped");
 }

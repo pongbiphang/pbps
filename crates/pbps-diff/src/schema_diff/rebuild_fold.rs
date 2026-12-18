@@ -489,10 +489,11 @@ pub(super) fn gather(
     rest
 }
 
-/// Moves a rebuild behind the change that frees a name it takes: an index name
-/// handed from one rebuilt table to another, or from a table the plan drops
-/// (DEC-2950.37). The order given breaks ties, so oldest first stands where no
-/// name says otherwise. A block moves whole, since its parts are written only
+/// Moves a rebuild behind the change that frees a name it takes, or that makes
+/// a part it needs: an index name handed from one rebuilt table to another, or
+/// from a table the plan drops (DEC-2950.37), a key a foreign key names
+/// (DEC-2950.43). The order given breaks ties, so oldest first stands where
+/// nothing says otherwise. A block moves whole, since its parts are written only
 /// inside it.
 ///
 /// Asked once the renames are in their order: names are read from a plan as it
@@ -516,12 +517,26 @@ pub(super) fn place(
         Ok(names) => names,
         Err(why) => return (planned, Some(DiffError::RebuildOrder { why })),
     };
+    // What one block needs of another, or of a change outside every block: the
+    // order engine's own edges, the ones the final order is judged by. Taken
+    // whole, not matched by kind of part, so that a key a parent already holds
+    // under another name is the engine's to see (DEC-2950.43).
+    let needs = match crate::order::slots::dependencies(&planned, base, declared, dialect) {
+        Ok(needs) => needs,
+        Err(why) => return (planned, Some(DiffError::RebuildOrder { why })),
+    };
     // A block is ordered as its head: every edge of a part is the head's.
     let heads = dialect.rebuild_heads(&planned);
     let of = |at: usize| heads[at].unwrap_or(at);
+    let in_block = |at: usize| heads[at].is_some() || head(&planned[at].change).is_some();
     let mut order = crate::order::Schedule::new(planned.len());
     for edge in names.constraints() {
         if of(edge.before) != of(edge.after) {
+            order.edge(of(edge.before), of(edge.after), edge.source, edge.reason);
+        }
+    }
+    for edge in needs.constraints() {
+        if of(edge.before) != of(edge.after) && (in_block(edge.before) || in_block(edge.after)) {
             order.edge(of(edge.before), of(edge.after), edge.source, edge.reason);
         }
     }
@@ -529,8 +544,8 @@ pub(super) fn place(
         Ok(sequence) => sequence,
         Err(refusal) => {
             let why = format!(
-                "{}. Drop one of the names they hand on in a plan of its own, and give it to its \
-                 new holder in the next",
+                "{}. Make one of the changes they wait on, a name handed on or a key made, in a \
+                 plan of its own, and the other in the next",
                 refusal.describe(&ChangeSet {
                     changes: planned.clone()
                 })
@@ -576,120 +591,6 @@ pub(super) fn check_blocks(
             errs.push(DiffError::RebuildSplit {
                 table: table.clone(),
                 change: change_in_words(&p.change),
-            });
-        }
-    }
-}
-
-/// Refuses a plan whose blocks stand against a dependency between two rebuilt
-/// tables' keys: a foreign key added in a block that comes before the block that
-/// makes the key it names, or one dropped in a block that comes after the block
-/// that drops that key. The blocks go oldest table first (DEC-3291.3), and
-/// `place` moves one only for a name. SQLite runs either order and ends in the
-/// same file (measured), but the plan's own order check would find the step
-/// reading a key that is not there, so it is refused by name here, and the two
-/// changes are asked for in plans of their own (DEC-2950.43). Moving the blocks
-/// by these dependencies as well is the next part of #2950.
-pub(super) fn check_key_order(
-    planned: &[PlannedChange],
-    base: Side<'_>,
-    dialect: &(impl Dialect + ?Sized),
-    errs: &mut Vec<DiffError>,
-) {
-    let blocks: BTreeMap<&TableName, usize> = read(planned.iter())
-        .enumerate()
-        .filter_map(|(at, p)| head(&p.change).map(|(_, name)| (name, at)))
-        .collect();
-    if blocks.len() < 2 {
-        return;
-    }
-    let heads = dialect.rebuild_heads(planned);
-    let same = |a: &[ColumnName], b: &[ColumnName]| {
-        a.len() == b.len() && a.iter().all(|column| b.iter().any(|other| other == column))
-    };
-    // Whether the block of `parent`, headed at `head`, makes (`made`) or drops
-    // a key over `columns`.
-    let holds = |parent: &TableName, head: usize, columns: &[ColumnName], made: bool| {
-        planned.iter().enumerate().any(|(at, p)| {
-            if heads[at] != Some(head) || p.change.table() != Some(parent) {
-                return false;
-            }
-            let Change::Constraint(change) = &p.change else {
-                return false;
-            };
-            match change {
-                ConstraintChange::AddUnique { constraint, .. } => {
-                    made && same(&constraint.columns, columns)
-                }
-                ConstraintChange::DropUnique { name, .. } => {
-                    !made
-                        && base
-                            .schema
-                            .tables
-                            .get(parent)
-                            .and_then(|table| table.unique.get(name))
-                            .is_some_and(|unique| same(&unique.columns, columns))
-                }
-                ConstraintChange::SetPrimaryKey { from, to, .. } => {
-                    let key = if made { to } else { from };
-                    key.as_ref().is_some_and(|key| same(&key.columns, columns))
-                }
-                ConstraintChange::AddForeignKey { .. }
-                | ConstraintChange::DropForeignKey { .. }
-                | ConstraintChange::AddCheck { .. }
-                | ConstraintChange::DropCheck { .. }
-                | ConstraintChange::SetExclusion { .. } => false,
-            }
-        })
-    };
-    for (at, p) in planned.iter().enumerate() {
-        let (Some(own), Some(child)) = (heads[at], p.change.table()) else {
-            continue;
-        };
-        let Change::Constraint(change) = &p.change else {
-            continue;
-        };
-        let (made, key) = match change {
-            ConstraintChange::AddForeignKey {
-                constraint: key, ..
-            } => (true, (**key).clone()),
-            ConstraintChange::DropForeignKey { name, .. } => {
-                let Some(key) = base
-                    .schema
-                    .tables
-                    .get(child)
-                    .and_then(|table| table.foreign_keys.get(name))
-                else {
-                    continue;
-                };
-                (false, key.clone())
-            }
-            ConstraintChange::AddUnique { .. }
-            | ConstraintChange::DropUnique { .. }
-            | ConstraintChange::SetPrimaryKey { .. }
-            | ConstraintChange::AddCheck { .. }
-            | ConstraintChange::DropCheck { .. }
-            | ConstraintChange::SetExclusion { .. } => continue,
-        };
-        let Some(&parent) = blocks.get(&key.references_table) else {
-            continue;
-        };
-        // A key made must be there before the key that names it; a key dropped
-        // must stay until the key that names it is gone.
-        let wrong_way = if made { parent > own } else { parent < own };
-        if wrong_way && holds(&key.references_table, parent, &key.references_columns, made) {
-            let (child, parent_name) = (child.shown(), key.references_table.shown());
-            let (what, before, after) = if made {
-                ("makes", "before", "needs")
-            } else {
-                ("drops", "after", "still names")
-            };
-            errs.push(DiffError::RebuildOrder {
-                why: format!(
-                    "the rebuild of `{parent_name}` {what} the key that `{child}` {after}, and \
-                     `{child}`'s rebuild would run {before} it; make the key change and the \
-                     foreign key change in two plans (DEC-2950.43)"
-                ),
             });
         }
     }

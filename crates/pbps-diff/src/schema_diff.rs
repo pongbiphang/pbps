@@ -857,7 +857,6 @@ pub(crate) fn diff_partial_rebuilding(
     let mut diffed = finish_sort(planned, base, declared, dialect, renames, rebuilding, errs);
     if rebuilding {
         rebuild_fold::check_blocks(&diffed.changes.changes, dialect, &mut diffed.errors);
-        rebuild_fold::check_key_order(&diffed.changes.changes, base, dialect, &mut diffed.errors);
     }
     say_why(
         given,

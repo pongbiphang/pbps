@@ -3737,18 +3737,21 @@ key the model leaves out (`DEFERRABLE`, a table the reader does not read).
   builds) are each one function with two callers, as the row cap is
   (DEC-2950.30). A rebuild still does not rebuild other tables to keep an order
   (DEC-3291.3; the maintainer's answer, 2026-12-18).
-- **Blocks that stand against a key are refused, for now.** `gather` puts the
-  blocks oldest table first and `place` moves one only for a name. A plan that
-  adds a foreign key to an older table onto a rule a younger table's rebuild
-  makes (or drops a key after the rule it names) has the plan's own order check
-  find a step reading a key that is not there. That check is a debug and test
-  build's (`order::shadow`: it panicked in the first run of the test below), so a
-  release build would have written the plan. `rebuild_fold::check_key_order`
-  refuses it by name from the finished order, `AddUnique` and `SetPrimaryKey` of
-  the other block against `AddForeignKey` and `DropForeignKey`, and asks for two
-  plans. SQLite runs either order to the same file (measured), so this refuses a
-  valid plan until `place` moves blocks by these dependencies too, which is the
-  next part of #2950.
+- **Blocks go by their dependencies.** `gather` puts the blocks oldest table
+  first, and `place` now also takes the order engine's own dependency edges
+  between a block and anything else (`order::slots::dependencies`, the graph the
+  final order is judged by), contracted onto the heads, so a foreign key added to
+  an older child onto a rule a younger parent's rebuild makes runs after the
+  parent's block, and a key dropped runs before the drop of the rule it names.
+  Ties stay oldest first. This replaces a refusal by name that an earlier draft
+  of this change carried (`check_key_order`): it matched the parts by hand, and
+  was wrong for a parent that holds another key over the same columns before and
+  after. The graph is the one source of "who needs whose key". A circle (two
+  tables that each name a key the other makes, or that each wait for the other's
+  rows) is `DiffError::RebuildOrder` naming both, and the plans it asks for
+  apply. The order a plan really leaves is what R5 judges (`reordered_by_the_plan`
+  reads the finished plan), so a block moved ahead of an older sibling that
+  shares a parent is refused when the plan is made, not planned.
 - **A parent's key that goes takes no key with it.** `Dialect::
   binds_foreign_keys_to_an_index` is `true` by default and `false` for SQLite, so
   `recreate_referenced_foreign_keys` plans no drop and add of the child's key
@@ -3770,7 +3773,7 @@ key the model leaves out (`DEFERRABLE`, a table the reader does not read).
   nothing for the plan.
 - **Cost (#3311).** `reordered` looks each table's place up once and visits only
   the pairs with a rebuilt table, where it scanned for the place in each pair.
-- **Not here.** Moving blocks by their dependencies, and the circle that can
-  leave (the next part), a unique index that backs a key (only `AddUnique` and
-  `SetPrimaryKey` are read), a key's pairs in another order (#3315), and a rename of a column or
-  of the table beside a rebuild (DEC-2950.42).
+- **Not here.** A unique index that backs a key reads as the key the order
+  engine's effects name, which is its own definition, not changed here; a key's
+  pairs in another order (#3315); and a rename of a column or of the table beside
+  a rebuild (DEC-2950.42).

@@ -6173,12 +6173,11 @@ fn a_parent_whose_key_moves_does_not_take_its_children_with_it() {
 }
 
 /// A plan that adds a key to an older table onto a new unique rule of a younger
-/// one would run the older table's rebuild first, which the key needs the other
-/// for. It is refused while it is made, naming both, and the plan of the rule
-/// alone, then the key, applies. Negative: the younger table gaining the key onto
-/// the older one's rule runs in the order it needs.
+/// one is planned with the younger table's block first, which makes the rule the
+/// key needs, and applied in one go (DEC-2950.43). Negative: the younger table
+/// gaining the key onto the older one's rule runs in the order it was made.
 #[test]
-fn a_key_added_ahead_of_the_rule_it_needs_in_a_younger_rebuild_is_refused_by_name() {
+fn a_key_added_ahead_of_the_rule_it_needs_in_a_younger_rebuild_is_planned_parent_first() {
     let k = "  k: {type: text}\n";
     let rule = "unique:\n  u_k: [k]\n";
     let key = |parent: &str| {
@@ -6200,32 +6199,18 @@ fn a_key_added_ahead_of_the_rule_it_needs_in_a_younger_rebuild_is_refused_by_nam
         &[],
     );
     let (rc, said, wrote) = plan_db(&p, "both.plan.json");
-    assert_ne!(rc, 0, "{said}");
-    for words in [
-        "the rebuild of `main.b_parent` makes the key that `main.a_child` needs",
-        "`main.a_child`'s rebuild would run before it",
-        "two plans",
-    ] {
-        assert!(said.contains(words), "{words}: {said}");
-    }
-    assert!(!wrote, "a refused plan is not written");
-    // The two plans the refusal asks for.
-    declare(&p, &[("a_child", k, ""), ("b_parent", k, rule)], &[]);
-    let (rc, said, _) = plan_db(&p, "rule.plan.json");
     assert_eq!(rc, 0, "{said}");
+    assert!(wrote, "{said}");
+    let (parent, child) = (
+        said.find("rebuild table main.b_parent").expect(&said),
+        said.find("rebuild table main.a_child").expect(&said),
+    );
+    assert!(parent < child, "the parent's block runs first: {said}");
     applies_and_settles(
         &p,
-        &p.dir.join("rule.plan.json"),
+        &p.dir.join("both.plan.json"),
         "constraint,table-rebuild",
     );
-    declare(
-        &p,
-        &[("a_child", k, &key("b_parent")), ("b_parent", k, rule)],
-        &[],
-    );
-    let (rc, said, _) = plan_db(&p, "key.plan.json");
-    assert_eq!(rc, 0, "{said}");
-    applies_and_settles(&p, &p.dir.join("key.plan.json"), "constraint,table-rebuild");
     let (done, _) = outcome(
         &p.db,
         "INSERT INTO a_child VALUES (2, 'nobody')",
@@ -6257,6 +6242,116 @@ fn a_key_added_ahead_of_the_rule_it_needs_in_a_younger_rebuild_is_refused_by_nam
         &p.dir.join("ordered.plan.json"),
         "constraint,table-rebuild",
     );
+}
+
+/// Moving a parent's block ahead of an older child's changes nothing a child can
+/// see, but a block moved ahead of an older table that is a child of the same
+/// parent would make it the newer: R5 judges the order the plan really leaves,
+/// and refuses it by name when the plan is made (DEC-2950.43). Here the older
+/// `c1` needs the key the newer `c2` makes, and both have keys to `p`.
+#[test]
+fn a_block_moved_ahead_of_an_older_sibling_is_judged_by_the_order_it_leaves() {
+    let k = "  k: {type: text}\n  pid: {type: integer}\n";
+    let to_p = "foreign_keys:\n  to_p:\n    columns: [pid]\n    references: main.p(id)\n    \
+                on_delete: cascade\n";
+    let p = SqliteProject::new("moved-sibling");
+    declare(&p, &[("p", "", ""), ("c1", k, to_p), ("c2", k, to_p)], &[]);
+    identities(&p);
+    let boot = p.pbps(&["bootstrap", "--db", p.db_str(), "--create"]);
+    assert_eq!(code(&boot), 0, "{}", stderr(&boot));
+    committed(&p);
+    let to_c2 = format!("{to_p}  to_c2:\n    columns: [k]\n    references: main.c2(k)\n");
+    declare(
+        &p,
+        &[
+            ("p", "", ""),
+            ("c1", k, &to_c2),
+            ("c2", k, &format!("{to_p}unique:\n  u_k: [k]\n")),
+        ],
+        &[],
+    );
+    let (rc, said, wrote) = plan_db(&p, "swap.plan.json");
+    assert_ne!(rc, 0, "{said}");
+    assert!(!wrote, "a refused plan is not written: {said}");
+    for words in [
+        "`main.c1` and `main.c2` both have foreign keys to `p`",
+        "nothing was planned",
+    ] {
+        assert!(said.contains(words), "{words}: {said}");
+    }
+    // Negative: with no key from `c1` to `c2` the same rule is planned, `c2`
+    // rebuilt alone, which moves nothing older.
+    declare(
+        &p,
+        &[
+            ("p", "", ""),
+            ("c1", k, to_p),
+            ("c2", k, &format!("{to_p}unique:\n  u_k: [k]\n")),
+        ],
+        &[],
+    );
+    let (rc, said, _) = plan_db(&p, "alone.plan.json");
+    assert_eq!(rc, 0, "{said}");
+}
+
+/// Two tables that each gain a key onto a rule the other gains in the same plan
+/// have no order: refused by name, and the plans the refusal asks for, the two
+/// rules and then the two keys, apply (DEC-2950.43).
+#[test]
+fn two_tables_that_each_name_a_key_the_other_makes_are_refused_and_planned_in_two() {
+    let k = "  k: {type: text}\n";
+    let rule = "unique:\n  u_k: [k]\n";
+    let key = |parent: &str| {
+        format!("foreign_keys:\n  to_other:\n    columns: [k]\n    references: main.{parent}(k)\n")
+    };
+    let p = SqliteProject::new("key-circle");
+    declare(&p, &[("a", k, ""), ("b", k, "")], &[]);
+    identities(&p);
+    let boot = p.pbps(&["bootstrap", "--db", p.db_str(), "--create"]);
+    assert_eq!(code(&boot), 0, "{}", stderr(&boot));
+    committed(&p);
+    declare(
+        &p,
+        &[
+            ("a", k, &format!("{rule}{}", key("b"))),
+            ("b", k, &format!("{rule}{}", key("a"))),
+        ],
+        &[],
+    );
+    let (rc, said, wrote) = plan_db(&p, "circle.plan.json");
+    assert_ne!(rc, 0, "{said}");
+    assert!(!wrote, "{said}");
+    assert!(said.contains("main.a") && said.contains("main.b"), "{said}");
+    declare(&p, &[("a", k, rule), ("b", k, rule)], &[]);
+    let (rc, said, _) = plan_db(&p, "rules.plan.json");
+    assert_eq!(rc, 0, "{said}");
+    applies_and_settles(
+        &p,
+        &p.dir.join("rules.plan.json"),
+        "constraint,table-rebuild",
+    );
+    committed(&p);
+    // Each key in a plan of its own: a key onto a table whose rows the plan
+    // rebuilds too waits for that table's rows, so two of them wait on each other.
+    for (name, a_key, b_key) in [("first", true, false), ("second", true, true)] {
+        let on = |keyed: bool, parent: &str| {
+            let held = if keyed { key(parent) } else { String::new() };
+            format!("{rule}{held}")
+        };
+        declare(
+            &p,
+            &[("a", k, &on(a_key, "b")), ("b", k, &on(b_key, "a"))],
+            &[],
+        );
+        let (rc, said, _) = plan_db(&p, &format!("{name}.plan.json"));
+        assert_eq!(rc, 0, "{name}: {said}");
+        applies_and_settles(
+            &p,
+            &p.dir.join(format!("{name}.plan.json")),
+            "constraint,table-rebuild",
+        );
+        committed(&p);
+    }
 }
 
 /// A key that names no column binds to the parent's primary key, so a plan that
@@ -6352,4 +6447,60 @@ fn a_child_created_or_dropped_beside_its_parents_key_rebuild_is_planned_and_appl
     assert_eq!(names(&p.db, "SELECT CAST(count(*) AS text) FROM p"), ["1"]);
     let (done, _) = outcome(&p.db, "INSERT INTO p VALUES (2, 'x')", "SELECT 'x'");
     assert!(done, "the rule is gone with the key that named it");
+}
+
+/// A foreign key whose parent holds another key over the same columns before and
+/// after the parent's rebuild needs no block order: the key it names is there
+/// whichever block runs first (DEC-2950.43). The parent's primary key is made
+/// beside a unique rule over the column, and an older child gains the key.
+#[test]
+fn a_key_onto_columns_another_key_holds_on_both_sides_is_planned_and_applied() {
+    let table = |name: &str, rest: &str| {
+        format!(
+            "table: main.{name}\ncolumns:\n  id: {{type: integer, nullable: false}}\n  \
+             k: {{type: text, nullable: false}}\n{rest}"
+        )
+    };
+    let p = SqliteProject::new("key-held-twice");
+    p.write_schema("main.a_child.yml", &table("a_child", "primary_key: [id]\n"));
+    p.write_schema(
+        "main.b_parent.yml",
+        &table("b_parent", "primary_key: [id]\nunique:\n  u_k: [k]\n"),
+    );
+    identities(&p);
+    let boot = p.pbps(&["bootstrap", "--db", p.db_str(), "--create"]);
+    assert_eq!(code(&boot), 0, "{}", stderr(&boot));
+    exec_sqlite(
+        &p.db,
+        "INSERT INTO b_parent VALUES (1, 'x'); INSERT INTO a_child VALUES (1, 'x')",
+    );
+    committed(&p);
+    p.write_schema(
+        "main.a_child.yml",
+        &table(
+            "a_child",
+            "primary_key: [id]\nforeign_keys:\n  to_parent:\n    columns: [k]\n    \
+             references: main.b_parent(k)\n",
+        ),
+    );
+    p.write_schema(
+        "main.b_parent.yml",
+        &table("b_parent", "primary_key: [k]\nunique:\n  u_k: [k]\n"),
+    );
+    let (rc, said, wrote) = plan_db(&p, "twice.plan.json");
+    assert_eq!(rc, 0, "{said}");
+    assert!(wrote, "{said}");
+    applies_and_settles(
+        &p,
+        &p.dir.join("twice.plan.json"),
+        "destructive,constraint,table-rebuild",
+    );
+    let (done, _) = outcome(
+        &p.db,
+        "INSERT INTO a_child VALUES (2, 'nobody')",
+        "SELECT 'x'",
+    );
+    assert!(!done, "the key the older table gained is enforced");
+    let (done, _) = outcome(&p.db, "INSERT INTO a_child VALUES (2, 'x')", "SELECT 'x'");
+    assert!(done, "a row that names the parent is taken");
 }
