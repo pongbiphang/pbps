@@ -31331,12 +31331,11 @@ async fn a_length_probe_is_measured_in_the_session_the_statement_will_run_in() {
         ],
     };
     let probes = Postgres::new().fixture_preflight(&cs).probes;
-    let lengths = probes
-        .iter()
-        .filter(|p| p.sql.contains("length(rtrim"))
-        .count();
+    // Each is poured, so the engine renders the value as the `ALTER` will
+    // (ADR-0021).
+    let poured = probes.iter().filter(|p| p.pour.is_some()).count();
     assert_eq!(
-        lengths, 3,
+        poured, 3,
         "every one of the three is measured now, not just the integer: {probes:#?}"
     );
 
