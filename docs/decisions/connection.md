@@ -3858,3 +3858,47 @@ refuses to drop) are refused as before, by name.
   the rowid alias held by the dropped column; the rebuild alone differs only
   where the engine refuses.
 
+
+<a id="dec-3444-2"></a>
+
+**DEC-3444.2. A `Dialect` question whose answer is "none" or a constant has no default: every dialect writes its own (#3444).**
+The pure trait takes the connected one's rule ([DEC-2798.19](#dec-2798-19)):
+adding a question, or an engine, stops the build until every dialect has
+answered it. A default that says "none" (no dependents, no effects, `false`,
+an empty list) is not a refusal. An engine whose author never looked answers it
+silently, and for ordering that is a plan the final order check may pass and
+the engine then refuses at apply, the outcome SPEC §7.5 exists to prevent.
+
+So every default whose body is a constant, or wraps one, goes, and
+`MinimalDialect`, PostgreSQL, SQL Server and SQLite each write the answer they
+were getting. The list is computed from the trait, not picked by hand: a body
+that is `false`, `true`, `None`, `Vec::new()`, `X::default()`, `Ok(None)`,
+`Ok(Vec::new())`, `BTreeSet::new()`, `Some(0)` or `&[]` (after an optional
+`let _ = arg;`), plus `implied_grants` (an empty body), `engine_effects`,
+`symbolic_effects`, `session_pins`, `module_edit` and `rebuild_heads`. On
+`bedbbf0e9` that is 76 methods, of which the four dialects inherited 76, 22,
+51 and 56.
+
+The defaults that stay compute from their input, and none of them is a
+constant answer:
+
+- **Shared logic and forwards:** a body that calls another question of the
+  trait (the `*_with_sources` and `preflight_with*` forwards, `creation_parts`,
+  `statement_count_in`, the `may_name*` family, `generation_calls`,
+  `read_transaction_framing`) or carries the rule every engine shares
+  (`validate_plan_analysis`, `value_change`, `change_risks`,
+  `normalize_routine_arg`, `module_matches_declaration`). Removing one would
+  copy the same logic into every engine.
+- **Refusals:** `owned_sequence_default`, `validate_type`, `validate_search`,
+  `validate_sequence`, `range_series` and `statement_count` fail closed and name
+  the missing feature, which is ADDING-A-FEATURE's test for a shared default.
+- **Identity answers:** `module_creation_text`, `generation_column_key`,
+  `owned_sequence_name`, `name_reaches`, `may_bind_instead`,
+  `opening_bindings`, `transfer_policy` and `attach_scan_key` answer with their
+  argument, or a plain function of it, which is right for an engine with no
+  rule of its own.
+
+Test dialects borrow the answers they do not write through `answers_of!`
+([DEC-3444.1](#dec-3444-1)). The change lands as two pull requests along the
+issue's own seam: the dialects first write their answers, which changes
+nothing, and then the trait drops the defaults.
