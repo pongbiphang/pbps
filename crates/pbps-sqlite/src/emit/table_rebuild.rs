@@ -460,11 +460,15 @@ pub(crate) fn emit(changes: &[PlannedChange], head: usize) -> Sql {
     // ahead of the rebuild (DEC-3544.3). Three shapes have no such order, and
     // each says the plans to make instead. Names are compared as the engine
     // does: `c` replaced by `C` is this row.
-    let dropped = parts(changes, head, name).filter_map(|planned| match &planned.change {
-        Change::Column(ColumnChange::DropColumn { column, .. }) => Some(&column.name),
-        _ => None,
-    });
-    let dropped: Vec<&ColumnName> = dropped.collect();
+    let dropped: Vec<&ColumnName> = parts(changes, head, name)
+        .filter_map(|planned| {
+            if let Change::Column(ColumnChange::DropColumn { column, .. }) = &planned.change {
+                Some(&column.name)
+            } else {
+                None
+            }
+        })
+        .collect();
     for column in added
         .iter()
         .copied()
