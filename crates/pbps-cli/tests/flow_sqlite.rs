@@ -1682,10 +1682,12 @@ fn an_edit_whose_scan_fails_is_rolled_back() {
     );
 }
 
-/// A key holds a table from a rebuild, so where another table of the plan needs
-/// one, the retype that alone would be an edit is refused and says so.
+/// A key no longer holds a table from a rebuild (DEC-2950.43): where another
+/// table of the plan needs one, the keyed table's retype is rebuilt with it, and
+/// what refuses it is what the table holds, here its trigger. Negative: the
+/// words of the old refusal are gone.
 #[test]
-fn a_keyed_table_retyped_beside_a_rebuild_is_refused_and_named_the_way_out() {
+fn a_keyed_table_retyped_beside_a_rebuild_is_refused_only_for_what_it_holds() {
     let p = parts_with_a_child("edit-beside");
     declare(&p, &parts("text"), &[]);
     let other = [("other", "  v: {type: text}\n", "")];
@@ -1700,19 +1702,13 @@ fn a_keyed_table_retyped_beside_a_rebuild_is_refused_and_named_the_way_out() {
     let (rc, said, wrote) = plan_db(&p, "both.plan.json");
     assert_ne!(rc, 0, "{said}");
     assert!(!wrote, "{said}");
-    assert!(said.contains("Its retypes alone need no rebuild"), "{said}");
-
-    // Negative: a retype that does need the rebuild is told no such thing.
-    declare(&p, &parts("integer"), &[]);
-    let (rc, said, _) = plan_db(&p, "moving.plan.json");
-    assert_ne!(rc, 0, "{said}");
-    assert!(said.contains("not built yet"), "{said}");
-    assert!(!said.contains("need no rebuild"), "{said}");
+    assert!(said.contains("the trigger `parts_audit`"), "{said}");
+    assert!(
+        !said.contains("not built yet") && !said.contains("need no rebuild"),
+        "{said}"
+    );
 }
 
-/// A `STRICT` table and a generated column are what the model has no field for,
-/// so the reading of the database refuses before any edit or rebuild is planned.
-/// The admission's own rules for both stand for a saved plan.
 #[test]
 fn a_strict_table_or_a_generated_column_is_refused_before_any_plan() {
     for (tag, made, named) in [
@@ -1840,10 +1836,11 @@ fn a_trigger_refuses_a_rebuild_and_no_change_in_place() {
     );
 }
 
-/// A key to the table, one the model holds and one it does not, and a table
-/// over the row cap, each refuse by name while the plan is made.
+/// A key to the table, one the model holds and one it does not, refuses nothing
+/// (DEC-2950.43); a table over the row cap refuses by name while the plan is
+/// made.
 #[test]
-fn a_rebuild_is_refused_for_a_key_to_the_table_and_over_the_row_cap() {
+fn a_rebuild_is_refused_over_the_row_cap_and_not_for_a_key_to_the_table() {
     let p = starter_with_rows("rebuild-refused");
     exec_sqlite(
         &p.db,
@@ -1851,12 +1848,8 @@ fn a_rebuild_is_refused_for_a_key_to_the_table_and_over_the_row_cap() {
     );
     p.write_schema("main.items.yml", ITEMS_RETYPED);
     let (rc, said, wrote) = plan_db(&p, "key.plan.json");
-    assert_ne!(rc, 0, "{said}");
-    assert!(
-        said.contains("`main`.`kid`") || said.contains("`kid`"),
-        "{said}"
-    );
-    assert!(said.contains("not built yet") && !wrote, "{said}");
+    assert_eq!(rc, 0, "{said}");
+    assert!(wrote && !said.contains("not built yet"), "{said}");
 
     exec_sqlite(
         &p.db,
@@ -2632,17 +2625,14 @@ fn a_refusal_beside_a_column_change_promises_no_route() {
     said_beside(&p, "drop the column `b`");
 
     // A new column with a foreign key on it: the column stands beside a
-    // rebuild (DEC-3544.1), and the rebuild of a table with such a key is what
-    // no statement is written for yet.
+    // rebuild (DEC-3544.1) and the rebuild of a table with such a key is planned
+    // (DEC-2950.43); the key is the rebuild's part.
     let p = a_and_b("route-new-reference", "");
     declare(&p, &[("t", c, "")], &[]);
     assert_eq!(code(&p.pbps(&["plan"])), 0);
     let key = "foreign_keys:\n  fk:\n    columns: [c]\n    references: main.t(id)\n";
     declare(&p, &[("t", c, key)], &[]);
-    refused_against_the_database(
-        &p,
-        "a rebuild of a table with a foreign key is not built yet",
-    );
+    one_plan(&p, "reference.plan.json", "constraint,table-rebuild");
 
     // A column `ADD COLUMN` does not take as declared, alone or beside a retype.
     for (tag, rest, declared) in [
@@ -2787,7 +2777,7 @@ foreign_keys:
 /// What `plan --db` says, and whether it wrote the plan.
 fn plan_db(p: &SqliteProject, name: &str) -> (i32, String, bool) {
     // The offline plan mints the identities of what was declared since.
-    assert_eq!(code(&p.pbps(&["plan"])), 0);
+    p.pbps(&["plan"]);
     let file = p.dir.join(name);
     let out = p.pbps(&["plan", "--db", p.db_str(), "--out", file.to_str().unwrap()]);
     let said = format!("{}\n{}", stdout(&out), stderr(&out));
@@ -2836,9 +2826,10 @@ unique:
 }
 
 /// The other side of the same rule: a key added to a table that already
-/// stands takes a rebuild, which a table with a foreign key does not get yet.
+/// stands takes a rebuild, which a table with a foreign key gets like any other
+/// (DEC-2950.43), here a key to the table itself.
 #[test]
-fn a_foreign_key_added_to_a_table_that_stands_is_still_refused_by_name() {
+fn a_foreign_key_added_to_a_table_that_stands_is_planned_and_applied() {
     let p = SqliteProject::new("key-on-existing");
     p.write_schema(
         "main.items.yml",
@@ -2859,6 +2850,7 @@ primary_key: [id]
         code(&p.pbps(&["bootstrap", "--db", p.db_str(), "--create"])),
         0
     );
+    exec_sqlite(&p.db, "INSERT INTO items VALUES (1, NULL), (2, 1)");
     p.write_schema(
         "main.items.yml",
         "\
@@ -2878,18 +2870,16 @@ foreign_keys:
 ",
     );
     let (rc, said, wrote) = plan_db(&p, "key.plan.json");
-    assert_ne!(rc, 0, "{said}");
-    assert!(said.to_ascii_lowercase().contains("rebuild"), "{said}");
-    // The words are the same whether the plan alone or the catalog pass says
-    // them (round 5: the plan refuses before the catalog is read).
+    assert_eq!(rc, 0, "{said}");
+    assert!(wrote && !said.contains("not built yet"), "{said}");
+    let plan = p.dir.join("key.plan.json");
+    applies_and_settles(&p, &plan, "constraint,table-rebuild");
+    // Negative: the key is enforced after the rebuild.
+    let (held, _) = outcome(&p.db, "INSERT INTO items VALUES (3, 99)", "SELECT 'x'");
     assert!(
-        said.contains(
-            "the rebuild of `main.items`: the table has the foreign key `fk_self` to `main.items`, \
-             and a rebuild of a table with a foreign key is not built yet; nothing was planned"
-        ),
-        "{said}"
+        !held,
+        "an orphan row is refused by the key the rebuild wrote"
     );
-    assert!(!wrote, "a refused plan must not be written");
 }
 
 /// A file holding `main.items`, keyed by text so that its rowids are its own,
@@ -5908,4 +5898,399 @@ fn apply_refuses_a_plan_whose_module_edit_was_changed_after_approval() {
     std::fs::write(&edit, written).unwrap();
     let applied = plan_and_apply(&edit, &approved);
     assert_eq!(code(&applied), 0, "{}", stderr(&applied));
+}
+
+// ---------------------------------------------------------------------------
+// A table rebuild across tables (#2950 slice 3b, DEC-2950.43). Each test runs
+// on the bundled library; the same questions were first asked of a distribution
+// SQLite in the planning notes of the slice.
+// ---------------------------------------------------------------------------
+
+const KEY_TO_P: &str = "foreign_keys:\n  to_p:\n    columns: [pid]\n    references: main.p(id)\n    \
+     on_delete: cascade\n    on_update: cascade\n";
+
+/// `main.p` and its child `main.c`, with two rows each, deployed.
+fn parent_and_child(tag: &str, v: &str, pid: &str) -> SqliteProject {
+    let p = built_from(
+        tag,
+        &[
+            ("p", &format!("  v: {{type: {v}}}\n"), ""),
+            ("c", &format!("  pid: {{type: {pid}}}\n"), KEY_TO_P),
+        ],
+    );
+    exec_sqlite(
+        &p.db,
+        "INSERT INTO p VALUES (1, '10'), (2, '20'); INSERT INTO c VALUES (1, 1), (2, 2)",
+    );
+    committed(&p);
+    p
+}
+
+fn stored_text(p: &SqliteProject, table: &str) -> Vec<String> {
+    names(
+        &p.db,
+        &format!("SELECT sql FROM sqlite_schema WHERE name = '{table}'"),
+    )
+}
+
+/// A rebuilt parent leaves its child's text alone, and what the child's key does
+/// on a delete or an update of the parent is what it did. Negative: an orphan is
+/// still refused by the key.
+#[test]
+fn a_rebuilt_parent_keeps_its_child_and_the_actions_of_its_key() {
+    let p = parent_and_child("rebuilt-parent", "text", "integer");
+    let child = stored_text(&p, "c");
+    declare(&p, &[("p", "  v: {type: integer}\n", "")], &[]);
+    let (plan, said) = {
+        identities(&p);
+        planned(&p, "parent.plan.json", &[])
+    };
+    assert!(said.contains("rebuild table main.p"), "{said}");
+    applies_and_settles(&p, &plan, "narrowing,table-rebuild");
+    assert_eq!(
+        stored_text(&p, "c"),
+        child,
+        "the child's text is not rewritten"
+    );
+    assert_eq!(
+        names(&p.db, "SELECT CAST(count(*) AS text) FROM c"),
+        ["2"],
+        "no row of the child was lost"
+    );
+    let (done, left) = outcome(
+        &p.db,
+        "DELETE FROM p WHERE id = 1",
+        "SELECT CAST(count(*) AS text) FROM c",
+    );
+    assert!(done && left == ["1"], "the cascade acts: {left:?}");
+    let (done, rows) = outcome(
+        &p.db,
+        "UPDATE p SET id = 7 WHERE id = 2",
+        "SELECT CAST(pid AS text) FROM c WHERE id = 2",
+    );
+    assert!(done && rows == ["7"], "the update cascades: {rows:?}");
+    let (done, _) = outcome(&p.db, "INSERT INTO c VALUES (3, 99)", "SELECT 'x'");
+    assert!(!done, "an orphan is still refused");
+}
+
+/// A rebuilt child is written with its key as declared, keeps its rows, and the
+/// key is enforced afterwards.
+#[test]
+fn a_rebuilt_child_keeps_its_rows_and_its_key() {
+    let p = parent_and_child("rebuilt-child", "text", "integer");
+    declare(&p, &[("c", "  pid: {type: text}\n", KEY_TO_P)], &[]);
+    identities(&p);
+    let (plan, said) = planned(&p, "child.plan.json", &[]);
+    assert!(said.contains("rebuild table main.c"), "{said}");
+    applies_and_settles(&p, &plan, "narrowing,table-rebuild");
+    assert_eq!(names(&p.db, "SELECT CAST(count(*) AS text) FROM c"), ["2"]);
+    let (done, _) = outcome(&p.db, "INSERT INTO c VALUES (3, 99)", "SELECT 'x'");
+    assert!(!done, "an orphan is refused by the key the rebuild wrote");
+    let (done, left) = outcome(
+        &p.db,
+        "DELETE FROM p WHERE id = 1",
+        "SELECT CAST(count(*) AS text) FROM c",
+    );
+    assert!(done && left == ["1"], "{left:?}");
+}
+
+/// A table that references itself: its key names the final name, so the rebuilt
+/// table's key reads as written and a delete cascades down the tree.
+#[test]
+fn a_table_with_a_key_to_itself_is_rebuilt_and_keeps_the_key() {
+    let up = "foreign_keys:\n  up:\n    columns: [up]\n    references: main.tree(id)\n    \
+              on_delete: cascade\n";
+    let p = built_from(
+        "self-key",
+        &[("tree", "  up: {type: integer}\n  n: {type: text}\n", up)],
+    );
+    exec_sqlite(
+        &p.db,
+        "INSERT INTO tree VALUES (1, NULL, '1'), (2, 1, '2'), (3, 2, '3')",
+    );
+    committed(&p);
+    declare(
+        &p,
+        &[("tree", "  up: {type: integer}\n  n: {type: integer}\n", up)],
+        &[],
+    );
+    identities(&p);
+    let (plan, said) = planned(&p, "tree.plan.json", &[]);
+    assert!(said.contains("rebuild table main.tree"), "{said}");
+    applies_and_settles(&p, &plan, "narrowing,table-rebuild");
+    let (done, left) = outcome(
+        &p.db,
+        "DELETE FROM tree WHERE id = 1",
+        "SELECT CAST(count(*) AS text) FROM tree",
+    );
+    assert!(
+        done && left == ["0"],
+        "the cascade runs down the tree: {left:?}"
+    );
+    assert!(
+        stored_text(&p, "tree")[0].contains("REFERENCES \"tree\""),
+        "the key names the table by its own name: {:?}",
+        stored_text(&p, "tree")
+    );
+}
+
+/// Two tables that reference each other, both rebuilt by one plan.
+#[test]
+fn two_tables_with_keys_to_each_other_are_rebuilt_by_one_plan() {
+    let key = |on: &str, to: &str| {
+        format!("foreign_keys:\n  k:\n    columns: [{on}]\n    references: main.{to}(id)\n")
+    };
+    let was = |ty: &str| {
+        [
+            (
+                "a",
+                format!("  b_id: {{type: integer}}\n  n: {{type: {ty}}}\n"),
+                key("b_id", "b"),
+            ),
+            (
+                "b",
+                format!("  a_id: {{type: integer}}\n  n: {{type: {ty}}}\n"),
+                key("a_id", "a"),
+            ),
+        ]
+    };
+    let declare_both = |p: &SqliteProject, ty: &str| {
+        let tables = was(ty);
+        let refs: Vec<(&str, &str, &str)> = tables
+            .iter()
+            .map(|(name, columns, rest)| (*name, columns.as_str(), rest.as_str()))
+            .collect();
+        declare(p, &refs, &[]);
+    };
+    let p = SqliteProject::new("cycle");
+    declare_both(&p, "text");
+    identities(&p);
+    let boot = p.pbps(&["bootstrap", "--db", p.db_str(), "--create"]);
+    assert_eq!(code(&boot), 0, "{}", stderr(&boot));
+    exec_sqlite(
+        &p.db,
+        "INSERT INTO a VALUES (1, NULL, '1'); INSERT INTO b VALUES (1, 1, '1'); \
+         UPDATE a SET b_id = 1",
+    );
+    committed(&p);
+    declare_both(&p, "integer");
+    identities(&p);
+    let (plan, said) = planned(&p, "cycle.plan.json", &[]);
+    assert!(
+        said.contains("rebuild table main.a") && said.contains("rebuild table main.b"),
+        "{said}"
+    );
+    applies_and_settles(&p, &plan, "narrowing,table-rebuild");
+    let (done, _) = outcome(&p.db, "INSERT INTO a VALUES (2, 99, '2')", "SELECT 'x'");
+    assert!(!done, "the key of a is enforced");
+    let (done, _) = outcome(&p.db, "INSERT INTO b VALUES (2, 99, '2')", "SELECT 'x'");
+    assert!(!done, "the key of b is enforced");
+}
+
+/// A rebuild makes a table the newest, and a plan that would change which of two
+/// connected children of one parent is newer is refused when it is made, naming
+/// both tables, and nothing is written. Negative: the newest one alone is not.
+#[test]
+fn a_plan_that_would_change_which_child_is_newer_is_refused_while_it_is_made() {
+    let p = SqliteProject::new("newer-child");
+    p.write_schema(
+        "main.p.yml",
+        "table: main.p\ncolumns:\n  id: {type: integer, nullable: false}\nprimary_key: [id]\n",
+    );
+    p.write_schema(
+        "main.t.yml",
+        "table: main.t\ncolumns:\n  a: {type: integer, nullable: false}\n  b: {type: text}\n\
+         primary_key: [a]\nforeign_keys:\n  t_p:\n    columns: [a]\n    references: main.p(id)\n    \
+         on_delete: cascade\n",
+    );
+    p.write_schema("main.y.yml", Y.1);
+    identities(&p);
+    let boot = p.pbps(&["bootstrap", "--db", p.db_str(), "--create"]);
+    assert_eq!(code(&boot), 0, "{}", stderr(&boot));
+    assert_eq!(
+        names(
+            &p.db,
+            "SELECT name FROM sqlite_schema WHERE type = 'table' AND name IN ('t', 'y') \
+             ORDER BY rowid"
+        ),
+        ["t", "y"]
+    );
+    committed(&p);
+    p.write_schema(
+        "main.t.yml",
+        "table: main.t\ncolumns:\n  a: {type: integer, nullable: false}\n  b: {type: integer}\n\
+         primary_key: [a]\nforeign_keys:\n  t_p:\n    columns: [a]\n    references: main.p(id)\n    \
+         on_delete: cascade\n",
+    );
+    let (rc, said, wrote) = plan_db(&p, "newer.plan.json");
+    assert_ne!(rc, 0, "{said}");
+    for words in [
+        "`main.t` and `main.y` both have foreign keys to `p`",
+        "`y` was made after `t`",
+        "nothing was planned",
+    ] {
+        assert!(said.contains(words), "{words}: {said}");
+    }
+    assert!(!wrote, "a refused plan is not written");
+    // Negative: `y` is the newest, so rebuilding it moves nothing.
+    p.write_schema(
+        "main.t.yml",
+        "table: main.t\ncolumns:\n  a: {type: integer, nullable: false}\n  b: {type: text}\n\
+         primary_key: [a]\nforeign_keys:\n  t_p:\n    columns: [a]\n    references: main.p(id)\n    \
+         on_delete: cascade\n",
+    );
+    p.write_schema(
+        "main.y.yml",
+        &Y.1.replace("p:\n    type: integer", "p:\n    type: text"),
+    );
+    let (rc, said, wrote) = plan_db(&p, "newest.plan.json");
+    assert_eq!(rc, 0, "{said}");
+    assert!(wrote, "{said}");
+}
+
+/// A parent's primary key moves while its old key stays unique: the child's key
+/// still finds its parent, so the child is not rebuilt (DEC-2950.43).
+#[test]
+fn a_parent_whose_key_moves_does_not_take_its_children_with_it() {
+    let p = parent_and_child("key-moves", "text", "integer");
+    let child = stored_text(&p, "c");
+    p.write_schema(
+        "main.p.yml",
+        "table: main.p\ncolumns:\n  id: {type: integer, nullable: false}\n  \
+         v: {type: text, nullable: false}\nprimary_key: [v]\nunique:\n  p_id: [id]\n",
+    );
+    identities(&p);
+    let (plan, said) = planned(&p, "moved.plan.json", &[]);
+    assert!(said.contains("rebuild table main.p"), "{said}");
+    assert!(
+        said.lines().all(|line| line.trim() != "main.c"),
+        "no step of the child: {said}"
+    );
+    applies_and_settles(&p, &plan, "destructive,not-null,constraint,table-rebuild");
+    assert_eq!(stored_text(&p, "c"), child);
+    let (done, _) = outcome(&p.db, "INSERT INTO c VALUES (3, 99)", "SELECT 'x'");
+    assert!(!done, "the child's key still finds its parent by `id`");
+}
+
+/// A plan that adds a key to an older table onto a new unique rule of a younger
+/// one would run the older table's rebuild first, which the key needs the other
+/// for. It is refused while it is made, naming both, and the plan of the rule
+/// alone, then the key, applies. Negative: the younger table gaining the key onto
+/// the older one's rule runs in the order it needs.
+#[test]
+fn a_key_added_ahead_of_the_rule_it_needs_in_a_younger_rebuild_is_refused_by_name() {
+    let k = "  k: {type: text}\n";
+    let rule = "unique:\n  u_k: [k]\n";
+    let key = |parent: &str| {
+        format!("foreign_keys:\n  to_parent:\n    columns: [k]\n    references: main.{parent}(k)\n")
+    };
+    let p = SqliteProject::new("old-child-new-rule");
+    declare(&p, &[("a_child", k, ""), ("b_parent", k, "")], &[]);
+    identities(&p);
+    let boot = p.pbps(&["bootstrap", "--db", p.db_str(), "--create"]);
+    assert_eq!(code(&boot), 0, "{}", stderr(&boot));
+    exec_sqlite(
+        &p.db,
+        "INSERT INTO b_parent VALUES (1, 'x'); INSERT INTO a_child VALUES (1, 'x')",
+    );
+    committed(&p);
+    declare(
+        &p,
+        &[("a_child", k, &key("b_parent")), ("b_parent", k, rule)],
+        &[],
+    );
+    let (rc, said, wrote) = plan_db(&p, "both.plan.json");
+    assert_ne!(rc, 0, "{said}");
+    for words in [
+        "the rebuild of `main.b_parent` makes the key that `main.a_child` needs",
+        "`main.a_child`'s rebuild would run before it",
+        "two plans",
+    ] {
+        assert!(said.contains(words), "{words}: {said}");
+    }
+    assert!(!wrote, "a refused plan is not written");
+    // The two plans the refusal asks for.
+    declare(&p, &[("a_child", k, ""), ("b_parent", k, rule)], &[]);
+    let (rc, said, _) = plan_db(&p, "rule.plan.json");
+    assert_eq!(rc, 0, "{said}");
+    applies_and_settles(
+        &p,
+        &p.dir.join("rule.plan.json"),
+        "constraint,table-rebuild",
+    );
+    declare(
+        &p,
+        &[("a_child", k, &key("b_parent")), ("b_parent", k, rule)],
+        &[],
+    );
+    let (rc, said, _) = plan_db(&p, "key.plan.json");
+    assert_eq!(rc, 0, "{said}");
+    applies_and_settles(&p, &p.dir.join("key.plan.json"), "constraint,table-rebuild");
+    let (done, _) = outcome(
+        &p.db,
+        "INSERT INTO a_child VALUES (2, 'nobody')",
+        "SELECT 'x'",
+    );
+    assert!(!done, "the key the older table gained is enforced");
+
+    // Negative: the older table's rule, the younger table's key.
+    let p = SqliteProject::new("young-child-old-rule");
+    declare(&p, &[("a_parent", k, ""), ("b_child", k, "")], &[]);
+    identities(&p);
+    let boot = p.pbps(&["bootstrap", "--db", p.db_str(), "--create"]);
+    assert_eq!(code(&boot), 0, "{}", stderr(&boot));
+    exec_sqlite(
+        &p.db,
+        "INSERT INTO a_parent VALUES (1, 'x'); INSERT INTO b_child VALUES (1, 'x')",
+    );
+    committed(&p);
+    declare(
+        &p,
+        &[("a_parent", k, rule), ("b_child", k, &key("a_parent"))],
+        &[],
+    );
+    let (rc, said, wrote) = plan_db(&p, "ordered.plan.json");
+    assert_eq!(rc, 0, "{said}");
+    assert!(wrote, "{said}");
+    applies_and_settles(
+        &p,
+        &p.dir.join("ordered.plan.json"),
+        "constraint,table-rebuild",
+    );
+}
+
+/// A key that names no column binds to the parent's primary key, so a plan that
+/// moves that key is refused while it is made (it was refused at apply only).
+/// Negative: the same plan with the key's column named is planned.
+#[test]
+fn a_primary_key_that_moves_under_a_key_naming_no_column_is_refused_while_the_plan_is_made() {
+    let key_moves = "table: main.p\ncolumns:\n  id: {type: integer, nullable: false}\n  \
+                     v: {type: text, nullable: false}\nprimary_key: [v]\nunique:\n  p_id: [id]\n";
+    let p = built_from(
+        "implicit-key",
+        &[("p", "  v: {type: text, nullable: false}\n", "")],
+    );
+    // The reader leaves a key that names no column out of the model, so the
+    // child's declarations need not say it.
+    exec_sqlite(
+        &p.db,
+        "CREATE TABLE kid(p integer REFERENCES p); INSERT INTO p VALUES (1, 'a')",
+    );
+    committed(&p);
+    p.write_schema("main.p.yml", key_moves);
+    let (rc, said, wrote) = plan_db(&p, "implicit.plan.json");
+    assert_ne!(rc, 0, "{said}");
+    assert!(
+        said.contains("a foreign key of `kid` references the table without naming a column")
+            && said.contains("nothing was planned"),
+        "{said}"
+    );
+    assert!(!wrote, "a refused plan is not written");
+}
+
+/// Records the identities of what was declared since. A plan that needs a
+/// rebuild is refused offline after it has written them, so nothing is asked of
+/// the answer.
+fn identities(p: &SqliteProject) {
+    p.pbps(&["plan"]);
 }

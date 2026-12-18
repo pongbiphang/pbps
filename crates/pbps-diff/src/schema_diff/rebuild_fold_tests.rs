@@ -997,24 +997,88 @@ fn one_change_an_edit_cannot_stand_beside_leaves_the_whole_plan_as_it_was() {
     );
 }
 
+/// `child` and `parent` with columns `a` and `b`, the parent over `a`.
+fn keyed_pair(child: &str, parent: &str, key: bool, rule: bool) -> (Schema, IdsFile) {
+    let mut declared = side(&[(child, HELD), (parent, HELD)]);
+    if key {
+        declared
+            .0
+            .tables
+            .get_mut(&name(child))
+            .unwrap()
+            .foreign_keys
+            .insert(
+                "to_parent".into(),
+                pbps_model::ForeignKey {
+                    columns: vec!["b".into()],
+                    references_table: name(parent),
+                    references_columns: vec!["a".into()],
+                    on_delete: Default::default(),
+                    on_update: Default::default(),
+                },
+            );
+    }
+    if rule {
+        unique(declared.0.tables.get_mut(&name(parent)).unwrap(), "a");
+    }
+    declared
+}
+
+/// A foreign key added in a block that runs before the block that makes the key
+/// it names is refused, naming both; the other way round it is planned, and a
+/// key over a rule that already stands is no dependency (DEC-2950.43).
 #[test]
-fn the_retypes_of_a_rebuilt_table_are_told_apart_from_what_needs_the_rebuild() {
-    let base = side(&[("t", HELD), ("u", HELD)]);
-    let t = name("t");
-    let alone = |declared: &(Schema, IdsFile)| {
-        let planned = plan(&base, declared, &facts(&[("t", 1), ("u", 1)]));
-        retypes_alone_need_no_rebuild(&Rebuilds, &planned.changes.changes, &t, "CREATE t")
+fn a_key_added_before_the_rule_it_names_is_made_in_a_later_rebuild_is_refused() {
+    let hints = facts(&[("c", 1), ("p", 2)]);
+    let base = keyed_pair("c", "p", false, false);
+    let said = plan(&base, &keyed_pair("c", "p", true, true), &hints);
+    let [DiffError::RebuildOrder { why }] = &said.errors[..] else {
+        panic!("{:?}", said.errors)
     };
-    let mut beside = side(&[("t", WIDER), ("u", HELD)]);
-    unique(beside.0.tables.get_mut(&name("u")).unwrap(), "a");
-    assert!(alone(&beside));
-    let mut keyed = side(&[("t", WIDER), ("u", HELD)]);
-    unique(keyed.0.tables.get_mut(&name("t")).unwrap(), "a");
-    assert!(!alone(&keyed));
-    assert!(!alone(&side(&[
-        ("t", &[("a", "text", "a"), ("b", "int", "b")]),
-        ("u", HELD)
-    ])));
-    // Nothing retyped there is nothing to say it of.
-    assert!(!alone(&side(&[("t", HELD), ("u", WIDER)])));
+    assert!(
+        why.contains("the rebuild of `app.p` makes the key that `app.c` needs")
+            && why.contains("`app.c`'s rebuild would run before it"),
+        "{why}"
+    );
+    // The parent is the older table: its rule is made first.
+    let older = facts(&[("c", 2), ("p", 1)]);
+    assert_eq!(
+        plan(&base, &keyed_pair("c", "p", true, true), &older).errors,
+        []
+    );
+    // The rule already stands: the key needs no other block.
+    let standing = keyed_pair("c", "p", false, true);
+    assert_eq!(
+        plan(&standing, &keyed_pair("c", "p", true, true), &hints).errors,
+        []
+    );
+    // A key to a table that is not rebuilt asks nothing of the order.
+    assert_eq!(
+        plan(&base, &keyed_pair("c", "p", true, false), &hints).errors,
+        []
+    );
+}
+
+/// The same for a key dropped beside the drop of the rule it names.
+#[test]
+fn a_key_dropped_after_the_rule_it_names_is_dropped_in_an_earlier_rebuild_is_refused() {
+    let base = keyed_pair("c", "p", true, true);
+    let mut declared = keyed_pair("c", "p", false, false);
+    // The child is rebuilt for a retype of its own, which the key's drop joins.
+    let a = declared.0.tables.get_mut(&name("c")).unwrap();
+    a.columns.get_mut(&ColumnName::from("a")).unwrap().ty = "bigint".parse().unwrap();
+    // The child is the younger table, so the parent's rule goes first.
+    let said = plan(&base, &declared, &facts(&[("c", 2), ("p", 1)]));
+    let [DiffError::RebuildOrder { why }] = &said.errors[..] else {
+        panic!("{:?}", said.errors)
+    };
+    assert!(
+        why.contains("the rebuild of `app.p` drops the key that `app.c` still names"),
+        "{why}"
+    );
+    // Negative: the child first drops its key, then the rule goes.
+    assert_eq!(
+        plan(&base, &declared, &facts(&[("c", 1), ("p", 2)])).errors,
+        []
+    );
 }

@@ -26,8 +26,7 @@ use pbps_db::sqlite::{Connection, Record, Value};
 use pbps_dialect::{NewKey, RebuildCheck, RebuildSequence};
 use pbps_model::escape::Escaped;
 use pbps_model::{
-    ColumnName, ForeignKey, ObjectLocalName, ReferentialAction, StoredKey, StoredLayout, Table,
-    TableName,
+    ColumnName, ForeignKey, ReferentialAction, StoredKey, StoredLayout, Table, TableName,
 };
 
 use crate::catalog::facts::Facts;
@@ -248,9 +247,6 @@ pub struct Snapshot {
     /// The same, to the places in `raw.triggers` of the triggers on the table
     /// that a rebuild would find.
     triggers: HashMap<String, Vec<usize>>,
-    /// The first foreign key of the database that names each table, by the
-    /// folded name: the table that has it and its column. Read when first asked.
-    named: OnceCell<HashMap<String, (String, String)>>,
     /// The names `sqlite_stat1` holds rows under, as written. Read when first
     /// asked: it has no index to ask one name of.
     statistics: OnceCell<HashSet<String>>,
@@ -284,7 +280,6 @@ impl Snapshot {
             ages,
             left_out,
             triggers,
-            named: OnceCell::new(),
             statistics: OnceCell::new(),
         })
     }
@@ -403,55 +398,7 @@ impl Snapshot {
         ) {
             return Ok(Some(why));
         }
-        if let Some(why) = self.named_by_a_key(c, name)? {
-            return Ok(Some(why));
-        }
         over_row_cap(c, table, max_rows)
-    }
-
-    /// For each table a foreign key of the database names, the first such key.
-    /// The keys of a table this reading holds are taken from it; only the other
-    /// tables of the file are asked.
-    fn keys_named(&self, c: &Connection) -> Result<HashMap<String, (String, String)>, DbError> {
-        let mut named = HashMap::new();
-        for child in &self.raw.tables {
-            for key in &child.facts.foreign {
-                named
-                    .entry(key.table.to_ascii_lowercase())
-                    .or_insert_with(|| (child.name.clone(), key.from.clone()));
-            }
-        }
-        let read = |child: &str| self.tables.contains_key(&child.to_ascii_lowercase());
-        for (child, key) in keys_held(c, read)? {
-            let table = key.text(foreign_key_list::TABLE)?.to_ascii_lowercase();
-            let from = key.text(foreign_key_list::FROM)?.to_owned();
-            named.entry(table).or_insert((child, from));
-        }
-        Ok(named)
-    }
-
-    /// A foreign key of the database that names `table`, whatever the model
-    /// holds of it: the reader leaves a `DEFERRABLE` one out, and the check of
-    /// the declarations ([`foreign_key_refusals`]) cannot see it. Read from the
-    /// database, so a key that cannot be read is an error, never no key.
-    fn named_by_a_key(&self, c: &Connection, table: &str) -> Result<Option<String>, DbError> {
-        let named = match self.named.get() {
-            Some(read) => read,
-            None => {
-                let read = self.keys_named(c)?;
-                self.named.get_or_init(|| read)
-            }
-        };
-        Ok(named
-            .get(&table.to_ascii_lowercase())
-            .map(|(child, column)| {
-                format!(
-                    "the table `{}` has a foreign key to it, on its column `{}`, and a rebuild of \
-                     a table a foreign key names is not built yet",
-                    Escaped(child),
-                    Escaped(column)
-                )
-            }))
     }
 }
 
@@ -609,83 +556,6 @@ fn moved(planned: &StoredLayout, held: &StoredLayout) -> Option<String> {
     ))
 }
 
-/// Why each table with a foreign key to or from it is not rebuilt yet, from the
-/// two schemas alone: each of `asked` is a table of both. Each schema is read
-/// once, however many tables are asked.
-///
-/// What a key in or out brings (the order of two keys to one parent, the key
-/// that moves with a parent's, a child's checks: DEC-2950.27, DEC-3291.3) is the
-/// next part of item 8 of #2950. Until then the plan refuses by name, and a
-/// table with no key either way is rebuilt.
-pub fn foreign_key_refusals(
-    base: &pbps_model::Schema,
-    declared: &pbps_model::Schema,
-    asked: &[&TableName],
-) -> Vec<Option<String>> {
-    let base = Referencing::of(base);
-    let declared = Referencing::of(declared);
-    asked
-        .iter()
-        .map(|table| base.refusal(table).or_else(|| declared.refusal(table)))
-        .collect()
-}
-
-/// A table's two names, ASCII case folded: to SQLite two names are one table
-/// whatever their case, and a map keyed by `TableName` does not know that.
-fn folded(table: &TableName) -> (String, String) {
-    (
-        table.schema.to_ascii_lowercase(),
-        table.name.to_ascii_lowercase(),
-    )
-}
-
-/// What one schema's foreign keys say of each table, the first of each in the
-/// schema's order.
-struct Referencing<'s> {
-    /// A table's first key of its own, and the table it references.
-    own: HashMap<(String, String), (&'s ObjectLocalName, &'s TableName)>,
-    /// The first key that references a table, and the table that has it.
-    into: HashMap<(String, String), (&'s TableName, &'s ObjectLocalName)>,
-}
-
-impl<'s> Referencing<'s> {
-    fn of(schema: &'s pbps_model::Schema) -> Self {
-        let mut own = HashMap::new();
-        let mut into = HashMap::new();
-        for (owner, held) in &schema.tables {
-            for (name, key) in &held.foreign_keys {
-                own.entry(folded(owner))
-                    .or_insert((name, &key.references_table));
-                into.entry(folded(&key.references_table))
-                    .or_insert((owner, name));
-            }
-        }
-        Self { own, into }
-    }
-
-    /// The table's own keys are named first, as the table is asked about what it
-    /// holds before what holds it.
-    fn refusal(&self, table: &TableName) -> Option<String> {
-        let table = folded(table);
-        if let Some((name, references)) = self.own.get(&table) {
-            return Some(format!(
-                "the table has the foreign key `{}` to `{}`, and a rebuild of a table with a \
-                 foreign key is not built yet",
-                name.shown(),
-                references.shown()
-            ));
-        }
-        self.into.get(&table).map(|(owner, name)| {
-            format!(
-                "the table `{}` has the foreign key `{}` to it, and a rebuild of a table a \
-                 foreign key names is not built yet",
-                owner.shown(),
-                name.shown()
-            )
-        })
-    }
-}
-
 /// Why the rebuild cannot write back what the table's own text holds, or `None`
 /// where it holds nothing of the kind.
 fn lost_in_text(lost: &[Unrestatable]) -> Option<String> {
@@ -780,6 +650,53 @@ pub fn over_row_cap(
     )))
 }
 
+/// Why a rebuild that changes the table's primary key would move a foreign key
+/// of another table without a word, or `None`. A key that names no column of its
+/// parent binds to whatever the primary key is: writing the parent again with
+/// another moves it. One function for the precheck, which asks where the plan
+/// runs, and for the plan, which asks when it is made (DEC-2950.43).
+pub fn moves_with_the_key(c: &Connection, table: &str) -> Result<Option<String>, DbError> {
+    for (child, key) in keys_held(c, |_| false)? {
+        if ident::same(key.text(foreign_key_list::TABLE)?, table)
+            && key.optional_text(foreign_key_list::TO)?.is_none()
+        {
+            return Ok(Some(format!(
+                "its primary key changes, and a foreign key of `{}` references the table \
+                 without naming a column, so it would move with the key",
+                Escaped(&child)
+            )));
+        }
+    }
+    Ok(None)
+}
+
+/// Whether a rebuild of `before` into `after` changes the primary key.
+pub fn changes_the_key(before: &Table, after: &Table) -> bool {
+    crate::emit::table_rebuild::key_columns(before)
+        != crate::emit::table_rebuild::key_columns(after)
+}
+
+/// Why the plan's rebuilds, taken together, would change which of two child
+/// tables of a parent SQLite acts on first, or `None`. Asked when the plan is
+/// made, of the order its changes leave, with the words the precheck uses
+/// (DEC-2950.43).
+pub fn reordered_by_the_plan(
+    c: &Connection,
+    changes: &[pbps_model::PlannedChange],
+) -> Result<Option<String>, DbError> {
+    let sequence = crate::emit::table_rebuild::sequence(changes);
+    if sequence.rebuilds.is_empty() {
+        return Ok(None);
+    }
+    let triggers = triggers(c)?;
+    let stored = triggers
+        .iter()
+        .map(|trigger| Ok((trigger.text(0)?, trigger.text(1)?)))
+        .collect::<Result<Vec<_>, DbError>>()?;
+    let after = triggered_after(&stored, &sequence);
+    reordered(c, &sequence, &after)
+}
+
 /// Refuses a rebuild that would lose something in silence, or that is not on
 /// the table it was planned for (DEC-2950.27). Asked inside the rebuild's
 /// transaction, before its first statement, so that nothing has been written.
@@ -836,22 +753,11 @@ pub fn precheck(c: &Connection, check: &RebuildCheck) -> Result<(), DbError> {
         return refuse(why);
     }
 
-    // A key that names no column of its parent binds to whatever the primary
-    // key is: rewriting the parent with another moves it, without a word.
-    if check.key_changes {
-        for (child, key) in keys_held(c, |_| false)? {
-            if ident::same(key.text(foreign_key_list::TABLE)?, table)
-                && key.optional_text(foreign_key_list::TO)?.is_none()
-            {
-                return refuse(format!(
-                    "its primary key changes, and a foreign key of `{}` references the table \
-                     without naming a column, so it would move with the key",
-                    Escaped(&child)
-                ));
-            }
-        }
+    if check.key_changes
+        && let Some(why) = moves_with_the_key(c, table)?
+    {
+        return refuse(why);
     }
-
     if let Some(why) = over_row_cap(c, &check.table, check.max_rows)? {
         return refuse(why);
     }
@@ -1113,7 +1019,17 @@ fn reordered(
         let newest = left.remove(at);
         left.push(newest);
     }
-    let ends = |table: &str| left.iter().position(|other| *other == table);
+    // Each table's place once: a scan for it in each pair costs the cube of the
+    // tables (#3311).
+    let places: HashMap<&str, usize> = left.iter().enumerate().map(|(at, t)| (*t, at)).collect();
+    let ends = |table: &str| places.get(table).copied();
+    let rebuilt = |table: &str| {
+        sequence
+            .rebuilds
+            .iter()
+            .any(|rebuilt| ident::same(&rebuilt.table.name, table))
+    };
+    let touched: Vec<bool> = stood.iter().map(|table| rebuilt(table)).collect();
     let paths = left_by(&keys, sequence);
 
     // The keys that stand now and still do on `event` what they did when the
@@ -1155,11 +1071,19 @@ fn reordered(
     };
 
     for (at, older) in stood.iter().enumerate() {
+        // Two tables the plan leaves be keep their order, so each pair has one
+        // that is rebuilt (#3311).
+        if !touched[at] && !touched[at + 1..].contains(&true) {
+            continue;
+        }
         let mine = Event::ALL.map(|event| (event, kept(older, event)));
         if mine.iter().all(|(_, keys)| keys.is_empty()) {
             continue;
         }
-        for newer in &stood[at + 1..] {
+        for (other, newer) in stood.iter().enumerate().skip(at + 1) {
+            if !touched[at] && !touched[other] {
+                continue;
+            }
             if ends(older) < ends(newer) {
                 continue;
             }

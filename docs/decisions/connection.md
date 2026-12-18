@@ -3712,3 +3712,62 @@ refused as before, and the refusal still names no route.
   stored text is not the planned one); the edit made first applies and rewrites
   no row.
 
+<a id="dec-2950-43"></a>
+
+**DEC-2950.43. A table with a foreign key in or out is rebuilt like any other (#2950, slice 3b).**
+This lifts the refusals DEC-2950.31 and DEC-2950.34 made "until the order of keys
+across tables is built": a key to the table, a key from it, a key to itself, a
+key the model leaves out (`DEFERRABLE`, a table the reader does not read).
+
+- **Why it is safe.** Measured on the bundled library (`flow_sqlite`, and on
+  3.46.1 in the planning notes): with foreign keys off and the statements in the
+  order the emitter writes them (create, copy, drop, rename), a child's stored
+  `REFERENCES` text is not rewritten, whatever `legacy_alter_table` says; a
+  child's actions act after the commit as declared; two tables with keys to each
+  other can be rebuilt in one plan; and the final state does not depend on the
+  order of two rebuilds. A key the rebuilt table's new definition leaves with
+  nothing to find shows only to `foreign_key_check`, which the commit already
+  asks table by table, so it is a rollback and not a silent result.
+- **Two refusals move to the plan.** What apply refused alone was reachable only
+  behind the refusals above, and a plan that apply is certain to refuse must not
+  be written (the maintainer's decision 4, 2026-12-11). A primary key that
+  changes under a key naming no column (`rebuild::moves_with_the_key`) and a plan
+  that changes which of two connected children of one parent is newer
+  (`rebuild::reordered_by_the_plan`, from the same `RebuildSequence` the emitter
+  builds) are each one function with two callers, as the row cap is
+  (DEC-2950.30). A rebuild still does not rebuild other tables to keep an order
+  (DEC-3291.3; the maintainer's answer, 2026-12-18).
+- **Blocks that stand against a key are refused, for now.** `gather` puts the
+  blocks oldest table first and `place` moves one only for a name. A plan that
+  adds a foreign key to an older table onto a rule a younger table's rebuild
+  makes (or drops a key after the rule it names) has the plan's own order check
+  find a step reading a key that is not there. That check is a debug and test
+  build's (`order::shadow`: it panicked in the first run of the test below), so a
+  release build would have written the plan. `rebuild_fold::check_key_order`
+  refuses it by name from the finished order, `AddUnique` and `SetPrimaryKey` of
+  the other block against `AddForeignKey` and `DropForeignKey`, and asks for two
+  plans. SQLite runs either order to the same file (measured), so this refuses a
+  valid plan until `place` moves blocks by these dependencies too, which is the
+  next part of #2950.
+- **A parent's key that goes takes no key with it.** `Dialect::
+  binds_foreign_keys_to_an_index` is `true` by default and `false` for SQLite, so
+  `recreate_referenced_foreign_keys` plans no drop and add of the child's key
+  there: that was a rebuild of the child for nothing. A key left with no key to
+  find is `foreign_key_check`'s to report before the commit.
+- **A key renamed and edited keeps its place (#3314).** The model holds no
+  identity for a constraint, so the pair is a drop and an add. `layout::places`
+  takes a stored key and a written one for one part where they are each other's
+  only kin among what is left and are one key but for its actions (the same
+  parent and the same pairs of columns). A check, which has no such mark, is not
+  paired, and stays last when it is renamed and edited.
+- **`Dialect::table_rebuild_refusals` stays**, answering `None` for SQLite, and
+  its caller too: another engine may judge a rebuild from the two schemas.
+  `retypes_alone_need_no_rebuild` goes: its only use was to explain the refusal
+  above. A retype beside another table's rebuild is now rebuilt with it, since
+  DEC-3485.1's edit is all or nothing for the plan.
+- **Cost (#3311).** `reordered` looks each table's place up once and visits only
+  the pairs with a rebuilt table, where it scanned for the place in each pair.
+- **Not here.** Moving blocks by their dependencies, and the circle that can
+  leave (the next part), a unique index that backs a key (only `AddUnique` and
+  `SetPrimaryKey` are read), a key's pairs in another order (#3315), and a rename of a column or
+  of the table beside a rebuild (DEC-2950.42).

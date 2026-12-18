@@ -591,7 +591,7 @@ pub(crate) fn emit(changes: &[PlannedChange], head: usize) -> Sql {
 
 /// What the plan does to the order of the tables and to the keys between them,
 /// for the first of its rebuilds to ask about.
-fn sequence(changes: &[PlannedChange]) -> RebuildSequence {
+pub(crate) fn sequence(changes: &[PlannedChange]) -> RebuildSequence {
     let mut found = RebuildSequence {
         rebuilds: Vec::new(),
         creates: Vec::new(),
@@ -659,7 +659,7 @@ pub(crate) fn alias(table: &Table) -> Option<&ColumnName> {
         .then_some(only)
 }
 
-fn key_columns(table: &Table) -> Option<&[ColumnName]> {
+pub(crate) fn key_columns(table: &Table) -> Option<&[ColumnName]> {
     table.primary_key.as_ref().map(|key| &key.columns[..])
 }
 

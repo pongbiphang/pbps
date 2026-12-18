@@ -206,13 +206,10 @@ impl Dialect for Sqlite {
         crate::emit::table_rebuild::heads(changes)
     }
 
-    fn table_rebuild_refusals(
-        &self,
-        base: &pbps_model::Schema,
-        declared: &pbps_model::Schema,
-        asked: &[&TableName],
-    ) -> Vec<Option<String>> {
-        crate::rebuild::foreign_key_refusals(base, declared, asked)
+    /// A key is found by the parent's column names whenever it is used, and
+    /// `foreign_key_check` says one that is not found (measured, DEC-2950.43).
+    fn binds_foreign_keys_to_an_index(&self) -> bool {
+        false
     }
 
     fn validate_table(&self, name: &TableName, table: &Table) -> Vec<DialectError> {

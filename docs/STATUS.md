@@ -783,9 +783,10 @@ is not read is left out with it.
   default, a primary key or unique constraint, the drop of an unnamed
   constraint). A column `ADD COLUMN` takes may be added by the same plan
   (DEC-3544.1). Refused by name beside a column dropped, renamed, or added only
-  by a rebuild, or the table renamed (DEC-2950.42), and for a table with a
-  foreign key in or out,
-  until the cross-table slice of #2950. A retype that moves no value is not one
+  by a rebuild, or the table renamed (DEC-2950.42). A table with a foreign key
+  in or out is rebuilt like any other (DEC-2950.43); a plan that would change
+  which of two children of one parent is newer, or move a key that names no
+  column, is refused while it is made. A retype that moves no value is not one
   of these: it is written into the table's stored text, gated as `schema-text`
   (DEC-3485.1).
 - **Named by pull as properties of held tables:** `STRICT`, `WITHOUT ROWID`,

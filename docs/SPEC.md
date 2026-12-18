@@ -3626,8 +3626,15 @@ The plan is refused by name, and no plan file is written:
 - offline: a rebuild is made of what only the database holds. The identities
   the run resolved are written all the same, and the plan against the database
   reads them;
-- for a table with a foreign key in or out, one the model does not hold
-  included (not built yet);
+- where the table's primary key changes and a foreign key of another table
+  names the table without naming a column, which would move with the key
+  (DEC-2950.43);
+- where the plan would change which of two child tables of one parent is the
+  newer, which decides what SQLite does first on a delete or an update of the
+  parent (DEC-3291.3, DEC-2950.43). A foreign key in or out is no other reason:
+  SQLite finds a key by the parent's column names when it is used, so a table
+  with keys is rebuilt as any other, and the check before the commit says whether
+  every key still finds its parent;
 - for a table with a trigger the plan does not drop, an index no declaration
   holds, or anything else in its stored text that a rebuild would not write
   back;

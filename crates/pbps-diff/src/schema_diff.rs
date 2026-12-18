@@ -135,7 +135,7 @@ use partitions::refusals::refuse_partition_changes;
 use partitions::refusals::{refuse_own_parts_of_dropped_columns, refuse_owns_after_copies};
 pub use partitions::rehearsal::{AdditionQuestion, Question, Questions, candidates, questions};
 use partitions::rehearsal::{leave_to_engine, record_additions, say_skipped};
-pub use rebuild_fold::{retypes_alone_need_no_rebuild, unplanned_rebuilds};
+pub use rebuild_fold::unplanned_rebuilds;
 pub use restoration::restoration_comparison;
 use roles::diff_roles;
 pub(crate) use roles::member_depth;
@@ -688,7 +688,7 @@ pub(crate) fn diff_partial_rebuilding(
         &mut changes,
         &mut loose,
     );
-    recreate_referenced_foreign_keys(base, declared, &renames, &mut changes);
+    recreate_referenced_foreign_keys(base, declared, &renames, dialect, &mut changes);
     rebind_foreign_keys_to_a_new_occupant(base, declared, &mut changes);
     unlink_cycles_around_persistence_switches(declared.schema, &mut changes);
     // After every pass that drops and re-adds an index: each re-add of the
@@ -857,6 +857,7 @@ pub(crate) fn diff_partial_rebuilding(
     let mut diffed = finish_sort(planned, base, declared, dialect, renames, rebuilding, errs);
     if rebuilding {
         rebuild_fold::check_blocks(&diffed.changes.changes, dialect, &mut diffed.errors);
+        rebuild_fold::check_key_order(&diffed.changes.changes, base, dialect, &mut diffed.errors);
     }
     say_why(
         given,

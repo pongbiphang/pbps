@@ -3931,6 +3931,16 @@ pub trait Dialect {
         vec![None; asked.len()]
     }
 
+    /// Whether a foreign key is bound to the index that backs its parent's key,
+    /// so that dropping or replacing that key takes the foreign key down with it
+    /// and the plan must drop and add it again (#2950, DEC-2950.43). `true`, the
+    /// default. SQLite binds a key by the parent's column names when it is used,
+    /// and says what it cannot bind when the file is checked, so it answers
+    /// `false`.
+    fn binds_foreign_keys_to_an_index(&self) -> bool {
+        true
+    }
+
     /// Whether this engine has installable extension packages that a
     /// declaration can name (`extensions:` in the files).
     ///

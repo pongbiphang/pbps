@@ -10,8 +10,15 @@ pub(super) fn recreate_referenced_foreign_keys(
     base: Side<'_>,
     declared: Side<'_>,
     renames: &Renames,
+    dialect: &(impl Dialect + ?Sized),
     changes: &mut Vec<Change>,
 ) {
+    // An engine that binds a key by name when it is used has nothing to take
+    // down: its parent's key may go and the check before commit says whether
+    // one is still found (DEC-2950.43).
+    if !dialect.binds_foreign_keys_to_an_index() {
+        return;
+    }
     if !changes.iter().any(|c| {
         matches!(
             c,

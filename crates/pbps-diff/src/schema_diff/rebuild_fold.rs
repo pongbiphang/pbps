@@ -241,38 +241,6 @@ fn stored_retype(
     }
 }
 
-/// Whether the retypes of `table` in `planned` would by themselves be an edit of
-/// its stored text `stored`, so that a plan of them alone needs no rebuild of
-/// it. Asked where a rebuild is being refused.
-pub fn retypes_alone_need_no_rebuild(
-    dialect: &(impl Dialect + ?Sized),
-    planned: &[PlannedChange],
-    table: &TableName,
-    stored: &str,
-) -> bool {
-    let mut retypes = Vec::new();
-    for p in planned {
-        if p.change.table() != Some(table) || !dialect.needs_table_rebuild(&p.change) {
-            continue;
-        }
-        let Change::Column(ColumnChange::AlterColumnType {
-            uid,
-            column,
-            from,
-            to,
-            ..
-        }) = &p.change
-        else {
-            return false;
-        };
-        if !keeps_the_type_alone(&p.change) {
-            return false;
-        }
-        retypes.push(stored_retype(uid, &column.name, from, to));
-    }
-    !retypes.is_empty() && dialect.retype_stored(stored, &retypes).is_some()
-}
-
 /// The tables `changes` hold a change of that the dialect has no statement for,
 /// each with the first such change. Nothing of the schema is read for it, so an
 /// offline plan and a connected one answer alike.
@@ -608,6 +576,120 @@ pub(super) fn check_blocks(
             errs.push(DiffError::RebuildSplit {
                 table: table.clone(),
                 change: change_in_words(&p.change),
+            });
+        }
+    }
+}
+
+/// Refuses a plan whose blocks stand against a dependency between two rebuilt
+/// tables' keys: a foreign key added in a block that comes before the block that
+/// makes the key it names, or one dropped in a block that comes after the block
+/// that drops that key. The blocks go oldest table first (DEC-3291.3), and
+/// `place` moves one only for a name. SQLite runs either order and ends in the
+/// same file (measured), but the plan's own order check would find the step
+/// reading a key that is not there, so it is refused by name here, and the two
+/// changes are asked for in plans of their own (DEC-2950.43). Moving the blocks
+/// by these dependencies as well is the next part of #2950.
+pub(super) fn check_key_order(
+    planned: &[PlannedChange],
+    base: Side<'_>,
+    dialect: &(impl Dialect + ?Sized),
+    errs: &mut Vec<DiffError>,
+) {
+    let blocks: BTreeMap<&TableName, usize> = read(planned.iter())
+        .enumerate()
+        .filter_map(|(at, p)| head(&p.change).map(|(_, name)| (name, at)))
+        .collect();
+    if blocks.len() < 2 {
+        return;
+    }
+    let heads = dialect.rebuild_heads(planned);
+    let same = |a: &[ColumnName], b: &[ColumnName]| {
+        a.len() == b.len() && a.iter().all(|column| b.iter().any(|other| other == column))
+    };
+    // Whether the block of `parent`, headed at `head`, makes (`made`) or drops
+    // a key over `columns`.
+    let holds = |parent: &TableName, head: usize, columns: &[ColumnName], made: bool| {
+        planned.iter().enumerate().any(|(at, p)| {
+            if heads[at] != Some(head) || p.change.table() != Some(parent) {
+                return false;
+            }
+            let Change::Constraint(change) = &p.change else {
+                return false;
+            };
+            match change {
+                ConstraintChange::AddUnique { constraint, .. } => {
+                    made && same(&constraint.columns, columns)
+                }
+                ConstraintChange::DropUnique { name, .. } => {
+                    !made
+                        && base
+                            .schema
+                            .tables
+                            .get(parent)
+                            .and_then(|table| table.unique.get(name))
+                            .is_some_and(|unique| same(&unique.columns, columns))
+                }
+                ConstraintChange::SetPrimaryKey { from, to, .. } => {
+                    let key = if made { to } else { from };
+                    key.as_ref().is_some_and(|key| same(&key.columns, columns))
+                }
+                ConstraintChange::AddForeignKey { .. }
+                | ConstraintChange::DropForeignKey { .. }
+                | ConstraintChange::AddCheck { .. }
+                | ConstraintChange::DropCheck { .. }
+                | ConstraintChange::SetExclusion { .. } => false,
+            }
+        })
+    };
+    for (at, p) in planned.iter().enumerate() {
+        let (Some(own), Some(child)) = (heads[at], p.change.table()) else {
+            continue;
+        };
+        let Change::Constraint(change) = &p.change else {
+            continue;
+        };
+        let (made, key) = match change {
+            ConstraintChange::AddForeignKey {
+                constraint: key, ..
+            } => (true, (**key).clone()),
+            ConstraintChange::DropForeignKey { name, .. } => {
+                let Some(key) = base
+                    .schema
+                    .tables
+                    .get(child)
+                    .and_then(|table| table.foreign_keys.get(name))
+                else {
+                    continue;
+                };
+                (false, key.clone())
+            }
+            ConstraintChange::AddUnique { .. }
+            | ConstraintChange::DropUnique { .. }
+            | ConstraintChange::SetPrimaryKey { .. }
+            | ConstraintChange::AddCheck { .. }
+            | ConstraintChange::DropCheck { .. }
+            | ConstraintChange::SetExclusion { .. } => continue,
+        };
+        let Some(&parent) = blocks.get(&key.references_table) else {
+            continue;
+        };
+        // A key made must be there before the key that names it; a key dropped
+        // must stay until the key that names it is gone.
+        let wrong_way = if made { parent > own } else { parent < own };
+        if wrong_way && holds(&key.references_table, parent, &key.references_columns, made) {
+            let (child, parent_name) = (child.shown(), key.references_table.shown());
+            let (what, before, after) = if made {
+                ("makes", "before", "needs")
+            } else {
+                ("drops", "after", "still names")
+            };
+            errs.push(DiffError::RebuildOrder {
+                why: format!(
+                    "the rebuild of `{parent_name}` {what} the key that `{child}` {after}, and \
+                     `{child}`'s rebuild would run {before} it; make the key change and the \
+                     foreign key change in two plans (DEC-2950.43)"
+                ),
             });
         }
     }
