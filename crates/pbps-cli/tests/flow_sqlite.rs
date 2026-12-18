@@ -7014,3 +7014,287 @@ fn a_key_onto_columns_another_key_holds_on_both_sides_is_planned_and_applied() {
     let (done, _) = outcome(&p.db, "INSERT INTO a_child VALUES (2, 'x')", "SELECT 'x'");
     assert!(done, "a row that names the parent is taken");
 }
+
+/// `main.t(a, b, c)` declared as text: `a` as `a`, `c` (or `name`) as the given
+/// spec and `rest` after the columns. A `None` leaves the column out.
+fn replaced_text(a: &str, c: Option<(&str, &str)>, rest: &str) -> String {
+    let c = c.map_or(String::new(), |(name, spec)| format!("  {name}: {spec}\n"));
+    format!("table: main.t\ncolumns:\n  a: {{type: {a}}}\n  b: {B_TEXT}\n{c}{rest}")
+}
+
+/// The one plan and the two plans for a column `c` replaced under its own name.
+/// `without` is the declarations with `c` gone, `with` those with the new one
+/// and whatever needs the rebuild. One plan makes `with` from `start`; the two
+/// plans drop the column, and then make `with`, which adds it first and
+/// rebuilds (DEC-3544.1), so the table's text is what the rebuild writes in
+/// both. Returns what they leave, equal.
+fn replaced_one_against_two(
+    tag: &str,
+    start: &str,
+    without: &str,
+    with: &str,
+    others: &[(&str, &str)],
+) -> Vec<Vec<String>> {
+    let more = ["SELECT rowid || ':' || quote(c) FROM t ORDER BY rowid"];
+    let p = SqliteProject::new(&format!("{tag}-one"));
+    p.write_schema("main.t.yml", start);
+    let one = deployed(p, ROWS, others);
+    one.write_schema("main.t.yml", without);
+    dropped(&one, "main.t.c");
+    // Records that the column has left, so that the one declared next is new.
+    one.pbps(&["plan"]);
+    one.write_schema("main.t.yml", with);
+    one_plan(&one, "one.plan.json", REBUILD);
+    let p = SqliteProject::new(&format!("{tag}-two"));
+    p.write_schema("main.t.yml", start);
+    let two = deployed(p, ROWS, others);
+    two.write_schema("main.t.yml", without);
+    dropped(&two, "main.t.c");
+    one_plan(&two, "first.plan.json", "destructive");
+    two.write_schema("main.t.yml", with);
+    one_plan(&two, "second.plan.json", REBUILD);
+    let made = after_a_drop(&one, &more);
+    assert_eq!(made, after_a_drop(&two, &more), "{tag}");
+    assert_eq!(made[4], ["ok"], "{tag}");
+    assert_eq!(made[3], ["0"], "{tag}");
+    made
+}
+
+/// A column dropped and declared again under its name is the two plans' drop
+/// and add in one: the engine's own statements ahead of the rebuild, which
+/// copies the new column from the table that stands. The old values are gone,
+/// as in two plans: the column holds NULL, or its default (DEC-3544.3).
+#[test]
+fn one_plan_replaces_a_column_beside_a_rebuild_as_the_two_plans_do() {
+    let c = |name: &'static str, spec: &'static str| Some((name, spec));
+    let start = replaced_text("integer", c("c", C_TEXT), "");
+    let cases = [
+        // (tag, new c, rest, expected c column)
+        (
+            "type",
+            c("c", "{type: integer}"),
+            "",
+            vec!["7:NULL", "40:NULL"],
+        ),
+        (
+            "default",
+            c("c", "{type: text, default: \"'z'\"}"),
+            "",
+            vec!["7:'z'", "40:'z'"],
+        ),
+        (
+            "other-unique",
+            c("c", C_TEXT),
+            UNIQUE_B,
+            vec!["7:NULL", "40:NULL"],
+        ),
+        (
+            "own-unique",
+            c("c", C_TEXT),
+            UNIQUE_C,
+            vec!["7:NULL", "40:NULL"],
+        ),
+        ("case", c("C", C_TEXT), "", vec!["7:NULL", "40:NULL"]),
+    ];
+    for (tag, new, rest, values) in cases {
+        let a = "text";
+        let made = replaced_one_against_two(
+            &format!("rp-{tag}"),
+            &start,
+            &replaced_text("integer", None, ""),
+            &replaced_text(a, new, rest),
+            &[],
+        );
+        assert_eq!(made[2][..2], ["a", "b"], "{tag}");
+        assert_eq!(made[2].len(), 3, "{tag}");
+        assert_eq!(made[6], values, "{tag}");
+    }
+}
+
+/// What `plan --db` says of the declarations, whatever its exit.
+fn plan_said(p: &SqliteProject) -> (i32, String) {
+    p.pbps(&["plan"]);
+    let out = p.pbps(&["plan", "--db", p.db_str()]);
+    (code(&out), format!("{}{}", stdout(&out), stderr(&out)))
+}
+
+/// What no order of the engine's statements makes in one plan is refused by
+/// name, and says the plans to make; each of those plans runs (DEC-3544.3).
+#[test]
+fn a_replaced_column_no_order_can_make_is_refused_by_name_and_two_plans_make_it() {
+    let c = Some(("c", C_TEXT));
+    // The rebuild takes away the unique constraint that holds the old column,
+    // so the old column is dropped after it, and the new one cannot be added
+    // before.
+    let start = replaced_text("integer", c, UNIQUE_C);
+    let p = SqliteProject::new("rp-late");
+    p.write_schema("main.t.yml", &start);
+    let p = deployed(p, ROWS, &[]);
+    p.write_schema("main.t.yml", &replaced_text("integer", None, ""));
+    dropped(&p, "main.t.c");
+    p.pbps(&["plan"]);
+    p.write_schema("main.t.yml", &replaced_text("integer", c, ""));
+    p.pbps(&["plan"]);
+    committed(&p);
+    refused_against_the_database(&p, "the column `c` is dropped and added in one plan");
+    refused_against_the_database(&p, "the drop waits for the rebuild");
+    // The two plans: the column and its constraint go, then the column is added.
+    p.write_schema("main.t.yml", &replaced_text("integer", None, ""));
+    dropped(&p, "main.t.c");
+    one_plan(&p, "first.plan.json", REBUILD);
+    p.write_schema("main.t.yml", &replaced_text("integer", c, ""));
+    one_plan(&p, "second.plan.json", "");
+    assert_eq!(
+        names(&p.db, "SELECT name FROM pragma_table_xinfo('t')"),
+        ["a", "b", "c"]
+    );
+
+    // The rebuild itself would write a column only it could add: the plan says
+    // what is not built, as for any such column.
+    let p = SqliteProject::new("rp-written");
+    p.write_schema("main.t.yml", &replaced_text("integer", c, ""));
+    let p = deployed(p, ROWS, &[]);
+    p.write_schema("main.t.yml", &replaced_text("text", None, ""));
+    dropped(&p, "main.t.c");
+    p.pbps(&["plan"]);
+    p.write_schema(
+        "main.t.yml",
+        &replaced_text(
+            "text",
+            Some(("c", "{type: text, default: CURRENT_TIMESTAMP}")),
+            "",
+        ),
+    );
+    let out = p.pbps(&["plan"]);
+    let said = format!("{}{}", stdout(&out), stderr(&out));
+    assert_ne!(code(&out), 0, "{said}");
+    assert!(said.contains(&not_built("add the column `c`")), "{said}");
+}
+
+/// A table's only column replaced under another name is two statements in one
+/// plan, alone or beside a rebuild; under its own name the new one cannot be
+/// added before the old one goes, nor the old one dropped while none other
+/// stands, so the plan is refused by name (DEC-3544.3).
+#[test]
+fn a_tables_only_column_is_replaced_under_another_name_and_not_its_own() {
+    let one = |name: &str, rest: &str| {
+        format!("table: main.t\ncolumns:\n  {name}: {{type: text}}\n{rest}")
+    };
+    for (tag, rest, allow) in [
+        ("alone", "", "destructive"),
+        ("rebuilt", "unique:\n  uq: [x]\n", REBUILD),
+    ] {
+        let p = SqliteProject::new(&format!("rp-only-{tag}"));
+        p.write_schema("main.t.yml", &one("a", ""));
+        let p = deployed(p, "INSERT INTO t(rowid, a) VALUES (7, 'x'), (40, 'y')", &[]);
+        p.write_schema("main.t.yml", &one("x", rest));
+        dropped(&p, "main.t.a");
+        p.pbps(&["plan"]);
+        let (plan, said) = {
+            p.write_schema("main.t.yml", &one("x", rest));
+            planned(&p, "only.plan.json", &[])
+        };
+        applies_and_settles(&p, &plan, allow);
+        assert_eq!(
+            names(&p.db, "SELECT name FROM pragma_table_xinfo('t')"),
+            ["x"],
+            "{said}"
+        );
+        assert_eq!(
+            names(
+                &p.db,
+                "SELECT rowid || ':' || quote(x) FROM t ORDER BY rowid"
+            ),
+            ["7:NULL", "40:NULL"],
+            "{tag}"
+        );
+    }
+    // The same name, beside a rebuild: both columns go and come back.
+    let both = |a: &str, b: &str, rest: &str| format!("table: main.t\ncolumns:\n{a}{b}{rest}");
+    let p = SqliteProject::new("rp-only-same");
+    p.write_schema(
+        "main.t.yml",
+        &both("  a: {type: text}\n", "  b: {type: text}\n", ""),
+    );
+    let p = deployed(p, "INSERT INTO t(rowid, a, b) VALUES (7, 'x', 'y')", &[]);
+    p.write_schema(
+        "main.t.yml",
+        &both("  b: {type: text}\n", "  z: {type: text}\n", ""),
+    );
+    dropped(&p, "main.t.a");
+    p.pbps(&["plan"]);
+    p.write_schema("main.t.yml", &both("  z: {type: text}\n", "", ""));
+    dropped(&p, "main.t.b");
+    p.pbps(&["plan"]);
+    p.write_schema(
+        "main.t.yml",
+        &both("  a: {type: integer}\n", "  b: {type: text}\n", UNIQUE_B),
+    );
+    dropped(&p, "main.t.z");
+    p.pbps(&["plan"]);
+    committed(&p);
+    refused_against_the_database(&p, "the column `b` is dropped and added in one plan");
+    refused_against_the_database(&p, "it is the last column the table has");
+}
+
+/// A view that reads a replaced column is declared before and after, so it is
+/// taken down around the block and made again over the new column, as it is
+/// where the column is replaced alone; the first of two plans, which leaves it
+/// reading a column that is gone, is refused. A view that spells the column in
+/// double quotes reads the same after one plan as after two (#3540; pinned as
+/// equal, not as right) (DEC-3544.3).
+#[test]
+fn a_view_over_a_replaced_column_is_made_again_over_the_new_one() {
+    for (tag, view) in [
+        ("plain", "SELECT a, c FROM main.t"),
+        ("quoted", "SELECT a, \"c\" AS x FROM main.t"),
+    ] {
+        let yaml = format!("view: main.vc\ndefinition: |-\n  {view}\n");
+        let start = replaced_text("integer", Some(("c", C_TEXT)), "");
+        let build = |route: &str| {
+            let p = SqliteProject::new(&format!("rp-view-{tag}-{route}"));
+            p.write_schema("main.t.yml", &start);
+            let p = deployed(p, ROWS, &[("main.vc.yml", &yaml)]);
+            p.write_schema("main.t.yml", &replaced_text("integer", None, ""));
+            dropped(&p, "main.t.c");
+            p
+        };
+        let (one, two) = (build("one"), build("two"));
+        // The first of two plans, with the view still declared, is refused where
+        // the view names the column; spelled in double quotes it is no reader
+        // to the engine once the column is gone, and that is #3540's.
+        let (refusal, said) = plan_said(&one);
+        if tag == "plain" {
+            assert_ne!(refusal, 0, "{said}");
+            assert!(
+                said.contains("the view `vc` cannot be selected from"),
+                "{said}"
+            );
+        } else {
+            assert_eq!(refusal, 0, "{said}");
+        }
+        one.write_schema(
+            "main.t.yml",
+            &replaced_text("text", Some(("c", C_TEXT)), ""),
+        );
+        one_plan(&one, "one.plan.json", REBUILD);
+        // Two plans, the view going first and coming back after the column.
+        two.remove_schema("main.vc.yml");
+        one_plan(&two, "first.plan.json", "destructive");
+        two.write_schema("main.vc.yml", &yaml);
+        two.write_schema(
+            "main.t.yml",
+            &replaced_text("text", Some(("c", C_TEXT)), ""),
+        );
+        one_plan(&two, "second.plan.json", REBUILD);
+        let more = ["SELECT quote(a) || quote(c) FROM t ORDER BY rowid"];
+        let views =
+            |p: &SqliteProject| names(&p.db, "SELECT sql FROM sqlite_schema WHERE name = 'vc'");
+        assert_eq!(views(&one), views(&two), "{tag}");
+        assert_eq!(
+            after_a_drop(&one, &more)[6],
+            after_a_drop(&two, &more)[6],
+            "{tag}"
+        );
+    }
+}

@@ -447,15 +447,45 @@ pub(crate) fn emit(changes: &[PlannedChange], head: usize) -> Sql {
             }
         }
     }
-    // One name dropped and added is a replaced column, which the differ refuses
-    // beside a rebuild; a plan written by hand would list it twice in the copy.
-    if let Some(column) = early
+    // `behind`: where the drops would take every column, the engine refuses to
+    // drop the last one while none stands, so that one waits for the adds.
+    let behind = before
+        .columns
+        .keys()
+        .all(|column| listed(early.iter().copied(), column))
+        .then(|| before.columns.keys().next_back())
+        .flatten();
+    // One name dropped and added is a replaced column: the plans that make it
+    // are the drop, then the add, and one plan runs the same two statements
+    // ahead of the rebuild (DEC-3544.3). Three shapes have no such order, and
+    // each says the plans to make instead. Names are compared as the engine
+    // does: `c` replaced by `C` is this row.
+    let dropped = parts(changes, head, name).filter_map(|planned| match &planned.change {
+        Change::Column(ColumnChange::DropColumn { column, .. }) => Some(&column.name),
+        _ => None,
+    });
+    let dropped: Vec<&ColumnName> = dropped.collect();
+    for column in added
         .iter()
-        .chain(&late)
-        .find(|c| listed(added.iter().copied(), c))
+        .copied()
+        .filter(|c| listed(dropped.iter().copied(), c))
     {
+        let why = if !in_place.contains(column) {
+            "the rebuild itself would write the new column, and the table it writes would hold the name twice: \
+             drop the column in one plan and add it in the next"
+        } else if listed(late.iter().copied(), column) {
+            "the drop waits for the rebuild, which takes away what holds the column, and the add cannot run \
+             while the old column stands: make the plan that releases the column, then drop it and add it \
+             in the next"
+        } else if behind.is_some_and(|last| ident::same(last.raw(), column.raw())) {
+            "it is the last column the table has, which SQLite will not drop before the new one is added, \
+             and will not add under its own name: add the column under another name, drop this one, and \
+             rename in a later plan"
+        } else {
+            continue;
+        };
         return Err(invalid(format!(
-            "the rebuild of `{shown}`: the column `{}` is dropped and added in one plan (#3544)",
+            "the rebuild of `{shown}`: the column `{}` is dropped and added in one plan, and {why} (#3544) (DEC-3544.3)",
             column.shown()
         )));
     }
@@ -590,12 +620,6 @@ pub(crate) fn emit(changes: &[PlannedChange], head: usize) -> Sql {
     // refuses to drop the last one while none stands: that one waits for the
     // adds. Either way the result is what two plans leave: an added column goes
     // to the end and a drop moves no other.
-    let behind = before
-        .columns
-        .keys()
-        .all(|column| listed(early.iter().copied(), column))
-        .then(|| before.columns.keys().next_back())
-        .flatten();
     let ahead: Vec<&ColumnName> = early
         .iter()
         .copied()

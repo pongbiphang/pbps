@@ -497,7 +497,8 @@ fn a_column_a_key_holds_is_copied_by_the_rebuild_and_dropped_behind_it() {
     );
     assert!(out.last().expect("last").sql.contains("DROP COLUMN"));
 
-    // Negative: a name dropped and added is refused, not listed twice.
+    // Negative: a replaced column that a check holds is dropped after the
+    // rebuild, where the add before it would name the column twice.
     let replaced = emitted(&[
         rebuild(&checked, &checked),
         drop_column("c"),
@@ -505,7 +506,10 @@ fn a_column_a_key_holds_is_copied_by_the_rebuild_and_dropped_behind_it() {
     ])
     .expect_err("replaced")
     .to_string();
-    assert!(replaced.contains("dropped and added"), "{replaced}");
+    assert!(
+        replaced.contains("dropped and added in one plan") && replaced.contains("waits"),
+        "{replaced}"
+    );
 
     // The same name in another case is one name, and a check that reads a column
     // by a quoted name holding a double quote holds it as the bare spelling does.
@@ -519,7 +523,7 @@ fn a_column_a_key_holds_is_copied_by_the_rebuild_and_dropped_behind_it() {
     ])
     .expect_err("replaced")
     .to_string();
-    assert!(upper.contains("dropped and added"), "{upper}");
+    assert!(upper.contains("dropped and added in one plan"), "{upper}");
     let mut quoted = table(&[("a", col("text")), ("b\"c", col("text"))]);
     quoted.checks.insert(
         "ck".into(),
@@ -2716,6 +2720,83 @@ fn a_rebuild_that_misstates_the_rowid_is_not_written() {
     let said = refused(&plan);
     assert!(
         said.contains("does not say which column is the rowid"),
+        "{said}"
+    );
+}
+
+/// A column dropped and added under one name is the two plans' statements in
+/// one: the drop, the add, then the rebuild, which copies the new column once,
+/// from the table that stands. Three shapes have no such order and are refused
+/// by name (DEC-3544.3).
+#[test]
+fn a_replaced_column_is_dropped_then_added_ahead_of_the_rebuild_and_copied_once() {
+    let before = table(&[("a", col("text")), ("b", col("text")), ("c", col("text"))]);
+    for (old, new) in [("c", "c"), ("c", "C")] {
+        let after = table(&[
+            ("a", col("integer")),
+            ("b", col("text")),
+            (new, col("integer")),
+        ]);
+        let out = emitted(&[
+            rebuild(&before, &after),
+            retype("a", "text", "integer"),
+            drop_column(old),
+            add_column(new, col("integer")),
+        ])
+        .expect("emits");
+        let sql = sql_text(&out);
+        assert!(sql[0].contains("DROP COLUMN \"c\""), "{sql:?}");
+        assert!(sql[1].contains("ADD COLUMN"), "{sql:?}");
+        let copy = out
+            .iter()
+            .find(|s| s.sql.starts_with("INSERT"))
+            .expect("copies");
+        let list =
+            format!("(rowid, \"a\", \"b\", \"{new}\") SELECT rowid, \"a\", \"b\", \"{new}\" FROM");
+        assert!(copy.sql.contains(&list), "{}", copy.sql);
+        let create = out
+            .iter()
+            .find(|s| s.sql.starts_with("CREATE TABLE"))
+            .expect("creates");
+        assert_eq!(
+            create.sql.matches(&format!("\"{new}\" integer")).count(),
+            1,
+            "{}",
+            create.sql
+        );
+    }
+    // Negative: the last column, replaced, would be added under its own name
+    // before the engine lets it go.
+    let only = table(&[("a", col("text"))]);
+    let after = table(&[("a", col("integer"))]);
+    let said = emitted(&[
+        rebuild(&only, &after),
+        drop_column("a"),
+        add_column("a", col("integer")),
+    ])
+    .expect_err("last")
+    .to_string();
+    assert!(
+        said.contains("dropped and added in one plan") && said.contains("last column"),
+        "{said}"
+    );
+    // Negative: an add only the rebuild could write would leave the name twice.
+    let stamped = default_of("CURRENT_TIMESTAMP");
+    let after = table(&[
+        ("a", col("integer")),
+        ("b", col("text")),
+        ("c", stamped.clone()),
+    ]);
+    let said = emitted(&[
+        rebuild(&before, &after),
+        retype("a", "text", "integer"),
+        drop_column("c"),
+        add_column("c", stamped),
+    ])
+    .expect_err("not in place")
+    .to_string();
+    assert!(
+        said.contains("dropped and added in one plan") && said.contains("name twice"),
         "{said}"
     );
 }

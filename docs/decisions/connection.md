@@ -3902,3 +3902,41 @@ Test dialects borrow the answers they do not write through `answers_of!`
 ([DEC-3444.1](#dec-3444-1)). The change lands as two pull requests along the
 issue's own seam: the dialects first write their answers, which changes
 nothing, and then the trait drops the defaults.
+
+<a id="dec-3544-3"></a>
+
+**DEC-3544.3. A column dropped and added under its own name may stand beside a table rebuild (#3544, row 7).**
+
+- **What one plan is.** The two plans' statements, in the order the emitter
+  already has: the engine's `DROP COLUMN` ahead, the in-place `ADD COLUMN`, then
+  the rebuild, whose copy takes the new column from the table that stands (NULL,
+  or its default). The old values are gone, as they are in two plans. The differ
+  no longer counts such a pair as a change of the table's columns; a name is the
+  dialect's, so `c` replaced by `C` is this row. A column named like the rowid
+  stays refused (DEC-3544.2).
+- **Three shapes have no such order and are refused by name** (the emitter, at
+  the plan), each with the plans to make instead: (1) the old column is held by
+  what the rebuild takes away (a key, a unique constraint, a foreign key, a check
+  or an index), so its drop waits for the rebuild and the add cannot run while
+  the old column stands: release the column in one plan, add it in the next;
+  (2) the old column is the table's last when every column is replaced, which the
+  engine drops only after the adds, and the add is under the same name: add it
+  under another name, drop the old one, rename in a later plan; (3) the new
+  column is one only the rebuild could write, so the written table would hold the
+  name twice; the differ already says that column is not built yet.
+- **A reader of the old column.** A view declared before and after is taken down
+  around the block and made again over the new column, as it is where the column
+  is replaced alone; the first of two plans, which leaves it reading a gone
+  column, is refused by the rehearsal. A view that spells the column in double
+  quotes is no reader to the engine once the column is gone and binds to the new
+  one: one plan and two leave the same, which is #3540's to decide, not built on.
+- **What the precheck reads** is the table as it stands before the first
+  statement, the old column's own text included. That is the one place found
+  where one plan is stricter than two (DEC-3544.2), and no other.
+- **Measured** on the bundled SQLite 3.54.1: one plan and two left the same
+  schema text, rows with their rowids, `foreign_key_check` and `integrity_check`
+  for a column replaced with another type, with a constant default (old rows take
+  it), beside a retype, a unique over another column, a unique over the new
+  column itself, and under a name of another case. A table's only column
+  replaced under another name needs no code: it already runs, alone or beside a
+  rebuild.
