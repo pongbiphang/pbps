@@ -26,6 +26,12 @@ writing code. To add an optional capability rather than an engine, see
   `crates/pbps-cli/Cargo.toml`.
 
 **Who tells you if you forget:**
+- The **compiler** lists every `Dialect` question the new engine has not
+  answered (E0046). A question whose answer would say "none" or give a constant
+  has no default, so the engine states each one, `false` and empty lists
+  included (DEC-3444.2). The defaults left are shared logic, forwards to another
+  question, refusals that name the missing feature, and answers that are a plain
+  function of their argument; read those before relying on one.
 - The **compiler** fails on every exhaustive `match` on `Driver` and `Conn`
   inside `pbps-db`. `Driver::ALL` is a list kept by hand: the test of step 3
   is what fails when it misses the new variant.

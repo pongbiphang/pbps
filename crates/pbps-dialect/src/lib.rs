@@ -2891,6 +2891,26 @@ pub trait PlanDialect: Dialect {
 }
 
 /// Dialect knowledge that needs no database connection.
+///
+/// A question whose answer would say "none" or give a constant has no default:
+/// every dialect, test dialects included, writes its own answer, so adding a
+/// question stops the build until each one has (DEC-3444.2). A dialect that
+/// writes only the questions that were required before does not compile:
+///
+/// ```compile_fail,E0046
+/// struct Engine;
+/// impl pbps_dialect::Dialect for Engine {
+///     pbps_dialect::answers_of!(
+///         pbps_dialect::MinimalDialect =>
+///         name, normalize_type, type_change_risk, fold_ident, quote_ident, lexicon,
+///         validate_table, intermediate_tables, transaction_framing, probe_framing
+///     );
+/// }
+/// ```
+///
+/// The defaults left are shared logic, forwards to another question, refusals
+/// that name the missing feature, and answers that are a plain function of
+/// their argument.
 pub trait Dialect {
     /// Pure engine-specific evidence validation at saved-artifact admission.
     fn validate_plan_analysis(
@@ -2909,38 +2929,30 @@ pub trait Dialect {
 
     /// Expands only declarations into the permissions compared and planned.
     /// Reads and recorded snapshots must retain the access actually observed.
-    fn implied_grants(&self, _schema: &mut Schema) {}
+    fn implied_grants(&self, schema: &mut Schema);
 
     fn name(&self) -> &'static str;
 
     /// Dependencies that cannot remain standing while this type changes.
     /// Engines that perform their own dependency maintenance need no extra
     /// changes. Defaults remain part of the column and are the emitter's work.
-    fn retype_dependents(&self, _from: &ColumnType, _to: &ColumnType) -> RetypeDependents {
-        RetypeDependents::default()
-    }
+    fn retype_dependents(&self, from: &ColumnType, to: &ColumnType) -> RetypeDependents;
 
     /// Dependencies that cannot remain standing while a column moves to the
-    /// replacement of an enum rebuilt under its uid (DEC-1635.7). None by
-    /// default: only PostgreSQL has declared enums.
-    fn enum_rebuild_dependents(&self) -> RetypeDependents {
-        RetypeDependents::default()
-    }
+    /// replacement of an enum rebuilt under its uid (DEC-1635.7). None on
+    /// an engine without declared enums, which only PostgreSQL has.
+    fn enum_rebuild_dependents(&self) -> RetypeDependents;
 
     /// Dependencies that cannot remain standing while a column's collation
-    /// changes (#1175). None by default: an engine without column
-    /// collations in the model refuses the change before it gets here.
-    fn recollate_dependents(&self) -> RetypeDependents {
-        RetypeDependents::default()
-    }
+    /// changes (#1175). None on an engine without column
+    /// collations in the model, which refuses the change before it gets here.
+    fn recollate_dependents(&self) -> RetypeDependents;
 
     /// Dependencies that cannot remain standing while a column's
     /// nullability changes to `to_nullable` (#1363), alone or in the same
-    /// statement as a type change. None by default: an engine that changes
-    /// nullability in place needs no extra changes.
-    fn nullability_dependents(&self, _to_nullable: bool) -> RetypeDependents {
-        RetypeDependents::default()
-    }
+    /// statement as a type change. None on an engine that changes
+    /// nullability in place, which needs no extra changes.
+    fn nullability_dependents(&self, to_nullable: bool) -> RetypeDependents;
 
     /// Whether the engine can join a referencing column of one type to a
     /// referenced column of another in a foreign key (#2359). `Some(false)`
@@ -2950,11 +2962,9 @@ pub trait Dialect {
     /// may reference a numeric key and not the other way round.
     fn foreign_key_types_compatible(
         &self,
-        _referencing: &ColumnType,
-        _referenced: &ColumnType,
-    ) -> Option<bool> {
-        None
-    }
+        referencing: &ColumnType,
+        referenced: &ColumnType,
+    ) -> Option<bool>;
 
     /// Expands aliases and fills in omitted default arguments, so that two
     /// semantically identical spellings become the same value.
@@ -3000,25 +3010,19 @@ pub trait Dialect {
     /// differ compares and plans descriptions only where it does (#2729). An engine
     /// that does not behaves as before: a description there is free text no
     /// catalog is asked for. SQL Server follows in its own issue.
-    fn holds_descriptions(&self) -> bool {
-        false
-    }
+    fn holds_descriptions(&self) -> bool;
 
     /// Whether this engine takes a recorded conversion (`pbps convert`, #2331).
     /// Only an engine whose `ALTER COLUMN ... TYPE` has a `USING` clause: the
     /// other converts implicitly, so a record there would promise an
     /// expression nothing runs (ADR-0012 section 5).
-    fn records_conversions(&self) -> bool {
-        false
-    }
+    fn records_conversions(&self) -> bool;
 
     /// Whether the engine refuses this retype unless a conversion is recorded
     /// for it: no automatic cast, or one that reads a session setting where
     /// the declarations say nothing. Normalized types, as for
     /// [`Dialect::type_change_risk`]; `false` for an engine that records none.
-    fn type_change_needs_using(&self, _from: &ColumnType, _to: &ColumnType) -> bool {
-        false
-    }
+    fn type_change_needs_using(&self, from: &ColumnType, to: &ColumnType) -> bool;
 
     /// Judge stored values independently of the SQL that moves them. `value`
     /// is the engine-quoted stored expression used to build probe material.
@@ -3108,10 +3112,8 @@ pub trait Dialect {
     }
 
     /// The risk of moving a column of type `to` to another collation
-    /// (#1175), beyond what its type change carries. `None` by default.
-    fn collation_change_risk(&self, _to: &ColumnType) -> Option<RiskClass> {
-        None
-    }
+    /// (#1175), beyond what its type change carries: `None` when it adds none.
+    fn collation_change_risk(&self, to: &ColumnType) -> Option<RiskClass>;
 
     /// The canonical form of an unquoted identifier in this dialect.
     ///
@@ -3143,13 +3145,11 @@ pub trait Dialect {
     /// capabilities are immutable inputs to the dialect.
     fn generated_table_parts(
         &self,
-        _change: &Change,
-        _ids: &pbps_model::IdsFile,
-        _functions: &[pbps_model::ModuleId],
-        _needs_complete_shape: bool,
-    ) -> Result<Option<Vec<Change>>, DialectError> {
-        Ok(None)
-    }
+        change: &Change,
+        ids: &pbps_model::IdsFile,
+        functions: &[pbps_model::ModuleId],
+        needs_complete_shape: bool,
+    ) -> Result<Option<Vec<Change>>, DialectError>;
 
     /// A precise annotation first asks for an existing legal creation recipe.
     /// This reuses the engine's maximal typed decomposition, without scratch
@@ -3178,11 +3178,9 @@ pub trait Dialect {
     /// This is transient recipe metadata, never persisted annotation intent.
     fn creation_inline(
         &self,
-        _name: &pbps_model::TableName,
-        _table: &pbps_model::Table,
-    ) -> creation::Inline {
-        creation::Inline::default()
-    }
+        name: &pbps_model::TableName,
+        table: &pbps_model::Table,
+    ) -> creation::Inline;
 
     /// Engine-owned demand recipe, beneath the shared annotation identity seam.
     fn creation_parts(
@@ -3235,11 +3233,9 @@ pub trait Dialect {
     /// Whether the edges the scratch route derives only from a name matched in
     /// a text (a call, a table, a type, an index a text mentions) are guesses
     /// that give way where they close a cycle, and the order stated decides
-    /// there (DEC-2389.4). The default is that they are not: such an edge is
+    /// there (DEC-2389.4). `false` says they are not: such an edge is
     /// the engine's need, and a cycle of them is the schedule's named refusal.
-    fn scratch_text_edges_are_guesses(&self) -> bool {
-        false
-    }
+    fn scratch_text_edges_are_guesses(&self) -> bool;
 
     /// [`Dialect::generation_may_call`] for a declared function known by its
     /// full identity, asked of the text of a table's own part (a computed
@@ -3271,11 +3267,9 @@ pub trait Dialect {
     /// code): a name that is no column of the table matches no part.
     fn generation_column_names(
         &self,
-        _text: &str,
-        _table: &pbps_model::TableName,
-    ) -> Option<std::collections::BTreeSet<String>> {
-        None
-    }
+        text: &str,
+        table: &pbps_model::TableName,
+    ) -> Option<std::collections::BTreeSet<String>>;
 
     /// The form of a column's name that `generation_column_names` returns, so
     /// that a name the engine may bind to a column compares equal to it. An
@@ -3294,9 +3288,7 @@ pub trait Dialect {
 
     /// True only when every reference to this table merely resolves its
     /// relation name. Unknown expression forms require the complete shape.
-    fn generation_table_name_only(&self, _text: &str, _table: &pbps_model::TableName) -> bool {
-        false
-    }
+    fn generation_table_name_only(&self, text: &str, table: &pbps_model::TableName) -> bool;
 
     /// Whether `text` may name `schema.name`, schema-qualified: the scan
     /// [`may_name`](Dialect::may_name) makes, over the qualified form. For a
@@ -3414,12 +3406,10 @@ pub trait Dialect {
 
     /// Checks whether this dialect supports the features the module uses.
     ///
-    /// The default is "no objection", which is the honest answer from a dialect
+    /// "No objection" is the honest answer from a dialect
     /// that does not implement modules: `validate` says what it checked, and
     /// this one checked nothing.
-    fn validate_module(&self, _id: &ModuleId, _module: &Module) -> Vec<DialectError> {
-        Vec::new()
-    }
+    fn validate_module(&self, id: &ModuleId, module: &Module) -> Vec<DialectError>;
 
     /// [`Dialect::validate_module`] with the whole schema at hand, for what a
     /// module's own declaration cannot say, such as what kind of object a
@@ -3438,11 +3428,9 @@ pub trait Dialect {
     ///
     /// Where it does, a rename of the table cannot move the declared `on:` by
     /// itself: the text has to change with it, and pbps does not edit SQL text
-    /// (DEC-3325.5). The default is `true`, which leaves the trigger to the
+    /// (DEC-3325.5). `true` leaves the trigger to the
     /// user; a dialect that composes the `ON` clause itself says `false`.
-    fn trigger_table_is_in_text(&self) -> bool {
-        true
-    }
+    fn trigger_table_is_in_text(&self) -> bool;
 
     /// Whether this engine keeps modules of `kind` in the same namespace as
     /// tables, so that a table and a module may not share a name.
@@ -3450,34 +3438,28 @@ pub trait Dialect {
     /// Measured on PostgreSQL 18 (ADR-0009 §1): `CREATE VIEW app.customer`
     /// over a table `app.customer` fails, and `CREATE FUNCTION app.customer(int)`
     /// succeeds — views live in `pg_class` with tables, routines live in
-    /// `pg_proc`. On SQL Server every kind shares `sys.objects`, which is what
-    /// the default says.
-    fn shares_namespace_with_tables(&self, _kind: ModuleKind) -> bool {
-        true
-    }
+    /// `pg_proc`. On SQL Server every kind shares `sys.objects`, so it answers
+    /// `true` for every kind.
+    fn shares_namespace_with_tables(&self, kind: ModuleKind) -> bool;
 
     /// Whether this engine keeps one namespace for the names of all triggers,
     /// whichever table each is on, so that two declared triggers may not share a
     /// name. Names are compared by [`Dialect::fold_ident`].
     ///
-    /// The default is "no": PostgreSQL keeps a trigger's name per table, and on
+    /// PostgreSQL and SQL Server answer "no": PostgreSQL keeps a trigger's name per table, and on
     /// SQL Server a trigger is an object of its table's schema, which the rule
     /// of [`Dialect::shares_namespace_with_tables`] already holds. SQLite
     /// keeps one namespace for them in the whole database (measured, #3093).
-    fn trigger_names_are_database_wide(&self) -> bool {
-        false
-    }
+    fn trigger_names_are_database_wide(&self) -> bool;
 
     /// Whether this engine lets modules of `kind` overload — several objects
     /// of one name, told apart by their argument types.
     ///
-    /// The default is "no", which is SQL Server's answer for every kind: a
+    /// SQL Server answers "no" for every kind: a
     /// declared signature there names an object the engine cannot have, so
     /// `check_module_names` refuses it rather than emitting a `DROP` the
     /// engine would not parse.
-    fn overloads(&self, _kind: ModuleKind) -> bool {
-        false
-    }
+    fn overloads(&self, kind: ModuleKind) -> bool;
 
     /// Whether this engine keeps an index — and the index that backs an
     /// explicitly named primary key or unique constraint — in the schema's
@@ -3507,15 +3489,11 @@ pub trait Dialect {
     /// This is the second place the two engines' namespaces differ (the first
     /// is routines against tables, ADR-0009 §1): on SQL Server an index name
     /// only has to be unique per table, so the same declaration is valid
-    /// there — which is what the default, `false`, says.
+    /// there, so SQL Server answers `false`.
     /// Tables and views also occupy a per-schema type namespace.
-    fn relations_have_row_types(&self) -> bool {
-        false
-    }
+    fn relations_have_row_types(&self) -> bool;
 
-    fn indexes_share_namespace_with_tables(&self) -> bool {
-        false
-    }
+    fn indexes_share_namespace_with_tables(&self) -> bool;
 
     /// Whether this engine keeps constraint names in one namespace per schema
     /// with tables, views, routines and triggers, so that two tables may not
@@ -3537,13 +3515,11 @@ pub trait Dialect {
     /// ```
     ///
     /// while `CREATE INDEX c ON app.b (id)` beside that check, and the same
-    /// check name in another schema, are both accepted. That is the default,
+    /// check name in another schema, are both accepted, so SQL Server answers
     /// `true`. PostgreSQL keeps a check or foreign-key name per table and puts
     /// only the index behind a key in its relation namespace, which
     /// [`Dialect::indexes_share_namespace_with_tables`] already covers.
-    fn constraints_share_namespace_with_tables(&self) -> bool {
-        true
-    }
+    fn constraints_share_namespace_with_tables(&self) -> bool;
 
     /// Whether a named primary-key, unique or exclusion constraint also creates
     /// an index bearing that constraint's name.
@@ -3554,19 +3530,15 @@ pub trait Dialect {
     /// PRIMARY KEY` / `UNIQUE` creates `sqlite_autoindex_<table>_N` and no
     /// `sqlite_schema` entry named `k`, so a table, view or index named `k`
     /// coexists with it.
-    fn keys_claim_index_name(&self) -> bool {
-        true
-    }
+    fn keys_claim_index_name(&self) -> bool;
 
     /// The stem and retry a copy's name `name` would be: retry 0 for the name a
     /// copy tries first, `n` for its `n`th, where that is taken; none for a
     /// name no copy takes. Which one a copy takes depends on every name its
     /// schema holds, so a caller asks [`Dialect::partition_copy_names`] of the
-    /// names its schema's would be. The default, none, is right for an engine
+    /// names its schema's would be. None is right for an engine
     /// that copies nothing onto a partition.
-    fn partition_copy_retry<'n>(&self, _name: &'n str) -> Option<(&'n str, usize)> {
-        None
-    }
+    fn partition_copy_retry<'n>(&self, name: &'n str) -> Option<(&'n str, usize)>;
 
     /// Of `asked`, the retries of each stem [`Dialect::partition_copy_retry`]
     /// reads a schema's names as, the names this engine's copy of `copy` on the
@@ -3574,26 +3546,22 @@ pub trait Dialect {
     /// its cost follows the names asked of it, never every retry of the schema.
     fn partition_copy_names(
         &self,
-        _leaf: &TableName,
-        _copy: &PartitionCopy<'_>,
-        _asked: &BTreeMap<&str, BTreeSet<usize>>,
-    ) -> Vec<String> {
-        Vec::new()
-    }
+        leaf: &TableName,
+        copy: &PartitionCopy<'_>,
+        asked: &BTreeMap<&str, BTreeSet<usize>>,
+    ) -> Vec<String>;
 
     /// The names this engine gives `table`'s constraints itself, which no
     /// declaration spells and which still take a name where constraints share
     /// the schema's namespace: SQL Server's generated default constraints. A
     /// table moved to another schema carries them out of its source schema
-    /// (review of #1346). The default, none, is right for an engine that names
+    /// (review of #1346). None is right for an engine that names
     /// nothing on its own there.
     fn generated_constraint_names(
         &self,
-        _name: &TableName,
-        _table: &Table,
-    ) -> Vec<pbps_model::ObjectLocalName> {
-        Vec::new()
-    }
+        name: &TableName,
+        table: &Table,
+    ) -> Vec<pbps_model::ObjectLocalName>;
 
     /// The relations this engine creates with `table` under names it
     /// generates itself, as `(name, what it is)`: no declaration names them,
@@ -3602,10 +3570,8 @@ pub trait Dialect {
     ///
     /// Asked by [`check_index_names`] only where
     /// [`Dialect::indexes_share_namespace_with_tables`] says the namespace is
-    /// shared; the default, none, is right for an engine where it is not.
-    fn implicit_relation_names(&self, _name: &TableName, _table: &Table) -> Vec<ImplicitRelation> {
-        Vec::new()
-    }
+    /// shared; none is right for an engine where it is not.
+    fn implicit_relation_names(&self, name: &TableName, table: &Table) -> Vec<ImplicitRelation>;
 
     /// Diagnostic names include the sources retained beside rejected columns.
     fn implicit_relation_names_with_sources(
@@ -3635,9 +3601,7 @@ pub trait Dialect {
     /// First-choice catalog name this engine generates for an unnamed primary
     /// key's backing index on `table`, when index names share the relation
     /// namespace. `None` on engines where no name is chosen there.
-    fn unnamed_primary_key_name(&self, _table: &TableName) -> Option<String> {
-        None
-    }
+    fn unnamed_primary_key_name(&self, table: &TableName) -> Option<String>;
 
     /// For each key of an index or an exclusion constraint that the declaration
     /// gives no operator class and the engine, having built it, read back on a
@@ -3648,25 +3612,19 @@ pub trait Dialect {
     /// and for the pairs this engine does not recognise.
     fn unnamed_default_class(
         &self,
-        _method: pbps_model::IndexMethod,
-        _declared: &[&pbps_model::IndexColumn],
-        _stored: &[&pbps_model::IndexColumn],
-    ) -> Vec<UnnamedDefaultClass> {
-        Vec::new()
-    }
+        method: pbps_model::IndexMethod,
+        declared: &[&pbps_model::IndexColumn],
+        stored: &[&pbps_model::IndexColumn],
+    ) -> Vec<UnnamedDefaultClass>;
 
     /// First-choice catalog name this engine generates for an identity column's
     /// sequence on `table.column`, when sequences share the relation namespace.
-    fn identity_sequence_name(&self, _table: &TableName, _column: &str) -> Option<String> {
-        None
-    }
+    fn identity_sequence_name(&self, table: &TableName, column: &str) -> Option<String>;
 
     /// First-choice companion type names this engine creates alongside an
     /// arriving relation or type (for example a row/element type's array type).
     /// Empty on engines that create no companion type.
-    fn companion_type_names(&self, _name: &pbps_model::ObjectName) -> Vec<pbps_model::ObjectName> {
-        Vec::new()
-    }
+    fn companion_type_names(&self, name: &pbps_model::ObjectName) -> Vec<pbps_model::ObjectName>;
 
     /// The default calling an owned sequence, for a partition taking its
     /// parent's default back (DEC-2218.1). The dialect owns both the name
@@ -3686,19 +3644,15 @@ pub trait Dialect {
 
     /// Whether a module is also a constraint under its own name in its
     /// schema, which a retry that yields to constraints finds taken (#1112):
-    /// PostgreSQL's constraint trigger has a `pg_constraint` row. The default,
-    /// none, is right for an engine whose modules are never constraints.
-    fn declares_a_constraint(&self, _module: &Module) -> bool {
-        false
-    }
+    /// PostgreSQL's constraint trigger has a `pg_constraint` row. None is
+    /// right for an engine whose modules are never constraints.
+    fn declares_a_constraint(&self, module: &Module) -> bool;
 
     /// Whether a trigger declared on a partitioned table is cloned onto each
     /// of its partitions under its own name (#1632): PostgreSQL's row
-    /// trigger is. The default, none, is right for an engine without
+    /// trigger is. None is right for an engine without
     /// partitions.
-    fn clones_to_partitions(&self, _trigger: &Module) -> bool {
-        false
-    }
+    fn clones_to_partitions(&self, trigger: &Module) -> bool;
 
     /// The name the engine falls back to for each of
     /// [`Dialect::implicit_relation_names`], in the same order, when its first
@@ -3706,16 +3660,14 @@ pub trait Dialect {
     /// whose generated names meet do not fail: the engine suffixes the later
     /// one, and which one is later is the plan's order. A declared name equal
     /// to a fallback is the same order dependence as one equal to the first
-    /// choice. The default is none, like the first choices. Fixed declared
+    /// choice. None is right where there are no first choices. Fixed declared
     /// sequence names are claimed separately; they have no fallback.
     fn implicit_relation_fallbacks(
         &self,
-        _name: &TableName,
-        _table: &Table,
-        _suffix: u32,
-    ) -> Vec<String> {
-        Vec::new()
-    }
+        name: &TableName,
+        table: &Table,
+        suffix: u32,
+    ) -> Vec<String>;
 
     /// Keep retries aligned with the diagnostic first-choice claimant list.
     fn implicit_relation_fallbacks_with_sources(
@@ -3737,13 +3689,11 @@ pub trait Dialect {
     /// of the same bare name are not two candidates, and an edge to the
     /// worse-placed one is invented.
     ///
-    /// The default is `Some(0)` everywhere, which is the honest answer from a
+    /// `Some(0)` everywhere is the honest answer from a
     /// dialect that has not measured its engine's rule: every schema on an
     /// equal footing, an edge too many in the direction the scan has always
     /// erred, and never an edge too few.
-    fn bare_name_rank(&self, _from: &str, _to: &str) -> Option<usize> {
-        Some(0)
-    }
+    fn bare_name_rank(&self, from: &str, to: &str) -> Option<usize>;
 
     /// Unchanged modules whose binding can move when this plan introduces
     /// names on their write path. The differ adds these as ordinary typed
@@ -3752,12 +3702,10 @@ pub trait Dialect {
     /// Dialects without this binding rule return no additional alterations.
     fn rebound_modules(
         &self,
-        _declared: &Schema,
-        _arriving: &[ModuleId],
-        _already_changed: &BTreeSet<ModuleId>,
-    ) -> BTreeSet<ModuleId> {
-        BTreeSet::new()
-    }
+        declared: &Schema,
+        arriving: &[ModuleId],
+        already_changed: &BTreeSet<ModuleId>,
+    ) -> BTreeSet<ModuleId>;
 
     /// The modules the engine will not let this plan's changes stand beside,
     /// because they are bound to what a change alters, drops or renames
@@ -3771,12 +3719,10 @@ pub trait Dialect {
     /// pass or tie-break is involved. Dialects without a binding return none.
     fn schema_bound_teardown(
         &self,
-        _base: &Schema,
-        _declared: &Schema,
-        _changes: &[Change],
-    ) -> BTreeSet<ModuleId> {
-        BTreeSet::new()
-    }
+        base: &Schema,
+        declared: &Schema,
+        changes: &[Change],
+    ) -> BTreeSet<ModuleId>;
 
     /// The modules this plan keeps that would be left naming something it
     /// removes, on an engine that accepts such a change and fails later. The
@@ -3787,19 +3733,15 @@ pub trait Dialect {
     /// refuses the plan with it: no answer is not an empty one (DEC-3171.1).
     fn stale_names(
         &self,
-        _base: &Schema,
-        _declared: &Schema,
-        _changes: &[Change],
-    ) -> Result<Vec<StaleName>, String> {
-        Ok(Vec::new())
-    }
+        base: &Schema,
+        declared: &Schema,
+        changes: &[Change],
+    ) -> Result<Vec<StaleName>, String>;
 
     /// Whether a plan that drops a trigger and creates one of the same name on
     /// the same table restates it, so that the drop destroys nothing and is not
-    /// gated. The default answers "no": every module drop is `destructive`.
-    fn ungates_a_restated_trigger(&self) -> bool {
-        false
-    }
+    /// gated. "No" makes every module drop `destructive`.
+    fn ungates_a_restated_trigger(&self) -> bool;
 
     /// This argument type as the engine spells it *in a routine's identity*.
     ///
@@ -3854,8 +3796,8 @@ pub trait Dialect {
     /// (ADR-0010 §3).
     ///
     /// SQL Server's database role lives inside the one database the tool is
-    /// connected to, so ADR-0005 manages its existence, and that is what the
-    /// default says. A PostgreSQL role is a cluster object — visible from, and
+    /// connected to, so ADR-0005 manages its existence, and it answers
+    /// `true`. A PostgreSQL role is a cluster object — visible from, and
     /// granted in, every database of the cluster — and a tool whose blast
     /// radius is one database must not own an object whose blast radius is
     /// the cluster; that dialect answers `false`, and on it a declared role
@@ -3863,36 +3805,30 @@ pub trait Dialect {
     /// run by hand, while `drop-role` revokes the declared grants and leaves
     /// the `DROP ROLE` to a human (DECISIONS 211). Grants are managed either
     /// way: this is about the principal, not what it holds.
-    fn manages_roles(&self) -> bool {
-        true
-    }
+    fn manages_roles(&self) -> bool;
 
     /// Whether a column's numbering source, an identity or an owned
     /// sequence, is added, removed, retuned or converted in place (#1889,
     /// DEC-1889.1). SQL Server has no `ALTER` for an identity, and a change
     /// to one is refused there (DECISIONS 5).
-    fn changes_numbering(&self) -> bool {
-        false
-    }
+    fn changes_numbering(&self) -> bool;
 
     /// Whether the engine refuses to drop the last ordinary column of a table
     /// (SQLite: "no other columns exist"; SQL Server: Msg 4923). A plan that
     /// replaces every column of a table then adds a column before it drops the
     /// last one (#2963, DEC-2963.1). PostgreSQL allows a table with no column,
     /// so its plans keep the order they have always had.
-    fn refuses_dropping_last_column(&self) -> bool {
-        false
-    }
+    fn refuses_dropping_last_column(&self) -> bool;
 
     /// The [`ModuleEdit`](pbps_model::ModuleEdit) this engine's module edits
     /// are: what the differ records on every `AlterModule` it builds.
     ///
     /// SQL Server's `AlterModule` is `CREATE OR ALTER`, the grant-preserving
-    /// path ADR-0002 chose it for, so it keeps the default `Replace`. On
+    /// path ADR-0002 chose it for, so it answers `Replace`. On
     /// PostgreSQL every module edit is a `DROP` and a `CREATE` (ADR-0009 §3):
     /// the object arrives with no ACL at all, so a grant that would otherwise
     /// read as unchanged has to be written into the plan again (#248). SQLite
-    /// keeps the default too: its view edit is a drop and a create inside one
+    /// answers `Replace` too: its view edit is a drop and a create inside one
     /// operation, ordered as a replacement because no grant, comment or
     /// dependent identity is bound to a view. That is an ordering answer, not a
     /// promise that SQLite keeps what is attached: an `INSTEAD OF` trigger goes
@@ -3903,180 +3839,142 @@ pub trait Dialect {
     /// only where no change holds the answer: by the differ, which builds the
     /// change, and by the scheduler choosing the route of a whole plan; and by
     /// saved-plan admission, which checks the answer a file holds.
-    fn module_edit(&self) -> pbps_model::ModuleEdit {
-        pbps_model::ModuleEdit::Replace
-    }
+    fn module_edit(&self) -> pbps_model::ModuleEdit;
 
     /// Whether an engine whose module edit is a rebuild may still replace a
     /// module of this kind where it stands, once a connected plan has proved
     /// that one edit safe (#3438). Saved-plan admission asks, so that a `Replace`
     /// the engine cannot perform is refused from the file.
     ///
-    /// The default answers `false`: the edit is [`Dialect::module_edit`] always.
-    fn replaces_proven_modules(&self, kind: pbps_model::ModuleKind) -> bool {
-        let _ = kind;
-        false
-    }
+    /// `false` makes the edit [`Dialect::module_edit`] always.
+    fn replaces_proven_modules(&self, kind: pbps_model::ModuleKind) -> bool;
 
     /// Whether an `AlterModule` of this kind changes the object in place, with
     /// no drop. SQL Server's `CREATE OR ALTER` does, for every kind it has.
     ///
-    /// The default answers `false`: a module change is a drop and a create.
+    /// `false` makes a module change a drop and a create.
     /// That is PostgreSQL's way (ADR-0009 §3) and SQLite's for a view, which
     /// has no `ALTER VIEW`. A refusal about the objects that depend on a
     /// module states its reason from this answer and from whether the plan
     /// drops the module (DEC-2563.14).
-    fn alters_modules_in_place(&self, kind: pbps_model::ModuleKind) -> bool {
-        let _ = kind;
-        false
-    }
+    fn alters_modules_in_place(&self, kind: pbps_model::ModuleKind) -> bool;
 
     /// Whether pbps rebuilds a table on this engine: builds its replacement
     /// beside it, copies the rows across and retires the source (the approved
     /// rewrite `pbps rebuild-table` records).
     ///
     /// The question is what this crate's recipes cover, not what the engine
-    /// could be made to do. The default answers `false`. Neutral code then
+    /// could be made to do. On `false`, neutral code
     /// refuses `rebuild-table`, refuses to plan or replay a rebuild, and
     /// refuses a rebuild record found in the files, which on such an engine
     /// was edited in by hand and is not read as history. Answering `true` is
     /// the engine's promise that every one of those paths has a recipe for it.
-    fn rebuilds_tables(&self) -> bool {
-        false
-    }
+    fn rebuilds_tables(&self) -> bool;
 
     /// Whether the engine has no statement for `change`, so that the table it
     /// changes has to be written again: built beside the old one, filled, and
     /// put in its place (SQLite, DEC-2950.29). The differ plans such a table as
     /// one rebuild and folds the change into it.
     ///
-    /// The default answers `false`: every other engine changes a column's type,
+    /// `false` is every other engine's answer: it changes a column's type,
     /// a key or a default in place. The question is about the change alone. A
     /// caller that sees the whole plan decides what the plan adds to it, as a
     /// foreign key on a table the same plan creates, which needs no rebuild.
-    fn needs_table_rebuild(&self, _change: &Change) -> bool {
-        false
-    }
+    fn needs_table_rebuild(&self, change: &Change) -> bool;
 
     /// The stored definition `stored` of a table with each column of `retypes`
     /// declared as asked, where the engine can write that text in place of the
     /// old one with no stored value moving (SQLite, #3485). The differ asks it
     /// to plan a table's retypes as that edit, and the emitter asks again for
-    /// the text it writes; each asks once a table. `None`, the default, is that
+    /// the text it writes; each asks once a table. `None` is that
     /// one of them cannot be written so.
-    fn retype_stored(
-        &self,
-        _stored: &str,
-        _retypes: &[pbps_model::StoredRetype],
-    ) -> Option<String> {
-        None
-    }
+    fn retype_stored(&self, stored: &str, retypes: &[pbps_model::StoredRetype]) -> Option<String>;
 
     /// The column of `table` that is its rowid, where the engine has such a
     /// thing: the number each row is stored under. The differ asks it of both
-    /// sides of a table rebuild ([`pbps_model::RowidColumns`]). `None`, the
-    /// default.
-    fn rowid_column<'t>(&self, _table: &'t Table) -> Option<&'t pbps_model::ColumnName> {
-        None
-    }
+    /// sides of a table rebuild ([`pbps_model::RowidColumns`]). `None` on an
+    /// engine without one.
+    fn rowid_column<'t>(&self, table: &'t Table) -> Option<&'t pbps_model::ColumnName>;
 
     /// Whether a rebuild of its table performs `change`, as a part of it that
     /// writes no statement of its own where it stands behind the rebuild. The
-    /// differ asks it to put every such change of a rebuilt table there. The
-    /// default, `false`, is every engine that rebuilds no table.
-    fn rebuild_performs(&self, _change: &Change) -> bool {
-        false
-    }
+    /// differ asks it to put every such change of a rebuilt table there. `false`
+    /// on every engine that rebuilds no table.
+    fn rebuild_performs(&self, change: &Change) -> bool;
 
     /// For each change of a plan, the position of the rebuild it is a part of,
     /// when the engine rebuilds tables and that change is one it performs, which
-    /// writes no statement of its own. `None`, the default, for every change of
+    /// writes no statement of its own. `None` for every change of
     /// every other engine and for every other change. A plan listing asks it to
     /// say so, and the differ to see that no part stands apart. Answered for the
     /// whole plan at once, so that asking costs one pass over it.
-    fn rebuild_heads(&self, changes: &[pbps_model::PlannedChange]) -> Vec<Option<usize>> {
-        vec![None; changes.len()]
-    }
+    fn rebuild_heads(&self, changes: &[pbps_model::PlannedChange]) -> Vec<Option<usize>>;
 
     /// Whether a foreign key is bound to the index that backs its parent's key,
     /// so that dropping or replacing that key takes the foreign key down with it
-    /// and the plan must drop and add it again (#2950, DEC-2950.43). `true`, the
-    /// default. SQLite binds a key by the parent's column names when it is used,
+    /// and the plan must drop and add it again (#2950, DEC-2950.43). PostgreSQL and
+    /// SQL Server answer `true`. SQLite binds a key by the parent's column names when it is used,
     /// and says what it cannot bind when the file is checked, so it answers
     /// `false`.
-    fn binds_foreign_keys_to_an_index(&self) -> bool {
-        true
-    }
+    fn binds_foreign_keys_to_an_index(&self) -> bool;
 
     /// Whether this engine has installable extension packages that a
     /// declaration can name (`extensions:` in the files).
     ///
-    /// The default answers `false`, and a declared extension is then refused
+    /// On `false`, a declared extension is refused
     /// as unsupported on the engine. Where it answers `true`, a package is a
     /// prerequisite that `plan` and `apply` check (and, behind an approval,
     /// install), never an object bootstrap builds: bootstrap's check that the
     /// database is empty does not count one.
-    fn has_extensions(&self) -> bool {
-        false
-    }
+    fn has_extensions(&self) -> bool;
 
     /// Whether pbps manages row-level security on this engine: per-row
     /// policies on a table, and the flags that turn them on.
     ///
     /// The question is what pbps declares and plans, not whether the engine
     /// has the feature: SQL Server has security policies and answers `false`,
-    /// the default, because nothing here reads or writes them. Neutral code
-    /// then refuses a policy or a flag on any table and plans no policy
+    /// because nothing here reads or writes them. Neutral code then
+    /// refuses a policy or a flag on any table and plans no policy
     /// release. Where it answers `true`, a policy depends on the columns its
     /// expressions name, so a change to one of those columns releases the
     /// policy first and restores it after, from the catalog's dependents.
-    fn manages_row_security(&self) -> bool {
-        false
-    }
+    fn manages_row_security(&self) -> bool;
 
     /// Whether a plan on this engine can put a check back around a rebuilt
     /// routine without validating the rows already there, as
     /// `revalidate: skip` asks (DEC-2563.13).
     ///
-    /// The default answers `false`: neutral code then refuses the key by name
+    /// On `false`, neutral code refuses the key by name
     /// rather than reading it and validating anyway, and the plan does not
     /// offer it beside a put-back check (DEC-2563.14). Where it answers
     /// `true`, the emitter adds such a check unvalidated.
-    fn puts_checks_back_unvalidated(&self) -> bool {
-        false
-    }
+    fn puts_checks_back_unvalidated(&self) -> bool;
 
     /// Whether this engine can hold a dependency on an object in another
     /// database, which the files declare under `dependencies:`.
     ///
-    /// The default answers `false`, and neutral code refuses a declared
+    /// On `false`, neutral code refuses a declared
     /// dependency as supported only where the engine has them. Where it
     /// answers `true`, each column of a declared dependency is checked
     /// against the engine's types.
-    fn has_cross_database_dependencies(&self) -> bool {
-        false
-    }
+    fn has_cross_database_dependencies(&self) -> bool;
 
     /// Whether this engine reads a string literal in an expression as the
     /// name of a relation (PostgreSQL's `'s.t'::regclass`), so that an
     /// expression can name a relation that the plan creates only after it.
     ///
-    /// The default answers `false`: a literal is data, and the ordering
+    /// `false` says a literal is data, and the ordering
     /// check for a relation named too early has nothing to look for. Where
     /// it answers `true`, `bootstrap` and a connected plan refuse such an
     /// expression with the two-plan remedy before any script is written,
     /// rather than leaving the engine to roll the statement back.
-    fn names_relations_in_literals(&self) -> bool {
-        false
-    }
+    fn names_relations_in_literals(&self) -> bool;
 
     /// Whether a filter on an index can bind something when the index is
     /// created (a PostgreSQL partial-index predicate may call a function). A
     /// SQL Server filtered index predicate binds only its own table's
     /// columns, so its index is no binding surface (DEC-2143.2).
-    fn filter_binds_expression(&self) -> bool {
-        true
-    }
+    fn filter_binds_expression(&self) -> bool;
 
     /// Whether a name an object in schema `from` calls without a schema can
     /// resolve to an object in schema `to`: its own schema, and on an engine
@@ -4103,19 +4001,15 @@ pub trait Dialect {
     /// displace it. The resolver reads only such bindings as calls of a
     /// departing routine's overloads (DEC-3222.1). Every other engine takes
     /// each binding for a lookup.
-    fn resolved_by_name(&self, _node: &str, _path: &[String]) -> bool {
-        true
-    }
+    fn resolved_by_name(&self, node: &str, path: &[String]) -> bool;
 
     /// Whether this engine compares two names it holds by their exact
     /// spelling, so that two different spellings are never one name (#1964,
     /// DEC-1964.1). PostgreSQL's identifiers are compared byte for byte once
     /// quoted, and pbps quotes every one. SQL Server compares them under the
-    /// database's collation, which only its catalog knows: the default, "no",
+    /// database's collation, which only its catalog knows: its "no"
     /// leaves that a catalog fact, and a check without it is skipped.
-    fn compares_names_exactly(&self) -> bool {
-        false
-    }
+    fn compares_names_exactly(&self) -> bool;
 
     /// What only this engine knows about a step's effects, beside the
     /// portable ones `pbps_model::operation::effects` reads from the payload
@@ -4133,31 +4027,27 @@ pub trait Dialect {
     /// the two snapshots, and runs no query. Optional catalog facts refine
     /// identifier equality, not dependency discovery (DEC-2221.1). Dependencies
     /// read from the catalog still belong to the `Catalog` edge source.
-    /// The default knows nothing the portable effects do not.
+    /// An engine with nothing to add answers the empty effects.
     fn engine_effects(
         &self,
-        _op: &pbps_model::operation::Operation,
-        _owners: &dyn pbps_model::operation::Owners,
-        _before: pbps_model::operation::Snapshot<'_>,
-        _after: pbps_model::operation::Snapshot<'_>,
-        _catalog: Option<&slots::CatalogFacts>,
-        _captured: &pbps_model::operation::Captured,
-    ) -> Result<pbps_model::operation::Effects, pbps_model::operation::OwnerError> {
-        Ok(pbps_model::operation::Effects::default())
-    }
+        op: &pbps_model::operation::Operation,
+        owners: &dyn pbps_model::operation::Owners,
+        before: pbps_model::operation::Snapshot<'_>,
+        after: pbps_model::operation::Snapshot<'_>,
+        catalog: Option<&slots::CatalogFacts>,
+        captured: &pbps_model::operation::Captured,
+    ) -> Result<pbps_model::operation::Effects, pbps_model::operation::OwnerError>;
 
     /// Names a step's own expression text reads that the portable
     /// description does not list. Slot replay and the order's name edges read
     /// these with the portable reads, so a step that installs text naming a
-    /// column waits for that name's claim and is refused before it. The
-    /// default reads nothing beyond the portable description.
+    /// column waits for that name's claim and is refused before it. An
+    /// engine with nothing to add reads nothing beyond the portable description.
     fn expression_reads(
         &self,
-        _op: &pbps_model::operation::Operation,
-        _owners: &dyn pbps_model::operation::Owners,
-    ) -> Result<Vec<pbps_model::operation::Named>, pbps_model::operation::OwnerError> {
-        Ok(Vec::new())
-    }
+        op: &pbps_model::operation::Operation,
+        owners: &dyn pbps_model::operation::Owners,
+    ) -> Result<Vec<pbps_model::operation::Named>, pbps_model::operation::OwnerError>;
 
     /// Project opening expression inputs for the operations' retirement scope,
     /// and for every consumer they bind to or unbind from an opening input. A
@@ -4192,15 +4082,13 @@ pub trait Dialect {
     #[allow(clippy::too_many_arguments)]
     fn symbolic_effects(
         &self,
-        _op: &pbps_model::operation::Operation,
-        _owners: &dyn pbps_model::operation::Owners,
-        _before: pbps_model::operation::Snapshot<'_>,
-        _after: pbps_model::operation::Snapshot<'_>,
-        _facts: &pbps_model::operation::symbolic::Facts,
-        _lineage: &pbps_model::operation::Lineage,
-    ) -> Result<pbps_model::operation::Effects, pbps_model::operation::OwnerError> {
-        Ok(Default::default())
-    }
+        op: &pbps_model::operation::Operation,
+        owners: &dyn pbps_model::operation::Owners,
+        before: pbps_model::operation::Snapshot<'_>,
+        after: pbps_model::operation::Snapshot<'_>,
+        facts: &pbps_model::operation::symbolic::Facts,
+        lineage: &pbps_model::operation::Lineage,
+    ) -> Result<pbps_model::operation::Effects, pbps_model::operation::OwnerError>;
 
     /// Complete a transfer's merge over intermediate declared values too.
     fn transfer_policy(
@@ -4215,15 +4103,13 @@ pub trait Dialect {
     /// Pure, normalized property facts for the partition families a plan
     /// moves, from the two snapshots and what the connected seam read of the
     /// baseline's stored columns. Known absence and unread facts stay
-    /// distinct. The default knows no family.
+    /// distinct. An engine without families answers none.
     fn symbolic_facts(
         &self,
-        _before: pbps_model::operation::Snapshot<'_>,
-        _after: pbps_model::operation::Snapshot<'_>,
-        _stored: &pbps_model::operation::MembershipCatalog,
-    ) -> pbps_model::operation::symbolic::Facts {
-        Default::default()
-    }
+        before: pbps_model::operation::Snapshot<'_>,
+        after: pbps_model::operation::Snapshot<'_>,
+        stored: &pbps_model::operation::MembershipCatalog,
+    ) -> pbps_model::operation::symbolic::Facts;
 
     /// Whether a routine this engine creates arrives executable by every
     /// principal in it (ADR-0010 §5, DECISIONS 371).
@@ -4241,24 +4127,21 @@ pub trait Dialect {
     /// (`pbps_model::PublicExecute`). It is a property of the *engine* and not
     /// a policy knob: a dialect answering `false` while its engine grants the
     /// default would be the silent wrong answer this whole issue is about.
-    fn creates_public_executable_routines(&self) -> bool {
-        false
-    }
+    fn creates_public_executable_routines(&self) -> bool;
 
     /// Checks whether this dialect can express the role and its grants
-    /// (ADR-0005). The same default, for the same reason. The schema is there
+    /// (ADR-0005). "No objection" is the honest answer from a dialect that does
+    /// not implement roles, as for modules. The schema is there
     /// so a grant can be checked against what its target *is*: which
     /// permissions apply to a table, a procedure or a function is the engine's
     /// rule, and a `GRANT` the engine refuses would fail an apply after the
     /// changes before it had run.
     fn validate_role(
         &self,
-        _name: &pbps_model::RoleName,
-        _role: &Role,
-        _schema: &Schema,
-    ) -> Vec<DialectError> {
-        Vec::new()
-    }
+        name: &pbps_model::RoleName,
+        role: &Role,
+        schema: &Schema,
+    ) -> Vec<DialectError>;
 
     /// Shared type definitions have no lifecycle operations in slice one.
     fn validate_type(
@@ -4369,12 +4252,10 @@ pub trait Dialect {
     /// [`validate_table`]: Dialect::validate_table
     fn validate_partition(
         &self,
-        _name: &TableName,
-        _partition: &Table,
-        _parent: &Table,
-    ) -> Vec<DialectError> {
-        Vec::new()
-    }
+        name: &TableName,
+        partition: &Table,
+        parent: &Table,
+    ) -> Vec<DialectError>;
 
     /// A partition's own declarations may depend on rejected parent sources.
     fn validate_partition_with_sources(
@@ -4452,11 +4333,9 @@ pub trait Dialect {
     /// Engines without declared type DDL have no intermediate names.
     fn intermediate_types(
         &self,
-        _change: &Change,
-        _strategy: Strategy,
-    ) -> Result<Vec<pbps_model::TypeRef>, DialectError> {
-        Ok(Vec::new())
-    }
+        change: &Change,
+        strategy: Strategy,
+    ) -> Result<Vec<pbps_model::TypeRef>, DialectError>;
 
     /// Questions to ask the data before this **plan** runs (SPEC §7.5).
     ///
@@ -4469,19 +4348,15 @@ pub trait Dialect {
     /// it would skip. A new table's key probes can instead ask about its
     /// declared rows, including a typed empty relation where it has none.
     ///
-    /// The default is "none", which is the honest answer for a dialect that has
+    /// "None" is the honest answer for a dialect that has
     /// not implemented them. A deliberately unbuilt check belongs in
     /// `unchecked`, with its object and reason; only executable queries belong
     /// in `probes`.
-    fn preflight(&self, _names: &pbps_model::plan_names::PlanNames<'_>) -> Preflight {
-        Preflight::default()
-    }
+    fn preflight(&self, names: &pbps_model::plan_names::PlanNames<'_>) -> Preflight;
 
     /// Whether positional partition/column meetings have an engine proof producer.
     /// High-level representation guards remain independent of this capability.
-    fn partition_meetings(&self) -> bool {
-        false
-    }
+    fn partition_meetings(&self) -> bool;
 
     /// Preflight with the checked baseline, for positional stored-row selection.
     fn preflight_with_sources(
@@ -4530,9 +4405,7 @@ pub trait Dialect {
     /// `GO` for SQL Server; `None` for PostgreSQL, where a script is just a
     /// sequence of statements. Used when rendering a plan into a script a human
     /// can read or paste into their own tooling.
-    fn batch_separator(&self) -> Option<&'static str> {
-        None
-    }
+    fn batch_separator(&self) -> Option<&'static str>;
 
     /// The statements that open, commit and roll back one transaction in this
     /// dialect.
@@ -4580,14 +4453,10 @@ pub trait Dialect {
     /// parsing later statements (DECISIONS 458). `None` is the
     /// right answer for a dialect whose framing carries nothing but the
     /// transaction — SQL Server's `SET XACT_ABORT ON` governs a transaction and
-    /// means nothing outside one — and it is the default, so a dialect says
-    /// this only when it has something to say.
+    /// means nothing outside one.
     ///
     /// `zone` as in [`Dialect::transaction_framing`].
-    fn session_pins(&self, zone: &SessionZone) -> Option<String> {
-        let _ = zone;
-        None
-    }
+    fn session_pins(&self, zone: &SessionZone) -> Option<String>;
 
     /// The transaction each pre-flight probe runs in, or `None` where a probe
     /// can run without one.
@@ -4617,11 +4486,9 @@ pub trait Dialect {
     /// where the default is a literal and the type has `=`; anything else is
     /// read as a value nobody can tell from the default. A caller holding a
     /// row to "at its default" has to ask the same question, or it refuses a
-    /// `NEWID()` cell for being there (DECISIONS 191). The default is `false`:
-    /// a dialect that has not said is one that cannot confirm anything.
-    fn reads_back_at_default(&self, _column: &pbps_model::Column) -> bool {
-        false
-    }
+    /// `NEWID()` cell for being there (DECISIONS 191). `false` is the answer of
+    /// a dialect that cannot confirm anything.
+    fn reads_back_at_default(&self, column: &pbps_model::Column) -> bool;
 
     /// What this dialect could **not** answer about the declarations offline.
     ///
@@ -4634,11 +4501,9 @@ pub trait Dialect {
     /// silence this project's own rule is about: absent, empty and unreadable
     /// are three different answers.
     ///
-    /// Empty by default, which is the right answer for a dialect whose offline
+    /// Empty is the right answer for a dialect whose offline
     /// checks are complete (DECISIONS 327).
-    fn declaration_notes(&self, _schema: &Schema) -> Vec<String> {
-        Vec::new()
-    }
+    fn declaration_notes(&self, schema: &Schema) -> Vec<String>;
 
     /// The column base types this engine has deprecated, each with the advice
     /// a `column.no-deprecated-type` finding gives, in the type's canonical
@@ -4647,11 +4512,9 @@ pub trait Dialect {
     /// The dialect answers because the policy crate holds no dialect
     /// knowledge (DECISIONS 187), and what one engine deprecated is ordinary
     /// on another: `text` is SQL Server's deprecated LOB type and PostgreSQL's
-    /// everyday string (DEC-1869.1). Empty by default, for the stand-ins in
+    /// everyday string (DEC-1869.1). Empty for the stand-ins in
     /// tests; each real dialect states its own list.
-    fn deprecated_types(&self) -> &'static [(&'static str, &'static str)] {
-        &[]
-    }
+    fn deprecated_types(&self) -> &'static [(&'static str, &'static str)];
 }
 
 /// The name a module holds in the namespace its schema's tables are in, where the
@@ -7148,6 +7011,8 @@ mod tests {
             symbolic_facts, creates_public_executable_routines, validate_role, validate_partition,
             intermediate_types, preflight, partition_meetings, batch_separator, session_pins,
             reads_back_at_default, declaration_notes, deprecated_types,
+            partition_copy_retry, partition_copy_names, unnamed_default_class,
+            replaces_proven_modules, retype_stored, rowid_column, resolved_by_name,
         );
     }
 
@@ -8830,6 +8695,8 @@ impl Dialect for DescribingDialect {
         creates_public_executable_routines, validate_role, validate_partition, intermediate_types,
         preflight, partition_meetings, batch_separator, session_pins, reads_back_at_default,
         declaration_notes, deprecated_types,
+        partition_copy_retry, partition_copy_names, unnamed_default_class, replaces_proven_modules,
+        retype_stored, rowid_column, resolved_by_name,
     );
 }
 

@@ -3190,7 +3190,31 @@ mod tests {
             pbps_dialect::answers_of!(
                 pbps_dialect::MinimalDialect =>
                 name, normalize_type, type_change_risk, fold_ident, quote_ident, lexicon,
-                validate_table, intermediate_tables, transaction_framing, probe_framing
+                validate_table, intermediate_tables, transaction_framing, probe_framing,
+                implied_grants, retype_dependents, enum_rebuild_dependents, recollate_dependents,
+                nullability_dependents, foreign_key_types_compatible, holds_descriptions,
+                records_conversions, type_change_needs_using, collation_change_risk,
+                generated_table_parts, creation_inline, scratch_text_edges_are_guesses,
+                generation_column_names, generation_table_name_only, validate_module,
+                trigger_table_is_in_text, shares_namespace_with_tables,
+                trigger_names_are_database_wide, overloads, relations_have_row_types,
+                indexes_share_namespace_with_tables, constraints_share_namespace_with_tables,
+                keys_claim_index_name, partition_copy_retry, partition_copy_names,
+                generated_constraint_names, implicit_relation_names, unnamed_primary_key_name,
+                unnamed_default_class, identity_sequence_name, companion_type_names,
+                declares_a_constraint, clones_to_partitions, implicit_relation_fallbacks,
+                bare_name_rank, rebound_modules, schema_bound_teardown, stale_names,
+                ungates_a_restated_trigger, manages_roles, changes_numbering,
+                refuses_dropping_last_column, module_edit, replaces_proven_modules,
+                alters_modules_in_place, rebuilds_tables, needs_table_rebuild, retype_stored,
+                rowid_column, rebuild_performs, binds_foreign_keys_to_an_index, has_extensions,
+                manages_row_security, puts_checks_back_unvalidated, has_cross_database_dependencies,
+                names_relations_in_literals, filter_binds_expression, resolved_by_name,
+                compares_names_exactly, engine_effects, expression_reads, symbolic_effects,
+                symbolic_facts, creates_public_executable_routines, validate_role,
+                validate_partition, intermediate_types, preflight, partition_meetings,
+                batch_separator, session_pins, reads_back_at_default, declaration_notes,
+                deprecated_types
             );
         }
         let table: pbps_model::TableName = "app.t".parse().unwrap();
