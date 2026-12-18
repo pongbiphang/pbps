@@ -831,6 +831,8 @@ type Keys = BTreeMap<String, Vec<ForeignKeyEntry>>;
 
 #[cfg(test)]
 thread_local! {
+    /// The pairs of tables [`reordered`] has compared on this thread.
+    static PAIRS_VISITED: std::cell::Cell<usize> = const { std::cell::Cell::new(0) };
     /// The times [`reordered`] has worked out a table's kept keys on this thread.
     static KEPT_COMPUTED: std::cell::Cell<usize> = const { std::cell::Cell::new(0) };
 }
@@ -1094,9 +1096,12 @@ fn reordered(
         .collect();
 
     for (at, older) in stood.iter().enumerate() {
-        // Two tables the plan leaves be keep their order, so each pair has one
-        // that is rebuilt (#3311).
-        if !touched[at] && !touched[at + 1..].contains(&true) {
+        // Only a rebuilt table can be part of a pair that changes order: the
+        // tables it leaves be keep theirs, and each rebuilt one is appended after
+        // them, so an untouched older table is never newer than a later one
+        // (#3311). A table the plan drops is not in `stood`, and one it creates
+        // is not asked about, so neither moves another.
+        if !touched[at] {
             continue;
         }
         let mine = &kept_of[at];
@@ -1104,9 +1109,8 @@ fn reordered(
             continue;
         }
         for (other, newer) in stood.iter().enumerate().skip(at + 1) {
-            if !touched[at] && !touched[other] {
-                continue;
-            }
+            #[cfg(test)]
+            PAIRS_VISITED.with(|count| count.set(count.get() + 1));
             if ends(older) < ends(newer) {
                 continue;
             }

@@ -1710,10 +1710,14 @@ fn rebuilding_the_newest_of_many_children_of_one_parent_is_no_reordering() {
             trigger_drops: Vec::new(),
             trigger_tables: Vec::new(),
         };
+        super::PAIRS_VISITED.set(0);
         let started = std::time::Instant::now();
         let said = super::reordered(db.connection(), &sequence, &[]).expect("reads");
         eprintln!("reordered over {n} children: {:?}", started.elapsed());
         assert_eq!(said, None, "{n} children");
+        // The newest is the last table: no table is newer than it, so no pair
+        // is compared, however many older ones there are.
+        assert_eq!(super::PAIRS_VISITED.get(), 0, "{n} children");
     }
 }
 
