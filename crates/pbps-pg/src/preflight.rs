@@ -6281,9 +6281,15 @@ mod tests {
         for (kind, change) in cases {
             let report = preflight(&set(vec![change]));
             assert!(report.unchecked.is_empty(), "{kind}: {report:#?}");
+            // A pour is no count: its counts are asked of the copy, and those
+            // saturate like any other (ADR-0021).
             let counts: Vec<_> = report
                 .probes
                 .iter()
+                .flat_map(|probe| match &probe.pour {
+                    Some(pour) => pour.counts.iter().collect::<Vec<_>>(),
+                    None => vec![probe],
+                })
                 .filter(|probe| probe.sql.contains("count(*)"))
                 .collect();
             assert!(
