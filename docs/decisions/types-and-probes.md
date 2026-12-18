@@ -6814,3 +6814,25 @@ poured in, under `READ ONLY`, in a transaction that is always rolled back.
 
 Nothing is copied where no earlier step touches what the question reads, nor at
 `plan --db`.
+
+<a id="dec-3442-2"></a>
+
+**DEC-3442.2. Two counts stay beside the pour, and the pour waits for the approval (#3442).**
+
+The pour answers whether the engine refuses a value (DEC-3442.1). Two questions
+it would answer worse keep their counts:
+
+- **`inet -> cidr`** clears host bits without an error, so every row goes into
+  the copy and the pour sees nothing. The rows it changes are still counted, by
+  the one comparison of DEC-1634.1: `(v) <> (v)::cidr::inet`.
+- **An enum's removed labels** stay an exact count. It names the labels and the
+  rows, where a pour could only say that one value was refused (SQLSTATE 22P02).
+  The count is exact without a rule about the type: a label is in the
+  replacement or it is not.
+
+A pour runs the deployer's casts and a domain's checks, so it runs only once the
+plan is approved, as a recorded conversion's expression does (DEC-2563.2).
+`plan --db` makes no copy. It says how many conversions apply will ask, and a
+narrowed domain whose stored rows do not fit is refused by apply's pre-flight,
+before anything runs, instead of by the plan (DEC-1635.9 counted it at plan
+time).

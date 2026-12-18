@@ -193,7 +193,8 @@ table.
 | Question | Who answers | Entries whose rule goes |
 |---|---|---|
 | A value that does not convert | The pour | 387 to 390, 406, 411, 412 |
-| An enum label or a domain check | The pour | the predicates of `preflight/type_value.rs` |
+| A domain check, or a domain's narrower base | The pour | the base predicates of `preflight/type_value.rs` |
+| An enum label a rebuild removes, or a host bit `inet -> cidr` clears | A count, which the pour cannot improve on (DEC-3442.2) | none |
 | A type pair or a key the engine does not allow at all | The pour before its first row, or the key on an empty shape | 476 |
 | `CHECK`, `NOT NULL`, unique, primary key, unique index, orphans | `count_probes`, over the stored table or the copy | 410, 413, 414, 449, 480, 516, DEC-2394.1 |
 
@@ -358,7 +359,7 @@ The bound:
 
 | PR | Content |
 |---|---|
-| 2 | The shape builder, the pour in batches, the refusal mapping; column conversions, enum labels and domains |
+| 2 | The shape builder, the pour in batches, the refusal mapping; column conversions and domain rebuilds (enum labels stay a count, DEC-3442.2) |
 | 3 | The replay of earlier steps; `CHECK`, `NOT NULL` and unique over the copy, with the bound |
 | 4 | Orphans, and the key check on empty shapes; `rows_after`, its helpers and `cannot_become` go |
 
