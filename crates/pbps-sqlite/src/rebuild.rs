@@ -831,6 +831,8 @@ type Keys = BTreeMap<String, Vec<ForeignKeyEntry>>;
 
 #[cfg(test)]
 thread_local! {
+    /// The times [`followers`] has walked the keys on this thread.
+    static FOLLOWERS_COMPUTED: std::cell::Cell<usize> = const { std::cell::Cell::new(0) };
     /// The pairs of tables [`reordered`] has compared on this thread.
     static PAIRS_VISITED: std::cell::Cell<usize> = const { std::cell::Cell::new(0) };
     /// The times [`reordered`] has worked out a table's kept keys on this thread.
@@ -962,17 +964,33 @@ fn triggered_after<'a>(
     standing.map(|(_, on)| *on).chain(made).collect()
 }
 
+/// The tables that hold a key to each table, by the parent's lower-cased name.
+fn children_of(keys: &Keys) -> HashMap<String, Vec<&str>> {
+    let mut children: HashMap<String, Vec<&str>> = HashMap::new();
+    for (child, of_child) in keys {
+        for key in of_child {
+            let held = children.entry(key.parent.to_ascii_lowercase()).or_default();
+            if !held.iter().any(|known| ident::same(known, child)) {
+                held.push(child);
+            }
+        }
+    }
+    children
+}
+
 /// `table` and every table a change to its rows can reach through a key.
-fn followers<'a>(keys: &'a Keys, table: &'a str) -> Vec<&'a str> {
+fn followers<'a>(children: &HashMap<String, Vec<&'a str>>, table: &'a str) -> Vec<&'a str> {
+    #[cfg(test)]
+    FOLLOWERS_COMPUTED.with(|count| count.set(count.get() + 1));
     let mut reached = vec![table];
     let mut at = 0;
     while at < reached.len() {
-        for (child, of_child) in keys {
-            if of_child
-                .iter()
-                .any(|key| ident::same(&key.parent, reached[at]))
-                && !reached.iter().any(|known| ident::same(known, child))
-            {
+        for child in children
+            .get(&reached[at].to_ascii_lowercase())
+            .into_iter()
+            .flatten()
+        {
+            if !reached.iter().any(|known| ident::same(known, child)) {
                 reached.push(child);
             }
         }
@@ -1003,15 +1021,16 @@ fn reordered(
         "SELECT name FROM main.sqlite_schema WHERE type = 'table' ORDER BY rowid",
         &[],
     )?;
+    let dropped: HashSet<String> = sequence
+        .drops
+        .iter()
+        .map(|gone| gone.name.to_ascii_lowercase())
+        .collect();
     let mut stood = Vec::new();
     for row in &made {
         let name = row.text(0)?;
         // A table the plan drops has no order to keep.
-        if !sequence
-            .drops
-            .iter()
-            .any(|gone| ident::same(&gone.name, name))
-        {
+        if !dropped.contains(&name.to_ascii_lowercase()) {
             stood.push(name);
         }
     }
@@ -1031,14 +1050,21 @@ fn reordered(
     // tables (#3311).
     let places: HashMap<&str, usize> = left.iter().enumerate().map(|(at, t)| (*t, at)).collect();
     let ends = |table: &str| places.get(table).copied();
-    let rebuilt = |table: &str| {
-        sequence
-            .rebuilds
-            .iter()
-            .any(|rebuilt| ident::same(&rebuilt.table.name, table))
-    };
-    let touched: Vec<bool> = stood.iter().map(|table| rebuilt(table)).collect();
+    // What depends on one table is worked out once for it, here, and looked up
+    // in the loops below: a rebuild by its table's name, and the tables a change
+    // to its rows reaches (#3311, reviews of #3567).
+    let mut rebuilt_by: HashMap<String, &pbps_dialect::WrittenTable> = HashMap::new();
+    for rebuilt in &sequence.rebuilds {
+        rebuilt_by
+            .entry(rebuilt.table.name.to_ascii_lowercase())
+            .or_insert(rebuilt);
+    }
+    let touched: Vec<bool> = stood
+        .iter()
+        .map(|table| rebuilt_by.contains_key(&table.to_ascii_lowercase()))
+        .collect();
     let paths = left_by(&keys, sequence);
+    let children = children_of(&paths);
 
     // The keys that stand now and still do on `event` what they did when the
     // plan is done.
@@ -1058,11 +1084,7 @@ fn reordered(
             .get(&table.to_ascii_lowercase())
             .cloned()
             .unwrap_or_default();
-        let Some(rebuilt) = sequence
-            .rebuilds
-            .iter()
-            .find(|rebuilt| ident::same(&rebuilt.table.name, table))
-        else {
+        let Some(rebuilt) = rebuilt_by.get(&table.to_ascii_lowercase()) else {
             return stored;
         };
         // A key the file holds no name for (the model's is a digest of its
@@ -1082,10 +1104,11 @@ fn reordered(
             .filter_map(|(key, stays)| stays.map(|_| key))
             .collect()
     };
+    let triggered: HashSet<String> = triggered.iter().map(|on| on.to_ascii_lowercase()).collect();
     let has_trigger = |tables: &[&str]| {
         tables
             .iter()
-            .any(|t| triggered.iter().any(|on| ident::same(on, t)))
+            .any(|t| triggered.contains(&t.to_ascii_lowercase()))
     };
 
     // Each table's kept keys once, by event: asked inside the pair loops they
@@ -1094,6 +1117,15 @@ fn reordered(
         .iter()
         .map(|table| Event::ALL.map(|event| (event, kept(table, event))))
         .collect();
+
+    // Of two children, one's order shows to the other only through following
+    // keys or a trigger: each table's followers, and whether one carries a
+    // trigger, once, not in each pair.
+    let followers_of: Vec<Vec<&str>> = stood
+        .iter()
+        .map(|table| followers(&children, table))
+        .collect();
+    let trigger_of: Vec<bool> = followers_of.iter().map(|of| has_trigger(of)).collect();
 
     for (at, older) in stood.iter().enumerate() {
         // Only a rebuilt table can be part of a pair that changes order: the
@@ -1127,14 +1159,12 @@ fn reordered(
             else {
                 continue;
             };
-            // Of two children, one's order shows to the other only through
-            // following keys or a trigger.
-            let (first, second) = (followers(&paths, older), followers(&paths, newer));
+            let (first, second) = (&followers_of[at], &followers_of[other]);
             if first
                 .iter()
                 .any(|t| second.iter().any(|o| ident::same(o, t)))
-                || has_trigger(&first)
-                || has_trigger(&second)
+                || trigger_of[at]
+                || trigger_of[other]
             {
                 let (older, newer) = (Escaped(older), Escaped(newer));
                 let parent = Escaped(&shared.parent);

@@ -1758,3 +1758,55 @@ fn the_kept_keys_of_each_table_are_worked_out_once_however_many_children_there_a
     // The parent and each child, for each of the two events.
     assert_eq!(counts, [2 * 21, 2 * 41, 2 * 81]);
 }
+
+/// Children of one parent whose keys cascade are compared in every inverted
+/// pair, and nothing about a pair needs more than the two tables' own answers: the
+/// tables a change to one reaches are worked out once for each table, not twice
+/// for each pair, which grew with the cube of the children (#3311, third review
+/// of #3567). No refusal: the children do not follow one another and no trigger
+/// is there. Counts of work, not times, so that a busy machine cannot fail it;
+/// the time of the largest is printed for whoever measures the cost.
+#[test]
+fn what_one_table_reaches_is_worked_out_once_for_each_table_in_a_cascade_of_children() {
+    use ReferentialAction::{Cascade, NoAction};
+    let counts: Vec<(usize, usize)> = [20_usize, 40, 80]
+        .into_iter()
+        .map(|n| {
+            let mut sql = String::from("CREATE TABLE p(id integer PRIMARY KEY); ");
+            for at in 0..n {
+                sql +=
+                    &format!("CREATE TABLE c{at}(p integer REFERENCES p(id) ON DELETE CASCADE); ");
+            }
+            let mut db = database(&["PRAGMA foreign_keys = OFF; ", &sql].concat());
+            let sequence = RebuildSequence {
+                rebuilds: (0..n / 2)
+                    .map(|at| WrittenTable {
+                        table: TableName::new("main", format!("c{at}")),
+                        foreign_keys: vec![written("k", &["p"], "p", &["id"], Cascade, NoAction)],
+                    })
+                    .collect(),
+                creates: Vec::new(),
+                drops: Vec::new(),
+                trigger_drops: Vec::new(),
+                trigger_tables: Vec::new(),
+            };
+            super::FOLLOWERS_COMPUTED.set(0);
+            super::PAIRS_VISITED.set(0);
+            let started = std::time::Instant::now();
+            let said = super::reordered(db.connection(), &sequence, &[]).expect("reads");
+            eprintln!(
+                "reordered over {n} cascading children: {:?}",
+                started.elapsed()
+            );
+            assert_eq!(said, None, "{n} children");
+            (super::FOLLOWERS_COMPUTED.get(), super::PAIRS_VISITED.get())
+        })
+        .collect();
+    // The parent and each child once, however many pairs there are.
+    let followed: Vec<usize> = counts.iter().map(|(followed, _)| *followed).collect();
+    assert_eq!(followed, [21, 41, 81]);
+    // The pairs are walked, and grow with the square: this is the shape that
+    // reaches the per-pair work, not one that returns early.
+    let pairs: Vec<usize> = counts.iter().map(|(_, pairs)| *pairs).collect();
+    assert!(pairs.windows(2).all(|w| w[1] > 3 * w[0]), "{pairs:?}");
+}
