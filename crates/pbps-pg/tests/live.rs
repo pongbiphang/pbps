@@ -23280,11 +23280,7 @@ async fn narrowing_projection_counts_rounding_collisions_without_losing_nulls() 
             narrowing_projection_change("public.t.v", "numeric(5,2)", to),
             constraint,
         ]);
-        let report = Postgres::new().fixture_preflight(&cs);
-        let mut counts = Vec::new();
-        for p in &report.probes {
-            counts.push((p.description.clone(), counted(&mut db, &p.sql).await));
-        }
+        let counts = measure(&mut db, &Postgres::new().fixture_preflight(&cs).probes).await;
         let actual = narrowing_projection_verdict(&mut db, &cs).await;
         db.drop().await;
         assert_eq!(actual.as_deref(), verdict, "{to}/{kind}");
@@ -23305,7 +23301,7 @@ async fn narrowing_projection_counts_rounding_collisions_without_losing_nulls() 
         assert_eq!(
             counts
                 .iter()
-                .filter(|(d, _)| d.contains("cannot become"))
+                .filter(|(d, _)| d.contains("the conversion of"))
                 .map(|(_, n)| n)
                 .sum::<i64>(),
             conversion,
@@ -23387,11 +23383,7 @@ async fn narrowing_projection_keeps_added_foreign_key_checks_for_fitting_rows() 
             }),
         }));
         let cs = narrowing_projection_plan(changes);
-        let report = Postgres::new().fixture_preflight(&cs);
-        let mut counts = Vec::new();
-        for p in &report.probes {
-            counts.push((p.description.clone(), counted(&mut db, &p.sql).await));
-        }
+        let counts = measure(&mut db, &Postgres::new().fixture_preflight(&cs).probes).await;
         let actual = narrowing_projection_verdict(&mut db, &cs).await;
         db.drop().await;
         assert_eq!(
@@ -23400,7 +23392,7 @@ async fn narrowing_projection_keeps_added_foreign_key_checks_for_fitting_rows() 
             "{side}/{mixed}/{renamed}: {counts:#?}"
         );
         assert_eq!(
-            one(&counts, "cannot become"),
+            one(&counts, "the conversion of"),
             i64::from(mixed),
             "{counts:#?}"
         );
@@ -23467,11 +23459,7 @@ async fn narrowing_projection_keeps_inserted_and_updated_rows_in_composite_keys(
                 clustered: false,
             }),
         ]);
-        let report = Postgres::new().fixture_preflight(&cs);
-        let mut counts = Vec::new();
-        for p in &report.probes {
-            counts.push((p.description.clone(), counted(&mut db, &p.sql).await));
-        }
+        let counts = measure(&mut db, &Postgres::new().fixture_preflight(&cs).probes).await;
         let actual = narrowing_projection_verdict(&mut db, &cs).await;
         db.drop().await;
         assert_eq!(
@@ -23479,7 +23467,7 @@ async fn narrowing_projection_keeps_inserted_and_updated_rows_in_composite_keys(
             if overflow { 2 } else { 3 },
             "{counts:#?}"
         );
-        assert_eq!(one(&counts, "cannot become"), i64::from(overflow));
+        assert_eq!(one(&counts, "the conversion of"), i64::from(overflow));
         assert_eq!(
             actual.as_deref(),
             Some(if overflow { "22003" } else { "23505" })
@@ -27242,9 +27230,13 @@ fn probe_schema_9(test: &str) -> String {
 /// runs pass for a probe that counts nothing — which is the whole failure this
 /// suite exists to catch.
 async fn counts(conn: &mut Conn, cs: &pbps_model::ChangeSet) -> Vec<(String, i64)> {
-    let pg = Postgres::new();
+    measure(conn, &Postgres::new().fixture_preflight(cs).probes).await
+}
+
+/// Each probe's count, by description, run as the apply runs it.
+async fn measure(conn: &mut Conn, probes: &[pbps_dialect::Probe]) -> Vec<(String, i64)> {
     let mut out = Vec::new();
-    for probe in pg.fixture_preflight(cs).probes {
+    for probe in probes.iter().cloned() {
         // A pour reads as 1 when the engine refuses a value and 0 when every
         // value goes in, as the apply runs it; its counts follow it under
         // their own descriptions (ADR-0021).
@@ -27388,7 +27380,7 @@ async fn preflight_probes_count_the_rows_this_engine_would_refuse() {
         2,
         "two rows share id 1, and the count is of rows and not of groups: {measured:#?}"
     );
-    assert_eq!(one(&measured, "cannot become"), 1, "{measured:#?}");
+    assert_eq!(one(&measured, "the conversion of"), 1, "{measured:#?}");
 
     // The other half: the engine refuses every one of those statements, so the
     // numbers are about something real.
@@ -27705,7 +27697,7 @@ async fn integer_narrowing_conversion_probes_match_both_engine_boundaries() {
             .await
             .expect("boundary and NULL fixture");
             assert_eq!(
-                one(&counts(&mut conn, &cs).await, "cannot become"),
+                one(&counts(&mut conn, &cs).await, "the conversion of"),
                 i64::from(rejected),
                 "{from} -> {to}: {value}"
             );
@@ -27797,7 +27789,7 @@ async fn a_value_a_cast_would_truncate_is_one_the_alter_refuses() {
         changes: vec![PlannedChange::new(narrow("varchar(4)"))],
     };
     assert_eq!(
-        one(&counts(&mut conn, &cs).await, "cannot become"),
+        one(&counts(&mut conn, &cs).await, "the conversion of"),
         1,
         "the probe that measures the value finds the row"
     );
@@ -27816,7 +27808,7 @@ async fn a_value_a_cast_would_truncate_is_one_the_alter_refuses() {
     .await
     .expect("spaces");
     assert_eq!(
-        one(&counts(&mut conn, &cs).await, "cannot become"),
+        one(&counts(&mut conn, &cs).await, "the conversion of"),
         0,
         "trailing spaces are trimmed by the engine, so they are not too long"
     );
@@ -27832,7 +27824,7 @@ async fn a_value_a_cast_would_truncate_is_one_the_alter_refuses() {
     .await
     .expect("a tab");
     assert_eq!(
-        one(&counts(&mut conn, &cs).await, "cannot become"),
+        one(&counts(&mut conn, &cs).await, "the conversion of"),
         1,
         "a trailing tab is a character like any other"
     );
@@ -31131,7 +31123,7 @@ async fn a_length_probe_is_measured_in_the_session_the_statement_will_run_in() {
     let counted_for = |table: &str| {
         measured
             .iter()
-            .find(|(d, _)| d.contains(&format!("{s}.{table}.v")) && d.contains("cannot become"))
+            .find(|(d, _)| d.contains(&format!("{s}.{table}.v")) && d.contains("the conversion of"))
             .unwrap_or_else(|| panic!("a conversion probe for {table}: {measured:#?}"))
             .1
     };
@@ -31626,7 +31618,7 @@ async fn a_date_the_engine_carries_across_is_not_counted_out_of_range() {
         };
         let measured = counts(&mut conn, &cs).await;
         // Not `counted`: the free helper of that name is called again below.
-        let flagged = one(&measured, "cannot become");
+        let flagged = one(&measured, "the conversion of");
         assert_eq!(
             flagged,
             i64::from(violates),
@@ -31723,7 +31715,7 @@ async fn a_float_on_the_boundary_is_judged_as_the_engine_judges_it() {
             ))],
         };
         let measured = counts(&mut conn, &cs).await;
-        let counted = one(&measured, "cannot become");
+        let counted = one(&measured, "the conversion of");
         assert_eq!(
             counted,
             i64::from(violates),
@@ -32016,7 +32008,7 @@ async fn a_length_probe_agrees_with_the_engine_for_every_rendering_the_pins_deci
             };
             let measured = counts(&mut conn, &cs).await;
             assert_eq!(
-                one(&measured, "cannot become"),
+                one(&measured, "the conversion of"),
                 i64::from(violates),
                 "{declared} -> {to}: {measured:#?}"
             );

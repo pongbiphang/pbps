@@ -892,7 +892,9 @@ fn a_bounded_string_the_assignment_refuses_is_counted_before_the_alter() {
         assert_eq!(code(&refused), 1, "PG{version}: {}", stderr(&refused));
         let text = stderr(&refused);
         assert!(
-            text.contains("1 values the conversion `USING v` of app.t.v makes that character varying(3) would refuse")
+            // The engine judges the assignment: `abcdef` is too long, and
+            // `ab   ` fits once its trailing spaces are trimmed (ADR-0021).
+            text.contains("the conversion `USING v` of app.t.v fails on a stored row (SQLSTATE 22001)")
                 && text.contains("nothing has been changed"),
             "PG{version}: {text}"
         );

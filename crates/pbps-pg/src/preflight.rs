@@ -4491,12 +4491,12 @@ mod tests {
         assert_eq!(report.probes.iter().filter(|p| p.pour.is_some()).count(), 1, "{report:#?}");
     }
 
-    /// A rebuild's retype is poured into its replacement, made in `pg_temp`
-    /// from the plan's own `Create` step. A label an earlier step renames, or
-    /// a replacement over another replacement, keeps today's count until the
-    /// copy replays them (ADR-0021).
+    /// A domain rebuild's retype is poured into its replacement, made in
+    /// `pg_temp` from the plan's own `Create` step (ADR-0021). An enum's
+    /// removed labels stay an exact count (DEC-3442.2), and so does a retype
+    /// whose replacement is built over another or has no `Create` before it.
     #[test]
-    fn a_rebuilds_retype_is_poured_into_a_replacement_made_from_its_create_step() {
+    fn a_domain_rebuilds_retype_is_poured_into_a_replacement_made_from_its_create_step() {
         let rebuild = |step| {
             Change::TypeValue(TypeValueChange::EnumRebuild {
                 uid: "y_000001".parse().unwrap(),
@@ -4529,21 +4529,9 @@ mod tests {
         let labels = || pbps_model::ManagedType::Enum {
             values: vec!["happy".into(), "it's".into()],
         };
-        let report = preflight(&set(vec![create(labels(), None), retype(true, relabel())]));
-        let [probe] = report.probes.as_slice() else {
-            panic!("{report:#?}");
-        };
-        let pour = probe.pour.as_ref().expect("poured");
-        assert_eq!(probe.description, "the conversion of app.t.v to the rebuilt app.mood");
-        assert!(
-            pour.before[1] == "CREATE TYPE pg_temp.pbps_pour_type AS ENUM ('happy', 'it''s');"
-                && pour.before[2].contains("CAST(NULL AS pg_temp.pbps_pour_type[])")
-                && pour.rows.contains("\"v\"::pg_catalog.text::pg_temp.pbps_pour_type[]"),
-            "{pour:#?}"
-        );
         // A domain is made on its own schema's path and takes the values by
         // assignment, as the plan's retype does.
-        let domain = pbps_model::ManagedType::Domain {
+        let domain = || pbps_model::ManagedType::Domain {
             base: "varchar(5)".parse().unwrap(),
             collation: None,
             default: None,
@@ -4556,16 +4544,30 @@ mod tests {
             arrays: 0,
             using: None,
         };
-        let report = preflight(&set(vec![create(domain, None), retype(false, cast.clone())]));
-        let pour = report.probes.iter().find_map(|p| p.pour.as_ref()).expect("poured");
+        let report = preflight(&set(vec![create(domain(), None), retype(true, cast.clone())]));
+        let [probe] = report.probes.as_slice() else {
+            panic!("{report:#?}");
+        };
+        let pour = probe.pour.as_ref().expect("poured");
+        assert_eq!(probe.description, "the conversion of app.t.v to the rebuilt app.mood");
         assert!(
             pour.before.iter().any(|s| s.starts_with("SET search_path = "))
                 && pour.before.iter().any(|s| s.contains("CREATE DOMAIN \"pg_temp\".\"pbps_pour_type\""))
+                && pour.before.iter().any(|s| s.contains("CAST(NULL AS pg_temp.pbps_pour_type[])"))
                 && pour.rows.contains("SELECT \"v\" FROM"),
             "{pour:#?}"
         );
-        // Negatives: a renamed label, a replacement over another, and a
-        // retype with no `Create` before it keep today's probe.
+        // Negative: a domain over another replacement, or with no `Create`
+        // before its retype, keeps today's probe.
+        for changes in [
+            vec![create(domain(), Some("app.tmp2".parse().unwrap())), retype(false, cast.clone())],
+            vec![retype(false, cast.clone())],
+        ] {
+            let report = preflight(&set(changes));
+            assert!(report.probes.iter().all(|p| p.pour.is_none()), "{report:#?}");
+        }
+        // Negatives: an enum's removed labels are counted, with or without a
+        // rename before them, whatever stands before the retype.
         let renamed = Change::TypeValue(TypeValueChange::RenameEnumValue {
             uid: "y_000001".parse().unwrap(),
             name: "app.mood".parse().unwrap(),
@@ -4576,8 +4578,8 @@ mod tests {
             definition: Box::new(labels()),
         });
         for changes in [
+            vec![create(labels(), None), retype(true, relabel())],
             vec![renamed, create(labels(), None), retype(false, relabel())],
-            vec![create(labels(), Some("app.tmp2".parse().unwrap())), retype(false, relabel())],
             vec![retype(false, relabel())],
         ] {
             let report = preflight(&set(changes));

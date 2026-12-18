@@ -28,7 +28,8 @@ pub(super) fn preflight<'v, 'p: 'v>(
             };
             let table = qualified(&stored.table)?;
             let quoted = quote(stored.name.raw())?;
-            // The engine judges the values where they meet the replacement.
+            // The engine judges a domain's values where they meet the
+            // replacement.
             if names.values_as_stored(column)
                 && let Some(poured) = pour::rebuild(change, earlier, &table, &quoted)
             {

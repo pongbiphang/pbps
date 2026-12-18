@@ -95,13 +95,13 @@ pub(super) fn conversion(
     }
 }
 
-/// A rebuild's retype poured into its replacement, made in `pg_temp` from the
-/// plan's own `Create` step (ADR-0021).
+/// A domain rebuild's retype poured into its replacement, made in `pg_temp`
+/// from the plan's own `Create` step (ADR-0021).
 ///
-/// `None` keeps today's probe where the stored values are not yet what the
-/// retype meets, until the copy replays earlier steps: a label an earlier step
-/// renames is stored under its old name now, and a replacement built over
-/// another replacement needs that one made first.
+/// `None` keeps today's probe. An enum's removed labels stay an exact count,
+/// which names the labels and the rows (DEC-3442.2). A replacement built over
+/// another replacement needs that one made first, which waits for the copy to
+/// replay earlier steps.
 #[allow(clippy::wildcard_enum_match_arm)] // Only the rebuild's own `Create` makes its replacement.
 pub(super) fn rebuild(
     change: &Change,
@@ -112,24 +112,15 @@ pub(super) fn rebuild(
     let Change::TypeValue(TypeValueChange::EnumRebuild {
         uid,
         name,
-        step:
-            pbps_model::EnumRebuildStep::Retype {
-                column,
-                array,
-                values,
-                ..
-            },
+        step: pbps_model::EnumRebuildStep::Retype { column, array, values, .. },
         ..
     }) = change
     else {
         return None;
     };
-    let renamed = earlier.iter().any(|p| {
-        matches!(&p.change, Change::TypeValue(TypeValueChange::RenameEnumValue { uid: of, .. }) if of == uid)
-    });
-    if renamed {
+    let pbps_model::ValueChange::Cast { .. } = values.as_ref() else {
         return None;
-    }
+    };
     let definition = earlier.iter().find_map(|p| match &p.change {
         Change::TypeValue(TypeValueChange::EnumRebuild {
             uid: of,
@@ -138,42 +129,25 @@ pub(super) fn rebuild(
         }) if of == uid => Some(definition),
         _ => None,
     })?;
-    let setup = match definition.as_ref() {
-        pbps_model::ManagedType::Enum { values } => vec![format!(
-            "CREATE TYPE {TYPE} AS ENUM ({});",
-            values
-                .iter()
-                .map(|v| crate::emit::literal(v))
-                .collect::<Vec<_>>()
-                .join(", ")
-        )],
-        // On the domain's own path, as the plan's `Create` is, so its checks
-        // bind the same functions. The path is put back to empty inside the
-        // batch, whose rollback undoes both.
-        pbps_model::ManagedType::Domain { .. } => {
-            let address = TableName::new("pg_temp", "pbps_pour_type");
-            let sql = crate::emit::domain_sql(&address, definition).ok()?;
-            let statement = crate::emit::scoped(&crate::Postgres::new(), name.schema(), &sql).ok()?;
-            match statement.execution {
-                Some(run) => run.commands.into_iter().chain(run.cleanup).collect(),
-                None => vec![statement.sql],
-            }
-        }
+    // On the domain's own path, as the plan's `Create` is, so its checks bind
+    // the same functions. The path is put back to empty inside the batch,
+    // whose rollback undoes both.
+    let address = TableName::new("pg_temp", "pbps_pour_type");
+    let sql = crate::emit::domain_sql(&address, definition).ok()?;
+    let statement = crate::emit::scoped(&crate::Postgres::new(), name.schema(), &sql).ok()?;
+    let setup = match statement.execution {
+        Some(run) => run.commands.into_iter().chain(run.cleanup).collect(),
+        None => vec![statement.sql],
     };
+    // The values are assigned, as the plan's retype assigns them.
     let target = format!("{TYPE}{}", if *array { "[]" } else { "" });
-    // As the plan converts: a relabel through the label's text, a domain by
-    // the engine's own assignment.
-    let value = match values.as_ref() {
-        pbps_model::ValueChange::Relabel { .. } => format!("{quoted}::pg_catalog.text::{target}"),
-        pbps_model::ValueChange::Cast { .. } => quoted.to_owned(),
-    };
     Some(Probe::poured(
         format!(
             "the conversion of {} to the rebuilt {}",
             column.shown(),
             name.shown()
         ),
-        conversion(table, &target, &value, setup, Vec::new()),
+        conversion(table, &target, quoted, setup, Vec::new()),
     ))
 }
 
