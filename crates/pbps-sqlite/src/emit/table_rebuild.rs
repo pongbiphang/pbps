@@ -327,6 +327,10 @@ fn each_rebuild_stands_whole(changes: &[PlannedChange]) -> Result<(), DialectErr
     Ok(())
 }
 
+/// What SQLite allows a table, or a list of result columns, by default
+/// (`SQLITE_MAX_COLUMN`).
+const COLUMN_LIMIT: usize = 2000;
+
 /// Whether no rebuild is ahead of the one at `head`. Read backwards: a later
 /// rebuild meets the one before it within that one's changes, so asking it of
 /// every head reads the plan once, whatever stands ahead of the first.
@@ -604,6 +608,23 @@ pub(crate) fn emit(changes: &[PlannedChange], head: usize) -> Sql {
     }
     for column in kept.iter().copied().chain(filled) {
         columns.push(local(column.raw())?);
+    }
+    // The engine refuses a table, and a list of result columns, of more than
+    // `SQLITE_MAX_COLUMN` (2,000 unless the library is built otherwise, as the
+    // bundled one is not). A column held by what the rebuild takes away stays in
+    // the written table until the rebuild is done, and the copy lists the rowid
+    // too, so one plan can need more room than the two plans it replaces. It is
+    // said here by name, with the count, before any statement is run, and not
+    // left to the engine's words at the rehearsal (#3544).
+    let at_the_adds =
+        before.columns.len() - if drops_first { early.len() } else { 0 } + in_place.len();
+    let widest = at_the_adds.max(written.columns.len()).max(columns.len());
+    if widest > COLUMN_LIMIT {
+        return Err(invalid(format!(
+            "the rebuild of `{shown}`: the table would hold {widest} columns (or list that many in \
+             the copy, the rowid included) while the rebuild runs, and SQLite allows {COLUMN_LIMIT}; \
+             drop the columns in a plan of their own first (#3544)"
+        )));
     }
     // Nothing to list: no column stays and an added column is the rowid. The
     // table then holds no row, so there is no copy to write.

@@ -1380,6 +1380,158 @@ fn a_drop_goes_ahead_of_an_add_unless_it_would_take_the_last_column() {
     );
 }
 
+/// A table at SQLite's column limit: what holds the dropped column decides how
+/// much room the one plan needs. Each holder, at a width the plan fits and at
+/// the two it does not: the one plan runs or is refused by name with the count,
+/// before any statement, where the engine's own words would come at the
+/// rehearsal. At 1,999 columns two plans pass where the one is refused (a
+/// column the rebuild still writes counts), at 2,000 neither passes (#3544).
+#[test]
+fn a_rebuild_that_needs_more_columns_than_sqlite_allows_is_refused_by_name_for_each_holder() {
+    let names = |width: usize| -> Vec<String> {
+        let mut v: Vec<String> = (0..width - 1).map(|i| format!("c{i}")).collect();
+        v.push("h".into());
+        v
+    };
+    let build = |cols: &[String], c0: &str| {
+        table(
+            &cols
+                .iter()
+                .map(|n| (n.as_str(), col(if n == "c0" { c0 } else { "text" })))
+                .collect::<Vec<_>>(),
+        )
+    };
+    let named = |change: Change| PlannedChange::new(change);
+    for kind in ["index", "partial", "unique", "pk", "fk", "check"] {
+        for width in [1998usize, 1999, 2000] {
+            let cols = names(width);
+            let mut before = build(&cols, "text");
+            let mut mid_cols = cols.clone();
+            mid_cols.pop();
+            let mid = build(&mid_cols, "text");
+            mid_cols.push("z".into());
+            let after = build(&mid_cols, "integer");
+            let (holder_ddl, drop) = match kind {
+                "index" | "partial" => {
+                    let mut ix = index(if kind == "index" { "h" } else { "c0" });
+                    if kind == "partial" {
+                        ix.filter = Some("h > ''".into());
+                    }
+                    before.indexes.insert("ix".into(), ix);
+                    let on = if kind == "index" {
+                        "t(h)"
+                    } else {
+                        "t(c0) WHERE h > ''"
+                    };
+                    (
+                        format!("; CREATE INDEX ix ON {on}"),
+                        named(Change::Index(IndexChange::DropIndex {
+                            table: tn("t"),
+                            name: "ix".into(),
+                        })),
+                    )
+                }
+                "unique" => {
+                    before.unique.insert("uq".into(), unique("h"));
+                    (String::new(), drop_unique("uq"))
+                }
+                "pk" => {
+                    before.primary_key = Some(key("h"));
+                    (String::new(), set_key(Some(key("h")), None))
+                }
+                "fk" => {
+                    before.foreign_keys.insert("fk".into(), reference("h"));
+                    (
+                        String::new(),
+                        named(Change::Constraint(ConstraintChange::DropForeignKey {
+                            table: tn("t"),
+                            name: "fk".into(),
+                        })),
+                    )
+                }
+                _ => {
+                    before.checks.insert("ck".into(), check("h <> ''"));
+                    (
+                        String::new(),
+                        named(Change::Constraint(ConstraintChange::DropCheck {
+                            table: tn("t"),
+                            name: "ck".into(),
+                        })),
+                    )
+                }
+            };
+            let inline = match kind {
+                "unique" => ", CONSTRAINT uq UNIQUE (h)",
+                "pk" => ", PRIMARY KEY (h)",
+                "fk" => ", CONSTRAINT fk FOREIGN KEY (h) REFERENCES p(id)",
+                "check" => ", CONSTRAINT ck CHECK (h <> '')",
+                _ => "",
+            };
+            let make = || {
+                let mut fresh = crate::tests::Fresh::memory();
+                let ddl: Vec<String> = cols.iter().map(|n| format!("{n} text")).collect();
+                fresh
+                    .connection()
+                    .execute_batch(&format!(
+                        "CREATE TABLE p(id integer primary key); CREATE TABLE t({}{inline}){holder_ddl}; \
+                         INSERT INTO t(c0) VALUES ('1');",
+                        ddl.join(", ")
+                    ))
+                    .unwrap();
+                fresh
+            };
+            let one = [
+                rebuild(&before, &after),
+                retype("c0", "text", "integer"),
+                add_column("z", col("text")),
+                drop.clone(),
+                drop_column("h"),
+            ];
+            let mut one_db = make();
+            let said = format!("{kind} at {width}");
+            if width == 1998 {
+                let out = emitted(&one).expect(&said);
+                run(one_db.connection(), &out).unwrap_or_else(|e| panic!("{said}: {e}"));
+                assert_eq!(
+                    rows(
+                        one_db.connection(),
+                        "SELECT count(*) FROM pragma_table_xinfo('t')",
+                        &[]
+                    ),
+                    vec![vec!["1998"]],
+                    "{said}"
+                );
+                continue;
+            }
+            let why = emitted(&one).expect_err(&said).to_string();
+            assert!(why.contains("while the rebuild runs"), "{said}: {why}");
+            assert!(why.contains("SQLite allows 2000"), "{said}: {why}");
+            // The two plans: the holder and the column, then the add and retype.
+            let mut two_db = make();
+            let first = if matches!(kind, "index" | "partial") {
+                two_db
+                    .connection()
+                    .execute_batch("DROP INDEX ix; ALTER TABLE t DROP COLUMN h")
+                    .map_err(|e| format!("{e:?}"))
+            } else {
+                emitted(&[rebuild(&before, &mid), drop.clone(), drop_column("h")])
+                    .map_err(|e| e.to_string())
+                    .and_then(|out| run(two_db.connection(), &out))
+            };
+            let second = first.and_then(|()| {
+                emitted(&[
+                    rebuild(&mid, &after),
+                    retype("c0", "text", "integer"),
+                    add_column("z", col("text")),
+                ])
+                .map_err(|e| e.to_string())
+                .and_then(|out| run(two_db.connection(), &out))
+            });
+            assert_eq!(second.is_ok(), width == 1999, "{said}: {second:?}");
+        }
+    }
+}
+
 #[test]
 fn a_table_that_drops_every_column_for_a_rebuilt_key_is_refused_while_an_added_one_may_stay() {
     let before = table(&[("a", col("text"))]);

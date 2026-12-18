@@ -3831,6 +3831,20 @@ refuses to drop) are refused as before, by name.
   and it is the only place found. Lifting it would put the dropped columns in
   the rebuild's check, a saved plan's format; not done (the maintainer was asked
   and has not answered).
+- **The column limit** (2,000 by default; the bundled library has it). A column
+  that what the rebuild takes away holds stays in the written table until the
+  rebuild is done, an add runs on the table that stands, and the copy lists the
+  rowid too, so one plan can need more room than the two plans it replaces. The
+  emitter counts the widest of the three and refuses by name, with the count,
+  before any statement: "the table would hold N columns .. while the rebuild
+  runs". Measured at 1,999 columns, for a dropped index, a partial index, a
+  unique constraint, a primary key, a foreign key and a check that read the
+  column: one plan is refused where two plans (the holder and the column, then the
+  add and the retype) pass; at 2,000 neither passes, and at 1,998 the one plan
+  runs. A standalone index the plan drops is also gone only with the rebuild's
+  `DROP TABLE` (the plan's `DropIndex` is a part and writes no statement), so
+  it holds the column like the rest; dropping it ahead of the column would let
+  the one plan pass, and is not done.
 - **Measured** on the bundled SQLite 3.54.1: `DROP COLUMN` refuses a view,
   an index, an index predicate, a check (also quoted), a key, a unique
   constraint, a table-level foreign key, a generated column and a trigger on the
