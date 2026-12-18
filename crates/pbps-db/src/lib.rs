@@ -1051,7 +1051,10 @@ impl Conn {
                     return PourAnswer::Unchecked(e.to_string());
                 }
             }
-            if let Err(e) = self.execute_with(&pour.rows, &[first.into(), end.into()]).await {
+            if let Err(e) = self
+                .execute_with(&pour.rows, &[first.into(), end.into()])
+                .await
+            {
                 return match e.server_error_code() {
                     Some(code) if pour.refuses(&code) => PourAnswer::Refused(code),
                     _ => PourAnswer::Unchecked(e.to_string()),

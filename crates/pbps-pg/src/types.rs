@@ -1250,7 +1250,9 @@ pub(crate) fn assignment_refuses(to: &ColumnType, value: &str) -> Option<String>
 /// counted beside the pour by the one comparison [`cannot_become`] holds.
 pub(crate) fn changes_silently(from: &ColumnType, to: &ColumnType, value: &str) -> Option<String> {
     match (family(from), family(to)) {
-        (Family::Inet { cidr: false }, Family::Inet { cidr: true }) => cannot_become(from, to, value),
+        (Family::Inet { cidr: false }, Family::Inet { cidr: true }) => {
+            cannot_become(from, to, value)
+        }
         _ => None,
     }
 }

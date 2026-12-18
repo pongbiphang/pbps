@@ -4381,10 +4381,17 @@ mod tests {
                 .iter()
                 .filter(|p| p.description.starts_with("the conversion"))
             {
-                let pour = p.pour.as_ref().expect("a conversion of stored values is poured");
+                let pour = p
+                    .pour
+                    .as_ref()
+                    .expect("a conversion of stored values is poured");
                 assert!(
-                    pour.rows.contains("SELECT (v % 100 /* keep v verbatim */) FROM")
-                        && pour.before.iter().any(|s| s.contains("CAST(NULL AS smallint)")),
+                    pour.rows
+                        .contains("SELECT (v % 100 /* keep v verbatim */) FROM")
+                        && pour
+                            .before
+                            .iter()
+                            .any(|s| s.contains("CAST(NULL AS smallint)")),
                     "same spelling: {pour:#?}"
                 );
             }
@@ -4429,35 +4436,72 @@ mod tests {
             panic!("{report:#?}");
         };
         let pour = probe.pour.as_ref().expect("poured");
-        assert_eq!(probe.description, "the conversion of app.t.v to character varying(10)");
+        assert_eq!(
+            probe.description,
+            "the conversion of app.t.v to character varying(10)"
+        );
         assert!(probe.refuses_when_it_fails);
         let create = pour.before.iter().position(|s| s.starts_with("CREATE TEMP TABLE pbps_pour AS SELECT CAST(NULL AS character varying(10)) AS v WITH NO DATA"));
-        let read_only = pour.before.iter().position(|s| s == "SET TRANSACTION READ ONLY;");
+        let read_only = pour
+            .before
+            .iter()
+            .position(|s| s == "SET TRANSACTION READ ONLY;");
         assert!(
             matches!((create, read_only), (Some(c), Some(r)) if c < r),
             "the copy is made before the transaction turns read-only: {pour:#?}"
         );
-        assert!(pour.rows.contains("SELECT \"v\" FROM \"app\".\"t\"") && pour.rows.contains("$1") && pour.rows.contains("$2"), "{pour:#?}");
-        assert!(pour.batches.contains("row_security_active"), "{}", pour.batches);
-        assert_eq!(pour.after, ["ROLLBACK TO SAVEPOINT pbps_pour;", "RELEASE SAVEPOINT pbps_pour;"]);
+        assert!(
+            pour.rows.contains("SELECT \"v\" FROM \"app\".\"t\"")
+                && pour.rows.contains("$1")
+                && pour.rows.contains("$2"),
+            "{pour:#?}"
+        );
+        assert!(
+            pour.batches.contains("row_security_active"),
+            "{}",
+            pour.batches
+        );
+        assert_eq!(
+            pour.after,
+            [
+                "ROLLBACK TO SAVEPOINT pbps_pour;",
+                "RELEASE SAVEPOINT pbps_pour;"
+            ]
+        );
         assert!(pour.refuses("22001") && pour.refuses("23514") && pour.refuses("42804"));
         // Negatives: no privilege, a write under READ ONLY and a missing
         // function say nothing about the data.
         assert!(!pour.refuses("42501") && !pour.refuses("25006") && !pour.refuses("42883"));
-        assert!(probe.pour.is_some() && report.unchecked.is_empty(), "{report:#?}");
+        assert!(
+            probe.pour.is_some() && report.unchecked.is_empty(),
+            "{report:#?}"
+        );
         // A recorded conversion going NOT NULL counts the NULLs it makes over
         // the copy; without one the stored NULLs are counted where they are.
         let report = preflight(&set(vec![retype(Some("upper(v)"), false)]));
-        let poured = report.probes.iter().find_map(|p| p.pour.as_ref()).expect("poured");
-        assert!(poured.rows.contains("SELECT (upper(v)) FROM"), "{poured:#?}");
+        let poured = report
+            .probes
+            .iter()
+            .find_map(|p| p.pour.as_ref())
+            .expect("poured");
+        assert!(
+            poured.rows.contains("SELECT (upper(v)) FROM"),
+            "{poured:#?}"
+        );
         assert!(
             matches!(poured.counts.as_slice(), [c] if c.sql.contains("FROM pg_temp.pbps_pour WHERE v")),
             "{poured:#?}"
         );
         let report = preflight(&set(vec![retype(None, false)]));
         assert!(
-            report.probes.iter().any(|p| p.pour.is_none() && p.description.contains("existing NULLs"))
-                && report.probes.iter().any(|p| p.pour.as_ref().is_some_and(|q| q.counts.is_empty())),
+            report
+                .probes
+                .iter()
+                .any(|p| p.pour.is_none() && p.description.contains("existing NULLs"))
+                && report
+                    .probes
+                    .iter()
+                    .any(|p| p.pour.as_ref().is_some_and(|q| q.counts.is_empty())),
             "{report:#?}"
         );
         // `inet -> cidr` raises nothing on a host bit, so the rows it changes
@@ -4488,7 +4532,11 @@ mod tests {
             *to = ty("varchar(5)");
         }
         let report = preflight(&set(vec![retype(None, true), twice]));
-        assert_eq!(report.probes.iter().filter(|p| p.pour.is_some()).count(), 1, "{report:#?}");
+        assert_eq!(
+            report.probes.iter().filter(|p| p.pour.is_some()).count(),
+            1,
+            "{report:#?}"
+        );
     }
 
     /// A domain rebuild's retype is poured into its replacement, made in
@@ -4544,27 +4592,47 @@ mod tests {
             arrays: 0,
             using: None,
         };
-        let report = preflight(&set(vec![create(domain(), None), retype(true, cast.clone())]));
+        let report = preflight(&set(vec![
+            create(domain(), None),
+            retype(true, cast.clone()),
+        ]));
         let [probe] = report.probes.as_slice() else {
             panic!("{report:#?}");
         };
         let pour = probe.pour.as_ref().expect("poured");
-        assert_eq!(probe.description, "the conversion of app.t.v to the rebuilt app.mood");
+        assert_eq!(
+            probe.description,
+            "the conversion of app.t.v to the rebuilt app.mood"
+        );
         assert!(
-            pour.before.iter().any(|s| s.starts_with("SET search_path = "))
-                && pour.before.iter().any(|s| s.contains("CREATE DOMAIN \"pg_temp\".\"pbps_pour_type\""))
-                && pour.before.iter().any(|s| s.contains("CAST(NULL AS pg_temp.pbps_pour_type[])"))
+            pour.before
+                .iter()
+                .any(|s| s.starts_with("SET search_path = "))
+                && pour
+                    .before
+                    .iter()
+                    .any(|s| s.contains("CREATE DOMAIN \"pg_temp\".\"pbps_pour_type\""))
+                && pour
+                    .before
+                    .iter()
+                    .any(|s| s.contains("CAST(NULL AS pg_temp.pbps_pour_type[])"))
                 && pour.rows.contains("SELECT \"v\" FROM"),
             "{pour:#?}"
         );
         // Negative: a domain over another replacement, or with no `Create`
         // before its retype, keeps today's probe.
         for changes in [
-            vec![create(domain(), Some("app.tmp2".parse().unwrap())), retype(false, cast.clone())],
+            vec![
+                create(domain(), Some("app.tmp2".parse().unwrap())),
+                retype(false, cast.clone()),
+            ],
             vec![retype(false, cast.clone())],
         ] {
             let report = preflight(&set(changes));
-            assert!(report.probes.iter().all(|p| p.pour.is_none()), "{report:#?}");
+            assert!(
+                report.probes.iter().all(|p| p.pour.is_none()),
+                "{report:#?}"
+            );
         }
         // Negatives: an enum's removed labels are counted, with or without a
         // rename before them, whatever stands before the retype.
@@ -4585,7 +4653,10 @@ mod tests {
             let report = preflight(&set(changes));
             assert!(
                 report.probes.iter().all(|p| p.pour.is_none())
-                    && report.probes.iter().any(|p| p.description.contains("holding a label this plan removes")),
+                    && report
+                        .probes
+                        .iter()
+                        .any(|p| p.description.contains("holding a label this plan removes")),
                 "{report:#?}"
             );
         }

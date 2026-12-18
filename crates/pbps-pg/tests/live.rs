@@ -27249,7 +27249,12 @@ async fn measure(conn: &mut Conn, probes: &[pbps_dialect::Probe]) -> Vec<(String
                 pbps_db::PourAnswer::Refused(_) => out.push((probe.description, 1)),
                 pbps_db::PourAnswer::Counted(totals) => {
                     out.push((probe.description, 0));
-                    out.extend(pour.counts.iter().map(|c| c.description.clone()).zip(totals));
+                    out.extend(
+                        pour.counts
+                            .iter()
+                            .map(|c| c.description.clone())
+                            .zip(totals),
+                    );
                 }
                 pbps_db::PourAnswer::Unchecked(reason) => {
                     panic!("{}: unchecked, {reason}", probe.description)

@@ -894,8 +894,9 @@ fn a_bounded_string_the_assignment_refuses_is_counted_before_the_alter() {
         assert!(
             // The engine judges the assignment: `abcdef` is too long, and
             // `ab   ` fits once its trailing spaces are trimmed (ADR-0021).
-            text.contains("the conversion `USING v` of app.t.v fails on a stored row (SQLSTATE 22001)")
-                && text.contains("nothing has been changed"),
+            text.contains(
+                "the conversion `USING v` of app.t.v fails on a stored row (SQLSTATE 22001)"
+            ) && text.contains("nothing has been changed"),
             "PG{version}: {text}"
         );
         assert_eq!(

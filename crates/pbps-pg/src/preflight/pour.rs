@@ -112,7 +112,13 @@ pub(super) fn rebuild(
     let Change::TypeValue(TypeValueChange::EnumRebuild {
         uid,
         name,
-        step: pbps_model::EnumRebuildStep::Retype { column, array, values, .. },
+        step:
+            pbps_model::EnumRebuildStep::Retype {
+                column,
+                array,
+                values,
+                ..
+            },
         ..
     }) = change
     else {
@@ -124,7 +130,12 @@ pub(super) fn rebuild(
     let definition = earlier.iter().find_map(|p| match &p.change {
         Change::TypeValue(TypeValueChange::EnumRebuild {
             uid: of,
-            step: pbps_model::EnumRebuildStep::Create { definition, over: None, .. },
+            step:
+                pbps_model::EnumRebuildStep::Create {
+                    definition,
+                    over: None,
+                    ..
+                },
             ..
         }) if of == uid => Some(definition),
         _ => None,
