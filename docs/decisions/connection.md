@@ -3760,11 +3760,14 @@ key the model leaves out (`DEFERRABLE`, a table the reader does not read).
   only kin among what is left and are one key but for its actions (the same
   parent and the same pairs of columns). A check, which has no such mark, is not
   paired, and stays last when it is renamed and edited.
-- **`Dialect::table_rebuild_refusals` stays**, answering `None` for SQLite, and
-  its caller too: another engine may judge a rebuild from the two schemas.
-  `retypes_alone_need_no_rebuild` goes: its only use was to explain the refusal
-  above. A retype beside another table's rebuild is now rebuilt with it, since
-  DEC-3485.1's edit is all or nothing for the plan.
+- **`Dialect::table_rebuild_refusals` is gone.** Its one use was the foreign-key
+  refusal above, and no caller is left: SQLite answered `None`, and no other
+  engine overrode it. A future engine that judges a rebuild from the two schemas
+  adds the question again with its first user. Its place in every forwarding
+  list is taken by `binds_foreign_keys_to_an_index`. `retypes_alone_need_no_rebuild`
+  goes too: its only use was to explain the refusal. A retype beside another
+  table's rebuild is now rebuilt with it, since DEC-3485.1's edit is all or
+  nothing for the plan.
 - **Cost (#3311).** `reordered` looks each table's place up once and visits only
   the pairs with a rebuilt table, where it scanned for the place in each pair.
 - **Not here.** Moving blocks by their dependencies, and the circle that can
