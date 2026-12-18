@@ -1007,12 +1007,17 @@ impl Reconstruction {
 ///   `terminating connection due to transaction timeout`, mid-statement).
 ///   The rest of class `25`, such as `25001` for a statement that cannot
 ///   run in a transaction block, is the statement's.
+/// - So does `55P03` lock not available: a `lock_timeout` or a `NOWAIT`
+///   that met another session's lock says who held what at that moment, and
+///   the same statement can run once the lock is released (#3438). The rest
+///   of class `55`, such as `55000` object not in prerequisite state, is the
+///   statement's.
 ///
 /// Every other class, such as `42` syntax or access rule, `0A` not
 /// supported or `22` data exception, is the statement's.
-pub(crate) fn judged_the_statement(error: &pbps_db::DbError) -> bool {
+pub fn judged_the_statement(error: &pbps_db::DbError) -> bool {
     error.server_error_code().is_some_and(|code| {
-        !matches!(code.as_str(), "25P03" | "25P04")
+        !matches!(code.as_str(), "25P03" | "25P04" | "55P03")
             && !matches!(
                 code.get(..2),
                 Some("08" | "40" | "53" | "57" | "58" | "XX") | None

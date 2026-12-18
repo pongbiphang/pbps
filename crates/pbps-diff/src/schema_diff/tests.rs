@@ -17680,6 +17680,8 @@ fn assert_trigger_restoration_identity(case: &str) {
         &after,
         &names_changing_hands(base, declared),
         &MinimalDialect,
+        &Hints::default(),
+        &BTreeSet::new(),
         &mut changes,
     );
     let physical = vec![
@@ -23426,6 +23428,85 @@ mod public_execution {
         );
     }
 
+    /// The edit of each changed module is the dialect's unless the hints carry
+    /// a proof for that very module, and one an enum rebuild takes down is
+    /// dropped and created whatever was proven of it (#3438).
+    #[test]
+    fn a_proven_routine_is_replaced_and_every_other_one_keeps_the_dialects_edit() {
+        use pbps_model::{Module, ModuleId, ModuleKind, ModuleRestate};
+        let schema = |body: &str| {
+            let mut schema = Schema::default();
+            for id in ["app.f(integer)", "app.g(integer)", "app.h(integer)"] {
+                schema.modules.insert(
+                    id.parse().unwrap(),
+                    Module {
+                        kind: ModuleKind::Function,
+                        description: None,
+                        definition: body.into(),
+                        options: Default::default(),
+                    },
+                );
+            }
+            schema
+        };
+        let restate = ModuleRestate {
+            depends_on_extensions: [pbps_model::ObjectLocalName::from("plpgsql")].into(),
+        };
+        let proven =
+            |id: &str| -> (ModuleId, ModuleRestate) { (id.parse().unwrap(), restate.clone()) };
+        let hints = Hints {
+            replaceable: [proven("app.f(integer)"), proven("app.g(integer)")].into(),
+            enum_dependents: ["app.g(integer)".parse().unwrap()].into(),
+            ..Hints::default()
+        };
+        let ids = pbps_model::IdsFile::default();
+        let base = schema("SELECT 1");
+        let declared = schema("SELECT 2");
+        let cs = diff(
+            Side {
+                schema: &base,
+                ids: &ids,
+            },
+            Side {
+                schema: &declared,
+                ids: &ids,
+            },
+            &PublicExecutes,
+            &hints,
+        )
+        .unwrap();
+        let written: Vec<String> = cs
+            .changes()
+            .changes
+            .iter()
+            .filter_map(|p| match &p.change {
+                Change::Module(ModuleChange::AlterModule {
+                    id, edit, restate, ..
+                }) => Some(format!(
+                    "{} {edit:?} {}",
+                    id.shown(),
+                    restate.depends_on_extensions.len()
+                )),
+                Change::Module(ModuleChange::DropModule { id, .. }) => {
+                    Some(format!("{} drop", id.shown()))
+                }
+                Change::Module(ModuleChange::CreateModule { id, .. }) => {
+                    Some(format!("{} create", id.shown()))
+                }
+                _ => None,
+            })
+            .collect();
+        assert_eq!(
+            written,
+            [
+                "app.g(integer) drop",
+                "app.f(integer) Replace 1",
+                "app.g(integer) create",
+                "app.h(integer) Rebuild 0",
+            ]
+        );
+    }
+
     /// The decision follows each change's own edit: a replaced routine keeps
     /// its access, so a plan neither writes an answer about `PUBLIC` for it
     /// nor owes one, whatever the engine does by default.
@@ -23442,6 +23523,7 @@ mod public_execution {
                     options: Default::default(),
                 }),
                 edit,
+                restate: Default::default(),
             })
         };
         let mut changes = vec![
@@ -24232,6 +24314,8 @@ fn module_decisions_preserve_the_differs_normalization_and_rebuild_boundary() {
             &declared,
             &BTreeSet::new(),
             &MinimalDialect,
+            &Hints::default(),
+            &BTreeSet::new(),
             &mut changes,
         );
         assert_eq!(

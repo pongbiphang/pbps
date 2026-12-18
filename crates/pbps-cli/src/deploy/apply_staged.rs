@@ -426,7 +426,7 @@ pub(super) async fn apply_staged_under_lock<D: crate::engine::ApplySession>(
                         &previous,
                     )
                     .await?;
-                conn.execute(&stmt.sql).await?;
+                crate::engine::send_statement(conn, stmt).await?;
                 dialect
                     .after_statement(
                         session,
@@ -490,7 +490,7 @@ pub(super) async fn apply_staged_under_lock<D: crate::engine::ApplySession>(
                         &previous,
                     )
                     .await?;
-                conn.execute(&stmt.sql).await?;
+                crate::engine::send_statement(conn, stmt).await?;
                 dialect
                     .after_statement(
                         session,

@@ -350,13 +350,17 @@ pub fn logical_changes(cs: &pbps_model::ChangeSet) -> usize {
 /// Refuses a module edit the engine would not perform.
 ///
 /// `edit` is an input to the plan's order and to its `PUBLIC` decisions that
-/// the file itself supplies, so it is checked and never believed. An emitter
-/// performs one edit per engine today, whatever the change says: under another
-/// label, ordering and the `PUBLIC` decision would describe statements that
-/// never run. A PostgreSQL routine labelled `replace` is still dropped and
-/// created, and would owe no `PUBLIC` decision. The checksum pins the label,
-/// not that the SQL honors it. #3438's second PR widens this to what a scratch
-/// proved could be replaced.
+/// the file itself supplies, so it is checked and never believed: under a label
+/// the emitter does not perform, ordering and the `PUBLIC` decision would
+/// describe statements that never run. An engine performs its own edit, and
+/// PostgreSQL also a `replace` of a kind a scratch can prove (#3438). Whether
+/// this one was safe is not in the file, so apply asks the target again.
+/// Only such a replace restates anything.
+///
+/// Such a replace is also the only change of its module. The checks that keep a
+/// rebuild from losing catalog state leave out what is replaced, and they know a
+/// module by its identity, so a drop or a rebuild beside the replace would run
+/// unchecked. No differ writes the pair.
 fn module_edits_are_what_the_engine_performs(
     cs: &pbps_model::ChangeSet,
     dialect: &(impl Dialect + ?Sized),
@@ -368,10 +372,50 @@ fn module_edits_are_what_the_engine_performs(
         ModuleEdit::Rebuild => "rebuild",
     };
     let performed = dialect.module_edit();
+    let mut changes_of: std::collections::BTreeMap<_, usize> = Default::default();
     for planned in &cs.changes {
-        if let Change::Module(ModuleChange::AlterModule { id, edit, .. }) = &planned.change
-            && *edit != performed
+        if let Change::Module(
+            ModuleChange::CreateModule { id, .. }
+            | ModuleChange::AlterModule { id, .. }
+            | ModuleChange::DropModule { id, .. },
+        ) = &planned.change
         {
+            *changes_of.entry(id).or_default() += 1;
+        }
+    }
+    for planned in &cs.changes {
+        let Change::Module(ModuleChange::AlterModule {
+            id,
+            module,
+            edit,
+            restate,
+        }) = &planned.change
+        else {
+            continue;
+        };
+        let proven = *edit == ModuleEdit::Replace
+            && performed == ModuleEdit::Rebuild
+            && dialect.replaces_proven_modules(module.kind);
+        if proven && changes_of.get(id).is_some_and(|changes| *changes > 1) {
+            refuse!(
+                "`alter_module` on `{}` replaces it in place, and another change of this plan \
+                 drops, creates or alters the same module.\n\
+                 Recompute the plan with `pbps plan --db ... --out ...` on this build and review \
+                 the new artifact for approval.",
+                id.shown()
+            );
+        }
+        if !proven && !restate.is_empty() {
+            refuse!(
+                "`alter_module` on `{}` records something to restate, and only a replace that \
+                 {} has to prove writes one.\n\
+                 Recompute the plan with `pbps plan --db ... --out ...` on this build and review \
+                 the new artifact for approval.",
+                id.shown(),
+                dialect.name()
+            );
+        }
+        if !proven && *edit != performed {
             refuse!(
                 "`alter_module` on `{}` records the edit `{}`, and {} performs `{}`.\n\
                  Recompute the plan with `pbps plan --db ... --out ...` on this build and review \

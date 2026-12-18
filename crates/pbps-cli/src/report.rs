@@ -2699,10 +2699,12 @@ fn describe_step(c: &Change, revalidate: pbps_model::Revalidate) -> String {
             format!("+ create {}{runs}", module.kind)
         }
         // "restate", not "alter": the whole definition is sent, which is what
-        // `CREATE OR ALTER` does and what the reviewer is approving.
-        Change::Module(ModuleChange::AlterModule { module, .. }) => {
-            format!("~ restate {}", module.kind)
-        }
+        // `CREATE OR ALTER` does and what the reviewer is approving. Where the
+        // object is taken down on the way, the reviewer is told that (#3438).
+        Change::Module(ModuleChange::AlterModule { module, edit, .. }) => match edit {
+            pbps_model::ModuleEdit::Replace => format!("~ restate {}", module.kind),
+            pbps_model::ModuleEdit::Rebuild => format!("~ drop and create {}", module.kind),
+        },
         Change::Module(ModuleChange::DropModule { kind, .. }) => format!("- drop {kind}"),
         // Reference data (ADR-0004). The key identifies the row to a reviewer
         // who has no connection, so it leads every line.
@@ -3331,6 +3333,7 @@ mod tests {
                 id: id.clone(),
                 module: module(ModuleKind::Trigger),
                 edit: pbps_model::ModuleEdit::Replace,
+                restate: Default::default(),
             })),
             "~ restate trigger"
         );

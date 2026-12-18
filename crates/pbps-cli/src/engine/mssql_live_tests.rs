@@ -70,6 +70,7 @@ async fn module_only_callers_use_catalog_collation_and_reversed_order_is_refused
                     id: callee.clone(),
                     module: Box::new(function(new)),
                     edit: pbps_model::ModuleEdit::Replace,
+                    restate: Default::default(),
                 })),
             ],
         };

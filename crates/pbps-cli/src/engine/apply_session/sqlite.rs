@@ -508,6 +508,7 @@ mod tests {
                         options: Default::default(),
                     }),
                     edit: pbps_model::ModuleEdit::Replace,
+                    restate: Default::default(),
                 })),
                 PlannedChange::new(Change::Module(ModuleChange::CreateModule {
                     id: u_id.clone(),
@@ -789,6 +790,7 @@ mod tests {
                         options: Default::default(),
                     }),
                     edit: pbps_model::ModuleEdit::Replace,
+                    restate: Default::default(),
                 },
             ))],
         };

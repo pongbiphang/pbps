@@ -1156,6 +1156,7 @@ fn a_revoke_reads_the_module_that_stands_so_it_may_precede_an_in_place_alteratio
                 id,
                 module: Box::new(changed),
                 edit: pbps_model::ModuleEdit::Replace,
+                restate: Default::default(),
             })),
         ],
         before,
@@ -1688,6 +1689,7 @@ fn a_function_change_ahead_of_a_computed_column_is_connected_and_a_column_change
             id: id.clone(),
             module: Box::new(module),
             edit: pbps_model::ModuleEdit::Replace,
+            restate: Default::default(),
         }),
         Some(id),
     );
@@ -5256,6 +5258,7 @@ fn a_routine_s_public_execution_follows_its_edit_in_place() {
                 id,
                 module: Box::new(module("SELECT a + 1")),
                 edit: pbps_model::ModuleEdit::Replace,
+                restate: Default::default(),
             })),
             p(Change::Permission(GrantChange::PublicExecution {
                 routine,
@@ -5350,6 +5353,7 @@ fn a_before_rewrite_requirement_orders_every_other_rewrite_without_requiring_pre
                     options: Default::default(),
                 }),
                 edit: pbps_model::ModuleEdit::Replace,
+                restate: Default::default(),
             }))
         })
         .collect();

@@ -340,6 +340,7 @@ fn apply_refuses_a_staged_view_replacement_before_it_connects() {
             options: Default::default(),
         }),
         edit: pbps_model::ModuleEdit::Replace,
+        restate: Default::default(),
     });
     let refusal = |mode: pbps_model::PlanMode| {
         let mut plan = pbps_model::SavedPlan::new(

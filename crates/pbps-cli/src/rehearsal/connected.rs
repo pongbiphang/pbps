@@ -257,6 +257,155 @@ pub async fn run<D: crate::emission::Engine + pbps_cli::resolver::server::Planni
     )
 }
 
+/// What a scratch is reproduced from, for a question asked of the target's
+/// recorded state before the plan is ordered.
+pub struct Recorded<'a> {
+    pub base: pbps_diff::Side<'a>,
+    pub desired: pbps_diff::Side<'a>,
+    pub hints: &'a Hints,
+    pub dependencies: &'a pbps_model::dependency::Dependencies,
+}
+
+/// What a statement of the recorded state that failed on the scratch says.
+///
+/// Only a statement the engine judged is the recorded state's refusal: the
+/// proof then keeps the rebuild, as for any edit it cannot prove. A scratch
+/// that timed out or lost its connection judged nothing, and is an error the
+/// operator retries, not a rebuild the plan quietly proposes instead.
+fn recorded_state_failed(
+    driver: pbps_db::Driver,
+    i: usize,
+    sql: &str,
+    e: &pbps_db::DbError,
+) -> anyhow::Error {
+    if crate::engine::judged_the_statement(driver, e) {
+        Rejected::of(format!(
+            "the scratch rejected statement {} of the recorded state:\n{sql}\n\n{e}",
+            i + 1
+        ))
+    } else {
+        anyhow::anyhow!(
+            "the scratch failed while it built the recorded state, at statement {}: {e}\n\
+             Nothing was judged; run the plan again.",
+            i + 1
+        )
+    }
+}
+
+/// Runs `ask` on the entry's scratch while it holds the target's recorded
+/// state, built as a rehearsal builds its base (#3438), inside a transaction
+/// that is rolled back afterwards.
+///
+/// `Ok(Err(why))` is a scratch that could not be made to hold that state, so
+/// that nothing was asked. The rehearsal of the plan meets the same thing and
+/// judges it; here it only means nothing was proved.
+pub async fn on_recorded_state<D, T>(
+    entry: &mut Entry<'_>,
+    conn: &mut Conn,
+    target: &crate::db::Target,
+    dialect: &D,
+    recorded: &Recorded<'_>,
+    ask: impl AsyncFnOnce(&mut Conn) -> anyhow::Result<T>,
+) -> anyhow::Result<Result<T, String>>
+where
+    D: crate::emission::Engine + pbps_cli::resolver::server::PlanningDialect,
+{
+    let identity =
+        match crate::resolution::planning_identity(dialect, conn, entry.selection()).await {
+            Ok(Some(identity)) => identity,
+            Ok(None) => anyhow::bail!("the planning read recorded no cluster identity to bind"),
+            Err(Refused::Finding(finding)) => return Ok(Err(finding.message)),
+            Err(Refused::Unanswerable(error)) => return Err(error),
+        };
+    let engine: &dyn pbps_dialect::Dialect = dialect.as_ref();
+    let mut named = recorded.base.schema.named_roles();
+    named.extend(recorded.desired.schema.named_roles());
+    refuse_absent_roles(conn, &named).await?;
+    let (prerequisites, prerequisite_ids) = pbps_diff::bootstrap_base(recorded.desired);
+    let bootstrap = pbps_diff::bootstrap(
+        pbps_diff::Side {
+            schema: &prerequisites,
+            ids: &prerequisite_ids,
+        },
+        recorded.desired,
+        engine,
+        recorded.hints,
+    )
+    .map_err(|errors| {
+        anyhow::Error::new(crate::Unexpressible(errors))
+            .context("the declarations' bootstrap cannot be formed")
+    })?;
+    let binding = pbps_cli::resolver::server::BindingRequest {
+        dependencies: recorded.dependencies,
+        bootstrap: &bootstrap,
+        desired: recorded.desired.schema,
+        base: recorded.base.schema,
+    };
+    let open = match entry.open::<D>(&identity).await {
+        Ok(open) => open,
+        Err(Refused::Finding(finding)) => return Ok(Err(finding.message)),
+        Err(Refused::Unanswerable(error)) => return Err(error),
+    };
+    let zone = conn
+        .session_zone()
+        .cloned()
+        .unwrap_or_else(pbps_model::SessionZone::utc);
+    let mut base_hints = recorded.hints.clone();
+    base_hints.annotations = recorded.hints.annotations.baseline();
+    let ran = with_session::<D, _, _>(
+        &open.connection,
+        target.connection(),
+        &identity,
+        &binding,
+        recorded.base,
+        recorded.desired,
+        recorded.hints,
+        &open.standard,
+        open.externals.as_deref(),
+        &open.provenance,
+        &named,
+        async |session, _reader, _roles| {
+            // Nobody may do anything on the scratch that the question turns
+            // on, so the base is built without authorization.
+            let (built, built_from) = lower_from_empty(
+                dialect,
+                recorded.base.schema,
+                recorded.base.ids,
+                &base_hints,
+            )?;
+            let statements = local_statements(&built, &built_from);
+            let unchanged = pbps_model::ChangeSet::default();
+            let driver = session.driver();
+            if let Err(error) = super::run_statements(
+                session,
+                &statements,
+                Some((engine, &zone, true, &unchanged)),
+                |i, sql, e| recorded_state_failed(driver, i, sql, e),
+            )
+            .await
+            {
+                return match error.downcast_ref::<Rejected>() {
+                    Some(rejected) => Ok(Err(rejected.to_string())),
+                    None => Err(error),
+                };
+            }
+            if let Some(pins) = engine.session_pins(&zone) {
+                session.execute(&pins).await?;
+            }
+            let framing = engine.transaction_framing(&zone);
+            session.begin(&framing).await?;
+            let asked = ask(session).await;
+            session.rollback(&framing).await?;
+            Ok(Ok(asked?))
+        },
+    )
+    .await;
+    match ran {
+        Ok((_layout, answer)) => answer,
+        Err(failure) => Err(scratch_failed(failure)),
+    }
+}
+
 /// The statements a rehearsal runs, and what they say about authorization.
 struct Lowered {
     base: Vec<pbps_dialect::Statement>,
@@ -488,6 +637,33 @@ mod tests {
                 std::path::Path::new("pbps.yml"),
             )
             .unwrap(),
+        }
+    }
+
+    /// The replace proof falls back to a rebuild only on the engine's own
+    /// refusal; a scratch that failed under the statement answers nothing.
+    #[test]
+    fn only_a_judged_statement_of_the_recorded_state_is_a_refusal() {
+        let failed = |code: Option<&str>| pbps_db::DbError::Driver {
+            diagnostic: None,
+            message: "boom".to_owned(),
+            code: code.map(str::to_owned),
+        };
+        let judged = recorded_state_failed(Driver::Postgres, 0, "SELECT", &failed(Some("42601")));
+        assert!(judged.downcast_ref::<Rejected>().is_some(), "{judged:#}");
+        // Negative: a statement timeout, a lock timeout, a lost connection and
+        // a failure that never reached the server are errors, not a rejected
+        // recorded state.
+        for code in [Some("57014"), Some("55P03"), Some("08006"), None] {
+            let error = recorded_state_failed(Driver::Postgres, 0, "SELECT", &failed(code));
+            assert!(
+                error.downcast_ref::<Rejected>().is_none(),
+                "{code:?}: {error:#}"
+            );
+            assert!(
+                error.to_string().contains("run the plan again"),
+                "{error:#}"
+            );
         }
     }
 

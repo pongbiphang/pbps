@@ -531,6 +531,39 @@ pub(crate) fn scratch_compiles_base_namespace(driver: Driver) -> bool {
     profile::profile(driver).scratch_compiles_base_namespace
 }
 
+/// Sends one statement of a plan.
+///
+/// A statement that replaces a module goes by native command, so that a tail
+/// hidden in its declaration is refused as the probe refused it (DEC-3438.2):
+/// what was proven is the one command. Every other statement is the approved
+/// batch, sent whole. Routed by the connection, because only PostgreSQL's
+/// executor knows the command boundaries the emitter recorded.
+pub(crate) async fn send_statement(
+    conn: &mut Conn,
+    stmt: &pbps_dialect::Statement,
+) -> Result<(), DbError> {
+    match conn.driver() {
+        Driver::Postgres if stmt.replaces.is_some() => pbps_pg::statement::execute(conn, stmt)
+            .await
+            .map_err(|failure| failure.error),
+        Driver::Postgres | Driver::Mssql | Driver::Sqlite => conn.execute(&stmt.sql).await,
+    }
+}
+
+/// Whether the engine judged the statement it refused, rather than the session
+/// failing under it: a timeout or a lost connection answers nothing about the
+/// SQL, and read as a judgement it would quietly change what a plan proposes
+/// (AGENTS.md: unreadable is not absent).
+///
+/// Only PostgreSQL's replace proof asks today. The other engines answer `false`,
+/// so an error there surfaces rather than standing in for a verdict.
+pub(crate) fn judged_the_statement(driver: Driver, error: &DbError) -> bool {
+    match driver {
+        Driver::Postgres => pbps_pg::resolver::reconstruct::judged_the_statement(error),
+        Driver::Mssql | Driver::Sqlite => false,
+    }
+}
+
 /// How a target's refused or failed read of its engine lineage identity is
 /// reported.
 ///
@@ -1445,6 +1478,7 @@ mod staging_gate_tests {
                 options: Default::default(),
             }),
             edit: pbps_model::ModuleEdit::Replace,
+            restate: Default::default(),
         })
     }
 

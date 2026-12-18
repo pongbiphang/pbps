@@ -1584,6 +1584,7 @@ mod departure {
             id: "app.v".parse().unwrap(),
             module: module(view),
             edit: pbps_model::ModuleEdit::Replace,
+            restate: Default::default(),
         });
         let on_view = [observed(routine("app.v"))];
         let found = edges(vec![edit, drop_routine()], &on_view);

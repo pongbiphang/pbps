@@ -3629,3 +3629,6 @@ pub async fn policies_affected_by_table_rename(
 
 /// Lossless root dependency evidence; the legacy module adapter stays unchanged.
 pub mod dependencies;
+
+/// Whether a routine may be replaced where it stands (#3438).
+pub mod replace;

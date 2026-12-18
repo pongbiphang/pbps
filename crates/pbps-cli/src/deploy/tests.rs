@@ -8678,6 +8678,7 @@ fn a_dropped_trigger_is_excused_from_the_rename_impact_under_its_catalog_name() 
                         options: Default::default(),
                     }),
                     edit: pbps_model::ModuleEdit::Replace,
+                    restate: Default::default(),
                 },
             )),
         ],
@@ -9011,6 +9012,7 @@ fn a_module_this_plan_writes_is_held_to_what_it_wrote() {
                 id: "dbo.v".parse().unwrap(),
                 module: Box::new(view(definition)),
                 edit: pbps_model::ModuleEdit::Replace,
+                restate: Default::default(),
             },
         ))],
     };

@@ -2112,6 +2112,7 @@ mod tests {
                 id: id.clone(),
                 module: Box::new(module.clone()),
                 edit: pbps_model::ModuleEdit::Replace,
+                restate: Default::default(),
             }),
         ] {
             let sql: Vec<String> = super::emit(&change, Strategy::default())
@@ -2138,6 +2139,7 @@ mod tests {
                 id,
                 module: Box::new(plain),
                 edit: pbps_model::ModuleEdit::Replace,
+                restate: Default::default(),
             }),
             Strategy::default(),
         )

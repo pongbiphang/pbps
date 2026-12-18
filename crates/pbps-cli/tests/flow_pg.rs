@@ -37004,3 +37004,6 @@ mod typed_depends_on2469 {
         a_project_with_typed_depends_on_applies_in_the_declared_order => |pg| depends_on2469::a_project_with_typed_depends_on_applies_in_the_declared_order(&pg.url(), true),
     }
 }
+
+#[path = "support/module_replace3438.rs"]
+mod module_replace3438;

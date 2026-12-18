@@ -1815,6 +1815,7 @@ mod tests {
                             options: Default::default(),
                         }),
                         edit,
+                        restate: Default::default(),
                     },
                 ))],
             })

@@ -45,6 +45,7 @@ async fn binding_release_and_an_independent_computed_rebuild_both_apply() {
                 id: z.clone(),
                 module: Box::new(after.modules[&z].clone()),
                 edit: pbps_model::ModuleEdit::Replace,
+                restate: Default::default(),
             }),
             Default::default(),
         )

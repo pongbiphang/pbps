@@ -506,6 +506,7 @@ pub(super) async fn bootstrap_async(
                 domain_array_holders: Default::default(),
                 enum_dependents: Default::default(),
                 rebinding_proven: Default::default(),
+                replaceable: Default::default(),
                 // No table stands in an empty database to be written again.
                 rebuilds: Default::default(),
                 // Nothing is created here: the packages are the prerequisites.

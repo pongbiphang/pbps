@@ -1004,6 +1004,7 @@ fn an_unmanaged_holder_is_refused_for_how_the_plan_changes_its_module() {
                     options: Default::default(),
                 }),
                 edit: pbps_model::ModuleEdit::Replace,
+                restate: Default::default(),
             }
         };
         let mut plan = crate::order::propose(ChangeSet {
@@ -1074,6 +1075,7 @@ fn dropped_modules_keep_the_plan_order_and_name_each_module_once() {
                 options: Default::default(),
             }),
             edit: pbps_model::ModuleEdit::Replace,
+            restate: Default::default(),
         }))
     };
     let drop = |name: &str| {
@@ -1157,6 +1159,7 @@ fn a_woven_holder_step_states_how_the_plan_changes_its_module() {
                         options: Default::default(),
                     }),
                     edit: pbps_model::ModuleEdit::Replace,
+                    restate: Default::default(),
                 },
             ))],
         });

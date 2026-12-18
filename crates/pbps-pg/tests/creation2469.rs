@@ -440,6 +440,7 @@ fn empty_demand_keeps_each_module_transition_in_complete_shape_analysis() {
                 id: "app.f".parse().unwrap(),
                 module: Box::new(final_module),
                 edit: pbps_model::ModuleEdit::Rebuild,
+                restate: Default::default(),
             },
         )));
     let create = changes

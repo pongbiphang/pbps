@@ -990,6 +990,25 @@ pub struct Module {
     pub definition: String,
 }
 
+/// What a module replaced in place loses, read from the target at plan time and
+/// written again by the statement that replaces it (#3438).
+#[derive(
+    Debug, Clone, Default, PartialEq, Eq, serde::Serialize, serde::Deserialize, JsonSchema,
+)]
+#[serde(deny_unknown_fields)]
+pub struct ModuleRestate {
+    /// The extensions the object was tied to with `DEPENDS ON EXTENSION`, which
+    /// PostgreSQL's `CREATE OR REPLACE` drops.
+    #[serde(default, skip_serializing_if = "std::collections::BTreeSet::is_empty")]
+    pub depends_on_extensions: std::collections::BTreeSet<crate::ObjectLocalName>,
+}
+
+impl ModuleRestate {
+    pub fn is_empty(&self) -> bool {
+        self.depends_on_extensions.is_empty()
+    }
+}
+
 /// The parts of a SQL Server view that its header and the catalog keep and
 /// that `definition`, which stays the query, does not.
 ///
@@ -1117,6 +1136,12 @@ pub struct Hints {
     /// (DEC-2987.5). The differ leaves these out of the rebuilds a dialect
     /// asks for by text. Absent offline, where the text is all there is.
     pub rebinding_proven: std::collections::BTreeSet<crate::ModuleId>,
+
+    /// The edited modules a connected plan proved it may replace where they
+    /// stand, each with what the replace has to write again (#3438). Absent
+    /// offline and without a scratch to prove it on: the edit is the
+    /// dialect's then.
+    pub replaceable: BTreeMap<crate::ModuleId, ModuleRestate>,
 
     /// The packages each declared-but-absent extension's control file requires,
     /// read from the target's package catalog at plan time. A fact about the

@@ -162,7 +162,12 @@ fn dependent_meetings_keep_the_complete_canonical_changes_order_and_spellings() 
                                     .replace(", rehearsal: None", "")
                                     // And how a module edit reaches the engine, which is
                                     // `Rebuild` for every one here (#3438).
-                                    .replace(", edit: Rebuild", ""))
+                                    .replace(", edit: Rebuild", "")
+                                    // With nothing for a replace to restate.
+                                    .replace(
+                                        ", restate: ModuleRestate { depends_on_extensions: {} }",
+                                        "",
+                                    ))
                                 .collect();
                             let spellings: Vec<String> = ordered
                                 .operations()

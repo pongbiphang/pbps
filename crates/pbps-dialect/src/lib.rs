@@ -359,6 +359,10 @@ pub struct Statement {
     /// The declared type this statement leaves, vetted before its transaction commits.
     pub declared_type: Option<DeclaredTypeStatement>,
 
+    /// The routine this statement replaces where it stands, whose conditions
+    /// for that are asked again around it, in its transaction (#3438).
+    pub replaces: Option<Box<pbps_model::ModuleId>>,
+
     /// The package this statement installs, vetted before its transaction commits.
     pub extension: Option<ExtensionStatement>,
 
@@ -706,6 +710,7 @@ impl Statement {
             drop_guard: None,
             execution: None,
             declared_type: None,
+            replaces: None,
             extension: None,
             search: None,
             introduces: None,
@@ -3834,6 +3839,17 @@ pub trait Dialect {
     /// saved-plan admission, which checks the answer a file holds.
     fn module_edit(&self) -> pbps_model::ModuleEdit {
         pbps_model::ModuleEdit::Replace
+    }
+
+    /// Whether an engine whose module edit is a rebuild may still replace a
+    /// module of this kind where it stands, once a connected plan has proved
+    /// that one edit safe (#3438). Saved-plan admission asks, so that a `Replace`
+    /// the engine cannot perform is refused from the file.
+    ///
+    /// The default answers `false`: the edit is [`Dialect::module_edit`] always.
+    fn replaces_proven_modules(&self, kind: pbps_model::ModuleKind) -> bool {
+        let _ = kind;
+        false
     }
 
     /// Whether an `AlterModule` of this kind changes the object in place, with

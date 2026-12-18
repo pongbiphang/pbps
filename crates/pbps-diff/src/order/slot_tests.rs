@@ -126,6 +126,7 @@ fn a_trigger_handover_is_pending_only_before_the_shared_schedule() {
                 id: trigger.clone(),
                 module: Box::new(module("ORDINARY")),
                 edit: pbps_model::ModuleEdit::Rebuild,
+                restate: Default::default(),
             }),
         ],
     );

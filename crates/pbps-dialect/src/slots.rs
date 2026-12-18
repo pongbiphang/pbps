@@ -838,6 +838,7 @@ mod tests {
                 id: scene.id.clone(),
                 module: Box::new(scene.module.clone()),
                 edit: pbps_model::ModuleEdit::Replace,
+                restate: Default::default(),
             },
         ))]);
         let op = &ops.as_slice()[0];

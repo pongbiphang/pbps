@@ -914,6 +914,7 @@ mod module_edit_tests {
                         options: Default::default(),
                     }),
                     edit: pbps_model::ModuleEdit::Replace,
+                    restate: Default::default(),
                 },
             ))],
         });
@@ -953,6 +954,7 @@ mod module_edit_tests {
                 options: Default::default(),
             }),
             edit: pbps_model::ModuleEdit::Replace,
+            restate: Default::default(),
         }));
         let skipped = offline(vec![edit]);
         assert_eq!(
@@ -972,6 +974,7 @@ mod module_edit_tests {
                 options: Default::default(),
             }),
             edit: pbps_model::ModuleEdit::Replace,
+            restate: Default::default(),
         }));
         assert!(offline(vec![procedure]).is_empty());
     }

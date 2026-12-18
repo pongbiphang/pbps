@@ -349,6 +349,7 @@ fn a_rebuilt_routines_binding_is_final_on_the_restored_parent_default() {
             id: id.clone(),
             module: Box::new(rebuilt),
             edit: pbps_model::ModuleEdit::Rebuild,
+            restate: Default::default(),
         })),
         PlannedChange::new(Change::Column(ColumnChange::AlterColumnDefault {
             uid: "c_bbbbbb".parse().unwrap(),

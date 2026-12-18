@@ -37,6 +37,7 @@ fn alter(name: &str, module: &Module) -> Change {
         id: id(name),
         module: Box::new(module.clone()),
         edit: pbps_model::ModuleEdit::Replace,
+        restate: Default::default(),
     })
 }
 fn plan(changes: Vec<Change>) -> ChangeSet {

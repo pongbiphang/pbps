@@ -1790,6 +1790,7 @@ mod tests {
                 id: id("app.f(integer)"),
                 module: Box::new(f.clone()),
                 edit: pbps_model::ModuleEdit::Rebuild,
+                restate: Default::default(),
             })),
         );
         settle_public_execution(&mut cs, decisions);
@@ -1830,6 +1831,7 @@ mod tests {
             id: id(name),
             module: Box::new(s.modules[&id(name)].clone()),
             edit: pbps_model::ModuleEdit::Rebuild,
+            restate: Default::default(),
         })
     }
 
@@ -2516,6 +2518,7 @@ mod tests {
                 "AFTER INSERT ON app.t FOR EACH ROW EXECUTE FUNCTION app.fire()",
             )),
             edit: pbps_model::ModuleEdit::Rebuild,
+            restate: Default::default(),
         });
         for function in [false, true] {
             let mut cs = plan(vec![
@@ -2637,6 +2640,7 @@ mod tests {
                     "AFTER INSERT ON app.t FOR EACH ROW EXECUTE FUNCTION app.fire()",
                 )),
                 edit: pbps_model::ModuleEdit::Rebuild,
+                restate: Default::default(),
             }),
         ]);
         let mut order = Schedule::new(cs.changes.len());
@@ -2718,6 +2722,7 @@ mod tests {
                         "AFTER INSERT ON app.t FOR EACH ROW EXECUTE FUNCTION app.f()",
                     )),
                     edit: pbps_model::ModuleEdit::Rebuild,
+                    restate: Default::default(),
                 }),
             ]);
             let original = cs.clone();
@@ -5518,12 +5523,14 @@ mod tests {
                     id: root.clone(),
                     module: Box::new(schema.modules[&root].clone()),
                     edit: pbps_model::ModuleEdit::Rebuild,
+                    restate: Default::default(),
                 })];
                 if split {
                     edits.push(Change::Module(ModuleChange::AlterModule {
                         id: child.clone(),
                         module: Box::new(schema.modules[&child].clone()),
                         edit: pbps_model::ModuleEdit::Rebuild,
+                        restate: Default::default(),
                     }));
                 }
                 let mut cs = plan(edits);
@@ -7050,6 +7057,7 @@ mod tests {
                     id: id.clone(),
                     module: module(false),
                     edit: pbps_model::ModuleEdit::Rebuild,
+                    restate: Default::default(),
                 })],
                 row,
                 &baseline
@@ -7228,6 +7236,7 @@ mod tests {
                         id,
                         module: Box::new(ordinary),
                         edit: pbps_model::ModuleEdit::Rebuild,
+                        restate: Default::default(),
                     }),
                     attach(&parent)
                 ],

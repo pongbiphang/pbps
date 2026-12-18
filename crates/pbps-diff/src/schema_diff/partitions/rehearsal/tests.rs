@@ -509,6 +509,7 @@ fn only_the_changes_that_can_move_a_definition_unsettle_an_answer() {
         id: routine.clone(),
         module: module(ModuleKind::Function),
         edit: pbps_model::ModuleEdit::Replace,
+        restate: Default::default(),
     })));
     assert!(unsettles(&Change::Module(ModuleChange::DropModule {
         id: routine.clone(),

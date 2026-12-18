@@ -372,6 +372,7 @@ fn module_changes_are_unproven_but_an_identical_restoration_is_compatible() {
                 id: m.clone(),
                 module: Box::new(after.modules[&m].clone()),
                 edit: pbps_model::ModuleEdit::Replace,
+                restate: Default::default(),
             })]
         )[0]
         .1

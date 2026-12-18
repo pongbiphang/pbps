@@ -267,6 +267,7 @@ async fn rebuilt_provider_waits_for_annotated_consumer_removal() {
                 id: "app.provider".parse().unwrap(),
                 module: Box::new(module("SELECT 2 AS x")),
                 edit: pbps_model::ModuleEdit::Rebuild,
+                restate: Default::default(),
             })),
             PlannedChange::new(Change::Module(ModuleChange::DropModule {
                 id: "app.consumer".parse().unwrap(),

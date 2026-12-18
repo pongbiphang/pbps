@@ -7585,6 +7585,7 @@ mod tests {
             id: "app.f(integer)".parse().unwrap(),
             module: routine_module(),
             edit: pbps_model::ModuleEdit::Rebuild,
+            restate: Default::default(),
         })
     }
 
@@ -8234,36 +8235,59 @@ mod tests {
         edit: pbps_model::ModuleEdit,
         decided: bool,
     ) -> Result<(), String> {
-        use pbps_model::{
-            Change, ChangeSet, GrantChange, IdsFile, ModuleChange, ModuleId, PlanBaseline,
-            PlanOrigin, PlannedChange, PublicAccess, RoutineOrigin, SavedPlan,
-        };
+        admit_restated_edit(dialect, kind, id, edit, &Default::default(), decided)
+    }
 
-        let id: ModuleId = id.parse().unwrap();
-        let mut changes = vec![PlannedChange::new(Change::Module(
-            ModuleChange::AlterModule {
-                id: id.clone(),
-                module: Box::new(pbps_model::Module {
-                    kind,
-                    description: None,
-                    definition: "SELECT 1".into(),
-                    options: Default::default(),
-                }),
-                edit,
-            },
-        ))];
+    fn admit_restated_edit(
+        dialect: &dyn Dialect,
+        kind: pbps_model::ModuleKind,
+        id: &str,
+        edit: pbps_model::ModuleEdit,
+        restate: &pbps_model::ModuleRestate,
+        decided: bool,
+    ) -> Result<(), String> {
+        use pbps_model::{Change, ModuleChange};
+
+        let mut changes = vec![Change::Module(ModuleChange::AlterModule {
+            id: id.parse().unwrap(),
+            module: Box::new(edited_module(kind)),
+            edit,
+            restate: restate.clone(),
+        })];
         if decided {
-            let ModuleId::Routine(routine) = id else {
-                panic!("only a routine is decided");
-            };
-            changes.push(PlannedChange::new(Change::Permission(
-                GrantChange::PublicExecution {
-                    routine,
-                    access: PublicAccess::Revoked,
-                    origin: RoutineOrigin::Rebuilt,
-                },
-            )));
+            changes.push(decided_closed(id));
         }
+        admit_changes(dialect, changes)
+    }
+
+    fn edited_module(kind: pbps_model::ModuleKind) -> pbps_model::Module {
+        pbps_model::Module {
+            kind,
+            description: None,
+            definition: "SELECT 1".into(),
+            options: Default::default(),
+        }
+    }
+
+    fn decided_closed(id: &str) -> pbps_model::Change {
+        use pbps_model::{Change, GrantChange, ModuleId, PublicAccess, RoutineOrigin};
+        let ModuleId::Routine(routine) = id.parse().unwrap() else {
+            panic!("only a routine is decided");
+        };
+        Change::Permission(GrantChange::PublicExecution {
+            routine,
+            access: PublicAccess::Revoked,
+            origin: RoutineOrigin::Rebuilt,
+        })
+    }
+
+    fn admit_changes(
+        dialect: &dyn Dialect,
+        changes: Vec<pbps_model::Change>,
+    ) -> Result<(), String> {
+        use pbps_model::{ChangeSet, IdsFile, PlanBaseline, PlanOrigin, PlannedChange, SavedPlan};
+
+        let changes = changes.into_iter().map(PlannedChange::new).collect();
         let plan = SavedPlan::new(
             PlanOrigin::Database,
             dialect.name(),
@@ -8297,23 +8321,126 @@ mod tests {
     }
 
     /// An emitter performs one module edit per engine whatever the change
-    /// says, so admission holds each `AlterModule` to it (#3438). Under a
-    /// matching checksum, a PostgreSQL routine labelled `replace` would
-    /// otherwise owe no `PUBLIC` decision and still be dropped and created.
+    /// says, so admission holds each `AlterModule` to it (#3438). The one
+    /// other edit is a PostgreSQL routine's replace, which its emitter writes
+    /// and `apply` asks the target about again; a view or a trigger labelled so
+    /// would owe no decision and still be dropped and created.
     #[test]
-    fn saved_admission_refuses_a_replace_that_postgres_would_rebuild() {
-        use pbps_model::{ModuleEdit, ModuleKind::Function};
+    fn saved_admission_holds_postgres_to_the_edits_it_performs() {
+        use pbps_model::{ModuleEdit, ModuleKind};
+        let pg = pbps_pg::Postgres::new();
+        let f = "app.f(integer)";
+        for kind in [ModuleKind::Function, ModuleKind::Procedure] {
+            assert_eq!(
+                admit_module_edit(&pg, kind, f, ModuleEdit::Rebuild, true),
+                Ok(())
+            );
+            assert_eq!(
+                admit_module_edit(&pg, kind, f, ModuleEdit::Replace, false),
+                Ok(())
+            );
+        }
+        for (kind, id) in [
+            (ModuleKind::View, "app.v"),
+            (ModuleKind::Trigger, "app.t.x"),
+        ] {
+            assert_eq!(
+                admit_module_edit(&pg, kind, id, ModuleEdit::Replace, false),
+                module_edit_refusal(id, "replace", "postgres", "rebuild")
+            );
+        }
+    }
+
+    /// The catalog checks of a rebuild leave out every module the plan replaces,
+    /// by identity. A rebuild or a drop of the same routine beside the replace
+    /// would lose its grants and owner with nothing asked (#3558 review).
+    #[test]
+    fn saved_admission_refuses_a_second_change_of_a_replaced_module() {
+        use pbps_model::{Change, ModuleChange, ModuleEdit, ModuleKind::Function};
+        let pg = pbps_pg::Postgres::new();
+        let f = "app.f(integer)";
+        let altered = |id: &str, edit| {
+            Change::Module(ModuleChange::AlterModule {
+                id: id.parse().unwrap(),
+                module: Box::new(edited_module(Function)),
+                edit,
+                restate: Default::default(),
+            })
+        };
+        let replaced = || altered(f, ModuleEdit::Replace);
+        let dropped = || {
+            Change::Module(ModuleChange::DropModule {
+                id: f.parse().unwrap(),
+                kind: Function,
+            })
+        };
+        let created = || {
+            Change::Module(ModuleChange::CreateModule {
+                id: f.parse().unwrap(),
+                module: Box::new(edited_module(Function)),
+            })
+        };
+        for beside in [
+            vec![altered(f, ModuleEdit::Rebuild), decided_closed(f)],
+            vec![dropped(), created(), decided_closed(f)],
+            vec![dropped()],
+            vec![replaced()],
+        ] {
+            let mut first = vec![replaced()];
+            first.extend(beside.clone());
+            let mut last = beside;
+            last.push(replaced());
+            for changes in [first, last] {
+                let why = admit_changes(&pg, changes).unwrap_err();
+                assert!(
+                    why.contains("`alter_module` on `app.f(integer)` replaces it in place"),
+                    "{why}"
+                );
+            }
+        }
+        // Negative: a rebuild of a sibling overload is another module.
+        let sibling = "app.f(text)";
+        assert_eq!(
+            admit_changes(
+                &pg,
+                vec![
+                    replaced(),
+                    altered(sibling, ModuleEdit::Rebuild),
+                    decided_closed(sibling),
+                ],
+            ),
+            Ok(())
+        );
+    }
+
+    /// Only the proven replace writes a statement that restates anything, so a
+    /// list recorded on any other edit would be approved and never performed.
+    #[test]
+    fn saved_admission_refuses_a_restatement_no_statement_would_write() {
+        use pbps_model::{ModuleEdit, ModuleKind::Function, ModuleKind::View};
+        let restate = pbps_model::ModuleRestate {
+            depends_on_extensions: [pbps_model::ObjectLocalName::from("plpgsql")].into(),
+        };
         let pg = pbps_pg::Postgres::new();
         let f = "app.f(integer)";
         assert_eq!(
-            admit_module_edit(&pg, Function, f, ModuleEdit::Rebuild, true),
+            admit_restated_edit(&pg, Function, f, ModuleEdit::Replace, &restate, false),
             Ok(())
         );
-        // No decision: what the label would excuse the routine from.
-        assert_eq!(
-            admit_module_edit(&pg, Function, f, ModuleEdit::Replace, false),
-            module_edit_refusal(f, "replace", "postgres", "rebuild")
-        );
+        for refused in [
+            admit_restated_edit(&pg, Function, f, ModuleEdit::Rebuild, &restate, true),
+            admit_restated_edit(
+                &pbps_mssql::Mssql,
+                View,
+                "dbo.v",
+                ModuleEdit::Replace,
+                &restate,
+                false,
+            ),
+        ] {
+            let why = refused.unwrap_err();
+            assert!(why.contains("something to restate"), "{why}");
+        }
     }
 
     #[test]

@@ -61,6 +61,7 @@ pub fn combined(callee: &str) -> (Schema, Schema, IdsFile, ChangeSet) {
                 id: id(name),
                 module: Box::new(after.modules[&id(name)].clone()),
                 edit: pbps_model::ModuleEdit::Replace,
+                restate: Default::default(),
             }))
         })
         .collect();

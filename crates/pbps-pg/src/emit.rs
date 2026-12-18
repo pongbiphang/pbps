@@ -56,6 +56,8 @@ use pbps_model::ExtensionChange;
 use pbps_model::GrantChange;
 use pbps_model::IndexChange;
 use pbps_model::ModuleChange;
+use pbps_model::ModuleEdit;
+use pbps_model::ModuleRestate;
 use pbps_model::PartitionChange;
 use pbps_model::PolicyChange;
 use pbps_model::RoleChange;
@@ -2943,6 +2945,40 @@ fn create_module(pg: &Postgres, id: &ModuleId, module: &Module) -> Result<Statem
     // The same rule as every other verbatim expression here (DECISIONS 281),
     // and the whole body is verbatim.
     scoped(pg, id.schema(), &format!("{sql}\n;"))
+}
+
+/// `CREATE OR REPLACE` for a routine a scratch proved safe to replace (#3438),
+/// with what the engine drops on the way written again in the same batch, so
+/// that no moment commits without it. Never for a view or a trigger.
+pub(crate) fn replace_routine(
+    pg: &Postgres,
+    id: &ModuleId,
+    module: &Module,
+    restate: &ModuleRestate,
+) -> Result<Statement, DialectError> {
+    if !matches!(module.kind, ModuleKind::Function | ModuleKind::Procedure) {
+        return Err(invalid(format!(
+            "`{id}` is recorded as replaced in place, and only a function or procedure is",
+            id = id.shown()
+        )));
+    }
+    let body = ascii_trim(&module.definition);
+    if body.is_empty() {
+        return Err(empty_definition(id));
+    }
+    let kind = keyword(module.kind);
+    let name = qualified(&id.object_name())?;
+    let mut commands = vec![format!("CREATE OR REPLACE {kind} {name}\n{body}\n;")];
+    for extension in &restate.depends_on_extensions {
+        commands.push(format!(
+            "ALTER {kind} {name}({}) DEPENDS ON EXTENSION {};",
+            signature(id)?,
+            quote(extension.raw())?
+        ));
+    }
+    let mut statement = scoped_items(pg, id.schema(), commands)?;
+    statement.replaces = Some(Box::new(id.clone()));
+    Ok(statement)
 }
 
 /// The `DROP` for a module, under its schema's write path.
@@ -9178,11 +9214,63 @@ mod tests {
         }
     }
 
-    /// `CREATE OR REPLACE` is never written, so a change is two statements and
-    /// the plan a human approves says `DROP` where a `DROP` will run
-    /// (ADR-0009 §3).
+    /// A proven replace is one statement per object it touches: no `DROP`, the
+    /// extension tie the engine would take away written back, and the routine
+    /// named on the statement so that `apply` asks the target about it again
+    /// (ADR-0009 §3, #3438). A view or a trigger is never written so.
     #[test]
-    fn a_module_change_is_a_drop_and_a_create_and_never_a_replace() {
+    fn a_proven_replace_drops_nothing_and_restates_the_extension_tie() {
+        let pg = Postgres::new();
+        let replace = |name: &str, kind, definition: &str| {
+            Change::Module(ModuleChange::AlterModule {
+                id: id(name),
+                module: Box::new(module(kind, definition)),
+                edit: pbps_model::ModuleEdit::Replace,
+                restate: pbps_model::ModuleRestate {
+                    depends_on_extensions: [pbps_model::ObjectLocalName::from("plpgsql")].into(),
+                },
+            })
+        };
+        let change = replace(
+            "app.f(integer, text)",
+            ModuleKind::Function,
+            "(a integer, b text) RETURNS int",
+        );
+        let statements = pg.fixture_emit(&change, Strategy::default()).unwrap();
+        for statement in &statements {
+            assert_eq!(
+                statement.replaces.as_deref(),
+                Some(&id("app.f(integer, text)"))
+            );
+        }
+        let sql = sql_of(&pg, &change).join("\n");
+        assert!(
+            sql.contains("CREATE OR REPLACE FUNCTION \"app\".\"f\""),
+            "{sql}"
+        );
+        assert!(
+            sql.contains(
+                "ALTER FUNCTION \"app\".\"f\"(integer, text) DEPENDS ON EXTENSION \"plpgsql\";"
+            ),
+            "{sql}"
+        );
+        assert!(!sql.to_uppercase().contains("DROP "), "{sql}");
+        for (name, kind) in [
+            ("app.v", ModuleKind::View),
+            ("app.t.audit", ModuleKind::Trigger),
+        ] {
+            let why = pg
+                .fixture_emit(&replace(name, kind, "SELECT 1"), Strategy::default())
+                .unwrap_err();
+            assert!(why.to_string().contains("replaced in place"), "{why}");
+        }
+    }
+
+    /// Without a proof on the change, `CREATE OR REPLACE` is never written, so
+    /// a change is two statements and the plan a human approves says `DROP`
+    /// where a `DROP` will run (ADR-0009 §3).
+    #[test]
+    fn a_rebuilding_module_change_is_a_drop_and_a_create_and_never_a_replace() {
         let pg = Postgres::new();
         let sql = sql_of(
             &pg,
@@ -9193,6 +9281,7 @@ mod tests {
                     "(a integer, b text) RETURNS int",
                 )),
                 edit: pbps_model::ModuleEdit::Rebuild,
+                restate: Default::default(),
             }),
         );
         assert_eq!(sql.len(), 2, "{sql:?}");
@@ -9277,6 +9366,7 @@ mod tests {
                 id: id("app.v"),
                 module: Box::new(module(ModuleKind::View, "SELECT 1")),
                 edit: pbps_model::ModuleEdit::Rebuild,
+                restate: Default::default(),
             }),
         ];
         for change in changes {

@@ -1418,6 +1418,7 @@ mod tests {
                     id,
                     module,
                     edit: crate::ModuleEdit::Replace,
+                    restate: Default::default(),
                 },
             ))],
         };

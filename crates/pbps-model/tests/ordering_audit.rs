@@ -1188,6 +1188,7 @@ mod effects_of_each_kind {
                     id: routine.clone(),
                     module: Box::new(module),
                     edit: pbps_model::ModuleEdit::Replace,
+                    restate: Default::default(),
                 }),
             ),
             (

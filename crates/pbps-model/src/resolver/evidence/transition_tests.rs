@@ -232,6 +232,7 @@ fn changed_definitions_need_transitions_even_when_bindings_are_identical() {
                 id,
                 module,
                 edit: crate::ModuleEdit::Replace,
+                restate: Default::default(),
             },
         ))],
     };
@@ -1705,6 +1706,7 @@ fn module_mutations_require_complete_owned_inventories() {
             id,
             module,
             edit: crate::ModuleEdit::Replace,
+            restate: Default::default(),
         }),
         owner.clone(),
         owner,

@@ -188,6 +188,7 @@ async fn in_place_provider_keeps_availability_and_releases_old_dependencies() {
                 id: "app.provider".parse().unwrap(),
                 module: Box::new(module("SELECT 2 AS x")),
                 edit: pbps_model::ModuleEdit::Replace,
+                restate: Default::default(),
             })),
             PlannedChange::new(Change::Module(ModuleChange::DropModule {
                 id: "app.consumer".parse().unwrap(),
@@ -268,6 +269,7 @@ async fn in_place_provider_keeps_availability_and_releases_old_dependencies() {
                 id: "app.consumer".parse().unwrap(),
                 module: Box::new(module("SELECT 3 AS x")),
                 edit: pbps_model::ModuleEdit::Replace,
+                restate: Default::default(),
             })),
         ],
     })
