@@ -3185,6 +3185,97 @@ impl Dialect for Postgres {
         notes.extend(cycle_expression_notes(schema));
         notes
     }
+
+    // Answers that say "none" or give a constant, each written out so that it
+    // is this dialect's own answer and not one it inherits (#3444, DEC-3444.2).
+    fn recollate_dependents(&self) -> pbps_dialect::RetypeDependents {
+        pbps_dialect::RetypeDependents::default()
+    }
+    fn nullability_dependents(&self, _to_nullable: bool) -> pbps_dialect::RetypeDependents {
+        pbps_dialect::RetypeDependents::default()
+    }
+    fn collation_change_risk(&self, _to: &ColumnType) -> Option<pbps_model::RiskClass> {
+        None
+    }
+    fn generation_column_names(
+        &self,
+        _text: &str,
+        _table: &pbps_model::TableName,
+    ) -> Option<std::collections::BTreeSet<String>> {
+        None
+    }
+    fn trigger_table_is_in_text(&self) -> bool {
+        true
+    }
+    fn trigger_names_are_database_wide(&self) -> bool {
+        false
+    }
+    fn keys_claim_index_name(&self) -> bool {
+        true
+    }
+    fn generated_constraint_names(
+        &self,
+        _name: &TableName,
+        _table: &Table,
+    ) -> Vec<pbps_model::ObjectLocalName> {
+        Vec::new()
+    }
+    fn schema_bound_teardown(
+        &self,
+        _base: &Schema,
+        _declared: &Schema,
+        _changes: &[Change],
+    ) -> BTreeSet<ModuleId> {
+        BTreeSet::new()
+    }
+    fn stale_names(
+        &self,
+        _base: &Schema,
+        _declared: &Schema,
+        _changes: &[Change],
+    ) -> Result<Vec<pbps_dialect::StaleName>, String> {
+        Ok(Vec::new())
+    }
+    fn ungates_a_restated_trigger(&self) -> bool {
+        false
+    }
+    fn refuses_dropping_last_column(&self) -> bool {
+        false
+    }
+    fn alters_modules_in_place(&self, _kind: pbps_model::ModuleKind) -> bool {
+        false
+    }
+    fn needs_table_rebuild(&self, _change: &Change) -> bool {
+        false
+    }
+    fn retype_stored(
+        &self,
+        _stored: &str,
+        _retypes: &[pbps_model::StoredRetype],
+    ) -> Option<String> {
+        None
+    }
+    fn rowid_column<'t>(&self, _table: &'t Table) -> Option<&'t pbps_model::ColumnName> {
+        None
+    }
+    fn rebuild_performs(&self, _change: &Change) -> bool {
+        false
+    }
+    fn rebuild_heads(&self, changes: &[pbps_model::PlannedChange]) -> Vec<Option<usize>> {
+        vec![None; changes.len()]
+    }
+    fn binds_foreign_keys_to_an_index(&self) -> bool {
+        true
+    }
+    fn has_cross_database_dependencies(&self) -> bool {
+        false
+    }
+    fn filter_binds_expression(&self) -> bool {
+        true
+    }
+    fn batch_separator(&self) -> Option<&'static str> {
+        None
+    }
 }
 
 /// The name this engine gives the index behind an unnamed primary key of
