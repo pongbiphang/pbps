@@ -27279,6 +27279,231 @@ fn one(counts: &[(String, i64)], needle: &str) -> i64 {
     found[0].1
 }
 
+/// ADR-0021: a conversion of stored values is poured into an empty copy of the
+/// new type, batch by batch under one snapshot, and the engine's own refusal is
+/// the answer. Each half is held to the `ALTER` itself. What says nothing about
+/// the data leaves the question unchecked: a write the read-only transaction
+/// stops, and rows that row security would hide from the copy.
+#[tokio::test]
+#[ignore = "needs a live PostgreSQL; set PBPS_TEST_PG_DB (see scripts/live-tests-pg.sh)"]
+async fn a_conversion_is_poured_batch_by_batch_and_answered_by_the_engine() {
+    use pbps_db::PourAnswer;
+    use pbps_model::{Change, ChangeSet, ColumnChange, PlannedChange, TypeValueChange};
+
+    let mut conn = connect().await;
+    let s = probe_schema_9("pour3442");
+    fresh(&mut conn, &s).await;
+    let retype = |table: &str, to: &str, using: Option<&str>, to_nullable: bool| ChangeSet {
+        changes: vec![PlannedChange::new(Change::Column(
+            ColumnChange::AlterColumnType {
+                uid: "c_aaaaaa".parse().unwrap(),
+                column: TableName::new(&s, table).column("v"),
+                from: ty("numeric"),
+                to: ty(to),
+                from_nullable: true,
+                to_nullable,
+                through_external_partitions: false,
+                from_collation: None,
+                to_collation: None,
+                using: using.map(str::to_owned),
+            },
+        ))],
+    };
+    let pour_of = |cs: &ChangeSet| -> pbps_dialect::Pour {
+        let probes = Postgres::new().fixture_preflight(cs).probes;
+        *probes
+            .into_iter()
+            .find_map(|p| p.pour)
+            .unwrap_or_else(|| panic!("a poured probe: {cs:#?}"))
+    };
+    // One page per batch, so the refused row, written last, is in the last.
+    let paged = |cs: &ChangeSet| {
+        let mut pour = pour_of(cs);
+        pour.batches = pour.batches.replace("65536", "1");
+        pour
+    };
+    conn.execute(&format!(
+        "CREATE TABLE {s}.t (id integer, v numeric) WITH (fillfactor = 10);
+         INSERT INTO {s}.t SELECT g, g FROM pg_catalog.generate_series(1, 2000) AS g;
+         INSERT INTO {s}.t VALUES (0, 1e12);"
+    ))
+    .await
+    .unwrap();
+    let narrowed = paged(&retype("t", "integer", None, true));
+    let batches = conn.query(&narrowed.batches).await.unwrap().len();
+    assert!(batches > 3, "{batches} batches");
+    let refused = conn.pour(&narrowed).await.unwrap();
+    let altered = conn
+        .execute(&format!("ALTER TABLE {s}.t ALTER COLUMN v TYPE integer"))
+        .await
+        .expect_err("1e12 is no integer");
+    assert_eq!(refused, PourAnswer::Refused(sqlstate(&altered).to_owned()));
+    assert_eq!(sqlstate(&altered), "22003");
+    // Repaired, every batch goes in, and the NULLs a recorded conversion makes
+    // are summed over the batches, as the `NOT NULL` would meet them.
+    conn.execute(&format!("DELETE FROM {s}.t WHERE id = 0"))
+        .await
+        .unwrap();
+    assert_eq!(
+        conn.pour(&narrowed).await.unwrap(),
+        PourAnswer::Counted(Vec::new())
+    );
+    let nulls = paged(&retype(
+        "t",
+        "integer",
+        Some("CASE WHEN id % 7 = 0 THEN NULL ELSE v END"),
+        false,
+    ));
+    assert_eq!(
+        conn.pour(&nulls).await.unwrap(),
+        PourAnswer::Counted(vec![2000 / 7])
+    );
+    // A partition's rows are poured through its root, as the `ALTER` reaches
+    // them.
+    conn.execute(&format!(
+        "CREATE TABLE {s}.p (id integer, v numeric) PARTITION BY RANGE (id);
+         CREATE TABLE {s}.p1 PARTITION OF {s}.p FOR VALUES FROM (0) TO (10);
+         CREATE TABLE {s}.p2 PARTITION OF {s}.p FOR VALUES FROM (10) TO (20);
+         INSERT INTO {s}.p VALUES (1, 1), (15, 1e12);"
+    ))
+    .await
+    .unwrap();
+    assert_eq!(
+        conn.pour(&pour_of(&retype("p", "integer", None, true)))
+            .await
+            .unwrap(),
+        PourAnswer::Refused("22003".to_owned())
+    );
+    // Negatives: a write, or a sequence advanced, under the read-only
+    // transaction is no answer about the data, and nothing is written.
+    conn.execute(&format!(
+        "CREATE TABLE {s}.log (n integer);
+         CREATE SEQUENCE {s}.q;
+         CREATE FUNCTION {s}.w(numeric) RETURNS integer LANGUAGE sql
+           AS $$ INSERT INTO {s}.log VALUES (1) RETURNING 1 $$;"
+    ))
+    .await
+    .unwrap();
+    for using in [
+        format!("{s}.w(v)"),
+        format!("pg_catalog.nextval('{s}.q')::integer"),
+    ] {
+        let answer = conn
+            .pour(&pour_of(&retype("t", "integer", Some(&using), true)))
+            .await
+            .unwrap();
+        assert!(
+            matches!(&answer, PourAnswer::Unchecked(why) if why.contains("read-only")),
+            "{using}: {answer:?}"
+        );
+    }
+    assert_eq!(
+        text(
+            &mut conn,
+            &format!(
+                "SELECT (SELECT count(*) FROM {s}.log)::text || ' ' || is_called::text FROM {s}.q"
+            )
+        )
+        .await,
+        "0 false"
+    );
+    // Row security would hide rows from the copy without an error, so the
+    // question is not asked of a filtered session.
+    let role = format!("pbps_pour_3442_{}", std::process::id());
+    conn.execute(&format!(
+        "CREATE ROLE {role}; GRANT USAGE ON SCHEMA {s} TO {role};
+         GRANT SELECT ON {s}.t TO {role}; ALTER TABLE {s}.t ENABLE ROW LEVEL SECURITY;
+         SET ROLE {role};"
+    ))
+    .await
+    .unwrap();
+    let hidden = conn.pour(&narrowed).await.unwrap();
+    conn.execute(&format!(
+        "RESET ROLE; DROP OWNED BY {role}; DROP ROLE {role};"
+    ))
+    .await
+    .unwrap();
+    assert_eq!(
+        hidden,
+        PourAnswer::Unchecked("row security would hide rows from the copy".to_owned())
+    );
+    // A domain rebuild is poured into its replacement, made in `pg_temp` from
+    // the plan's `Create`: a narrower base and a check both refuse, as the
+    // plan's retype would, and the session keeps no replacement.
+    conn.execute(&format!(
+        "CREATE DOMAIN {s}.d AS varchar(20);
+         CREATE TABLE {s}.dt (v {s}.d);
+         INSERT INTO {s}.dt VALUES ('short'), (NULL);"
+    ))
+    .await
+    .unwrap();
+    let name: pbps_model::TypeRef = format!("{s}.d").parse().unwrap();
+    let rebuild = |step| {
+        PlannedChange::new(Change::TypeValue(TypeValueChange::EnumRebuild {
+            uid: "y_000001".parse().unwrap(),
+            name: name.clone(),
+            tmp: format!("{s}.d_tmp").parse().unwrap(),
+            step,
+        }))
+    };
+    let domain = ChangeSet {
+        changes: vec![
+            rebuild(pbps_model::EnumRebuildStep::Create {
+                definition: Box::new(pbps_model::ManagedType::Domain {
+                    base: ty("varchar(5)"),
+                    not_null: false,
+                    default: None,
+                    checks: [("ck_d".into(), "VALUE <> 'nope'".to_owned())].into(),
+                    collation: None,
+                }),
+                removed: Vec::new(),
+                ordinal: 0,
+                over: None,
+                why: None,
+            }),
+            rebuild(pbps_model::EnumRebuildStep::Retype {
+                column_uid: "c_aaaaaa".parse().unwrap(),
+                column: TableName::new(&s, "dt").column("v"),
+                to: ColumnType::reference(name.clone()),
+                array: false,
+                values: Box::new(pbps_model::ValueChange::Cast {
+                    from: ty("varchar(20)"),
+                    to: ty("varchar(5)"),
+                    arrays: 0,
+                    using: None,
+                }),
+            }),
+        ],
+    };
+    let domain = pour_of(&domain);
+    assert_eq!(
+        conn.pour(&domain).await.unwrap(),
+        PourAnswer::Counted(Vec::new())
+    );
+    for (value, code) in [("too long", "22001"), ("nope", "23514")] {
+        conn.execute(&format!("INSERT INTO {s}.dt VALUES ('{value}')"))
+            .await
+            .unwrap();
+        assert_eq!(
+            conn.pour(&domain).await.unwrap(),
+            PourAnswer::Refused(code.to_owned()),
+            "{value}"
+        );
+        conn.execute(&format!("DELETE FROM {s}.dt WHERE v = '{value}'"))
+            .await
+            .unwrap();
+    }
+    assert_eq!(
+        text(
+            &mut conn,
+            "SELECT count(*)::text FROM pg_catalog.pg_type WHERE typname IN ('pbps_pour', 'pbps_pour_type')"
+        )
+        .await,
+        "0"
+    );
+    drop_schema(&mut conn, &s).await;
+}
+
 /// SPEC §7.5: the probes have to count what the engine would actually refuse.
 ///
 /// Their whole value is the number they report, so each count here is asserted
