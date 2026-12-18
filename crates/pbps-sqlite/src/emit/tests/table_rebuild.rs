@@ -404,7 +404,13 @@ fn a_column_a_key_holds_is_copied_by_the_rebuild_and_dropped_behind_it() {
             .unwrap_or_else(|| panic!("{needle}: {text:?}"))
     };
     assert!(out[0].sql.starts_with("CREATE TABLE"), "{text:?}");
-    assert!(out[at("INSERT")].sql.contains("\"c\""), "{text:?}");
+    // Each name once, in the order of the written table.
+    assert!(
+        out[at("INSERT")]
+            .sql
+            .contains("(rowid, \"a\", \"c\", \"b\") SELECT rowid, \"a\", \"c\", \"b\" FROM"),
+        "{text:?}"
+    );
     assert!(at("RENAME TO") < at("CREATE INDEX"), "{text:?}");
     assert!(at("CREATE INDEX") < at("DROP COLUMN"), "{text:?}");
     assert_eq!(out.len() - 1, at("DROP COLUMN"), "{text:?}");
@@ -426,6 +432,43 @@ fn a_column_a_key_holds_is_copied_by_the_rebuild_and_dropped_behind_it() {
     assert_eq!(
         rows(c, "SELECT rowid, quote(a), quote(b) FROM t ORDER BY 1", &[]),
         vec![vec!["7", "'1'", "'x'"], vec!["40", "'2'", "'y'"]]
+    );
+
+    // Two such columns, each listed once.
+    let mut two = table(&[
+        ("a", col("text")),
+        ("c", col("text")),
+        ("d", col("text")),
+        ("b", col("text")),
+    ]);
+    for (name, column) in [("uq_c", "c"), ("uq_d", "d")] {
+        two.unique.insert(
+            name.into(),
+            UniqueConstraint {
+                columns: vec![column.into()],
+                storage_parameters: Default::default(),
+                filegroup: None,
+            },
+        );
+    }
+    let out = emitted(&[
+        rebuild(&two, &table(&[("a", col("text")), ("b", col("text"))])),
+        drop_unique("uq_c"),
+        drop_unique("uq_d"),
+        drop_column("c"),
+        drop_column("d"),
+    ])
+    .expect("emits");
+    let copy = out
+        .iter()
+        .find(|s| s.sql.starts_with("INSERT"))
+        .expect("copies");
+    assert!(
+        copy.sql.contains(
+            "(rowid, \"a\", \"c\", \"d\", \"b\") SELECT rowid, \"a\", \"c\", \"d\", \"b\" FROM"
+        ),
+        "{}",
+        copy.sql
     );
 
     // A check that spells the column holds it too: the drop waits behind the
@@ -453,6 +496,16 @@ fn a_column_a_key_holds_is_copied_by_the_rebuild_and_dropped_behind_it() {
         sql_text(&out)
     );
     assert!(out.last().expect("last").sql.contains("DROP COLUMN"));
+
+    // Negative: a name dropped and added is refused, not listed twice.
+    let replaced = emitted(&[
+        rebuild(&checked, &checked),
+        drop_column("c"),
+        add_column("c", col("text")),
+    ])
+    .expect_err("replaced")
+    .to_string();
+    assert!(replaced.contains("dropped and added"), "{replaced}");
 
     // Negative: a column nothing holds is not left for later.
     let plain = table(&[("a", col("text")), ("c", col("text"))]);

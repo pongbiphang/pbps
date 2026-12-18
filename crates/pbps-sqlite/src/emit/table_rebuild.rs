@@ -443,6 +443,14 @@ pub(crate) fn emit(changes: &[PlannedChange], head: usize) -> Sql {
             }
         }
     }
+    // One name dropped and added is a replaced column, which the differ refuses
+    // beside a rebuild; a plan written by hand would list it twice in the copy.
+    if let Some(column) = early.iter().chain(&late).find(|c| added.contains(**c)) {
+        return Err(invalid(format!(
+            "the rebuild of `{shown}`: the column `{}` is dropped and added in one plan (#3544)",
+            column.shown()
+        )));
+    }
     // The engine's `DROP COLUMN` refuses the last column, and a plan that
     // replaces every column has no route today (#3544).
     if (!early.is_empty() || !late.is_empty())
@@ -571,12 +579,7 @@ pub(crate) fn emit(changes: &[PlannedChange], head: usize) -> Sql {
     for column in filled.clone() {
         out.extend(column::add(name, column, &written.columns[column])?);
     }
-    for column in kept
-        .iter()
-        .copied()
-        .chain(late.iter().copied())
-        .chain(filled)
-    {
+    for column in kept.iter().copied().chain(filled) {
         columns.push(local(column.raw())?);
     }
     // Nothing to list: no column stays and an added column is the rowid. The
