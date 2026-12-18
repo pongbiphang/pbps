@@ -27378,16 +27378,16 @@ async fn a_conversion_is_poured_batch_by_batch_and_answered_by_the_engine() {
     // shared among them: 8 pages over four partitions of several pages each
     // is 2 pages a batch, and never 8 from each.
     conn.execute(&format!(
-        "CREATE TABLE {s}.q (id integer, v numeric) PARTITION BY LIST (id);
-         CREATE TABLE {s}.q0 PARTITION OF {s}.q FOR VALUES IN (0) WITH (fillfactor = 10);
-         CREATE TABLE {s}.q1 PARTITION OF {s}.q FOR VALUES IN (1) WITH (fillfactor = 10);
-         CREATE TABLE {s}.q2 PARTITION OF {s}.q FOR VALUES IN (2) WITH (fillfactor = 10);
-         CREATE TABLE {s}.q3 PARTITION OF {s}.q FOR VALUES IN (3) WITH (fillfactor = 10);
-         INSERT INTO {s}.q SELECT g % 4, g FROM pg_catalog.generate_series(1, 800) AS g;"
+        "CREATE TABLE {s}.pq (id integer, v numeric) PARTITION BY LIST (id);
+         CREATE TABLE {s}.pq0 PARTITION OF {s}.pq FOR VALUES IN (0) WITH (fillfactor = 10);
+         CREATE TABLE {s}.pq1 PARTITION OF {s}.pq FOR VALUES IN (1) WITH (fillfactor = 10);
+         CREATE TABLE {s}.pq2 PARTITION OF {s}.pq FOR VALUES IN (2) WITH (fillfactor = 10);
+         CREATE TABLE {s}.pq3 PARTITION OF {s}.pq FOR VALUES IN (3) WITH (fillfactor = 10);
+         INSERT INTO {s}.pq SELECT g % 4, g FROM pg_catalog.generate_series(1, 800) AS g;"
     ))
     .await
     .unwrap();
-    let mut shared = pour_of(&retype("q", "integer", None, true));
+    let mut shared = pour_of(&retype("pq", "integer", None, true));
     shared.batches = shared.batches.replace("65536", "8");
     let ranges: Vec<(i64, i64)> = conn
         .query(&shared.batches)
@@ -27418,7 +27418,9 @@ async fn a_conversion_is_poured_batch_by_batch_and_answered_by_the_engine() {
         "CREATE TABLE {s}.log (n integer);
          CREATE SEQUENCE {s}.q;
          CREATE FUNCTION {s}.w(numeric) RETURNS integer LANGUAGE sql
-           AS $$ INSERT INTO {s}.log VALUES (1) RETURNING 1 $$;"
+           AS $$ INSERT INTO {s}.log VALUES (1) RETURNING 1 $$;
+         CREATE FUNCTION {s}.boom(numeric) RETURNS integer LANGUAGE plpgsql
+           AS $$ BEGIN RAISE EXCEPTION 'stored %', $1; END $$;"
     ))
     .await
     .unwrap();
@@ -27431,10 +27433,27 @@ async fn a_conversion_is_poured_batch_by_batch_and_answered_by_the_engine() {
             .await
             .unwrap();
         assert!(
-            matches!(&answer, PourAnswer::Unchecked(why) if why.contains("SQLSTATE 25006")),
+            matches!(&answer, PourAnswer::Unchecked(why) if why.contains("SQLSTATE 25006")
+                && !why.contains("cannot execute")),
             "{using}: {answer:?}"
         );
     }
+    // A routine's message may quote the stored value it met: only the code
+    // is said (DECISIONS 455).
+    let answer = conn
+        .pour(&pour_of(&retype(
+            "t",
+            "integer",
+            Some(&format!("{s}.boom(v)")),
+            true,
+        )))
+        .await
+        .unwrap();
+    assert!(
+        matches!(&answer, PourAnswer::Unchecked(why) if why.contains("SQLSTATE P0001")
+            && !why.contains("stored")),
+        "{answer:?}"
+    );
     assert_eq!(
         text(
             &mut conn,
