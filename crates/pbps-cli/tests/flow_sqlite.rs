@@ -6294,3 +6294,62 @@ fn a_primary_key_that_moves_under_a_key_naming_no_column_is_refused_while_the_pl
 fn identities(p: &SqliteProject) {
     p.pbps(&["plan"]);
 }
+
+/// The block check looks at a child that is itself rebuilt. A child that the plan
+/// creates, or drops, beside the rebuild of its parent's key is no block of its
+/// own: the create runs after the rebuild that makes the key, the drop before the
+/// one that drops it, and the order check has nothing to find (DEC-2950.43).
+#[test]
+fn a_child_created_or_dropped_beside_its_parents_key_rebuild_is_planned_and_applied() {
+    let k = "  k: {type: text}\n";
+    let rule = "unique:\n  u_k: [k]\n";
+    let key = "foreign_keys:\n  to_parent:\n    columns: [k]\n    references: main.p(k)\n";
+    // (a) the parent gains its rule, and a new child holds a key onto it.
+    let p = SqliteProject::new("created-child");
+    declare(&p, &[("p", k, "")], &[]);
+    identities(&p);
+    let boot = p.pbps(&["bootstrap", "--db", p.db_str(), "--create"]);
+    assert_eq!(code(&boot), 0, "{}", stderr(&boot));
+    exec_sqlite(&p.db, "INSERT INTO p VALUES (1, 'x')");
+    committed(&p);
+    declare(&p, &[("p", k, rule), ("kid", k, key)], &[]);
+    let (rc, said, wrote) = plan_db(&p, "created.plan.json");
+    assert_eq!(rc, 0, "{said}");
+    assert!(wrote && said.contains("rebuild table main.p"), "{said}");
+    applies_and_settles(
+        &p,
+        &p.dir.join("created.plan.json"),
+        "constraint,table-rebuild",
+    );
+    let (done, _) = outcome(&p.db, "INSERT INTO kid VALUES (1, 'nobody')", "SELECT 'x'");
+    assert!(!done, "the key of the child that was created is enforced");
+    let (done, _) = outcome(&p.db, "INSERT INTO kid VALUES (1, 'x')", "SELECT 'x'");
+    assert!(done, "a row that names the parent is taken");
+
+    // (b) the child goes, and the parent's rebuild drops the key it named.
+    let p = SqliteProject::new("dropped-child");
+    declare(&p, &[("p", k, rule), ("kid", k, key)], &[]);
+    identities(&p);
+    let boot = p.pbps(&["bootstrap", "--db", p.db_str(), "--create"]);
+    assert_eq!(code(&boot), 0, "{}", stderr(&boot));
+    exec_sqlite(
+        &p.db,
+        "INSERT INTO p VALUES (1, 'x'); INSERT INTO kid VALUES (1, 'x')",
+    );
+    committed(&p);
+    p.remove_schema("main.kid.yml");
+    let out = p.pbps(&["drop-table", "main.kid", "--reason", "gone"]);
+    assert_eq!(code(&out), 0, "{}", stderr(&out));
+    declare(&p, &[("p", k, "")], &[]);
+    let (rc, said, wrote) = plan_db(&p, "gone.plan.json");
+    assert_eq!(rc, 0, "{said}");
+    assert!(wrote && said.contains("rebuild table main.p"), "{said}");
+    applies_and_settles(
+        &p,
+        &p.dir.join("gone.plan.json"),
+        "destructive,constraint,table-rebuild",
+    );
+    assert_eq!(names(&p.db, "SELECT CAST(count(*) AS text) FROM p"), ["1"]);
+    let (done, _) = outcome(&p.db, "INSERT INTO p VALUES (2, 'x')", "SELECT 'x'");
+    assert!(done, "the rule is gone with the key that named it");
+}
