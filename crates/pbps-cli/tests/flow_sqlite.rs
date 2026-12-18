@@ -2805,25 +2805,6 @@ fn a_view_that_reads_the_dropped_column_in_quotes_reads_alike_after_one_plan_and
     assert_eq!(made[6], ["c", "c"]);
 }
 
-/// A column dropped and added again under a name SQLite reads as the same, one
-/// that differs in case, is the replaced column the plan refuses by name beside a
-/// rebuild; planned, its add would run ahead of the drop and the engine would
-/// fail with a duplicate name (DEC-3544.2).
-#[test]
-fn a_column_dropped_and_added_in_another_case_beside_a_rebuild_is_refused_by_name() {
-    let start: Step = ("integer", B_TEXT, Some(C_TEXT), "", "");
-    let p = with_a_column_to_drop("replaced-case", ROWS, start, &[]);
-    p.write_schema(
-        "main.t.yml",
-        "table: main.t\ncolumns:\n  a: {type: text}\n  b: {type: text}\n  C: {type: text}\n",
-    );
-    dropped(&p, "main.t.c");
-    refused_against_the_database(
-        &p,
-        "the plan would drop the column `c`, add the column `C`, beside what needs",
-    );
-}
-
 /// A check that reads the dropped column by a quoted name holding a double
 /// quote holds it as much as one that spells it bare: the drop waits behind the
 /// rebuild, and one plan leaves what two leave (DEC-3544.2).
@@ -3187,24 +3168,13 @@ fn a_refusal_beside_a_column_change_promises_no_route() {
     dropped(&p, "main.t.rowid");
     refused_beside(&p, &not_built("drop the column `rowid`"));
 
-    // A column replaced under its name, beside a retype; and a sole one.
-    let was = "columns:\n  k: {type: text}\n  j: {type: integer}\n";
-    let without = "columns:\n  j: {type: integer}\n";
-    let p = replaced_column("route-replaced", was, without, was, "k");
-    p.write_schema(
-        "main.t.yml",
-        "table: main.t\ncolumns:\n  k: {type: text}\n  j: {type: text}\n",
-    );
-    refused_against_the_database(
-        &p,
-        "the plan would drop the column `k`, add the column `k`, beside what needs",
-    );
-    refused_against_the_database(&p, SEPARATE);
+    // A column replaced under its name by one only a rebuild could add. (One
+    // `ADD COLUMN` takes is planned: DEC-3544.3.)
     let was = "columns:\n  k: {type: text}\n";
     let without = "columns:\n  z: {type: text}\n";
     let now = "columns:\n  k: {type: text, default: CURRENT_TIMESTAMP}\n";
     let p = replaced_column("route-sole", was, without, now, "k");
-    refused_against_the_database(&p, &not_built("drop the column `k`, add the column `k`"));
+    refused_against_the_database(&p, &not_built("add the column `k`"));
 }
 
 /// Negatives of the refusals above: over the same names and columns, each
