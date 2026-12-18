@@ -2060,6 +2060,99 @@ fn rebuild_of(table: &str) -> Change {
     })
 }
 
+/// A rebuild whose declared table has the primary key `key`: what blocks a
+/// column's drop after it is judged against the table it writes.
+fn rebuild_keyed(table: &str, key: &[&str]) -> Change {
+    let Change::Table(TableChange::RebuildTable { mut after, .. }) = rebuild_of(table) else {
+        unreachable!("rebuild_of makes a rebuild")
+    };
+    after.primary_key = Some(PrimaryKey {
+        name: None,
+        columns: key.iter().map(|c| (*c).into()).collect(),
+        storage_parameters: Default::default(),
+        filegroup: None,
+    });
+    Change::Table(TableChange::RebuildTable {
+        rowid: Default::default(),
+        uid: uid(UidKind::Table, &format!("main.{table}")),
+        name: TableName::new("main", table),
+        before: Box::default(),
+        after,
+        layout: Box::default(),
+        statistics: false,
+        max_rows: pbps_model::DEFAULT_REBUILD_MAX_ROWS,
+    })
+}
+
+/// A rebuild writes the table as declared, so a foreign key of the table that
+/// the declaration no longer holds does not block the drop of its column,
+/// whatever name the catalog gave it, none included; one it still holds does,
+/// and so does a key another table holds to the column.
+#[test]
+fn a_rebuild_frees_the_columns_of_the_foreign_keys_it_does_not_write_back() {
+    let mut db = Fresh::file();
+    let c = db.connection();
+    c.execute_batch(
+        "CREATE TABLE p (id INTEGER PRIMARY KEY); \
+         CREATE TABLE t (a INTEGER REFERENCES p(id), b TEXT, \
+           c INTEGER, CONSTRAINT fk_c FOREIGN KEY (c) REFERENCES p(id)); \
+         CREATE TABLE k (x INTEGER REFERENCES t(b))",
+    )
+    .expect("setup");
+    let (stored, stored_ids) =
+        seed_stored(&[("p", &["id"]), ("t", &["a", "b", "c"]), ("k", &["x"])]);
+    let rebuild_holding = |held: &[(&str, &str)]| {
+        let Change::Table(TableChange::RebuildTable { mut after, .. }) = rebuild_of("t") else {
+            unreachable!("rebuild_of makes a rebuild")
+        };
+        for (name, column) in held {
+            after.foreign_keys.insert(
+                (*name).into(),
+                pbps_model::ForeignKey {
+                    columns: vec![(*column).into()],
+                    references_table: TableName::new("main", "p"),
+                    references_columns: vec!["id".into()],
+                    on_delete: Default::default(),
+                    on_update: Default::default(),
+                },
+            );
+        }
+        Change::Table(TableChange::RebuildTable {
+            rowid: Default::default(),
+            uid: uid(UidKind::Table, "main.t"),
+            name: TableName::new("main", "t"),
+            before: Box::default(),
+            after,
+            layout: Box::default(),
+            statistics: false,
+            max_rows: pbps_model::DEFAULT_REBUILD_MAX_ROWS,
+        })
+    };
+    let blocked = |held: &[(&str, &str)], column: &str| {
+        drop_eval(
+            c,
+            &stored,
+            &stored_ids,
+            vec![rebuild_holding(held), drop_col("t", column)],
+        )
+        .expect("reports")
+        .remove(0)
+        .blocking
+    };
+    // The unnamed key and the named one, each gone from the declaration.
+    assert!(blocked(&[], "a").is_empty());
+    assert!(blocked(&[("fk_c", "c")], "a").is_empty());
+    assert!(blocked(&[("fk_a", "a")], "c").is_empty());
+    // Negative: a key the declaration still holds, whatever it is called now,
+    // and the key of another table to the column, still refuse.
+    assert!(
+        blocked(&[("kept", "a")], "a")
+            .join("\n")
+            .contains("references column")
+    );
+    assert!(blocked(&[], "b").join("\n").contains("references column"));
+}
+
 /// A rebuild writes the table without the column or index, and a view that
 /// still resolves says nothing about it, so the drop is asked about as in place.
 #[test]
@@ -2090,7 +2183,10 @@ fn a_column_or_index_a_rebuild_leaves_out_is_blocked_as_in_place() {
     ] {
         let in_place = blocked(vec![drop.clone()]);
         assert!(!in_place[0].1.is_empty(), "{in_place:?}");
-        assert_eq!(blocked(vec![rebuild_of("items"), drop]), in_place);
+        assert_eq!(
+            blocked(vec![rebuild_keyed("items", &["id"]), drop]),
+            in_place
+        );
     }
     let view = blocked(vec![rebuild_of("items"), drop_col("items", "a")]);
     assert!(
@@ -2227,7 +2323,7 @@ fn a_rebuild_frees_its_own_key_column_but_not_a_replaced_unique_index() {
         c,
         &stored,
         &stored_ids,
-        vec![rebuild_of("t"), kept, drop_col("t", "id")],
+        vec![rebuild_keyed("t", &["id", "k"]), kept, drop_col("t", "id")],
     )
     .expect("reports");
     assert!(

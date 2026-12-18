@@ -3814,8 +3814,15 @@ refuses to drop) are refused as before, by name.
   not restated by a rebuild and is refused for that in both routes. A table whose
   every column goes, with none that `ADD COLUMN` adds, is refused in the
   emitter (SQLite refuses its last column; no route today).
-- **The drop check** (`drop_blockers`) clears the primary-key blocker of a
-  column once a `SetPrimaryKey` of the plan leaves it out of the key.
+- **The drop check** (`drop_blockers`) judges a column after a rebuild of its
+  table against the table the rebuild writes (`after`), not against the stored
+  table less the removals the plan names by name: the table's own foreign keys
+  that `after` no longer holds, and the primary key it holds now, stop blocking.
+  A key the file never named has no name to match, which is why the match by
+  name was not enough. What the rebuild does not write away still blocks: the
+  keys other tables hold to the column, and the views and triggers that read it.
+  Unique constraints, indexes and checks are not the drop check's: the engine
+  refuses them, and `held()` puts the drop behind the rebuild.
 - **One place where the one plan is stricter.** What a rebuild could not write
   back (a collation, a name on a `NOT NULL`, two defaults, a foreign key that
   names no parent column) is read from the table as it stands, the dropped

@@ -386,6 +386,56 @@ impl<'a> State<'a> {
         }
     }
 
+    /// A rebuild writes `t` as `after` declares it, so what blocks a column's
+    /// drop after it is what that table still holds, not what the stored one
+    /// held less the removals the plan names: a key the file never named has
+    /// no name to match (DEC-3544.2). The table's own foreign keys and its
+    /// primary key are judged against `after`; the keys other tables hold to
+    /// it, and the views and triggers that read it, stand whatever is written.
+    fn rebuilt(&mut self, t: &str, after: &pbps_model::Table) {
+        let columns = |names: &[pbps_model::ColumnName]| -> Vec<String> {
+            names
+                .iter()
+                .map(|c| ident::fold(c.raw()).into_owned())
+                .collect()
+        };
+        if let Some((_, list)) = self.fks.iter_mut().find(|(c, _)| ident::same(c, t)) {
+            list.retain(|fk| {
+                after.foreign_keys.values().any(|declared| {
+                    let to: Vec<Option<String>> = if declared.references_columns.is_empty() {
+                        vec![None; fk.to.len()]
+                    } else {
+                        columns(&declared.references_columns)
+                            .into_iter()
+                            .map(Some)
+                            .collect()
+                    };
+                    ident::same(&declared.references_table.name, &fk.parent)
+                        && columns(&declared.columns)
+                            == fk
+                                .from
+                                .iter()
+                                .map(|c| ident::fold(c).into_owned())
+                                .collect::<Vec<_>>()
+                        && to
+                            == fk
+                                .to
+                                .iter()
+                                .map(|c| c.as_deref().map(|n| ident::fold(n).into_owned()))
+                                .collect::<Vec<_>>()
+                })
+            });
+        }
+        self.new_keys.insert(
+            ident::fold(t).into_owned(),
+            after
+                .primary_key
+                .iter()
+                .flat_map(|key| columns(&key.columns))
+                .collect(),
+        );
+    }
+
     fn apply_step(&mut self, index: usize, change: &Change) {
         let stored_main = |t: &TableName| match self.sources.table_source(t, At::Before(index)) {
             Source::Stored(s) if ident::same(&s.schema, crate::validate::SCHEMA) => Some(s.name),
@@ -407,14 +457,10 @@ impl<'a> State<'a> {
             })
         {
             list.remove(pos);
-        } else if let Change::Constraint(KC::SetPrimaryKey { table, to, .. }) = change
-            && let Some(t) = stored_main(table)
+        } else if let Change::Table(TableChange::RebuildTable { name, after, .. }) = change
+            && let Some(t) = stored_main(name)
         {
-            let columns = to.iter().flat_map(|key| &key.columns);
-            self.new_keys.insert(
-                ident::fold(&t).into_owned(),
-                columns.map(|c| ident::fold(c.raw()).into_owned()).collect(),
-            );
+            self.rebuilt(&t, after);
         } else if let Change::Index(IndexChange::DropIndex { table, name }) = change
             && let Some(t) = stored_main(table)
         {

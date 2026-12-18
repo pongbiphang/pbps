@@ -2697,6 +2697,11 @@ fn one_plan_drops_the_column_a_key_holds_as_the_two_plans_do() {
         ("index", C_TEXT, INDEX_C),
         ("unique-first", "^{type: text}", UNIQUE_C),
         (
+            "predicate",
+            C_TEXT,
+            "indexes:\n  ip: {columns: [b], where: \"c > 'a'\"}\n",
+        ),
+        (
             "check",
             C_TEXT,
             "checks:\n  ck: {expression: \"c <> ''\"}\n",
@@ -2862,6 +2867,98 @@ fn a_column_a_check_reads_by_a_quoted_name_is_dropped_behind_the_rebuild() {
     one_plan(&two, "second.plan.json", "destructive");
     assert_eq!(after_a_drop(&one, &[]), after_a_drop(&two, &[]));
     assert_eq!(after_a_drop(&one, &[])[2], ["a", "b"]);
+}
+
+/// What a database holds after the plans, for comparing one plan with two.
+fn standing(p: &SqliteProject) -> Vec<Vec<String>> {
+    [
+        "SELECT sql FROM sqlite_schema WHERE sql IS NOT NULL \
+         AND substr(name, 1, 7) <> '__pbps_' ORDER BY name",
+        "SELECT rowid || ':' || quote(b) FROM t ORDER BY rowid",
+        "SELECT name FROM pragma_table_xinfo('t')",
+        "SELECT count(*) || '' FROM pragma_foreign_key_check",
+        "SELECT integrity_check FROM pragma_integrity_check",
+    ]
+    .iter()
+    .map(|sql| names(&p.db, sql))
+    .collect()
+}
+
+/// The database as it now stands, made by hand behind the files, is the state
+/// the ledger records.
+fn adopt_behind_the_file(p: SqliteProject) -> SqliteProject {
+    let out = p.pbps(&["baseline", "--db", p.db_str(), "--reason", "by hand"]);
+    assert_eq!(code(&out), 0, "{}{}", stdout(&out), stderr(&out));
+    committed(&p);
+    p
+}
+
+const PARENT_YAML: &str =
+    "table: main.p\ncolumns:\n  id: {type: integer, nullable: false}\nprimary_key: [id]\n";
+
+/// The foreign key of the dropped column is one the same plan's rebuild takes
+/// away before the column goes, named or not, at table or column level: the
+/// drop check judges the column against the table the rebuild writes and not
+/// against the key's catalog name, which an unnamed key does not have
+/// (DEC-3544.2).
+#[test]
+fn a_foreign_key_the_rebuild_removes_does_not_block_the_drop_of_its_column() {
+    let parent = "CREATE TABLE p (id INTEGER PRIMARY KEY); INSERT INTO p VALUES (1), (2); ";
+    let shapes = [
+        ("column-level", "a INTEGER REFERENCES p(id), b TEXT"),
+        (
+            "table-level",
+            "a INTEGER, b TEXT, FOREIGN KEY (a) REFERENCES p(id)",
+        ),
+        (
+            "named",
+            "a INTEGER, b TEXT, CONSTRAINT fk_a FOREIGN KEY (a) REFERENCES p(id)",
+        ),
+    ];
+    let yaml = |columns: &str| format!("table: main.t\ncolumns:\n{columns}");
+    let (a, b) = ("  a: {type: integer}\n", "  b: {type: text}\n");
+    for (shape, ddl) in shapes {
+        // The table is made again by hand behind the file, which declares it
+        // without a key: the database holds a key the file never named.
+        let make = |tag: &str| {
+            let p = SqliteProject::new(&format!("{tag}-{shape}"));
+            p.write_schema("main.t.yml", &yaml(&format!("{a}{b}")));
+            adopt_behind_the_file(deployed(
+                p,
+                &format!(
+                    "DROP TABLE t; DROP TABLE p; {parent}CREATE TABLE t ({ddl}); \
+                     INSERT INTO t(a, b) VALUES (1, 'x'), (2, 'y');"
+                ),
+                &[("main.p.yml", PARENT_YAML)],
+            ))
+        };
+        let one = make("fk-one");
+        one.write_schema("main.t.yml", &yaml(b));
+        dropped(&one, "main.t.a");
+        one_plan(&one, "one.plan.json", &format!("{REBUILD},not-null"));
+        let two = make("fk-two");
+        one_plan(&two, "first.plan.json", &format!("{REBUILD},not-null"));
+        two.write_schema("main.t.yml", &yaml(b));
+        dropped(&two, "main.t.a");
+        one_plan(&two, "second.plan.json", "destructive");
+        assert_eq!(standing(&one), standing(&two), "{shape}");
+        assert_eq!(standing(&one)[2], ["b"], "{shape}");
+    }
+}
+
+/// A blocker the rebuild does not remove still refuses the drop: a view nobody
+/// declares reads the column whatever is written to the table.
+#[test]
+fn a_reader_the_rebuild_does_not_remove_still_blocks_the_drop_beside_it() {
+    let p = SqliteProject::new("fk-reader");
+    p.write_schema(
+        "main.t.yml",
+        "table: main.t\ncolumns:\n  a: {type: integer}\n  b: {type: integer}\n",
+    );
+    let p = adopt_behind_the_file(deployed(p, "CREATE VIEW v_a AS SELECT a FROM t;", &[]));
+    p.write_schema("main.t.yml", "table: main.t\ncolumns:\n  b: {type: text}\n");
+    dropped(&p, "main.t.a");
+    refused_against_the_database(&p, "view `main.v_a`");
 }
 
 /// A key over the added column is what needs the rebuild, and one plan makes
