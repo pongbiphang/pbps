@@ -1802,11 +1802,68 @@ fn what_one_table_reaches_is_worked_out_once_for_each_table_in_a_cascade_of_chil
             (super::FOLLOWERS_COMPUTED.get(), super::PAIRS_VISITED.get())
         })
         .collect();
-    // The parent and each child once, however many pairs there are.
+    // Each child once, however many pairs there are: every child is in a pair
+    // with a key both act on, and the parent, the oldest table and not rebuilt, in
+    // none, so nothing is worked out for it.
     let followed: Vec<usize> = counts.iter().map(|(followed, _)| *followed).collect();
-    assert_eq!(followed, [21, 41, 81]);
+    assert_eq!(followed, [20, 40, 80]);
     // The pairs are walked, and grow with the square: this is the shape that
     // reaches the per-pair work, not one that returns early.
     let pairs: Vec<usize> = counts.iter().map(|(_, pairs)| *pairs).collect();
     assert!(pairs.windows(2).all(|w| w[1] > 3 * w[0]), "{pairs:?}");
+}
+
+/// A plan that inverts no pair asks nothing of the tables the keys chain
+/// together: rebuilding the newest of a chain of keys, or a table no key joins,
+/// walks the keys for no table. A chain of N keys reaches N tables from its
+/// first, so working them all out for every table was a cost of the cube of N
+/// paid by a plan that compares nothing (fourth review of #3567). A count, not a
+/// time; the pair that does need them is the refusal tests above.
+#[test]
+fn a_plan_that_inverts_no_pair_works_out_no_followers() {
+    use ReferentialAction::NoAction;
+    for n in [20_usize, 40, 80] {
+        let chain = |first: &str| {
+            let mut sql = String::from(first);
+            sql += "CREATE TABLE t0(id integer PRIMARY KEY); ";
+            for at in 1..n {
+                sql += &format!(
+                    "CREATE TABLE t{at}(id integer PRIMARY KEY, up integer REFERENCES t{}(id)); ",
+                    at - 1
+                );
+            }
+            database(&["PRAGMA foreign_keys = OFF; ", &sql].concat())
+        };
+        let newest = WrittenTable {
+            table: TableName::new("main", format!("t{}", n - 1)),
+            foreign_keys: vec![written(
+                "k",
+                &["up"],
+                &format!("t{}", n - 2),
+                &["id"],
+                NoAction,
+                NoAction,
+            )],
+        };
+        let unrelated = WrittenTable {
+            table: TableName::new("main", "u"),
+            foreign_keys: Vec::new(),
+        };
+        for (first, rebuilt) in [("", newest), ("CREATE TABLE u(a integer); ", unrelated)] {
+            let mut db = chain(first);
+            let sequence = RebuildSequence {
+                rebuilds: vec![rebuilt],
+                creates: Vec::new(),
+                drops: Vec::new(),
+                trigger_drops: Vec::new(),
+                trigger_tables: Vec::new(),
+            };
+            super::FOLLOWERS_COMPUTED.set(0);
+            let started = std::time::Instant::now();
+            let said = super::reordered(db.connection(), &sequence, &[]).expect("reads");
+            eprintln!("reordered over a chain of {n}: {:?}", started.elapsed());
+            assert_eq!(said, None, "{n}");
+            assert_eq!(super::FOLLOWERS_COMPUTED.get(), 0, "{n}");
+        }
+    }
 }

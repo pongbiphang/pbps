@@ -982,6 +982,11 @@ fn children_of(keys: &Keys) -> HashMap<String, Vec<&str>> {
 fn followers<'a>(children: &HashMap<String, Vec<&'a str>>, table: &'a str) -> Vec<&'a str> {
     #[cfg(test)]
     FOLLOWERS_COMPUTED.with(|count| count.set(count.get() + 1));
+    // A visited set, not a scan of what is reached: a chain of keys reaches the
+    // tables after it one at a time. Nothing reads the order of the answer,
+    // which is only asked whether two lists share a table or one holds a
+    // trigger.
+    let mut seen: HashSet<String> = HashSet::from([table.to_ascii_lowercase()]);
     let mut reached = vec![table];
     let mut at = 0;
     while at < reached.len() {
@@ -990,7 +995,7 @@ fn followers<'a>(children: &HashMap<String, Vec<&'a str>>, table: &'a str) -> Ve
             .into_iter()
             .flatten()
         {
-            if !reached.iter().any(|known| ident::same(known, child)) {
+            if seen.insert(child.to_ascii_lowercase()) {
                 reached.push(child);
             }
         }
@@ -1120,12 +1125,17 @@ fn reordered(
 
     // Of two children, one's order shows to the other only through following
     // keys or a trigger: each table's followers, and whether one carries a
-    // trigger, once, not in each pair.
-    let followers_of: Vec<Vec<&str>> = stood
-        .iter()
-        .map(|table| followers(&children, table))
-        .collect();
-    let trigger_of: Vec<bool> = followers_of.iter().map(|of| has_trigger(of)).collect();
+    // trigger, worked out the first time a pair asks for the table, and once.
+    // A plan with no inverted pair asks for none (a chain of N keys has N
+    // followers of its first table).
+    let reach: Vec<OnceCell<(Vec<&str>, bool)>> = stood.iter().map(|_| OnceCell::new()).collect();
+    let reaches = |at: usize| {
+        reach[at].get_or_init(|| {
+            let of = followers(&children, stood[at]);
+            let triggers = has_trigger(&of);
+            (of, triggers)
+        })
+    };
 
     for (at, older) in stood.iter().enumerate() {
         // Only a rebuilt table can be part of a pair that changes order: the
@@ -1159,12 +1169,13 @@ fn reordered(
             else {
                 continue;
             };
-            let (first, second) = (&followers_of[at], &followers_of[other]);
-            if first
-                .iter()
-                .any(|t| second.iter().any(|o| ident::same(o, t)))
-                || trigger_of[at]
-                || trigger_of[other]
+            let ((first, first_triggers), (second, second_triggers)) =
+                (reaches(at), reaches(other));
+            if *first_triggers
+                || *second_triggers
+                || first
+                    .iter()
+                    .any(|t| second.iter().any(|o| ident::same(o, t)))
             {
                 let (older, newer) = (Escaped(older), Escaped(newer));
                 let parent = Escaped(&shared.parent);
