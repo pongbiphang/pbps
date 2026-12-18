@@ -153,10 +153,23 @@ pub(super) fn preflight<'v, 'p: 'v>(
                         ),
                         format!("({expression})"),
                     ),
-                    None => (
-                        format!("the conversion of {} to {}", column.shown(), target.shown()),
-                        quoted,
-                    ),
+                    None => {
+                        // A host bit `inet -> cidr` clears raises nothing, so
+                        // the pour cannot see it and it is counted as before.
+                        let silently = crate::types::normalize(from)
+                            .ok()
+                            .and_then(|from| crate::types::changes_silently(&from, &target, &quoted));
+                        if let Some(fails) = silently {
+                            out.push(Probe::new(
+                                format!("values in {} that cannot become {}", column.shown(), target.shown()),
+                                format!(
+                                    "SELECT {} AS n FROM {table}\n WHERE {quoted} IS NOT NULL AND ({fails});",
+                                    saturated_count("count(*)")
+                                ),
+                            ));
+                        }
+                        (format!("the conversion of {} to {}", column.shown(), target.shown()), quoted)
+                    }
                 };
                 out.push(Probe::poured(what, pour::conversion(&table, &target.raw().to_string(), &value, Vec::new(), counts)));
                 return Ok(out);

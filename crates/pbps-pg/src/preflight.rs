@@ -4460,6 +4460,27 @@ mod tests {
                 && report.probes.iter().any(|p| p.pour.as_ref().is_some_and(|q| q.counts.is_empty())),
             "{report:#?}"
         );
+        // `inet -> cidr` raises nothing on a host bit, so the rows it changes
+        // are still counted beside the pour; a narrowing that raises is not.
+        let mut cidr = retype(None, true);
+        if let Change::Column(ColumnChange::AlterColumnType { from, to, .. }) = &mut cidr {
+            *from = ty("inet");
+            *to = ty("cidr");
+        }
+        let report = preflight(&set(vec![cidr]));
+        assert!(
+            report.probes.len() == 2
+                && report.probes.iter().any(|p| p.pour.is_none()
+                    && p.description == "values in app.t.v that cannot become cidr"
+                    && p.sql.contains("::cidr::inet")),
+            "{report:#?}"
+        );
+        assert!(
+            !preflight(&set(vec![retype(None, true)]))
+                .probes
+                .iter()
+                .any(|p| p.description.contains("cannot become")),
+        );
         // Negative: a column an earlier step retyped keeps today's probe.
         let mut twice = retype(None, true);
         if let Change::Column(ColumnChange::AlterColumnType { from, to, .. }) = &mut twice {

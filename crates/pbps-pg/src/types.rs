@@ -1244,6 +1244,17 @@ pub(crate) fn assignment_refuses(to: &ColumnType, value: &str) -> Option<String>
     None
 }
 
+/// What `ALTER COLUMN … TYPE` changes **without an error**, over `value`:
+/// `inet -> cidr` clears the host bits (DEC-1634.1). The engine accepts every
+/// such row, so a pour into the new type cannot see it (ADR-0021), and it is
+/// counted beside the pour by the one comparison [`cannot_become`] holds.
+pub(crate) fn changes_silently(from: &ColumnType, to: &ColumnType, value: &str) -> Option<String> {
+    match (family(from), family(to)) {
+        (Family::Inet { cidr: false }, Family::Inet { cidr: true }) => cannot_become(from, to, value),
+        _ => None,
+    }
+}
+
 /// What a stored value must satisfy for `ALTER COLUMN … TYPE` to **fail** on
 /// it — the predicate a pre-flight probe counts (SPEC §7.5), over `value`.
 ///
