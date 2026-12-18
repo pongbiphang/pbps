@@ -27221,8 +27221,13 @@ async fn measure(conn: &mut Conn, probes: &[pbps_dialect::Probe]) -> Vec<(String
                 .await
                 .expect("the copy's transaction opens and closes");
             match answer {
-                pbps_db::PourAnswer::Refused(_) => out.push((probe.description, 1)),
-                pbps_db::PourAnswer::Counted(totals) => {
+                pbps_db::ProbeAnswer::Refused { .. } => out.push((probe.description, 1)),
+                pbps_db::ProbeAnswer::Counted { totals, complete } => {
+                    assert!(
+                        complete,
+                        "{}: a count read before a stop",
+                        probe.description
+                    );
                     out.push((probe.description, 0));
                     out.extend(
                         pour.counts
@@ -27231,9 +27236,10 @@ async fn measure(conn: &mut Conn, probes: &[pbps_dialect::Probe]) -> Vec<(String
                             .zip(totals),
                     );
                 }
-                pbps_db::PourAnswer::Unchecked(reason) => {
+                pbps_db::ProbeAnswer::Unchecked { reason } => {
                     panic!("{}: unchecked, {reason}", probe.description)
                 }
+                pbps_db::ProbeAnswer::AtApply => unreachable!("the pour ran"),
             }
             continue;
         }
@@ -27262,7 +27268,7 @@ fn one(counts: &[(String, i64)], needle: &str) -> i64 {
 #[tokio::test]
 #[ignore = "needs a live PostgreSQL; set PBPS_TEST_PG_DB (see scripts/live-tests-pg.sh)"]
 async fn a_conversion_is_poured_batch_by_batch_and_answered_by_the_engine() {
-    use pbps_db::PourAnswer;
+    use pbps_db::ProbeAnswer;
     use pbps_model::{Change, ChangeSet, ColumnChange, PlannedChange, TypeValueChange};
 
     let mut conn = connect().await;
@@ -27312,7 +27318,12 @@ async fn a_conversion_is_poured_batch_by_batch_and_answered_by_the_engine() {
         .execute(&format!("ALTER TABLE {s}.t ALTER COLUMN v TYPE integer"))
         .await
         .expect_err("1e12 is no integer");
-    assert_eq!(refused, PourAnswer::Refused(sqlstate(&altered).to_owned()));
+    assert_eq!(
+        refused,
+        ProbeAnswer::Refused {
+            sqlstate: sqlstate(&altered).to_owned()
+        }
+    );
     assert_eq!(sqlstate(&altered), "22003");
     // Repaired, every batch goes in, and the NULLs a recorded conversion makes
     // are summed over the batches, as the `NOT NULL` would meet them.
@@ -27321,7 +27332,10 @@ async fn a_conversion_is_poured_batch_by_batch_and_answered_by_the_engine() {
         .unwrap();
     assert_eq!(
         conn.pour(&narrowed).await.unwrap(),
-        PourAnswer::Counted(Vec::new())
+        ProbeAnswer::Counted {
+            totals: Vec::new(),
+            complete: true,
+        }
     );
     let nulls = paged(&retype(
         "t",
@@ -27331,7 +27345,10 @@ async fn a_conversion_is_poured_batch_by_batch_and_answered_by_the_engine() {
     ));
     assert_eq!(
         conn.pour(&nulls).await.unwrap(),
-        PourAnswer::Counted(vec![2000 / 7])
+        ProbeAnswer::Counted {
+            totals: vec![2000 / 7],
+            complete: true,
+        }
     );
     // A partition's rows are poured through its root, as the `ALTER` reaches
     // them.
@@ -27347,7 +27364,9 @@ async fn a_conversion_is_poured_batch_by_batch_and_answered_by_the_engine() {
         conn.pour(&pour_of(&retype("p", "integer", None, true)))
             .await
             .unwrap(),
-        PourAnswer::Refused("22003".to_owned())
+        ProbeAnswer::Refused {
+            sqlstate: "22003".to_owned(),
+        }
     );
     // One batch reads its page range from every partition, so the ranges are
     // cut by the pages all of them hold: about 8 pages a batch, whether four
@@ -27402,7 +27421,10 @@ async fn a_conversion_is_poured_batch_by_batch_and_answered_by_the_engine() {
     );
     assert_eq!(
         conn.pour(&shared).await.unwrap(),
-        PourAnswer::Counted(Vec::new())
+        ProbeAnswer::Counted {
+            totals: Vec::new(),
+            complete: true,
+        }
     );
     // Negatives: a write, or a sequence advanced, under the read-only
     // transaction is no answer about the data, and nothing is written.
@@ -27425,7 +27447,7 @@ async fn a_conversion_is_poured_batch_by_batch_and_answered_by_the_engine() {
             .await
             .unwrap();
         assert!(
-            matches!(&answer, PourAnswer::Unchecked(why) if why.contains("SQLSTATE 25006")
+            matches!(&answer, ProbeAnswer::Unchecked { reason: why } if why.contains("SQLSTATE 25006")
                 && !why.contains("cannot execute")),
             "{using}: {answer:?}"
         );
@@ -27442,7 +27464,7 @@ async fn a_conversion_is_poured_batch_by_batch_and_answered_by_the_engine() {
         .await
         .unwrap();
     assert!(
-        matches!(&answer, PourAnswer::Unchecked(why) if why.contains("SQLSTATE P0001")
+        matches!(&answer, ProbeAnswer::Unchecked { reason: why } if why.contains("SQLSTATE P0001")
             && !why.contains("stored")),
         "{answer:?}"
     );
@@ -27462,7 +27484,11 @@ async fn a_conversion_is_poured_batch_by_batch_and_answered_by_the_engine() {
         .await
         .unwrap();
     assert!(
-        matches!(&answer, PourAnswer::Counted(n) if n.len() == 1 && n[0] > 0 && n[0] < 2000 / 7),
+        matches!(
+            &answer,
+            ProbeAnswer::Counted { totals: n, complete: false }
+                if n.len() == 1 && n[0] > 0 && n[0] < 2000 / 7
+        ),
         "{answer:?}"
     );
     assert_eq!(
@@ -27493,7 +27519,9 @@ async fn a_conversion_is_poured_batch_by_batch_and_answered_by_the_engine() {
     .unwrap();
     assert_eq!(
         hidden,
-        PourAnswer::Unchecked("row security would hide rows from the copy".to_owned())
+        ProbeAnswer::Unchecked {
+            reason: "row security would hide rows from the copy".to_owned(),
+        }
     );
     // A domain rebuild is poured into its replacement, made in `pg_temp` from
     // the plan's `Create`: a narrower base and a check both refuse, as the
@@ -27546,7 +27574,10 @@ async fn a_conversion_is_poured_batch_by_batch_and_answered_by_the_engine() {
     let domain = pour_of(&domain);
     assert_eq!(
         conn.pour(&domain).await.unwrap(),
-        PourAnswer::Counted(Vec::new())
+        ProbeAnswer::Counted {
+            totals: Vec::new(),
+            complete: true,
+        }
     );
     for (value, code) in [("too long", "22001"), ("nope", "23514")] {
         conn.execute(&format!("INSERT INTO {s}.dt VALUES ('{value}')"))
@@ -27554,7 +27585,9 @@ async fn a_conversion_is_poured_batch_by_batch_and_answered_by_the_engine() {
             .unwrap();
         assert_eq!(
             conn.pour(&domain).await.unwrap(),
-            PourAnswer::Refused(code.to_owned()),
+            ProbeAnswer::Refused {
+                sqlstate: code.to_owned(),
+            },
             "{value}"
         );
         conn.execute(&format!("DELETE FROM {s}.dt WHERE v = '{value}'"))
@@ -27590,7 +27623,7 @@ async fn a_conversion_is_poured_batch_by_batch_and_answered_by_the_engine() {
     let pour = pour_of(&retype("t", "integer", None, true));
     let answer = db.conn.pour(&pour).await.unwrap();
     assert!(
-        matches!(&answer, PourAnswer::Unchecked(why) if why.contains("an event trigger would run")),
+        matches!(&answer, ProbeAnswer::Unchecked { reason: why } if why.contains("an event trigger would run")),
         "{answer:?}"
     );
     let fired = format!("SELECT is_called::text FROM {s}.fired");
@@ -27608,7 +27641,10 @@ async fn a_conversion_is_poured_batch_by_batch_and_answered_by_the_engine() {
         db.conn.execute(setup).await.unwrap();
         assert_eq!(
             db.conn.pour(&pour).await.unwrap(),
-            PourAnswer::Counted(Vec::new()),
+            ProbeAnswer::Counted {
+                totals: Vec::new(),
+                complete: true,
+            },
             "{setup}"
         );
     }

@@ -113,12 +113,25 @@ pub(crate) async fn run_probes_observed(
     let mut passed = 0usize;
     let mut unchecked = 0usize;
     let mut at_apply = 0usize;
+    let mut say = |description: &str, counts: &[&str], answer: &pbps_db::ProbeAnswer| match word(
+        description,
+        counts,
+        answer,
+    ) {
+        Worded::Fails(lines) => failures.extend(lines),
+        Worded::Passed => passed += 1,
+        Worded::Unchecked(warning) => {
+            unchecked += 1;
+            eprintln!("warning: {warning}");
+        }
+        Worded::AtApply => at_apply += 1,
+    };
     let report = dialect.preflight_with_conversions(names, partitions, sources, &immutable);
     for skipped in &report.unchecked {
-        unchecked += 1;
-        eprintln!(
-            "warning: could not check {} ({}); the engine will enforce it during the apply",
-            skipped.description, skipped.reason
+        say(
+            &skipped.description,
+            &[],
+            &pbps_db::ProbeAnswer::unchecked(skipped.reason.clone()),
         );
     }
     for probe in &report.probes {
@@ -133,11 +146,12 @@ pub(crate) async fn run_probes_observed(
                 .await?;
         }
         if let Some(pour) = &probe.pour {
+            let counts: Vec<&str> = pour.counts.iter().map(|c| c.description.as_str()).collect();
             // A copy runs the deployer's casts and a domain's checks, so it is
             // made only once the plan is approved: `plan --db` makes none and
             // stays read-only (ADR-0021, as DEC-2563.2 for expressions).
             let Some(approved) = approved else {
-                at_apply += 1;
+                say(&probe.description, &counts, &pbps_db::ProbeAnswer::AtApply);
                 continue;
             };
             // Opening or closing the copy's transaction failing stops the
@@ -149,29 +163,7 @@ pub(crate) async fn run_probes_observed(
             approved
                 .check(conn, crate::pins::Check::BeforeProbes)
                 .await?;
-            match answer {
-                // The server's text is left out, as below (DECISIONS 455).
-                pbps_db::PourAnswer::Refused(code) => failures.push(format!(
-                    "{} fails on a stored row (SQLSTATE {code})",
-                    probe.description,
-                )),
-                pbps_db::PourAnswer::Unchecked(reason) => {
-                    unchecked += 1;
-                    eprintln!(
-                        "warning: could not check {} ({reason}); the engine will enforce it \
-                         during the apply",
-                        probe.description
-                    );
-                }
-                pbps_db::PourAnswer::Counted(totals) => {
-                    passed += 1;
-                    for (count, total) in pour.counts.iter().zip(totals) {
-                        if total > 0 {
-                            failures.push(format!("{total} {}", count.description));
-                        }
-                    }
-                }
-            }
+            say(&probe.description, &counts, &answer);
             continue;
         }
         let answer = probe_query(conn, dialect, &probe.sql).await?;
@@ -180,52 +172,11 @@ pub(crate) async fn run_probes_observed(
                 .check(conn, crate::pins::Check::BeforeProbes)
                 .await?;
         }
-        let rows = match answer {
-            Ok(rows) => rows,
-            // The server's text is left out: it quotes the value it could not
-            // convert, and this failure may be recorded (DECISIONS 455).
-            Err(e) if probe.refuses_when_it_fails => {
-                let code = e.server_error_code();
-                failures.push(format!(
-                    "{} fails on a stored row (SQLSTATE {})",
-                    probe.description,
-                    code.as_deref().unwrap_or("unknown")
-                ));
-                continue;
-            }
-            Err(e) => {
-                unchecked += 1;
-                eprintln!(
-                    "warning: could not check {} ({e}); the engine will enforce it during the apply",
-                    probe.description
-                );
-                continue;
-            }
-        };
-        // A query that answered but whose count cannot be read is in exactly
-        // the same position as one that failed: nobody looked. Defaulting to
-        // zero read that silence as "no rows violate this" — the one answer a
-        // gate must never give by accident — and, worse, the probe was then
-        // counted among those that *passed*.
-        let count = match rows
-            .first()
-            .and_then(|r| r.try_get_at::<i32>(0).ok().flatten())
-        {
-            Some(c) => c,
-            None => {
-                unchecked += 1;
-                eprintln!(
-                    "warning: {} returned no readable count; the engine will enforce it during \
-                     the apply",
-                    probe.description
-                );
-                continue;
-            }
-        };
-        passed += 1;
-        if count > 0 {
-            failures.push(format!("{count} {}", probe.description));
-        }
+        say(
+            &probe.description,
+            &[probe.description.as_str()],
+            &counted(answer, probe.refuses_when_it_fails),
+        );
     }
     if !failures.is_empty() {
         bail!(
@@ -318,6 +269,90 @@ pub(super) async fn probe_query(
         .await
         .context("could not close the transaction a pre-flight probe ran in")?;
     Ok(rows)
+}
+
+/// A counting probe's answer as a [`pbps_db::ProbeAnswer`]: what
+/// `probe_query` returned, for a probe whose failure refuses the plan when
+/// `refuses` is set.
+fn counted(
+    answer: Result<Vec<pbps_db::Row>, pbps_db::DbError>,
+    refuses: bool,
+) -> pbps_db::ProbeAnswer {
+    match answer {
+        // A query that answered but whose count cannot be read is in exactly
+        // the same position as one that failed: nobody looked. Defaulting to
+        // zero read that silence as "no rows violate this", the one answer a
+        // gate must never give by accident.
+        Ok(rows) => match rows
+            .first()
+            .and_then(|r| r.try_get_at::<i32>(0).ok().flatten())
+        {
+            Some(n) => pbps_db::ProbeAnswer::Counted {
+                totals: vec![i64::from(n)],
+                complete: true,
+            },
+            None => pbps_db::ProbeAnswer::unchecked("it returned no readable count"),
+        },
+        // The server's text is left out: it quotes the value it could not
+        // convert, and this failure may be recorded (DECISIONS 455).
+        Err(e) if refuses => pbps_db::ProbeAnswer::Refused {
+            sqlstate: e
+                .server_error_code()
+                .unwrap_or_else(|| "unknown".to_owned()),
+        },
+        Err(e) => pbps_db::ProbeAnswer::unchecked(e.to_string()),
+    }
+}
+
+/// How one probe's answer is said.
+#[derive(Debug, PartialEq, Eq)]
+pub(crate) enum Worded {
+    /// The lines of a refusal: the plan does not run.
+    Fails(Vec<String>),
+    /// Every count is zero.
+    Passed,
+    /// The warning that nothing was learnt; the engine enforces the change.
+    Unchecked(String),
+    /// Asked at apply, on a copy this run does not make.
+    AtApply,
+}
+
+/// Words one probe's answer, the same way for apply and `plan --db`, text and
+/// JSON (#3570). `counts` names what each of the answer's totals counts, in
+/// order. A count read before a pour stopped is a lower bound and says "at
+/// least"; a refusal names its SQLSTATE and never the server's text
+/// (DECISIONS 455).
+pub(crate) fn word(description: &str, counts: &[&str], answer: &pbps_db::ProbeAnswer) -> Worded {
+    let unchecked = |reason: &str| {
+        Worded::Unchecked(format!(
+            "could not check {description} ({reason}); the engine will enforce it during the apply"
+        ))
+    };
+    match answer {
+        pbps_db::ProbeAnswer::Refused { sqlstate } => Worded::Fails(vec![format!(
+            "{description} fails on a stored row (SQLSTATE {sqlstate})"
+        )]),
+        pbps_db::ProbeAnswer::Unchecked { reason } => unchecked(reason),
+        pbps_db::ProbeAnswer::AtApply => Worded::AtApply,
+        pbps_db::ProbeAnswer::Counted { totals, complete } => {
+            let bound = if *complete { "" } else { "at least " };
+            let lines: Vec<String> = counts
+                .iter()
+                .zip(totals)
+                .filter(|(_, total)| **total > 0)
+                .map(|(count, total)| format!("{bound}{total} {count}"))
+                .collect();
+            if !lines.is_empty() {
+                Worded::Fails(lines)
+            } else if *complete {
+                Worded::Passed
+            } else {
+                // A stop with nothing counted before it is not a pass: the
+                // rows past the stop were never read.
+                unchecked("the copy stopped before every row was read")
+            }
+        }
+    }
 }
 
 /// §7.5: a plan containing a non-transactional statement fails before it runs.
@@ -726,4 +761,96 @@ pub(crate) async fn recheck_extension_creates(
         problems.join("; ")
     );
     Ok(())
+}
+
+#[cfg(test)]
+mod tests {
+    use super::{Worded, word};
+    use pbps_db::ProbeAnswer;
+
+    const CONVERSION: &str = "the conversion of app.t.v";
+    const COUNTS: [&str; 2] = ["existing NULLs in app.t.v", "duplicates in app.t.k"];
+
+    /// Every kind of answer is worded by its kind, through the one function
+    /// apply and `plan --db` share: a count is a number, a count read before a
+    /// stop says "at least", a refusal names its SQLSTATE, a question left to
+    /// apply is tallied as one (#3570).
+    #[test]
+    fn every_answer_is_worded_by_its_kind() {
+        let cases = [
+            (
+                ProbeAnswer::Counted {
+                    totals: vec![3, 2],
+                    complete: false,
+                },
+                Worded::Fails(vec![
+                    "at least 3 existing NULLs in app.t.v".to_owned(),
+                    "at least 2 duplicates in app.t.k".to_owned(),
+                ]),
+            ),
+            (
+                ProbeAnswer::Refused {
+                    sqlstate: "22003".to_owned(),
+                },
+                Worded::Fails(vec![
+                    "the conversion of app.t.v fails on a stored row (SQLSTATE 22003)".to_owned(),
+                ]),
+            ),
+            (
+                ProbeAnswer::unchecked("SQLSTATE 57014"),
+                Worded::Unchecked(
+                    "could not check the conversion of app.t.v (SQLSTATE 57014); the engine \
+                     will enforce it during the apply"
+                        .to_owned(),
+                ),
+            ),
+            (ProbeAnswer::AtApply, Worded::AtApply),
+            (
+                ProbeAnswer::Counted {
+                    totals: vec![0, 0],
+                    complete: true,
+                },
+                Worded::Passed,
+            ),
+        ];
+        for (answer, expected) in cases {
+            assert_eq!(word(CONVERSION, &COUNTS, &answer), expected, "{answer:?}");
+        }
+    }
+
+    /// Negative: a count from a pour that read every batch stays a plain
+    /// number, and only the non-zero counts are said.
+    #[test]
+    fn a_complete_count_is_a_plain_number() {
+        let worded = word(
+            CONVERSION,
+            &COUNTS,
+            &ProbeAnswer::Counted {
+                totals: vec![0, 4],
+                complete: true,
+            },
+        );
+        assert_eq!(
+            worded,
+            Worded::Fails(vec!["4 duplicates in app.t.k".to_owned()])
+        );
+    }
+
+    /// Negative: a stop with nothing counted before it is never a pass, since
+    /// the rows past the stop were never read.
+    #[test]
+    fn an_incomplete_count_of_nothing_is_unchecked_and_not_passed() {
+        let worded = word(
+            CONVERSION,
+            &COUNTS,
+            &ProbeAnswer::Counted {
+                totals: vec![0, 0],
+                complete: false,
+            },
+        );
+        assert!(
+            matches!(&worded, Worded::Unchecked(w) if w.contains("stopped before every row was read")),
+            "{worded:?}"
+        );
+    }
 }

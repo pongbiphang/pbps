@@ -1017,7 +1017,7 @@ impl Conn {
     /// The outer error is the framing's: a transaction that cannot open or
     /// close is not an answer about the data, and one left open would take
     /// the plan's own `BEGIN` inside it.
-    pub async fn pour(&mut self, pour: &pbps_dialect::Pour) -> Result<PourAnswer, DbError> {
+    pub async fn pour(&mut self, pour: &pbps_dialect::Pour) -> Result<ProbeAnswer, DbError> {
         self.begin(&pour.framing).await?;
         let answer = self.pour_batches(pour).await;
         self.rollback(&pour.framing).await?;
@@ -1029,25 +1029,25 @@ impl Conn {
     /// A batch that stops with no answer after earlier ones counted rows that
     /// break the change keeps those counts: the rows still break it, and the
     /// plan is refused by them (DEC-3442.3).
-    async fn pour_batches(&mut self, pour: &pbps_dialect::Pour) -> PourAnswer {
+    async fn pour_batches(&mut self, pour: &pbps_dialect::Pour) -> ProbeAnswer {
         let batches = match self.query(&pour.batches).await {
             Ok(rows) => rows,
             Err(e) => return stopped(&e),
         };
         // No batch is no row read, which is not "every value converts".
         if batches.is_empty() {
-            return PourAnswer::Unchecked("the table gave no batch to read".to_owned());
+            return ProbeAnswer::unchecked("the table gave no batch to read");
         }
         let mut totals = vec![0i64; pour.counts.len()];
         for batch in &batches {
             if let Some(reason) = batch.try_get_at::<&str>(2).ok().flatten() {
-                return PourAnswer::Unchecked(reason.to_owned());
+                return ProbeAnswer::unchecked(reason);
             }
             let (Some(first), Some(end)) = (
                 batch.try_get_at::<i64>(0).ok().flatten(),
                 batch.try_get_at::<i64>(1).ok().flatten(),
             ) else {
-                return PourAnswer::Unchecked("a batch came back without its bounds".to_owned());
+                return ProbeAnswer::unchecked("a batch came back without its bounds");
             };
             for statement in &pour.before {
                 if let Err(e) = self.execute(statement).await {
@@ -1059,7 +1059,7 @@ impl Conn {
                 .await
             {
                 return match e.server_error_code() {
-                    Some(code) if pour.refuses(&code) => PourAnswer::Refused(code),
+                    Some(sqlstate) if pour.refuses(&sqlstate) => ProbeAnswer::Refused { sqlstate },
                     _ => stopped_after(&totals, &e),
                 };
             }
@@ -1072,10 +1072,13 @@ impl Conn {
                 match read {
                     Some(n) => *total += i64::from(n),
                     None if totals.iter().any(|t| *t > 0) => {
-                        return PourAnswer::Counted(totals);
+                        return ProbeAnswer::Counted {
+                            totals,
+                            complete: false,
+                        };
                     }
                     None => {
-                        return PourAnswer::Unchecked(format!(
+                        return ProbeAnswer::unchecked(format!(
                             "{} returned no readable count",
                             count.description
                         ));
@@ -1088,16 +1091,23 @@ impl Conn {
                 }
             }
         }
-        PourAnswer::Counted(totals)
+        ProbeAnswer::Counted {
+            totals,
+            complete: true,
+        }
     }
 }
 
 /// A stop after earlier batches counted rows that break the change: those
-/// counts, read before the stop, so the plan is still refused by them.
+/// counts, read before the stop, so the plan is still refused by them, and
+/// marked incomplete, since rows past the stop were never read (#3570).
 /// Otherwise [`stopped`].
-fn stopped_after(totals: &[i64], e: &DbError) -> PourAnswer {
+fn stopped_after(totals: &[i64], e: &DbError) -> ProbeAnswer {
     if totals.iter().any(|t| *t > 0) {
-        PourAnswer::Counted(totals.to_vec())
+        ProbeAnswer::Counted {
+            totals: totals.to_vec(),
+            complete: false,
+        }
     } else {
         stopped(e)
     }
@@ -1108,8 +1118,8 @@ fn stopped_after(totals: &[i64], e: &DbError) -> PourAnswer {
 /// routine's message or an event trigger's created since the batches were
 /// read (DECISIONS 455). An error that never reached the server, a closed
 /// connection, has no code and keeps its own text.
-fn stopped(e: &DbError) -> PourAnswer {
-    PourAnswer::Unchecked(match e.server_error_code() {
+fn stopped(e: &DbError) -> ProbeAnswer {
+    ProbeAnswer::unchecked(match e.server_error_code() {
         Some(code) => {
             format!("the copy stopped on SQLSTATE {code}, which is not a value the change refuses")
         }
@@ -1117,19 +1127,36 @@ fn stopped(e: &DbError) -> PourAnswer {
     })
 }
 
-/// What pouring the rows into an empty copy answered (ADR-0021).
+/// What one pre-flight probe answered, by a count or by pouring the rows into
+/// an empty copy (ADR-0021). Every surface that reports an answer words it
+/// through one function, `deploy::execution::word` in pbps-cli, so an answer
+/// added here is said the same way everywhere (#3570).
 #[derive(Debug, Clone, PartialEq, Eq)]
-pub enum PourAnswer {
+pub enum ProbeAnswer {
     /// The engine refused a value, with this SQLSTATE: the change fails on a
     /// stored row. The server's text is not kept, since it quotes the value
     /// (DECISIONS 455).
-    Refused(String),
+    Refused { sqlstate: String },
     /// Nothing was learnt about the data, and why.
-    Unchecked(String),
-    /// Every value went in; each count of the pour, summed over the batches.
-    /// After a batch that stopped with no answer, the counts of the batches
-    /// before it, at least one of them non-zero: a lower bound.
-    Counted(Vec<i64>),
+    Unchecked { reason: String },
+    /// Each count of the probe, summed over a pour's batches. `complete` is
+    /// false when a batch stopped with no answer after earlier ones counted
+    /// rows that break the change: the counts are of the rows read before the
+    /// stop, a lower bound, and at least one of them is non-zero (DEC-3442.3).
+    Counted { totals: Vec<i64>, complete: bool },
+    /// Asked of the engine at apply, on a copy the plan does not make: a pour
+    /// runs the deployer's casts, so only an approved plan makes one
+    /// (ADR-0021).
+    AtApply,
+}
+
+impl ProbeAnswer {
+    /// Nothing was learnt, for this reason.
+    pub fn unchecked(reason: impl Into<String>) -> Self {
+        Self::Unchecked {
+            reason: reason.into(),
+        }
+    }
 }
 
 #[cfg(test)]

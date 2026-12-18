@@ -6874,3 +6874,25 @@ is not a value the change refuses, after earlier batches counted rows that
 break the change. Those rows still break it, so their counts are kept and the
 plan is refused by them, where an unchecked answer would let apply run into
 the same rows. The counts are of the rows read before the stop: a lower bound.
+
+<a id="dec-3570-1"></a>
+
+**DEC-3570.1. A pre-flight probe answers in one type, and one function words it for every surface (#3570).**
+Before the pour, every probe answered with a number of rows, and apply and
+`plan --db` each said it their own way. The pour added a refusal that carries
+only a SQLSTATE, a question left to apply, and a count read before a stop that
+is only a lower bound (DEC-3442.3). #3568's review rounds found nine findings
+of one class: a surface that worded one of these answers as if it were a plain
+row count.
+
+`pbps_db::ProbeAnswer` holds every answer: `Counted { totals, complete }`,
+`Refused { sqlstate }`, `Unchecked { reason }` and `AtApply`. A pour
+(`Conn::pour`) and a counting probe both produce it, and
+`deploy::execution::word` turns it into what is said. Apply and `plan --db`,
+text and JSON, all go through that function. A count read before a stop says
+"at least N"; a complete one stays a plain number; a refusal names its
+SQLSTATE and never the server's text (DECISIONS 455); an incomplete count of
+nothing is unchecked, never passed. An answer added later, such as the counts
+#3442 PR 3 asks of a replayed copy, is worded once there. `explain` describes
+the kinds of answer before any is given, so it shows none. The change is
+wording only: no plan is admitted or refused differently.
