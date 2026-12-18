@@ -684,10 +684,41 @@ pub fn reordered_by_the_plan(
     c: &Connection,
     changes: &[pbps_model::PlannedChange],
 ) -> Result<Option<String>, DbError> {
-    let sequence = crate::emit::table_rebuild::sequence(changes);
+    let mut sequence = crate::emit::table_rebuild::sequence(changes);
     if sequence.rebuilds.is_empty() {
         return Ok(None);
     }
+    // The database still holds a renamed table under its old name, and the
+    // plan's names are the new ones: a rename moves nothing in the order of the
+    // tables or the keys between them, so the sequence is read under the old
+    // ones (DEC-3544.4).
+    let renames: Vec<_> = changes
+        .iter()
+        .filter_map(|planned| {
+            if let pbps_model::Change::Table(pbps_model::TableChange::RenameTable {
+                from,
+                to,
+                ..
+            }) = &planned.change
+            {
+                Some((from, to))
+            } else {
+                None
+            }
+        })
+        .collect();
+    let held = |name: &mut pbps_model::TableName| {
+        if let Some((from, _)) = renames.iter().find(|(_, to)| *to == &*name) {
+            *name = (*from).clone();
+        }
+    };
+    for written in sequence.rebuilds.iter_mut().chain(&mut sequence.creates) {
+        held(&mut written.table);
+        for (_, key) in &mut written.foreign_keys {
+            held(&mut key.references_table);
+        }
+    }
+    sequence.trigger_tables.iter_mut().for_each(held);
     let triggers = triggers(c)?;
     let stored = triggers
         .iter()

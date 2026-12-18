@@ -3672,13 +3672,14 @@ The plan is refused by name, and no plan file is written:
   holds, or anything else in its stored text that a rebuild would not write
   back;
 - for a table with more rows than the cap on the step, 1,000,000;
-- where the plan also renames a column of the table, renames the table, or adds
-  or drops a column SQLite has no statement for: a rebuild is planned only where
-  the table keeps its name and every column under its name (DEC-2950.42). A
-  column `ADD COLUMN` takes is added by the same plan, and a column `DROP COLUMN`
-  takes is dropped by it, each as a part of the rebuild (DEC-3544.1,
-  DEC-3544.2); so is one dropped and added again under its own name
-  (DEC-3544.3). Offline too. The refusal asks
+- where the plan also renames a column of the table, or adds or drops a column
+  SQLite has no statement for: a rebuild is planned only where the table keeps
+  every column under its name (DEC-2950.42). A column `ADD COLUMN` takes is added
+  by the same plan, and a column `DROP COLUMN` takes is dropped by it, each as a
+  part of the rebuild (DEC-3544.1, DEC-3544.2); so is one dropped and added again
+  under its own name (DEC-3544.3). A table renamed beside the rebuild is renamed
+  by the engine's own statement first, and rebuilt under its new name
+  (DEC-3544.4). Offline too. The refusal asks
   for the column or name change and the other changes in separate plans, and
   promises nothing about them: each is checked when it is made, and may itself
   be refused (#3544). Where the add or drop can itself be made only by a

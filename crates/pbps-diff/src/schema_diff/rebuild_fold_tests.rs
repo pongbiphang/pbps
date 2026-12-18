@@ -491,8 +491,8 @@ fn refused(base: &(Schema, IdsFile), declared: &(Schema, IdsFile), table: &str) 
     connected
 }
 
-/// A rebuild is planned only where the table keeps its name and every column
-/// under its name, and each other plan is refused by what it would do and what
+/// A rebuild is planned only where the table keeps every column under its
+/// name, and each other plan is refused by what it would do and what
 /// needs the rebuild, with no route named (DEC-2950.42). A column added as
 /// `ADD COLUMN` takes it is no such change (DEC-3544.1); one only a rebuild
 /// could add is.
@@ -503,7 +503,7 @@ fn a_change_of_name_or_column_beside_a_rebuild_is_refused_by_name() {
     let separate = |said: &str, needing: &str| {
         format!(
             "the plan would {said}, beside what needs the table rebuilt ({needing}), and a \
-             rebuild is planned only where the table keeps its name and every column under its \
+             rebuild is planned only where the table keeps every column under its \
              name; make the column or name change and the other changes in separate plans; each \
              plan is checked when it is made, and may itself be refused (#3544)"
         )
@@ -561,9 +561,12 @@ fn a_change_of_name_or_column_beside_a_rebuild_is_refused_by_name() {
     for column in moved.1.columns.values_mut() {
         column.table = name("u");
     }
+    // A table renamed beside the rebuild is no such change: the engine's own
+    // rename runs first and the rebuild writes the table under its new name
+    // (DEC-3544.4).
     assert_eq!(
-        refused(&plain, &moved, "u"),
-        separate("rename the table from `app.t`", "alter column type")
+        steps(&plan(&plain, &moved, &facts(&[("t", 1)]))),
+        ["rename table t", "rebuild table u", "alter column type u"]
     );
 
     // A key's column with its constraint.

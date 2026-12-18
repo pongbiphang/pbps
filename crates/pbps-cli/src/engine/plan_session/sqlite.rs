@@ -53,8 +53,8 @@ pub(in crate::engine) fn sqlite_conn(
 /// (#2950, DEC-2950.34, DEC-2950.43). A foreign key in or out is no reason.
 fn refuse_rebuilds(c: &pbps_db::sqlite::Connection, changes: &ChangeSet) -> anyhow::Result<()> {
     use pbps_model::{Change, ModuleChange, TableChange};
-    // Each under its one name: a plan that renames a table holds no rebuild of
-    // it.
+    // Each under the name the database holds: a plan that renames a table
+    // rebuilds it under its new name, after the rename (DEC-3544.4).
     let rebuilds: Vec<_> = changes
         .changes
         .iter()
@@ -68,8 +68,23 @@ fn refuse_rebuilds(c: &pbps_db::sqlite::Connection, changes: &ChangeSet) -> anyh
                 ..
             }) = &planned.change
             {
+                let held = changes
+                    .changes
+                    .iter()
+                    .find_map(|renamed| {
+                        if let Change::Table(TableChange::RenameTable { from, to, .. }) =
+                            &renamed.change
+                            && to == name
+                        {
+                            Some(from)
+                        } else {
+                            None
+                        }
+                    })
+                    .unwrap_or(name);
                 return Some((
                     name,
+                    held,
                     layout,
                     *max_rows,
                     pbps_sqlite::rebuild::changes_the_key(before, after),
@@ -96,10 +111,10 @@ fn refuse_rebuilds(c: &pbps_db::sqlite::Connection, changes: &ChangeSet) -> anyh
         })
         .collect();
     let snapshot = pbps_sqlite::rebuild::Snapshot::read(c)?.without_triggers(&dropped_triggers);
-    for (name, layout, max_rows, key_changes) in rebuilds {
-        let why = match snapshot.refusal_to_plan(c, name, layout, max_rows)? {
+    for (name, held, layout, max_rows, key_changes) in rebuilds {
+        let why = match snapshot.refusal_to_plan(c, held, layout, max_rows)? {
             Some(why) => Some(why),
-            None if key_changes => pbps_sqlite::rebuild::moves_with_the_key(c, &name.name)?,
+            None if key_changes => pbps_sqlite::rebuild::moves_with_the_key(c, &held.name)?,
             None => None,
         };
         if let Some(why) = why {
