@@ -584,27 +584,31 @@ pub(crate) fn emit(changes: &[PlannedChange], head: usize) -> Sql {
         .keys()
         .filter(|column| in_place.contains(column));
     let mut out = Vec::new();
-    // The drops go ahead of the adds, so that a table at the engine's column
-    // limit has room for what is added, as the plan that drops first has. Only
-    // where they would take every column that stands do the adds go first: the
-    // engine refuses to drop the last one. Either order leaves what two plans
-    // leave: an added column goes to the end and a drop moves no other.
-    let drops_first = before
+    // One order: the drops go ahead of the adds, so that a table at the
+    // engine's column limit has room for what is added, as the plan that drops
+    // first has, except that where they would take every column the engine
+    // refuses to drop the last one while none stands: that one waits for the
+    // adds. Either way the result is what two plans leave: an added column goes
+    // to the end and a drop moves no other.
+    let behind = before
         .columns
         .keys()
-        .any(|column| !listed(early.iter().copied(), column));
-    if drops_first {
-        for column in &early {
-            out.extend(column::drop_column(name, column)?);
-        }
+        .all(|column| listed(early.iter().copied(), column))
+        .then(|| before.columns.keys().next_back())
+        .flatten();
+    let ahead: Vec<&ColumnName> = early
+        .iter()
+        .copied()
+        .filter(|column| Some(*column) != behind)
+        .collect();
+    for column in &ahead {
+        out.extend(column::drop_column(name, column)?);
     }
     for column in filled.clone() {
         out.extend(column::add(name, column, &written.columns[column])?);
     }
-    if !drops_first {
-        for column in &early {
-            out.extend(column::drop_column(name, column)?);
-        }
+    if let Some(column) = behind {
+        out.extend(column::drop_column(name, column)?);
     }
     for column in kept.iter().copied().chain(filled) {
         columns.push(local(column.raw())?);
@@ -616,8 +620,7 @@ pub(crate) fn emit(changes: &[PlannedChange], head: usize) -> Sql {
     // too, so one plan can need more room than the two plans it replaces. It is
     // said here by name, with the count, before any statement is run, and not
     // left to the engine's words at the rehearsal (#3544).
-    let at_the_adds =
-        before.columns.len() - if drops_first { early.len() } else { 0 } + in_place.len();
+    let at_the_adds = before.columns.len() - ahead.len() + in_place.len();
     let (written_width, copy_width) = (written.columns.len(), columns.len());
     let over = [
         (
@@ -633,25 +636,10 @@ pub(crate) fn emit(changes: &[PlannedChange], head: usize) -> Sql {
     .into_iter()
     .find(|(width, _)| *width > COLUMN_LIMIT);
     if let Some((width, what)) = over {
-        // A split helps only where the plans it makes fit: the drops that wait
-        // and the adds are what one plan holds that two do not.
-        let split_fits = [
-            copy_width - in_place.len(),
-            copy_width - late.len(),
-            written_width - in_place.len(),
-            written_width - late.len(),
-            before.columns.len() - early.len() - late.len() + in_place.len(),
-        ]
-        .into_iter()
-        .all(|width| width <= COLUMN_LIMIT);
-        let remedy = if split_fits {
-            "drop the columns in a plan of their own first"
-        } else {
-            "a table of that many columns cannot be rebuilt by SQLite's copy, which lists the \
-             rowid too; take columns away first"
-        };
+        // Facts only: whether another sequence of plans fits depends on keys and
+        // rowids this does not simulate.
         return Err(invalid(format!(
-            "the rebuild of `{shown}`: {}, and SQLite allows {COLUMN_LIMIT}; {remedy} (#3544)",
+            "the rebuild of `{shown}`: {}, and SQLite allows {COLUMN_LIMIT} (#3544)",
             what.replace("{n}", &width.to_string())
         )));
     }

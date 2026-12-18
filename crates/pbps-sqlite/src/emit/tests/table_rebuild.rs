@@ -1310,7 +1310,8 @@ fn a_drop_goes_ahead_of_an_add_unless_it_would_take_the_last_column() {
             "ALTER TABLE main.\"t\" ADD COLUMN \"d\" text;"
         ]
     );
-    // Negative: every column goes, so the add comes first.
+    // Every column goes: all the drops but the last, then the add, then the last,
+    // which the engine refuses while no column stands.
     let before = table(&[("a", col("text")), ("b", col("text"))]);
     let after = table(&[("d", col("text"))]);
     let out = emitted(&[
@@ -1323,8 +1324,8 @@ fn a_drop_goes_ahead_of_an_add_unless_it_would_take_the_last_column() {
     assert_eq!(
         order(&out),
         [
-            "ALTER TABLE main.\"t\" ADD COLUMN \"d\" text;",
             "ALTER TABLE main.\"t\" DROP COLUMN \"a\";",
+            "ALTER TABLE main.\"t\" ADD COLUMN \"d\" text;",
             "ALTER TABLE main.\"t\" DROP COLUMN \"b\";"
         ]
     );
@@ -1505,20 +1506,20 @@ fn a_rebuild_that_needs_more_columns_than_sqlite_allows_is_refused_by_name_for_e
             }
             let why = emitted(&one).expect_err(&said).to_string();
             assert!(why.contains("SQLite allows 2000"), "{said}: {why}");
-            // Which of the three is over, with its count, and a split advised
-            // only where it fits: at 1,999 it does, at 2,000 it does not.
-            let (named, split) = if width == 1999 {
-                ("its copy would list 2001 columns, the rowid included", true)
+            // Which of the three is over, with its count and the limit, and no
+            // advice: whether another sequence fits depends on keys and rowids.
+            let named = if width == 1999 {
+                "its copy would list 2001 columns, the rowid included"
             } else {
-                (
-                    "the table would hold 2001 columns while the adds run",
-                    false,
-                )
+                "the table would hold 2001 columns while the adds run"
             };
             assert!(why.contains(named), "{said}: {why}");
-            assert_eq!(
-                why.contains("in a plan of their own first"),
-                split,
+            assert!(
+                why.contains("and SQLite allows 2000 (#3544)"),
+                "{said}: {why}"
+            );
+            assert!(
+                !why.contains("plan of their own") && !why.contains("first"),
                 "{said}: {why}"
             );
             // The two plans: the holder and the column, then the add and retype.
@@ -1573,14 +1574,88 @@ fn a_rebuild_that_drops_and_adds_nothing_at_the_limit_names_the_copy_and_no_spli
         why.contains("its copy would list 2001 columns, the rowid included"),
         "{why}"
     );
-    assert!(why.contains("cannot be rebuilt by SQLite's copy"), "{why}");
-    assert!(!why.contains("plan of their own"), "{why}");
+    assert!(why.contains("and SQLite allows 2000 (#3544)"), "{why}");
+    assert!(
+        !why.contains("plan of their own") && !why.contains("first"),
+        "{why}"
+    );
     // Negative: one column fewer is rebuilt.
     emitted(&[
         rebuild(&width(1999, "text"), &width(1999, "integer")),
         retype("c0", "text", "integer"),
     ])
     .expect("1,999 columns and the rowid fit");
+}
+
+/// Every column replaced by new ones that `ADD COLUMN` takes, beside a rebuild
+/// that a unique constraint asks for: the drops go ahead of the adds but the
+/// last of them, which the engine would refuse while no column stands, and that
+/// one goes right after the adds. So the table holds at most one old column
+/// beside the new ones, and the result is what the declaration asks (#3544).
+#[test]
+fn a_table_whose_every_column_is_replaced_never_holds_all_of_both_at_once() {
+    let new_columns: Vec<String> = (0..1999).map(|i| format!("n{i}")).collect();
+    let before = table(&[("a", col("text")), ("b", col("text"))]);
+    let mut after = table(
+        &new_columns
+            .iter()
+            .map(|n| (n.as_str(), col("text")))
+            .collect::<Vec<_>>(),
+    );
+    after.unique.insert(
+        "uq".into(),
+        UniqueConstraint {
+            columns: vec!["n0".into()],
+            filegroup: None,
+            storage_parameters: Default::default(),
+        },
+    );
+    let mut changes = vec![rebuild(&before, &after)];
+    changes.extend(new_columns.iter().map(|n| add_column(n, col("text"))));
+    changes.push(PlannedChange::new(Change::Constraint(
+        ConstraintChange::AddUnique {
+            table: tn("t"),
+            name: "uq".into(),
+            constraint: unique("n0"),
+            clustered: false,
+        },
+    )));
+    changes.extend([drop_column("a"), drop_column("b")]);
+    let out = emitted(&changes).expect("a table of 1,999 columns and a rowid fits");
+    let order: Vec<&str> = out
+        .iter()
+        .filter(|s| s.sql.contains("ADD COLUMN") || s.sql.contains("DROP COLUMN"))
+        .map(|s| {
+            if s.sql.contains("DROP COLUMN \"a\"") {
+                "drop a"
+            } else if s.sql.contains("DROP COLUMN \"b\"") {
+                "drop b"
+            } else {
+                "add"
+            }
+        })
+        .collect();
+    assert_eq!(
+        order.first(),
+        Some(&"drop a"),
+        "the drops but the last come first"
+    );
+    assert_eq!(order.last(), Some(&"drop b"), "the last waits for the adds");
+    assert_eq!(order.iter().filter(|o| **o == "add").count(), 1999);
+    let mut fresh = crate::tests::Fresh::memory();
+    let c = fresh.connection();
+    c.execute_batch("CREATE TABLE t(a text, b text); INSERT INTO t VALUES ('x', 'y');")
+        .unwrap();
+    run(c, &out).expect("runs");
+    assert_eq!(
+        rows(c, "SELECT count(*) FROM pragma_table_xinfo('t')", &[]),
+        vec![vec!["1999"]]
+    );
+    assert_eq!(
+        rows(c, "SELECT name FROM pragma_table_xinfo('t') LIMIT 2", &[]),
+        vec![vec!["n0"], vec!["n1"]]
+    );
+    assert_eq!(rows(c, "SELECT count(*) FROM t", &[]), vec![vec!["1"]]);
 }
 
 #[test]
