@@ -497,27 +497,37 @@ fn a_column_a_key_holds_is_copied_by_the_rebuild_and_dropped_behind_it() {
     );
     assert!(out.last().expect("last").sql.contains("DROP COLUMN"));
 
-    // Negative: a replaced column that a check holds is dropped after the
-    // rebuild, where the add before it would name the column twice.
+    // A replaced column that a check spells is no refusal of ours: a check is
+    // text, so the drop is written ahead of the add and the engine judges it at
+    // the rehearsal (DEC-3544.3). A key, a unique constraint or an index holds
+    // it as a fact, and that is refused by name (the test of its own).
     let replaced = emitted(&[
         rebuild(&checked, &checked),
         drop_column("c"),
         add_column("c", col("text")),
     ])
-    .expect_err("replaced")
-    .to_string();
+    .expect("emits");
+    let engine = sql_text(&replaced);
     assert!(
-        replaced.contains("dropped and added in one plan") && replaced.contains("waits"),
-        "{replaced}"
+        engine[0].contains("DROP COLUMN") && engine[1].contains("ADD COLUMN"),
+        "{engine:?}"
     );
 
     // The same name in another case is one name, and a check that reads a column
     // by a quoted name holding a double quote holds it as the bare spelling does.
+    let unique = |column: &str| UniqueConstraint {
+        columns: vec![column.into()],
+        storage_parameters: Default::default(),
+        filegroup: None,
+    };
+    let mut keyed = checked.clone();
+    keyed.unique.insert("uq".into(), unique("c"));
     let mut recased = checked.clone();
     recased.columns.shift_remove("c");
     recased.columns.insert("C".into(), col("text"));
     let upper = emitted(&[
-        rebuild(&checked, &recased),
+        rebuild(&keyed, &recased),
+        drop_unique("uq"),
         drop_column("c"),
         add_column("C", col("text")),
     ])
@@ -2999,4 +3009,113 @@ fn the_order_of_drops_and_adds_runs_where_it_is_given_and_no_order_runs_where_it
     }
     eprintln!("cases: {ran} ran, {refused} refused, {permutations_tried} permutations tried");
     assert!(ran > 0 && refused > 0);
+}
+
+/// A replaced column waits for the rebuild only where a fact holds it: a name a
+/// key, a unique constraint or an index lists. What a check or a predicate says
+/// is text, read by a scanner that holds more than the engine reads (a function,
+/// a type, a collation, a qualifier, a comment that spells the name), so it only
+/// chooses the route: the drop is written ahead of the add, and the engine
+/// judges it at the rehearsal, as it judges the first of two plans (DEC-3544.3).
+/// Each case below is one the engine runs as DROP then ADD (measured).
+#[test]
+fn a_replaced_column_waits_for_the_rebuild_where_a_fact_holds_it_and_not_where_a_text_may() {
+    let predicate = |text: &str| {
+        let mut i = index("b");
+        i.filter = Some(text.into());
+        i
+    };
+    let on = |t: &mut Table, text: &str| {
+        t.checks.insert(
+            "ck".into(),
+            CheckConstraint {
+                expression: text.into(),
+            },
+        );
+    };
+    let replaced = |name: &str, setup: &dyn Fn(&mut Table)| {
+        let mut before = table(&[("a", col("text")), ("b", col("text")), (name, col("text"))]);
+        setup(&mut before);
+        let mut after = table(&[
+            ("a", col("integer")),
+            ("b", col("text")),
+            (name, col("integer")),
+        ]);
+        setup(&mut after);
+        emitted(&[
+            rebuild(&before, &after),
+            retype("a", "text", "integer"),
+            drop_column(name),
+            add_column(name, col("integer")),
+        ])
+    };
+    // Text that the scanner holds and the engine does not read as the column,
+    // and text that truly reads it: both are written drop, add, then the rebuild.
+    let texts: [(&str, &str, &str); 8] = [
+        ("function name", "length", "length(b) > 0"),
+        ("string literal", "c", "b <> 'c'"),
+        ("type name", "c", "CAST(b AS c) IS NOT NULL"),
+        ("collation name", "c", "b = 'x' COLLATE c"),
+        ("json path string", "c", "b->'c' IS NOT NULL"),
+        ("comment", "c", "b > 0 /* c */"),
+        ("a check that reads it", "c", "c > 0"),
+        ("column of that name beside a call", "length", "length > 0"),
+    ];
+    for (label, name, text) in texts {
+        let out = replaced(name, &|t| on(t, text)).unwrap_or_else(|e| panic!("{label}: {e}"));
+        let sql = sql_text(&out);
+        let at = |what: &str| {
+            sql.iter()
+                .position(|s| s.contains(what))
+                .unwrap_or_else(|| panic!("{label}: no {what} in {sql:?}"))
+        };
+        assert!(
+            at("DROP COLUMN") < at("ADD COLUMN") && at("ADD COLUMN") < at("CREATE TABLE"),
+            "{label}: {sql:?}"
+        );
+    }
+    for (label, name, text) in [
+        ("an index predicate", "length", predicate("length(b) > 0")),
+        ("an index predicate that reads it", "c", predicate("c > 0")),
+    ] {
+        let out = replaced(name, &|t| {
+            t.indexes.insert("i".into(), text.clone());
+        })
+        .unwrap_or_else(|e| panic!("{label}: {e}"));
+        let sql = sql_text(&out);
+        assert!(
+            sql[0].contains("DROP COLUMN") && sql[1].contains("ADD COLUMN"),
+            "{label}: {sql:?}"
+        );
+    }
+    // Negative: a fact that holds the old column has no order (the rebuild takes
+    // it away, and the new column cannot be added while the old one stands).
+    type Setup<'a> = &'a dyn Fn(&mut Table);
+    let facts: [(&str, Setup); 3] = [
+        ("a unique constraint", &|t: &mut Table| {
+            t.unique.insert(
+                "uq".into(),
+                UniqueConstraint {
+                    columns: vec!["c".into()],
+                    storage_parameters: Default::default(),
+                    filegroup: None,
+                },
+            );
+        }),
+        ("an index column", &|t: &mut Table| {
+            t.indexes.insert("i".into(), index("c"));
+        }),
+        ("an index include", &|t: &mut Table| {
+            let mut i = index("b");
+            i.include = vec!["c".into()];
+            t.indexes.insert("i".into(), i);
+        }),
+    ];
+    for (label, setup) in facts {
+        let said = replaced("c", setup).expect_err(label).to_string();
+        assert!(
+            said.contains("the drop waits for the rebuild"),
+            "{label}: {said}"
+        );
+    }
 }

@@ -7391,3 +7391,76 @@ fn every_column_dropped_with_one_replaced_waits_on_a_column_that_is_not() {
     assert_eq!(made[2], ["b", "d"]);
     assert_eq!(made[4], ["ok"]);
 }
+
+const ROWS_LENGTH: &str =
+    "INSERT INTO t(rowid, a, b, length) VALUES (7, 1, 'x', 'p'), (40, 2, 'y', 'q')";
+const CHECK_LENGTH: &str = "checks:\n  ck: {expression: \"length(b) > 0\"}\n";
+const CHECK_ON_C: &str = "checks:\n  ck: {expression: \"c > 0\"}\n";
+
+/// A check that spells the replaced column is read by the plan's own check of
+/// what a drop leaves standing (DEC-3272.1), before any emitter: it holds the
+/// name in a call as it does in a real read, and refuses the one plan and the
+/// first of two plans alike, in the same words. The emitter's route for a
+/// text-held column is therefore only reached where the plan drops the check,
+/// and it is never stricter than two plans for the scanner's false positives
+/// (DEC-3544.3).
+#[test]
+fn a_check_that_spells_the_replaced_column_refuses_one_plan_and_two_alike() {
+    let words = "is dropped while the check holds it";
+    for (tag, name, rows, check) in [
+        ("fn", "length", ROWS_LENGTH, CHECK_LENGTH),
+        (
+            "read",
+            "c",
+            "INSERT INTO t(rowid, a, b, c) VALUES (7, 1, 'x', 1), (40, 2, 'y', 2)",
+            CHECK_ON_C,
+        ),
+    ] {
+        let col = Some((name, C_TEXT));
+        let p = SqliteProject::new(&format!("rp-spell-{tag}"));
+        p.write_schema("main.t.yml", &replaced_text("integer", col, check));
+        let p = deployed(p, rows, &[]);
+        // The first of two plans: the column goes, the check stays.
+        p.write_schema("main.t.yml", &replaced_text("integer", None, check));
+        dropped(&p, &format!("main.t.{name}"));
+        p.pbps(&["plan"]);
+        committed(&p);
+        refused_against_the_database(&p, words);
+        // One plan: the column is declared again.
+        p.write_schema("main.t.yml", &replaced_text("text", col, check));
+        p.pbps(&["plan"]);
+        committed(&p);
+        refused_against_the_database(&p, words);
+    }
+}
+
+/// A check the plan drops that reads the replaced column is made by two plans
+/// and refused as one: the check goes with the rebuild, which comes after the
+/// drop that the add waits for. The drop is written ahead of the add as the
+/// first of two plans writes it, and the engine refuses it while the check
+/// stands. The one place one plan is stricter than two (DEC-3544.3).
+#[test]
+fn a_check_the_plan_drops_that_reads_the_replaced_column_is_judged_by_the_engine() {
+    let c = Some(("c", C_TEXT));
+    let check = "checks:\n  ck: {expression: \"c <> ''\"}\n";
+    let p = SqliteProject::new("rp-read-dropped");
+    p.write_schema("main.t.yml", &replaced_text("integer", c, check));
+    let p = deployed(p, ROWS, &[]);
+    p.write_schema("main.t.yml", &replaced_text("integer", None, ""));
+    dropped(&p, "main.t.c");
+    p.pbps(&["plan"]);
+    p.write_schema("main.t.yml", &replaced_text("text", c, ""));
+    p.pbps(&["plan"]);
+    committed(&p);
+    refused_against_the_database(&p, "no such column: c");
+    // The two plans: the column and the check go, then the column is added.
+    p.write_schema("main.t.yml", &replaced_text("integer", None, ""));
+    dropped(&p, "main.t.c");
+    one_plan(&p, "first.plan.json", REBUILD);
+    p.write_schema("main.t.yml", &replaced_text("text", c, ""));
+    one_plan(&p, "second.plan.json", REBUILD);
+    assert_eq!(
+        names(&p.db, "SELECT name FROM pragma_table_xinfo('t')"),
+        ["a", "b", "c"]
+    );
+}

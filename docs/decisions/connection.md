@@ -3931,13 +3931,33 @@ nothing, and then the trait drops the defaults.
   and leaves the declared columns, where none is given no permutation of the same
   statements runs (the case count is printed).
 - **Two shapes are refused by name before the order is asked** (the emitter, at
-  the plan): (1) the old column is held by what the rebuild takes away (a key, a
-  unique constraint, a foreign key, a check or an index), so its drop waits for
-  the rebuild and the add cannot run while the old column stands; (2) the new
-  column is one only the rebuild could write, so the written table would hold the
-  name twice; the differ already says that column is not built yet. A table's
-  only column replaced under its own name is refused earlier by the differ
-  (every engine). The refusals state the fact and name no other plans.
+  the plan): (1) the old column is held by a FACT the rebuild takes away (a name
+  in the primary key, a unique constraint, a foreign key, an index's columns or
+  `include`), so its drop waits for the rebuild and the add cannot run while the
+  old column stands; (2) the new column is one only the rebuild could write, so
+  the written table would hold the name twice; the differ already says that
+  column is not built yet. A table's only column replaced under its own name is
+  refused earlier by the differ (every engine). The refusals state the fact and
+  name no other plans.
+- **A refusal by name rests on a fact, a text only chooses a route.** A check, an
+  index predicate or an expression key is read as text by a scanner that holds
+  more than the engine reads: measured, a function named like the column
+  (`length(b)`), a string `'c'`, a type name (`CAST(b AS c)`), a collation
+  (`COLLATE c`), a JSON path string and a comment each hold the name for the
+  scanner, and the engine runs `DROP COLUMN` then `ADD COLUMN` over each. So for
+  a replaced column a text hold chooses nothing: the drop is written ahead of the
+  add and the engine judges it at the rehearsal, as it judges the first of two
+  plans. Where the text truly reads the column, the engine refuses it while the
+  check stands (`error in table t after drop column: no such column: c`). A plain
+  drop keeps its rule (a text or a fact moves the drop behind the rebuild).
+  In the CLI the plan's own check of what a drop leaves standing (DEC-3272.1)
+  reads a check with the same scanner and refuses first, one plan and the first
+  of two alike (`is dropped while the check holds it`), so the emitter meets a
+  text-held replaced column only where the plan drops the check too. There is the
+  one place one plan is stricter than two: the check goes with the rebuild, after
+  the drop the add waits for, so the engine refuses the one plan with `no such
+  column: c`, and the two plans run (the first drops the column and the check,
+  the second adds the column). Pinned, and left.
 - **More than two plans in one place.** The rebuild writes the table in the
   declared order. A column replaced beside a new one, as `(a)` made `(a, d)` with
   a new `a`, runs as `ADD d; DROP a; ADD a` and leaves `a, d`; the two plans (add

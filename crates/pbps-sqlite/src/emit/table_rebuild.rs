@@ -430,6 +430,7 @@ pub(crate) fn emit(changes: &[PlannedChange], head: usize) -> Sql {
     // writes the column once more where it stood, as the plan that releases
     // the column would (DEC-3544.2).
     let (mut early, mut late): (Vec<&ColumnName>, Vec<&ColumnName>) = (Vec::new(), Vec::new());
+    let mut in_place_drops: Vec<&ColumnName> = Vec::new();
     for planned in parts(changes, head, name) {
         if let Change::Column(ColumnChange::AddColumn { name, .. }) = &planned.change {
             added.insert(name);
@@ -440,11 +441,19 @@ pub(crate) fn emit(changes: &[PlannedChange], head: usize) -> Sql {
         if let Change::Column(ColumnChange::DropColumn { column, .. }) = &planned.change
             && need::reason(&planned.change).is_none()
         {
-            if held(before, &column.name) {
-                late.push(&column.name);
-            } else {
-                early.push(&column.name);
-            }
+            in_place_drops.push(&column.name);
+        }
+    }
+    // A column dropped and added again is replaced, and its drop waits for the
+    // rebuild only where a fact holds it: an approximate reading of a check's
+    // text must not refuse what the engine runs (`length(b)` beside a column
+    // `length`), so a text-held one is dropped early and the engine judges it
+    // at the rehearsal, as it judges the first of two plans (DEC-3544.3).
+    for column in in_place_drops {
+        if held(before, column, listed(added.iter().copied(), column)) {
+            late.push(column);
+        } else {
+            early.push(column);
         }
     }
     // One name dropped and added is a replaced column: the plans that make it
@@ -714,11 +723,14 @@ pub(crate) fn emit(changes: &[PlannedChange], head: usize) -> Sql {
 /// `DROP COLUMN` refuses while it stands. A check or a predicate is read as
 /// text, by the scanner the order uses, which may hold more than reads (it only
 /// moves the drop behind the rebuild, where it is as right) and holds a name in
-/// any of the engine's spellings of it.
-fn held(table: &Table, column: &ColumnName) -> bool {
+/// any of the engine's spellings of it. `facts_only` leaves the text out: the
+/// names a key, a unique constraint, a foreign key or an index lists are
+/// facts, a refusal by name may rest on them, and the text may only choose a
+/// route.
+fn held(table: &Table, column: &ColumnName, facts_only: bool) -> bool {
     let names = |list: &[ColumnName]| list.iter().any(|c| ident::same(c.raw(), column.raw()));
     // The one reading of "this text reads that column", the order's own.
-    let spelled = |text: &str| crate::ordering::may_read_column(text, column.raw());
+    let spelled = |text: &str| !facts_only && crate::ordering::may_read_column(text, column.raw());
     table
         .primary_key
         .as_ref()
