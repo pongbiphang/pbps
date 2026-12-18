@@ -3832,10 +3832,11 @@ refuses to drop) are refused as before, by name.
   the rebuild's check, a saved plan's format; not done (the maintainer was asked
   and has not answered).
 - **The column limit** (2,000 by default; the bundled library has it). The
-  drops that go early are written before the adds, but the last of them where
-  they would take every column (the engine refuses to drop the last while none
-  stands): that one waits for the adds, so the table holds at most one old
-  column beside the new ones. A column that what the rebuild takes away holds
+  drops that go early are written before the adds, but one of them where they
+  would take every column (the engine refuses to drop the last while none
+  stands): a keeper, which leaves right after the first add (DEC-3544.3), so the
+  table holds at most one old column beside one new one, and is never wider than
+  the plan makes it. A column that what the rebuild takes away holds
   stays in the written table until the rebuild is done, and the copy lists the
   rowid too, so one plan can need more room than the two plans it replaces. The
   emitter counts the table while the adds run, the table it writes and the
@@ -3902,3 +3903,86 @@ Test dialects borrow the answers they do not write through `answers_of!`
 ([DEC-3444.1](#dec-3444-1)). The change lands as two pull requests along the
 issue's own seam: the dialects first write their answers, which changes
 nothing, and then the trait drops the defaults.
+
+<a id="dec-3544-3"></a>
+
+**DEC-3544.3. A column dropped and added under its own name may stand beside a table rebuild (#3544, row 7).**
+
+- **What one plan is.** The two plans' statements, in the order the emitter
+  already has: the engine's `DROP COLUMN` ahead, the in-place `ADD COLUMN`, then
+  the rebuild, whose copy takes the new column from the table that stands (NULL,
+  or its default). The old values are gone, as they are in two plans. The differ
+  no longer counts such a pair as a change of the table's columns; a name is the
+  dialect's, so `c` replaced by `C` is this row. A column named like the rowid
+  stays refused (DEC-3544.2).
+- **The order is one function** (`order_of_drops_and_adds`), proven against the
+  engine by exhaustion. SQLite constrains the statements ahead of the rebuild
+  three ways only: it will not drop a table's last column, it will not add a name
+  that stands, and it holds a table to a column limit. So every early drop goes
+  first, and a replaced column is gone before it is added; but where every
+  standing column is an early drop, one KEEPER stays until another stands: a
+  column the plan does not add again if there is one, else the last. It leaves
+  right after the first add that is not under its own name; the other adds follow
+  in the order given, its own name among them. The peak for the column limit is
+  the running maximum of that sequence, and the test proves it the least any valid
+  order reaches. No
+  order exists only where the plan adds no column in place but the keeper's own
+  name (or none): then the plan is refused with the fact, naming no other plans.
+  The unit test takes every table of one to three columns, every assignment of
+  each column to kept, dropped, replaced or held (stands while the adds run), and
+  zero to two fresh adds: where an order is given it runs on a table with rows
+  and leaves the declared columns, where none is given no permutation of the same
+  statements runs (the case count is printed). The same test lists every
+  permutation of the statements, keeps those valid by the three rules (a small
+  simulator, itself checked against the engine for the tables of one and two
+  columns: what it calls valid runs, the rest fails) and asserts that the
+  function's peak is the least of theirs.
+- **Two shapes are refused by name before the order is asked** (the emitter, at
+  the plan): (1) the old column is held by a FACT the rebuild takes away (a name
+  in the primary key, a unique constraint, a foreign key, an index's columns or
+  `include`), so its drop waits for the rebuild and the add cannot run while the
+  old column stands; (2) the new column is one only the rebuild could write, so
+  the written table would hold the name twice; the differ already says that
+  column is not built yet. A table's only column replaced under its own name is
+  refused earlier by the differ (every engine). The refusals state the fact and
+  name no other plans.
+- **A refusal by name rests on a fact, a text only chooses a route.** A check, an
+  index predicate or an expression key is read as text by a scanner that holds
+  more than the engine reads: measured, a function named like the column
+  (`length(b)`), a string `'c'`, a type name (`CAST(b AS c)`), a collation
+  (`COLLATE c`), a JSON path string and a comment each hold the name for the
+  scanner, and the engine runs `DROP COLUMN` then `ADD COLUMN` over each. So for
+  a replaced column a text hold chooses nothing: the drop is written ahead of the
+  add and the engine judges it at the rehearsal, as it judges the first of two
+  plans. Where the text truly reads the column, the engine refuses it while the
+  check stands (`error in table t after drop column: no such column: c`). A plain
+  drop keeps its rule (a text or a fact moves the drop behind the rebuild).
+  In the CLI the plan's own check of what a drop leaves standing (DEC-3272.1)
+  reads a check with the same scanner and refuses first, one plan and the first
+  of two alike (`is dropped while the check holds it`), so the emitter meets a
+  text-held replaced column only where the plan drops the check too. There is the
+  one place one plan is stricter than two: the check goes with the rebuild, after
+  the drop the add waits for, so the engine refuses the one plan with `no such
+  column: c`, and the two plans run (the first drops the column and the check,
+  the second adds the column). Pinned, and left.
+- **More than two plans in one place.** The rebuild writes the table in the
+  declared order. A column replaced beside a new one, as `(a)` made `(a, d)` with
+  a new `a`, runs as `ADD d; DROP a; ADD a` and leaves `a, d`; the two plans (add
+  `d`, then replace `a`) leave `d, a`, since the rebuild keeps the database's
+  order. Rows, values, checks and everything else are the same.
+- **A reader of the old column.** A view declared before and after is taken down
+  around the block and made again over the new column, as it is where the column
+  is replaced alone; the first of two plans, which leaves it reading a gone
+  column, is refused by the rehearsal. A view that spells the column in double
+  quotes is no reader to the engine once the column is gone and binds to the new
+  one: one plan and two leave the same, which is #3540's to decide, not built on.
+- **What the precheck reads** is the table as it stands before the first
+  statement, the old column's own text included. That is the one place found
+  where one plan is stricter than two (DEC-3544.2), and no other.
+- **Measured** on the bundled SQLite 3.54.1: one plan and two left the same
+  schema text, rows with their rowids, `foreign_key_check` and `integrity_check`
+  for a column replaced with another type, with a constant default (old rows take
+  it), beside a retype, a unique over another column, a unique over the new
+  column itself, and under a name of another case. A table's only column
+  replaced under another name needs no code: it already runs, alone or beside a
+  rebuild.

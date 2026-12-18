@@ -497,29 +497,43 @@ fn a_column_a_key_holds_is_copied_by_the_rebuild_and_dropped_behind_it() {
     );
     assert!(out.last().expect("last").sql.contains("DROP COLUMN"));
 
-    // Negative: a name dropped and added is refused, not listed twice.
+    // A replaced column that a check spells is no refusal of ours: a check is
+    // text, so the drop is written ahead of the add and the engine judges it at
+    // the rehearsal (DEC-3544.3). A key, a unique constraint or an index holds
+    // it as a fact, and that is refused by name (the test of its own).
     let replaced = emitted(&[
         rebuild(&checked, &checked),
         drop_column("c"),
         add_column("c", col("text")),
     ])
-    .expect_err("replaced")
-    .to_string();
-    assert!(replaced.contains("dropped and added"), "{replaced}");
+    .expect("emits");
+    let engine = sql_text(&replaced);
+    assert!(
+        engine[0].contains("DROP COLUMN") && engine[1].contains("ADD COLUMN"),
+        "{engine:?}"
+    );
 
     // The same name in another case is one name, and a check that reads a column
     // by a quoted name holding a double quote holds it as the bare spelling does.
+    let unique = |column: &str| UniqueConstraint {
+        columns: vec![column.into()],
+        storage_parameters: Default::default(),
+        filegroup: None,
+    };
+    let mut keyed = checked.clone();
+    keyed.unique.insert("uq".into(), unique("c"));
     let mut recased = checked.clone();
     recased.columns.shift_remove("c");
     recased.columns.insert("C".into(), col("text"));
     let upper = emitted(&[
-        rebuild(&checked, &recased),
+        rebuild(&keyed, &recased),
+        drop_unique("uq"),
         drop_column("c"),
         add_column("C", col("text")),
     ])
     .expect_err("replaced")
     .to_string();
-    assert!(upper.contains("dropped and added"), "{upper}");
+    assert!(upper.contains("dropped and added in one plan"), "{upper}");
     let mut quoted = table(&[("a", col("text")), ("b\"c", col("text"))]);
     quoted.checks.insert(
         "ck".into(),
@@ -1640,7 +1654,11 @@ fn a_table_whose_every_column_is_replaced_never_holds_all_of_both_at_once() {
         Some(&"drop a"),
         "the drops but the last come first"
     );
-    assert_eq!(order.last(), Some(&"drop b"), "the last waits for the adds");
+    assert_eq!(
+        order[..3],
+        ["drop a", "add", "drop b"],
+        "the last leaves after the first add"
+    );
     assert_eq!(order.iter().filter(|o| **o == "add").count(), 1999);
     let mut fresh = crate::tests::Fresh::memory();
     let c = fresh.connection();
@@ -2718,4 +2736,497 @@ fn a_rebuild_that_misstates_the_rowid_is_not_written() {
         said.contains("does not say which column is the rowid"),
         "{said}"
     );
+}
+
+/// A column dropped and added under one name is the two plans' statements in
+/// one: the drop, the add, then the rebuild, which copies the new column once,
+/// from the table that stands. Three shapes have no such order and are refused
+/// by name (DEC-3544.3).
+#[test]
+fn a_replaced_column_is_dropped_then_added_ahead_of_the_rebuild_and_copied_once() {
+    let before = table(&[("a", col("text")), ("b", col("text")), ("c", col("text"))]);
+    for (old, new) in [("c", "c"), ("c", "C")] {
+        let after = table(&[
+            ("a", col("integer")),
+            ("b", col("text")),
+            (new, col("integer")),
+        ]);
+        let out = emitted(&[
+            rebuild(&before, &after),
+            retype("a", "text", "integer"),
+            drop_column(old),
+            add_column(new, col("integer")),
+        ])
+        .expect("emits");
+        let sql = sql_text(&out);
+        assert!(sql[0].contains("DROP COLUMN \"c\""), "{sql:?}");
+        assert!(sql[1].contains("ADD COLUMN"), "{sql:?}");
+        let copy = out
+            .iter()
+            .find(|s| s.sql.starts_with("INSERT"))
+            .expect("copies");
+        let list =
+            format!("(rowid, \"a\", \"b\", \"{new}\") SELECT rowid, \"a\", \"b\", \"{new}\" FROM");
+        assert!(copy.sql.contains(&list), "{}", copy.sql);
+        let create = out
+            .iter()
+            .find(|s| s.sql.starts_with("CREATE TABLE"))
+            .expect("creates");
+        assert_eq!(
+            create.sql.matches(&format!("\"{new}\" integer")).count(),
+            1,
+            "{}",
+            create.sql
+        );
+    }
+    // Negative: every column replaced under its own name has no column to wait
+    // for the adds.
+    let only = table(&[("a", col("text"))]);
+    let after = table(&[("a", col("integer"))]);
+    let said = emitted(&[
+        rebuild(&only, &after),
+        drop_column("a"),
+        add_column("a", col("integer")),
+    ])
+    .expect_err("last")
+    .to_string();
+    assert!(
+        said.contains("drops every column the table has")
+            && said.contains("under the name of the one dropped last"),
+        "{said}"
+    );
+    // Negative: an add only the rebuild could write would leave the name twice.
+    let stamped = default_of("CURRENT_TIMESTAMP");
+    let after = table(&[
+        ("a", col("integer")),
+        ("b", col("text")),
+        ("c", stamped.clone()),
+    ]);
+    let said = emitted(&[
+        rebuild(&before, &after),
+        retype("a", "text", "integer"),
+        drop_column("c"),
+        add_column("c", stamped),
+    ])
+    .expect_err("not in place")
+    .to_string();
+    assert!(
+        said.contains("dropped and added in one plan") && said.contains("name twice"),
+        "{said}"
+    );
+}
+
+/// Where every column goes, the one that stays until another stands is the last that the
+/// plan does not add again under its name; the replaced ones go first and are
+/// added at once (DEC-3544.3).
+#[test]
+fn the_column_that_waits_for_the_adds_is_one_that_is_not_replaced() {
+    let before = table(&[("a", col("text")), ("b", col("text"))]);
+    let after = table(&[("b", col("integer")), ("d", col("text"))]);
+    let out = emitted(&[
+        rebuild(&before, &after),
+        drop_column("a"),
+        drop_column("b"),
+        add_column("b", col("integer")),
+        add_column("d", col("text")),
+    ])
+    .expect("emits");
+    let order: Vec<&str> = out
+        .iter()
+        .map(|s| s.sql.as_str())
+        .filter(|sql| sql.contains("ADD COLUMN") || sql.contains("DROP COLUMN"))
+        .collect();
+    assert_eq!(
+        order,
+        [
+            "ALTER TABLE main.\"t\" DROP COLUMN \"b\";",
+            "ALTER TABLE main.\"t\" ADD COLUMN \"b\" integer;",
+            "ALTER TABLE main.\"t\" DROP COLUMN \"a\";",
+            "ALTER TABLE main.\"t\" ADD COLUMN \"d\" text;"
+        ]
+    );
+    // The same name in another case is the same column.
+    let after = table(&[("B", col("integer")), ("d", col("text"))]);
+    let out = emitted(&[
+        rebuild(&before, &after),
+        drop_column("a"),
+        drop_column("b"),
+        add_column("B", col("integer")),
+        add_column("d", col("text")),
+    ])
+    .expect("emits");
+    let engine: Vec<&str> = out
+        .iter()
+        .map(|s| s.sql.as_str())
+        .filter(|sql| sql.contains("ADD COLUMN") || sql.contains("DROP COLUMN"))
+        .collect();
+    assert!(engine[0].contains("DROP COLUMN \"b\""), "{engine:?}");
+    assert!(engine[2].contains("DROP COLUMN \"a\""), "{engine:?}");
+}
+
+/// What SQLite lets an order of drops and adds do, in three rules: it will not
+/// drop a table's last column, will not add a name that stands, and the table
+/// is as wide as the order makes it. Returns the widest the table gets, or none
+/// where the order breaks a rule. The test checks it against the engine.
+fn simulated_peak(standing: &[&ColumnName], order: &[table_rebuild::Step]) -> Option<usize> {
+    let mut names: Vec<String> = standing
+        .iter()
+        .map(|c| c.raw().to_ascii_lowercase())
+        .collect();
+    let mut most = names.len();
+    for step in order {
+        match step {
+            table_rebuild::Step::Drop(c) => {
+                let at = names
+                    .iter()
+                    .position(|n| *n == c.raw().to_ascii_lowercase())?;
+                if names.len() == 1 {
+                    return None;
+                }
+                names.remove(at);
+            }
+            table_rebuild::Step::Add(c) => {
+                if names.contains(&c.raw().to_ascii_lowercase()) {
+                    return None;
+                }
+                names.push(c.raw().to_ascii_lowercase());
+            }
+        }
+        most = most.max(names.len());
+    }
+    Some(most)
+}
+
+/// Every permutation of `items`.
+fn permutations<T: Clone>(items: &[T]) -> Vec<Vec<T>> {
+    if items.len() <= 1 {
+        return vec![items.to_vec()];
+    }
+    let mut all = Vec::new();
+    for at in 0..items.len() {
+        let mut rest = items.to_vec();
+        let first = rest.remove(at);
+        for mut tail in permutations(&rest) {
+            tail.insert(0, first.clone());
+            all.push(tail);
+        }
+    }
+    all
+}
+
+/// The order of the drops and adds ahead of a rebuild is right for every plan of
+/// a table of one to three columns, on the engine: where the function gives an
+/// order it runs on a table with rows and leaves the declared columns; where it
+/// gives none, no permutation of the same statements runs at all. A refusal is
+/// then a proof that no order exists, and an order a proof that it runs, whatever
+/// shape of plan comes next (DEC-3544.3). The sequence is what runs ahead of the
+/// rebuild, so the rebuild's own trigger (a retype of a column that stays, or a
+/// unique over an added one) does not change it and is not part of this test.
+#[test]
+fn the_order_of_drops_and_adds_runs_where_it_is_given_and_no_order_runs_where_it_is_not() {
+    #[derive(Clone, Copy, Debug, PartialEq)]
+    enum Old {
+        Kept,
+        Dropped,
+        Replaced,
+        // Held by a unique the rebuild takes away: stands while the adds run.
+        Late,
+    }
+    let (mut ran, mut refused, mut permutations_tried, mut checked) = (0, 0, 0, 0);
+    for width in 1..=3usize {
+        let mut states = vec![Vec::new()];
+        for _ in 0..width {
+            states = states
+                .into_iter()
+                .flat_map(|so_far: Vec<Old>| {
+                    [Old::Kept, Old::Dropped, Old::Replaced, Old::Late].map(|state| {
+                        let mut more = so_far.clone();
+                        more.push(state);
+                        more
+                    })
+                })
+                .collect();
+        }
+        for state in states {
+            for fresh_adds in 0..=2usize {
+                let old: Vec<ColumnName> = (0..width).map(|i| format!("c{i}").into()).collect();
+                let fresh: Vec<ColumnName> =
+                    (0..fresh_adds).map(|i| format!("f{i}").into()).collect();
+                let pick = |wanted: &[Old]| -> Vec<&ColumnName> {
+                    old.iter()
+                        .zip(&state)
+                        .filter(|(_, s)| wanted.contains(s))
+                        .map(|(c, _)| c)
+                        .collect()
+                };
+                let early = pick(&[Old::Dropped, Old::Replaced]);
+                let adds: Vec<&ColumnName> = old
+                    .iter()
+                    .zip(&state)
+                    .filter(|(_, s)| **s == Old::Replaced)
+                    .map(|(c, _)| c)
+                    .chain(fresh.iter())
+                    .collect();
+                let standing: Vec<&ColumnName> = old.iter().collect();
+                let table = |c: &Connection| {
+                    let columns: Vec<String> = old
+                        .iter()
+                        .zip(&state)
+                        .map(|(c, s)| {
+                            let held = if *s == Old::Late { " UNIQUE" } else { "" };
+                            ["\"", c.raw(), "\" text", held].concat()
+                        })
+                        .collect();
+                    c.execute_batch(&format!(
+                        "CREATE TABLE t({}); INSERT INTO t VALUES ({})",
+                        columns.join(", "),
+                        vec!["'x'"; width].join(", ")
+                    ))
+                    .unwrap();
+                };
+                let sql = |step: &table_rebuild::Step| match step {
+                    table_rebuild::Step::Drop(c) => {
+                        ["ALTER TABLE t DROP COLUMN \"", c.raw(), "\""].concat()
+                    }
+                    table_rebuild::Step::Add(c) => {
+                        ["ALTER TABLE t ADD COLUMN \"", c.raw(), "\" text"].concat()
+                    }
+                };
+                let tag = format!("{state:?} + {fresh_adds} fresh");
+                let statements: Vec<table_rebuild::Step> = early
+                    .iter()
+                    .copied()
+                    .map(table_rebuild::Step::Drop)
+                    .chain(adds.iter().copied().map(table_rebuild::Step::Add))
+                    .collect();
+                let orders = permutations(&statements);
+                // The simulator is the engine's rules for the one and two column
+                // tables: what it calls valid runs, and what it does not fails.
+                if width <= 2 {
+                    for order in &orders {
+                        let mut fresh_db = crate::tests::Fresh::memory();
+                        let c = fresh_db.connection();
+                        table(c);
+                        let runs = order.iter().all(|step| c.execute_batch(&sql(step)).is_ok());
+                        assert_eq!(
+                            runs,
+                            simulated_peak(&standing, order).is_some(),
+                            "{tag}: {order:?}"
+                        );
+                        checked += 1;
+                    }
+                }
+                // The least width any valid order reaches.
+                let narrowest = orders
+                    .iter()
+                    .filter_map(|order| simulated_peak(&standing, order))
+                    .min();
+                match table_rebuild::order_of_drops_and_adds(&standing, &early, &adds) {
+                    Some((steps, most)) => {
+                        assert_eq!(Some(most), narrowest, "{tag}: not the narrowest peak");
+                        assert_eq!(simulated_peak(&standing, &steps), Some(most), "{tag}");
+                        let mut fresh_db = crate::tests::Fresh::memory();
+                        let c = fresh_db.connection();
+                        table(c);
+                        for step in &steps {
+                            c.execute_batch(&sql(step))
+                                .unwrap_or_else(|e| panic!("{tag}: {} fails: {e:?}", sql(step)));
+                        }
+                        let mut found: Vec<String> = rows(
+                            c,
+                            "SELECT name FROM pragma_table_info('t') ORDER BY name",
+                            &[],
+                        )
+                        .into_iter()
+                        .map(|r| r[0].clone())
+                        .collect();
+                        let mut want: Vec<String> = old
+                            .iter()
+                            .zip(&state)
+                            .filter(|(_, s)| **s != Old::Dropped)
+                            .map(|(c, _)| c.raw().to_owned())
+                            .chain(fresh.iter().map(|c| c.raw().to_owned()))
+                            .collect();
+                        found.sort();
+                        want.sort();
+                        assert_eq!(found, want, "{tag}");
+                        assert!(most >= width.min(found.len()), "{tag}");
+                        ran += 1;
+                    }
+                    None => {
+                        assert_eq!(narrowest, None, "{tag}: an order exists");
+                        for order in orders {
+                            let mut fresh_db = crate::tests::Fresh::memory();
+                            let c = fresh_db.connection();
+                            table(c);
+                            let all = order.iter().all(|step| c.execute_batch(&sql(step)).is_ok());
+                            assert!(!all, "{tag}: refused, but {order:?} runs");
+                            permutations_tried += 1;
+                        }
+                        refused += 1;
+                    }
+                }
+            }
+        }
+    }
+    eprintln!(
+        "cases: {ran} ran, {refused} refused, {permutations_tried} permutations tried, {checked} checked against the simulator"
+    );
+    assert!(ran > 0 && refused > 0);
+}
+
+/// A replaced column waits for the rebuild only where a fact holds it: a name a
+/// key, a unique constraint or an index lists. What a check or a predicate says
+/// is text, read by a scanner that holds more than the engine reads (a function,
+/// a type, a collation, a qualifier, a comment that spells the name), so it only
+/// chooses the route: the drop is written ahead of the add, and the engine
+/// judges it at the rehearsal, as it judges the first of two plans (DEC-3544.3).
+/// Each case below is one the engine runs as DROP then ADD (measured).
+#[test]
+fn a_replaced_column_waits_for_the_rebuild_where_a_fact_holds_it_and_not_where_a_text_may() {
+    let predicate = |text: &str| {
+        let mut i = index("b");
+        i.filter = Some(text.into());
+        i
+    };
+    let on = |t: &mut Table, text: &str| {
+        t.checks.insert(
+            "ck".into(),
+            CheckConstraint {
+                expression: text.into(),
+            },
+        );
+    };
+    let replaced = |name: &str, setup: &dyn Fn(&mut Table)| {
+        let mut before = table(&[("a", col("text")), ("b", col("text")), (name, col("text"))]);
+        setup(&mut before);
+        let mut after = table(&[
+            ("a", col("integer")),
+            ("b", col("text")),
+            (name, col("integer")),
+        ]);
+        setup(&mut after);
+        emitted(&[
+            rebuild(&before, &after),
+            retype("a", "text", "integer"),
+            drop_column(name),
+            add_column(name, col("integer")),
+        ])
+    };
+    // Text that the scanner holds and the engine does not read as the column,
+    // and text that truly reads it: both are written drop, add, then the rebuild.
+    let texts: [(&str, &str, &str); 8] = [
+        ("function name", "length", "length(b) > 0"),
+        ("string literal", "c", "b <> 'c'"),
+        ("type name", "c", "CAST(b AS c) IS NOT NULL"),
+        ("collation name", "c", "b = 'x' COLLATE c"),
+        ("json path string", "c", "b->'c' IS NOT NULL"),
+        ("comment", "c", "b > 0 /* c */"),
+        ("a check that reads it", "c", "c > 0"),
+        ("column of that name beside a call", "length", "length > 0"),
+    ];
+    for (label, name, text) in texts {
+        let out = replaced(name, &|t| on(t, text)).unwrap_or_else(|e| panic!("{label}: {e}"));
+        let sql = sql_text(&out);
+        let at = |what: &str| {
+            sql.iter()
+                .position(|s| s.contains(what))
+                .unwrap_or_else(|| panic!("{label}: no {what} in {sql:?}"))
+        };
+        assert!(
+            at("DROP COLUMN") < at("ADD COLUMN") && at("ADD COLUMN") < at("CREATE TABLE"),
+            "{label}: {sql:?}"
+        );
+    }
+    for (label, name, text) in [
+        ("an index predicate", "length", predicate("length(b) > 0")),
+        ("an index predicate that reads it", "c", predicate("c > 0")),
+    ] {
+        let out = replaced(name, &|t| {
+            t.indexes.insert("i".into(), text.clone());
+        })
+        .unwrap_or_else(|e| panic!("{label}: {e}"));
+        let sql = sql_text(&out);
+        assert!(
+            sql[0].contains("DROP COLUMN") && sql[1].contains("ADD COLUMN"),
+            "{label}: {sql:?}"
+        );
+    }
+    // Negative: a fact that holds the old column has no order (the rebuild takes
+    // it away, and the new column cannot be added while the old one stands).
+    type Setup<'a> = &'a dyn Fn(&mut Table);
+    let facts: [(&str, Setup); 3] = [
+        ("a unique constraint", &|t: &mut Table| {
+            t.unique.insert(
+                "uq".into(),
+                UniqueConstraint {
+                    columns: vec!["c".into()],
+                    storage_parameters: Default::default(),
+                    filegroup: None,
+                },
+            );
+        }),
+        ("an index column", &|t: &mut Table| {
+            t.indexes.insert("i".into(), index("c"));
+        }),
+        ("an index include", &|t: &mut Table| {
+            let mut i = index("b");
+            i.include = vec!["c".into()];
+            t.indexes.insert("i".into(), i);
+        }),
+    ];
+    for (label, setup) in facts {
+        let said = replaced("c", setup).expect_err(label).to_string();
+        assert!(
+            said.contains("the drop waits for the rebuild"),
+            "{label}: {said}"
+        );
+    }
+}
+
+/// The keeper leaves after the first add, so the table is never wider than the
+/// plan makes it: `t(a, b)` with `a` replaced, `b` dropped and fresh columns
+/// added peaks at the width it ends with, and not one column more (DEC-3544.3).
+/// The function's peak is the limit's to judge, and the emitter's own counts
+/// refuse the copy (which lists the rowid too) one column sooner.
+#[test]
+fn the_keeper_leaves_after_the_first_add_so_the_peak_is_the_width_the_plan_ends_with() {
+    let (a, b): (ColumnName, ColumnName) = ("a".into(), "b".into());
+    let fresh = |n: usize| -> Vec<ColumnName> { (0..n).map(|i| format!("f{i}").into()).collect() };
+    let peak = |n: usize| {
+        let fresh = fresh(n);
+        let standing = [&a, &b];
+        let adds: Vec<&ColumnName> = std::iter::once(&a).chain(fresh.iter()).collect();
+        table_rebuild::order_of_drops_and_adds(&standing, &[&a, &b], &adds).map(|(_, most)| most)
+    };
+    // 1,999 fresh columns and `a` end at 2,000; 2,000 end at 2,001.
+    assert_eq!(peak(1999), Some(2000));
+    assert_eq!(peak(2000), Some(2001));
+    assert_eq!(peak(1), Some(2));
+
+    // The emitter, at the copy's limit (the rowid is listed too): 1,998 fresh
+    // columns and `a` are 1,999 columns, and the plan is emitted; one more is
+    // refused by name with the count.
+    let before = table(&[("a", col("text")), ("b", col("text"))]);
+    let plan = |n: usize| {
+        let mut columns = vec![("a".to_owned(), col("integer"))];
+        columns.extend((0..n).map(|i| (format!("f{i}"), col("text"))));
+        let after = table(
+            &columns
+                .iter()
+                .map(|(name, c)| (name.as_str(), c.clone()))
+                .collect::<Vec<_>>(),
+        );
+        let mut changes = vec![
+            rebuild(&before, &after),
+            drop_column("a"),
+            drop_column("b"),
+            add_column("a", col("integer")),
+        ];
+        changes.extend((0..n).map(|i| add_column(&format!("f{i}"), col("text"))));
+        emitted(&changes)
+    };
+    plan(1998).expect("emits at the limit");
+    let said = plan(1999).expect_err("one more").to_string();
+    assert!(said.contains("SQLite allows 2000"), "{said}");
 }

@@ -3672,17 +3672,27 @@ The plan is refused by name, and no plan file is written:
   holds, or anything else in its stored text that a rebuild would not write
   back;
 - for a table with more rows than the cap on the step, 1,000,000;
-- where the plan also renames a column of the table, renames the table, drops
-  and adds a column of one name, or adds or drops a column SQLite has no
-  statement for: a rebuild is planned only where the table keeps its name and
-  every column under its name (DEC-2950.42). A column `ADD COLUMN` takes is added
-  by the same plan, and a column `DROP COLUMN` takes is dropped by it, each as a
-  part of the rebuild (DEC-3544.1, DEC-3544.2). Offline too. The refusal asks
+- where the plan also renames a column of the table, renames the table, or adds
+  or drops a column SQLite has no statement for: a rebuild is planned only where
+  the table keeps its name and every column under its name (DEC-2950.42). A
+  column `ADD COLUMN` takes is added by the same plan, and a column `DROP COLUMN`
+  takes is dropped by it, each as a part of the rebuild (DEC-3544.1,
+  DEC-3544.2); so is one dropped and added again under its own name
+  (DEC-3544.3). Offline too. The refusal asks
   for the column or name change and the other changes in separate plans, and
   promises nothing about them: each is checked when it is made, and may itself
   be refused (#3544). Where the add or drop can itself be made only by a
   rebuild, as a column `ADD COLUMN` does not take as declared or one named
-  `rowid`, `_rowid_` or `oid`, it says that rebuild is not built yet.
+  `rowid`, `_rowid_` or `oid`, it says that rebuild is not built yet;
+- for a column dropped and added again under its own name beside a rebuild,
+  where no order of the engine's statements makes it: what the rebuild takes
+  away holds the old column, or the new one needs the rebuild to be written. (A
+  table whose every column goes runs while the plan adds a column in place under
+  another name than the one dropped last.) This refusal is made where the rebuild
+  is written, so by a plan computed against the database (an offline plan
+  says only that a rebuild cannot be planned offline). It names the column,
+  states which of them it is, and names no other sequence of plans
+  (DEC-3544.3).
 
 A drop leaves what two plans leave, the drop first and the rebuild after, with
 the engine's own refusals: the rebuild begins with `ALTER TABLE .. DROP COLUMN`,

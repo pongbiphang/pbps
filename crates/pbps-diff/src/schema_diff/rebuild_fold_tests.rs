@@ -614,16 +614,6 @@ fn a_change_of_name_or_column_beside_a_rebuild_is_refused_by_name() {
         refused(&rowid, &plain, "t"),
         not_built("drop the column `rowid`")
     );
-    // Replaced under its name: another identity, so the drop and the add of the
-    // name both move.
-    let replaced = side(&[("t", &[("a", "bigint", "a"), ("b", "int", "again")])]);
-    assert_eq!(
-        refused(&plain, &replaced, "t"),
-        separate(
-            "drop the column `b`, add the column `b`",
-            "alter column type"
-        )
-    );
     // Beside a column only a rebuild could add, one `ADD COLUMN` takes is not
     // named.
     let mut both = side(&[(
@@ -698,8 +688,9 @@ fn a_column_added_in_place_is_a_part_of_the_rebuild_beside_it() {
 /// `DROP COLUMN` leaves the other columns where they are, so a rebuild beside it
 /// is planned, with the drop as one of its parts, whatever needs the rebuild:
 /// a retype, or the key that holds the dropped column itself (DEC-3544.2). A
-/// column dropped and added again under one name moves the others' names, and a
-/// column named like the rowid cannot be dropped in place: both stay refused.
+/// column dropped and added again under one name is the two statements, in
+/// place (DEC-3544.3); a column named like the rowid cannot be dropped in place
+/// and stays refused.
 #[test]
 fn a_column_dropped_in_place_is_a_part_of_the_rebuild_beside_it() {
     let held = edited(AB, |t| unique(t, "b"));
@@ -734,14 +725,20 @@ fn a_column_dropped_in_place_is_a_part_of_the_rebuild_beside_it() {
             "{needing}"
         );
     }
-    // Negative: the same name dropped and added is a replaced column, and a
-    // rowid-named drop is the rebuild's own; both are refused by name.
+    // The same name dropped and added is the two plans' drop, then add, in
+    // place: it moves nothing, in either case (DEC-3544.3).
     let plain = edited(AB, |_| {});
     let again = side(&[("t", &[("a", "bigint", "a"), ("b", "int", "again")])]);
-    assert!(refused(&plain, &again, "t").contains("drop the column `b`, add the column `b`"),);
-    // The same name in another case is the same name to the engine.
-    let upper = side(&[("t", &[("a", "bigint", "a"), ("B", "int", "again")])]);
-    assert!(refused(&plain, &upper, "t").contains("drop the column `b`, add the column `B`"),);
+    for declared in [
+        again,
+        side(&[("t", &[("a", "bigint", "a"), ("B", "int", "again")])]),
+    ] {
+        let planned = steps(&plan(&plain, &declared, &facts(&[("t", 1)])));
+        assert_eq!(planned[0], "rebuild table t", "{planned:?}");
+        for part in ["drop column t", "add column t", "alter column type t"] {
+            assert!(planned.contains(&part.to_owned()), "{part}: {planned:?}");
+        }
+    }
     // Negative: a name that differs in more than case is a column of its own.
     let other = side(&[("t", &[("a", "bigint", "a"), ("bb", "int", "again")])]);
     let planned = steps(&plan(&plain, &other, &facts(&[("t", 1)])));
