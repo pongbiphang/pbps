@@ -1,5 +1,5 @@
 use super::*;
-use pbps_dialect::{DialectError, MinimalDialect, TypeChangeRisk};
+use pbps_dialect::MinimalDialect;
 use pbps_model::PartitionChange;
 use pbps_model::SearchChange;
 pub(super) struct Engine {
