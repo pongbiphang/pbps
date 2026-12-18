@@ -140,6 +140,21 @@ async fn check(connection: String, owner: String) {
         .collect();
     assert_eq!(counts.len(), 5, "{probes:#?}");
     for probe in &counts {
+        // A conversion is poured, in a transaction of its own that this
+        // one cannot hold. What row security changes is whether it is asked
+        // at all: every batch carries the reason in place of its bounds
+        // (ADR-0021, DEC-1172.3).
+        if let Some(pour) = &probe.pour {
+            assert_eq!(
+                pour_reasons(&mut conn, pour).await,
+                vec![Some(
+                    "row security would hide rows from the copy".to_owned()
+                )],
+                "{}",
+                probe.description
+            );
+            continue;
+        }
         let rows = conn
             .query(&probe.sql)
             .await
@@ -229,6 +244,17 @@ async fn check(connection: String, owner: String) {
         .await
         .unwrap();
     for probe in &counts {
+        // Unfiltered, the copy is asked; its refusal is pinned where a pour
+        // can run in its own transaction (pbps-pg live).
+        if let Some(pour) = &probe.pour {
+            assert_eq!(
+                pour_reasons(&mut conn, pour).await,
+                vec![None],
+                "{}",
+                probe.description
+            );
+            continue;
+        }
         let rows = conn.query(&probe.sql).await.unwrap();
         assert!(
             rows[0].try_get_at::<i32>(0).unwrap().unwrap() > 0,
@@ -984,4 +1010,18 @@ async fn policy_owner_teardowns(conn: &mut Conn) {
             .unwrap();
     }
     assert!(failures.is_empty(), "{}", failures.join("\n"));
+}
+
+/// The distinct reasons a pour's batches give for not asking, `None` where
+/// the batch is asked.
+async fn pour_reasons(conn: &mut pbps_db::Conn, pour: &pbps_dialect::Pour) -> Vec<Option<String>> {
+    let mut reasons: Vec<Option<String>> = conn
+        .query(&pour.batches)
+        .await
+        .unwrap()
+        .iter()
+        .map(|r| r.try_get_at::<&str>(2).unwrap().map(str::to_owned))
+        .collect();
+    reasons.dedup();
+    reasons
 }

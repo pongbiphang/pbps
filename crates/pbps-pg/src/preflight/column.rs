@@ -128,6 +128,62 @@ pub(super) fn preflight<'v, 'p: 'v>(
                 Some(sources) => scalar_read(sources)?,
                 None => (qualified(&stored.table)?, quote(stored.name.raw())?),
             };
+            // The engine judges the conversion where it meets the stored
+            // values: the rows poured into a copy of the new type (ADR-0021).
+            // One that changes a value without an error keeps its count.
+            let silent = matches!(
+                (crate::types::normalize(from), crate::types::normalize(to)),
+                (Ok(from), Ok(to)) if crate::types::changes_silently(&from, &to)
+            );
+            // Without an expression, only a conversion that can fail has a
+            // question: a widening the engine always accepts had no probe
+            // before, and pouring it would copy the table for nothing. A pair
+            // this cannot read is poured: the engine reads it.
+            let can_fail = using.is_some()
+                || !matches!(
+                    match change.value_change() {
+                        Some(values) => crate::Postgres::new().value_change(&values, &quoted).probe,
+                        None => match (crate::types::normalize(from), crate::types::normalize(to)) {
+                            (Ok(from), Ok(to)) => crate::types::cannot_become(&from, &to, &quoted)
+                                .map_or(pbps_dialect::ValueProbe::None, |fails| {
+                                    pbps_dialect::ValueProbe::Predicate { target: to, fails }
+                                }),
+                            _ => pbps_dialect::ValueProbe::Unchecked("the conversion types cannot be normalized"),
+                        },
+                    },
+                    pbps_dialect::ValueProbe::None
+                );
+            if sources.is_none() && !silent && can_fail && names.values_as_stored(column) {
+                let Ok(target) = crate::types::normalize(to) else {
+                    return Ok(skip(change, "the conversion's target type cannot be normalized", unchecked));
+                };
+                let mut out = Vec::new();
+                let mut counts = Vec::new();
+                // What `NOT NULL` meets is the converted value, so with an
+                // expression it is counted over the copy. Without one a NULL
+                // converts to a NULL, and the stored column answers.
+                if !*to_nullable && using.is_some() {
+                    counts.push(pour::nulls(column));
+                } else if *from_nullable && !*to_nullable {
+                    out.push(count_probes::nulls(&COUNTS, column, &table, &quoted));
+                }
+                let (what, value) = match using {
+                    Some(expression) => (
+                        format!(
+                            "the conversion `USING {}` of {column}",
+                            pbps_model::escape::Escaped(expression),
+                            column = column.shown(),
+                        ),
+                        format!("({expression})"),
+                    ),
+                    None => (
+                        format!("the conversion of {} to {}", column.shown(), target.shown()),
+                        quoted,
+                    ),
+                };
+                out.push(Probe::poured(what, pour::conversion(&table, &target.raw().to_string(), &value, Vec::new(), &[], counts)));
+                return Ok(out);
+            }
             let mut out = Vec::new();
             // A recorded conversion is evaluated over every stored row, and
             // the probe fails when the engine does: a value the expression

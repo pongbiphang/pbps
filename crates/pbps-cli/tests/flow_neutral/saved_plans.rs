@@ -883,6 +883,12 @@ fn explain_answers_the_reviewers_questions_without_a_connection() {
         "{out}"
     );
     assert!(out.contains("NOT NULL would reject"), "{out}");
+    // SQL Server counts every probe, so no copy is spoken of (ADR-0021).
+    assert!(
+        out.contains("Each counts the rows that would break. A non-zero count stops")
+            && !out.contains("on a copy"),
+        "{out}"
+    );
     // And the one thing the file cannot answer must be named as unanswered
     // rather than quietly omitted.
     assert!(out.contains("Not checked: no --db or --env"), "{out}");

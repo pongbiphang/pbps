@@ -134,6 +134,16 @@ fn a_recorded_conversion_makes_the_plan_and_shows_the_whole_expression() {
         "the change asks for the class that asks for a human: {}",
         stdout(&explained)
     );
+    // The conversion is asked of the engine, and explain does not promise a
+    // count for it (ADR-0021).
+    assert!(
+        stdout(&explained)
+            .contains("the conversion `USING nullif(trim(amount), '')::integer` of app.t.amount")
+            && stdout(&explained)
+                .contains("converts the stored\n  values on a copy that is rolled back"),
+        "{}",
+        stdout(&explained)
+    );
 
     // The expression is in the checksum: another expression, another plan.
     let first = plan_checksum(&artifact);
@@ -892,8 +902,11 @@ fn a_bounded_string_the_assignment_refuses_is_counted_before_the_alter() {
         assert_eq!(code(&refused), 1, "PG{version}: {}", stderr(&refused));
         let text = stderr(&refused);
         assert!(
-            text.contains("1 values the conversion `USING v` of app.t.v makes that character varying(3) would refuse")
-                && text.contains("nothing has been changed"),
+            // The engine judges the assignment: `abcdef` is too long, and
+            // `ab   ` fits once its trailing spaces are trimmed (ADR-0021).
+            text.contains(
+                "the conversion `USING v` of app.t.v fails on a stored row (SQLSTATE 22001)"
+            ) && text.contains("nothing has been changed"),
             "PG{version}: {text}"
         );
         assert_eq!(
@@ -1069,6 +1082,20 @@ fn a_required_column_is_checked_for_the_nulls_its_conversion_makes() {
             b"nullif(trim(amount), '')::integer",
         ));
         let artifact = connected_artifact(&d, connection, false);
+        // The count asked of the conversion's copy is a check of its own,
+        // and explain lists it after the conversion (ADR-0021).
+        let explained = stdout(&succeeds(d.run(&[
+            "explain",
+            "--plan",
+            artifact.to_str().unwrap(),
+        ])));
+        assert!(
+            explained.contains(
+                "  - the conversion `USING nullif(trim(amount), '')::integer` of app.t.amount\n  \
+                 - existing NULLs in app.t.amount, which NOT NULL would reject\n"
+            ) && explained.contains("on a copy that is rolled back"),
+            "PG{version}: {explained}"
+        );
         on_server(connection, WITNESS);
         let refused = approved_apply(&d, connection, &artifact, GATE);
         refused_in_preflight(

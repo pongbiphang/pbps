@@ -4096,13 +4096,8 @@ async fn numbering_sources_change_in_place_and_continue_past_the_rows() {
     assert!(at("y2") < at("y1"), "{cs:#?}");
     // The pre-flight finds nothing in the way: no value too near its type's
     // bound, and none read before the retype that rounds it.
-    for probe in Postgres::new().preflight(&names).probes {
-        assert_eq!(
-            counted(&mut db, &probe.sql).await,
-            0,
-            "{}",
-            probe.description
-        );
+    for (description, n) in measure(&mut db, &Postgres::new().preflight(&names).probes).await {
+        assert_eq!(n, 0, "{}", description);
     }
     // Nor does any catalog dependent block what the changes give up: an
     // identity's sequence is its column's own, and an owned sequence goes
@@ -4465,13 +4460,8 @@ async fn sequence_options_round_trip_and_a_counter_past_a_new_bound_is_counted()
         probes.iter().any(|p| p.description.contains("counter of")),
         "{probes:#?}"
     );
-    for probe in &probes {
-        assert_eq!(
-            counted(&mut db, &probe.sql).await,
-            0,
-            "{}",
-            probe.description
-        );
+    for (description, n) in measure(&mut db, &probes).await {
+        assert_eq!(n, 0, "{}", description);
     }
     // A counter this session cannot read is counted as in the way, never
     // read as within the bounds.
@@ -6275,13 +6265,8 @@ async fn list_and_hash_partition_trees_round_trip_and_take_rows() {
         let over_ids = mint_moving(&over, &ids);
         let step = plan(&held, &ids, &over, &over_ids);
         assert_eq!(step.changes.len(), 1, "{step:#?}");
-        for probe in pg.fixture_preflight(&step).probes {
-            assert_eq!(
-                counted(&mut conn, &probe.sql).await,
-                0,
-                "{}",
-                probe.description
-            );
+        for (description, n) in measure(&mut conn, &pg.fixture_preflight(&step).probes).await {
+            assert_eq!(n, 0, "{}", description);
         }
         apply(&mut conn, &pg, &step).await;
         assert_eq!(
@@ -6544,13 +6529,8 @@ async fn range_partitions_are_added_and_dropped_on_populated_trees() {
         );
         let added_ids = mint_moving(&added, &ids);
         let step = plan(&base, &ids, &added, &added_ids);
-        for probe in pg.fixture_preflight(&step).probes {
-            assert_eq!(
-                counted(&mut conn, &probe.sql).await,
-                0,
-                "{}",
-                probe.description
-            );
+        for (description, n) in measure(&mut conn, &pg.fixture_preflight(&step).probes).await {
+            assert_eq!(n, 0, "{}", description);
         }
         apply(&mut conn, &pg, &step).await;
         let after = read(
@@ -8148,13 +8128,8 @@ async fn a_partition_is_detached_and_kept_under_its_declared_names() {
             })
             .collect();
         assert_eq!(kinds, ["DetachPartition"], "{:?}", step.changes);
-        for probe in pg.fixture_preflight(&step).probes {
-            assert_eq!(
-                counted(&mut conn, &probe.sql).await,
-                0,
-                "{}",
-                probe.description
-            );
+        for (description, n) in measure(&mut conn, &pg.fixture_preflight(&step).probes).await {
+            assert_eq!(n, 0, "{}", description);
         }
         apply(&mut conn, &pg, &step).await;
         let after = read(
@@ -23280,11 +23255,7 @@ async fn narrowing_projection_counts_rounding_collisions_without_losing_nulls() 
             narrowing_projection_change("public.t.v", "numeric(5,2)", to),
             constraint,
         ]);
-        let report = Postgres::new().fixture_preflight(&cs);
-        let mut counts = Vec::new();
-        for p in &report.probes {
-            counts.push((p.description.clone(), counted(&mut db, &p.sql).await));
-        }
+        let counts = measure(&mut db, &Postgres::new().fixture_preflight(&cs).probes).await;
         let actual = narrowing_projection_verdict(&mut db, &cs).await;
         db.drop().await;
         assert_eq!(actual.as_deref(), verdict, "{to}/{kind}");
@@ -23305,7 +23276,7 @@ async fn narrowing_projection_counts_rounding_collisions_without_losing_nulls() 
         assert_eq!(
             counts
                 .iter()
-                .filter(|(d, _)| d.contains("cannot become"))
+                .filter(|(d, _)| d.contains("the conversion of"))
                 .map(|(_, n)| n)
                 .sum::<i64>(),
             conversion,
@@ -23387,11 +23358,7 @@ async fn narrowing_projection_keeps_added_foreign_key_checks_for_fitting_rows() 
             }),
         }));
         let cs = narrowing_projection_plan(changes);
-        let report = Postgres::new().fixture_preflight(&cs);
-        let mut counts = Vec::new();
-        for p in &report.probes {
-            counts.push((p.description.clone(), counted(&mut db, &p.sql).await));
-        }
+        let counts = measure(&mut db, &Postgres::new().fixture_preflight(&cs).probes).await;
         let actual = narrowing_projection_verdict(&mut db, &cs).await;
         db.drop().await;
         assert_eq!(
@@ -23400,7 +23367,7 @@ async fn narrowing_projection_keeps_added_foreign_key_checks_for_fitting_rows() 
             "{side}/{mixed}/{renamed}: {counts:#?}"
         );
         assert_eq!(
-            one(&counts, "cannot become"),
+            one(&counts, "the conversion of"),
             i64::from(mixed),
             "{counts:#?}"
         );
@@ -23467,11 +23434,7 @@ async fn narrowing_projection_keeps_inserted_and_updated_rows_in_composite_keys(
                 clustered: false,
             }),
         ]);
-        let report = Postgres::new().fixture_preflight(&cs);
-        let mut counts = Vec::new();
-        for p in &report.probes {
-            counts.push((p.description.clone(), counted(&mut db, &p.sql).await));
-        }
+        let counts = measure(&mut db, &Postgres::new().fixture_preflight(&cs).probes).await;
         let actual = narrowing_projection_verdict(&mut db, &cs).await;
         db.drop().await;
         assert_eq!(
@@ -23479,7 +23442,7 @@ async fn narrowing_projection_keeps_inserted_and_updated_rows_in_composite_keys(
             if overflow { 2 } else { 3 },
             "{counts:#?}"
         );
-        assert_eq!(one(&counts, "cannot become"), i64::from(overflow));
+        assert_eq!(one(&counts, "the conversion of"), i64::from(overflow));
         assert_eq!(
             actual.as_deref(),
             Some(if overflow { "22003" } else { "23505" })
@@ -27242,9 +27205,38 @@ fn probe_schema_9(test: &str) -> String {
 /// runs pass for a probe that counts nothing — which is the whole failure this
 /// suite exists to catch.
 async fn counts(conn: &mut Conn, cs: &pbps_model::ChangeSet) -> Vec<(String, i64)> {
-    let pg = Postgres::new();
+    measure(conn, &Postgres::new().fixture_preflight(cs).probes).await
+}
+
+/// Each probe's count, by description, run as the apply runs it.
+async fn measure(conn: &mut Conn, probes: &[pbps_dialect::Probe]) -> Vec<(String, i64)> {
     let mut out = Vec::new();
-    for probe in pg.fixture_preflight(cs).probes {
+    for probe in probes.iter().cloned() {
+        // A pour reads as 1 when the engine refuses a value and 0 when every
+        // value goes in, as the apply runs it; its counts follow it under
+        // their own descriptions (ADR-0021).
+        if let Some(pour) = &probe.pour {
+            let answer = conn
+                .pour(pour)
+                .await
+                .expect("the copy's transaction opens and closes");
+            match answer {
+                pbps_db::PourAnswer::Refused(_) => out.push((probe.description, 1)),
+                pbps_db::PourAnswer::Counted(totals) => {
+                    out.push((probe.description, 0));
+                    out.extend(
+                        pour.counts
+                            .iter()
+                            .map(|c| c.description.clone())
+                            .zip(totals),
+                    );
+                }
+                pbps_db::PourAnswer::Unchecked(reason) => {
+                    panic!("{}: unchecked, {reason}", probe.description)
+                }
+            }
+            continue;
+        }
         let n = counted(conn, &probe.sql).await;
         out.push((probe.description, n));
     }
@@ -27260,6 +27252,369 @@ fn one(counts: &[(String, i64)], needle: &str) -> i64 {
         "exactly one probe should mention `{needle}`: {counts:#?}"
     );
     found[0].1
+}
+
+/// ADR-0021: a conversion of stored values is poured into an empty copy of the
+/// new type, batch by batch under one snapshot, and the engine's own refusal is
+/// the answer. Each half is held to the `ALTER` itself. What says nothing about
+/// the data leaves the question unchecked: a write the read-only transaction
+/// stops, and rows that row security would hide from the copy.
+#[tokio::test]
+#[ignore = "needs a live PostgreSQL; set PBPS_TEST_PG_DB (see scripts/live-tests-pg.sh)"]
+async fn a_conversion_is_poured_batch_by_batch_and_answered_by_the_engine() {
+    use pbps_db::PourAnswer;
+    use pbps_model::{Change, ChangeSet, ColumnChange, PlannedChange, TypeValueChange};
+
+    let mut conn = connect().await;
+    let s = probe_schema_9("pour3442");
+    fresh(&mut conn, &s).await;
+    let retype = |table: &str, to: &str, using: Option<&str>, to_nullable: bool| ChangeSet {
+        changes: vec![PlannedChange::new(Change::Column(
+            ColumnChange::AlterColumnType {
+                uid: "c_aaaaaa".parse().unwrap(),
+                column: TableName::new(&s, table).column("v"),
+                from: ty("numeric"),
+                to: ty(to),
+                from_nullable: true,
+                to_nullable,
+                through_external_partitions: false,
+                from_collation: None,
+                to_collation: None,
+                using: using.map(str::to_owned),
+            },
+        ))],
+    };
+    let pour_of = |cs: &ChangeSet| -> pbps_dialect::Pour {
+        let probes = Postgres::new().fixture_preflight(cs).probes;
+        *probes
+            .into_iter()
+            .find_map(|p| p.pour)
+            .unwrap_or_else(|| panic!("a poured probe: {cs:#?}"))
+    };
+    // One page per batch, so the refused row, written last, is in the last.
+    let paged = |cs: &ChangeSet| {
+        let mut pour = pour_of(cs);
+        pour.batches = pour.batches.replace("65536", "1");
+        pour
+    };
+    conn.execute(&format!(
+        "CREATE TABLE {s}.t (id integer, v numeric) WITH (fillfactor = 10);
+         INSERT INTO {s}.t SELECT g, g FROM pg_catalog.generate_series(1, 2000) AS g;
+         INSERT INTO {s}.t VALUES (0, 1e12);"
+    ))
+    .await
+    .unwrap();
+    let narrowed = paged(&retype("t", "integer", None, true));
+    let batches = conn.query(&narrowed.batches).await.unwrap().len();
+    assert!(batches > 3, "{batches} batches");
+    let refused = conn.pour(&narrowed).await.unwrap();
+    let altered = conn
+        .execute(&format!("ALTER TABLE {s}.t ALTER COLUMN v TYPE integer"))
+        .await
+        .expect_err("1e12 is no integer");
+    assert_eq!(refused, PourAnswer::Refused(sqlstate(&altered).to_owned()));
+    assert_eq!(sqlstate(&altered), "22003");
+    // Repaired, every batch goes in, and the NULLs a recorded conversion makes
+    // are summed over the batches, as the `NOT NULL` would meet them.
+    conn.execute(&format!("DELETE FROM {s}.t WHERE id = 0"))
+        .await
+        .unwrap();
+    assert_eq!(
+        conn.pour(&narrowed).await.unwrap(),
+        PourAnswer::Counted(Vec::new())
+    );
+    let nulls = paged(&retype(
+        "t",
+        "integer",
+        Some("CASE WHEN id % 7 = 0 THEN NULL ELSE v END"),
+        false,
+    ));
+    assert_eq!(
+        conn.pour(&nulls).await.unwrap(),
+        PourAnswer::Counted(vec![2000 / 7])
+    );
+    // A partition's rows are poured through its root, as the `ALTER` reaches
+    // them.
+    conn.execute(&format!(
+        "CREATE TABLE {s}.p (id integer, v numeric) PARTITION BY RANGE (id);
+         CREATE TABLE {s}.p1 PARTITION OF {s}.p FOR VALUES FROM (0) TO (10);
+         CREATE TABLE {s}.p2 PARTITION OF {s}.p FOR VALUES FROM (10) TO (20);
+         INSERT INTO {s}.p VALUES (1, 1), (15, 1e12);"
+    ))
+    .await
+    .unwrap();
+    assert_eq!(
+        conn.pour(&pour_of(&retype("p", "integer", None, true)))
+            .await
+            .unwrap(),
+        PourAnswer::Refused("22003".to_owned())
+    );
+    // One batch reads its page range from every partition, so the ranges are
+    // cut by the pages all of them hold: about 8 pages a batch, whether four
+    // partitions share a range or one holds it alone, and no more batches than
+    // the pages need.
+    conn.execute(&format!(
+        "CREATE TABLE {s}.pq (id integer, v numeric) PARTITION BY LIST (id);
+         CREATE TABLE {s}.pq0 PARTITION OF {s}.pq FOR VALUES IN (0) WITH (fillfactor = 10);
+         CREATE TABLE {s}.pq1 PARTITION OF {s}.pq FOR VALUES IN (1) WITH (fillfactor = 10);
+         CREATE TABLE {s}.pq2 PARTITION OF {s}.pq FOR VALUES IN (2) WITH (fillfactor = 10);
+         CREATE TABLE {s}.pq3 PARTITION OF {s}.pq FOR VALUES IN (3) WITH (fillfactor = 10);
+         INSERT INTO {s}.pq SELECT 0, g FROM pg_catalog.generate_series(1, 800) AS g;
+         INSERT INTO {s}.pq SELECT g % 3 + 1, g FROM pg_catalog.generate_series(1, 300) AS g;"
+    ))
+    .await
+    .unwrap();
+    let int = |r: &pbps_db::Row, i: usize| r.try_get_at::<i64>(i).unwrap().unwrap();
+    let sizes: Vec<i64> = conn
+        .query(&format!(
+            "SELECT pg_catalog.pg_relation_size(r) / pg_catalog.current_setting('block_size')::int8
+             FROM pg_catalog.unnest(ARRAY['{s}.pq0', '{s}.pq1', '{s}.pq2', '{s}.pq3']::regclass[]) AS r"
+        ))
+        .await
+        .unwrap()
+        .iter()
+        .map(|r| int(r, 0))
+        .collect();
+    let mut shared = pour_of(&retype("pq", "integer", None, true));
+    shared.batches = shared.batches.replace("65536", "8");
+    let ranges: Vec<(i64, i64)> = conn
+        .query(&shared.batches)
+        .await
+        .unwrap()
+        .iter()
+        .map(|r| (int(r, 0), int(r, 1)))
+        .collect();
+    let read = |(first, last): &(i64, i64)| -> i64 {
+        sizes
+            .iter()
+            .map(|p| (*last).min(*p) - (*first).min(*p))
+            .sum()
+    };
+    let total: i64 = sizes.iter().sum();
+    assert!(sizes[0] > 3 * sizes[1] && sizes[1] > 2, "{sizes:?}");
+    assert!(
+        ranges.len() > 2
+            && ranges.len() as i64 <= (total + 7) / 8 + 1
+            && ranges.iter().all(|r| read(r) <= 8 + 4)
+            && ranges.iter().map(read).sum::<i64>() == total
+            && ranges.windows(2).all(|w| w[0].1 == w[1].0),
+        "{sizes:?} {ranges:?}"
+    );
+    assert_eq!(
+        conn.pour(&shared).await.unwrap(),
+        PourAnswer::Counted(Vec::new())
+    );
+    // Negatives: a write, or a sequence advanced, under the read-only
+    // transaction is no answer about the data, and nothing is written.
+    conn.execute(&format!(
+        "CREATE TABLE {s}.log (n integer);
+         CREATE SEQUENCE {s}.q;
+         CREATE FUNCTION {s}.w(numeric) RETURNS integer LANGUAGE sql
+           AS $$ INSERT INTO {s}.log VALUES (1) RETURNING 1 $$;
+         CREATE FUNCTION {s}.boom(numeric) RETURNS integer LANGUAGE plpgsql
+           AS $$ BEGIN RAISE EXCEPTION 'stored %', $1; END $$;"
+    ))
+    .await
+    .unwrap();
+    for using in [
+        format!("{s}.w(v)"),
+        format!("pg_catalog.nextval('{s}.q')::integer"),
+    ] {
+        let answer = conn
+            .pour(&pour_of(&retype("t", "integer", Some(&using), true)))
+            .await
+            .unwrap();
+        assert!(
+            matches!(&answer, PourAnswer::Unchecked(why) if why.contains("SQLSTATE 25006")
+                && !why.contains("cannot execute")),
+            "{using}: {answer:?}"
+        );
+    }
+    // A routine's message may quote the stored value it met: only the code
+    // is said (DECISIONS 455).
+    let answer = conn
+        .pour(&pour_of(&retype(
+            "t",
+            "integer",
+            Some(&format!("{s}.boom(v)")),
+            true,
+        )))
+        .await
+        .unwrap();
+    assert!(
+        matches!(&answer, PourAnswer::Unchecked(why) if why.contains("SQLSTATE P0001")
+            && !why.contains("stored")),
+        "{answer:?}"
+    );
+    // A batch that stops with no answer keeps what the batches before it
+    // counted: those NULLs still break the NOT NULL (DEC-3442.3). A row half
+    // way stops its batch, so the count is of the rows before it: more than
+    // none, fewer than every batch would have counted.
+    let answer = conn
+        .pour(&paged(&retype(
+            "t",
+            "integer",
+            Some(&format!(
+                "CASE WHEN id % 7 = 0 THEN NULL WHEN id = 1000 THEN {s}.boom(v) ELSE v END"
+            )),
+            false,
+        )))
+        .await
+        .unwrap();
+    assert!(
+        matches!(&answer, PourAnswer::Counted(n) if n.len() == 1 && n[0] > 0 && n[0] < 2000 / 7),
+        "{answer:?}"
+    );
+    assert_eq!(
+        text(
+            &mut conn,
+            &format!(
+                "SELECT (SELECT count(*) FROM {s}.log)::text || ' ' || is_called::text FROM {s}.q"
+            )
+        )
+        .await,
+        "0 false"
+    );
+    // Row security would hide rows from the copy without an error, so the
+    // question is not asked of a filtered session.
+    let role = format!("pbps_pour_3442_{}", std::process::id());
+    conn.execute(&format!(
+        "CREATE ROLE {role}; GRANT USAGE ON SCHEMA {s} TO {role};
+         GRANT SELECT ON {s}.t TO {role}; ALTER TABLE {s}.t ENABLE ROW LEVEL SECURITY;
+         SET ROLE {role};"
+    ))
+    .await
+    .unwrap();
+    let hidden = conn.pour(&narrowed).await.unwrap();
+    conn.execute(&format!(
+        "RESET ROLE; DROP OWNED BY {role}; DROP ROLE {role};"
+    ))
+    .await
+    .unwrap();
+    assert_eq!(
+        hidden,
+        PourAnswer::Unchecked("row security would hide rows from the copy".to_owned())
+    );
+    // A domain rebuild is poured into its replacement, made in `pg_temp` from
+    // the plan's `Create`: a narrower base and a check both refuse, as the
+    // plan's retype would, and the session keeps no replacement.
+    conn.execute(&format!(
+        "CREATE DOMAIN {s}.d AS varchar(20);
+         CREATE TABLE {s}.dt (v {s}.d);
+         INSERT INTO {s}.dt VALUES ('short'), (NULL);"
+    ))
+    .await
+    .unwrap();
+    let name: pbps_model::TypeRef = format!("{s}.d").parse().unwrap();
+    let rebuild = |step| {
+        PlannedChange::new(Change::TypeValue(TypeValueChange::EnumRebuild {
+            uid: "y_000001".parse().unwrap(),
+            name: name.clone(),
+            tmp: format!("{s}.d_tmp").parse().unwrap(),
+            step,
+        }))
+    };
+    let domain = ChangeSet {
+        changes: vec![
+            rebuild(pbps_model::EnumRebuildStep::Create {
+                definition: Box::new(pbps_model::ManagedType::Domain {
+                    base: ty("varchar(5)"),
+                    not_null: false,
+                    default: None,
+                    checks: [("ck_d".into(), "VALUE <> 'nope'".to_owned())].into(),
+                    collation: None,
+                }),
+                removed: Vec::new(),
+                ordinal: 0,
+                over: None,
+                why: None,
+            }),
+            rebuild(pbps_model::EnumRebuildStep::Retype {
+                column_uid: "c_aaaaaa".parse().unwrap(),
+                column: TableName::new(&s, "dt").column("v"),
+                to: ColumnType::reference(name.clone()),
+                array: false,
+                values: Box::new(pbps_model::ValueChange::Cast {
+                    from: ty("varchar(20)"),
+                    to: ty("varchar(5)"),
+                    arrays: 0,
+                    using: None,
+                }),
+            }),
+        ],
+    };
+    let domain = pour_of(&domain);
+    assert_eq!(
+        conn.pour(&domain).await.unwrap(),
+        PourAnswer::Counted(Vec::new())
+    );
+    for (value, code) in [("too long", "22001"), ("nope", "23514")] {
+        conn.execute(&format!("INSERT INTO {s}.dt VALUES ('{value}')"))
+            .await
+            .unwrap();
+        assert_eq!(
+            conn.pour(&domain).await.unwrap(),
+            PourAnswer::Refused(code.to_owned()),
+            "{value}"
+        );
+        conn.execute(&format!("DELETE FROM {s}.dt WHERE v = '{value}'"))
+            .await
+            .unwrap();
+    }
+    assert_eq!(
+        text(
+            &mut conn,
+            "SELECT count(*)::text FROM pg_catalog.pg_type WHERE typname IN ('pbps_pour', 'pbps_pour_type')"
+        )
+        .await,
+        "0"
+    );
+    // An event trigger would run as the copy is made, before the batch is
+    // read-only, and a sequence it advances stays advanced after the
+    // rollback. So a pour it would fire on is not asked, and it never fires
+    // (DEC-3442.3). Its own database keeps it from every other test's DDL.
+    let mut db = TestDb::create("pour3442").await;
+    db.conn
+        .execute(&format!(
+            "CREATE SCHEMA {s};
+             CREATE TABLE {s}.t (v numeric);
+             INSERT INTO {s}.t VALUES (42);
+             CREATE SEQUENCE {s}.fired;
+             CREATE FUNCTION public.fire() RETURNS event_trigger LANGUAGE plpgsql
+               AS $$ BEGIN PERFORM pg_catalog.nextval('{s}.fired'); END $$;
+             CREATE EVENT TRIGGER fire ON ddl_command_end WHEN TAG IN ('CREATE TABLE AS')
+               EXECUTE FUNCTION public.fire();"
+        ))
+        .await
+        .unwrap();
+    let pour = pour_of(&retype("t", "integer", None, true));
+    let answer = db.conn.pour(&pour).await.unwrap();
+    assert!(
+        matches!(&answer, PourAnswer::Unchecked(why) if why.contains("an event trigger would run")),
+        "{answer:?}"
+    );
+    let fired = format!("SELECT is_called::text FROM {s}.fired");
+    assert_eq!(text(&mut db.conn, &fired).await, "false");
+    // Negatives: a disabled trigger, or one on other commands, fires on
+    // nothing the pour runs, and the pour is asked. A column's copy runs no
+    // `CREATE DOMAIN`, so a trigger on it is one of those.
+    for setup in [
+        "ALTER EVENT TRIGGER fire DISABLE",
+        "DROP EVENT TRIGGER fire; CREATE EVENT TRIGGER fire ON ddl_command_end \
+         WHEN TAG IN ('ALTER TABLE') EXECUTE FUNCTION public.fire()",
+        "DROP EVENT TRIGGER fire; CREATE EVENT TRIGGER fire ON ddl_command_start \
+         WHEN TAG IN ('CREATE DOMAIN') EXECUTE FUNCTION public.fire()",
+    ] {
+        db.conn.execute(setup).await.unwrap();
+        assert_eq!(
+            db.conn.pour(&pour).await.unwrap(),
+            PourAnswer::Counted(Vec::new()),
+            "{setup}"
+        );
+    }
+    assert_eq!(text(&mut db.conn, &fired).await, "false");
+    db.drop().await;
+    drop_schema(&mut conn, &s).await;
 }
 
 /// SPEC §7.5: the probes have to count what the engine would actually refuse.
@@ -27368,7 +27723,7 @@ async fn preflight_probes_count_the_rows_this_engine_would_refuse() {
         2,
         "two rows share id 1, and the count is of rows and not of groups: {measured:#?}"
     );
-    assert_eq!(one(&measured, "cannot become"), 1, "{measured:#?}");
+    assert_eq!(one(&measured, "the conversion of"), 1, "{measured:#?}");
 
     // The other half: the engine refuses every one of those statements, so the
     // numbers are about something real.
@@ -27685,7 +28040,7 @@ async fn integer_narrowing_conversion_probes_match_both_engine_boundaries() {
             .await
             .expect("boundary and NULL fixture");
             assert_eq!(
-                one(&counts(&mut conn, &cs).await, "cannot become"),
+                one(&counts(&mut conn, &cs).await, "the conversion of"),
                 i64::from(rejected),
                 "{from} -> {to}: {value}"
             );
@@ -27777,7 +28132,7 @@ async fn a_value_a_cast_would_truncate_is_one_the_alter_refuses() {
         changes: vec![PlannedChange::new(narrow("varchar(4)"))],
     };
     assert_eq!(
-        one(&counts(&mut conn, &cs).await, "cannot become"),
+        one(&counts(&mut conn, &cs).await, "the conversion of"),
         1,
         "the probe that measures the value finds the row"
     );
@@ -27796,7 +28151,7 @@ async fn a_value_a_cast_would_truncate_is_one_the_alter_refuses() {
     .await
     .expect("spaces");
     assert_eq!(
-        one(&counts(&mut conn, &cs).await, "cannot become"),
+        one(&counts(&mut conn, &cs).await, "the conversion of"),
         0,
         "trailing spaces are trimmed by the engine, so they are not too long"
     );
@@ -27812,7 +28167,7 @@ async fn a_value_a_cast_would_truncate_is_one_the_alter_refuses() {
     .await
     .expect("a tab");
     assert_eq!(
-        one(&counts(&mut conn, &cs).await, "cannot become"),
+        one(&counts(&mut conn, &cs).await, "the conversion of"),
         1,
         "a trailing tab is a character like any other"
     );
@@ -31089,12 +31444,11 @@ async fn a_length_probe_is_measured_in_the_session_the_statement_will_run_in() {
         ],
     };
     let probes = Postgres::new().fixture_preflight(&cs).probes;
-    let lengths = probes
-        .iter()
-        .filter(|p| p.sql.contains("length(rtrim"))
-        .count();
+    // Each is poured, so the engine renders the value as the `ALTER` will
+    // (ADR-0021).
+    let poured = probes.iter().filter(|p| p.pour.is_some()).count();
     assert_eq!(
-        lengths, 3,
+        poured, 3,
         "every one of the three is measured now, not just the integer: {probes:#?}"
     );
 
@@ -31111,7 +31465,7 @@ async fn a_length_probe_is_measured_in_the_session_the_statement_will_run_in() {
     let counted_for = |table: &str| {
         measured
             .iter()
-            .find(|(d, _)| d.contains(&format!("{s}.{table}.v")) && d.contains("cannot become"))
+            .find(|(d, _)| d.contains(&format!("{s}.{table}.v")) && d.contains("the conversion of"))
             .unwrap_or_else(|| panic!("a conversion probe for {table}: {measured:#?}"))
             .1
     };
@@ -31606,7 +31960,7 @@ async fn a_date_the_engine_carries_across_is_not_counted_out_of_range() {
         };
         let measured = counts(&mut conn, &cs).await;
         // Not `counted`: the free helper of that name is called again below.
-        let flagged = one(&measured, "cannot become");
+        let flagged = one(&measured, "the conversion of");
         assert_eq!(
             flagged,
             i64::from(violates),
@@ -31703,7 +32057,7 @@ async fn a_float_on_the_boundary_is_judged_as_the_engine_judges_it() {
             ))],
         };
         let measured = counts(&mut conn, &cs).await;
-        let counted = one(&measured, "cannot become");
+        let counted = one(&measured, "the conversion of");
         assert_eq!(
             counted,
             i64::from(violates),
@@ -31996,7 +32350,7 @@ async fn a_length_probe_agrees_with_the_engine_for_every_rendering_the_pins_deci
             };
             let measured = counts(&mut conn, &cs).await;
             assert_eq!(
-                one(&measured, "cannot become"),
+                one(&measured, "the conversion of"),
                 i64::from(violates),
                 "{declared} -> {to}: {measured:#?}"
             );

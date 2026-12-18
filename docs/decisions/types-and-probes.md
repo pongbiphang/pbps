@@ -6814,3 +6814,63 @@ poured in, under `READ ONLY`, in a transaction that is always rolled back.
 
 Nothing is copied where no earlier step touches what the question reads, nor at
 `plan --db`.
+
+<a id="dec-3442-2"></a>
+
+**DEC-3442.2. Two counts stay beside the pour, and the pour waits for the approval (#3442).**
+
+The pour answers whether the engine refuses a value (DEC-3442.1). Two questions
+it would answer worse keep their counts:
+
+- **`inet -> cidr`** clears host bits without an error, so every row would go
+  into the copy and the pour would see nothing. It is not poured, an array's
+  elements and a domain's base change included, and the rows it changes are
+  still counted by the one comparison of DEC-1634.1: `(v) <> (v)::cidr::inet`.
+- **An enum's removed labels** stay an exact count. It names the labels and the
+  rows, where a pour could only say that one value was refused (SQLSTATE 22P02).
+  The count is exact without a rule about the type: a label is in the
+  replacement or it is not.
+
+A conversion that cannot refuse a value is not poured either, so a pour never
+copies a table for nothing. Without an expression, a retype is poured only when
+`types::cannot_become` has a question for the pair or cannot read it; a
+widening such as `integer -> bigint` has no probe, as before. A domain rebuild
+is poured when its replacement has a check or `NOT NULL`, or when its base
+change can refuse a value.
+
+A pour runs the deployer's casts and a domain's checks, so it runs only once the
+plan is approved, as a recorded conversion's expression does (DEC-2563.2).
+`plan --db` makes no copy. It runs apply's probes only for a rebuild that removes enum
+labels or changes a domain's base (DEC-1635.7), and there it says how many
+conversions apply will ask. An ordinary retype was never probed by the plan, and
+neither is a domain rebuilt over the same base: apply pours either without a
+word from the plan, and `explain` lists each conversion it will ask. In JSON
+that notice, like the probes' other notices, is a finding in the envelope, not a
+line before it. A narrowed domain whose stored rows do not fit is refused by
+apply's pre-flight, before anything runs, instead of by the plan (DEC-1635.9
+counted it at plan time). `explain` lists each conversion beside the counts and
+says that it is converted on a copy, not counted.
+
+
+<a id="dec-3442-3"></a>
+
+**DEC-3442.3. A pour that would fire an event trigger is not asked, and a count found before a stop still refuses (#3442).**
+
+The copy is made by DDL, `CREATE TEMP TABLE … AS` and, for a rebuilt domain,
+`CREATE DOMAIN`, before the batch turns read-only (DEC-3442.1). An event
+trigger on that DDL runs as the deployer, and the rollback does not undo all it
+can do: a sequence it advances stays advanced, and a write through another
+connection stays written. Pre-flight changes nothing, so a pour is not asked
+where an enabled trigger on `ddl_command_start` or `ddl_command_end` would fire
+on a command it runs: `CREATE TABLE AS` for every copy, and `CREATE DOMAIN` as
+well for a rebuilt domain's. The batches query says so in place of the bounds, before any of
+that DDL runs, as it does for row security (DEC-1172.3), and the question is
+unchecked: the engine decides it at apply. The test is conservative: a trigger
+enabled only for replicas counts too. A disabled trigger, or one on commands
+the pour does not run (`CREATE DOMAIN`, for a column's copy), does not stop it.
+
+A batch can stop with no answer about the data, on a timeout or an error that
+is not a value the change refuses, after earlier batches counted rows that
+break the change. Those rows still break it, so their counts are kept and the
+plan is refused by them, where an unchecked answer would let apply run into
+the same rows. The counts are of the rows read before the stop: a lower bound.

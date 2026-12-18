@@ -1244,6 +1244,18 @@ pub(crate) fn assignment_refuses(to: &ColumnType, value: &str) -> Option<String>
     None
 }
 
+/// Whether `ALTER COLUMN … TYPE` from `from` to `to` changes a value
+/// **without an error**: `inet -> cidr` clears the host bits (DEC-1634.1),
+/// read element by element. The engine accepts every such row, so a pour into
+/// the new type would see nothing, and the conversion keeps the count
+/// [`cannot_become`] makes (DEC-3442.2).
+pub(crate) fn changes_silently(from: &ColumnType, to: &ColumnType) -> bool {
+    matches!(
+        (family(&from.element()), family(&to.element())),
+        (Family::Inet { cidr: false }, Family::Inet { cidr: true })
+    )
+}
+
 /// What a stored value must satisfy for `ALTER COLUMN … TYPE` to **fail** on
 /// it — the predicate a pre-flight probe counts (SPEC §7.5), over `value`.
 ///

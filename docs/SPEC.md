@@ -2797,11 +2797,16 @@ pre-migration checks are hand-written SQL):
 |---|---|
 | `not-null` | Count existing NULLs when tightening a column, over the rows the plan's own row writes and deletes on its table leave; for a new required column with no DEFAULT/IDENTITY, count every existing row that lacks a value |
 | `constraint` | Count the rows that violate the new UNIQUE / FK / CHECK, or collide under the new unique index — over the rows a filtered index keeps, where its predicate can be asked |
-| `narrowing` | Count the values that fail or truncate under conversion |
+| `narrowing` | Count the values that fail or truncate under conversion. On PostgreSQL, a conversion of the stored values is instead asked of the engine: the rows are poured into an empty copy of the new type, in a transaction that is rolled back (ADR-0021); `inet -> cidr` and an enum's removed labels keep their count (DEC-3442.2) |
 | `rename` | The impact queries of 7.4 |
 
 On a non-zero count, `apply` aborts before the first statement, reporting the
-real number ("4,213 rows violate ck_customer_balance"). This does not
+real number ("4,213 rows violate ck_customer_balance"). A conversion asked of
+the engine has no count: the engine stops at the first value it refuses, so
+`apply` aborts naming the change, the column and that SQLSTATE, and never the
+engine's message, which quotes the value (decision 455). Each count asked of
+the copy, such as the NULLs a conversion makes in a `NOT NULL` column, still
+reports its real number. This does not
 contradict 7.2's "data is not read to decide the class": classification stays
 static; the probes are the last line of defence at apply time, where a
 connection is guaranteed and reading data is exactly the job.

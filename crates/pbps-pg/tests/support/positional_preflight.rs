@@ -506,15 +506,10 @@ async fn converted_membership_values_are_unchecked_and_engine_constraints_still_
                 ids: &ids,
             },
         );
-        let mut refused = false;
-        for probe in &report.probes {
-            let rows = db
-                .conn
-                .query(&probe.sql)
-                .await
-                .unwrap_or_else(|e| panic!("{label}: {e}: {}", probe.sql));
-            refused |= rows[0].try_get_at::<i32>(0).unwrap().is_some_and(|n| n > 0);
-        }
+        let refused = crate::measure(&mut db.conn, &report.probes)
+            .await
+            .iter()
+            .any(|(_, n)| *n > 0);
         if using.is_some() {
             assert!(!refused, "{label}: {report:?}");
             assert!(

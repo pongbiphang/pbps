@@ -7501,16 +7501,26 @@ fn a_narrowed_domain_base_reports_the_rows_that_do_not_fit_and_rolls_back_a_late
         succeeds(d.run(&["plan"]));
         d.commit();
         let path = d.dir.join("narrow.plan.json");
-        // A row that does not fit stops the plan, naming the column and the
-        // count; nothing ran.
+        // `plan --db` makes no copy, so it says the three columns of the
+        // domain are asked at apply; there a row that does not fit is refused
+        // by the engine before anything runs, naming the column (ADR-0021).
         let out = d.run(&["plan", "--db", db, "--out", path.to_str().unwrap()]);
-        assert_ne!(code(&out), 0);
+        assert_eq!(code(&out), 0, "{}", stderr(&out));
         let said = format!("{}{}", stdout(&out), stderr(&out));
         assert!(
-            said.contains("app.t.v") && said.contains("cannot become"),
+            said.contains("3 conversion(s) are asked of the engine at apply"),
             "{said}"
         );
-        assert!(!path.exists());
+        let refused = apply_allowing(&d, db, &path, &["type-rebuild", "narrowing"]);
+        assert_ne!(code(&refused), 0);
+        assert!(
+            stderr(&refused).contains(
+                "the conversion of app.t.v to the rebuilt app.name fails on a stored row \
+                 (SQLSTATE 22001)"
+            ) && stderr(&refused).contains("nothing has been changed"),
+            "{}",
+            stderr(&refused)
+        );
         assert_eq!(
             text_of(
                 db,
@@ -7531,8 +7541,8 @@ fn a_narrowed_domain_base_reports_the_rows_that_do_not_fit_and_rolls_back_a_late
             stderr(&refused)
         );
 
-        // A row that arrives between plan and apply fails the retype, and the
-        // whole apply rolls back with the old domain standing.
+        // A row that arrives between plan and apply is refused before the
+        // retype, with the old domain standing.
         on_server(db, &format!("INSERT INTO app.t VALUES (3, '{long}', NULL)"));
         let late = apply_allowing(&d, db, &path, &["type-rebuild", "narrowing"]);
         assert_ne!(code(&late), 0);

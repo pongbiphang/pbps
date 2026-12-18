@@ -112,6 +112,7 @@ pub(crate) async fn run_probes_observed(
     let mut failures = Vec::new();
     let mut passed = 0usize;
     let mut unchecked = 0usize;
+    let mut at_apply = 0usize;
     let report = dialect.preflight_with_conversions(names, partitions, sources, &immutable);
     for skipped in &report.unchecked {
         unchecked += 1;
@@ -130,6 +131,48 @@ pub(crate) async fn run_probes_observed(
             approved
                 .check(conn, crate::pins::Check::BeforeProbes)
                 .await?;
+        }
+        if let Some(pour) = &probe.pour {
+            // A copy runs the deployer's casts and a domain's checks, so it is
+            // made only once the plan is approved: `plan --db` makes none and
+            // stays read-only (ADR-0021, as DEC-2563.2 for expressions).
+            let Some(approved) = approved else {
+                at_apply += 1;
+                continue;
+            };
+            // Opening or closing the copy's transaction failing stops the
+            // apply, as `probe_query`'s framing does (DECISIONS 537).
+            let answer = conn
+                .pour(pour)
+                .await
+                .context("could not open or close the transaction a pre-flight copy is made in")?;
+            approved
+                .check(conn, crate::pins::Check::BeforeProbes)
+                .await?;
+            match answer {
+                // The server's text is left out, as below (DECISIONS 455).
+                pbps_db::PourAnswer::Refused(code) => failures.push(format!(
+                    "{} fails on a stored row (SQLSTATE {code})",
+                    probe.description,
+                )),
+                pbps_db::PourAnswer::Unchecked(reason) => {
+                    unchecked += 1;
+                    eprintln!(
+                        "warning: could not check {} ({reason}); the engine will enforce it \
+                         during the apply",
+                        probe.description
+                    );
+                }
+                pbps_db::PourAnswer::Counted(totals) => {
+                    passed += 1;
+                    for (count, total) in pour.counts.iter().zip(totals) {
+                        if total > 0 {
+                            failures.push(format!("{total} {}", count.description));
+                        }
+                    }
+                }
+            }
+            continue;
         }
         let answer = probe_query(conn, dialect, &probe.sql).await?;
         if let Some(approved) = approved {
@@ -195,6 +238,16 @@ pub(crate) async fn run_probes_observed(
             progress,
             "apply.preflight",
             format!("Pre-flight: {passed} probe(s) passed against the live data."),
+        );
+    }
+    if at_apply > 0 {
+        services::notice(
+            progress,
+            "apply.preflight",
+            format!(
+                "Pre-flight: {at_apply} conversion(s) are asked of the engine at apply, on a \
+                 rolled-back copy of the rows; the plan makes no copy."
+            ),
         );
     }
     if unchecked > 0 {
