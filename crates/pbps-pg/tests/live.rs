@@ -27374,19 +27374,32 @@ async fn a_conversion_is_poured_batch_by_batch_and_answered_by_the_engine() {
             .unwrap(),
         PourAnswer::Refused("22003".to_owned())
     );
-    // One batch reads its page range from every partition, so the range is
-    // shared among them: 8 pages over four partitions of several pages each
-    // is 2 pages a batch, and never 8 from each.
+    // One batch reads its page range from every partition, so the ranges are
+    // cut by the pages all of them hold: about 8 pages a batch, whether four
+    // partitions share a range or one holds it alone, and no more batches than
+    // the pages need.
     conn.execute(&format!(
         "CREATE TABLE {s}.pq (id integer, v numeric) PARTITION BY LIST (id);
          CREATE TABLE {s}.pq0 PARTITION OF {s}.pq FOR VALUES IN (0) WITH (fillfactor = 10);
          CREATE TABLE {s}.pq1 PARTITION OF {s}.pq FOR VALUES IN (1) WITH (fillfactor = 10);
          CREATE TABLE {s}.pq2 PARTITION OF {s}.pq FOR VALUES IN (2) WITH (fillfactor = 10);
          CREATE TABLE {s}.pq3 PARTITION OF {s}.pq FOR VALUES IN (3) WITH (fillfactor = 10);
-         INSERT INTO {s}.pq SELECT g % 4, g FROM pg_catalog.generate_series(1, 800) AS g;"
+         INSERT INTO {s}.pq SELECT 0, g FROM pg_catalog.generate_series(1, 800) AS g;
+         INSERT INTO {s}.pq SELECT g % 3 + 1, g FROM pg_catalog.generate_series(1, 300) AS g;"
     ))
     .await
     .unwrap();
+    let int = |r: &pbps_db::Row, i: usize| r.try_get_at::<i64>(i).unwrap().unwrap();
+    let sizes: Vec<i64> = conn
+        .query(&format!(
+            "SELECT pg_catalog.pg_relation_size(r) / pg_catalog.current_setting('block_size')::int8
+             FROM pg_catalog.unnest(ARRAY['{s}.pq0', '{s}.pq1', '{s}.pq2', '{s}.pq3']::regclass[]) AS r"
+        ))
+        .await
+        .unwrap()
+        .iter()
+        .map(|r| int(r, 0))
+        .collect();
     let mut shared = pour_of(&retype("pq", "integer", None, true));
     shared.batches = shared.batches.replace("65536", "8");
     let ranges: Vec<(i64, i64)> = conn
@@ -27394,19 +27407,23 @@ async fn a_conversion_is_poured_batch_by_batch_and_answered_by_the_engine() {
         .await
         .unwrap()
         .iter()
-        .map(|r| {
-            (
-                r.try_get_at::<i64>(0).unwrap().unwrap(),
-                r.try_get_at::<i64>(1).unwrap().unwrap(),
-            )
-        })
+        .map(|r| (int(r, 0), int(r, 1)))
         .collect();
-    assert!(ranges.len() > 2, "{ranges:?}");
-    assert!(
-        ranges[..ranges.len() - 1]
+    let read = |(first, last): &(i64, i64)| -> i64 {
+        sizes
             .iter()
-            .all(|(first, last)| last - first == 2),
-        "{ranges:?}"
+            .map(|p| (*last).min(*p) - (*first).min(*p))
+            .sum()
+    };
+    let total: i64 = sizes.iter().sum();
+    assert!(sizes[0] > 3 * sizes[1] && sizes[1] > 2, "{sizes:?}");
+    assert!(
+        ranges.len() > 2
+            && ranges.len() as i64 <= (total + 7) / 8 + 1
+            && ranges.iter().all(|r| read(r) <= 8 + 4)
+            && ranges.iter().map(read).sum::<i64>() == total
+            && ranges.windows(2).all(|w| w[0].1 == w[1].0),
+        "{sizes:?} {ranges:?}"
     );
     assert_eq!(
         conn.pour(&shared).await.unwrap(),

@@ -33,29 +33,41 @@ const REFUSING: &[&str] = &["22", "23", "0A000", "42804"];
 ///
 /// Partitions and inheritance children are read through the table, as the
 /// `ALTER` reaches them, and one batch reads its page range from each of them.
-/// So the range is [`PAGES`] shared among the relations that hold rows, and
-/// the batches run to the largest of them. The last batch runs to the end of
-/// any of them, so a row added since the size was read is not missed. Row
-/// security filters the copy without an error, so a table it is active on is
-/// not poured at all (DEC-1172.3).
+/// So the ranges are cut where the pages read so far reach the next multiple
+/// of [`PAGES`]: below `x`, the relations hold `F(x)`, the sum of each one's
+/// pages up to `x`, which grows by one page for every relation still longer
+/// than `x`. Each batch then reads [`PAGES`] whether the pages are spread over
+/// many partitions or held by one, and there are as many batches as the pages
+/// need. The last batch runs to the end of any of them, so a row added since
+/// the sizes were read is not missed. Row security filters the copy without an
+/// error, so a table it is active on is not poured at all (DEC-1172.3).
 fn batches(table: &str) -> String {
     let relation = format!("{}::pg_catalog.regclass", value_literal(table));
     format!(
         "WITH RECURSIVE tree(oid) AS (\n\
          \x20 SELECT {relation}::pg_catalog.oid\n\
          \x20 UNION ALL SELECT i.inhrelid FROM pg_catalog.pg_inherits AS i JOIN tree AS t ON i.inhparent = t.oid\n\
-         ), pages(n, step) AS (\n\
-         \x20 SELECT COALESCE(pg_catalog.max(pg_catalog.pg_relation_size(t.oid)), 0)\n\
-         \x20     / pg_catalog.current_setting('block_size')::pg_catalog.int8,\n\
-         \x20   pg_catalog.greatest(1, {PAGES} / pg_catalog.greatest(1,\n\
-         \x20     pg_catalog.count(*) FILTER (WHERE c.relkind <> 'p')))::pg_catalog.int8\n\
-         \x20 FROM tree AS t JOIN pg_catalog.pg_class AS c ON c.oid = t.oid\n\
+         ), sizes(p) AS (\n\
+         \x20 SELECT pg_catalog.pg_relation_size(t.oid)\n\
+         \x20   / pg_catalog.current_setting('block_size')::pg_catalog.int8 FROM tree AS t\n\
+         ), knots(x, f, slope) AS (\n\
+         \x20 SELECT 0::pg_catalog.int8, 0::pg_catalog.numeric, pg_catalog.count(*) FILTER (WHERE p > 0) FROM sizes\n\
+         \x20 UNION\n\
+         \x20 SELECT p, pg_catalog.sum(p) OVER w + (k.n - pg_catalog.count(*) OVER w) * p, k.n - pg_catalog.count(*) OVER w\n\
+         \x20 FROM sizes, (SELECT pg_catalog.count(*) AS n FROM sizes) AS k WINDOW w AS (ORDER BY p)\n\
+         ), cuts(b) AS (\n\
+         \x20 SELECT 0::pg_catalog.int8\n\
+         \x20 UNION\n\
+         \x20 SELECT k.x + pg_catalog.ceil((c.t - k.f) / k.slope)::pg_catalog.int8\n\
+         \x20 FROM (SELECT pg_catalog.generate_series(1, pg_catalog.ceil(pg_catalog.max(f) / {PAGES})::pg_catalog.int8 - 1)\n\
+         \x20   * {PAGES}::pg_catalog.numeric AS t FROM knots) AS c,\n\
+         \x20 LATERAL (SELECT * FROM knots WHERE f <= c.t AND slope > 0 ORDER BY x DESC LIMIT 1) AS k\n\
          )\n\
          SELECT b AS first,\n\
-         \x20 CASE WHEN b + p.step > p.n THEN 4294967295 ELSE b + p.step END::pg_catalog.int8 AS last,\n\
+         \x20 COALESCE(pg_catalog.lead(b) OVER (ORDER BY b), 4294967295)::pg_catalog.int8 AS last,\n\
          \x20 CASE WHEN pg_catalog.row_security_active({relation}) THEN\n\
          \x20   'row security would hide rows from the copy' END AS unasked\n\
-         FROM pages AS p, pg_catalog.generate_series(0::pg_catalog.int8, p.n, p.step) AS b;"
+         FROM cuts ORDER BY b;"
     )
 }
 
