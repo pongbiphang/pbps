@@ -465,7 +465,7 @@ pub(crate) fn emit(changes: &[PlannedChange], head: usize) -> Sql {
             .all(|column| listed(early.iter().chain(&late).copied(), column))
     {
         return Err(invalid(format!(
-            "the rebuild of `{shown}`: it drops every column the table has and adds none that              `ADD COLUMN` takes, and SQLite refuses to drop the last column (#3544)"
+            "the rebuild of `{shown}`: it drops every column the table has and adds none that `ADD COLUMN` takes, and SQLite refuses to drop the last column (#3544)"
         )));
     }
     // The risk gate reads the plan's statement, so it is held to the tables.
@@ -580,8 +580,27 @@ pub(crate) fn emit(changes: &[PlannedChange], head: usize) -> Sql {
         .keys()
         .filter(|column| in_place.contains(column));
     let mut out = Vec::new();
+    // The drops go ahead of the adds, so that a table at the engine's column
+    // limit has room for what is added, as the plan that drops first has. Only
+    // where they would take every column that stands do the adds go first: the
+    // engine refuses to drop the last one. Either order leaves what two plans
+    // leave: an added column goes to the end and a drop moves no other.
+    let drops_first = before
+        .columns
+        .keys()
+        .any(|column| !listed(early.iter().copied(), column));
+    if drops_first {
+        for column in &early {
+            out.extend(column::drop_column(name, column)?);
+        }
+    }
     for column in filled.clone() {
         out.extend(column::add(name, column, &written.columns[column])?);
+    }
+    if !drops_first {
+        for column in &early {
+            out.extend(column::drop_column(name, column)?);
+        }
     }
     for column in kept.iter().copied().chain(filled) {
         columns.push(local(column.raw())?);
@@ -611,9 +630,6 @@ pub(crate) fn emit(changes: &[PlannedChange], head: usize) -> Sql {
         )
     });
 
-    for column in &early {
-        out.extend(column::drop_column(name, column)?);
-    }
     out.push(create);
     out.extend(copy);
     out.extend([

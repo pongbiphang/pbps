@@ -1278,6 +1278,108 @@ fn a_check_that_qualifies_its_own_table_is_refused_and_an_index_filter_runs() {
     run(c, &out).expect("runs");
 }
 
+/// A drop goes ahead of an add wherever a column stays after it: a table at
+/// SQLite's column limit then has room for the added one, as two plans (the drop
+/// first) have. Only where the drops would take every column the add goes first,
+/// since the engine refuses to drop the last one (#3544).
+#[test]
+fn a_drop_goes_ahead_of_an_add_unless_it_would_take_the_last_column() {
+    let order = |out: &[Statement]| -> Vec<String> {
+        out.iter()
+            .filter(|s| s.sql.contains("ADD COLUMN") || s.sql.contains("DROP COLUMN"))
+            .map(|s| s.sql.clone())
+            .collect()
+    };
+    let before = table(&[("a", col("text")), ("b", col("text")), ("c", col("text"))]);
+    let after = table(&[
+        ("a", col("integer")),
+        ("b", col("text")),
+        ("d", col("text")),
+    ]);
+    let out = emitted(&[
+        rebuild(&before, &after),
+        retype("a", "text", "integer"),
+        add_column("d", col("text")),
+        drop_column("c"),
+    ])
+    .expect("emits");
+    assert_eq!(
+        order(&out),
+        [
+            "ALTER TABLE main.\"t\" DROP COLUMN \"c\";",
+            "ALTER TABLE main.\"t\" ADD COLUMN \"d\" text;"
+        ]
+    );
+    // Negative: every column goes, so the add comes first.
+    let before = table(&[("a", col("text")), ("b", col("text"))]);
+    let after = table(&[("d", col("text"))]);
+    let out = emitted(&[
+        rebuild(&before, &after),
+        add_column("d", col("text")),
+        drop_column("a"),
+        drop_column("b"),
+    ])
+    .expect("emits");
+    assert_eq!(
+        order(&out),
+        [
+            "ALTER TABLE main.\"t\" ADD COLUMN \"d\" text;",
+            "ALTER TABLE main.\"t\" DROP COLUMN \"a\";",
+            "ALTER TABLE main.\"t\" DROP COLUMN \"b\";"
+        ]
+    );
+    // A column the rebuild drops late still stands while the early ones go.
+    let mut held = table(&[("a", col("text")), ("c", col("text"))]);
+    held.unique.insert("uq".into(), unique("c"));
+    let after = table(&[("d", col("text"))]);
+    let out = emitted(&[
+        rebuild(&held, &after),
+        add_column("d", col("text")),
+        drop_unique("uq"),
+        drop_column("a"),
+        drop_column("c"),
+    ])
+    .expect("emits");
+    assert!(
+        order(&out)[0].contains("DROP COLUMN \"a\""),
+        "{:?}",
+        order(&out)
+    );
+
+    // At the column limit: 2000 columns, two dropped and one added, which the
+    // engine takes only with the drops first (the copy lists the rowid too).
+    let names: Vec<String> = (0..2000).map(|i| format!("c{i}")).collect();
+    let wide = |names: &[String]| {
+        table(
+            &names
+                .iter()
+                .map(|n| (n.as_str(), col("text")))
+                .collect::<Vec<_>>(),
+        )
+    };
+    let before = wide(&names);
+    let mut kept = names[..1998].to_vec();
+    kept.push("z".into());
+    let after = wide(&kept);
+    let out = emitted(&[
+        rebuild(&before, &after),
+        add_column("z", col("text")),
+        drop_column("c1998"),
+        drop_column("c1999"),
+    ])
+    .expect("emits");
+    let mut fresh = crate::tests::Fresh::memory();
+    let c = fresh.connection();
+    let ddl: Vec<String> = names.iter().map(|n| format!("{n} text")).collect();
+    c.execute_batch(&format!("CREATE TABLE t({});", ddl.join(", ")))
+        .unwrap();
+    run(c, &out).expect("runs at the column limit");
+    assert_eq!(
+        rows(c, "SELECT count(*) FROM pragma_table_xinfo('t')", &[]),
+        vec![vec!["1999"]]
+    );
+}
+
 #[test]
 fn a_table_that_drops_every_column_for_a_rebuilt_key_is_refused_while_an_added_one_may_stay() {
     let before = table(&[("a", col("text"))]);
