@@ -206,6 +206,24 @@ fn plain_unique_key(ix: &IndexEntry) -> Option<BTreeMap<String, String>> {
     Some(map)
 }
 
+/// A foreign key as the drop check compares them: its columns, its parent, and
+/// the parent's columns, or none where the key names none.
+type ForeignKeyShape = (Vec<String>, String, Option<Vec<String>>);
+
+#[cfg(test)]
+thread_local! {
+    /// Names folded to match the stored keys of a rebuilt table against the
+    /// declared ones; what the test of its shape counts.
+    pub(super) static FOLDED: std::cell::Cell<usize> = const { std::cell::Cell::new(0) };
+}
+
+/// `ident::fold`, counted in tests.
+fn folded(name: &str) -> String {
+    #[cfg(test)]
+    FOLDED.with(|count| count.set(count.get() + 1));
+    ident::fold(name).into_owned()
+}
+
 struct State<'a> {
     inv: &'a Inventory,
     sources: &'a PhysicalSources<'a>,
@@ -394,40 +412,45 @@ impl<'a> State<'a> {
     /// it, and the views and triggers that read it, stand whatever is written.
     fn rebuilt(&mut self, t: &str, after: &pbps_model::Table) {
         let columns = |names: &[pbps_model::ColumnName]| -> Vec<String> {
-            names
-                .iter()
-                .map(|c| ident::fold(c.raw()).into_owned())
-                .collect()
+            names.iter().map(|c| folded(c.raw())).collect()
         };
         if let Some((_, list)) = self.fks.iter_mut().find(|(c, _)| ident::same(c, t)) {
+            // The declared keys once, as a set, and each stored key looked up in
+            // it: folding every pair would grow with the square of the keys. A
+            // key that names no parent column reads as the parent's key.
+            let declared: BTreeSet<ForeignKeyShape> = after
+                .foreign_keys
+                .values()
+                .map(|declared| {
+                    (
+                        columns(&declared.columns),
+                        folded(&declared.references_table.name),
+                        (!declared.references_columns.is_empty())
+                            .then(|| columns(&declared.references_columns)),
+                    )
+                })
+                .collect();
             list.retain(|fk| {
-                after.foreign_keys.values().any(|declared| {
-                    let to: Vec<Option<String>> = if declared.references_columns.is_empty() {
-                        vec![None; fk.to.len()]
-                    } else {
-                        columns(&declared.references_columns)
-                            .into_iter()
-                            .map(Some)
-                            .collect()
-                    };
-                    ident::same(&declared.references_table.name, &fk.parent)
-                        && columns(&declared.columns)
-                            == fk
-                                .from
-                                .iter()
-                                .map(|c| ident::fold(c).into_owned())
-                                .collect::<Vec<_>>()
-                        && to
-                            == fk
-                                .to
-                                .iter()
-                                .map(|c| c.as_deref().map(|n| ident::fold(n).into_owned()))
-                                .collect::<Vec<_>>()
+                let to: Option<Option<Vec<String>>> = if fk.to.iter().all(Option::is_none) {
+                    Some(None)
+                } else {
+                    fk.to
+                        .iter()
+                        .map(|c| c.as_deref().map(folded))
+                        .collect::<Option<Vec<_>>>()
+                        .map(Some)
+                };
+                to.is_some_and(|to| {
+                    declared.contains(&(
+                        fk.from.iter().map(|c| folded(c)).collect(),
+                        folded(&fk.parent),
+                        to,
+                    ))
                 })
             });
         }
         self.new_keys.insert(
-            ident::fold(t).into_owned(),
+            folded(t),
             after
                 .primary_key
                 .iter()

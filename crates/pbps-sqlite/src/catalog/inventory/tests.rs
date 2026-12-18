@@ -2153,6 +2153,67 @@ fn a_rebuild_frees_the_columns_of_the_foreign_keys_it_does_not_write_back() {
     assert!(blocked(&[], "b").join("\n").contains("references column"));
 }
 
+/// The step of the drop check that matches a rebuilt table's stored foreign keys
+/// with the declared ones does work in proportion to their number: it folds each
+/// name a few times, not once for each pair of keys. Pinned by the count of
+/// foldings and not by a time (#3544).
+#[test]
+fn matching_a_rebuilt_tables_foreign_keys_grows_with_their_number_not_its_square() {
+    let folded_for = |n: usize| {
+        let mut db = Fresh::file();
+        let c = db.connection();
+        let cols: Vec<String> = (0..n)
+            .map(|i| format!("f{i} INTEGER REFERENCES p(id)"))
+            .collect();
+        c.execute_batch(&format!(
+            "CREATE TABLE p (id INTEGER PRIMARY KEY); CREATE TABLE t (x INTEGER, {})",
+            cols.join(", ")
+        ))
+        .expect("setup");
+        let mut names: Vec<String> = vec!["x".into()];
+        names.extend((0..n).map(|i| format!("f{i}")));
+        let refs: Vec<&str> = names.iter().map(String::as_str).collect();
+        let (stored, stored_ids) = seed_stored(&[("p", &["id"]), ("t", &refs)]);
+        let Change::Table(TableChange::RebuildTable { mut after, .. }) = rebuild_of("t") else {
+            unreachable!("rebuild_of makes a rebuild")
+        };
+        for i in 0..n {
+            after.foreign_keys.insert(
+                format!("k{i}").as_str().into(),
+                pbps_model::ForeignKey {
+                    columns: vec![format!("f{i}").as_str().into()],
+                    references_table: TableName::new("main", "p"),
+                    references_columns: vec!["id".into()],
+                    on_delete: Default::default(),
+                    on_update: Default::default(),
+                },
+            );
+        }
+        let rebuild = Change::Table(TableChange::RebuildTable {
+            rowid: Default::default(),
+            uid: uid(UidKind::Table, "main.t"),
+            name: TableName::new("main", "t"),
+            before: Box::default(),
+            after,
+            layout: Box::default(),
+            statistics: false,
+            max_rows: pbps_model::DEFAULT_REBUILD_MAX_ROWS,
+        });
+        super::drops::FOLDED.with(|count| count.set(0));
+        let reports =
+            drop_eval(c, &stored, &stored_ids, vec![rebuild, drop_col("t", "x")]).expect("reports");
+        // Every key is kept, so nothing blocks the drop of `x`.
+        assert!(reports[0].blocking.is_empty(), "{n}: {reports:#?}");
+        super::drops::FOLDED.with(|count| count.get())
+    };
+    let (few, many) = (folded_for(50), folded_for(200));
+    assert!(few > 0, "the step folds names");
+    assert!(
+        many <= 4 * few + 50,
+        "{few} foldings at 50 keys, {many} at 200"
+    );
+}
+
 /// A rebuild writes the table without the column or index, and a view that
 /// still resolves says nothing about it, so the drop is asked about as in place.
 #[test]
