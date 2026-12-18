@@ -102,6 +102,7 @@ pub(super) fn conversion(
 /// retype meets, until the copy replays earlier steps: a label an earlier step
 /// renames is stored under its old name now, and a replacement built over
 /// another replacement needs that one made first.
+#[allow(clippy::wildcard_enum_match_arm)] // Only the rebuild's own `Create` makes its replacement.
 pub(super) fn rebuild(
     change: &Change,
     earlier: &[pbps_model::PlannedChange],

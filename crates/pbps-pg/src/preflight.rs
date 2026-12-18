@@ -4412,7 +4412,7 @@ mod tests {
         let ty = |text: &str| -> pbps_model::ColumnType { text.parse().unwrap() };
         let retype = |using: Option<&str>, to_nullable: bool| {
             Change::Column(ColumnChange::AlterColumnType {
-                uid: pbps_model::Uid::generate(pbps_model::UidKind::Column),
+                uid: "c_aaaaaa".parse().unwrap(),
                 column: "app.t.v".parse().unwrap(),
                 from: ty("varchar(20)"),
                 to: ty("varchar(10)"),
@@ -4536,7 +4536,7 @@ mod tests {
         let pour = probe.pour.as_ref().expect("poured");
         assert_eq!(probe.description, "the conversion of app.t.v to the rebuilt app.mood");
         assert!(
-            pour.before[1] == "CREATE TYPE pg_temp.pbps_pour_type AS ENUM ('happy', E'it''s');"
+            pour.before[1] == "CREATE TYPE pg_temp.pbps_pour_type AS ENUM ('happy', 'it''s');"
                 && pour.before[2].contains("CAST(NULL AS pg_temp.pbps_pour_type[])")
                 && pour.rows.contains("\"v\"::pg_catalog.text::pg_temp.pbps_pour_type[]"),
             "{pour:#?}"

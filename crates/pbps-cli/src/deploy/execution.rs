@@ -132,7 +132,12 @@ pub(crate) async fn run_probes_observed(
                 .await?;
         }
         if let Some(pour) = &probe.pour {
-            let answer = pour_query(conn, pour).await?;
+            // Opening or closing the copy's transaction failing stops the
+            // apply, as `probe_query`'s framing does (DECISIONS 537).
+            let answer = conn
+                .pour(pour)
+                .await
+                .context("could not open or close the transaction a pre-flight copy is made in")?;
             if let Some(approved) = approved {
                 approved
                     .check(conn, crate::pins::Check::BeforeProbes)
@@ -140,12 +145,11 @@ pub(crate) async fn run_probes_observed(
             }
             match answer {
                 // The server's text is left out, as below (DECISIONS 455).
-                PourAnswer::Refused(code) => failures.push(format!(
-                    "{} fails on a stored row (SQLSTATE {})",
+                pbps_db::PourAnswer::Refused(code) => failures.push(format!(
+                    "{} fails on a stored row (SQLSTATE {code})",
                     probe.description,
-                    code.as_deref().unwrap_or("unknown")
                 )),
-                PourAnswer::Unchecked(reason) => {
+                pbps_db::PourAnswer::Unchecked(reason) => {
                     unchecked += 1;
                     eprintln!(
                         "warning: could not check {} ({reason}); the engine will enforce it \
@@ -153,7 +157,7 @@ pub(crate) async fn run_probes_observed(
                         probe.description
                     );
                 }
-                PourAnswer::Counted(totals) => {
+                pbps_db::PourAnswer::Counted(totals) => {
                     passed += 1;
                     for (count, total) in pour.counts.iter().zip(totals) {
                         if total > 0 {
@@ -298,96 +302,6 @@ pub(super) async fn probe_query(
         .await
         .context("could not close the transaction a pre-flight probe ran in")?;
     Ok(rows)
-}
-
-/// What pouring the rows into an empty copy answered (ADR-0021).
-#[derive(Debug, PartialEq, Eq)]
-enum PourAnswer {
-    /// The engine refused a value: the change fails on a stored row.
-    Refused(Option<String>),
-    /// Nothing was learnt about the data, and why.
-    Unchecked(String),
-    /// Every value went in; each count of the pour, summed over the batches.
-    Counted(Vec<i64>),
-}
-
-/// Runs a pour in a transaction of its own, always rolled back.
-///
-/// Opening or closing it failing stops the apply, as for [`probe_query`]: a
-/// transaction left open would take the plan's own `BEGIN` inside it.
-async fn pour_query(conn: &mut Conn, pour: &pbps_dialect::Pour) -> anyhow::Result<PourAnswer> {
-    conn.begin(&pour.framing)
-        .await
-        .context("could not open the transaction a pre-flight copy is made in")?;
-    let answer = pour_batches(conn, pour).await;
-    conn.rollback(&pour.framing)
-        .await
-        .context("could not close the transaction a pre-flight copy was made in")?;
-    Ok(answer)
-}
-
-/// The batches of one pour, stopping at the first that answers.
-///
-/// A failure leaves the transaction aborted; the caller's rollback ends it.
-async fn pour_batches(conn: &mut Conn, pour: &pbps_dialect::Pour) -> PourAnswer {
-    let batches = match conn.query(&pour.batches).await {
-        Ok(rows) => rows,
-        Err(e) => return PourAnswer::Unchecked(e.to_string()),
-    };
-    // No batch is no rows read, which is not "every value converts".
-    if batches.is_empty() {
-        return PourAnswer::Unchecked("the table gave no batch to read".to_owned());
-    }
-    let mut totals = vec![0i64; pour.counts.len()];
-    for batch in &batches {
-        if let Some(reason) = batch.try_get_at::<&str>(2).ok().flatten() {
-            return PourAnswer::Unchecked(reason.to_owned());
-        }
-        let (Some(first), Some(end)) = (
-            batch.try_get_at::<i64>(0).ok().flatten(),
-            batch.try_get_at::<i64>(1).ok().flatten(),
-        ) else {
-            return PourAnswer::Unchecked("a batch came back without its bounds".to_owned());
-        };
-        for statement in &pour.before {
-            if let Err(e) = conn.execute(statement).await {
-                return PourAnswer::Unchecked(e.to_string());
-            }
-        }
-        let poured = conn
-            .execute_with(&pour.rows, &[first.into(), end.into()])
-            .await;
-        if let Err(e) = poured {
-            let code = e.server_error_code();
-            return match code {
-                Some(code) if pour.refuses(&code) => PourAnswer::Refused(Some(code)),
-                _ => PourAnswer::Unchecked(e.to_string()),
-            };
-        }
-        for (count, total) in pour.counts.iter().zip(totals.iter_mut()) {
-            // Read as in the ordinary loop: an unreadable count is nobody
-            // having looked, never zero.
-            let read = conn.query(&count.sql).await.ok().and_then(|rows| {
-                rows.first()
-                    .and_then(|r| r.try_get_at::<i32>(0).ok().flatten())
-            });
-            match read {
-                Some(n) => *total += i64::from(n),
-                None => {
-                    return PourAnswer::Unchecked(format!(
-                        "{} returned no readable count",
-                        count.description
-                    ));
-                }
-            }
-        }
-        for statement in &pour.after {
-            if let Err(e) = conn.execute(statement).await {
-                return PourAnswer::Unchecked(e.to_string());
-            }
-        }
-    }
-    PourAnswer::Counted(totals)
 }
 
 /// §7.5: a plan containing a non-transactional statement fails before it runs.

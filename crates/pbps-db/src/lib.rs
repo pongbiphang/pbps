@@ -1010,6 +1010,90 @@ impl Conn {
             Conn::Mssql(_) | Conn::Postgres(_) => self.execute(&framing.rollback).await,
         }
     }
+
+    /// Pours rows into an empty copy, as the dialect spells it, in a
+    /// transaction of the pour's own that is always rolled back (ADR-0021).
+    ///
+    /// The outer error is the framing's: a transaction that cannot open or
+    /// close is not an answer about the data, and one left open would take
+    /// the plan's own `BEGIN` inside it.
+    pub async fn pour(&mut self, pour: &pbps_dialect::Pour) -> Result<PourAnswer, DbError> {
+        self.begin(&pour.framing).await?;
+        let answer = self.pour_batches(pour).await;
+        self.rollback(&pour.framing).await?;
+        Ok(answer)
+    }
+
+    /// The batches of one pour, stopping at the first that answers. A failure
+    /// leaves the transaction aborted, and [`Self::pour`]'s rollback ends it.
+    async fn pour_batches(&mut self, pour: &pbps_dialect::Pour) -> PourAnswer {
+        let batches = match self.query(&pour.batches).await {
+            Ok(rows) => rows,
+            Err(e) => return PourAnswer::Unchecked(e.to_string()),
+        };
+        // No batch is no row read, which is not "every value converts".
+        if batches.is_empty() {
+            return PourAnswer::Unchecked("the table gave no batch to read".to_owned());
+        }
+        let mut totals = vec![0i64; pour.counts.len()];
+        for batch in &batches {
+            if let Some(reason) = batch.try_get_at::<&str>(2).ok().flatten() {
+                return PourAnswer::Unchecked(reason.to_owned());
+            }
+            let (Some(first), Some(end)) = (
+                batch.try_get_at::<i64>(0).ok().flatten(),
+                batch.try_get_at::<i64>(1).ok().flatten(),
+            ) else {
+                return PourAnswer::Unchecked("a batch came back without its bounds".to_owned());
+            };
+            for statement in &pour.before {
+                if let Err(e) = self.execute(statement).await {
+                    return PourAnswer::Unchecked(e.to_string());
+                }
+            }
+            if let Err(e) = self.execute_with(&pour.rows, &[first.into(), end.into()]).await {
+                return match e.server_error_code() {
+                    Some(code) if pour.refuses(&code) => PourAnswer::Refused(code),
+                    _ => PourAnswer::Unchecked(e.to_string()),
+                };
+            }
+            for (count, total) in pour.counts.iter().zip(totals.iter_mut()) {
+                // An unreadable count is nobody having looked, never zero.
+                let read = self.query(&count.sql).await.ok().and_then(|rows| {
+                    rows.first()
+                        .and_then(|r| r.try_get_at::<i32>(0).ok().flatten())
+                });
+                match read {
+                    Some(n) => *total += i64::from(n),
+                    None => {
+                        return PourAnswer::Unchecked(format!(
+                            "{} returned no readable count",
+                            count.description
+                        ));
+                    }
+                }
+            }
+            for statement in &pour.after {
+                if let Err(e) = self.execute(statement).await {
+                    return PourAnswer::Unchecked(e.to_string());
+                }
+            }
+        }
+        PourAnswer::Counted(totals)
+    }
+}
+
+/// What pouring the rows into an empty copy answered (ADR-0021).
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub enum PourAnswer {
+    /// The engine refused a value, with this SQLSTATE: the change fails on a
+    /// stored row. The server's text is not kept, since it quotes the value
+    /// (DECISIONS 455).
+    Refused(String),
+    /// Nothing was learnt about the data, and why.
+    Unchecked(String),
+    /// Every value went in; each count of the pour, summed over the batches.
+    Counted(Vec<i64>),
 }
 
 #[cfg(test)]

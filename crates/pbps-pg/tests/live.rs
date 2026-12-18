@@ -27245,6 +27245,26 @@ async fn counts(conn: &mut Conn, cs: &pbps_model::ChangeSet) -> Vec<(String, i64
     let pg = Postgres::new();
     let mut out = Vec::new();
     for probe in pg.fixture_preflight(cs).probes {
+        // A pour reads as 1 when the engine refuses a value and 0 when every
+        // value goes in, as the apply runs it; its counts follow it under
+        // their own descriptions (ADR-0021).
+        if let Some(pour) = &probe.pour {
+            let answer = conn
+                .pour(pour)
+                .await
+                .expect("the copy's transaction opens and closes");
+            match answer {
+                pbps_db::PourAnswer::Refused(_) => out.push((probe.description, 1)),
+                pbps_db::PourAnswer::Counted(totals) => {
+                    out.push((probe.description, 0));
+                    out.extend(pour.counts.iter().map(|c| c.description.clone()).zip(totals));
+                }
+                pbps_db::PourAnswer::Unchecked(reason) => {
+                    panic!("{}: unchecked, {reason}", probe.description)
+                }
+            }
+            continue;
+        }
         let n = counted(conn, &probe.sql).await;
         out.push((probe.description, n));
     }

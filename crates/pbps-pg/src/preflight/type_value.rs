@@ -29,10 +29,10 @@ pub(super) fn preflight<'v, 'p: 'v>(
             let table = qualified(&stored.table)?;
             let quoted = quote(stored.name.raw())?;
             // The engine judges the values where they meet the replacement.
-            if names.values_as_stored(column) {
-                if let Some(poured) = pour::rebuild(change, earlier, &table, &quoted) {
-                    return Ok(vec![poured]);
-                }
+            if names.values_as_stored(column)
+                && let Some(poured) = pour::rebuild(change, earlier, &table, &quoted)
+            {
+                return Ok(vec![poured]);
             }
             let verdict = crate::Postgres::new().value_change(values, &quoted);
             let mut probes = Vec::new();
