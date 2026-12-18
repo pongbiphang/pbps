@@ -618,12 +618,41 @@ pub(crate) fn emit(changes: &[PlannedChange], head: usize) -> Sql {
     // left to the engine's words at the rehearsal (#3544).
     let at_the_adds =
         before.columns.len() - if drops_first { early.len() } else { 0 } + in_place.len();
-    let widest = at_the_adds.max(written.columns.len()).max(columns.len());
-    if widest > COLUMN_LIMIT {
+    let (written_width, copy_width) = (written.columns.len(), columns.len());
+    let over = [
+        (
+            at_the_adds,
+            "the table would hold {n} columns while the adds run",
+        ),
+        (written_width, "the table it writes would hold {n} columns"),
+        (
+            copy_width,
+            "its copy would list {n} columns, the rowid included",
+        ),
+    ]
+    .into_iter()
+    .find(|(width, _)| *width > COLUMN_LIMIT);
+    if let Some((width, what)) = over {
+        // A split helps only where the plans it makes fit: the drops that wait
+        // and the adds are what one plan holds that two do not.
+        let split_fits = [
+            copy_width - in_place.len(),
+            copy_width - late.len(),
+            written_width - in_place.len(),
+            written_width - late.len(),
+            before.columns.len() - early.len() - late.len() + in_place.len(),
+        ]
+        .into_iter()
+        .all(|width| width <= COLUMN_LIMIT);
+        let remedy = if split_fits {
+            "drop the columns in a plan of their own first"
+        } else {
+            "a table of that many columns cannot be rebuilt by SQLite's copy, which lists the \
+             rowid too; take columns away first"
+        };
         return Err(invalid(format!(
-            "the rebuild of `{shown}`: the table would hold {widest} columns (or list that many in \
-             the copy, the rowid included) while the rebuild runs, and SQLite allows {COLUMN_LIMIT}; \
-             drop the columns in a plan of their own first (#3544)"
+            "the rebuild of `{shown}`: {}, and SQLite allows {COLUMN_LIMIT}; {remedy} (#3544)",
+            what.replace("{n}", &width.to_string())
         )));
     }
     // Nothing to list: no column stays and an added column is the rowid. The

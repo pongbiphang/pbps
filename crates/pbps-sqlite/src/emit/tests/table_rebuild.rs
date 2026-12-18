@@ -1504,8 +1504,23 @@ fn a_rebuild_that_needs_more_columns_than_sqlite_allows_is_refused_by_name_for_e
                 continue;
             }
             let why = emitted(&one).expect_err(&said).to_string();
-            assert!(why.contains("while the rebuild runs"), "{said}: {why}");
             assert!(why.contains("SQLite allows 2000"), "{said}: {why}");
+            // Which of the three is over, with its count, and a split advised
+            // only where it fits: at 1,999 it does, at 2,000 it does not.
+            let (named, split) = if width == 1999 {
+                ("its copy would list 2001 columns, the rowid included", true)
+            } else {
+                (
+                    "the table would hold 2001 columns while the adds run",
+                    false,
+                )
+            };
+            assert!(why.contains(named), "{said}: {why}");
+            assert_eq!(
+                why.contains("in a plan of their own first"),
+                split,
+                "{said}: {why}"
+            );
             // The two plans: the holder and the column, then the add and retype.
             let mut two_db = make();
             let first = if matches!(kind, "index" | "partial") {
@@ -1530,6 +1545,42 @@ fn a_rebuild_that_needs_more_columns_than_sqlite_allows_is_refused_by_name_for_e
             assert_eq!(second.is_ok(), width == 1999, "{said}: {second:?}");
         }
     }
+}
+
+/// A plan that drops nothing and only retypes a column of a 2,000-column table
+/// is over the limit by the copy alone: the refusal names the copy and its
+/// count, and does not advise a split, which cannot help it (#3544).
+#[test]
+fn a_rebuild_that_drops_and_adds_nothing_at_the_limit_names_the_copy_and_no_split() {
+    let width = |n: usize, c0: &str| {
+        table(
+            &(0..n)
+                .map(|i| format!("c{i}"))
+                .map(|name| (name.clone(), col(if name == "c0" { c0 } else { "text" })))
+                .collect::<Vec<_>>()
+                .iter()
+                .map(|(name, column)| (name.as_str(), column.clone()))
+                .collect::<Vec<_>>(),
+        )
+    };
+    let why = emitted(&[
+        rebuild(&width(2000, "text"), &width(2000, "integer")),
+        retype("c0", "text", "integer"),
+    ])
+    .expect_err("over the limit")
+    .to_string();
+    assert!(
+        why.contains("its copy would list 2001 columns, the rowid included"),
+        "{why}"
+    );
+    assert!(why.contains("cannot be rebuilt by SQLite's copy"), "{why}");
+    assert!(!why.contains("plan of their own"), "{why}");
+    // Negative: one column fewer is rebuilt.
+    emitted(&[
+        rebuild(&width(1999, "text"), &width(1999, "integer")),
+        retype("c0", "text", "integer"),
+    ])
+    .expect("1,999 columns and the rowid fit");
 }
 
 #[test]
