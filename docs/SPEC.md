@@ -3686,11 +3686,12 @@ The plan is refused by name, and no plan file is written:
   `rowid`, `_rowid_` or `oid`, it says that rebuild is not built yet;
 - for a column dropped and added again under its own name beside a rebuild,
   where no order of the engine's statements makes it: what the rebuild takes
-  away holds the old column, every column of the table is replaced, or the new
-  one needs the rebuild to be written. This refusal is made where the rebuild
+  away holds the old column, or the new one needs the rebuild to be written. (A
+  table whose every column goes runs while the plan adds a column in place under
+  another name than the one dropped last.) This refusal is made where the rebuild
   is written, so by a plan computed against the database (an offline plan
   says only that a rebuild cannot be planned offline). It names the column,
-  states which of the three it is, and names no other sequence of plans
+  states which of them it is, and names no other sequence of plans
   (DEC-3544.3).
 
 A drop leaves what two plans leave, the drop first and the rebuild after, with

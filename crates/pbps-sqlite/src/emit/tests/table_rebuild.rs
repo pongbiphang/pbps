@@ -2777,8 +2777,8 @@ fn a_replaced_column_is_dropped_then_added_ahead_of_the_rebuild_and_copied_once(
     .expect_err("last")
     .to_string();
     assert!(
-        said.contains("dropped and added in one plan")
-            && said.contains("every column of the table is replaced"),
+        said.contains("drops every column the table has")
+            && said.contains("under the name of the one dropped last"),
         "{said}"
     );
     // Negative: an add only the rebuild could write would leave the name twice.
@@ -2848,4 +2848,155 @@ fn the_column_that_waits_for_the_adds_is_one_that_is_not_replaced() {
         .collect();
     assert!(engine[0].contains("DROP COLUMN \"b\""), "{engine:?}");
     assert!(engine[3].contains("DROP COLUMN \"a\""), "{engine:?}");
+}
+
+/// Every permutation of `items`.
+fn permutations<T: Clone>(items: &[T]) -> Vec<Vec<T>> {
+    if items.len() <= 1 {
+        return vec![items.to_vec()];
+    }
+    let mut all = Vec::new();
+    for at in 0..items.len() {
+        let mut rest = items.to_vec();
+        let first = rest.remove(at);
+        for mut tail in permutations(&rest) {
+            tail.insert(0, first.clone());
+            all.push(tail);
+        }
+    }
+    all
+}
+
+/// The order of the drops and adds ahead of a rebuild is right for every plan of
+/// a table of one to three columns, on the engine: where the function gives an
+/// order it runs on a table with rows and leaves the declared columns; where it
+/// gives none, no permutation of the same statements runs at all. A refusal is
+/// then a proof that no order exists, and an order a proof that it runs, whatever
+/// shape of plan comes next (DEC-3544.3). The sequence is what runs ahead of the
+/// rebuild, so the rebuild's own trigger (a retype of a column that stays, or a
+/// unique over an added one) does not change it and is not part of this test.
+#[test]
+fn the_order_of_drops_and_adds_runs_where_it_is_given_and_no_order_runs_where_it_is_not() {
+    #[derive(Clone, Copy, Debug, PartialEq)]
+    enum Old {
+        Kept,
+        Dropped,
+        Replaced,
+        // Held by a unique the rebuild takes away: stands while the adds run.
+        Late,
+    }
+    let (mut ran, mut refused, mut permutations_tried) = (0, 0, 0);
+    for width in 1..=3usize {
+        let mut states = vec![Vec::new()];
+        for _ in 0..width {
+            states = states
+                .into_iter()
+                .flat_map(|so_far: Vec<Old>| {
+                    [Old::Kept, Old::Dropped, Old::Replaced, Old::Late].map(|state| {
+                        let mut more = so_far.clone();
+                        more.push(state);
+                        more
+                    })
+                })
+                .collect();
+        }
+        for state in states {
+            for fresh_adds in 0..=2usize {
+                let old: Vec<ColumnName> = (0..width).map(|i| format!("c{i}").into()).collect();
+                let fresh: Vec<ColumnName> =
+                    (0..fresh_adds).map(|i| format!("f{i}").into()).collect();
+                let pick = |wanted: &[Old]| -> Vec<&ColumnName> {
+                    old.iter()
+                        .zip(&state)
+                        .filter(|(_, s)| wanted.contains(s))
+                        .map(|(c, _)| c)
+                        .collect()
+                };
+                let early = pick(&[Old::Dropped, Old::Replaced]);
+                let adds: Vec<&ColumnName> = old
+                    .iter()
+                    .zip(&state)
+                    .filter(|(_, s)| **s == Old::Replaced)
+                    .map(|(c, _)| c)
+                    .chain(fresh.iter())
+                    .collect();
+                let standing: Vec<&ColumnName> = old.iter().collect();
+                let table = |c: &Connection| {
+                    let columns: Vec<String> = old
+                        .iter()
+                        .zip(&state)
+                        .map(|(c, s)| {
+                            let held = if *s == Old::Late { " UNIQUE" } else { "" };
+                            ["\"", c.raw(), "\" text", held].concat()
+                        })
+                        .collect();
+                    c.execute_batch(&format!(
+                        "CREATE TABLE t({}); INSERT INTO t VALUES ({})",
+                        columns.join(", "),
+                        vec!["'x'"; width].join(", ")
+                    ))
+                    .unwrap();
+                };
+                let sql = |step: &table_rebuild::Step| match step {
+                    table_rebuild::Step::Drop(c) => {
+                        ["ALTER TABLE t DROP COLUMN \"", c.raw(), "\""].concat()
+                    }
+                    table_rebuild::Step::Add(c) => {
+                        ["ALTER TABLE t ADD COLUMN \"", c.raw(), "\" text"].concat()
+                    }
+                };
+                let tag = format!("{state:?} + {fresh_adds} fresh");
+                match table_rebuild::order_of_drops_and_adds(&standing, &early, &adds) {
+                    Some((steps, most)) => {
+                        let mut fresh_db = crate::tests::Fresh::memory();
+                        let c = fresh_db.connection();
+                        table(c);
+                        for step in &steps {
+                            c.execute_batch(&sql(step))
+                                .unwrap_or_else(|e| panic!("{tag}: {} fails: {e:?}", sql(step)));
+                        }
+                        let mut found: Vec<String> = rows(
+                            c,
+                            "SELECT name FROM pragma_table_info('t') ORDER BY name",
+                            &[],
+                        )
+                        .into_iter()
+                        .map(|r| r[0].clone())
+                        .collect();
+                        let mut want: Vec<String> = old
+                            .iter()
+                            .zip(&state)
+                            .filter(|(_, s)| **s != Old::Dropped)
+                            .map(|(c, _)| c.raw().to_owned())
+                            .chain(fresh.iter().map(|c| c.raw().to_owned()))
+                            .collect();
+                        found.sort();
+                        want.sort();
+                        assert_eq!(found, want, "{tag}");
+                        assert!(most >= width.min(found.len()), "{tag}");
+                        ran += 1;
+                    }
+                    None => {
+                        let statements: Vec<table_rebuild::Step> = early
+                            .iter()
+                            .copied()
+                            .map(table_rebuild::Step::Drop)
+                            .chain(adds.iter().copied().map(table_rebuild::Step::Add))
+                            .collect();
+                        for order in permutations(&statements) {
+                            let mut fresh_db = crate::tests::Fresh::memory();
+                            let c = fresh_db.connection();
+                            table(c);
+                            let all = order.iter().all(|step| c.execute_batch(&sql(step)).is_ok());
+                            assert!(!all, "{tag}: refused, but {order:?} runs");
+                            permutations_tried += 1;
+                        }
+                        refused += 1;
+                    }
+                }
+            }
+        }
+    }
+    eprintln!("cases: {ran} ran, {refused} refused, {permutations_tried} permutations tried");
+    assert!(ran > 0 && refused > 0);
 }

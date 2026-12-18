@@ -3834,9 +3834,8 @@ refuses to drop) are refused as before, by name.
 - **The column limit** (2,000 by default; the bundled library has it). The
   drops that go early are written before the adds, but one of them where they
   would take every column (the engine refuses to drop the last while none
-  stands), the last column the plan does not add again under its name (DEC-3544.3):
-  that one waits for the adds, so the table holds at most one old
-  column beside the new ones. A column that what the rebuild takes away holds
+  stands): a keeper, which waits for the adds (DEC-3544.3), so the table holds at
+  most one old column beside the new ones. A column that what the rebuild takes away holds
   stays in the written table until the rebuild is done, and the copy lists the
   rowid too, so one plan can need more room than the two plans it replaces. The
   emitter counts the table while the adds run, the table it writes and the
@@ -3915,18 +3914,35 @@ nothing, and then the trait drops the defaults.
   no longer counts such a pair as a change of the table's columns; a name is the
   dialect's, so `c` replaced by `C` is this row. A column named like the rowid
   stays refused (DEC-3544.2).
-- **Three shapes have no such order and are refused by name** (the emitter, at
-  the plan), each with the plans to make instead: (1) the old column is held by
-  what the rebuild takes away (a key, a unique constraint, a foreign key, a check
-  or an index), so its drop waits for the rebuild and the add cannot run while
-  the old column stands; (2) every column of the table is replaced under its own
-  name, so none can wait for the adds, and the engine will not drop the last
-  column of a table while no other stands (where one column is not replaced it
-  waits instead, and the plan runs); (3) the new column is one only the rebuild
-  could write, so the written table would hold the name twice; the differ already
-  says that column is not built yet. The refusals state the fact and name no
-  other plans: whether another sequence runs depends on keys and rows they do not
-  simulate.
+- **The order is one function** (`order_of_drops_and_adds`), proven against the
+  engine by exhaustion. SQLite constrains the statements ahead of the rebuild
+  three ways only: it will not drop a table's last column, it will not add a name
+  that stands, and it holds a table to a column limit. So every early drop goes
+  first, and a replaced column is gone before it is added; but where every
+  standing column is an early drop, one KEEPER stays until another stands: a
+  column the plan does not add again if there is one, else the last. The adds
+  follow, all but the keeper's own name; then the keeper's drop; then the keeper's
+  name. The peak for the column limit is the running maximum of that sequence. No
+  order exists only where the plan adds no column in place but the keeper's own
+  name (or none): then the plan is refused with the fact, naming no other plans.
+  The unit test takes every table of one to three columns, every assignment of
+  each column to kept, dropped, replaced or held (stands while the adds run), and
+  zero to two fresh adds: where an order is given it runs on a table with rows
+  and leaves the declared columns, where none is given no permutation of the same
+  statements runs (the case count is printed).
+- **Two shapes are refused by name before the order is asked** (the emitter, at
+  the plan): (1) the old column is held by what the rebuild takes away (a key, a
+  unique constraint, a foreign key, a check or an index), so its drop waits for
+  the rebuild and the add cannot run while the old column stands; (2) the new
+  column is one only the rebuild could write, so the written table would hold the
+  name twice; the differ already says that column is not built yet. A table's
+  only column replaced under its own name is refused earlier by the differ
+  (every engine). The refusals state the fact and name no other plans.
+- **More than two plans in one place.** The rebuild writes the table in the
+  declared order. A column replaced beside a new one, as `(a)` made `(a, d)` with
+  a new `a`, runs as `ADD d; DROP a; ADD a` and leaves `a, d`; the two plans (add
+  `d`, then replace `a`) leave `d, a`, since the rebuild keeps the database's
+  order. Rows, values, checks and everything else are the same.
 - **A reader of the old column.** A view declared before and after is taken down
   around the block and made again over the new column, as it is where the column
   is replaced alone; the first of two plans, which leaves it reading a gone

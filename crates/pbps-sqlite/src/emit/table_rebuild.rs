@@ -447,27 +447,10 @@ pub(crate) fn emit(changes: &[PlannedChange], head: usize) -> Sql {
             }
         }
     }
-    // `behind`: where the drops would take every column, the engine refuses to
-    // drop the last one while none stands, so one waits for the adds: the last
-    // column the plan does not add again under its name, which the add would
-    // find standing. With none, every column is replaced and no order exists.
-    let every = before
-        .columns
-        .keys()
-        .all(|column| listed(early.iter().copied(), column));
-    let behind = every
-        .then(|| {
-            before
-                .columns
-                .keys()
-                .rev()
-                .find(|column| !listed(added.iter().copied(), column))
-        })
-        .flatten();
     // One name dropped and added is a replaced column: the plans that make it
     // are the drop, then the add, and one plan runs the same two statements
-    // ahead of the rebuild (DEC-3544.3). Three shapes have no such order, and
-    // each says the plans to make instead. Names are compared as the engine
+    // ahead of the rebuild (DEC-3544.3). Two shapes have no such order here, and
+    // the order of the engine's statements is `order_of_drops_and_adds`'s. Names are compared as the engine
     // does: `c` replaced by `C` is this row.
     let dropped: Vec<&ColumnName> = parts(changes, head, name)
         .filter_map(|planned| {
@@ -488,9 +471,6 @@ pub(crate) fn emit(changes: &[PlannedChange], head: usize) -> Sql {
         } else if listed(late.iter().copied(), column) {
             "the drop waits for the rebuild, which takes away what holds the column, and the add cannot run \
              while the old column stands"
-        } else if every && behind.is_none() {
-            "every column of the table is replaced under its own name, and SQLite will not drop the last \
-             column of a table while no other stands"
         } else {
             continue;
         };
@@ -619,32 +599,28 @@ pub(crate) fn emit(changes: &[PlannedChange], head: usize) -> Sql {
         columns.push(free.to_owned());
     }
     // In the order the new table has them, as two plans would leave them.
-    let filled = written
+    let filled: Vec<&ColumnName> = written
         .columns
         .keys()
-        .filter(|column| in_place.contains(column));
-    let mut out = Vec::new();
-    // One order: the drops go ahead of the adds, so that a table at the
-    // engine's column limit has room for what is added, as the plan that drops
-    // first has, except that where they would take every column the engine
-    // refuses to drop the last one while none stands: that one waits for the
-    // adds. Either way the result is what two plans leave: an added column goes
-    // to the end and a drop moves no other.
-    let ahead: Vec<&ColumnName> = early
-        .iter()
-        .copied()
-        .filter(|column| Some(*column) != behind)
+        .filter(|column| in_place.contains(column))
         .collect();
-    for column in &ahead {
-        out.extend(column::drop_column(name, column)?);
+    let standing: Vec<&ColumnName> = before.columns.keys().collect();
+    let Some((steps, at_most)) = order_of_drops_and_adds(&standing, &early, &filled) else {
+        return Err(invalid(format!(
+            "the rebuild of `{shown}`: it drops every column the table has, and the only column \
+             it adds that `ADD COLUMN` takes is under the name of the one dropped last; SQLite \
+             refuses to drop the last column of a table and to add a name that stands (#3544) \
+             (DEC-3544.3)"
+        )));
+    };
+    let mut out = Vec::new();
+    for step in steps {
+        out.extend(match step {
+            Step::Drop(column) => column::drop_column(name, column)?,
+            Step::Add(column) => column::add(name, column, &written.columns[column])?,
+        });
     }
-    for column in filled.clone() {
-        out.extend(column::add(name, column, &written.columns[column])?);
-    }
-    if let Some(column) = behind {
-        out.extend(column::drop_column(name, column)?);
-    }
-    for column in kept.iter().copied().chain(filled) {
+    for column in kept.iter().copied().chain(filled.iter().copied()) {
         columns.push(local(column.raw())?);
     }
     // The engine refuses a table, and a list of result columns, of more than
@@ -654,11 +630,10 @@ pub(crate) fn emit(changes: &[PlannedChange], head: usize) -> Sql {
     // too, so one plan can need more room than the two plans it replaces. It is
     // said here by name, with the count, before any statement is run, and not
     // left to the engine's words at the rehearsal (#3544).
-    let at_the_adds = before.columns.len() - ahead.len() + in_place.len();
     let (written_width, copy_width) = (written.columns.len(), columns.len());
     let over = [
         (
-            at_the_adds,
+            at_most,
             "the table would hold {n} columns while the adds run",
         ),
         (written_width, "the table it writes would hold {n} columns"),
@@ -759,6 +734,87 @@ fn held(table: &Table, column: &ColumnName) -> bool {
                     IndexKey::Expression(text) => spelled(text),
                 })
         })
+}
+
+/// One statement the engine runs ahead of a rebuild.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub(crate) enum Step<'a> {
+    Drop(&'a ColumnName),
+    Add(&'a ColumnName),
+}
+
+/// The order of the engine's `DROP COLUMN` and `ADD COLUMN` ahead of a rebuild,
+/// and the most columns the table holds on the way; or none, where no order
+/// runs. `standing` is the table's columns, `early` the ones dropped here (a
+/// column held by what the rebuild takes away is dropped after it and stands
+/// throughout) and `adds` the columns added in place (DEC-3544.3).
+///
+/// SQLite constrains the order three ways only: it will not drop a table's last
+/// column, it will not add a name that stands, and it holds a table to a column
+/// limit. So every early drop goes first, so that the limit has the most room,
+/// and a column that is added again under its name is gone before it is added,
+/// except where every standing column is an early drop: one KEEPER then stays
+/// until another stands. It is a column the plan does not add again if there is
+/// one, else the last. The adds go next, all but the keeper's own name; then the
+/// keeper's drop; then the keeper's name. No order exists only where the plan
+/// adds no column but the keeper's own name, or none (proven against the engine
+/// by exhaustion, in the tests).
+pub(crate) fn order_of_drops_and_adds<'a>(
+    standing: &[&'a ColumnName],
+    early: &[&'a ColumnName],
+    adds: &[&'a ColumnName],
+) -> Option<(Vec<Step<'a>>, usize)> {
+    let every = standing
+        .iter()
+        .all(|column| listed(early.iter().copied(), column));
+    let keeper = every
+        .then(|| {
+            let chosen = standing
+                .iter()
+                .rev()
+                .find(|column| !listed(adds.iter().copied(), column))
+                .or(standing.last())?;
+            early
+                .iter()
+                .copied()
+                .find(|found| ident::same(found.raw(), chosen.raw()))
+        })
+        .flatten();
+    let is_keeper =
+        |column: &ColumnName| keeper.is_some_and(|k| ident::same(k.raw(), column.raw()));
+    let mut steps: Vec<Step<'a>> = early
+        .iter()
+        .copied()
+        .filter(|column| !is_keeper(column))
+        .map(Step::Drop)
+        .collect();
+    steps.extend(
+        adds.iter()
+            .copied()
+            .filter(|column| !is_keeper(column))
+            .map(Step::Add),
+    );
+    if let Some(keeper) = keeper {
+        if steps.iter().all(|step| matches!(step, Step::Drop(_))) {
+            return None;
+        }
+        steps.push(Step::Drop(keeper));
+        steps.extend(
+            adds.iter()
+                .copied()
+                .filter(|column| is_keeper(column))
+                .map(Step::Add),
+        );
+    }
+    let (mut width, mut most) = (standing.len(), standing.len());
+    for step in &steps {
+        match step {
+            Step::Drop(_) => width -= 1,
+            Step::Add(_) => width += 1,
+        }
+        most = most.max(width);
+    }
+    Some((steps, most))
 }
 
 /// Whether `column` is one of `list`, as SQLite compares names: with ASCII case

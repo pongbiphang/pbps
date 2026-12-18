@@ -7179,9 +7179,10 @@ fn a_tables_only_column_is_replaced_under_another_name_and_not_its_own() {
             "{tag}"
         );
     }
-    // The same name, beside a rebuild: both columns go and come back.
+    // The same name, beside a rebuild: both columns go and come back, the last
+    // one waiting for the first's add (DEC-3544.3).
     let both = |a: &str, b: &str, rest: &str| format!("table: main.t\ncolumns:\n{a}{b}{rest}");
-    let p = SqliteProject::new("rp-only-same");
+    let p = SqliteProject::new("rp-both-same");
     p.write_schema(
         "main.t.yml",
         &both("  a: {type: text}\n", "  b: {type: text}\n", ""),
@@ -7201,13 +7202,82 @@ fn a_tables_only_column_is_replaced_under_another_name_and_not_its_own() {
         &both("  a: {type: integer}\n", "  b: {type: text}\n", UNIQUE_B),
     );
     dropped(&p, "main.t.z");
+    one_plan(&p, "both.plan.json", REBUILD);
+    assert_eq!(
+        names(&p.db, "SELECT rowid || ':' || quote(a) || quote(b) FROM t"),
+        ["7:NULLNULL"]
+    );
+    // A table's only column, replaced beside a rebuild with no other column
+    // added: nothing can stand while it goes.
+    let p = SqliteProject::new("rp-sole-same");
+    p.write_schema("main.t.yml", &both("  a: {type: text}\n", "", ""));
+    let p = deployed(p, "INSERT INTO t(rowid, a) VALUES (7, 'x')", &[]);
+    p.write_schema("main.t.yml", &both("  z: {type: text}\n", "", ""));
+    dropped(&p, "main.t.a");
+    p.pbps(&["plan"]);
+    p.write_schema(
+        "main.t.yml",
+        &both("  a: {type: integer}\n", "", "unique:\n  uq: [a]\n"),
+    );
+    dropped(&p, "main.t.z");
     p.pbps(&["plan"]);
     committed(&p);
-    refused_against_the_database(&p, "is dropped and added in one plan");
-    refused_against_the_database(
-        &p,
-        "every column of the table is replaced under its own name",
-    );
+    refused_against_the_database(&p, "replaces every one of its columns");
+}
+
+/// Every column replaced under its own name, and one column added that is new:
+/// `(a)` made `(a, d)` with a new `a`, which runs as `ADD d; DROP a; ADD a`.
+/// Two plans make it too: the add, then the replacement. It leaves what they
+/// leave (DEC-3544.3).
+#[test]
+fn a_sole_column_replaced_beside_a_new_one_is_made_as_two_plans_make_it() {
+    let table = |a: &str, d: &str, rest: &str| format!("table: main.t\ncolumns:\n{a}{d}{rest}");
+    let a_text = "  a: {type: text}\n";
+    let a_int = "  a: {type: integer}\n";
+    let d = "  d: {type: text}\n";
+    let end = table(a_int, d, "unique:\n  uq: [d]\n");
+    let read = |p: &SqliteProject| {
+        [
+            "SELECT sql FROM sqlite_schema WHERE name = 't'",
+            "SELECT rowid || ':' || quote(a) || quote(d) FROM t ORDER BY rowid",
+            "SELECT name FROM pragma_table_xinfo('t')",
+            "SELECT count(*) || '' FROM pragma_foreign_key_check",
+            "SELECT integrity_check FROM pragma_integrity_check",
+        ]
+        .map(|sql| names(&p.db, sql))
+    };
+    let rows = "INSERT INTO t(rowid, a) VALUES (7, 'x'), (40, 'y')";
+    let make = |tag: &str| {
+        let p = SqliteProject::new(tag);
+        p.write_schema("main.t.yml", &table(a_text, "", ""));
+        deployed(p, rows, &[])
+    };
+    let one = make("sole-one");
+    one.write_schema("main.t.yml", &table("  z: {type: text}\n", "", ""));
+    dropped(&one, "main.t.a");
+    one.pbps(&["plan"]);
+    one.write_schema("main.t.yml", &end);
+    dropped(&one, "main.t.z");
+    one_plan(&one, "one.plan.json", REBUILD);
+    let two = make("sole-two");
+    two.write_schema("main.t.yml", &table(a_text, d, ""));
+    one_plan(&two, "add.plan.json", "");
+    two.write_schema("main.t.yml", &table("  z: {type: text}\n", d, ""));
+    dropped(&two, "main.t.a");
+    two.pbps(&["plan"]);
+    two.write_schema("main.t.yml", &end);
+    dropped(&two, "main.t.z");
+    one_plan(&two, "replace.plan.json", REBUILD);
+    // The rebuild writes the declared order, `a` then `d`; the two plans leave
+    // the column the second added after the one that stood, and the rebuild keeps
+    // the database's order. Everything else is the same.
+    let (made, other) = (read(&one), read(&two));
+    assert_eq!(made[1..2], other[1..2]);
+    assert_eq!(made[3..], other[3..]);
+    assert_eq!(made[1], ["7:NULLNULL", "40:NULLNULL"]);
+    assert_eq!(made[2], ["a", "d"]);
+    assert_eq!(other[2], ["d", "a"]);
+    assert_eq!(made[4], ["ok"]);
 }
 
 /// A view that reads a replaced column is declared before and after, so it is
