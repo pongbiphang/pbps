@@ -1419,7 +1419,9 @@ pub(super) async fn plan_db_selected(
         // Rows that hold a label an enum rebuild removes, or that a domain's
         // narrower base cannot hold, are counted now, by the same probes the
         // apply runs, so the plan is refused by name and with a count before
-        // anything is written (DEC-1635.7, DEC-1635.9).
+        // anything is written (DEC-1635.7, DEC-1635.9). A conversion the
+        // engine judges on a copy is the exception: the plan makes no copy,
+        // and apply asks it before anything runs (ADR-0021).
         if let Some(result) = type_rebuilds::probe_stranded_rows(
             &dialect,
             &mut conn,

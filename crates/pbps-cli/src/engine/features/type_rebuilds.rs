@@ -249,7 +249,9 @@ impl Feature<pbps_pg::Postgres> for Postgres {
         // Rows that hold a label an enum rebuild removes, or that a domain's
         // narrower base cannot hold, are counted now, by the same probes the
         // apply runs, so the plan is refused by name and with a count before
-        // anything is written (DEC-1635.7, DEC-1635.9).
+        // anything is written (DEC-1635.7, DEC-1635.9). A conversion the
+        // engine judges on a copy is the exception: the plan makes no copy,
+        // and apply asks it before anything runs (ADR-0021).
         if !enum_retype_strands_rows(changes) {
             return Ok(None);
         }
