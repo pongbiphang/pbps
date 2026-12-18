@@ -43,8 +43,7 @@ pub use managed::{
 pub use schema_diff::{
     DiffError, Diffed, Screen, Side, bootstrap, delete_refusal_names, diff, diff_connected,
     diff_partial, diff_read_back, diff_rebuilding, holds_key_with_equality,
-    refuse_deletes_beside_reference_changes, retyped_column, retypes_alone_need_no_rebuild,
-    unplanned_rebuilds,
+    refuse_deletes_beside_reference_changes, retyped_column, unplanned_rebuilds,
 };
 
 #[cfg(test)]

@@ -286,11 +286,14 @@ fn a_renamed_foreign_key_written_with_its_pairs_in_another_order_keeps_its_place
     let last = locals(&["r", "z"]);
     assert_eq!(after("p", ["b", "a"], ["y", "x"], Cascade), kept);
     assert_eq!(after("P", ["B", "a"], ["y", "X"], Cascade), kept);
-    // The same columns paired differently are a new key, and so are another
-    // action and another parent.
+    // The same columns paired differently are a new key, and so is another
+    // parent.
     assert_eq!(after("p", ab, ["y", "x"], Cascade), last);
-    assert_eq!(after("p", ["b", "a"], ["y", "x"], Restrict), last);
     assert_eq!(after("q", ["b", "a"], ["y", "x"], Cascade), last);
+    // Renamed and its action edited in one plan (#3314): the model holds no
+    // identity for a key, so this is a drop and an add, and it keeps the place
+    // the key it stands for had, which decides what a delete on the parent does.
+    assert_eq!(after("p", ["b", "a"], ["y", "x"], Restrict), kept);
 }
 
 /// Of two identical checks the first declared is evaluated first.
@@ -343,5 +346,43 @@ fn identical_parts_of_the_other_kinds_collapsed_into_one_take_the_place_that_act
     assert_eq!(
         keys_after(&stored, &before, &written),
         [unique("n"), unique("u2")]
+    );
+}
+
+/// The pairing of an edited key takes only what no definition or name matched:
+/// keys that restate stored ones need no kin, and a check, which has none, goes
+/// last when it is renamed and edited.
+#[test]
+fn only_what_no_definition_matched_is_paired_by_kin() {
+    use ReferentialAction::{Cascade, Restrict};
+    let (ab, xy) = (["a", "b"], ["x", "y"]);
+    let before = keys_to("p", &[("c", ab, xy, Cascade), ("r", ab, xy, Restrict)]);
+    let layout = StoredLayout {
+        foreign_keys: locals(&["c", "r"]),
+        ..Default::default()
+    };
+    let written = keys_to("p", &[("n", ab, xy, Restrict), ("m", ab, xy, Cascade)]);
+    let order = written_as(layout.clone(), &before, &written).foreign_keys;
+    // Each takes the place of the stored key it restates, which needs no kin.
+    assert_eq!(order, locals(&["m", "n"]));
+    // A key renamed and edited, when it is the only one of its pairs, keeps its
+    // place ahead of a key that stands; without the pairing it would go last.
+    let xz = ["x", "z"];
+    let before = keys_to("p", &[("c", ab, xy, Cascade), ("d", ab, xz, Cascade)]);
+    let layout = StoredLayout {
+        foreign_keys: locals(&["c", "d"]),
+        ..Default::default()
+    };
+    let written = keys_to("p", &[("d", ab, xz, Cascade), ("n", ab, xy, Restrict)]);
+    assert_eq!(
+        written_as(layout, &before, &written).foreign_keys,
+        locals(&["n", "d"])
+    );
+    // A check renamed and edited has no kin: it goes last.
+    let before = checks(&[("a", "a > 0"), ("b", "b > 0")]);
+    let written = checks(&[("a", "a > 0"), ("z", "b > 1")]);
+    assert_eq!(
+        checks_after(&["b", "a"], &before, &written),
+        locals(&["a", "z"])
     );
 }

@@ -3932,19 +3932,14 @@ pub trait Dialect {
         vec![None; changes.len()]
     }
 
-    /// Why each table that needs a rebuild cannot have one yet, judged from the
-    /// two schemas alone: each of `asked` is a table of both. `None`, the
-    /// default, where nothing stops it. One answer for each table, asked
-    /// together so that each schema is read once.
-    /// The plan is refused with the answer instead of planning what the engine
-    /// could not carry out.
-    fn table_rebuild_refusals(
-        &self,
-        _base: &pbps_model::Schema,
-        _declared: &pbps_model::Schema,
-        asked: &[&TableName],
-    ) -> Vec<Option<String>> {
-        vec![None; asked.len()]
+    /// Whether a foreign key is bound to the index that backs its parent's key,
+    /// so that dropping or replacing that key takes the foreign key down with it
+    /// and the plan must drop and add it again (#2950, DEC-2950.43). `true`, the
+    /// default. SQLite binds a key by the parent's column names when it is used,
+    /// and says what it cannot bind when the file is checked, so it answers
+    /// `false`.
+    fn binds_foreign_keys_to_an_index(&self) -> bool {
+        true
     }
 
     /// Whether this engine has installable extension packages that a
@@ -7080,7 +7075,7 @@ mod tests {
             bare_name_rank, rebound_modules, schema_bound_teardown, stale_names,
             ungates_a_restated_trigger, manages_roles, changes_numbering,
             refuses_dropping_last_column, module_edit, alters_modules_in_place,
-            rebuilds_tables, needs_table_rebuild, rebuild_performs, rebuild_heads, table_rebuild_refusals,
+            rebuilds_tables, needs_table_rebuild, rebuild_performs, rebuild_heads, binds_foreign_keys_to_an_index,
             has_extensions, manages_row_security, puts_checks_back_unvalidated,
             has_cross_database_dependencies, names_relations_in_literals, filter_binds_expression,
             compares_names_exactly, engine_effects, expression_reads, symbolic_effects,
@@ -8439,7 +8434,7 @@ impl Dialect for DescribingDialect {
         rebound_modules, schema_bound_teardown, stale_names, ungates_a_restated_trigger,
         manages_roles, changes_numbering, refuses_dropping_last_column, module_edit,
         alters_modules_in_place, rebuilds_tables, needs_table_rebuild, rebuild_performs, rebuild_heads,
-        table_rebuild_refusals, has_extensions, manages_row_security, puts_checks_back_unvalidated,
+        binds_foreign_keys_to_an_index, has_extensions, manages_row_security, puts_checks_back_unvalidated,
         has_cross_database_dependencies, names_relations_in_literals, filter_binds_expression,
         compares_names_exactly, engine_effects, expression_reads, symbolic_effects, symbolic_facts,
         creates_public_executable_routines, validate_role, validate_partition, intermediate_types,

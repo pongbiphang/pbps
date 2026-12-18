@@ -344,9 +344,9 @@ macro_rules! answers_of {
             $crate::Dialect::rebuild_heads(&$b, changes)
         }
     };
-    (@one $b:expr, table_rebuild_refusals) => {
-        fn table_rebuild_refusals(&self, base: &$crate::__t::model::Schema, declared: &$crate::__t::model::Schema, asked: &[&$crate::__t::TableName]) -> ::std::vec::Vec<::std::option::Option<::std::string::String>> {
-            $crate::Dialect::table_rebuild_refusals(&$b, base, declared, asked)
+    (@one $b:expr, binds_foreign_keys_to_an_index) => {
+        fn binds_foreign_keys_to_an_index(&self) -> bool {
+            $crate::Dialect::binds_foreign_keys_to_an_index(&$b)
         }
     };
     (@one $b:expr, has_extensions) => {
@@ -534,7 +534,7 @@ mod tests {
         rowid_column,
         rebuild_performs,
         rebuild_heads,
-        table_rebuild_refusals,
+        binds_foreign_keys_to_an_index,
         has_extensions,
         manages_row_security,
         puts_checks_back_unvalidated,

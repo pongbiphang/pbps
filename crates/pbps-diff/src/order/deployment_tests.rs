@@ -887,7 +887,7 @@ impl Dialect for Engine {
         declares_a_constraint, clones_to_partitions, implicit_relation_fallbacks, bare_name_rank,
         rebound_modules, schema_bound_teardown, stale_names, ungates_a_restated_trigger,
         manages_roles, changes_numbering, refuses_dropping_last_column, module_edit,
-        rebuilds_tables, needs_table_rebuild, rebuild_performs, rebuild_heads, table_rebuild_refusals,
+        rebuilds_tables, needs_table_rebuild, rebuild_performs, rebuild_heads, binds_foreign_keys_to_an_index,
         has_extensions, manages_row_security, has_cross_database_dependencies,
         names_relations_in_literals, filter_binds_expression, compares_names_exactly,
         engine_effects, expression_reads, symbolic_effects, symbolic_facts,

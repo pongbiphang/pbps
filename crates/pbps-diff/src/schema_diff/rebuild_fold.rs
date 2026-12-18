@@ -241,38 +241,6 @@ fn stored_retype(
     }
 }
 
-/// Whether the retypes of `table` in `planned` would by themselves be an edit of
-/// its stored text `stored`, so that a plan of them alone needs no rebuild of
-/// it. Asked where a rebuild is being refused.
-pub fn retypes_alone_need_no_rebuild(
-    dialect: &(impl Dialect + ?Sized),
-    planned: &[PlannedChange],
-    table: &TableName,
-    stored: &str,
-) -> bool {
-    let mut retypes = Vec::new();
-    for p in planned {
-        if p.change.table() != Some(table) || !dialect.needs_table_rebuild(&p.change) {
-            continue;
-        }
-        let Change::Column(ColumnChange::AlterColumnType {
-            uid,
-            column,
-            from,
-            to,
-            ..
-        }) = &p.change
-        else {
-            return false;
-        };
-        if !keeps_the_type_alone(&p.change) {
-            return false;
-        }
-        retypes.push(stored_retype(uid, &column.name, from, to));
-    }
-    !retypes.is_empty() && dialect.retype_stored(stored, &retypes).is_some()
-}
-
 /// The tables `changes` hold a change of that the dialect has no statement for,
 /// each with the first such change. Nothing of the schema is read for it, so an
 /// offline plan and a connected one answer alike.
@@ -521,10 +489,11 @@ pub(super) fn gather(
     rest
 }
 
-/// Moves a rebuild behind the change that frees a name it takes: an index name
-/// handed from one rebuilt table to another, or from a table the plan drops
-/// (DEC-2950.37). The order given breaks ties, so oldest first stands where no
-/// name says otherwise. A block moves whole, since its parts are written only
+/// Moves a rebuild behind the change that frees a name it takes, or that makes
+/// a part it needs: an index name handed from one rebuilt table to another, or
+/// from a table the plan drops (DEC-2950.37), a key a foreign key names
+/// (DEC-2950.43). The order given breaks ties, so oldest first stands where
+/// nothing says otherwise. A block moves whole, since its parts are written only
 /// inside it.
 ///
 /// Asked once the renames are in their order: names are read from a plan as it
@@ -548,12 +517,26 @@ pub(super) fn place(
         Ok(names) => names,
         Err(why) => return (planned, Some(DiffError::RebuildOrder { why })),
     };
+    // What one block needs of another, or of a change outside every block: the
+    // order engine's own edges, the ones the final order is judged by. Taken
+    // whole, not matched by kind of part, so that a key a parent already holds
+    // under another name is the engine's to see (DEC-2950.43).
+    let needs = match crate::order::slots::dependencies(&planned, base, declared, dialect) {
+        Ok(needs) => needs,
+        Err(why) => return (planned, Some(DiffError::RebuildOrder { why })),
+    };
     // A block is ordered as its head: every edge of a part is the head's.
     let heads = dialect.rebuild_heads(&planned);
     let of = |at: usize| heads[at].unwrap_or(at);
+    let in_block = |at: usize| heads[at].is_some() || head(&planned[at].change).is_some();
     let mut order = crate::order::Schedule::new(planned.len());
     for edge in names.constraints() {
         if of(edge.before) != of(edge.after) {
+            order.edge(of(edge.before), of(edge.after), edge.source, edge.reason);
+        }
+    }
+    for edge in needs.constraints() {
+        if of(edge.before) != of(edge.after) && (in_block(edge.before) || in_block(edge.after)) {
             order.edge(of(edge.before), of(edge.after), edge.source, edge.reason);
         }
     }
@@ -561,8 +544,8 @@ pub(super) fn place(
         Ok(sequence) => sequence,
         Err(refusal) => {
             let why = format!(
-                "{}. Drop one of the names they hand on in a plan of its own, and give it to its \
-                 new holder in the next",
+                "{}. Make one of the changes they wait on, a name handed on or a key made, in a \
+                 plan of its own, and the other in the next",
                 refusal.describe(&ChangeSet {
                     changes: planned.clone()
                 })

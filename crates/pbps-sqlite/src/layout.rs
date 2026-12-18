@@ -5,7 +5,7 @@
 //! again, so it writes what it does not change in the order the database holds
 //! it.
 
-use pbps_model::{ColumnName, StoredKey, StoredLayout, Table};
+use pbps_model::{ColumnName, ForeignKey, StoredKey, StoredLayout, Table};
 
 use crate::emit::table_rebuild::alias;
 use crate::ident;
@@ -61,6 +61,7 @@ pub(crate) fn arranged(layout: &StoredLayout, before: &Table, written: &Table) -
             written.checks.iter(),
             true,
             PartialEq::eq,
+            |_, _| false,
         ),
         foreign_keys: named(
             layout
@@ -70,6 +71,7 @@ pub(crate) fn arranged(layout: &StoredLayout, before: &Table, written: &Table) -
             written.foreign_keys.iter(),
             false,
             restated,
+            same_pairs,
         ),
         indexes: named(
             layout
@@ -79,6 +81,7 @@ pub(crate) fn arranged(layout: &StoredLayout, before: &Table, written: &Table) -
             written.indexes.iter(),
             false,
             PartialEq::eq,
+            |_, _| false,
         ),
     }
 }
@@ -90,6 +93,7 @@ fn places<S, W>(
     written: &[W],
     named: impl Fn(&S, &W) -> bool,
     same: impl Fn(&S, &W) -> bool,
+    kin: impl Fn(&S, &W) -> bool,
 ) -> Vec<Option<usize>> {
     let mut places = vec![None; written.len()];
     let stays = matched(stored, written, &named, &same);
@@ -99,16 +103,64 @@ fn places<S, W>(
         }
     }
     // Changed under its name.
+    let mut gone = Vec::new();
     for (s, item) in stored.iter().enumerate() {
         if stays[s].is_none() {
             let changed =
                 (0..written.len()).find(|&w| places[w].is_none() && named(item, &written[w]));
-            if let Some(w) = changed {
-                places[w] = Some(s);
+            match changed {
+                Some(w) => places[w] = Some(s),
+                None => gone.push(s),
             }
         }
     }
+    // Renamed and changed in one plan (#3314): the model holds no identity for a
+    // part, so that is a drop and an add. Where one of each is the other's only
+    // kin among what is left, they are taken for one part, which keeps the place
+    // SQLite acts on it in. What `kin` calls kin is the caller's: nothing, for a
+    // part that has no mark but its name and its definition.
+    let added: Vec<usize> = (0..written.len())
+        .filter(|&w| places[w].is_none())
+        .collect();
+    for &s in &gone {
+        let mut of_s = added.iter().filter(|&&w| kin(&stored[s], &written[w]));
+        if let (Some(&w), None) = (of_s.next(), of_s.next())
+            && places[w].is_none()
+            && gone
+                .iter()
+                .filter(|&&other| kin(&stored[other], &written[w]))
+                .count()
+                == 1
+        {
+            places[w] = Some(s);
+        }
+    }
     places
+}
+
+/// Whether two foreign keys are one key but for its actions: the same parent
+/// table and the same pairs of columns, whatever order they are listed in
+/// (SQLite folds the case of every name).
+fn same_pairs(stored: &ForeignKey, written: &ForeignKey) -> bool {
+    let pairs = |key: &ForeignKey| {
+        let mut pairs: Vec<(String, String)> = key
+            .columns
+            .iter()
+            .zip(&key.references_columns)
+            .map(|(from, to)| {
+                (
+                    from.raw().to_ascii_lowercase(),
+                    to.raw().to_ascii_lowercase(),
+                )
+            })
+            .collect();
+        pairs.sort();
+        pairs
+    };
+    ident::same(
+        &stored.references_table.name,
+        &written.references_table.name,
+    ) && pairs(stored) == pairs(written)
 }
 
 /// `items` by their place; those with none after the rest, as they came.
@@ -126,6 +178,7 @@ fn named<'a, N: PartialEq + Clone + 'a, D: 'a>(
     written: impl Iterator<Item = (&'a N, &'a D)>,
     first_acts: bool,
     same: impl Fn(&D, &D) -> bool,
+    kin: impl Fn(&D, &D) -> bool,
 ) -> Vec<N> {
     let mut stored: Vec<(&N, &D)> = stored.collect();
     let written: Vec<(&N, &D)> = written.collect();
@@ -134,7 +187,13 @@ fn named<'a, N: PartialEq + Clone + 'a, D: 'a>(
     if first_acts {
         stored.reverse();
     }
-    let place = places(&stored, &written, |s, w| s.0 == w.0, |s, w| same(s.1, w.1));
+    let place = places(
+        &stored,
+        &written,
+        |s, w| s.0 == w.0,
+        |s, w| same(s.1, w.1),
+        |s, w| kin(s.1, w.1),
+    );
     // Back to positions in the stored order: from the other end, or as they are.
     let end = usize::from(first_acts) * stored.len().saturating_sub(1);
     let place = place.into_iter().map(|at| at.map(|at| end.abs_diff(at)));
@@ -179,11 +238,16 @@ fn keys(layout: &StoredLayout, before: &Table, written: &Table) -> Vec<StoredKey
         .filter_map(|key| Some((key, columns_of(written, key)?)))
         .collect();
 
-    let mut place: Vec<Option<usize>> =
-        places(&stored, &rules, |s, w| s.1 == w.0, |s, w| over(s.2, w.1))
-            .into_iter()
-            .map(|found| found.map(|s| stored[s].0))
-            .collect();
+    let mut place: Vec<Option<usize>> = places(
+        &stored,
+        &rules,
+        |s, w| s.1 == w.0,
+        |s, w| over(s.2, w.1),
+        |_, _| false,
+    )
+    .into_iter()
+    .map(|found| found.map(|s| stored[s].0))
+    .collect();
     for (at, (_, columns)) in rules.iter().enumerate() {
         // Once for each list of columns, at the first rule over it.
         if rules[..at].iter().any(|(_, other)| over(other, columns)) {

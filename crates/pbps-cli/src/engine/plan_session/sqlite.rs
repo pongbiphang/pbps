@@ -7,7 +7,6 @@
 //! drop-blocker and final-order checks (`check_final_order`).
 
 use super::*;
-use anyhow::Context as _;
 use pbps_dialect::Dialect as _;
 use pbps_sqlite::catalog::inventory::{self, Inventory};
 use pbps_sqlite::dialect::Sqlite;
@@ -46,16 +45,13 @@ pub(in crate::engine) fn sqlite_conn(
     })
 }
 
-/// Refuses, by name, a rebuild this plan holds that could not be carried out: a
-/// foreign key in or out, or something its table holds that the rebuild would
-/// lose, the row cap included. Asked of the tables the plan really rebuilds,
-/// after the diff, and of one reading of the catalog (#2950, DEC-2950.34).
-fn refuse_rebuilds(
-    dialect: &Sqlite,
-    c: &pbps_db::sqlite::Connection,
-    changes: &ChangeSet,
-    frame: Frame<'_>,
-) -> anyhow::Result<()> {
+/// Refuses, by name, a rebuild this plan holds that could not be carried out:
+/// something its table holds that the rebuild would lose, the row cap included,
+/// a primary key that moves a foreign key naming no column, or a plan that
+/// changes which of two child tables of a parent is newer. Asked of the tables
+/// the plan really rebuilds, after the diff, and of one reading of the catalog
+/// (#2950, DEC-2950.34, DEC-2950.43). A foreign key in or out is no reason.
+fn refuse_rebuilds(c: &pbps_db::sqlite::Connection, changes: &ChangeSet) -> anyhow::Result<()> {
     use pbps_model::{Change, ModuleChange, TableChange};
     // Each under its one name: a plan that renames a table holds no rebuild of
     // it.
@@ -65,12 +61,19 @@ fn refuse_rebuilds(
         .filter_map(|planned| {
             if let Change::Table(TableChange::RebuildTable {
                 name,
+                before,
+                after,
                 layout,
                 max_rows,
                 ..
             }) = &planned.change
             {
-                return Some((name, layout, *max_rows));
+                return Some((
+                    name,
+                    layout,
+                    *max_rows,
+                    pbps_sqlite::rebuild::changes_the_key(before, after),
+                ));
             }
             None
         })
@@ -92,36 +95,12 @@ fn refuse_rebuilds(
             None
         })
         .collect();
-    let asked: Vec<_> = rebuilds.iter().map(|(name, ..)| *name).collect();
-    let mut keys = dialect
-        .table_rebuild_refusals(frame.base.schema, frame.declared.schema, &asked)
-        .into_iter();
     let snapshot = pbps_sqlite::rebuild::Snapshot::read(c)?.without_triggers(&dropped_triggers);
-    for (name, layout, max_rows) in rebuilds {
-        // A table with no answer is not one that nothing stops.
-        let key = keys
-            .next()
-            .context("the foreign keys of a rebuilt table were not judged")?;
-        let why = match key {
-            // Its retypes may have asked for a rebuild only because the plan
-            // rebuilds something else, or changes what an edit cannot stand
-            // beside (#3485).
-            Some(why)
-                if snapshot.text(&name.name).is_some_and(|stored| {
-                    pbps_diff::retypes_alone_need_no_rebuild(
-                        dialect,
-                        &changes.changes,
-                        name,
-                        stored,
-                    )
-                }) =>
-            {
-                Some(format!(
-                    "{why}. Its retypes alone need no rebuild: plan them without the other changes"
-                ))
-            }
+    for (name, layout, max_rows, key_changes) in rebuilds {
+        let why = match snapshot.refusal_to_plan(c, name, layout, max_rows)? {
             Some(why) => Some(why),
-            None => snapshot.refusal_to_plan(c, name, layout, max_rows)?,
+            None if key_changes => pbps_sqlite::rebuild::moves_with_the_key(c, &name.name)?,
+            None => None,
         };
         if let Some(why) = why {
             anyhow::bail!(
@@ -129,6 +108,10 @@ fn refuse_rebuilds(
                 name.shown()
             );
         }
+    }
+    // One answer for the plan: the order of the tables is the whole plan's.
+    if let Some(why) = pbps_sqlite::rebuild::reordered_by_the_plan(c, &changes.changes)? {
+        anyhow::bail!("{why}; nothing was planned");
     }
     Ok(())
 }
@@ -711,7 +694,7 @@ impl PlanSession for Sqlite {
         frame: Frame<'_>,
     ) -> anyhow::Result<FinalOrderChecks> {
         use pbps_model::{Change, ModuleChange as MC, ModuleKind, ModuleOptions};
-        refuse_rebuilds(self, sqlite_conn(conn)?, changes, frame)?;
+        refuse_rebuilds(sqlite_conn(conn)?, changes)?;
         let held = |kind| matches!(kind, ModuleKind::View | ModuleKind::Trigger);
         for p in &changes.changes {
             if let Change::Module(
