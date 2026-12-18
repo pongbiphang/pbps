@@ -6833,7 +6833,10 @@ it would answer worse keep their counts:
 
 A pour runs the deployer's casts and a domain's checks, so it runs only once the
 plan is approved, as a recorded conversion's expression does (DEC-2563.2).
-`plan --db` makes no copy. It says how many conversions apply will ask, and a
-narrowed domain whose stored rows do not fit is refused by apply's pre-flight,
-before anything runs, instead of by the plan (DEC-1635.9 counted it at plan
-time).
+`plan --db` makes no copy. It runs apply's probes only for an enum or domain
+rebuild (DEC-1635.7), and there it says how many conversions apply will ask; an
+ordinary retype was never probed by the plan. A narrowed domain whose stored
+rows do not fit is refused by apply's pre-flight, before anything runs, instead
+of by the plan (DEC-1635.9 counted it at plan time). `explain` lists each
+conversion beside the counts and says that it is converted on a copy, not
+counted.

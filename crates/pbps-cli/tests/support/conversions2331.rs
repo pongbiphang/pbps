@@ -134,6 +134,16 @@ fn a_recorded_conversion_makes_the_plan_and_shows_the_whole_expression() {
         "the change asks for the class that asks for a human: {}",
         stdout(&explained)
     );
+    // The conversion is asked of the engine, and explain does not promise a
+    // count for it (ADR-0021).
+    assert!(
+        stdout(&explained)
+            .contains("the conversion `USING nullif(trim(amount), '')::integer` of app.t.amount")
+            && stdout(&explained)
+                .contains("converts the stored\n  values on a copy that is rolled back"),
+        "{}",
+        stdout(&explained)
+    );
 
     // The expression is in the checksum: another expression, another plan.
     let first = plan_checksum(&artifact);

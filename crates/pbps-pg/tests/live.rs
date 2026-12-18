@@ -27575,6 +27575,33 @@ async fn a_conversion_is_poured_batch_by_batch_and_answered_by_the_engine() {
         .await,
         "0"
     );
+    // An event trigger runs as the copy is made, and its message may quote
+    // anything: only its code is said (DECISIONS 455). Its own database keeps
+    // it from every other test's DDL.
+    let mut db = TestDb::create("pour3442").await;
+    db.conn
+        .execute(&format!(
+            "CREATE SCHEMA {s};
+             CREATE TABLE {s}.t (v numeric);
+             INSERT INTO {s}.t VALUES (42);
+             CREATE FUNCTION public.boom() RETURNS event_trigger LANGUAGE plpgsql
+               AS $$ BEGIN RAISE EXCEPTION 'stored 42'; END $$;
+             CREATE EVENT TRIGGER boom ON ddl_command_end WHEN TAG IN ('CREATE TABLE AS')
+               EXECUTE FUNCTION public.boom();"
+        ))
+        .await
+        .unwrap();
+    let answer = db
+        .conn
+        .pour(&pour_of(&retype("t", "integer", None, true)))
+        .await
+        .unwrap();
+    assert!(
+        matches!(&answer, PourAnswer::Unchecked(why) if why.contains("SQLSTATE P0001")
+            && !why.contains("stored")),
+        "{answer:?}"
+    );
+    db.drop().await;
     drop_schema(&mut conn, &s).await;
 }
 

@@ -796,9 +796,12 @@ fn render(plan: &SavedPlan, e: &Explanation, dialect: &dyn pbps_dialect::Dialect
         for p in &e.probes {
             out.push_str(&format!("  - {}\n", p));
         }
+        // A conversion is asked of the engine, not counted (ADR-0021): it
+        // stops at the first value refused, with its SQLSTATE and no count.
         out.push_str(
-            "  Each counts the rows that would break. A non-zero count stops the apply before\n  \
-             the first statement runs.\n",
+            "  Each counts the rows that would break, or, for a conversion, converts the stored\n  \
+             values on a copy that is rolled back. A non-zero count, or a value the engine\n  \
+             refuses, stops the apply before the first statement runs.\n",
         );
     }
     if !e.unchecked.is_empty() {

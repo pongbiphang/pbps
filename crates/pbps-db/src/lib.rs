@@ -1029,7 +1029,7 @@ impl Conn {
     async fn pour_batches(&mut self, pour: &pbps_dialect::Pour) -> PourAnswer {
         let batches = match self.query(&pour.batches).await {
             Ok(rows) => rows,
-            Err(e) => return PourAnswer::Unchecked(e.to_string()),
+            Err(e) => return stopped(&e),
         };
         // No batch is no row read, which is not "every value converts".
         if batches.is_empty() {
@@ -1048,23 +1048,16 @@ impl Conn {
             };
             for statement in &pour.before {
                 if let Err(e) = self.execute(statement).await {
-                    return PourAnswer::Unchecked(e.to_string());
+                    return stopped(&e);
                 }
             }
-            // Only the code is kept: the server's text may quote a stored
-            // value, a routine's message among them (DECISIONS 455).
             if let Err(e) = self
                 .execute_with(&pour.rows, &[first.into(), end.into()])
                 .await
             {
                 return match e.server_error_code() {
                     Some(code) if pour.refuses(&code) => PourAnswer::Refused(code),
-                    Some(code) => PourAnswer::Unchecked(format!(
-                        "the rows stopped on SQLSTATE {code}, which is not a value the change refuses"
-                    )),
-                    None => {
-                        PourAnswer::Unchecked("the rows stopped without an SQLSTATE".to_owned())
-                    }
+                    _ => stopped(&e),
                 };
             }
             for (count, total) in pour.counts.iter().zip(totals.iter_mut()) {
@@ -1085,12 +1078,26 @@ impl Conn {
             }
             for statement in &pour.after {
                 if let Err(e) = self.execute(statement).await {
-                    return PourAnswer::Unchecked(e.to_string());
+                    return stopped(&e);
                 }
             }
         }
         PourAnswer::Counted(totals)
     }
+}
+
+/// A pour the engine stopped with no answer about the data. Only a server
+/// error's code is kept: its text may quote a stored value, through a
+/// routine's message or an event trigger's that runs as the copy is made
+/// (DECISIONS 455). An error that never reached the server, a closed
+/// connection, has no code and keeps its own text.
+fn stopped(e: &DbError) -> PourAnswer {
+    PourAnswer::Unchecked(match e.server_error_code() {
+        Some(code) => {
+            format!("the copy stopped on SQLSTATE {code}, which is not a value the change refuses")
+        }
+        None => e.to_string(),
+    })
 }
 
 /// What pouring the rows into an empty copy answered (ADR-0021).
