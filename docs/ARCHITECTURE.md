@@ -332,7 +332,9 @@ leases, kernel containment and executable identity — was removed by #1636
 (DEC-1636.1).
 
 Certified emission uses `PlanDialect`, while object-safe `Dialect` remains the
-semantic interface. Ordered, admitted and sealed inputs retain the actual
+semantic interface. A `Dialect` question whose answer would say "none" or give a
+constant has no default: every engine states its answer, as each states its
+connected features (DEC-3444.2, DEC-2798.19). Ordered, admitted and sealed inputs retain the actual
 planner/checker type; canonical completion cannot relabel that type. The CLI
 dispatches to its selected concrete engine at the existing selection point and
 keeps that type through sealing, lowering and execution. Its lowered collection

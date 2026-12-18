@@ -282,6 +282,8 @@ mod tests {
             creates_public_executable_routines, validate_role, validate_partition,
             intermediate_types, preflight, partition_meetings, batch_separator, session_pins,
             reads_back_at_default, declaration_notes, deprecated_types,
+            partition_copy_retry, partition_copy_names, unnamed_default_class,
+            replaces_proven_modules, retype_stored, rowid_column, resolved_by_name,
         );
     }
 
@@ -357,6 +359,8 @@ mod tests {
             creates_public_executable_routines, validate_role, validate_partition,
             intermediate_types, preflight, partition_meetings, batch_separator, session_pins,
             reads_back_at_default, declaration_notes, deprecated_types,
+            partition_copy_retry, partition_copy_names, unnamed_default_class,
+            replaces_proven_modules, retype_stored, rowid_column, resolved_by_name,
         );
     }
 

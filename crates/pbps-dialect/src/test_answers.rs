@@ -11,18 +11,16 @@
 //! answer, so a signature the trait changes fails to compile here and in the
 //! self-test, and no signature is hidden from the reader of the fixture.
 //!
-//! A name left out of the call is E0046 for a required method; a name given
-//! twice is E0201. A forwardable method with a default is *not* forced by the
-//! compiler until the default is removed (#3444 PR 2), which is why every
-//! fixture names all of them now.
+//! A name left out of the call is E0046, since every forwardable method is a
+//! required one (DEC-3444.2); a name given twice is E0201.
 
 /// The type names the arms spell out, in one place so an arm is one line of
 /// path per type and the macro does not rely on the invoking crate's imports.
 #[doc(hidden)]
 pub mod t {
     pub use crate::{
-        DialectError, ImplicitRelation, Lexicon, Preflight, RetypeDependents, StaleName,
-        TransactionFraming, TypeChangeRisk,
+        DialectError, ImplicitRelation, Lexicon, PartitionCopy, Preflight, RetypeDependents,
+        StaleName, TransactionFraming, TypeChangeRisk, UnnamedDefaultClass,
     };
     pub use pbps_model as model;
     pub use pbps_model::{
@@ -43,7 +41,7 @@ pub mod t {
 ///
 /// `base` is an expression that does not mention `self`: a unit struct, a
 /// constant or a function call. A name that is not a forwardable question is
-/// refused at compile time:
+/// refused at compile time, even beside every one that is:
 ///
 /// ```compile_fail
 /// struct Fixture;
@@ -51,7 +49,29 @@ pub mod t {
 ///     pbps_dialect::answers_of!(
 ///         pbps_dialect::MinimalDialect =>
 ///         name, normalize_type, type_change_risk, fold_ident, quote_ident, lexicon,
-///         validate_table, intermediate_tables, transaction_framing, probe_framing,
+///         validate_table, intermediate_tables, transaction_framing, probe_framing, implied_grants,
+///         retype_dependents, enum_rebuild_dependents, recollate_dependents,
+///         nullability_dependents, foreign_key_types_compatible, holds_descriptions,
+///         records_conversions, type_change_needs_using, collation_change_risk,
+///         generated_table_parts, creation_inline, scratch_text_edges_are_guesses,
+///         generation_column_names, generation_table_name_only, validate_module,
+///         trigger_table_is_in_text, shares_namespace_with_tables, trigger_names_are_database_wide,
+///         overloads, relations_have_row_types, indexes_share_namespace_with_tables,
+///         constraints_share_namespace_with_tables, keys_claim_index_name, partition_copy_retry,
+///         partition_copy_names, generated_constraint_names, implicit_relation_names,
+///         unnamed_primary_key_name, unnamed_default_class, identity_sequence_name,
+///         companion_type_names, declares_a_constraint, clones_to_partitions,
+///         implicit_relation_fallbacks, bare_name_rank, rebound_modules, schema_bound_teardown,
+///         stale_names, ungates_a_restated_trigger, manages_roles, changes_numbering,
+///         refuses_dropping_last_column, module_edit, replaces_proven_modules,
+///         alters_modules_in_place, rebuilds_tables, needs_table_rebuild, retype_stored,
+///         rowid_column, rebuild_performs, rebuild_heads, binds_foreign_keys_to_an_index,
+///         has_extensions, manages_row_security, puts_checks_back_unvalidated,
+///         has_cross_database_dependencies, names_relations_in_literals, filter_binds_expression,
+///         resolved_by_name, compares_names_exactly, engine_effects, expression_reads,
+///         symbolic_effects, symbolic_facts, creates_public_executable_routines, validate_role,
+///         validate_partition, intermediate_types, preflight, partition_meetings, batch_separator,
+///         session_pins, reads_back_at_default, declaration_notes, deprecated_types,
 ///         no_such_question
 ///     );
 /// }
@@ -459,6 +479,36 @@ macro_rules! answers_of {
             $crate::Dialect::deprecated_types(&$b)
         }
     };
+    (@one $b:expr, partition_copy_retry) => {
+        fn partition_copy_retry<'n>(&self, name: &'n str) -> ::core::option::Option<(&'n str, usize)> {
+            $crate::Dialect::partition_copy_retry(&$b, name)
+        }
+    };
+    (@one $b:expr, partition_copy_names) => {
+        fn partition_copy_names(&self, leaf: &$crate::__t::TableName, copy: &$crate::__t::PartitionCopy<'_>, asked: &::std::collections::BTreeMap<&str, ::std::collections::BTreeSet<usize>>) -> ::std::vec::Vec<::std::string::String> {
+            $crate::Dialect::partition_copy_names(&$b, leaf, copy, asked)
+        }
+    };
+    (@one $b:expr, unnamed_default_class) => {
+        fn unnamed_default_class(&self, method: $crate::__t::model::IndexMethod, declared: &[&$crate::__t::model::IndexColumn], stored: &[&$crate::__t::model::IndexColumn]) -> ::std::vec::Vec<$crate::__t::UnnamedDefaultClass> {
+            $crate::Dialect::unnamed_default_class(&$b, method, declared, stored)
+        }
+    };
+    (@one $b:expr, replaces_proven_modules) => {
+        fn replaces_proven_modules(&self, kind: $crate::__t::ModuleKind) -> bool {
+            $crate::Dialect::replaces_proven_modules(&$b, kind)
+        }
+    };
+    (@one $b:expr, retype_stored) => {
+        fn retype_stored(&self, stored: &str, retypes: &[$crate::__t::model::StoredRetype]) -> ::core::option::Option<::std::string::String> {
+            $crate::Dialect::retype_stored(&$b, stored, retypes)
+        }
+    };
+    (@one $b:expr, resolved_by_name) => {
+        fn resolved_by_name(&self, node: &str, path: &[::std::string::String]) -> bool {
+            $crate::Dialect::resolved_by_name(&$b, node, path)
+        }
+    };
     ($base:expr => $($name:ident),+ $(,)?) => {
         $( $crate::answers_of!(@one $base, $name); )+
     };
@@ -556,7 +606,13 @@ mod tests {
         session_pins,
         reads_back_at_default,
         declaration_notes,
-        deprecated_types
+        deprecated_types,
+        partition_copy_retry,
+        partition_copy_names,
+        unnamed_default_class,
+        replaces_proven_modules,
+        retype_stored,
+        resolved_by_name
         );
         // end-answers-of-list
     }
