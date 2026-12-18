@@ -873,6 +873,223 @@ impl Dialect for Mssql {
     fn probe_framing(&self) -> Option<TransactionFraming> {
         None
     }
+
+    // Answers that say "none" or give a constant, each written out so that it
+    // is this dialect's own answer and not one it inherits (#3444, DEC-3444.2).
+    fn implied_grants(&self, _schema: &mut Schema) {}
+    fn enum_rebuild_dependents(&self) -> pbps_dialect::RetypeDependents {
+        pbps_dialect::RetypeDependents::default()
+    }
+    fn foreign_key_types_compatible(
+        &self,
+        _referencing: &ColumnType,
+        _referenced: &ColumnType,
+    ) -> Option<bool> {
+        None
+    }
+    fn holds_descriptions(&self) -> bool {
+        false
+    }
+    fn records_conversions(&self) -> bool {
+        false
+    }
+    fn type_change_needs_using(&self, _from: &ColumnType, _to: &ColumnType) -> bool {
+        false
+    }
+    fn generation_table_name_only(&self, _text: &str, _table: &pbps_model::TableName) -> bool {
+        false
+    }
+    fn shares_namespace_with_tables(&self, _kind: pbps_model::ModuleKind) -> bool {
+        true
+    }
+    fn trigger_names_are_database_wide(&self) -> bool {
+        false
+    }
+    fn overloads(&self, _kind: pbps_model::ModuleKind) -> bool {
+        false
+    }
+    fn relations_have_row_types(&self) -> bool {
+        false
+    }
+    fn indexes_share_namespace_with_tables(&self) -> bool {
+        false
+    }
+    fn constraints_share_namespace_with_tables(&self) -> bool {
+        true
+    }
+    fn keys_claim_index_name(&self) -> bool {
+        true
+    }
+    fn partition_copy_retry<'n>(&self, _name: &'n str) -> Option<(&'n str, usize)> {
+        None
+    }
+    fn partition_copy_names(
+        &self,
+        _leaf: &TableName,
+        _copy: &pbps_dialect::PartitionCopy<'_>,
+        _asked: &std::collections::BTreeMap<&str, std::collections::BTreeSet<usize>>,
+    ) -> Vec<String> {
+        Vec::new()
+    }
+    fn implicit_relation_names(
+        &self,
+        _name: &TableName,
+        _table: &Table,
+    ) -> Vec<pbps_dialect::ImplicitRelation> {
+        Vec::new()
+    }
+    fn unnamed_primary_key_name(&self, _table: &TableName) -> Option<String> {
+        None
+    }
+    fn unnamed_default_class(
+        &self,
+        _method: pbps_model::IndexMethod,
+        _declared: &[&pbps_model::IndexColumn],
+        _stored: &[&pbps_model::IndexColumn],
+    ) -> Vec<pbps_dialect::UnnamedDefaultClass> {
+        Vec::new()
+    }
+    fn identity_sequence_name(&self, _table: &TableName, _column: &str) -> Option<String> {
+        None
+    }
+    fn companion_type_names(&self, _name: &pbps_model::ObjectName) -> Vec<pbps_model::ObjectName> {
+        Vec::new()
+    }
+    fn declares_a_constraint(&self, _module: &Module) -> bool {
+        false
+    }
+    fn clones_to_partitions(&self, _trigger: &Module) -> bool {
+        false
+    }
+    fn implicit_relation_fallbacks(
+        &self,
+        _name: &TableName,
+        _table: &Table,
+        _suffix: u32,
+    ) -> Vec<String> {
+        Vec::new()
+    }
+    fn rebound_modules(
+        &self,
+        _declared: &Schema,
+        _arriving: &[ModuleId],
+        _already_changed: &std::collections::BTreeSet<ModuleId>,
+    ) -> std::collections::BTreeSet<ModuleId> {
+        std::collections::BTreeSet::new()
+    }
+    fn stale_names(
+        &self,
+        _base: &Schema,
+        _declared: &Schema,
+        _changes: &[Change],
+    ) -> Result<Vec<pbps_dialect::StaleName>, String> {
+        Ok(Vec::new())
+    }
+    fn ungates_a_restated_trigger(&self) -> bool {
+        false
+    }
+    fn changes_numbering(&self) -> bool {
+        false
+    }
+    fn module_edit(&self) -> pbps_model::ModuleEdit {
+        pbps_model::ModuleEdit::Replace
+    }
+    fn replaces_proven_modules(&self, _kind: pbps_model::ModuleKind) -> bool {
+        false
+    }
+    fn rebuilds_tables(&self) -> bool {
+        false
+    }
+    fn needs_table_rebuild(&self, _change: &Change) -> bool {
+        false
+    }
+    fn retype_stored(
+        &self,
+        _stored: &str,
+        _retypes: &[pbps_model::StoredRetype],
+    ) -> Option<String> {
+        None
+    }
+    fn rowid_column<'t>(&self, _table: &'t Table) -> Option<&'t pbps_model::ColumnName> {
+        None
+    }
+    fn rebuild_performs(&self, _change: &Change) -> bool {
+        false
+    }
+    fn rebuild_heads(&self, changes: &[pbps_model::PlannedChange]) -> Vec<Option<usize>> {
+        vec![None; changes.len()]
+    }
+    fn binds_foreign_keys_to_an_index(&self) -> bool {
+        true
+    }
+    fn has_extensions(&self) -> bool {
+        false
+    }
+    fn manages_row_security(&self) -> bool {
+        false
+    }
+    fn puts_checks_back_unvalidated(&self) -> bool {
+        false
+    }
+    fn names_relations_in_literals(&self) -> bool {
+        false
+    }
+    fn resolved_by_name(&self, _node: &str, _path: &[String]) -> bool {
+        true
+    }
+    fn compares_names_exactly(&self) -> bool {
+        false
+    }
+    fn expression_reads(
+        &self,
+        _op: &pbps_model::operation::Operation,
+        _owners: &dyn pbps_model::operation::Owners,
+    ) -> Result<Vec<pbps_model::operation::Named>, pbps_model::operation::OwnerError> {
+        Ok(Vec::new())
+    }
+    fn symbolic_effects(
+        &self,
+        _op: &pbps_model::operation::Operation,
+        _owners: &dyn pbps_model::operation::Owners,
+        _before: pbps_model::operation::Snapshot<'_>,
+        _after: pbps_model::operation::Snapshot<'_>,
+        _facts: &pbps_model::operation::symbolic::Facts,
+        _lineage: &pbps_model::operation::Lineage,
+    ) -> Result<pbps_model::operation::Effects, pbps_model::operation::OwnerError> {
+        Ok(Default::default())
+    }
+    fn symbolic_facts(
+        &self,
+        _before: pbps_model::operation::Snapshot<'_>,
+        _after: pbps_model::operation::Snapshot<'_>,
+        _stored: &pbps_model::operation::MembershipCatalog,
+    ) -> pbps_model::operation::symbolic::Facts {
+        Default::default()
+    }
+    fn creates_public_executable_routines(&self) -> bool {
+        false
+    }
+    fn validate_partition(
+        &self,
+        _name: &TableName,
+        _partition: &Table,
+        _parent: &Table,
+    ) -> Vec<DialectError> {
+        Vec::new()
+    }
+    fn intermediate_types(
+        &self,
+        _change: &Change,
+        _strategy: Strategy,
+    ) -> Result<Vec<pbps_model::TypeRef>, DialectError> {
+        Ok(Vec::new())
+    }
+    fn partition_meetings(&self) -> bool {
+        false
+    }
+    fn session_pins(&self, _zone: &pbps_model::SessionZone) -> Option<String> {
+        None
+    }
 }
 
 #[cfg(test)]
