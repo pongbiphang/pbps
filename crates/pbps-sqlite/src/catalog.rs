@@ -103,8 +103,31 @@ thread_local! {
     pub(crate) static CATALOG_READS: std::cell::Cell<usize> = const { std::cell::Cell::new(0) };
 }
 
-/// Runs the queries. Sorted by name, whatever order the engine answers in.
+/// Runs the queries on the whole of `main`. Sorted by name, whatever order the
+/// engine answers in.
 pub(crate) fn read_raw(c: &Connection) -> Result<RawCatalog, DbError> {
+    read_scoped(c, None)
+}
+
+/// The table `table` and the tables its foreign keys name, as a reading of only
+/// these is asked for (#3311): the assembly of a table looks up its parents, for
+/// an unnamed reference's columns and for the keys they must be, and nothing
+/// else of the file.
+pub(crate) fn scope_of(c: &Connection, table: &str) -> Result<Vec<String>, DbError> {
+    let mut scope = vec![table.to_owned()];
+    for r in pragma::foreign_keys(c, table)? {
+        scope.push(r.text(pragma::foreign_key_list::TABLE)?.to_owned());
+    }
+    Ok(scope)
+}
+
+/// [`read_raw`], of the tables named in `scope` only where there is one (names
+/// compared with the ASCII case folded; an unknown name reads as no table). The
+/// one function, so that a scoped and a whole reading cannot drift. A scoped
+/// reading takes no view, trigger or other schema and checks no other table: it
+/// is for a caller that asks about its tables and not about the file.
+pub(crate) fn read_scoped(c: &Connection, scope: Option<&[String]>) -> Result<RawCatalog, DbError> {
+    let wanted = |name: &str| scope.is_none_or(|s| s.iter().any(|w| ident::same(w, name)));
     #[cfg(test)]
     CATALOG_READS.with(|count| count.set(count.get() + 1));
     let version = c.version()?;
@@ -138,6 +161,9 @@ pub(crate) fn read_raw(c: &Connection) -> Result<RawCatalog, DbError> {
             r.text(table_list::NAME)?.to_owned(),
             r.text(table_list::KIND)?.to_owned(),
         );
+        if !wanted(&name) {
+            continue;
+        }
         listed.push(name.clone());
         // `sqlite_*` is SQLite's, and a shadow table belongs to its virtual one.
         // Only a table can be the ledger's: a view under one of its names is
@@ -178,13 +204,21 @@ pub(crate) fn read_raw(c: &Connection) -> Result<RawCatalog, DbError> {
     }
     for (kind, name, table, sql) in &stored {
         match kind.as_str() {
-            "table" | "view" if !ident::has_reserved_prefix(name) && !listed.contains(name) => {
+            "table" | "view"
+                if scope.is_none()
+                    && !ident::has_reserved_prefix(name)
+                    && !listed.contains(name) =>
+            {
                 return Err(DbError::BadRow(format!(
                     "`{}` is in the schema table and is not listed as a table or a view",
                     Escaped(name)
                 )));
             }
-            "index" if !ident::has_reserved_prefix(table) && !names::is_ledger(table) => {
+            "index"
+                if wanted(table)
+                    && !ident::has_reserved_prefix(table)
+                    && !names::is_ledger(table) =>
+            {
                 if let Some(sql) = sql {
                     raw.indexes.push(RawIndex {
                         name: name.clone(),
@@ -193,13 +227,16 @@ pub(crate) fn read_raw(c: &Connection) -> Result<RawCatalog, DbError> {
                     });
                 }
             }
-            "trigger" => raw.triggers.push(RawTrigger {
+            "trigger" if scope.is_none() => raw.triggers.push(RawTrigger {
                 name: name.clone(),
                 table: table.clone(),
                 sql: sql.clone().ok_or_else(|| unreadable("trigger", name))?,
             }),
             _ => {}
         }
+    }
+    if scope.is_some() {
+        return Ok(raw);
     }
     for r in pragma::by_name(pragma::databases(c)?, database_list::NAME)? {
         let name = r.text(database_list::NAME)?;
@@ -251,5 +288,9 @@ pub fn introspect_within_transaction(c: &Connection) -> Result<Pulled, DbError> 
 /// Reads the schema in one read transaction: the catalog queries see one
 /// snapshot, and the read takes no write lock.
 pub fn introspect(c: &mut Connection) -> Result<Pulled, DbError> {
-    c.transaction(&READ, |tx| Ok(assemble(&read_raw(tx)?)))
+    c.transaction(&READ, |tx| {
+        #[cfg(test)]
+        crate::rebuild::tests::scoped_agrees(tx, None);
+        Ok(assemble(&read_raw(tx)?))
+    })
 }

@@ -32,7 +32,10 @@ use pbps_model::{
 use crate::catalog::facts::Facts;
 use crate::catalog::inventory::{self, ForeignKeyEntry};
 use crate::catalog::text::{self, Kind, Marker, Place, TableText, Target};
-use crate::catalog::{Assembled, RawCatalog, RawTable, assemble_with_left_out, joined, read_raw};
+use crate::catalog::{
+    Assembled, RawCatalog, RawTable, assemble_with_left_out, joined, read_raw, read_scoped,
+    scope_of,
+};
 use crate::emit::table::action;
 use crate::layout::matched;
 use crate::pragma::{self, foreign_key_list, index_list, table_list, table_xinfo};
@@ -778,8 +781,10 @@ pub fn precheck(c: &Connection, check: &RebuildCheck) -> Result<(), DbError> {
     // and before its first statement, for this rebuild alone, so that it sees
     // what the plan's earlier steps wrote. A reading for each answer costs the
     // tables of the database twice per rebuild (#3311, DEC-3311.1).
-    let raw = read_raw(c)?;
+    let raw = read_scoped(c, Some(&scope_of(c, table)?))?;
     let assembled = assemble_with_left_out(&raw);
+    #[cfg(test)]
+    tests::scoped_agrees(c, Some(table));
     let stored = raw.tables.iter().find(|t| ident::same(&t.name, table));
     let Some(lost) = unrestatable_in(
         c,
@@ -1442,4 +1447,4 @@ fn constraint(text: &TableText, at: usize) -> Object {
 }
 
 #[cfg(test)]
-mod tests;
+pub(crate) mod tests;
