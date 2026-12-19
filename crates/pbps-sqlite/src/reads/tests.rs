@@ -17,6 +17,8 @@ fn the_engine_says_whether_a_text_holds_a_column() {
         ("(CAST(b AS c))", "c", NotHeld),
         ("(b COLLATE nocase) > 0", "nocase", NotHeld),
         ("json_extract(b,'$.c') > 0", "c", CannotSay),
+        ("null", "null", NotHeld),
+        ("random() > 0", "random", NotHeld),
         // Held.
         ("length(b) > 0", "b", Held),
         ("b > 0", "b", Held),
@@ -29,7 +31,17 @@ fn the_engine_says_whether_a_text_holds_a_column() {
         ("B > 0", "b", Held),
         ("\"c\" > 0", "c", Held),
         ("json_extract(b,'$.c') > 0", "b", Held),
-        // What the compile of a SELECT folds away, the drop does not.
+        // A name that binds to the column while it stands and to something else
+        // once it is gone: a drop is accepted and the text means another thing.
+        ("true > 0", "true", Held),
+        ("false OR b", "false", Held),
+        ("TRUE", "true", Held),
+        ("True AND b", "True", Held),
+        ("\"true\" > 0", "true", Held),
+        ("length(length)", "length", Held),
+        ("date('now') > b", "b", Held),
+        ("true > 0", "b", CannotSay),
+        // What the compile of a SELECT folds away, a rename does not.
         ("a > 0 OR (0 AND c > 0)", "c", Held),
         ("0 AND c > 0", "c", Held),
         ("1 OR c", "c", Held),
@@ -71,18 +83,21 @@ fn the_engine_says_whether_a_text_holds_a_column() {
 /// The three holders (a check, an index predicate, an index key) answer alike
 /// for every text that any of them takes; the answer is theirs together.
 /// Negative: a text only some take (`random()` is refused by an index) is
-/// answered by those that take it, and a text none takes is "cannot say".
+/// answered by those that take it.
 #[test]
 fn the_three_holders_agree_over_the_texts_they_take() {
-    let make = |holder: usize, text: &str| {
-        let list = "\"a\", \"b\", \"c\", \"length\", \"nocase\", \"spare\"";
+    let holders = |text: &str, list: &str, spare: &str| {
         [
-            format!("CREATE TABLE p ({list}, CHECK ({text}\n))"),
-            format!("CREATE TABLE p ({list}); CREATE INDEX i ON p (\"spare\") WHERE ({text}\n)"),
-            format!("CREATE TABLE p ({list}); CREATE INDEX i ON p ((({text}\n)))"),
-        ][holder]
-            .clone()
+            Holder::Check {
+                create: format!("CREATE TABLE p ({list}, CHECK ({text}\n))"),
+                before: String::new(),
+                after: "\n))".to_owned(),
+            },
+            Holder::Index(format!("CREATE INDEX i ON p ({spare}) WHERE ({text}\n)")),
+            Holder::Index(format!("CREATE INDEX i ON p ((({text}\n)))")),
+        ]
     };
+    let list = "\"a\", \"b\", \"c\", \"length\", \"nocase\", \"true\", \"spare\"";
     for (text, column) in [
         ("length(b) > 0", "length"),
         ("length(b) > 0", "b"),
@@ -90,14 +105,30 @@ fn the_three_holders_agree_over_the_texts_they_take() {
         ("(b COLLATE nocase) > 0", "nocase"),
         ("a > 0 OR (0 AND c > 0)", "c"),
         ("coalesce(1, c)", "c"),
-        ("CASE WHEN 0 THEN c END", "c"),
+        ("true > 0", "true"),
         ("\"c\" > 0", "c"),
         ("a IS NOT NULL AND b > 0", "a"),
     ] {
-        let answers: Vec<Option<Hold>> = (0..3)
+        let answers: Vec<Option<Hold>> = holders(text, list, "\"spare\"")
+            .iter()
             .map(|holder| {
                 let db = Connection::open_in_memory().expect("opens");
-                dropped(&db, &make(holder, text), column)
+                let before = match holder {
+                    Holder::Check { .. } => {
+                        // The text sits after the column list as the probe writes it.
+                        let renamed = list.replace(&format!("\"{column}\""), "\"fresh\"");
+                        Holder::Check {
+                            create: match holder {
+                                Holder::Check { create, .. } => create.clone(),
+                                Holder::Index(_) => unreachable!("a check"),
+                            },
+                            before: format!("CREATE TABLE p ({renamed}, CHECK ("),
+                            after: "\n))".to_owned(),
+                        }
+                    }
+                    Holder::Index(sql) => Holder::Index(sql.clone()),
+                };
+                renamed(&db, &before, list, column, "fresh", text)
             })
             .collect();
         assert!(
@@ -105,68 +136,70 @@ fn the_three_holders_agree_over_the_texts_they_take() {
             "{text:?} / {column}: {answers:?}"
         );
     }
-    let db = Connection::open_in_memory().expect("opens");
-    assert_eq!(
-        dropped(&db, &make(0, "random() > 0"), "length"),
-        Some(NotHeld)
-    );
-    assert_eq!(dropped(&db, &make(1, "random() > 0"), "length"), None);
-    assert_eq!(dropped(&db, &make(2, "random() > 0"), "length"), None);
+    let answers: Vec<Option<Hold>> = holders("random() > 0", list, "\"spare\"")
+        .iter()
+        .map(|holder| {
+            let db = Connection::open_in_memory().expect("opens");
+            renamed(&db, holder, list, "length", "fresh", "random() > 0")
+        })
+        .collect();
+    assert_eq!(answers[1], None);
+    assert_eq!(answers[2], None);
 }
 
-/// The engine's words for a drop that leaves a text naming the column, pinned:
-/// a library that words them otherwise fails here, not in a plan. Negative: the
-/// words of another refusal are no answer.
+/// What the engine does to a stored text when the column is renamed, pinned: it
+/// rewrites exactly the tokens it binds to the column (here to `"fresh"`) and
+/// leaves every other byte; a library that does it otherwise fails here, not in
+/// a plan. Negative: a name it does not bind is left as it is.
 #[test]
-fn the_engines_words_for_a_held_column_are_pinned() {
-    for (create, column, words) in [
+fn the_engines_rewrite_of_a_bound_name_is_pinned() {
+    for (create, index, rename, stored) in [
+        // Bound: a name, the literal's own spelling while a column holds it,
+        // a quoted name.
         (
-            "CREATE TABLE p (a, c, spare, CHECK (a > 0 OR (0 AND c > 0)))",
-            "c",
-            "error in table p after drop column: no such column: c",
+            "CREATE TABLE p (a, \"true\", spare)",
+            "CREATE INDEX i ON p (spare) WHERE (true > 0\n)",
+            "true",
+            "CREATE INDEX i ON p (spare) WHERE (\"fresh\" > 0\n)",
         ),
         (
-            "CREATE TABLE p (a, c, spare); CREATE INDEX i ON p (spare) WHERE (c > 0)",
+            "CREATE TABLE p (a, c, spare)",
+            "CREATE INDEX i ON p (spare) WHERE (a > 0 OR (0 AND c > 0)\n)",
             "c",
-            "error in index i after drop column: no such column: c",
+            "CREATE INDEX i ON p (spare) WHERE (a > 0 OR (0 AND \"fresh\" > 0)\n)",
         ),
         (
-            "CREATE TABLE p (a, c, spare); CREATE INDEX i ON p (((c + 1)))",
+            "CREATE TABLE p (a, \"c\", spare)",
+            "CREATE INDEX i ON p ((((\"c\" + 1)\n)))",
             "c",
-            "error in index i after drop column: no such column: c",
+            "CREATE INDEX i ON p ((((\"fresh\" + 1)\n)))",
+        ),
+        // Not bound: a call, a type, a collation are left as written.
+        (
+            "CREATE TABLE p (a, b, length, spare)",
+            "CREATE INDEX i ON p (spare) WHERE (length(b) > 0\n)",
+            "length",
+            "CREATE INDEX i ON p (spare) WHERE (length(b) > 0\n)",
         ),
         (
-            "CREATE TABLE p (\"c\", spare, CHECK (\"c\" > 0))",
+            "CREATE TABLE p (a, b, c, spare)",
+            "CREATE INDEX i ON p (spare) WHERE (CAST(b AS c) > 0\n)",
             "c",
-            "error in table p after drop column: no such column: \"c\" - should this be a string literal in single-quotes?",
+            "CREATE INDEX i ON p (spare) WHERE (CAST(b AS c) > 0\n)",
         ),
     ] {
         let db = Connection::open_in_memory().expect("opens");
         db.execute_batch(create).expect("made");
-        let said = db
-            .execute_batch(&format!("ALTER TABLE p DROP COLUMN {column}"))
-            .expect_err("refused")
-            .to_string();
-        assert_eq!(said, words);
-        assert!(names_it(&said, column), "{said}");
+        db.execute_batch(index).expect("indexed");
+        db.execute_batch(&format!(
+            "ALTER TABLE p RENAME COLUMN \"{rename}\" TO \"fresh\""
+        ))
+        .expect("renamed");
+        let rows = db
+            .query("SELECT sql FROM sqlite_schema WHERE name = 'i'", &[])
+            .expect("reads");
+        assert_eq!(rows[0].text(0).expect("text"), stored);
     }
-    let db = Connection::open_in_memory().expect("opens");
-    db.execute_batch("CREATE TABLE p (oid, spare, CHECK (oid > 0))")
-        .expect("made");
-    let said = db
-        .execute_batch("ALTER TABLE p DROP COLUMN oid")
-        .expect_err("refused")
-        .to_string();
-    assert_eq!(said, "cannot drop rowid alias: oid");
-    assert!(!names_it(&said, "oid"));
-    assert!(!names_it(
-        "error in table p after drop column: no such column: d",
-        "c"
-    ));
-    assert!(!names_it(
-        "error in view v after drop column: no such column: c",
-        "c"
-    ));
 }
 
 /// The question the plan asks. Negative: where the engine cannot say there is

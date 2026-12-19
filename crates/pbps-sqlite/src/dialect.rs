@@ -1323,6 +1323,10 @@ mod tests {
             ("1 OR c", "c"),
             ("coalesce(1, c)", "c"),
             ("CASE WHEN 0 THEN c END", "c"),
+            // A name that binds to the column while it stands and to the
+            // literal once it is gone: held, though a drop is accepted.
+            ("true > 0", "true"),
+            ("False OR b", "false"),
             // A qualified name is no question of the engine's: the scan decides.
             ("probe.'oid' > 0", "oid"),
             ("p.b > 0", "b"),

@@ -8174,6 +8174,35 @@ fn a_column_a_text_only_spells_is_dropped_and_what_reads_the_other_columns_stand
     }
 }
 
+/// A column named like the Boolean literal is bound by a check to the column
+/// while it stands and to the literal once it is gone, so the engine accepts
+/// the drop and the check means another thing. The engine's rewrite on a rename
+/// says it holds the column: the plan is refused by name, offline and connected
+/// (DEC-3536.2). Negative: a check that does not name it leaves the drop planned.
+#[test]
+fn a_column_named_like_a_literal_that_a_check_reads_is_refused_by_name() {
+    let table = |extra: &str, rest: &str| {
+        format!("table: main.t\ncolumns:\n  a: {{type: integer}}\n  b: {B_TEXT}\n{extra}{rest}")
+    };
+    let words = "column `true` is dropped while the check holds it";
+    for (tag, check) in [("bare", "true > 0"), ("mixed", "True <> b")] {
+        let rest = format!("checks:\n  ck: {{expression: \"{check}\"}}\n");
+        let p = SqliteProject::new(&format!("literal-{tag}"));
+        p.write_schema("main.t.yml", &table("  \"true\": {type: integer}\n", &rest));
+        let p = deployed(p, "INSERT INTO t(a, b, \"true\") VALUES (1, 'x', 1)", &[]);
+        p.write_schema("main.t.yml", &table("", &rest));
+        dropped(&p, "main.t.true");
+        refused_beside(&p, words);
+    }
+    let rest = "checks:\n  ck: {expression: \"a > 0\"}\n";
+    let p = SqliteProject::new("literal-unread");
+    p.write_schema("main.t.yml", &table("  \"true\": {type: integer}\n", rest));
+    let p = deployed(p, "INSERT INTO t(a, b, \"true\") VALUES (1, 'x', 1)", &[]);
+    p.write_schema("main.t.yml", &table("", rest));
+    dropped(&p, "main.t.true");
+    one_plan(&p, "literal.plan.json", "destructive");
+}
+
 /// A check the plan drops that reads the replaced column is made by two plans
 /// and refused as one: the check goes with the rebuild, which comes after the
 /// drop that the add waits for. The drop is written ahead of the add as the
