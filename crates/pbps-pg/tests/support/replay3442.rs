@@ -1,15 +1,15 @@
-//! A `NOT NULL` or a conversion asked after earlier steps of a plan, judged by
-//! the engine over what those steps leave (ADR-0021, #3442). Each answer is held against the
-//! plan's own statements run on the same rows.
+//! A `NOT NULL`, a conversion or a `CHECK` asked after earlier steps of a plan,
+//! judged by the engine over what those steps leave (ADR-0021, #3442). Each
+//! answer is held against the plan's own statements run on the same rows.
 
 use super::*;
 use pbps_db::ProbeAnswer;
 use pbps_dialect::{Preflight, Probe};
 use pbps_model::plan_names::PlanNames;
 use pbps_model::{
-    Change, ChangeSet, Column, ColumnChange, ColumnRef, EnumRebuildStep, ManagedType,
-    PartitionChange, Partitions, PlannedChange, TypeValueChange, Uid, UidKind, ValueChange,
-    ValueSource,
+    Change, ChangeSet, CheckConstraint, Column, ColumnChange, ColumnRef, ConstraintChange,
+    EnumRebuildStep, Generated, ManagedType, PartitionChange, Partitions, PlannedChange,
+    TypeValueChange, Uid, UidKind, ValueChange, ValueSource,
 };
 use std::collections::BTreeSet;
 
@@ -120,7 +120,11 @@ fn preflight(
 ) -> Preflight {
     let ids = plan_fixture::ids(changes);
     let names = PlanNames::of(&changes.changes, &ids).unwrap();
-    Postgres::new().preflight_with_conversions(&names, partitions, None, certified)
+    let facts = pbps_dialect::ApplyFacts {
+        immutable: certified.clone(),
+        ..Default::default()
+    };
+    Postgres::new().preflight_with_facts(&names, partitions, None, &facts)
 }
 
 fn plain(changes: &ChangeSet) -> Preflight {
@@ -743,8 +747,611 @@ async fn a_replay_reads_beside_writers_locks_moves_no_sequence_and_leaves_no_cop
             text(&mut conn, &format!("SELECT is_called::text FROM {s}.seen")).await,
             "false"
         );
+        // The shape and the ask take no stronger lock, and the count over the
+        // copy is stopped like the conversion.
+        let changes = set(vec![
+            retype(&t, "qty", "integer", "bigint", None),
+            check(&t, "ck_constant", &format!("qty > {s}.counting(1)")),
+        ]);
+        let report = asking(&mut conn, &changes, &[]).await;
+        let pour = of_check(&report, "ck_constant")
+            .pour
+            .clone()
+            .unwrap_or_else(|| panic!("asked, and counted over a copy: {report:#?}"));
+        let answer = conn.pour(&pour).await.unwrap();
+        assert!(
+            matches!(&answer, ProbeAnswer::Unchecked { .. }),
+            "{answer:?}"
+        );
+        assert_eq!(
+            text(&mut conn, &format!("SELECT is_called::text FROM {s}.seen")).await,
+            "false"
+        );
         holder.execute("ROLLBACK").await.unwrap();
         assert_eq!(temporary_objects(&mut conn).await, "0");
         drop_schema(&mut conn, s).await;
     }
+}
+
+fn check(table: &TableName, name: &str, expression: &str) -> Change {
+    Change::Constraint(ConstraintChange::AddCheck {
+        table: table.clone(),
+        name: name.into(),
+        constraint: CheckConstraint {
+            expression: expression.to_owned(),
+        },
+    })
+}
+
+/// The pre-flight as apply runs it over a new check, the read sets asked of the
+/// engine first. `columns` are the stored ones no step names: a real plan's
+/// identities hold every column of a table.
+async fn asking(conn: &mut Conn, changes: &ChangeSet, columns: &[ColumnRef]) -> Preflight {
+    let mut ids = plan_fixture::ids(changes);
+    for column in columns {
+        let spelled = column.name.raw().to_string();
+        ids.columns
+            .entry(uid(&spelled))
+            .or_insert_with(|| column.clone());
+    }
+    let names = PlanNames::of(&changes.changes, &ids).unwrap();
+    let facts = pbps_dialect::ApplyFacts {
+        reads: pbps_pg::ask_reads(conn, &names, &Default::default(), None)
+            .await
+            .expect("the shape's transaction opens and closes"),
+        ..Default::default()
+    };
+    Postgres::new().preflight_with_facts(&names, &Default::default(), None, &facts)
+}
+
+fn of_check<'a>(report: &'a Preflight, name: &str) -> &'a Probe {
+    let about = format!("new check {name}");
+    report
+        .probes
+        .iter()
+        .find(|p| p.description.ends_with(&about))
+        .unwrap_or_else(|| panic!("{about}: {report:#?}"))
+}
+
+/// The rows the check `name` is told break it.
+async fn broken(conn: &mut Conn, report: &Preflight, name: &str) -> i64 {
+    let probe = of_check(report, name).clone();
+    let described = probe.description.clone();
+    measure(conn, std::slice::from_ref(&probe))
+        .await
+        .into_iter()
+        // A pour reports itself and then its counts.
+        .rfind(|(description, _)| *description == described)
+        .expect("a count")
+        .1
+}
+
+/// The check `name` is asked of no row, and says `why`.
+fn left(report: &Preflight, name: &str, why: &str) {
+    let about = format!("new check {name} ");
+    assert!(
+        report
+            .probes
+            .iter()
+            .all(|p| !p.description.ends_with(&format!("new check {name}"))),
+        "{report:#?}"
+    );
+    assert!(
+        report
+            .unchecked
+            .iter()
+            .any(|u| u.description.starts_with(&about) && u.reason.contains(why)),
+        "{name}, {why}: {report:#?}"
+    );
+}
+
+/// Whether the engine takes a check of `predicate` on `table` after `steps`.
+async fn check_taken(
+    conn: &mut Conn,
+    steps: &str,
+    table: &str,
+    predicate: &str,
+) -> Result<(), String> {
+    engine_takes(
+        conn,
+        &format!("{steps} ALTER TABLE {table} ADD CHECK ({predicate});"),
+    )
+    .await
+}
+
+#[tokio::test]
+#[ignore = "needs live PostgreSQL 16 and 18; run scripts/live-tests-pg.sh"]
+async fn a_check_after_a_conversion_is_judged_on_the_converted_values() {
+    for server in servers() {
+        let mut conn = on(&server).await;
+        let s = "replay3442_check_converted";
+        fresh(&mut conn, s).await;
+        conn.execute(&format!(
+            "CREATE TABLE {s}.items (id integer, price numeric(10,2), qty integer);
+             INSERT INTO {s}.items VALUES (1, 1.50, 1), (2, 2.25, 1);"
+        ))
+        .await
+        .unwrap();
+        let t = TableName::new(s, "items");
+        let table = format!("{s}.items");
+        let converted = [
+            // Broken by every stored value, and by no converted one.
+            ("ck_round", "price = round(price)", true, 0),
+            // Broken by every converted value, and by no stored one.
+            ("ck_not_two", "items.price <> 2", false, 2),
+            // Reads nothing the conversion changes.
+            ("ck_qty", "qty > 0", true, 0),
+        ];
+        let changes =
+            set(
+                std::iter::once(retype(&t, "price", "numeric(10,2)", "numeric(10,0)", None))
+                    .chain(
+                        converted
+                            .iter()
+                            .map(|(name, predicate, ..)| check(&t, name, predicate)),
+                    )
+                    .collect(),
+            );
+        let report = asking(&mut conn, &changes, &[t.column("id"), t.column("qty")]).await;
+        assert!(of_check(&report, "ck_round").pour.is_some());
+        assert!(of_check(&report, "ck_qty").pour.is_none(), "{report:#?}");
+        let alter = format!("ALTER TABLE {table} ALTER COLUMN price TYPE numeric(10,0);");
+        for (name, predicate, taken, rows) in converted {
+            assert_eq!(broken(&mut conn, &report, name).await, rows, "{name}");
+            let ran = check_taken(&mut conn, &alter, &table, predicate).await;
+            assert_eq!(ran.is_ok(), taken, "{name}: {ran:?}");
+        }
+        assert_eq!(temporary_objects(&mut conn).await, "0");
+        drop_schema(&mut conn, s).await;
+    }
+}
+
+#[tokio::test]
+#[ignore = "needs live PostgreSQL 16 and 18; run scripts/live-tests-pg.sh"]
+async fn a_replayed_check_finds_a_row_in_the_last_batch() {
+    for server in servers() {
+        let mut conn = on(&server).await;
+        let s = "replay3442_check_batches";
+        fresh(&mut conn, s).await;
+        conn.execute(&format!(
+            "CREATE TABLE {s}.items (v numeric) WITH (fillfactor = 10);
+             INSERT INTO {s}.items SELECT g FROM pg_catalog.generate_series(1, 2000) AS g;
+             INSERT INTO {s}.items VALUES (-1);"
+        ))
+        .await
+        .unwrap();
+        let t = TableName::new(s, "items");
+        let changes = set(vec![
+            retype(&t, "v", "numeric", "bigint", None),
+            check(&t, "ck_positive", "v > 0"),
+        ]);
+        let report = asking(&mut conn, &changes, &[]).await;
+        let mut pour = *of_check(&report, "ck_positive")
+            .pour
+            .clone()
+            .expect("poured");
+        pour.batches = pour.batches.replace("65536", "1");
+        assert!(conn.query(&pour.batches).await.unwrap().len() > 3);
+        for totals in [1, 0] {
+            assert_eq!(
+                conn.pour(&pour).await.unwrap(),
+                ProbeAnswer::Counted {
+                    totals: vec![totals],
+                    complete: true
+                }
+            );
+            // Negative: without that row the same copy finds nothing.
+            conn.execute(&format!("DELETE FROM {s}.items WHERE v < 0"))
+                .await
+                .unwrap();
+        }
+        drop_schema(&mut conn, s).await;
+    }
+}
+
+#[tokio::test]
+#[ignore = "needs live PostgreSQL 16 and 18; run scripts/live-tests-pg.sh"]
+async fn a_check_naming_swapped_columns_is_judged_on_what_the_swap_leaves() {
+    for server in servers() {
+        let mut conn = on(&server).await;
+        let s = "replay3442_check_swapped";
+        fresh(&mut conn, s).await;
+        conn.execute(&format!(
+            "CREATE TABLE {s}.items (a integer, b integer);
+             INSERT INTO {s}.items VALUES (5, 1), (6, 2), (1, 9);"
+        ))
+        .await
+        .unwrap();
+        let t = TableName::new(s, "items");
+        let table = format!("{s}.items");
+        let changes = set(vec![
+            renamed(&t, "b", "a", "tmp"),
+            renamed(&t, "a", "b", "a"),
+            renamed(&t, "b", "tmp", "b"),
+            check(&t, "ck_order", "a > b"),
+        ]);
+        let report = asking(&mut conn, &changes, &[]).await;
+        // Two rows break it after the swap, one before.
+        assert_eq!(broken(&mut conn, &report, "ck_order").await, 2);
+        let swapped = format!(
+            "ALTER TABLE {table} RENAME COLUMN a TO tmp;
+             ALTER TABLE {table} RENAME COLUMN b TO a;
+             ALTER TABLE {table} RENAME COLUMN tmp TO b;
+             DELETE FROM {table} WHERE a > b;"
+        );
+        assert_eq!(
+            check_taken(&mut conn, &swapped, &table, "a <= b").await,
+            Ok(()),
+            "the two rows left are the ones counted"
+        );
+        drop_schema(&mut conn, s).await;
+    }
+}
+
+#[tokio::test]
+#[ignore = "needs live PostgreSQL 16 and 18; run scripts/live-tests-pg.sh"]
+async fn added_renamed_and_generated_columns_are_read_as_the_plan_leaves_them() {
+    for server in servers() {
+        let mut conn = on(&server).await;
+        let s = "replay3442_check_added";
+        fresh(&mut conn, s).await;
+        conn.execute(&format!(
+            "CREATE TABLE {s}.items (id integer, cost integer, qty integer);
+             INSERT INTO {s}.items VALUES (1, 5, 1), (2, -5, 7), (3, 0, 9);"
+        ))
+        .await
+        .unwrap();
+        let t = TableName::new(s, "items");
+        let table = format!("{s}.items");
+        let checks = [
+            ("ck_renamed", "price >= 0", 1),
+            ("ck_default", "state <> 'new' OR price > 0", 2),
+            // `NULL OR false` is `NULL`, which a check takes.
+            ("ck_null", "note = 'x' OR price > 0", 0),
+            ("ck_generated", "twice < 14", 2),
+            // Only added columns: the pour selects nothing and counts every
+            // row.
+            ("ck_only_added", "state <> 'new'", 3),
+        ];
+        let changes = set([
+            rename(&t, "cost", "price"),
+            add(
+                &t,
+                "state",
+                "text",
+                ValueSource::Default("'new'::text".into()),
+            ),
+            add(&t, "note", "text", ValueSource::None),
+            add(
+                &t,
+                "twice",
+                "integer",
+                ValueSource::Generated(Generated {
+                    expression: "qty * 2".into(),
+                    stored: true,
+                }),
+            ),
+        ]
+        .into_iter()
+        .chain(
+            checks
+                .iter()
+                .map(|(name, predicate, _)| check(&t, name, predicate)),
+        )
+        .collect());
+        let report = asking(&mut conn, &changes, &[t.column("id"), t.column("qty")]).await;
+        assert!(
+            of_check(&report, "ck_renamed").pour.is_none(),
+            "{report:#?}"
+        );
+        let steps = format!(
+            "ALTER TABLE {table} RENAME COLUMN cost TO price;
+             ALTER TABLE {table} ADD COLUMN state text DEFAULT ('new'::text);
+             ALTER TABLE {table} ADD COLUMN note text;
+             ALTER TABLE {table} ADD COLUMN twice integer GENERATED ALWAYS AS (qty * 2) STORED;"
+        );
+        for (name, predicate, rows) in checks {
+            assert_eq!(broken(&mut conn, &report, name).await, rows, "{name}");
+            let ran = check_taken(&mut conn, &steps, &table, predicate).await;
+            assert_eq!(ran.is_ok(), rows == 0, "{name}: {ran:?}");
+        }
+        assert_eq!(temporary_objects(&mut conn).await, "0");
+        drop_schema(&mut conn, s).await;
+    }
+}
+
+#[tokio::test]
+#[ignore = "needs live PostgreSQL 16 and 18; run scripts/live-tests-pg.sh"]
+async fn a_check_after_an_enum_rebuild_is_judged_in_the_new_label_order() {
+    for server in servers() {
+        let mut conn = on(&server).await;
+        let s = "replay3442_check_enum";
+        fresh(&mut conn, s).await;
+        conn.execute(&format!(
+            "CREATE TYPE {s}.state AS ENUM ('a', 'b');
+             CREATE TABLE {s}.items (state {s}.state, was {s}.state, states {s}.state[]);
+             INSERT INTO {s}.items VALUES ('a', 'a', '{{a}}'), ('b', 'a', '{{b}}'),
+               ('b', 'b', '{{b}}');"
+        ))
+        .await
+        .unwrap();
+        let t = TableName::new(s, "items");
+        let of: Uid = "y_000001".parse().unwrap();
+        let step = |step| {
+            Change::TypeValue(TypeValueChange::EnumRebuild {
+                uid: of.clone(),
+                name: format!("{s}.state").parse().unwrap(),
+                tmp: format!("{s}.pbps_rebuild_y_000001").parse().unwrap(),
+                step,
+            })
+        };
+        let moved = |column: &str, array: bool| {
+            let named = format!("{s}.state{}", if array { "[]" } else { "" });
+            step(EnumRebuildStep::Retype {
+                column_uid: uid(column),
+                column: t.column(column),
+                to: ty(&named),
+                array,
+                values: Box::new(ValueChange::Relabel {
+                    removed: Vec::new(),
+                }),
+            })
+        };
+        let changes = set(vec![
+            step(EnumRebuildStep::Create {
+                definition: Box::new(ManagedType::Enum {
+                    values: vec!["b".into(), "a".into()],
+                }),
+                removed: Vec::new(),
+                ordinal: 0,
+                over: None,
+                why: None,
+            }),
+            moved("state", false),
+            moved("was", false),
+            moved("states", true),
+            // Under the new order only `a` is greater than `b`.
+            check(&t, "ck_order", "state > 'b'"),
+            check(&t, "ck_first", "states[1] > 'b'"),
+            // Two columns of the rebuilt type compare with each other.
+            check(&t, "ck_pair", "state >= was AND state = ANY (states)"),
+        ]);
+        let report = asking(&mut conn, &changes, &[]).await;
+        assert_eq!(broken(&mut conn, &report, "ck_order").await, 2);
+        assert_eq!(broken(&mut conn, &report, "ck_first").await, 2);
+        assert_eq!(broken(&mut conn, &report, "ck_pair").await, 1);
+        assert_eq!(temporary_objects(&mut conn).await, "0");
+        drop_schema(&mut conn, s).await;
+    }
+}
+
+#[tokio::test]
+#[ignore = "needs live PostgreSQL 16 and 18; run scripts/live-tests-pg.sh"]
+async fn a_check_after_a_detach_does_not_count_the_detached_rows() {
+    for server in servers() {
+        let mut conn = on(&server).await;
+        let s = "replay3442_check_detached";
+        fresh(&mut conn, s).await;
+        conn.execute(&format!(
+            "CREATE TABLE {s}.p (id integer) PARTITION BY RANGE (id);
+             CREATE TABLE {s}.p_1 PARTITION OF {s}.p FOR VALUES FROM (0) TO (10);
+             CREATE TABLE {s}.p_2 PARTITION OF {s}.p FOR VALUES FROM (10) TO (20);
+             INSERT INTO {s}.p VALUES (1), (-0), (11), (12);"
+        ))
+        .await
+        .unwrap();
+        let p = TableName::new(s, "p");
+        let (p_1, p_2) = (TableName::new(s, "p_1"), TableName::new(s, "p_2"));
+        let parent = pbps_model::Table {
+            partition_by: Some(pbps_model::PartitionBy {
+                strategy: Default::default(),
+                columns: vec!["id".into()],
+                external: false,
+            }),
+            columns: [("id".into(), Column::new(ty("integer")))]
+                .into_iter()
+                .collect(),
+            ..Default::default()
+        };
+        let member = pbps_model::Table {
+            partition_of: Some(pbps_model::PartitionOf {
+                parent: p.clone(),
+                bound: pbps_model::PartitionBound::Default,
+                columns: Default::default(),
+            }),
+            ..Default::default()
+        };
+        let mut stored = pbps_model::Schema::default();
+        stored.tables.insert(p.clone(), parent.clone());
+        stored.tables.insert(p_1.clone(), member.clone());
+        stored.tables.insert(p_2.clone(), member);
+        let mut ids = pbps_model::IdsFile::default();
+        for (of, name) in [("t_aaaaaa", &p), ("t_bbbbbb", &p_1), ("t_cccccc", &p_2)] {
+            ids.tables.insert(of.parse().unwrap(), name.clone());
+        }
+        ids.columns
+            .insert("c_aaaaaa".parse().unwrap(), p.column("id"));
+        let mut after = ids.clone();
+        after
+            .columns
+            .insert("c_cccccc".parse().unwrap(), p_2.column("id"));
+        let detach = Change::Partition(PartitionChange::DetachPartition {
+            uid: "t_cccccc".parse().unwrap(),
+            table: p_2.clone(),
+            parent: p.clone(),
+            names: Vec::new(),
+            shape: Box::new(pbps_model::Table {
+                partition_by: None,
+                ..parent
+            }),
+        });
+        // Broken only by the rows that leave with the detached partition.
+        let predicate = "id < 10";
+        for detaching in [true, false] {
+            let mut steps = vec![check(&p, "ck_low", predicate)];
+            if detaching {
+                steps.insert(0, detach.clone());
+            }
+            let changes = set(steps);
+            let held = if detaching { &after } else { &ids };
+            let names = PlanNames::of(&changes.changes, held).unwrap();
+            let partitions = Partitions::of(&stored).renamed(&names);
+            let before = pbps_model::operation::Snapshot {
+                schema: &stored,
+                ids: &ids,
+            };
+            let facts = pbps_dialect::ApplyFacts {
+                reads: pbps_pg::ask_reads(&mut conn, &names, &partitions, Some(before))
+                    .await
+                    .unwrap(),
+                ..Default::default()
+            };
+            let report =
+                Postgres::new().preflight_with_facts(&names, &partitions, Some(before), &facts);
+            let rows = if detaching { 0 } else { 2 };
+            assert_eq!(broken(&mut conn, &report, "ck_low").await, rows);
+            let steps = if detaching {
+                format!("ALTER TABLE {s}.p DETACH PARTITION {s}.p_2;")
+            } else {
+                String::new()
+            };
+            let ran = check_taken(&mut conn, &steps, &format!("{s}.p"), predicate).await;
+            assert_eq!(ran.is_ok(), detaching, "{ran:?}");
+        }
+        drop_schema(&mut conn, s).await;
+    }
+}
+
+/// A rewrite of a label changes the text stored rows give, which no copy made
+/// before it holds.
+#[tokio::test]
+#[ignore = "needs live PostgreSQL 16 and 18; run scripts/live-tests-pg.sh"]
+async fn a_check_on_relabelled_values_is_not_refused_on_the_old_ones() {
+    for server in servers() {
+        let mut conn = on(&server).await;
+        let s = "replay3442_check_relabelled";
+        fresh(&mut conn, s).await;
+        conn.execute(&format!(
+            "CREATE TYPE {s}.e AS ENUM ('old');
+             CREATE DOMAIN {s}.once AS {s}.e;
+             CREATE DOMAIN {s}.twice AS {s}.once;
+             CREATE TABLE {s}.items (id integer, s {s}.e, held {s}.twice[]);
+             INSERT INTO {s}.items VALUES (1, 'old', '{{old}}');"
+        ))
+        .await
+        .unwrap();
+        let t = TableName::new(s, "items");
+        let table = format!("{s}.items");
+        let relabel = Change::TypeValue(TypeValueChange::RenameEnumValue {
+            uid: "y_000001".parse().unwrap(),
+            name: format!("{s}.e").parse().unwrap(),
+            from: "old".into(),
+            to: "new".into(),
+            ordinal: 0,
+            retained: Vec::new(),
+            definition: Box::new(ManagedType::Enum {
+                values: vec!["new".into()],
+            }),
+        });
+        let changes = set(vec![
+            relabel,
+            // Taken by the engine, and broken by the labels stored today.
+            check(&t, "ck_gone", "s::text <> 'old'"),
+            // Refused by the engine, and kept by the labels stored today.
+            check(&t, "ck_new", "s::text <> 'new'"),
+            // The enum is under two domains and an array.
+            check(&t, "ck_held", "held::text <> '{old}'"),
+            check(&t, "ck_id", "id > 0"),
+        ]);
+        let columns = [t.column("id"), t.column("s"), t.column("held")];
+        let report = asking(&mut conn, &changes, &columns).await;
+        for name in ["ck_gone", "ck_new", "ck_held"] {
+            left(&report, name, "renames labels");
+        }
+        assert_eq!(broken(&mut conn, &report, "ck_id").await, 0);
+        let relabelled = format!("ALTER TYPE {s}.e RENAME VALUE 'old' TO 'new';");
+        for (predicate, taken) in [("s::text <> 'old'", true), ("s::text <> 'new'", false)] {
+            let ran = check_taken(&mut conn, &relabelled, &table, predicate).await;
+            assert_eq!(ran.is_ok(), taken, "{predicate}: {ran:?}");
+        }
+        drop_schema(&mut conn, s).await;
+    }
+}
+
+#[tokio::test]
+#[ignore = "needs live PostgreSQL 16 and 18; run scripts/live-tests-pg.sh"]
+async fn what_the_copy_cannot_know_is_unchecked_by_name() {
+    for server in servers() {
+        let mut conn = on(&server).await;
+        let s = "replay3442_check_unknown";
+        fresh(&mut conn, s).await;
+        conn.execute(&format!(
+            "CREATE TABLE {s}.items (id integer, qty integer);
+             INSERT INTO {s}.items SELECT g, g FROM pg_catalog.generate_series(1, 10) AS g;"
+        ))
+        .await
+        .unwrap();
+        let t = TableName::new(s, "items");
+        let identity = ValueSource::Identity(pbps_model::Identity {
+            seed: 1,
+            increment: 1,
+            options: Default::default(),
+        });
+        let changes = set(vec![
+            retype(&t, "qty", "integer", "bigint", None),
+            add(&t, "seq", "bigint", identity),
+            add(
+                &t,
+                "seen",
+                "timestamptz",
+                ValueSource::Default("now()".into()),
+            ),
+            check(&t, "ck_identity", "seq < 5"),
+            check(&t, "ck_now", "seen IS NOT NULL"),
+            check(&t, "ck_row", "items IS NOT NULL"),
+            check(&t, "ck_system", "tableoid <> 0"),
+        ]);
+        let report = asking(&mut conn, &changes, &[t.column("id")]).await;
+        for (name, why) in [
+            ("ck_identity", "the plan numbers it"),
+            ("ck_now", "not known to give the same value again"),
+            ("ck_row", "the whole row"),
+            ("ck_system", "the whole row or a system column"),
+        ] {
+            left(&report, name, why);
+        }
+        drop_schema(&mut conn, s).await;
+    }
+}
+
+/// The shape is DDL, and what an event trigger does survives the rollback, so
+/// none is made where one would run (DEC-3442.3).
+#[tokio::test]
+#[ignore = "needs a live PostgreSQL; run scripts/live-tests-pg.sh"]
+async fn an_event_trigger_keeps_the_shape_unmade() {
+    let mut db = TestDb::create("replay3442_trigger").await;
+    let conn = &mut db.conn;
+    conn.execute(
+        "CREATE SEQUENCE public.seen;
+         CREATE TABLE public.items (qty integer);
+         INSERT INTO public.items VALUES (1);
+         CREATE FUNCTION public.counting() RETURNS event_trigger LANGUAGE plpgsql
+           AS $$ BEGIN PERFORM pg_catalog.nextval('public.seen'); END $$;
+         CREATE EVENT TRIGGER counting ON ddl_command_start WHEN TAG IN ('ALTER TABLE')
+           EXECUTE FUNCTION public.counting();",
+    )
+    .await
+    .unwrap();
+    let t = TableName::new("public", "items");
+    let changes = set(vec![
+        retype(&t, "qty", "integer", "bigint", None),
+        check(&t, "ck_qty", "qty > 0"),
+    ]);
+    let report = asking(conn, &changes, &[]).await;
+    left(&report, "ck_qty", "event trigger");
+    assert_eq!(
+        text(conn, "SELECT is_called::text FROM public.seen").await,
+        "false"
+    );
+    db.drop().await;
 }

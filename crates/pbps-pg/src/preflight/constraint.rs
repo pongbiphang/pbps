@@ -8,6 +8,8 @@ pub(super) fn preflight<'v, 'p: 'v>(
     constraint: &ConstraintChange,
     names: &impl Deref<Target = AsStored<'v, 'p>>,
     unchecked: &mut Vec<Unchecked>,
+    replay: replay::Replay<'_, '_>,
+    deferred: &mut Deferred,
 ) -> Result<Vec<Probe>, DialectError> {
     match constraint {
         ConstraintChange::AddCheck {
@@ -23,6 +25,33 @@ pub(super) fn preflight<'v, 'p: 'v>(
                 ));
             };
             let moved = names.moved.get(table);
+            // What the steps before it leave is asked of the engine. Written
+            // rows are not replayed yet and keep the arms below.
+            if moved.is_none() {
+                match replay.facts.reads.get(&replay.step) {
+                    Some(Ok(reads)) => {
+                        return after_steps(
+                            change, table, name, constraint, reads, names, unchecked, replay,
+                            deferred,
+                        );
+                    }
+                    // Without a read set the count below stays wherever the
+                    // plan cannot change its answer (DEC-3442.4).
+                    Some(Err(why)) if replay.stale(names, table) => {
+                        return Ok(skip(change, why, unchecked));
+                    }
+                    None if replay.stale(names, table) => {
+                        deferred
+                            .at_apply
+                            .push(check_count(name, "", &constraint.expression, None).description);
+                        return Ok(Vec::new());
+                    }
+                    Some(Err(_)) | None => {}
+                }
+            }
+            // Without a written or deleted row, what reaches here has no read
+            // set and nothing earlier changes its answer.
+            //
             // A row this plan writes cannot be spelled against an arbitrary
             // predicate: evaluating one needs every column of the row, and the
             // plan carries only the cells it sets. Unlike a foreign key, whose
@@ -91,8 +120,7 @@ pub(super) fn preflight<'v, 'p: 'v>(
             // one. A column reference needs no path and is the common case; an
             // unqualified *function* or table makes the probe unchecked, and
             // the runner says so.
-            Ok(vec![count_probes::check_violations(
-                &COUNTS,
+            Ok(vec![check_count(
                 name,
                 &from,
                 &constraint.expression,
@@ -202,4 +230,55 @@ pub(super) fn preflight<'v, 'p: 'v>(
         | ConstraintChange::DropForeignKey { .. }
         | ConstraintChange::DropCheck { .. } => Ok(Vec::new()),
     }
+}
+
+/// The rows of `from` a new check named `name` would reject.
+fn check_count(
+    name: &pbps_model::ObjectLocalName,
+    from: &str,
+    expression: &str,
+    gone: Option<Gone<'_>>,
+) -> Probe {
+    count_probes::check_violations(&COUNTS, name, from, expression, gone)
+}
+
+/// A check counted over the columns the engine says it reads, as the earlier
+/// steps leave them (ADR-0021).
+#[allow(clippy::too_many_arguments)]
+fn after_steps<'v, 'p: 'v>(
+    change: &Change,
+    table: &TableName,
+    name: &pbps_model::ObjectLocalName,
+    constraint: &pbps_model::CheckConstraint,
+    reads: &pbps_dialect::ReadSet,
+    names: &impl Deref<Target = AsStored<'v, 'p>>,
+    unchecked: &mut Vec<Unchecked>,
+    replay: replay::Replay<'_, '_>,
+    deferred: &mut Deferred,
+) -> Result<Vec<Probe>, DialectError> {
+    let count = |from: &str| check_count(name, from, &constraint.expression, None);
+    Ok(match replay.check(names, table, reads)? {
+        replay::Asked::Stored => {
+            let Some(stored) = names.view().table(table) else {
+                return Ok(skip(
+                    change,
+                    "the table does not exist before apply",
+                    unchecked,
+                ));
+            };
+            vec![count(&qualified(&stored)?)]
+        }
+        replay::Asked::Read(source) => {
+            let probe = count(&source.sql(None)?);
+            // The relations it reads, which row security is asked of.
+            deferred.read = Some(source.tables);
+            vec![probe]
+        }
+        replay::Asked::Copy(shape) => {
+            // The copy under the table's name, which the predicate may spell.
+            let from = format!("{} AS {}", pour::COPY, quote(&table.name)?);
+            vec![replay::copied(*shape, count(&from))?]
+        }
+        replay::Asked::Unknown(why) => skip(change, &why, unchecked),
+    })
 }

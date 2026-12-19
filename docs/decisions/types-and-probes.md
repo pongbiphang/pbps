@@ -6840,11 +6840,10 @@ change can refuse a value.
 
 A pour runs the deployer's casts and a domain's checks, so it runs only once the
 plan is approved, as a recorded conversion's expression does (DEC-2563.2).
-`plan --db` makes no copy. It runs apply's probes only for a rebuild that removes enum
-labels or changes a domain's base (DEC-1635.7), and there it says how many
-conversions apply will ask. An ordinary retype was never probed by the plan, and
-neither is a domain rebuilt over the same base: apply pours either without a
-word from the plan, and `explain` lists each conversion it will ask. In JSON
+`plan --db` makes no copy. It runs apply's probes only for a type rebuild that
+asks something of its rows (DEC-3442.6), and there it says how many questions
+apply will ask. An ordinary retype was never probed by the plan: apply pours it
+without a word from the plan, and `explain` lists each conversion it will ask. In JSON
 that notice, like the probes' other notices, is a finding in the envelope, not a
 line before it. A narrowed domain whose stored rows do not fit is refused by
 apply's pre-flight, before anything runs, instead of by the plan (DEC-1635.9
@@ -6912,3 +6911,52 @@ literal, with its cast, is certain; every other expression is unchecked.
 This holds until PR 3 of #3442 adds the declared-row writes and keys, which
 also certifies default expressions by the mechanism recorded conversions use.
 It widens what is certain without changing what an unchecked question means.
+
+<a id="dec-3442-4"></a>
+
+**DEC-3442.4. What a check reads is asked at apply; without the answer, only a count the plan cannot change is kept (#3442).**
+The columns a check reads are the engine's answer on an empty shape
+(ADR-0021), and making a shape is DDL. So only an approved plan asks, in a
+transaction of its own that is rolled back before any pour. `explain`, and
+`plan --db` where it runs probes (DEC-3442.6), name a check that waits for the
+answer beside the other questions left to apply (`Preflight::at_apply`).
+
+The answer may not come: `plan --db` does not ask, and the ask can fail on an
+event trigger on the shape's DDL (DEC-3442.3), a missing right, or an
+expression that does not bind on the shape. The count over the stored table is
+still right unless the plan retypes a column of the table, hands one of its
+names on, moves a partition of it, or renames a label of an enum. In those
+cases the check waits for apply, or is unchecked with the engine's reason
+where the ask failed; in every other it is counted as written. Giving that
+count up would refuse nothing less and report less.
+
+With the answer, two readings stay unchecked by name. A copy does not hold the
+whole row or a system column as the plan leaves them. And it holds the labels
+an enum has today, so after a step that renames a label a count over it could
+refuse a check the engine takes, and pass one it refuses.
+
+Rows the plan writes are not replayed: a check beside them keeps the answer it
+had before.
+
+<a id="dec-3442-6"></a>
+
+**DEC-3442.6. `plan --db` runs the probes where the dialect says a type rebuild asks something (#3442).**
+It ran apply's probes for a rebuild that removes enum labels or changes a
+domain's base (DEC-1635.7). A domain rebuilt over the same base, for a new
+collation say, also asks its rows about the replacement's check and `NOT
+NULL`, and apply asked them with no word from the plan. The gate is now
+`Preflight::rebuild_asks`: a removed label or a changed base as before, or
+any probe or unchecked question of a rebuild's retype. So what is poured stays
+one rule, in the dialect.
+
+Such a plan now runs all of apply's probes at `plan --db`, so stored data or a
+recorded conversion that apply would refuse before its first statement is
+refused there, with no plan written. A retype that rebuilds nothing, and a
+rebuild that asks nothing, are planned as before.
+
+Pinned by `a_same_base_domain_rebuild_with_a_check_or_not_null_asks_something`,
+`a_rebuild_that_changes_labels_or_the_base_asks_as_before`,
+`what_a_rebuild_asks_does_not_depend_on_what_only_apply_knows` (`pbps-pg`),
+`postgres_probes_only_where_the_dialect_says_a_rebuild_asks` (`pbps-cli`) and
+`plan_against_the_database_counts_the_stored_data_beside_a_same_base_domain_rebuild`
+(`flow_pg`).

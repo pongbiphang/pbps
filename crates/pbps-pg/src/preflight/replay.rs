@@ -1,18 +1,25 @@
 //! What the steps before a data question did to what it reads (ADR-0021).
 //!
-//! A `NOT NULL` or a conversion asked after such a step reads what that step
-//! will leave, not what the database holds now. Where only names or the set of
+//! A `NOT NULL`, a conversion or a `CHECK` asked after such a step reads what
+//! that step will leave, not what the database holds now. Where only names or the set of
 //! relations move, the stored values are read under the names the question
 //! uses, and nothing is copied. Where values change, they are poured into a
 //! copy and counted there, so no SQL here predicts what a conversion makes of
 //! a value.
 //!
+//! Which columns a `CHECK` or a generated column reads is the engine's to say,
+//! so apply asks it first ([`ask_reads`]).
+//!
 //! Rows written by `data:` are not replayed yet: a question after them keeps
 //! the answer it had, and nothing here is asked for it.
 
 use super::*;
+use pbps_db::{Conn, DbError, Param};
+use pbps_dialect::{ApplyFacts, ReadSet};
 use pbps_model::plan_names::At;
-use pbps_model::{Column, ColumnType, ManagedType, PlannedChange, ValueChange};
+use pbps_model::{
+    Column, ColumnType, ManagedType, PlannedChange, TypeChange, TypeRef, ValueChange,
+};
 
 /// How an earlier step changes the values of one column.
 #[derive(Clone, Copy)]
@@ -24,11 +31,13 @@ enum Fate<'p> {
         using: Option<&'p str>,
         certain: bool,
     },
+    /// `step` adds it, where what a generated column reads is asked.
     Added {
+        step: usize,
         column: &'p Column,
     },
     Rebuilt {
-        schema: &'p str,
+        name: &'p TypeRef,
         definition: &'p ManagedType,
         array: bool,
         values: &'p ValueChange,
@@ -61,7 +70,7 @@ fn effect<'p>(
                 name,
                 column,
                 ..
-            } => Effect::Values(table, name, Fate::Added { column }),
+            } => Effect::Values(table, name, Fate::Added { step, column }),
             ColumnChange::AlterColumnType {
                 column, to, using, ..
             } => Effect::Values(
@@ -130,7 +139,7 @@ fn effect<'p>(
                         Fate::Unknown("its rebuild converts it by a recorded expression")
                     }
                     (Some(definition), values) => Fate::Rebuilt {
-                        schema: name.schema(),
+                        name,
                         definition,
                         array: *array,
                         values,
@@ -140,8 +149,8 @@ fn effect<'p>(
             }
             // The replacement is made where a column moves onto it, and a
             // domain altered in place keeps every stored value. A copy holds
-            // an enum's old labels after a rename; one that fails on them is
-            // unchecked, never a refusal.
+            // an enum's old labels after a rename, which a check is told by
+            // [`Replay::relabelled`].
             TypeValueChange::RenameEnumValue { .. }
             | TypeValueChange::EnumRebuild { .. }
             | TypeValueChange::AddEnumValue { .. }
@@ -263,11 +272,62 @@ pub(super) enum NotNull {
 
 /// `count`, asked of a copy of `shape`. A state the pour stops on is an
 /// earlier step's to refuse, by its own question, so none refuses here.
-fn copied(shape: pour::Shape, count: Probe) -> Result<Probe, DialectError> {
+pub(super) fn copied(shape: pour::Shape, count: Probe) -> Result<Probe, DialectError> {
     Ok(Probe::poured(
         count.description.clone(),
         pour::pour(shape, vec![count], &[])?,
     ))
+}
+
+/// The types one copy or shape gives the columns earlier steps change, and
+/// what makes the rebuilt ones first.
+#[derive(Default)]
+struct Types<'p> {
+    made: Vec<(&'p TypeRef, String)>,
+    setup: Vec<String>,
+    tags: Vec<&'static str>,
+}
+
+impl<'p> Types<'p> {
+    /// The type `fate` leaves `column` with, or `None` where the stored one
+    /// stands. One replacement serves every column of its type, so that an
+    /// expression comparing two of them still binds.
+    fn of(&mut self, column: &ColumnName, fate: Fate<'p>) -> Result<Option<String>, DialectError> {
+        Ok(Some(match fate {
+            Fate::Retyped { to, .. } => crate::emit::sql_type(to)?,
+            Fate::Added { column, .. } => crate::emit::sql_type(&column.ty)?,
+            Fate::Rebuilt {
+                name,
+                definition,
+                array,
+                ..
+            } => {
+                let made = match self.made.iter().find(|(of, _)| *of == name) {
+                    Some((_, made)) => made.clone(),
+                    None => {
+                        let replacement = pour::replacement(
+                            definition,
+                            name.schema(),
+                            self.made.len(),
+                        )
+                        .ok_or_else(|| DialectError::Invalid {
+                            dialect: "postgres",
+                            message: format!(
+                                "column `{}`: its rebuilt type cannot be made beside a copy",
+                                column.shown()
+                            ),
+                        })?;
+                        self.setup.extend(replacement.setup);
+                        self.tags.push(replacement.tag);
+                        self.made.push((name, replacement.name.clone()));
+                        replacement.name
+                    }
+                };
+                format!("{made}{}", if array { "[]" } else { "" })
+            }
+            Fate::Unknown(_) => return Ok(None),
+        }))
+    }
 }
 
 /// What reads the rows, which decides whether unchanged ones need a relation.
@@ -278,6 +338,8 @@ enum Question {
     /// A conversion's own stored values; `using` when it is a recorded
     /// expression.
     Conversion { using: bool },
+    /// The stored values a check reads.
+    Check,
 }
 
 /// The plan around one question.
@@ -287,8 +349,8 @@ pub(super) struct Replay<'a, 'p> {
     pub(super) step: usize,
     /// The pre-flight's one projection, where it was given a snapshot.
     pub(super) physical: Option<&'a membership::Physical<'a, 'p>>,
-    /// The columns whose recorded conversion was certified `IMMUTABLE`.
-    pub(super) immutable: &'a BTreeSet<ColumnRef>,
+    /// What apply has read from the engine.
+    pub(super) facts: &'a ApplyFacts,
 }
 
 impl<'a, 'p> Replay<'a, 'p> {
@@ -300,6 +362,150 @@ impl<'a, 'p> Replay<'a, 'p> {
     /// partitions of its tree before it.
     fn members(&self, table: &TableName) -> Option<Result<Vec<TableName>, DialectError>> {
         membership::members(self.physical?, self.step, table)
+    }
+
+    fn moves(&self, table: &TableName) -> bool {
+        self.physical
+            .is_some_and(|physical| physical.moves(self.step, table))
+    }
+
+    fn touched(&self, names: &AsStored<'_, '_>, table: &TableName) -> Touched<'a> {
+        touched(
+            self.earlier(),
+            &names.partitions,
+            table,
+            &self.facts.immutable,
+        )
+    }
+
+    /// The enums an earlier step renames labels of, under the names the plan
+    /// gives them and, where it renames the type too, the ones the catalog
+    /// still holds.
+    fn relabelled(&self) -> BTreeSet<(&'a str, &'a str)> {
+        let mut renamed: BTreeSet<&'a TypeRef> = self
+            .earlier()
+            .iter()
+            .filter_map(|p| {
+                if let Change::TypeValue(TypeValueChange::RenameEnumValue { name, .. }) = &p.change
+                {
+                    Some(name)
+                } else {
+                    None
+                }
+            })
+            .collect();
+        for p in self.plan.changes() {
+            if let Change::Type(TypeChange::RenameType { from, to, .. }) = &p.change
+                && renamed.contains(to)
+            {
+                renamed.insert(from);
+            }
+        }
+        renamed
+            .into_iter()
+            .map(|name| (name.schema(), name.name()))
+            .collect()
+    }
+
+    /// Whether any earlier step could change how a question about `table` is
+    /// answered. Where none does, what it reads is not asked.
+    fn reached(&self, names: &AsStored<'_, '_>, table: &TableName) -> bool {
+        self.moves(table)
+            || !self.relabelled().is_empty()
+            || (0..self.step).any(|step| {
+                match effect(step, self.earlier(), &self.facts.immutable) {
+                    Effect::Values(of, ..)
+                    | Effect::Renamed(of, ..)
+                    | Effect::Dropped(of, _)
+                    | Effect::Table(of, _) => reaches(&names.partitions, of, table),
+                    Effect::Nothing => false,
+                }
+            })
+    }
+
+    /// Whether a count of `table`'s stored rows under the plan's own text could
+    /// answer a check wrongly, so that without a read set it is not asked
+    /// (DEC-3442.4).
+    pub(super) fn stale(&self, names: &AsStored<'_, '_>, table: &TableName) -> bool {
+        names.retypes_in(table)
+            || names.passes_a_name(table)
+            || self.moves(table)
+            || !self.relabelled().is_empty()
+    }
+
+    /// Each column `table` has at this step: the plan's name for it, and the
+    /// stored one (`None` for a column the plan adds). A partition holds its
+    /// root's columns.
+    fn held(
+        &self,
+        names: &AsStored<'_, '_>,
+        table: &TableName,
+    ) -> Vec<(ColumnName, Option<ColumnName>)> {
+        let at = At::Before(self.step);
+        let of = |owner: &TableName| -> Vec<(ColumnName, Option<ColumnName>)> {
+            self.plan
+                .columns_at(at)
+                .filter(|(_, c)| c.table == *owner)
+                .map(|(_, c)| {
+                    let stored = self
+                        .plan
+                        .stored_column(&c, at)
+                        .and_then(|_| names.column(&table.column(&c.name)))
+                        .map(|c| c.name);
+                    (c.name, stored)
+                })
+                .collect()
+        };
+        let mut owner = table;
+        loop {
+            let held = of(owner);
+            match names.partitions.parent(owner) {
+                Some(parent) if held.is_empty() => owner = parent,
+                _ => return held,
+            }
+        }
+    }
+
+    /// Whether `column` of `table` names the same stored column at `step` as
+    /// at this one.
+    fn same_column(&self, table: &TableName, column: &ColumnName, step: usize) -> bool {
+        let address = table.column(column);
+        let then = self.plan.stored_column(&address, At::Before(step));
+        then.is_some() && then == self.plan.stored_column(&address, At::Before(self.step))
+    }
+
+    /// How the rows of `table` are read for a new check reading `reads`.
+    pub(super) fn check(
+        &self,
+        names: &AsStored<'_, '_>,
+        table: &TableName,
+        reads: &ReadSet,
+    ) -> Result<Asked, DialectError> {
+        if reads.beyond && self.reached(names, table) {
+            return Ok(Asked::Unknown(
+                "it reads the whole row or a system column, which no copy holds".to_owned(),
+            ));
+        }
+        // A copy, like the stored table, holds the labels as they are today.
+        let relabelled = self.relabelled();
+        let touched = self.touched(names, table);
+        let old_labels = reads
+            .enums
+            .iter()
+            .any(|(schema, name)| relabelled.contains(&(schema.as_str(), name.as_str())))
+            || reads.columns.iter().any(|c| {
+                matches!(
+                    touched.columns.get(c),
+                    Some(Fate::Rebuilt { name, .. })
+                        if relabelled.contains(&(name.schema(), name.name()))
+                )
+            });
+        if old_labels {
+            return Ok(Asked::Unknown(
+                "an earlier step renames labels of an enum it reads".to_owned(),
+            ));
+        }
+        self.asked(names, table, &reads.columns, Question::Check)
     }
 
     /// A `NOT NULL` asked of `column` after the steps before it.
@@ -360,7 +566,7 @@ impl<'a, 'p> Replay<'a, 'p> {
         reads: &BTreeSet<ColumnName>,
         question: Question,
     ) -> Result<Asked, DialectError> {
-        let touched = touched(self.earlier(), &names.partitions, table, self.immutable);
+        let touched = self.touched(names, table);
         if let Some(why) = touched.unknown {
             return Ok(Asked::Unknown(why.to_owned()));
         }
@@ -371,7 +577,7 @@ impl<'a, 'p> Replay<'a, 'p> {
         };
         if let Some(members) = &members {
             let other = members.iter().any(|member| {
-                let own = self::touched(self.earlier(), &names.partitions, member, self.immutable);
+                let own = self.touched(names, member);
                 own.unknown.is_some()
                     || reads.iter().any(|c| own.columns.contains_key(c))
                     || (member != table && names.moved.contains_key(member))
@@ -407,8 +613,7 @@ impl<'a, 'p> Replay<'a, 'p> {
         // What the question and the copy read from the stored relations.
         let mut stored_columns: BTreeSet<ColumnName> = BTreeSet::new();
         let mut columns = Vec::new();
-        let mut setup = Vec::new();
-        let mut tags = Vec::new();
+        let mut types = Types::default();
         for name in reads {
             let quoted = quote(name.raw())?;
             let copied = match touched.columns.get(name) {
@@ -428,49 +633,38 @@ impl<'a, 'p> Replay<'a, 'p> {
                         "its recorded conversion may give another value when the plan runs",
                     ));
                 }
-                Some(Fate::Retyped { to, using, .. }) => {
+                Some(fate @ Fate::Retyped { using, .. }) => {
                     stored_columns.insert(name.clone());
                     pour::CopyColumn {
                         name: quoted.clone(),
-                        shape: pour::empty(&crate::emit::sql_type(to)?),
+                        shape: shaped(&mut types, name, *fate, &quoted)?,
                         value: Some(using.map_or(quoted, |using| format!("({using}\n)"))),
                         default: None,
                     }
                 }
-                Some(Fate::Rebuilt {
-                    schema,
-                    definition,
-                    array,
-                    values,
-                }) => {
+                Some(fate @ Fate::Rebuilt { array, values, .. }) => {
                     stored_columns.insert(name.clone());
-                    let index = columns.len();
-                    let Some(replacement) = pour::replacement(definition, schema, index) else {
-                        return Ok(unknown(
-                            name,
-                            "its rebuilt type cannot be made beside a copy",
-                        ));
-                    };
-                    setup.extend(replacement.setup);
-                    tags.push(replacement.tag);
-                    let levels = if *array { "[]" } else { "" };
-                    let target = format!("{}{levels}", replacement.name);
+                    let shape = shaped(&mut types, name, *fate, &quoted)?;
                     // As the emitted retype converts it: a relabel goes
                     // through the label's text, a new base by assignment.
                     let value = match values {
                         ValueChange::Relabel { .. } => {
+                            let levels = if *array { "[]" } else { "" };
+                            // The type made for the shape above, levels and
+                            // all.
+                            let target = types.of(name, *fate)?.unwrap_or_default();
                             format!("{quoted}::pg_catalog.text{levels}::{target}")
                         }
                         ValueChange::Cast { .. } => quoted.clone(),
                     };
                     pour::CopyColumn {
                         name: quoted,
-                        shape: pour::empty(&target),
+                        shape,
                         value: Some(value),
                         default: None,
                     }
                 }
-                Some(Fate::Added { column }) => {
+                Some(fate @ Fate::Added { step, column }) => {
                     let (value, default) = match &column.value_source {
                         ValueSource::Identity(_) | ValueSource::Sequence(_) => {
                             return Ok(unknown(name, "the plan numbers it"));
@@ -485,9 +679,32 @@ impl<'a, 'p> Replay<'a, 'p> {
                                 ));
                             }
                         },
-                        // What it is computed from is not known here.
-                        ValueSource::Generated(_) => {
-                            return Ok(unknown(name, "the plan computes it"));
+                        // The engine computes it in the pour, over the stored
+                        // values where no step changes what it reads.
+                        ValueSource::Generated(generated) => {
+                            let inputs = match self.facts.reads.get(step) {
+                                None => {
+                                    return Ok(unknown(
+                                        name,
+                                        "what it is computed from can be asked only at apply",
+                                    ));
+                                }
+                                Some(Err(why)) => return Ok(unknown(name, why)),
+                                Some(Ok(inputs)) => inputs,
+                            };
+                            if inputs.beyond
+                                || inputs.columns.iter().any(|c| {
+                                    touched.columns.contains_key(c)
+                                        || !self.same_column(table, c, *step)
+                                })
+                            {
+                                return Ok(unknown(
+                                    name,
+                                    "it is computed from values an earlier step changes",
+                                ));
+                            }
+                            stored_columns.extend(inputs.columns.iter().cloned());
+                            (Some(format!("({}\n)", generated.expression)), None)
                         }
                         // A scalar domain's own default fills the rows, and
                         // nothing says it gives the same value again.
@@ -499,8 +716,8 @@ impl<'a, 'p> Replay<'a, 'p> {
                         ValueSource::None => (None, None),
                     };
                     pour::CopyColumn {
+                        shape: shaped(&mut types, name, *fate, &quoted)?,
                         name: quoted,
-                        shape: pour::empty(&crate::emit::sql_type(&column.ty)?),
                         value,
                         default,
                     }
@@ -513,13 +730,10 @@ impl<'a, 'p> Replay<'a, 'p> {
         // by. With a partition moving only `reads` are, and an expression
         // naming another column fails instead of reading it.
         if every && members.is_none() {
-            let at = At::Before(self.step);
-            let owner = names.partitions.parent(table).unwrap_or(table);
             stored_columns.extend(
-                self.plan
-                    .columns_at(at)
-                    .filter(|(_, c)| c.table == *owner && self.plan.stored_column(c, at).is_some())
-                    .map(|(_, c)| c.name),
+                self.held(names, table)
+                    .into_iter()
+                    .filter_map(|(name, stored)| stored.map(|_| name)),
             );
         }
 
@@ -563,8 +777,8 @@ impl<'a, 'p> Replay<'a, 'p> {
             Asked::Copy(Box::new(pour::Shape {
                 source,
                 columns,
-                setup,
-                tags,
+                setup: types.setup,
+                tags: types.tags,
             }))
         } else {
             Asked::Read(source)
@@ -574,6 +788,18 @@ impl<'a, 'p> Replay<'a, 'p> {
 
 fn unknown(column: &ColumnName, why: &str) -> Asked {
     Asked::Unknown(format!("column `{}`: {why}", column.shown()))
+}
+
+/// A copy's column of the type `fate` leaves, or of the stored one.
+fn shaped<'p>(
+    types: &mut Types<'p>,
+    column: &ColumnName,
+    fate: Fate<'p>,
+    stored: &str,
+) -> Result<String, DialectError> {
+    Ok(types
+        .of(column, fate)?
+        .map_or_else(|| stored.to_owned(), |ty| pour::empty(&ty)))
 }
 
 /// The stored relations a question or a copy reads.
@@ -624,6 +850,255 @@ impl Relation {
             self.alias
         ))
     }
+}
+
+/// The constraint put on a shape to ask what an expression reads.
+const READS: &str = "pbps_reads";
+
+/// Asks the engine what each expression a later question replays reads: every
+/// check the pre-flight counts after an earlier step reaches its table, and
+/// every generated column such a question may read. Each is bound `NOT VALID`
+/// on an empty shape of the table at that step, which evaluates nothing, and
+/// `conkey` is read back; the transaction is rolled back (ADR-0021).
+///
+/// The shape is DDL, so only an approved plan asks, after its expressions were
+/// judged (DEC-2563.2). `Err` is a transaction that would not open or close.
+pub async fn ask_reads(
+    conn: &mut Conn,
+    plan: &PlanNames<'_>,
+    partitions: &pbps_model::Partitions,
+    before: Option<pbps_model::operation::Snapshot<'_>>,
+) -> Result<BTreeMap<usize, Result<ReadSet, String>>, DbError> {
+    let framing = pbps_dialect::TransactionFraming {
+        begin: "BEGIN ISOLATION LEVEL REPEATABLE READ;".into(),
+        commit: "COMMIT;".into(),
+        rollback: "ROLLBACK;".into(),
+    };
+    let mut out = BTreeMap::new();
+    for (step, ask) in asks(plan, partitions, before) {
+        let answer = match ask {
+            Ok(ask) => {
+                conn.begin(&framing).await?;
+                let answer = ask_one(conn, &ask).await;
+                conn.rollback(&framing).await?;
+                answer
+            }
+            Err(why) => Err(why),
+        };
+        out.insert(step, answer);
+    }
+    Ok(out)
+}
+
+/// One expression to bind, over the shape of its table at its step.
+pub(super) struct Ask {
+    /// Makes the shape and binds the expression on it.
+    statements: Vec<String>,
+    /// The commands among them, as an event trigger sees them.
+    tags: Vec<&'static str>,
+    /// The shape.
+    shape: String,
+}
+
+/// The steps whose expression has to be asked about. `Err` is why one's shape
+/// cannot be made.
+pub(super) fn asks(
+    plan: &PlanNames<'_>,
+    partitions: &pbps_model::Partitions,
+    before: Option<pbps_model::operation::Snapshot<'_>>,
+) -> Vec<(usize, Result<Ask, String>)> {
+    // A shape takes a conversion's type and never its values, so which
+    // conversions repeat does not matter here.
+    let facts = ApplyFacts::default();
+    let prefix = PlanFacts::of(plan);
+    let physical = before.map(|before| membership::Physical::of(plan, before));
+    let changes = plan.changes();
+    let mut out = Vec::new();
+    for (step, planned) in changes.iter().enumerate() {
+        let added = matches!(
+            planned.change,
+            Change::Column(ColumnChange::AddColumn { .. })
+        );
+        let (table, check) =
+            if let Change::Constraint(ConstraintChange::AddCheck {
+                table, constraint, ..
+            }) = &planned.change
+                && !adds_check_unvalidated(planned)
+                && !planned.judged_by_rebuilt_routines()
+            {
+                (table, format!("{}\n", constraint.expression))
+            } else if let Change::Column(ColumnChange::AddColumn { table, column, .. }) =
+                &planned.change
+                && let ValueSource::Generated(generated) = &column.value_source
+                && changes[step + 1..].iter().any(|later| {
+                    matches!(
+                        later.change,
+                        Change::Constraint(ConstraintChange::AddCheck { .. })
+                            | Change::Column(ColumnChange::AlterColumnNullability { .. })
+                    ) && later
+                        .change
+                        .table()
+                        .is_some_and(|t| reaches(partitions, table, t))
+                })
+            {
+                // Wrapped so that what it computes need not be a boolean.
+                (
+                    table,
+                    format!("(({}\n) IS NULL) OR true", generated.expression),
+                )
+            } else {
+                continue;
+            };
+        let mut names = AsStored::of(prefix.before(step), partitions, &facts.immutable);
+        names.reach_partitions(partitions);
+        let replay = Replay {
+            plan,
+            step,
+            physical: physical.as_ref(),
+            facts: &facts,
+        };
+        // Written rows are not replayed. A generated column is asked about at
+        // the step that adds it, which nothing need have reached.
+        if names.moved.contains_key(table) || !(added || replay.reached(&names, table)) {
+            continue;
+        }
+        if let Some(stored) = names.view().table(table) {
+            out.push((step, replay.ask(&names, table, &stored, &check)));
+        }
+    }
+    out
+}
+
+impl Replay<'_, '_> {
+    /// The shape of `table` at this step, every column under the plan's name
+    /// for it, and `check` bound on it.
+    fn ask(
+        &self,
+        names: &AsStored<'_, '_>,
+        table: &TableName,
+        stored: &TableName,
+        check: &str,
+    ) -> Result<Ask, String> {
+        let failed = |e: DialectError| e.to_string();
+        let touched = self.touched(names, table);
+        let mut types = Types::default();
+        let mut items = Vec::new();
+        for (name, was) in self.held(names, table) {
+            let quoted = quote(name.raw()).map_err(failed)?;
+            let ty = match touched.columns.get(&name) {
+                Some(fate) => types.of(&name, *fate).map_err(failed)?,
+                None => None,
+            };
+            items.push(match (ty, was) {
+                (Some(ty), _) => format!("{} AS {quoted}", pour::empty(&ty)),
+                (None, Some(was)) => {
+                    format!("{} AS {quoted}", quote(was.raw()).map_err(failed)?)
+                }
+                (None, None) => {
+                    return Err(format!(
+                        "column `{}` has no type before apply",
+                        name.shown()
+                    ));
+                }
+            });
+        }
+        // Named as the table is, which the expression may spell.
+        let name = quote(&table.name).map_err(failed)?;
+        let shape = format!("pg_temp.{name}");
+        let path =
+            crate::emit::write_path(&crate::Postgres::new(), &table.schema).map_err(failed)?;
+        let mut statements = types.setup;
+        statements.push(format!(
+            "CREATE TEMP TABLE {name} AS SELECT {} FROM {} WITH NO DATA;",
+            items.join(", "),
+            qualified(stored).map_err(failed)?
+        ));
+        // Bound on the path the plan's own statement is bound on (DECISIONS
+        // 259), and read back on the empty one (DEC-1564.1).
+        statements.push(format!("SET LOCAL search_path = {path};"));
+        statements.push(format!(
+            "ALTER TABLE {shape} ADD CONSTRAINT {READS} CHECK ({check}) NOT VALID;"
+        ));
+        statements.push("SET LOCAL search_path = '';".to_owned());
+        Ok(Ask {
+            statements,
+            tags: ["CREATE TABLE AS", "ALTER TABLE"]
+                .into_iter()
+                .chain(types.tags)
+                .collect(),
+            shape,
+        })
+    }
+}
+
+async fn ask_one(conn: &mut Conn, ask: &Ask) -> Result<ReadSet, String> {
+    // The server's text may quote a value (DECISIONS 455).
+    let failed = |e: DbError| match e.server_error_code() {
+        Some(code) => format!("its read set could not be asked: SQLSTATE {code}"),
+        None => format!("its read set could not be asked: {e}"),
+    };
+    let triggered = conn
+        .query(&format!(
+            "SELECT {} AS triggered;",
+            pour::triggered(&ask.tags)
+        ))
+        .await
+        .map_err(failed)?
+        .first()
+        .and_then(|r| r.try_get::<bool>("triggered").ok().flatten())
+        .ok_or("its read set could not be asked: the event triggers are unreadable")?;
+    if triggered {
+        return Err("an event trigger would run as the shape is made".to_owned());
+    }
+    for statement in &ask.statements {
+        conn.execute(statement).await.map_err(failed)?;
+    }
+    // Each column of `conkey`, followed through arrays and domains to the
+    // enum it may hold.
+    let rows = conn
+        .query_with(
+            &format!(
+                "WITH RECURSIVE held(attnum, name, type) AS (\n\
+                 \x20   SELECT k.n, a.attname, a.atttypid FROM pg_catalog.pg_constraint AS c\n\
+                 \x20     CROSS JOIN LATERAL pg_catalog.unnest(c.conkey) AS k(n)\n\
+                 \x20     LEFT JOIN pg_catalog.pg_attribute AS a\n\
+                 \x20       ON a.attrelid = c.conrelid AND a.attnum = k.n\n\
+                 \x20    WHERE c.conrelid = $1::pg_catalog.text::pg_catalog.regclass\n\
+                 \x20      AND c.conname = '{READS}'\n\
+                 \x20   UNION ALL\n\
+                 \x20   SELECT h.attnum, h.name,\n\
+                 \x20          CASE WHEN t.typtype = 'd' THEN t.typbasetype ELSE t.typelem END\n\
+                 \x20     FROM held AS h JOIN pg_catalog.pg_type AS t ON t.oid = h.type\n\
+                 \x20    WHERE t.typtype = 'd' OR t.typcategory = 'A'\n\
+                 )\n\
+                 SELECT h.attnum::pg_catalog.int4 AS attnum, h.name::pg_catalog.text AS name,\n\
+                 \x20      n.nspname::pg_catalog.text AS enum_schema,\n\
+                 \x20      e.typname::pg_catalog.text AS enum_name\n\
+                 \x20 FROM held AS h\n\
+                 \x20 LEFT JOIN pg_catalog.pg_type AS e ON e.oid = h.type AND e.typtype = 'e'\n\
+                 \x20 LEFT JOIN pg_catalog.pg_namespace AS n ON n.oid = e.typnamespace;"
+            ),
+            &[Param::Str(&ask.shape)],
+        )
+        .await
+        .map_err(failed)?;
+    let unreadable = "its read set could not be asked: a column it reads is unreadable";
+    let mut reads = ReadSet::default();
+    for row in &rows {
+        let attnum: i32 = row.try_get("attnum").ok().flatten().ok_or(unreadable)?;
+        // 0 is the whole row, and a negative number a system column.
+        if attnum <= 0 {
+            reads.beyond = true;
+            continue;
+        }
+        let name: &str = row.try_get("name").ok().flatten().ok_or(unreadable)?;
+        reads.columns.insert(name.into());
+        let text = |column: &str| row.try_get::<&str>(column).map_err(|_| unreadable);
+        if let (Some(schema), Some(of)) = (text("enum_schema")?, text("enum_name")?) {
+            reads.enums.insert((schema.to_owned(), of.to_owned()));
+        }
+    }
+    Ok(reads)
 }
 
 #[cfg(test)]

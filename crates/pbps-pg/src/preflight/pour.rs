@@ -99,7 +99,7 @@ fn batches(tables: &[String], tags: &[&str]) -> String {
 }
 
 /// Whether an event trigger would run for any of these commands.
-fn triggered(tags: &[&str]) -> String {
+pub(super) fn triggered(tags: &[&str]) -> String {
     let tags = tags
         .iter()
         .map(|tag| value_literal(tag))

@@ -41,6 +41,39 @@ impl<'a, 'p> Physical<'a, 'p> {
         }
     }
 
+    /// Whether the plan attaches, detaches or drops a partition of `table`,
+    /// as `step` names it. It reads the plan and the snapshot alone, so
+    /// asking builds no projection.
+    #[allow(clippy::wildcard_enum_match_arm)]
+    pub(super) fn moves(&self, step: usize, table: &TableName) -> bool {
+        let (names, before) = (self.names, self.before);
+        let Some(parent) = owner(names, table, At::Before(step)) else {
+            return false;
+        };
+        names.changes().iter().enumerate().any(|(at, p)| {
+            let found = match &p.change {
+                Change::Partition(PartitionChange::AttachPartition { parent, .. }) => {
+                    owner(names, parent, At::Before(at))
+                }
+                Change::Partition(PartitionChange::DetachPartition { uid, .. })
+                | Change::Table(TableChange::DropTable {
+                    uid,
+                    detach_from: Some(_),
+                    ..
+                }) => before
+                    .ids
+                    .tables
+                    .get(uid)
+                    .and_then(|n| before.schema.tables.get(n))
+                    .and_then(|t| t.partition_of.as_ref())
+                    .and_then(|p| before.ids.table_uid(&p.parent))
+                    .cloned(),
+                _ => None,
+            };
+            found.as_ref() == Some(&parent)
+        })
+    }
+
     fn projection(&self) -> Result<&PhysicalSources<'p>, DialectError> {
         self.built
             .get_or_init(|| {
@@ -101,32 +134,7 @@ pub(super) fn members(
     step: usize,
     table: &TableName,
 ) -> Option<Result<Vec<TableName>, DialectError>> {
-    let (names, before) = (physical.names, physical.before);
-    let parent = owner(names, table, At::Before(step))?;
-    let mut moving = false;
-    for (at, p) in names.changes().iter().enumerate() {
-        let found = match &p.change {
-            Change::Partition(PartitionChange::AttachPartition { parent, .. }) => {
-                owner(names, parent, At::Before(at))
-            }
-            Change::Partition(PartitionChange::DetachPartition { uid, .. })
-            | Change::Table(TableChange::DropTable {
-                uid,
-                detach_from: Some(_),
-                ..
-            }) => before
-                .ids
-                .tables
-                .get(uid)
-                .and_then(|n| before.schema.tables.get(n))
-                .and_then(|t| t.partition_of.as_ref())
-                .and_then(|p| before.ids.table_uid(&p.parent))
-                .cloned(),
-            _ => None,
-        };
-        moving |= found.as_ref() == Some(&parent);
-    }
-    if !moving {
+    if !physical.moves(step, table) {
         return None;
     }
     Some((|| {
@@ -254,6 +262,7 @@ pub(super) fn unchanged(
 mod tests {
     use super::*;
     use pbps_model::ColumnChange;
+    use pbps_model::ConstraintChange;
     use pbps_model::PartitionChange;
     use pbps_model::RowChange;
     fn fixture(
@@ -534,6 +543,64 @@ mod tests {
             );
         }
     }
+    /// `steps` with a check on the parent reading `k`, which no step changes.
+    fn checking(
+        mut steps: Vec<pbps_model::PlannedChange>,
+    ) -> (Vec<pbps_model::PlannedChange>, pbps_dialect::ApplyFacts) {
+        let at = steps.len();
+        steps.push(pbps_model::PlannedChange::new(Change::Constraint(
+            ConstraintChange::AddCheck {
+                table: "app.p".parse().unwrap(),
+                name: "p_check".into(),
+                constraint: pbps_model::CheckConstraint {
+                    expression: "k > 0".into(),
+                },
+            },
+        )));
+        let reads = pbps_dialect::ReadSet {
+            columns: ["k".into()].into(),
+            ..Default::default()
+        };
+        let facts = pbps_dialect::ApplyFacts {
+            reads: [(at, Ok(reads))].into(),
+            ..Default::default()
+        };
+        (steps, facts)
+    }
+
+    #[test]
+    fn a_replayed_check_asks_row_security_of_the_relations_it_reads() {
+        for moving in [true, false] {
+            let (schema, ids, after, mut steps) = fixture(true, true);
+            // The attach alone, or nothing at all, before the check.
+            steps.truncate(usize::from(moving));
+            let (steps, facts) = checking(steps);
+            let names = PlanNames::of(&steps, &after).unwrap();
+            let report = crate::Postgres::new().preflight_with_facts(
+                &names,
+                &pbps_model::Partitions::of(&schema).renamed(&names),
+                Some(Snapshot {
+                    schema: &schema,
+                    ids: &ids,
+                }),
+                &facts,
+            );
+            let sql = &report
+                .probes
+                .iter()
+                .find(|p| p.description.contains("p_check"))
+                .unwrap_or_else(|| panic!("{report:#?}"))
+                .sql;
+            // The parent, its partition and the table the plan attaches.
+            let relations = if moving { 3 } else { 1 };
+            assert_eq!(
+                sql.matches("row_security_active(").count(),
+                relations,
+                "{sql}"
+            );
+        }
+    }
+
     #[test]
     fn a_preflight_builds_the_physical_projection_once() {
         let (mut schema, mut ids, mut after, mut steps) = fixture(true, true);
@@ -556,16 +623,22 @@ mod tests {
                 to: "2".into(),
             })),
         );
+        let (steps, facts) = checking(steps);
         let names = PlanNames::of(&steps, &after).unwrap();
+        let partitions = pbps_model::Partitions::of(&schema).renamed(&names);
+        let before = Snapshot {
+            schema: &schema,
+            ids: &ids,
+        };
+        // Choosing what to ask the engine about reads the plan alone.
         BUILDS.with(|builds| builds.set(0));
-        let report = crate::Postgres::new().preflight_with_sources(
-            &names,
-            &pbps_model::Partitions::of(&schema).renamed(&names),
-            Snapshot {
-                schema: &schema,
-                ids: &ids,
-            },
+        assert_eq!(
+            super::super::replay::asks(&names, &partitions, Some(before)).len(),
+            1
         );
+        assert_eq!(BUILDS.with(std::cell::Cell::get), 0);
+        let report =
+            crate::Postgres::new().preflight_with_facts(&names, &partitions, Some(before), &facts);
         // The pour over several relations: the members, their stored columns,
         // the earlier change and the copy's own read all asked.
         assert!(

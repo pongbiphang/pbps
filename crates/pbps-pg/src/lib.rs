@@ -92,6 +92,7 @@ pub mod partitioned_exclusion;
 pub mod partman;
 pub mod pins;
 mod preflight;
+pub use preflight::ask_reads;
 pub mod provider;
 pub mod pull_coverage;
 pub mod rebuild;
@@ -3125,7 +3126,7 @@ impl Dialect for Postgres {
             names,
             &pbps_model::Partitions::default(),
             None,
-            &BTreeSet::new(),
+            &Default::default(),
         )
     }
 
@@ -3151,7 +3152,7 @@ impl Dialect for Postgres {
         names: &pbps_model::plan_names::PlanNames<'_>,
         partitions: &pbps_model::Partitions,
     ) -> pbps_dialect::Preflight {
-        preflight::probes(names, partitions, None, &BTreeSet::new())
+        preflight::probes(names, partitions, None, &Default::default())
     }
 
     fn preflight_with_sources(
@@ -3160,17 +3161,17 @@ impl Dialect for Postgres {
         partitions: &pbps_model::Partitions,
         before: pbps_model::operation::Snapshot<'_>,
     ) -> pbps_dialect::Preflight {
-        preflight::probes(names, partitions, Some(before), &BTreeSet::new())
+        preflight::probes(names, partitions, Some(before), &Default::default())
     }
 
-    fn preflight_with_conversions(
+    fn preflight_with_facts(
         &self,
         names: &pbps_model::plan_names::PlanNames<'_>,
         partitions: &pbps_model::Partitions,
         before: Option<pbps_model::operation::Snapshot<'_>>,
-        immutable: &BTreeSet<pbps_model::ColumnRef>,
+        facts: &pbps_dialect::ApplyFacts,
     ) -> pbps_dialect::Preflight {
-        preflight::probes(names, partitions, before, immutable)
+        preflight::probes(names, partitions, before, facts)
     }
 
     /// Whether an omitted cell in the read-back *means* at-default for this

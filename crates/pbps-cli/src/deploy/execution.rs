@@ -126,7 +126,24 @@ pub(crate) async fn run_probes_observed(
         }
         Worded::AtApply => at_apply += 1,
     };
-    let report = dialect.preflight_with_conversions(names, partitions, sources, &immutable);
+    // What a check reads is asked of the engine on an empty shape, which is
+    // DDL: only an approved plan asks, as only it makes a copy (DEC-2563.2).
+    let mut facts = pbps_dialect::ApplyFacts {
+        immutable,
+        ..Default::default()
+    };
+    if let Some(approved) = approved {
+        facts.reads = pbps_cli::with_plan_dialect!(&selected, |session| {
+            conversions::reads(session, conn, names, partitions, sources).await?
+        });
+        approved
+            .check(conn, crate::pins::Check::BeforeProbes)
+            .await?;
+    }
+    let report = dialect.preflight_with_facts(names, partitions, sources, &facts);
+    for description in &report.at_apply {
+        say(description, &[], &pbps_db::ProbeAnswer::AtApply);
+    }
     for skipped in &report.unchecked {
         say(
             &skipped.description,

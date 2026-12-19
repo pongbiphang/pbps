@@ -1416,12 +1416,11 @@ pub(super) async fn plan_db_selected(
                 ));
             })
             .await?;
-        // Rows that hold a label an enum rebuild removes, or that a domain's
-        // narrower base cannot hold, are counted now, by the same probes the
-        // apply runs, so the plan is refused by name and with a count before
-        // anything is written (DEC-1635.7, DEC-1635.9). A conversion the
-        // engine judges on a copy is the exception: the plan makes no copy,
-        // and apply asks it before anything runs (ADR-0021).
+        // What a type rebuild asks of the rows is asked now, by the same probes
+        // the apply runs, so the plan is refused by name and with a count
+        // before anything is written (DEC-1635.7, DEC-1635.9). What is judged
+        // on a copy is the exception: the plan makes no copy, and apply asks
+        // it before anything runs (ADR-0021).
         //
         // In JSON, stdout is the envelope, so the probes' notices are carried
         // in it as findings, as an owned run carries them; human mode prints

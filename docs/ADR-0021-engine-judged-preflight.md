@@ -98,8 +98,8 @@ for the pour, where the same calls are refused with 25006:
 - a check is counted over the poured rows.
 
 A `CHECK` goes on a shape only as `NOT VALID`, to ask the engine which columns it
-reads (`pg_constraint.conkey`). That is done in a savepoint of its own and rolled
-back before the pour: `NOT VALID` still holds for new rows, so a check left on
+reads (`pg_constraint.conkey`). That is done in a transaction of its own and rolled
+back before any pour: `NOT VALID` still holds for new rows, so a check left on
 the shape stops the pour at the first violation instead of leaving it to be
 counted. Asking the engine also ends decision 410's coarse rule, which gives up
 every check on a table of which any column is retyped.
@@ -324,8 +324,9 @@ The bound:
 - Row security: the pour would silently copy only the visible rows. Today's rule
   stays: where `row_security_active` says the session is filtered, the question
   is unchecked.
-- **`plan --db` makes no copy.** It stays read-only. Its one data probe, labels a
-  removed enum value would strand, stays a count.
+- **`plan --db` makes no copy.** It stays read-only. It runs apply's data probes
+  only for a type rebuild that asks something of its rows (DEC-3442.6), and what
+  needs a copy is named there as left to apply.
 - **Staged plans and `CONCURRENTLY`:** the copy runs once, before the first
   stage, and answers for every stage. A row written between two stages is the
   engine's to refuse, as today.
