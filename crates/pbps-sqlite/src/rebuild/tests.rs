@@ -1,6 +1,6 @@
 //! What a rebuild could not restate, asked of real SQLite databases.
 
-use super::engine_adds_in_place;
+use super::{engine_adds_in_place, judged};
 use pbps_db::sqlite::{Connection, OpenMode};
 use pbps_dialect::{NewKey, RebuildCheck, RebuildSequence, WrittenTable};
 use pbps_model::{
@@ -590,6 +590,88 @@ fn a_default_text_that_holds_more_than_one_statement_runs_nothing_and_is_refused
         engine_adds_in_place(db.connection(), "CURRENT_TIMESTAMP"),
         Ok(false)
     ));
+}
+
+/// Only the engine's own SQL error for the probe's statement says the default is
+/// not added in place; any other error (busy, locked, interrupt, no memory, a
+/// full or read-only store) is the error it is, not an answer (DEC-3544.7). The
+/// codes are what the driver carries (measured: the extended code, as a string;
+/// every refusal of a default is 1, a missing collation 257, two statements
+/// none). Reworded, the driver's message for two statements is still an error.
+#[test]
+fn an_error_that_is_not_the_engines_judgement_of_the_default_is_an_error() {
+    let driver = |code: Option<&str>, message: &str| {
+        Err(pbps_db::DbError::Driver {
+            code: code.map(str::to_owned),
+            message: message.to_owned(),
+            diagnostic: None,
+        })
+    };
+    for judgement in [
+        "Cannot add a column with non-constant default",
+        "incomplete input",
+    ] {
+        assert!(matches!(
+            judged(driver(Some("1"), judgement), "x"),
+            Ok(false)
+        ));
+    }
+    assert!(matches!(
+        judged(driver(Some("257"), "no such collation"), "x"),
+        Ok(false)
+    ));
+    assert!(matches!(judged(Ok(0), "x"), Ok(true)));
+    // Busy (5), locked (6), no memory (7), read-only (8), interrupt (9), I/O
+    // (10, and 266 with its extended bits), full (13), cannot open (14).
+    for code in ["5", "6", "7", "8", "9", "10", "266", "13", "14", "517"] {
+        let said = judged(driver(Some(code), "database is locked"), "x")
+            .expect_err(code)
+            .to_string();
+        assert!(said.contains("database is locked"), "{code}: {said}");
+    }
+    // No code and another message, and two statements by a reworded message.
+    assert!(judged(driver(None, "something else"), "x").is_err());
+    assert!(judged(driver(None, "Several statements"), "1; COMMIT").is_err());
+    let said = judged(driver(None, "Multiple statements provided"), "1; COMMIT")
+        .expect_err("two statements")
+        .to_string();
+    assert!(said.contains("holds more than one statement"), "{said}");
+
+    // For real: a store that cannot be written. The probe's setup fails with the
+    // engine's read-only error, which is returned, and the savepoint it opened is
+    // closed, so the caller's transaction is as it was.
+    let mut db = database("CREATE TABLE t(a)");
+    let c = db.connection();
+    c.execute_batch("BEGIN; SAVEPOINT outer_one; PRAGMA query_only = ON")
+        .unwrap();
+    let said = engine_adds_in_place(c, "CURRENT_TIMESTAMP")
+        .expect_err("read-only")
+        .to_string();
+    assert!(said.contains("readonly"), "{said}");
+    c.execute_batch("PRAGMA query_only = OFF").unwrap();
+    assert!(c.execute_batch("RELEASE __pbps_default_probe").is_err());
+    c.execute_batch("RELEASE outer_one; COMMIT")
+        .expect("still open");
+    // For real: a table of the probe's name already there (a crash that left
+    // one, or a user's): an error, nothing changed, the savepoint closed.
+    let mut db = database("CREATE TABLE t(a); CREATE TEMP TABLE __pbps_default_probe(x)");
+    let c = db.connection();
+    c.execute_batch("BEGIN; SAVEPOINT outer_one").unwrap();
+    let said = engine_adds_in_place(c, "CURRENT_TIMESTAMP")
+        .expect_err("a table of that name")
+        .to_string();
+    assert!(said.contains("already exists"), "{said}");
+    assert!(c.execute_batch("RELEASE __pbps_default_probe").is_err());
+    let kept = c
+        .query("SELECT count(*) FROM temp.__pbps_default_probe", &[])
+        .unwrap();
+    assert_eq!(
+        kept[0].integer(0).unwrap(),
+        0,
+        "the other table is untouched"
+    );
+    c.execute_batch("RELEASE outer_one; COMMIT")
+        .expect("still open");
 }
 
 #[test]

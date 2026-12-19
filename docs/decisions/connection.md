@@ -4308,7 +4308,18 @@ nothing, and then the trait drops the defaults.
   rolled it back (measured; `1; DROP TABLE main.t` ran and only the savepoint
   undid it). The engine's answer does not depend on the type, `COLLATE`, `CHECK`
   or `REFERENCES` beside the default (measured on eight forms of eight
-  defaults), so the probe gives the column none. So
+  defaults), so the probe gives the column none. Only the engine's own SQL error
+  for that statement says "not added in place": the driver carries the extended
+  result code as text, and every refusal of a default measured (non-constant,
+  a syntax error, an unrecognised token, an incomplete input, a column named in
+  the default) is 1, a missing collation 257 (primary code 1 in both). Any other
+  code (busy, locked, no memory, read-only, interrupt, I/O, full) and an error
+  with no code are returned as the errors they are, and the precheck fails with
+  nothing changed. Two statements have no code or typed variant in the driver,
+  only its message, and reworded they are still an error. The probe's savepoint
+  is closed whether or not its setup worked, so a table of the probe's name
+  already there (measured) or a store that cannot be written leaves the
+  caller's transaction as it was. So
   `plan --db` refuses before a plan is written; a plan saved with
   `--no-rehearse` is refused at apply, with the table as it was (measured).
 - **The text learns what the fuzz supports.** A digit separator between two

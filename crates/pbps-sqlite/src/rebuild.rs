@@ -654,29 +654,53 @@ pub fn over_row_cap(
 /// reading). An answer that cannot be read is an error, and a refusal.
 fn engine_adds_in_place(c: &Connection, default: &str) -> Result<bool, DbError> {
     const PROBE: &str = "temp.__pbps_default_probe";
-    c.execute_batch(&format!(
+    let setup = c.execute_batch(&format!(
         "SAVEPOINT __pbps_default_probe; CREATE TABLE {PROBE}(x); INSERT INTO {PROBE} VALUES (1)"
-    ))?;
+    ));
     // One prepared statement, which the driver refuses with more text behind it:
     // the default comes from a declaration, or from a saved plan edited by hand
     // and guarded by its checksum alone, and a text that ran a second statement
-    // could end the apply's transaction (`1; COMMIT`). A text of two statements
-    // is an error and not an answer. Any other refusal is the engine's: it does
-    // not add the default in place.
-    let added = c.execute(
-        &format!("ALTER TABLE {PROBE} ADD COLUMN c DEFAULT {default}"),
-        &[],
-    );
-    c.execute_batch("ROLLBACK TO __pbps_default_probe; RELEASE __pbps_default_probe")?;
+    // could end the apply's transaction (`1; COMMIT`).
+    let added = setup.is_ok().then(|| {
+        c.execute(
+            &format!("ALTER TABLE {PROBE} ADD COLUMN c DEFAULT {default}"),
+            &[],
+        )
+    });
+    // Closed whatever happened, so that a probe that could not be set up (a
+    // table of that name already there, a store that cannot be written) does not
+    // leave its savepoint open in the caller's transaction. The first error is
+    // the one told.
+    let closed = c.execute_batch("ROLLBACK TO __pbps_default_probe; RELEASE __pbps_default_probe");
+    setup?;
+    closed?;
+    judged(added.expect("the probe ran when its setup did"), default)
+}
+
+/// What the engine's answer to the probe's `ALTER` says. Only the engine's own
+/// SQL error for that statement (result code `SQLITE_ERROR`, the code of a
+/// syntax error, of "non-constant default" and of a missing collation, whose
+/// extended code is 257: measured) is "not added in place". A text of two
+/// statements, a busy or locked database, an interrupt, a full or unreadable
+/// store are not the engine's judgement of the default, and are errors: the
+/// rebuild is not told that nothing was there to fill (DEC-3544.7).
+fn judged(added: Result<u64, DbError>, default: &str) -> Result<bool, DbError> {
     match added {
         Ok(_) => Ok(true),
-        Err(DbError::Driver { message, .. }) if message == "Multiple statements provided" => {
-            Err(DbError::Refused(format!(
-                "the default `{}` holds more than one statement",
-                Escaped(default)
-            )))
-        }
-        Err(_) => Ok(false),
+        // The driver has no typed variant for it, only this message and no code;
+        // reworded, it falls to the last arm and is still an error.
+        Err(DbError::Driver {
+            code: None,
+            message,
+            ..
+        }) if message == "Multiple statements provided" => Err(DbError::Refused(format!(
+            "the default `{}` holds more than one statement",
+            Escaped(default)
+        ))),
+        Err(DbError::Driver {
+            code: Some(code), ..
+        }) if code.parse::<i64>().is_ok_and(|code| code & 0xff == 1) => Ok(false),
+        Err(other) => Err(other),
     }
 }
 
