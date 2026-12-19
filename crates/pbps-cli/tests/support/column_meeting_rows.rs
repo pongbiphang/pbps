@@ -143,10 +143,20 @@ pub(super) fn rows(server: &str) {
                     stdout(&applied),
                     stderr(&applied)
                 );
+                // The narrowing is poured into a copy of the relations the
+                // tree holds after the attach, so the engine refuses the
+                // attached row by its own error, as it does for a table no
+                // partition moves into (ADR-0021).
                 assert!(
-                    stderr(&applied).contains("NULLs")
-                        || stderr(&applied).contains("cannot become"),
-                    "{}",
+                    if kind == "narrow" {
+                        stderr(&applied).contains(
+                            "the conversion of app.p.d to smallint fails on a stored row (SQLSTATE 22003)",
+                        )
+                    } else {
+                        stderr(&applied).contains("NULLs")
+                            || stderr(&applied).contains("cannot become")
+                    },
+                    "{kind}: {}",
                     stderr(&applied)
                 );
                 assert_eq!(
