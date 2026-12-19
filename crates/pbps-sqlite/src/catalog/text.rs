@@ -512,6 +512,25 @@ pub(crate) fn names(
     })
 }
 
+/// Every bare word and quoted name of `text`, unquoted, as SQLite's tokenizer
+/// reads them: the names the text may call a column. `None` for text the
+/// tokenizer cannot read (an unclosed quote or comment, a `;`) and for text
+/// with a `.` that is no part of a number: a qualified name (`t.b`, `main.t.b`,
+/// `t.'b'`) is read in the scope of a table the caller does not hold.
+pub(crate) fn words(text: &str) -> Option<Vec<String>> {
+    let toks = lex(text, false).ok()?;
+    let mut words = Vec::new();
+    for tok in &toks {
+        match tok.class {
+            Class::Word if !tok.text.starts_with('$') => words.push(tok.text.to_owned()),
+            Class::Name => words.push(lexis::unquote(tok.text)?),
+            Class::Punct if tok.text == "." => return None,
+            Class::Word | Class::Number | Class::Str | Class::Punct => {}
+        }
+    }
+    Some(words)
+}
+
 struct Parser<'a> {
     object: &'a str,
     sql: &'a str,

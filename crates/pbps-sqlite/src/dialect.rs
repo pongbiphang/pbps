@@ -18,7 +18,7 @@ use pbps_model::{
 
 use crate::catalog::text::{self, Strings};
 use crate::{DEFAULT_VERSION_FLOOR, TRANSACTION, Version, ident, lexis, types, validate};
-use crate::{emit, ordering, stale};
+use crate::{emit, ordering, reads, stale};
 
 /// The SQLite dialect. Holds the version floor as a value: the
 /// oldest SQLite the project targets, which later items gate what they write
@@ -70,17 +70,31 @@ impl Dialect for Sqlite {
     }
 
     /// A name in code, read with SQLite's own lexis: the shared scanner nests
-    /// block comments, so it could miss a name SQLite reads as code.
+    /// block comments, so it could miss a name SQLite reads as code. Where the
+    /// engine will hold the text as a check, a predicate or a key, the name must
+    /// also be one whose drop it refuses: the callers that ask about a column of
+    /// one table (a check, a predicate, an index key, a generated column) get
+    /// the engine's answer, and a text it will not hold (a view's or a
+    /// trigger's) keeps the scan (DEC-3536.2). A call, a type or a collation is
+    /// asked through [`Self::generation_may_call`], which stays the scan.
     fn may_name(&self, text: &str, name: &str) -> bool {
+        ordering::may_name(text, name) && reads::holds_column(text, name).unwrap_or(true)
+    }
+
+    fn generation_may_call(&self, text: &str, name: &str) -> bool {
         ordering::may_name(text, name)
     }
 
     /// A column an expression, a predicate or a check reads: the name in code,
     /// and a single-quoted name after a qualifier's dot, which the engine reads
     /// as a column (`t.'v'`). A generated column cannot hold a qualifier (the
-    /// engine refuses it), so its inputs are what [`Self::may_name`] says.
+    /// engine refuses it), so its inputs are what [`Self::may_name`] says. A
+    /// column the engine drops with the text standing is not held, whatever the
+    /// scan thinks (`length(b)` over a column `length`); where it cannot say,
+    /// the scan decides (DEC-3536.2).
     fn generation_may_read_column(&self, text: &str, column: &pbps_model::ColumnName) -> bool {
         ordering::may_read_column(text, column.raw())
+            && reads::holds_column(text, column.raw()).unwrap_or(true)
     }
 
     /// SQLite has the one schema, `main`: a name qualified with it is the name.
@@ -1279,6 +1293,58 @@ mod tests {
         assert!(d.may_name_qualified_exact("t", "main", "t"));
         assert!(!d.may_name_qualified_exact("T", "main", "t"));
         assert!(d.qualified_calls("main.f(x)").is_empty());
+    }
+
+    /// A column a check, a predicate or a key spells but the engine does not
+    /// read (a call, a type, a collation) is no hold of it, where the text
+    /// prepares; where it will not, the scan decides as before (DEC-3536.2).
+    /// Negative: the columns the text does read, a text the engine cannot
+    /// answer that names the column, and a name asked as a call.
+    #[test]
+    fn a_name_the_engine_does_not_read_as_a_column_is_no_hold() {
+        let d = Sqlite::default();
+        let col = |n: &str| pbps_model::ColumnName::from(n);
+        for (text, column) in [
+            ("length(b) > 0", "length"),
+            ("CAST(b AS c) > 0", "c"),
+            ("(b COLLATE nocase) > 0", "nocase"),
+            ("b <> 'c'", "c"),
+        ] {
+            assert!(!d.generation_may_read_column(text, &col(column)), "{text}");
+            assert!(!d.may_name(text, column), "{text}");
+        }
+        for (text, column) in [
+            ("length(b) > 0", "b"),
+            ("length > 0", "length"),
+            ("CAST(b AS c) > 0", "b"),
+            ("\"c\" > 0", "c"),
+            // What a compile folds away is still held: a drop does not fold.
+            ("a > 0 OR (0 AND c > 0)", "c"),
+            ("1 OR c", "c"),
+            ("coalesce(1, c)", "c"),
+            ("CASE WHEN 0 THEN c END", "c"),
+            // A name that binds to the column while it stands and to the
+            // literal once it is gone: held, though a drop is accepted.
+            ("true > 0", "true"),
+            ("False OR b", "false"),
+            // A qualified name is no question of the engine's: the scan decides.
+            ("probe.'oid' > 0", "oid"),
+            ("p.b > 0", "b"),
+            ("main.t.b > 0", "b"),
+            // The engine will not prepare these, so the scan decides.
+            ("nosuchfn(b) > 0", "b"),
+            ("t.b > 0", "b"),
+            ("t.'b' > 0", "b"),
+            ("b > 'unclosed", "b"),
+            ("b IN (SELECT a FROM t)", "a"),
+        ] {
+            assert!(d.generation_may_read_column(text, &col(column)), "{text}");
+        }
+        assert!(d.may_name("nosuchfn(b) > 0", "b") && d.may_name("length(b) > 0", "b"));
+        // A call, a type and a collation are still names of the text.
+        assert!(d.generation_may_call("length(b) > 0", "length"));
+        assert!(d.generation_may_call("CAST(b AS c) > 0", "c"));
+        assert!(!d.generation_may_call("b > 0", "length"));
     }
 
     /// The shared scanner ends a `--` comment at `\r` and nests block comments;

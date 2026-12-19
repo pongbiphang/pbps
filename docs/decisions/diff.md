@@ -11971,3 +11971,65 @@ Pinned by `a_bare_key_on_a_packages_default_class_is_named_once`,
 `a_connected_plan_binds_no_expression_key_to_discover_its_class`, whose target holds a trap of each of rounds
 3 to 5 (a non-strict input type, a domain whose CHECK calls a function, `app.g(NULL)`, an operator on
 the path) and in which none runs.
+
+<a id="dec-3536-2"></a>
+
+**DEC-3536.2. On SQLite, whether a check, an index predicate or an index key holds a column is what the engine rewrites when the column is renamed, and the text scan stays only where the engine cannot say (#3536).**
+
+DEC-3272.1 refused a column drop by name under any check, predicate or key whose text a scan reads as naming the
+column, and DEC-3544.3 already held that a text only chooses a route. The scan holds a name for a call
+(`length(b)` beside a column `length`), a type (`CAST(b AS c)`) and a collation (`b COLLATE nocase`), none of which the
+engine binds to a column, and refused valid plans, offline and connected. This entry narrows DEC-3272.1 for SQLite;
+PostgreSQL and SQL Server are unchanged (their facts are the catalog's, not asked here).
+
+- **The question is the binding itself.** `reads::hold` runs it on a private, empty, in-memory database of the bundled
+  engine (DEC-3171.1; `docs/ARCHITECTURE.md`: a dialect may ask one how a declared text resolves, and it reaches no
+  target, file or network): a table `p` whose columns are the words of the text and a spare no text spells, the text
+  held as a check (`CHECK (<text>)`), as an index predicate (`CREATE INDEX .. ON p (spare) WHERE (<text>)`) and as an
+  index key (`CREATE INDEX .. ON p ((<text>))`), then `ALTER TABLE p RENAME COLUMN <asked> TO <fresh>`, where `<fresh>`
+  is a name no text spells, and the stored text is read back from `sqlite_schema`. The engine rewrites exactly the
+  tokens it bound to the column. An index's stored text that differs from the statement written is held, one that is
+  byte for byte the same is not; for the check the stored table text is compared after the column list and before the
+  closing, where only the text stands, the list being the one thing the rename must change. Nothing is parsed by us:
+  what is compared is the engine's own output. The connection is its own; nothing runs on a user connection.
+- **A drop is not the question.** A text can compile again without the column with another meaning, so an accepted
+  drop proves nothing. Measured on the bundled SQLite 3.54.1: with a column named `true` or `false` a bare `true`
+  binds to the column while it stands and is the Boolean literal once it is gone, so `DROP COLUMN` is accepted and
+  `CHECK (true > 0)` silently means another thing; the rename rewrites it. `rowid`, `oid` and `_rowid_` fall back
+  to the implicit rowid the same way, and a double-quoted name to a string where the library allows it. Those are
+  measured examples, not a list the code holds: the engine is asked, so a name with a fallback it has, or gets, is
+  answered by its own binding. Two earlier designs asked a proxy and were wrong: a compile through the authorizer
+  (`a > 0 OR (0 AND c > 0)` reads `a` alone, a compile folds `0 AND ..` away, and the probe's own table name could be
+  spelt as a qualifier) and the drop (the fallbacks above).
+- **Three answers, never two.** Rewritten: held. Left as written: not held. Anything else is "cannot say" and the scan
+  decides, the stricter way: a holder that will not take the text (an unknown function, a subquery, a second
+  statement, an unclosed quote, `random()` in an index), a rename the engine refuses (a column named `oid`,
+  `rowid` or `_rowid_` as such), a stored text that is not the one written, a name qualified by any table (`t.b`,
+  `main.t.b`, `p.b`, `t.'b'`: a scope the probe does not hold), a column the text does not spell as a word (`'c'`, a
+  string). The holders that take the text must agree; if they differ the answer is "cannot say". An error never reads
+  as "not held".
+- **Measured**, drop against rename, over every row of `the_engine_says_whether_a_text_holds_a_column` (reports in the
+  PR): they agree on every row but the fallbacks. `length(b) > 0` over `length`, `CAST(b AS c) > 0` over `c`,
+  `(b COLLATE nocase) > 0` over `nocase` are not held; `b > 0`, `(b + 1)`, `length > 0`, `length(length)` over `length`,
+  a name in `"…"`, `` `…` `` or `[…]` and `json_extract(b,'$.c') > 0` over `b` are held; `0 AND c > 0`, `1 OR c`,
+  `c AND 0`, `CASE WHEN 0 THEN c END`, `coalesce(1, c)` and `iif(1, 2, c)` over `c` are held (a rename folds nothing);
+  `true > 0`, `false OR b`, `TRUE` and `True AND b` over the column of that name are held, which a drop answered
+  "not held". A question takes about 370 µs (800 questions 0.3 s, 3,200 questions 1.2 s) and is asked only of a text
+  the scan says may name the column, for a plan that drops, renames or retypes one. The pinned rewrite is
+  `the_engines_rewrite_of_a_bound_name_is_pinned`, so a library that rewrites otherwise fails there.
+- **Where it is asked.** `Dialect::generation_may_read_column` (the differ's `refuse_holders_of_dropped_column`, a
+  generated column's inputs) and `Dialect::may_name` (the ordering effects of `engine_effects`, a computed column's
+  text, a module's scan) answer `scan && engine`: the scan keeps the first word and the engine is asked only of a
+  text that may name the column; a view's or a trigger's text is no expression the holders take and keeps the scan.
+  `generation_may_call` asked a call, a table or a type by the same method, so SQLite answers that by the scan alone.
+  For every caller "the text is bound to the column" is the question or a safe over-approximation of it. No change in
+  `pbps-dialect`, `pbps-pg` or `pbps-mssql`.
+- **Offline.** The question needs no database, so the offline plan answers as the connected one: a drop that only
+  spells the name is planned, one that reads it is refused by name.
+
+Pinned by `the_engine_says_whether_a_text_holds_a_column`, `the_three_holders_agree_over_the_texts_they_take`,
+`the_engines_rewrite_of_a_bound_name_is_pinned` and `a_column_is_held_only_where_the_engine_says_so` (`reads.rs`),
+`a_name_the_engine_does_not_read_as_a_column_is_no_hold` (`dialect.rs`) and, through the tool,
+`a_column_a_text_only_spells_is_dropped_and_what_reads_the_other_columns_stands`,
+`a_column_named_like_a_literal_that_a_check_reads_is_refused_by_name` and
+`a_check_that_reads_the_replaced_column_refuses_one_plan_and_two_alike` (`flow_sqlite.rs`).
