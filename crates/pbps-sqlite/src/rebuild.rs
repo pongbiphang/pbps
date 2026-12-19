@@ -638,6 +638,24 @@ fn restated_moved(
     Ok(None)
 }
 
+/// The words of the refusal for a table the schema test cannot be asked through.
+pub const NO_TEST_COLUMN: &str = "every column of the table is named as the row's number, and \
+     SQLite's schema test cannot be asked through it, which the triggers the rebuild writes \
+     again need";
+
+/// The column the schema test renames to itself, among `columns` in table
+/// order: the first whose name the engine does not refuse for that statement
+/// (`cannot rename from rowid alias`, measured for `oid`, `rowid` and `_rowid_`
+/// in every case and quoting, and for nothing else about a column or a table,
+/// DEC-2950.44). One pick for the precheck, which asks it of the stored table,
+/// and the emitter, which asks it of the rebuilt one, and the plan, which
+/// refuses a table with none.
+pub fn schema_test_column<'a>(columns: impl IntoIterator<Item = &'a str>) -> Option<&'a str> {
+    columns
+        .into_iter()
+        .find(|name| !crate::emit::is_rowid_name(name))
+}
+
 /// SQLite's own schema test, run where nothing is kept of it: with
 /// `legacy_alter_table` off, a rename of a column to itself makes the engine read
 /// every view and trigger of the schema again and report the first that fails,
@@ -1025,17 +1043,19 @@ pub fn precheck(c: &Connection, check: &RebuildCheck) -> Result<(), DbError> {
     // Once for the plan, before its first statement: a schema that fails the
     // test already cannot be judged for what the rebuild writes again.
     //
-    // The column is the stored table's own first one, which the comparison above
+    // The column is one of the stored table's own, which the comparison above
     // has shown to be the plan's: the engine's "no such column" could not come
     // from the column asked about.
-    if check.schema_test_first
-        && let Some(first) = columns.first()
-        && let Some(words) = schema_test(c, table, first)?
-    {
-        return refuse(format!(
-            "SQLite's own schema test, asked before the rebuild, reports: {}",
-            Escaped(&words)
-        ));
+    if check.schema_test_first {
+        let Some(column) = schema_test_column(columns.iter().copied()) else {
+            return refuse(NO_TEST_COLUMN.to_owned());
+        };
+        if let Some(words) = schema_test(c, table, column)? {
+            return refuse(format!(
+                "SQLite's own schema test, asked before the rebuild, reports: {}",
+                Escaped(&words)
+            ));
+        }
     }
 
     if check.key_changes

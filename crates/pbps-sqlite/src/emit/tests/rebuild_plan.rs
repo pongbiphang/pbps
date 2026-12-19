@@ -583,3 +583,42 @@ fn the_schema_test_runs_once_after_the_last_rebuild_of_a_plan() {
     // Asked of the first rebuild's precheck only, never of each.
     assert_eq!(out.asked, [true, false], "{:?}", out.asked);
 }
+
+/// The engine's test of the schema renames a column of the rebuilt table to
+/// itself, and refuses that for a column named as the row's number: the
+/// statement asks through the first column it does not refuse. Negative: a table
+/// whose first column is an ordinary one is asked through it.
+#[test]
+fn the_schema_test_renames_a_column_the_engine_accepts() {
+    let ddl = |first: &str| {
+        format!(
+            "CREATE TABLE t({first} int, b text); CREATE TABLE log(n integer PRIMARY KEY, v text); \
+             CREATE TRIGGER tt AFTER INSERT ON t BEGIN INSERT INTO log(v) VALUES ('x'); END; \
+             INSERT INTO t VALUES (1, 'q')"
+        )
+    };
+    let retype = |s: &mut Schema| {
+        let t = s.tables.get_mut(&tn("t")).expect("t");
+        t.columns.get_mut(&ColumnName::from("b")).expect("b").ty = ty("integer");
+    };
+    for (first, asks) in [("oid", "\"b\""), ("RowId", "\"b\""), ("a", "\"a\"")] {
+        let mut out = applied(&ddl(first), &[], retype);
+        assert_eq!(out.rebuilt(), ["t"], "{first}");
+        let renames: Vec<&String> = out
+            .sql
+            .iter()
+            .filter(|s| s.contains("RENAME COLUMN"))
+            .collect();
+        assert_eq!(renames.len(), 1, "{first}");
+        assert!(
+            renames[0].ends_with(&format!("RENAME COLUMN {asks} TO {asks};")),
+            "{renames:?}"
+        );
+        assert_eq!(out.asked, [true], "{first}");
+        assert_eq!(
+            out.rows("SELECT name FROM sqlite_schema WHERE type = 'trigger'"),
+            [["tt"]],
+            "{first}"
+        );
+    }
+}

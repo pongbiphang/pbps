@@ -9157,3 +9157,71 @@ fn a_rename_beside_a_rebuild_never_restates_a_trigger_from_a_stale_text() {
     assert_eq!(code(&out), 0, "{}{}", stdout(&out), stderr(&out));
     assert_eq!(stored(&p), before);
 }
+
+/// A rebuild that keeps a trigger asks SQLite's schema test through a column of
+/// the table, and the engine refuses that for a column named as the row's
+/// number: the test asks through another one, so a table whose first column is
+/// `oid` is rebuilt and its trigger written again. A table whose every column
+/// is named so is refused when the plan is made, by that fact, and nothing is
+/// written. Negative: the same table without a trigger is rebuilt.
+#[test]
+fn a_column_named_as_the_rows_number_does_not_stop_the_restatement() {
+    let file = |columns: &str, trigger: bool| {
+        let t = if trigger {
+            "CREATE TRIGGER tt AFTER INSERT ON t BEGIN SELECT 1; END;"
+        } else {
+            ""
+        };
+        format!("CREATE TABLE t ({columns}); {t} INSERT INTO t VALUES (1, 'q');")
+    };
+    let retype = |p: &SqliteProject| {
+        edit_schema(p, "main.t.yml", "type: text", "type: integer");
+    };
+    let p = adopted("restated-oid", &file("oid integer, b text", true));
+    let before = names(
+        &p.db,
+        "SELECT sql FROM sqlite_schema WHERE type = 'trigger'",
+    );
+    retype(&p);
+    let plan = p.dir.join("oid.plan.json");
+    let out = p.pbps(&["plan", "--db", p.db_str(), "--out", plan.to_str().unwrap()]);
+    let said = format!("{}{}", stdout(&out), stderr(&out));
+    assert_eq!(code(&out), 0, "{said}");
+    assert!(
+        said.contains("written again from their stored text: trigger `tt`"),
+        "{said}"
+    );
+    let out = apply_saved(&p, &plan, "narrowing,table-rebuild");
+    assert_eq!(code(&out), 0, "{}{}", stdout(&out), stderr(&out));
+    assert_eq!(
+        names(
+            &p.db,
+            "SELECT sql FROM sqlite_schema WHERE type = 'trigger'"
+        ),
+        before
+    );
+
+    let p = adopted("restated-oid-only", &file("oid integer, rowid text", true));
+    edit_schema(&p, "main.t.yml", "type: text", "type: integer");
+    let plan = p.dir.join("only.plan.json");
+    let out = p.pbps(&["plan", "--db", p.db_str(), "--out", plan.to_str().unwrap()]);
+    let said = format!("{}{}", stdout(&out), stderr(&out));
+    assert_ne!(code(&out), 0, "{said}");
+    assert!(!plan.exists(), "{said}");
+    assert!(
+        said.contains("every column of the table is named as the row's number"),
+        "{said}"
+    );
+
+    // Negative: no trigger, nothing is restated and the test is not asked.
+    let p = adopted("restated-oid-none", &file("oid integer, rowid text", false));
+    edit_schema(&p, "main.t.yml", "type: text", "type: integer");
+    let out = p.pbps(&[
+        "plan",
+        "--db",
+        p.db_str(),
+        "--out",
+        p.dir.join("n.plan.json").to_str().unwrap(),
+    ]);
+    assert_eq!(code(&out), 0, "{}{}", stdout(&out), stderr(&out));
+}

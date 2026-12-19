@@ -4489,6 +4489,25 @@ Only triggers, in this decision: see the last bullet for the indexes.
   quoted before the savepoint opens, so none is left open when a name cannot be
   quoted. With `legacy_alter_table` on the test would pass a broken trigger
   (measured), so then it is an error and not a pass.
+- **The column the test renames is picked by one function.** The engine refuses
+  `RENAME COLUMN c TO c` for a column named `oid`, `rowid` or `_rowid_` ("cannot
+  rename from rowid alias"), in any case and quoting, and for no other reason
+  about a column or a table (measured on the bundled library: the refusal
+  stands beside an `INTEGER PRIMARY KEY` column; an `INTEGER PRIMARY KEY` or other
+  primary-key column, a generated one, one in a unique constraint, a check, a
+  foreign key or an index, a table with one column, and the `WITHOUT ROWID` and
+  `STRICT` tables a rebuild refuses anyway, are all accepted, a `WITHOUT ROWID`
+  table's `oid` included, which the pick skips all the same). `rebuild::schema_test_column` takes the first column
+  whose name `emit::is_rowid_name` (#3514's list) does not give, in stored order
+  at the precheck and in the declared order of the rebuilt table at the emitter.
+  A table with no such column and a trigger to write again is refused when the
+  plan is made, by the fact (every column of the table is named as the row's
+  number, and the schema test cannot be asked through it), and again by the
+  precheck and the emitter should a plan reach them; another table's column is
+  not borrowed, which would put a second table into the rebuild's statements.
+  Every object failure the test reports reads `error in <view|trigger> ...` and
+  is reported in the engine's own words, not matched on; after the pick no
+  statement-level refusal of the test remains.
 - **A rename beside the rebuild never leaves a stale text.** The engine rewrites
   the stored text of a trigger that names a table or column the plan renames, and
   a rename (classes 1 and 3) runs before a rebuild (class 5, docs/ORDERING.md),

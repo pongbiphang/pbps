@@ -2994,3 +2994,74 @@ fn a_name_the_schema_test_cannot_quote_leaves_no_savepoint_open() {
     assert_eq!(schema_test(c, "t", "a").expect("asked"), None);
     assert!(c.execute_batch("RELEASE pbps_schema_test").is_err());
 }
+
+/// The engine refuses `RENAME COLUMN c TO c` for `oid`, `rowid` and `_rowid_`
+/// in any case and quoting (`cannot rename from rowid alias`), whatever the table
+/// holds, and for nothing else about a column or a table (measured). One pick,
+/// the first column it does not refuse, serves the precheck and the emitter.
+/// Negative: a name that only looks like one, and a table of no other column.
+#[test]
+fn the_schema_test_asks_through_a_column_the_engine_does_not_refuse() {
+    use super::schema_test_column;
+    for first in ["oid", "OID", "RowId", "_rowid_", "ROWID"] {
+        assert_eq!(schema_test_column([first, "b", "c"]), Some("b"), "{first}");
+    }
+    assert_eq!(schema_test_column(["rowid2", "b"]), Some("rowid2"));
+    assert_eq!(schema_test_column(["oid", "rowid", "_rowid_"]), None);
+    assert_eq!(schema_test_column([]), None);
+
+    // What the engine does, on the bundled library: each refused name is
+    // refused as a statement, the picked column is not, and the schema is as it
+    // was after.
+    let sql = "CREATE TABLE t(oid int, b text); \
+        CREATE TRIGGER tr1 AFTER INSERT ON t BEGIN SELECT new.OID; END";
+    let mut db = database(&["PRAGMA foreign_keys = OFF; ", sql].concat());
+    let c = db.connection();
+    let before = c
+        .query("SELECT group_concat(sql, char(10)) FROM sqlite_schema", &[])
+        .unwrap()[0]
+        .optional_text(0)
+        .unwrap()
+        .map(str::to_owned);
+    let said = schema_test(c, "t", "oid")
+        .expect("a code 1 answer")
+        .expect("refused");
+    assert!(said.contains("cannot rename from rowid alias"), "{said}");
+    assert_eq!(schema_test(c, "t", "b").expect("asked"), None);
+    let after = c
+        .query("SELECT group_concat(sql, char(10)) FROM sqlite_schema", &[])
+        .unwrap()[0]
+        .optional_text(0)
+        .unwrap()
+        .map(str::to_owned);
+    assert_eq!(before, after);
+
+    // The precheck asks through the second column, and a table with no other
+    // is refused by the fact.
+    let asked = RebuildCheck {
+        columns: vec!["oid".into(), "b".into()],
+        schema_test_first: true,
+        ..restating(sql)
+    };
+    assert_eq!(checked(sql, &asked), Ok(()));
+    let alias_only = "CREATE TABLE t(oid int, rowid int); \
+        CREATE TRIGGER tr1 AFTER INSERT ON t BEGIN SELECT 1; END";
+    let only = RebuildCheck {
+        columns: vec!["oid".into(), "rowid".into()],
+        schema_test_first: true,
+        ..restating(alias_only)
+    };
+    let said = checked(alias_only, &only).expect_err("refused");
+    assert!(
+        said.contains(
+            "the rebuild of `main.t`: every column of the table is named as the row's number"
+        ),
+        "{said}"
+    );
+    // Not asked, not refused.
+    let not_asked = RebuildCheck {
+        schema_test_first: false,
+        ..only
+    };
+    assert_eq!(checked(alias_only, &not_asked), Ok(()));
+}

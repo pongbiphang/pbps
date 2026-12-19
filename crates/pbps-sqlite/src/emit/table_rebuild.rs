@@ -782,9 +782,17 @@ pub(crate) fn emit(changes: &[PlannedChange], head: usize) -> Sql {
         && !changes[head + 1..]
             .iter()
             .any(|planned| rebuilt(&planned.change).is_some())
-        && let Some(column) = after.columns.keys().next()
     {
-        let (table, column) = (qualified(name)?, local(column.raw())?);
+        let Some(column) =
+            crate::rebuild::schema_test_column(after.columns.keys().map(ColumnName::raw))
+        else {
+            return Err(invalid(format!(
+                "`{}`: {}",
+                name.shown(),
+                crate::rebuild::NO_TEST_COLUMN
+            )));
+        };
+        let (table, column) = (qualified(name)?, local(column)?);
         out.extend([
             statement("SAVEPOINT pbps_schema_test".to_owned()),
             statement(
