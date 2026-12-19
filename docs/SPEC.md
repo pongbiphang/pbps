@@ -3683,8 +3683,10 @@ The plan is refused by name, and no plan file is written:
   for the column or name change and the other changes in separate plans, and
   promises nothing about them: each is checked when it is made, and may itself
   be refused (#3544). Where the add or drop can itself be made only by a
-  rebuild, as a column `ADD COLUMN` does not take as declared or one named
-  `rowid`, `_rowid_` or `oid`, it says that rebuild is not built yet;
+  rebuild, as a column with a default `ADD COLUMN` does not take or one named
+  `rowid`, `_rowid_` or `oid`, it says that rebuild is not built yet. A `NOT NULL`
+  column with no default is written by the rebuild itself, and the copy refuses
+  a table that has rows (DEC-3544.5);
 - for a column dropped and added again under its own name beside a rebuild,
   where no order of the engine's statements makes it: what the rebuild takes
   away holds the old column, or the new one needs the rebuild to be written. (A
