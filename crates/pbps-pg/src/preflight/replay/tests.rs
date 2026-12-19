@@ -1112,6 +1112,73 @@ fn a_check_whose_binding_is_not_admitted_is_counted_nowhere() {
 }
 
 #[test]
+fn what_a_check_reaches_without_a_column_is_left_where_a_copy_holds_the_old_one() {
+    let naming = |name: &str| ReadSet {
+        named: [("app".to_owned(), name.to_owned())].into(),
+        ..reading(&["qty"])
+    };
+    let enumerating = |name: &str| ReadSet {
+        enums: [("app".to_owned(), name.to_owned())].into(),
+        ..naming(name)
+    };
+    let running = || ReadSet {
+        runs_code: true,
+        ..reading(&["qty"])
+    };
+    let after = |earlier: Vec<Change>, reads: ReadSet| {
+        asked(
+            earlier.into_iter().chain([check("qty > 0")]).collect(),
+            reads,
+        )
+    };
+    let rebuild = || vec![replaced(&["b", "a"]), onto_replacement("state", false)];
+    let converted = || vec![retype("price", "numeric(10,2)", "numeric(10,0)", None)];
+
+    assert_eq!(
+        left(&after(rebuild(), naming("state"))),
+        "it names a type an earlier step rebuilds, which a copy cannot hold"
+    );
+    stored(&after(rebuild(), naming("other")));
+
+    assert_eq!(
+        left(&after(vec![relabelled()], enumerating("state"))),
+        "an earlier step renames labels of an enum it reads"
+    );
+    stored(&after(vec![relabelled()], enumerating("other")));
+
+    assert_eq!(
+        left(&after(vec![relabelled()], running())),
+        "a routine it calls may read labels an earlier step renames"
+    );
+    assert_eq!(
+        left(&after(rebuild(), running())),
+        "a routine it calls may read a type an earlier step rebuilds"
+    );
+    stored(&after(converted(), running()));
+
+    // A generated column the pour would compute is held to the same.
+    let generated = add(
+        "twice",
+        valued(
+            "integer",
+            ValueSource::Generated(Generated {
+                expression: "app.twice(qty)".into(),
+                stored: true,
+            }),
+        ),
+    );
+    let out = report_holding(
+        &["qty"],
+        vec![relabelled(), generated, check("twice > 0")],
+        &answers(vec![(1, running()), (2, reading(&["twice"]))]),
+    );
+    assert!(
+        left(&out).ends_with("a routine it calls may read labels an earlier step renames"),
+        "{out:#?}"
+    );
+}
+
+#[test]
 fn a_check_after_written_rows_keeps_the_answer_it_had() {
     let out = asked(vec![delete(), check("qty > 0")], reading(&["qty"]));
     let probe = checked(&out);

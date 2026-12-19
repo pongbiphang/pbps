@@ -184,6 +184,9 @@ of them is unchecked. Today's pre-flight does not answer these either:
 - **The whole row or a system column,** read by a check after an earlier step.
   The copy holds a few columns under its own `tableoid`. The engine names both in
   `conkey`: 0 for the whole row, a negative number for a system column.
+- **What an earlier step replaces, reached without a column.** A rebuilt type a
+  check names, a renamed label it reaches through a named type, and code it runs
+  while an enum is rebuilt or has a label renamed (DEC-3442.8).
 
 Without an earlier step none of this applies: the question reads the stored
 table.

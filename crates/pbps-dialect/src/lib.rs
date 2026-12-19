@@ -942,14 +942,20 @@ pub struct ApplyFacts {
     pub reads: BTreeMap<usize, Result<ReadSet, String>>,
 }
 
-/// The columns an expression reads, as the engine bound it.
+/// What an expression reads and reaches, as the engine bound it.
 #[derive(Debug, Clone, Default, PartialEq, Eq)]
 pub struct ReadSet {
     /// By the names they have at the step that introduces the expression.
     pub columns: std::collections::BTreeSet<pbps_model::ColumnName>,
-    /// The enum types among them, by schema and name, through arrays and
-    /// domains.
+    /// The enum types it reaches, through a column or a type it names, by
+    /// schema and name.
     pub enums: std::collections::BTreeSet<(String, String)>,
+    /// The types it reaches without a column: those it names, and what they
+    /// hold.
+    pub named: std::collections::BTreeSet<(String, String)>,
+    /// It runs code whose text pbps does not read: a user routine or operator,
+    /// or the checks of a domain it coerces to or reads text into.
+    pub runs_code: bool,
     /// It reads the whole row or a system column, which no copy holds.
     pub beyond: bool,
 }

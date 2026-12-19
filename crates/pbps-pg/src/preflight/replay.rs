@@ -15,7 +15,8 @@
 
 use super::*;
 use crate::admission::Admission;
-use crate::input_path::{Part, Use, judge_trees};
+use crate::input_path::{Part, Use, is_builtin, judge_trees};
+use crate::user_types::Oid;
 use pbps_db::{Conn, DbError, Param};
 use pbps_dialect::{ApplyFacts, ReadSet};
 use pbps_model::plan_names::At;
@@ -380,33 +381,78 @@ impl<'a, 'p> Replay<'a, 'p> {
         )
     }
 
-    /// The enums an earlier step renames labels of, under the names the plan
-    /// gives them and, where it renames the type too, the ones the catalog
-    /// still holds.
+    /// The enums an earlier step renames labels of.
     fn relabelled(&self) -> BTreeSet<(&'a str, &'a str)> {
-        let mut renamed: BTreeSet<&'a TypeRef> = self
-            .earlier()
-            .iter()
-            .filter_map(|p| {
-                if let Change::TypeValue(TypeValueChange::RenameEnumValue { name, .. }) = &p.change
-                {
-                    Some(name)
-                } else {
-                    None
-                }
-            })
-            .collect();
+        self.known_as(self.earlier().iter().filter_map(|p| {
+            if let Change::TypeValue(TypeValueChange::RenameEnumValue { name, .. }) = &p.change {
+                Some(name)
+            } else {
+                None
+            }
+        }))
+    }
+
+    /// The types an earlier step rebuilds, which the stored catalog, and so a
+    /// copy, still holds as they were.
+    fn rebuilt(&self) -> BTreeSet<(&'a str, &'a str)> {
+        self.known_as(self.earlier().iter().filter_map(|p| {
+            if let Change::TypeValue(TypeValueChange::EnumRebuild { name, .. }) = &p.change {
+                Some(name)
+            } else {
+                None
+            }
+        }))
+    }
+
+    /// `types` under the names the plan gives them and, where it renames one
+    /// too, the name the catalog still holds.
+    fn known_as(&self, types: impl Iterator<Item = &'a TypeRef>) -> BTreeSet<(&'a str, &'a str)> {
+        let mut known: BTreeSet<&'a TypeRef> = types.collect();
         for p in self.plan.changes() {
             if let Change::Type(TypeChange::RenameType { from, to, .. }) = &p.change
-                && renamed.contains(to)
+                && known.contains(to)
             {
-                renamed.insert(from);
+                known.insert(from);
             }
         }
-        renamed
+        known
             .into_iter()
             .map(|name| (name.schema(), name.name()))
             .collect()
+    }
+
+    /// Why a copy, or the stored rows, cannot answer for an expression reading
+    /// `reads` as the table will once the earlier steps have run.
+    fn unanswerable(&self, reads: &ReadSet, touched: &Touched<'_>) -> Option<&'static str> {
+        let among = |types: &BTreeSet<(&str, &str)>, (schema, name): &(String, String)| {
+            types.contains(&(schema.as_str(), name.as_str()))
+        };
+        // A rebuilt type's replacement is another type: what names the type
+        // itself would meet the old one.
+        let rebuilt = self.rebuilt();
+        if reads.named.iter().any(|of| among(&rebuilt, of)) {
+            return Some("it names a type an earlier step rebuilds, which a copy cannot hold");
+        }
+        // A copy, like the stored table, holds the labels as they are today.
+        let relabelled = self.relabelled();
+        let old_labels = reads.enums.iter().any(|of| among(&relabelled, of))
+            || reads.columns.iter().any(|c| {
+                matches!(
+                    touched.columns.get(c),
+                    Some(Fate::Rebuilt { name, .. })
+                        if relabelled.contains(&(name.schema(), name.name()))
+                )
+            });
+        if old_labels {
+            return Some("an earlier step renames labels of an enum it reads");
+        }
+        if reads.runs_code && !relabelled.is_empty() {
+            return Some("a routine it calls may read labels an earlier step renames");
+        }
+        if reads.runs_code && !rebuilt.is_empty() {
+            return Some("a routine it calls may read a type an earlier step rebuilds");
+        }
+        None
     }
 
     /// Whether any earlier step could change how a question about `table` is
@@ -488,24 +534,8 @@ impl<'a, 'p> Replay<'a, 'p> {
                 "it reads the whole row or a system column, which no copy holds".to_owned(),
             ));
         }
-        // A copy, like the stored table, holds the labels as they are today.
-        let relabelled = self.relabelled();
-        let touched = self.touched(names, table);
-        let old_labels = reads
-            .enums
-            .iter()
-            .any(|(schema, name)| relabelled.contains(&(schema.as_str(), name.as_str())))
-            || reads.columns.iter().any(|c| {
-                matches!(
-                    touched.columns.get(c),
-                    Some(Fate::Rebuilt { name, .. })
-                        if relabelled.contains(&(name.schema(), name.name()))
-                )
-            });
-        if old_labels {
-            return Ok(Asked::Unknown(
-                "an earlier step renames labels of an enum it reads".to_owned(),
-            ));
+        if let Some(why) = self.unanswerable(reads, &self.touched(names, table)) {
+            return Ok(Asked::Unknown(why.to_owned()));
         }
         self.asked(names, table, &reads.columns, Question::Check)
     }
@@ -694,6 +724,9 @@ impl<'a, 'p> Replay<'a, 'p> {
                                 Some(Err(why)) => return Ok(unknown(name, why)),
                                 Some(Ok(inputs)) => inputs,
                             };
+                            if let Some(why) = self.unanswerable(inputs, &touched) {
+                                return Ok(unknown(name, why));
+                            }
                             if inputs.beyond
                                 || inputs.columns.iter().any(|c| {
                                     touched.columns.contains_key(c)
@@ -1062,66 +1095,120 @@ async fn ask_one(conn: &mut Conn, admission: &Admission, ask: &Ask) -> Result<Re
     for statement in &ask.statements {
         conn.execute(statement).await.map_err(failed)?;
     }
-    judge(conn, admission, &ask.shape)
+    let binding = judge(conn, admission, &ask.shape)
         .await
         .ok_or(NOT_ADMITTED)?;
-    // Each column of `conkey`, followed through arrays and domains to the
-    // enum it may hold.
+    // The catalog records no type for an array constructor, and the tree names
+    // none for a `reg*` constant, so both are read.
+    let in_tree: Vec<String> = binding.types.iter().map(u32::to_string).collect();
+    // Each column of `conkey`, and each type named, followed through arrays,
+    // domains, ranges and composite fields to what it holds.
     let rows = conn
         .query_with(
             &format!(
-                "WITH RECURSIVE held(attnum, name, type) AS (\n\
-                 \x20   SELECT k.n, a.attname, a.atttypid FROM pg_catalog.pg_constraint AS c\n\
-                 \x20     CROSS JOIN LATERAL pg_catalog.unnest(c.conkey) AS k(n)\n\
-                 \x20     LEFT JOIN pg_catalog.pg_attribute AS a\n\
-                 \x20       ON a.attrelid = c.conrelid AND a.attnum = k.n\n\
+                "WITH RECURSIVE bound(oid, relation, keys) AS (\n\
+                 \x20   SELECT c.oid, c.conrelid, c.conkey FROM pg_catalog.pg_constraint AS c\n\
                  \x20    WHERE c.conrelid = $1::pg_catalog.text::pg_catalog.regclass\n\
                  \x20      AND c.conname = '{READS}'\n\
+                 ), held(attnum, name, type) AS (\n\
+                 \x20   SELECT k.n, a.attname, a.atttypid FROM bound AS b\n\
+                 \x20     CROSS JOIN LATERAL pg_catalog.unnest(b.keys) AS k(n)\n\
+                 \x20     LEFT JOIN pg_catalog.pg_attribute AS a\n\
+                 \x20       ON a.attrelid = b.relation AND a.attnum = k.n\n\
                  \x20   UNION ALL\n\
-                 \x20   SELECT h.attnum, h.name,\n\
-                 \x20          CASE WHEN t.typtype = 'd' THEN t.typbasetype ELSE t.typelem END\n\
+                 \x20   SELECT NULL::pg_catalog.int2, NULL::pg_catalog.name, named.type FROM (\n\
+                 \x20       SELECT d.refobjid FROM pg_catalog.pg_depend AS d\n\
+                 \x20         JOIN bound AS b ON d.objid = b.oid\n\
+                 \x20        WHERE d.classid = 'pg_catalog.pg_constraint'::pg_catalog.regclass\n\
+                 \x20          AND d.refclassid = 'pg_catalog.pg_type'::pg_catalog.regclass\n\
+                 \x20       UNION SELECT pg_catalog.unnest($2::pg_catalog.text::pg_catalog.oid[])\n\
+                 \x20     ) AS named(type)\n\
+                 \x20   UNION ALL\n\
+                 \x20   SELECT h.attnum, h.name, part.type\n\
                  \x20     FROM held AS h JOIN pg_catalog.pg_type AS t ON t.oid = h.type\n\
-                 \x20    WHERE t.typtype = 'd' OR t.typcategory = 'A'\n\
+                 \x20     CROSS JOIN LATERAL (\n\
+                 \x20       SELECT CASE WHEN t.typtype = 'd' THEN t.typbasetype ELSE t.typelem END\n\
+                 \x20        WHERE t.typtype = 'd' OR t.typcategory = 'A'\n\
+                 \x20       UNION ALL\n\
+                 \x20       SELECT a.atttypid FROM pg_catalog.pg_attribute AS a\n\
+                 \x20        WHERE t.typtype = 'c' AND a.attrelid = t.typrelid\n\
+                 \x20          AND a.attnum > 0 AND NOT a.attisdropped\n\
+                 \x20       UNION ALL\n\
+                 \x20       SELECT r.rngsubtype FROM pg_catalog.pg_range AS r\n\
+                 \x20        WHERE t.oid IN (r.rngtypid, r.rngmultitypid)\n\
+                 \x20     ) AS part(type)\n\
                  )\n\
                  SELECT h.attnum::pg_catalog.int4 AS attnum, h.name::pg_catalog.text AS name,\n\
-                 \x20      n.nspname::pg_catalog.text AS enum_schema,\n\
-                 \x20      e.typname::pg_catalog.text AS enum_name\n\
+                 \x20      n.nspname::pg_catalog.text AS type_schema,\n\
+                 \x20      t.typname::pg_catalog.text AS type_name,\n\
+                 \x20      COALESCE(t.typtype = 'e', false) AS is_enum\n\
                  \x20 FROM held AS h\n\
-                 \x20 LEFT JOIN pg_catalog.pg_type AS e ON e.oid = h.type AND e.typtype = 'e'\n\
-                 \x20 LEFT JOIN pg_catalog.pg_namespace AS n ON n.oid = e.typnamespace;"
+                 \x20 LEFT JOIN pg_catalog.pg_type AS t ON t.oid = h.type\n\
+                 \x20 LEFT JOIN pg_catalog.pg_namespace AS n ON n.oid = t.typnamespace;"
             ),
-            &[Param::Str(&ask.shape)],
+            &[
+                Param::Str(&ask.shape),
+                Param::Str(&format!("{{{}}}", in_tree.join(","))),
+            ],
         )
         .await
         .map_err(failed)?;
     let unreadable = "its read set could not be asked: a column it reads is unreadable";
-    let mut reads = ReadSet::default();
+    let mut reads = ReadSet {
+        runs_code: binding.runs_code,
+        ..Default::default()
+    };
     for row in &rows {
-        let attnum: i32 = row.try_get("attnum").ok().flatten().ok_or(unreadable)?;
+        // `None` for a type that is named rather than read from a column.
+        let attnum: Option<i32> = row.try_get("attnum").map_err(|_| unreadable)?;
         // 0 is the whole row, and a negative number a system column.
-        if attnum <= 0 {
+        if attnum.is_some_and(|n| n <= 0) {
             reads.beyond = true;
             continue;
         }
-        let name: &str = row.try_get("name").ok().flatten().ok_or(unreadable)?;
-        reads.columns.insert(name.into());
+        if attnum.is_some() {
+            let name: &str = row.try_get("name").ok().flatten().ok_or(unreadable)?;
+            reads.columns.insert(name.into());
+        }
         let text = |column: &str| row.try_get::<&str>(column).map_err(|_| unreadable);
-        if let (Some(schema), Some(of)) = (text("enum_schema")?, text("enum_name")?) {
-            reads.enums.insert((schema.to_owned(), of.to_owned()));
+        if let (Some(schema), Some(of)) = (text("type_schema")?, text("type_name")?) {
+            let of = (schema.to_owned(), of.to_owned());
+            if row.try_get::<bool>("is_enum").ok().flatten() == Some(true) {
+                reads.enums.insert(of.clone());
+            }
+            if attnum.is_none() {
+                reads.named.insert(of);
+            }
         }
     }
     Ok(reads)
 }
 
+/// What an admitted binding names and runs by itself.
+struct Binding {
+    /// Every type its tree names.
+    types: BTreeSet<u32>,
+    /// It calls a user routine or operator, checks a domain, or reads text
+    /// into a user type, which can check one inside it.
+    runs_code: bool,
+}
+
 /// Judges the routines the expression bound on `shape` calls, as apply's vet
 /// judges a table expression (DEC-2563.2). Apply's vet binds it over the
 /// stored types; a type an earlier step changes can give it another routine,
-/// and this binding is the one a copy evaluates.
-async fn judge(conn: &mut Conn, admission: &Admission, shape: &str) -> Option<()> {
+/// and this binding is the one a copy evaluates. `None` where it is not
+/// admitted or cannot be judged.
+async fn judge(conn: &mut Conn, admission: &Admission, shape: &str) -> Option<Binding> {
     let rows = conn
         .query_with(
             &format!(
-                "SELECT c.conbin::pg_catalog.text AS tree FROM pg_catalog.pg_constraint AS c\n\
+                "SELECT c.conbin::pg_catalog.text AS tree,\n\
+                 \x20      EXISTS (SELECT FROM pg_catalog.pg_depend AS d\n\
+                 \x20        WHERE d.classid = 'pg_catalog.pg_constraint'::pg_catalog.regclass\n\
+                 \x20          AND d.objid = c.oid\n\
+                 \x20          AND d.refclassid IN ('pg_catalog.pg_proc'::pg_catalog.regclass,\n\
+                 \x20              'pg_catalog.pg_operator'::pg_catalog.regclass)) AS calls\n\
+                 \x20 FROM pg_catalog.pg_constraint AS c\n\
                  \x20WHERE c.conrelid = $1::pg_catalog.text::pg_catalog.regclass\n\
                  \x20  AND c.conname = '{READS}';"
             ),
@@ -1129,12 +1216,14 @@ async fn judge(conn: &mut Conn, admission: &Admission, shape: &str) -> Option<()
         )
         .await
         .ok()?;
-    let tree: &str = rows.first()?.try_get("tree").ok().flatten()?;
+    let row = rows.first()?;
+    let tree: &str = row.try_get("tree").ok().flatten()?;
+    let calls: bool = row.try_get("calls").ok().flatten()?;
     let used = Use {
         ty: shape.to_owned(),
         part: Part::TableExpression,
     };
-    judge_trees(
+    let judged = judge_trees(
         conn,
         admission,
         vec![(used, tree.to_owned())],
@@ -1142,8 +1231,19 @@ async fn judge(conn: &mut Conn, admission: &Admission, shape: &str) -> Option<()
         &str::to_owned,
     )
     .await
-    .ok()
-    .map(drop)
+    .ok()?;
+    // The first tree is this expression's own; the judgement appends the
+    // bodies it proved.
+    let (_, bound) = judged.bounds.into_iter().next()?;
+    Some(Binding {
+        runs_code: calls
+            || !bound.domain_coercions.is_empty()
+            || bound
+                .input_coercions
+                .iter()
+                .any(|oid| !is_builtin(Oid::from(*oid))),
+        types: bound.types,
+    })
 }
 
 #[cfg(test)]

@@ -6978,3 +6978,25 @@ A rebuilt domain's checks need no second judgement, since the replacement binds
 them as apply's vet of the domain does. That vet's result now holds: a domain a
 retype rebuilds that is refused or cannot be bound leaves every probe of the
 plan unrun, as other expressions do.
+
+<a id="dec-3442-8"></a>
+
+**DEC-3442.8. A check is left where it reaches past its columns into what an earlier step replaces (#3442).**
+`conkey` names the columns a check reads, not what else it meets. A copy, like
+the stored table, holds the types and labels as they are before the plan: a
+rebuilt type's replacement is another type than the one `NULL::app.state` names,
+and `enum_first(NULL::app.e)` still gives the old label. So the ask also reads
+what the binding names and runs, from both places, since neither is complete
+(measured on 16 and 18): `pg_depend` has the target of a `reg*` constant, which
+the tree holds only as a value, and the tree has the type of an array
+constructor, which `pg_depend` does not record. The types are followed through
+arrays, domains, ranges and composite fields. A check is unchecked by name where
+it names a type an earlier step rebuilds; where an enum it reaches has a label
+renamed; and, while any enum is rebuilt or has a label renamed, where it runs
+code that is not read: a user routine or operator, a domain coercion, or text
+read into a user type, which checks a domain inside it with no node saying so.
+A generated column is computed in a copy under the same rules.
+
+Left: `pg_typeof(column)::text` compared with a string names no type, so after a
+rebuild the copy answers with the replacement's name; and a copy's enum lacks a
+value an earlier step adds, which `enum_last(NULL::app.e)` would show.

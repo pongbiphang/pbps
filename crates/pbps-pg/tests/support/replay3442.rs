@@ -1420,3 +1420,246 @@ async fn a_retype_onto_an_unadmitted_overload_leaves_the_check_unevaluated() {
         conn.execute(&format!("DROP ROLE {owner}")).await.unwrap();
     }
 }
+
+/// How the pre-flight answers the check `name`: counted, or why not.
+fn outcome(report: &Preflight, name: &str) -> String {
+    let about = format!("new check {name} ");
+    report
+        .unchecked
+        .iter()
+        .find(|u| u.description.starts_with(&about))
+        .map_or_else(
+            || {
+                of_check(report, name);
+                "counted".to_owned()
+            },
+            |u| u.reason.clone(),
+        )
+}
+
+/// A check reaches types, labels and code that no column of its `conkey`
+/// shows. A copy holds those as they were before the earlier steps.
+#[tokio::test]
+#[ignore = "needs live PostgreSQL 16 and 18; run scripts/live-tests-pg.sh"]
+async fn a_check_reaching_past_its_columns_is_not_judged_on_what_the_plan_replaces() {
+    const NAMED: &str = "it names a type an earlier step rebuilds, which a copy cannot hold";
+    const LABELS: &str = "an earlier step renames labels of an enum it reads";
+    const CODE: &str = "a routine it calls may read labels an earlier step renames";
+    for server in servers() {
+        let mut conn = on(&server).await;
+        let s = "replay3442_check_reached";
+        fresh(&mut conn, s).await;
+        conn.execute(&format!(
+            "CREATE TYPE {s}.state AS ENUM ('a', 'b');
+             CREATE TYPE {s}.other AS ENUM ('x');
+             CREATE FUNCTION {s}.b_is_first(integer) RETURNS boolean LANGUAGE plpgsql
+               SET search_path = ''
+               AS $$ BEGIN RETURN $1 >= 0 AND enum_first(NULL::{s}.state)::text = 'b'; END $$;
+             CREATE TABLE {s}.items (state {s}.state, qty integer);
+             INSERT INTO {s}.items VALUES ('a', 0), ('b', 1);"
+        ))
+        .await
+        .unwrap();
+        let t = TableName::new(s, "items");
+        let table = format!("{s}.items");
+        let of: Uid = "y_000001".parse().unwrap();
+        let step = |step| {
+            Change::TypeValue(TypeValueChange::EnumRebuild {
+                uid: of.clone(),
+                name: format!("{s}.state").parse().unwrap(),
+                tmp: format!("{s}.pbps_rebuild_y_000001").parse().unwrap(),
+                step,
+            })
+        };
+        let rebuilt = [
+            // The catalog records the type of the first two; only the tree
+            // names the array constructor's.
+            (
+                "ck_typeof",
+                format!("pg_typeof(state) = pg_typeof(NULL::{s}.state)"),
+                NAMED,
+            ),
+            (
+                "ck_reg",
+                format!("pg_typeof(state) = '{s}.state'::regtype"),
+                NAMED,
+            ),
+            (
+                "ck_array",
+                format!("enum_first((ARRAY[]::{s}.state[])[1]) IS NOT NULL"),
+                NAMED,
+            ),
+            // Its body names the type, which no catalog row records.
+            (
+                "ck_call",
+                format!("{s}.b_is_first(qty)"),
+                "a routine it calls may read a type an earlier step rebuilds",
+            ),
+            (
+                "ck_beside",
+                format!("qty::text <> COALESCE((NULL::{s}.other)::text, '0')"),
+                "counted",
+            ),
+        ];
+        let mut changes = vec![
+            step(EnumRebuildStep::Create {
+                definition: Box::new(ManagedType::Enum {
+                    values: vec!["b".into(), "a".into()],
+                }),
+                removed: Vec::new(),
+                ordinal: 0,
+                over: None,
+                why: None,
+            }),
+            step(EnumRebuildStep::Retype {
+                column_uid: uid("state"),
+                column: t.column("state"),
+                to: ty(&format!("{s}.state")),
+                array: false,
+                values: Box::new(ValueChange::Relabel {
+                    removed: Vec::new(),
+                }),
+            }),
+        ];
+        changes.extend(rebuilt.iter().map(|(name, p, _)| check(&t, name, p)));
+        let report = asking(&mut conn, &set(changes), &[t.column("qty")]).await;
+        let answered: Vec<_> = rebuilt
+            .iter()
+            .map(|(name, ..)| (*name, outcome(&report, name)))
+            .collect();
+        let expected: Vec<_> = rebuilt
+            .iter()
+            .map(|(name, _, why)| (*name, (*why).to_owned()))
+            .collect();
+        assert_eq!(answered, expected);
+        assert_eq!(broken(&mut conn, &report, "ck_beside").await, 1);
+        let steps = format!(
+            "CREATE TYPE {s}.next AS ENUM ('b', 'a');
+             ALTER TABLE {table} ALTER COLUMN state TYPE {s}.next USING state::text::{s}.next;
+             DROP TYPE {s}.state;
+             ALTER TYPE {s}.next RENAME TO state;"
+        );
+        for (name, predicate, why) in &rebuilt {
+            if *why != "counted" {
+                let ran = check_taken(&mut conn, &steps, &table, predicate).await;
+                assert!(ran.is_ok(), "{name}: {ran:?}");
+            }
+        }
+        drop_schema(&mut conn, s).await;
+
+        fresh(&mut conn, s).await;
+        conn.execute(&format!(
+            "CREATE TYPE {s}.e AS ENUM ('old');
+             CREATE TYPE {s}.other AS ENUM ('x');
+             CREATE TYPE {s}.held AS (m {s}.e);
+             CREATE TYPE {s}.span AS RANGE (subtype = {s}.e);
+             CREATE DOMAIN {s}.labelled AS text CHECK (VALUE = enum_first(NULL::{s}.e)::text);
+             CREATE FUNCTION {s}.first_is_new(bigint) RETURNS boolean LANGUAGE plpgsql
+               SET search_path = ''
+               AS $$ BEGIN RETURN $1 > 0 AND enum_first(NULL::{s}.e)::text = 'new'; END $$;
+             CREATE FUNCTION {s}.above_one(bigint) RETURNS boolean LANGUAGE plpgsql
+               SET search_path = '' AS $$ BEGIN RETURN $1 > 1; END $$;
+             CREATE TYPE {s}.boxed AS (d {s}.labelled);
+             CREATE FUNCTION {s}.same_while_new(integer, integer) RETURNS boolean LANGUAGE plpgsql
+               SET search_path = ''
+               AS $$ BEGIN RETURN $1 = $2 AND enum_first(NULL::{s}.e)::text = 'new'; END $$;
+             CREATE OPERATOR {s}.=== (
+               FUNCTION = {s}.same_while_new, LEFTARG = integer, RIGHTARG = integer);
+             CREATE TABLE {s}.items (qty integer, held {s}.held, span {s}.span);
+             INSERT INTO {s}.items
+               VALUES (1, ROW('old'), '[old,old]'), (2, ROW('old'), '[old,old]');"
+        ))
+        .await
+        .unwrap();
+        let relabelled = [
+            (
+                "ck_first",
+                format!("qty > 0 AND enum_first(NULL::{s}.e)::text = 'new'"),
+                LABELS,
+            ),
+            // Its `conkey` column is a composite that holds the enum.
+            (
+                "ck_field",
+                "qty > 0 AND held::text = '(new)'".into(),
+                LABELS,
+            ),
+            // Likewise a range: `lower(span)` would show the enum in the tree.
+            (
+                "ck_range",
+                "qty > 0 AND span::text = '[new,new]'".into(),
+                LABELS,
+            ),
+            // Reading the text checks the domain inside, with no node for it.
+            (
+                "ck_input",
+                format!("qty > 0 AND ('(' || left('new' || qty, 3) || ')')::{s}.boxed IS NOT NULL"),
+                CODE,
+            ),
+            (
+                "ck_operator",
+                format!("qty::integer OPERATOR({s}.===) qty::integer"),
+                CODE,
+            ),
+            ("ck_routine", format!("{s}.first_is_new(qty)"), CODE),
+            (
+                "ck_domain",
+                format!("qty > 0 AND 'new'::{s}.labelled IS NOT NULL"),
+                CODE,
+            ),
+            (
+                "ck_beside",
+                format!("qty > 1 AND enum_first(NULL::{s}.other)::text = 'x'"),
+                "counted",
+            ),
+        ];
+        let relabel = Change::TypeValue(TypeValueChange::RenameEnumValue {
+            uid: "y_000002".parse().unwrap(),
+            name: format!("{s}.e").parse().unwrap(),
+            from: "old".into(),
+            to: "new".into(),
+            ordinal: 0,
+            retained: Vec::new(),
+            definition: Box::new(ManagedType::Enum {
+                values: vec!["new".into()],
+            }),
+        });
+        let widened = retype(&t, "qty", "integer", "bigint", None);
+        let mut changes = vec![relabel, widened.clone()];
+        changes.extend(relabelled.iter().map(|(name, p, _)| check(&t, name, p)));
+        let report = asking(
+            &mut conn,
+            &set(changes),
+            &[t.column("held"), t.column("span")],
+        )
+        .await;
+        let answered: Vec<_> = relabelled
+            .iter()
+            .map(|(name, ..)| (*name, outcome(&report, name)))
+            .collect();
+        let expected: Vec<_> = relabelled
+            .iter()
+            .map(|(name, _, why)| (*name, (*why).to_owned()))
+            .collect();
+        assert_eq!(answered, expected);
+        assert_eq!(broken(&mut conn, &report, "ck_beside").await, 1);
+        let steps = format!(
+            "ALTER TYPE {s}.e RENAME VALUE 'old' TO 'new';
+             ALTER TABLE {table} ALTER COLUMN qty TYPE bigint;"
+        );
+        for (name, predicate, why) in &relabelled {
+            if *why != "counted" {
+                let ran = check_taken(&mut conn, &steps, &table, predicate).await;
+                assert!(ran.is_ok(), "{name}: {ran:?}");
+            }
+        }
+
+        // The same routine-calling shape with no label renamed is counted.
+        let changes = set(vec![
+            widened,
+            check(&t, "ck_above", &format!("{s}.above_one(qty)")),
+        ]);
+        let report = asking(&mut conn, &changes, &[]).await;
+        assert_eq!(broken(&mut conn, &report, "ck_above").await, 1);
+        drop_schema(&mut conn, s).await;
+    }
+}
