@@ -4093,3 +4093,31 @@ nothing, and then the trait drops the defaults.
   from its layout: the in-place add keeps its line (`"a" integer, "c" text`),
   the rebuild writes one column to a line. Only whitespace differs, so the
   flow test compares the stored text with its whitespace squeezed.
+
+<a id="dec-3311-1"></a>
+
+**DEC-3311.1. A rebuild's precheck reads the catalog once, in its own transaction, and takes the table flags from the listing (#3311).**
+
+- **The moment is the rule.** DEC-2950.27 asks the database before the
+  rebuild's first statement what the statements would lose in silence, and
+  DEC-3291.1 has it read the order of the table's parts again then. The precheck
+  made two readings of the whole catalog for that, one for what the table holds
+  that the model cannot and one for the order of its parts, so a plan of N
+  rebuilds on N tables read N x 2 x N tables (measured on a release build,
+  `report-name.md` of the measurement: 85% of the rehearsal and of the apply).
+  It now takes one reading at the place where the first was taken, for this
+  rebuild alone, and both answers come from it. Nothing between the two old
+  readings wrote, so they saw one state. A reading is never carried from an
+  earlier step or from the plan: an earlier rebuild of the same plan has changed
+  `sqlite_schema` and the order, which is what the precheck exists to see.
+- **The flags come from the row that listed the table.** `PRAGMA
+  table_list('<name>')` walks every table of the schema for one name (measured:
+  11.5 us at 400 tables, 76.8 us at 3,200), and the reading already held that
+  row from `PRAGMA main.table_list`. A table gone between the listing and its
+  columns has no column, which no table has, so it is still the error "listed
+  by the catalog and then not found". The named question stays for the one
+  caller with no listing row (`sqlite_stat1`, once per precheck).
+- **What is not changed:** the reading is still of the whole database, so the
+  cost of a plan of N rebuilds is still N x N reads of one table's pragmas; only
+  a precheck that reads its own table would end that, and it needs the parents'
+  keys for implicit references, which is not decided here.

@@ -24,6 +24,8 @@
 //! place, and nothing answers in a statement's, so such a database is read like
 //! any other, those objects included.
 
+use std::collections::HashMap;
+
 use pbps_db::DbError;
 use pbps_db::catalog::Pulled;
 use pbps_db::sqlite::{Connection, Version};
@@ -95,8 +97,16 @@ fn unreadable(what: &str, name: &str) -> DbError {
     ))
 }
 
+#[cfg(test)]
+thread_local! {
+    /// The times [`read_raw`] has read the whole catalog on this thread.
+    pub(crate) static CATALOG_READS: std::cell::Cell<usize> = const { std::cell::Cell::new(0) };
+}
+
 /// Runs the queries. Sorted by name, whatever order the engine answers in.
 pub(crate) fn read_raw(c: &Connection) -> Result<RawCatalog, DbError> {
+    #[cfg(test)]
+    CATALOG_READS.with(|count| count.set(count.get() + 1));
     let version = c.version()?;
     if version < NEEDED {
         return Err(DbError::Refused(format!(
@@ -114,12 +124,14 @@ pub(crate) fn read_raw(c: &Connection) -> Result<RawCatalog, DbError> {
         let sql = (r.integer(3)? == 0).then(|| r.text(4).map(str::to_owned)).transpose()?;
         stored.push((r.text(0)?.to_owned(), r.text(1)?.to_owned(), r.text(2)?.to_owned(), sql));
     }
-    let text_of = |kind: &str, name: &str| {
-        stored
-            .iter()
-            .find(|(k, n, _, _)| k == kind && n == name)
-            .and_then(|(_, _, _, sql)| sql.clone())
-    };
+    // A map built once: a scan for each table makes a reading cost the square
+    // of the tables (#3311). The first of two objects of one kind and name
+    // wins, as the scan it replaces took it.
+    let mut texts: HashMap<(&str, &str), &Option<String>> = HashMap::new();
+    for (kind, name, _, sql) in &stored {
+        texts.entry((kind, name)).or_insert(sql);
+    }
+    let text_of = |kind: &str, name: &str| texts.get(&(kind, name)).and_then(|sql| (*sql).clone());
     let mut listed: Vec<String> = Vec::new();
     for r in pragma::by_name(pragma::tables(c)?, table_list::NAME)? {
         let (name, kind) = (
@@ -142,7 +154,7 @@ pub(crate) fn read_raw(c: &Connection) -> Result<RawCatalog, DbError> {
                 let sql = text_of("table", &name).ok_or_else(|| unreadable("table", &name))?;
                 // Listed a moment ago in this snapshot and not there now cannot
                 // be told from a table with no columns, so it is an error.
-                let Some(facts) = facts::read(c, &name)? else {
+                let Some(facts) = facts::read_listed(c, &name, &r)? else {
                     return Err(DbError::BadRow(format!(
                         "the table `{}` is listed by the catalog and then not found",
                         Escaped(&name)
