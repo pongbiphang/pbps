@@ -4059,3 +4059,37 @@ nothing, and then the trait drops the defaults.
   foreign keys off (the rebuild's precheck refuses otherwise), so no measured
   comparison with them on is made: the plain rename rewrites the child's key in
   both states, as measured.
+
+<a id="dec-3544-5"></a>
+
+**DEC-3544.5. A `NOT NULL` column with no default is written by the rebuild, and the copy refuses a table that has rows (#3544, row 8, first half).**
+
+- **The rule is the maintainer's** (M5, #2950, 2026-12-03): the rebuild is
+  planned, and the copy refuses when the table has rows. A plan cannot know the
+  rows offline, and the other half of row 8, a default no `ADD COLUMN` takes,
+  is not decided here and is refused as before.
+- **What one plan is.** The rebuild writes the new table with the column
+  `NOT NULL` and the copy does not list it (the mechanism a column the rebuild
+  alone writes already has, DEC-3544.1). A table with no row takes it; a table
+  with rows fails the copy with the engine's own words, `NOT NULL constraint
+  failed`, the transaction rolls back and nothing is changed. The rehearsal says
+  so when the plan is made; a plan made with `--no-rehearse` is refused by
+  `apply` in the same words, as every copy the rows cannot take is (a new
+  `NOT NULL` over a NULL, a key over duplicates).
+- **No plan-time refusal on the row count.** Two plans refuse the same way (the
+  column nullable, then `NOT NULL`: the second fails on rows) and the rule
+  above says the copy decides; a count at plan time would be a second place that
+  says what the copy says.
+- **How the differ tells it apart.** `moved()` counts an added column that only
+  a rebuild can write, unless the dialect no longer asks the rebuild once the
+  column may hold NULL: then `NOT NULL` with no default was the only reason. A
+  default `ADD COLUMN` refuses and a name of the rowid still ask it, and are
+  refused as before (a `NOT NULL` column with such a default too).
+- **Kept refused by a fact:** a column replaced under its own name that is added
+  this way ("the rebuild itself would write the new column", DEC-3544.3).
+- **Where one plan differs from two.** On an empty table the one plan and the
+  two (the column added nullable, then made `NOT NULL`) leave the same columns,
+  rows, rowids and integrity result, and the same stored `CREATE TABLE` apart
+  from its layout: the in-place add keeps its line (`"a" integer, "c" text`),
+  the rebuild writes one column to a line. Only whitespace differs, so the
+  flow test compares the stored text with its whitespace squeezed.

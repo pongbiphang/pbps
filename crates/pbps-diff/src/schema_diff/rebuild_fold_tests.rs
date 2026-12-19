@@ -592,19 +592,33 @@ fn a_change_of_name_or_column_beside_a_rebuild_is_refused_by_name() {
     // A column no statement adds or drops as declared.
     for declared in [
         c(|c| c.value_source = ValueSource::Default("now()".into())),
-        c(|c| c.nullable = false),
+        // Both a default no `ADD COLUMN` takes and `NOT NULL`: the default is
+        // what still asks the rebuild once the column may hold NULL.
+        c(|c| {
+            c.value_source = ValueSource::Default("now()".into());
+            c.nullable = false;
+        }),
     ] {
         assert_eq!(
             refused(&plain, &declared, "t"),
             not_built("add the column `c`")
         );
     }
+    // A `NOT NULL` column with no default is the rebuild's to write, beside the
+    // retype and alone: planned, with the column as a part of the rebuild
+    // (DEC-3544.5).
     let mut required = added.0.clone();
     required.tables.get_mut(&name("t")).unwrap().columns[2].nullable = false;
-    assert_eq!(
-        refused(&plain, &(required, added.1.clone()), "t"),
-        not_built("add the column `c`")
+    let planned = plan(
+        &plain,
+        &(required.clone(), added.1.clone()),
+        &facts(&[("t", 1)]),
     );
+    assert!(steps(&planned).contains(&"rebuild table t".to_owned()));
+    let mut beside = (required, added.1.clone());
+    beside.0.tables.get_mut(&name("t")).unwrap().columns[0].ty = "bigint".parse().unwrap();
+    let planned = plan(&plain, &beside, &facts(&[("t", 1)]));
+    assert!(steps(&planned).contains(&"rebuild table t".to_owned()));
     let rowid = side(&[(
         "t",
         &[("a", "int", "a"), ("b", "int", "b"), ("rowid", "int", "r")],
@@ -617,8 +631,8 @@ fn a_change_of_name_or_column_beside_a_rebuild_is_refused_by_name() {
         refused(&rowid, &plain, "t"),
         not_built("drop the column `rowid`")
     );
-    // Beside a column only a rebuild could add, one `ADD COLUMN` takes is not
-    // named.
+    // Beside a column only a rebuild could add, one that is the rebuild's to
+    // write (`NOT NULL`, no default) is not named, nor one `ADD COLUMN` takes.
     let mut both = side(&[(
         "t",
         &[
@@ -629,7 +643,9 @@ fn a_change_of_name_or_column_beside_a_rebuild_is_refused_by_name() {
         ],
     )]);
     both.0.tables.get_mut(&name("t")).unwrap().columns[3].nullable = false;
-    assert_eq!(refused(&plain, &both, "t"), not_built("add the column `d`"));
+    both.0.tables.get_mut(&name("t")).unwrap().columns[2].value_source =
+        ValueSource::Default("now()".into());
+    assert_eq!(refused(&plain, &both, "t"), not_built("add the column `c`"));
 }
 
 /// `ADD COLUMN` appends a column and moves no name, so a rebuild beside it is

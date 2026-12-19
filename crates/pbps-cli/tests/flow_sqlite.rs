@@ -2992,9 +2992,12 @@ fn a_column_added_beside_a_retype_in_place_follows_the_edit() {
         let columns = format!("  name: {{type: text}}\n  note: {note}\n");
         declare(&p, &[("parts", &columns, PARTS_INDEXED)], &[]);
     };
+    // A required column is the rebuild's to write (DEC-3544.5), so this table,
+    // which holds a trigger the rebuild does not restore yet, is refused by that
+    // fact and no longer for the add.
     declared("{type: text, nullable: false}");
     assert_eq!(code(&p.pbps(&["plan"])), 0);
-    refused_against_the_database(&p, &not_built("add the column `note`"));
+    refused_against_the_database(&p, "which a rebuild does not restore yet");
 
     declared("{type: text}");
     let (plan, said) = planned(&p, "edit.plan.json", &[]);
@@ -3096,7 +3099,6 @@ fn a_name_an_added_column_takes_is_read_alike_by_one_plan_and_two() {
 #[test]
 fn a_refusal_beside_a_column_change_promises_no_route() {
     let both = "  a: {type: integer}\n  b: {type: text}\n";
-    let retyped = "  a: {type: text}\n  b: {type: text}\n";
     let c = "  a: {type: integer}\n  b: {type: text}\n  c: {type: text}\n";
 
     // A new column with a foreign key on it: the column stands beside a
@@ -3110,26 +3112,13 @@ fn a_refusal_beside_a_column_change_promises_no_route() {
     one_plan(&p, "reference.plan.json", "constraint,table-rebuild");
 
     // A column `ADD COLUMN` does not take as declared, alone or beside a retype.
-    for (tag, rest, declared) in [
-        (
-            "route-now",
-            both,
-            "{type: text, default: CURRENT_TIMESTAMP}",
-        ),
-        ("route-required", both, "{type: text, nullable: false}"),
-        (
-            "route-required-retyped",
-            retyped,
-            "{type: text, nullable: false}",
-        ),
-    ] {
-        let p = a_and_b(tag, "");
-        declare(&p, &[("t", c, "")], &[]);
-        assert_eq!(code(&p.pbps(&["plan"])), 0);
-        let as_declared = format!("{rest}  c: {declared}\n");
-        declare(&p, &[("t", &as_declared, "")], &[]);
-        refused_beside(&p, &not_built("add the column `c`"));
-    }
+    // (`NOT NULL` with no default is not here: the rebuild writes it, DEC-3544.5.)
+    let p = a_and_b("route-now", "");
+    declare(&p, &[("t", c, "")], &[]);
+    assert_eq!(code(&p.pbps(&["plan"])), 0);
+    let as_declared = format!("{both}  c: {{type: text, default: CURRENT_TIMESTAMP}}\n");
+    declare(&p, &[("t", &as_declared, "")], &[]);
+    refused_beside(&p, &not_built("add the column `c`"));
 
     // A name of the rowid, which no statement adds or drops.
     // Nothing committed: the offline plan has no baseline to refuse against,
@@ -7499,7 +7488,7 @@ fn a_check_the_plan_drops_that_reads_the_replaced_column_is_judged_by_the_engine
     );
 }
 
-const RENAME_ALLOW: &str = "rename,destructive,narrowing,constraint,table-rebuild";
+const RENAME_ALLOW: &str = "rename,destructive,narrowing,constraint,not-null,table-rebuild";
 
 /// The declarations of a table `name` of `id`, `a` (of type `a`) and `b`, an
 /// index on `a`, a child table that references it, a view and a trigger of
@@ -7775,6 +7764,10 @@ fn renamed_one_against_two(
         p
     };
     let intend = |p: &SqliteProject| {
+        // A route with no intent has nothing to record.
+        if intent.is_empty() {
+            return;
+        }
         let mut args = vec!["intent"];
         args.extend_from_slice(intent);
         let out = p.pbps(&args);
@@ -7809,7 +7802,23 @@ fn renamed_one_against_two(
         .collect()
     };
     let made = read(&one);
-    assert_eq!(made, read(&two), "{tag}");
+    // Where a column is added as a nullable one in place and made required by
+    // a rebuild, the stored text keeps the line the in-place add wrote; the
+    // rebuild writes its own layout (DEC-3544.5). Only the layout differs, so
+    // the `nn-` cases compare the text with its whitespace squeezed.
+    let squeeze = |rows: Vec<Vec<String>>| -> Vec<Vec<String>> {
+        if !tag.starts_with("nn-") {
+            return rows;
+        }
+        rows.into_iter()
+            .map(|row| {
+                row.iter()
+                    .map(|cell| cell.split_whitespace().collect::<Vec<_>>().join(" "))
+                    .collect()
+            })
+            .collect()
+    };
+    assert_eq!(squeeze(made.clone()), squeeze(read(&two)), "{tag}");
     assert_eq!(made[1], ["0"], "{tag}");
     assert_eq!(made[2], ["ok"], "{tag}");
     made
@@ -8097,4 +8106,239 @@ fn the_order_of_children_is_read_under_the_parent_columns_the_database_holds() {
         }
         assert!(!file.exists(), "{tag}: a refused plan is not saved");
     }
+}
+
+const REQUIRED_C: &str = "  c: {type: text, nullable: false}\n";
+const NULLABLE_C: &str = "  c: {type: text}\n";
+
+/// A `NOT NULL` column with no default beside what needs the rebuild, on a
+/// table with no row, is what the two plans (the column nullable, then
+/// required) leave: the rebuild writes it and the copy has nothing to refuse
+/// (DEC-3544.5).
+#[test]
+fn a_required_column_with_no_default_is_added_beside_a_rebuild_as_two_plans_do() {
+    let table = |name: &str, a: &str, extra: &str| yaml_table(name, &format!("{a}{extra}"), "");
+    let none: &[&str] = &[];
+    // Beside a retype.
+    renamed_one_against_two(
+        "nn-retype",
+        (
+            none,
+            &[("main.t.yml", table("t", INT_A, ""))],
+            &[("main.t.yml", table("t", INT_A, NULLABLE_C))],
+            &[("main.t.yml", table("t", TEXT_A, REQUIRED_C))],
+        ),
+        &[],
+        "SELECT 1",
+        &[],
+    );
+    // Alone: the added column is itself what asks the rebuild.
+    renamed_one_against_two(
+        "nn-alone",
+        (
+            none,
+            &[("main.t.yml", table("t", INT_A, ""))],
+            &[("main.t.yml", table("t", INT_A, NULLABLE_C))],
+            &[("main.t.yml", table("t", INT_A, REQUIRED_C))],
+        ),
+        &[],
+        "SELECT 1",
+        &[],
+    );
+    // Beside an in-place add of another column, and a dropped one.
+    renamed_one_against_two(
+        "nn-add-drop",
+        (
+            none,
+            &[("main.t.yml", table("t", INT_A, "  e: {type: text}\n"))],
+            &[(
+                "main.t.yml",
+                table("t", INT_A, &format!("{NULLABLE_C}  d: {{type: text}}\n")),
+            )],
+            &[(
+                "main.t.yml",
+                table("t", TEXT_A, &format!("{REQUIRED_C}  d: {{type: text}}\n")),
+            )],
+        ),
+        &["--drop", "main.t.e", "gone"],
+        "SELECT 1",
+        &[],
+    );
+    // Beside a rename of the table.
+    renamed_one_against_two(
+        "nn-rename",
+        (
+            &["main.t.yml"],
+            &[("main.t.yml", table("t", INT_A, ""))],
+            &[("main.w.yml", table("w", INT_A, NULLABLE_C))],
+            &[("main.w.yml", table("w", TEXT_A, REQUIRED_C))],
+        ),
+        &["--rename-table", "main.t", "main.w"],
+        "SELECT 1",
+        &[],
+    );
+}
+
+/// On a table that holds rows the copy refuses, in one plan and in two alike,
+/// and nothing is left changed (M5 of #2950, DEC-3544.5).
+#[test]
+fn a_required_column_with_no_default_is_refused_by_the_copy_when_the_table_has_rows() {
+    let table = |a: &str, extra: &str| yaml_table("t", &format!("{a}{extra}"), "");
+    let build = |tag: &str| {
+        let p = SqliteProject::new(tag);
+        p.write_schema("main.t.yml", &table(INT_A, ""));
+        assert_eq!(code(&p.pbps(&["plan"])), 0);
+        let boot = p.pbps(&["bootstrap", "--db", p.db_str(), "--create"]);
+        assert_eq!(code(&boot), 0, "{}", stderr(&boot));
+        exec_sqlite(&p.db, "INSERT INTO t(id, a) VALUES (1, 5), (2, 6)");
+        committed(&p);
+        p
+    };
+    let held = |p: &SqliteProject| {
+        [
+            "SELECT group_concat(sql, ';') FROM sqlite_schema ORDER BY name",
+            "SELECT id || ':' || a FROM t",
+        ]
+        .map(|sql| names(&p.db, sql))
+    };
+    let said_of = |out: &Output| format!("{}{}", stdout(out), stderr(out));
+
+    // One plan, rehearsed: refused when the plan is made; no file.
+    let one = build("nn-rows-one");
+    one.write_schema("main.t.yml", &table(TEXT_A, REQUIRED_C));
+    one.pbps(&["plan"]);
+    let before = held(&one);
+    let file = one.dir.join("rehearsed.plan.json");
+    let out = one.pbps(&[
+        "plan",
+        "--db",
+        one.db_str(),
+        "--out",
+        file.to_str().unwrap(),
+    ]);
+    eprintln!(
+        "MEASURE one rehearsed: rc={} saved={} {}",
+        code(&out),
+        file.exists(),
+        said_of(&out)
+    );
+    assert_ne!(code(&out), 0);
+    assert!(
+        said_of(&out).contains("NOT NULL constraint failed"),
+        "{}",
+        said_of(&out)
+    );
+    assert!(!file.exists());
+    // Not rehearsed: the plan is written and `apply` refuses it, as it refuses
+    // every copy the rows cannot take, and the file is as it was.
+    let (plan, said) = planned(&one, "nr.plan.json", &["--no-rehearse"]);
+    eprintln!("MEASURE one no-rehearse: {said}");
+    let applied = apply_saved(&one, &plan, RENAME_ALLOW);
+    eprintln!(
+        "MEASURE one apply: rc={} {}",
+        code(&applied),
+        said_of(&applied)
+    );
+    assert_ne!(code(&applied), 0);
+    assert!(
+        said_of(&applied).contains("NOT NULL constraint failed"),
+        "{}",
+        said_of(&applied)
+    );
+    assert_eq!(held(&one), before);
+    let integrity = names(
+        &one.db,
+        "SELECT integrity_check FROM pragma_integrity_check",
+    );
+    assert_eq!(integrity, ["ok"]);
+
+    // Two plans: the first passes (nullable); the second is refused the same.
+    let two = build("nn-rows-two");
+    two.write_schema("main.t.yml", &table(INT_A, NULLABLE_C));
+    one_plan(&two, "first.plan.json", RENAME_ALLOW);
+    two.write_schema("main.t.yml", &table(TEXT_A, REQUIRED_C));
+    two.pbps(&["plan"]);
+    let file = two.dir.join("second.plan.json");
+    let out = two.pbps(&[
+        "plan",
+        "--db",
+        two.db_str(),
+        "--out",
+        file.to_str().unwrap(),
+    ]);
+    eprintln!(
+        "MEASURE two second: rc={} saved={} {}",
+        code(&out),
+        file.exists(),
+        said_of(&out)
+    );
+    assert_ne!(code(&out), 0);
+    assert!(
+        said_of(&out).contains("NOT NULL constraint failed"),
+        "{}",
+        said_of(&out)
+    );
+}
+
+/// What `ADD COLUMN` cannot take for a reason other than the missing default
+/// stays refused by name, with or without `NOT NULL` (DEC-3544.5).
+#[test]
+fn a_required_column_is_still_refused_where_something_else_asks_the_rebuild() {
+    let both = "  a: {type: integer}\n  b: {type: text}\n";
+    let c = "  a: {type: integer}\n  b: {type: text}\n  c: {type: text}\n";
+    for (tag, declared) in [
+        (
+            "nn-now",
+            "{type: text, nullable: false, default: CURRENT_TIMESTAMP}",
+        ),
+        (
+            "nn-expr",
+            "{type: text, nullable: false, default: \"(lower('X'))\"}",
+        ),
+    ] {
+        let p = a_and_b(tag, "");
+        declare(&p, &[("t", c, "")], &[]);
+        assert_eq!(code(&p.pbps(&["plan"])), 0);
+        declare(&p, &[("t", &format!("{both}  c: {declared}\n"), "")], &[]);
+        refused_beside(&p, &not_built("add the column `c`"));
+    }
+    // A name of the rowid.
+    let p = built_from("nn-rowid", &[("t", both, "")]);
+    declare(
+        &p,
+        &[(
+            "t",
+            &format!("{both}  rowid: {{type: integer, nullable: false}}\n"),
+            "",
+        )],
+        &[],
+    );
+    assert_eq!(code(&p.pbps(&["plan"])), 0);
+    refused_against_the_database(&p, &not_built("add the column `rowid`"));
+    // A required column replacing a dropped one under its name: the rebuild
+    // would write the name twice, which the emitter refuses by that fact
+    // (DEC-3544.3), as for any column only a rebuild adds.
+    let p = replaced_column(
+        "nn-replaced",
+        "columns:\n  k: {type: text}\n  y: {type: text}\n",
+        "columns:\n  y: {type: text}\n  z: {type: text}\n",
+        "columns:\n  y: {type: text}\n  k: {type: text, nullable: false}\n",
+        "k",
+    );
+    refused_against_the_database(&p, "the rebuild itself would write the new column");
+    // Negative: with a constant default the column is added in place, and no
+    // rebuild is planned.
+    let p = a_and_b("nn-constant", "");
+    declare(
+        &p,
+        &[(
+            "t",
+            &format!("{both}  c: {{type: text, nullable: false, default: \"'k'\"}}\n"),
+            "",
+        )],
+        &[],
+    );
+    p.pbps(&["plan"]);
+    let (_, said) = planned(&p, "constant.plan.json", &[]);
+    assert!(!said.contains("rebuild table"), "{said}");
 }
