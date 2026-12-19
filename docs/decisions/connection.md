@@ -4474,14 +4474,38 @@ Only triggers, in this decision: see the last bullet for the indexes.
   statements the tool prepares are as before; the error, when there is one, is
   the engine's. The cost is linear and small (measured: 4 ms at 100 tables, 16 ms
   at 800), which is why once per plan and not once per rebuild.
-- **A schema that already fails the test is refused**, by the object the engine
-  names: the test reports one error at a time, so it could not judge what the
-  rebuild writes again behind it. Asked by the precheck of the plan's first
-  rebuild, on the apply connection inside its transaction and in the rehearsal,
-  before the statements, and by no other rebuild of the plan (a test pins the
-  flag and the precheck's questions are the same whatever the number of tables).
-  With `legacy_alter_table` on the test would pass a broken trigger (measured),
-  so then it is an error and not a pass.
+- **A schema the test refuses is refused**, by the object the engine names: the
+  test reports one error at a time, so it could not judge what the rebuild
+  writes again behind it. The words are "SQLite's own schema test, asked before
+  the rebuild, reports: <the engine's words>", which claim nothing about when or
+  by what the schema broke: the precheck of the plan's first rebuild runs after
+  the plan's earlier statements, so an object one of them broke is named in the
+  same words. Asked on the apply connection inside its transaction and in the
+  rehearsal, before the rebuild's statements, and by no other rebuild of the
+  plan (a test pins the flag and the precheck's questions are the same whatever
+  the number of tables). The column it renames is the stored table's own first
+  one, which the columns comparison before it has shown to be the plan's, so the
+  engine's "no such column" is never reported as a broken schema. Both names are
+  quoted before the savepoint opens, so none is left open when a name cannot be
+  quoted. With `legacy_alter_table` on the test would pass a broken trigger
+  (measured), so then it is an error and not a pass.
+- **A rename beside the rebuild never leaves a stale text.** The engine rewrites
+  the stored text of a trigger that names a table or column the plan renames, and
+  a rename (classes 1 and 3) runs before a rebuild (class 5, docs/ORDERING.md),
+  so the text the plan read could be stale at the precheck. Measured through the
+  tool, `plan --db` then apply: a trigger on `t` that names another table or
+  column the plan renames is refused by name before any plan (DEC-3093.6) until
+  the declarations edit it, and an edited one is dropped and made again by the
+  plan, which the drop filter takes out of the list; a name only in a comment or
+  a string is not rewritten by the engine, and the trigger is restated; an
+  added column beside the rebuild leaves the text byte for byte; a rename of the
+  table itself is refused above. The comparison's refusal states the fact that
+  holds in every case, the stored text is not the text the plan holds, and
+  advises nothing. Plan-time cost: `restated_of` is one query on `sqlite_schema`
+  per rebuilt table, which scans it: a micro-measure (system SQLite 3.46.1,
+  tables with an index each and a trigger on every tenth) gives 8 ms for 400
+  tables and 108 ms for 1,600 per pass, quadratic and small; the #3311 harness
+  fixtures were gone and were not rebuilt.
 - **What the test does not see**, accepted and said in the rebuild's line in the
   plan: a column named only in an `UPDATE`'s `SET`, in `UPDATE OF`, and an
   unknown function (measured: each passes the test and fails when the trigger

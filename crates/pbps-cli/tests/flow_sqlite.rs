@@ -9027,3 +9027,133 @@ fn a_required_column_is_still_refused_where_something_else_asks_the_rebuild() {
     let (_, said) = planned(&p, "constant.plan.json", &[]);
     assert!(!said.contains("rebuild table"), "{said}");
 }
+
+const RESTATED_FILE: &str = "\
+CREATE TABLE t (id integer NOT NULL PRIMARY KEY, c integer, d text);
+CREATE TABLE o (id integer NOT NULL, x integer);
+CREATE TRIGGER tt AFTER INSERT ON t FOR EACH ROW
+BEGIN
+  INSERT INTO o(id, x) VALUES (new.id, new.c);
+END;
+INSERT INTO t VALUES (1, 10, 'a'), (2, 20, 'b');
+";
+
+/// What `plan --db` says and whether it wrote a plan, for a project whose `t`
+/// is retyped beside another change.
+fn restated_plan(p: &SqliteProject, name: &str) -> (i32, String, PathBuf) {
+    // Once: a second plan of the same project keeps the retype it has.
+    let declared = std::fs::read_to_string(p.root.join("schema/main.t.yml")).unwrap();
+    if declared.contains("    type: integer\n  d:") {
+        edit_schema(
+            p,
+            "main.t.yml",
+            "    type: integer\n  d:",
+            "    type: text\n  d:",
+        );
+    }
+    let file = p.dir.join(name);
+    let out = p.pbps(&["plan", "--db", p.db_str(), "--out", file.to_str().unwrap()]);
+    (
+        code(&out),
+        format!("{}\n{}", stdout(&out), stderr(&out)),
+        file,
+    )
+}
+
+const RESTATED_ALLOW: &str = "narrowing,table-rebuild,rename";
+
+/// An engine's rename rewrites the stored text of a trigger that names the
+/// renamed table or column, and a rename runs before a rebuild (class 1 and 3
+/// against 5, docs/ORDERING.md). The plan never reaches the rebuild with a
+/// stale text: a trigger that would still name the renamed object is refused by
+/// name before any plan (DEC-3093.6), and one the declarations edit is dropped
+/// and made again by the plan, so the rebuild does not write it from stored
+/// text. Measured, through the tool (DEC-2950.44). Negatives: an added column
+/// beside the rebuild leaves a trigger's text byte for byte, and the same
+/// trigger is restated where nothing renames.
+#[test]
+fn a_rename_beside_a_rebuild_never_restates_a_trigger_from_a_stale_text() {
+    let trigger = "main.t%2Ett.trigger.yml";
+    let stored = |p: &SqliteProject| {
+        names(
+            &p.db,
+            "SELECT sql FROM sqlite_schema WHERE type = 'trigger'",
+        )
+    };
+    // A table the trigger names is renamed.
+    let p = adopted("restated-rename-table", RESTATED_FILE);
+    edit_schema(&p, "main.o.yml", "main.o", "main.o2");
+    assert_eq!(code(&p.pbps(&["rename-table", "main.o", "main.o2"])), 0);
+    let (rc, said, _) = restated_plan(&p, "a.plan.json");
+    assert_eq!(rc, 1, "{said}");
+    assert!(
+        said.contains(
+            "the trigger `main.t.tt` would still name `o`, and this plan renames the table `main.o`"
+        ),
+        "{said}"
+    );
+    edit_schema(&p, trigger, "INTO o(", "INTO o2(");
+    let (rc, said, file) = restated_plan(&p, "b.plan.json");
+    assert_eq!(rc, 0, "{said}");
+    assert!(
+        said.contains("rebuild table main.t") && !said.contains("written again"),
+        "{said}"
+    );
+    let out = apply_saved(&p, &file, RESTATED_ALLOW);
+    assert_eq!(code(&out), 0, "{}{}", stdout(&out), stderr(&out));
+    assert!(stored(&p)[0].contains("INTO o2(id, x)"), "{:?}", stored(&p));
+
+    // A column the trigger names is renamed.
+    let p = adopted("restated-rename-column", RESTATED_FILE);
+    edit_schema(&p, "main.o.yml", "  x:", "  xx:");
+    assert_eq!(code(&p.pbps(&["rename", "main.o.x", "xx"])), 0);
+    let (rc, said, _) = restated_plan(&p, "c.plan.json");
+    assert_eq!(rc, 1, "{said}");
+    assert!(
+        said.contains("the trigger `main.t.tt` would still name `x`"),
+        "{said}"
+    );
+    edit_schema(&p, trigger, "o(id, x)", "o(id, xx)");
+    let (rc, said, file) = restated_plan(&p, "d.plan.json");
+    assert_eq!(rc, 0, "{said}");
+    let out = apply_saved(&p, &file, RESTATED_ALLOW);
+    assert_eq!(code(&out), 0, "{}{}", stdout(&out), stderr(&out));
+    assert!(stored(&p)[0].contains("o(id, xx)"), "{:?}", stored(&p));
+
+    // Negative: a name only in a comment or a string is not rewritten by the
+    // engine, so the trigger is restated from its stored text.
+    let file = RESTATED_FILE.replace(
+        "INSERT INTO o(id, x) VALUES (new.id, new.c);",
+        "SELECT 1 /* x */, 'x';",
+    );
+    let p = adopted("restated-rename-comment", &file);
+    edit_schema(&p, "main.o.yml", "  x:", "  xx:");
+    assert_eq!(code(&p.pbps(&["rename", "main.o.x", "xx"])), 0);
+    let before = stored(&p);
+    let (rc, said, file) = restated_plan(&p, "e.plan.json");
+    assert_eq!(rc, 0, "{said}");
+    assert!(
+        said.contains("written again from their stored text: trigger `tt`"),
+        "{said}"
+    );
+    let out = apply_saved(&p, &file, RESTATED_ALLOW);
+    assert_eq!(code(&out), 0, "{}{}", stdout(&out), stderr(&out));
+    assert_eq!(stored(&p), before);
+
+    // Negative: an added column beside the rebuild leaves the text as it was.
+    let p = adopted("restated-add-column", RESTATED_FILE);
+    let before = stored(&p);
+    edit_schema(
+        &p,
+        "main.t.yml",
+        "    type: text\n\nprimary_key",
+        "    type: text\n  e: {type: integer}\n\nprimary_key",
+    );
+    p.pbps(&["plan"]);
+    let (rc, said, file) = restated_plan(&p, "f.plan.json");
+    assert_eq!(rc, 0, "{said}");
+    assert!(said.contains("add column e"), "{said}");
+    let out = apply_saved(&p, &file, RESTATED_ALLOW);
+    assert_eq!(code(&out), 0, "{}{}", stdout(&out), stderr(&out));
+    assert_eq!(stored(&p), before);
+}

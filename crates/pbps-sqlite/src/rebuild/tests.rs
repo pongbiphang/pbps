@@ -9,7 +9,7 @@ use pbps_model::{
 
 use super::{
     Held, Object, Reason, Snapshot, Unrestatable, baseline, baselines, layout_in,
-    moves_with_the_key, over_row_cap, precheck, unrestatable, unrestatable_in,
+    moves_with_the_key, over_row_cap, precheck, schema_test, unrestatable, unrestatable_in,
 };
 use crate::catalog::text::qualifies;
 use crate::catalog::{RawCatalog, assemble_with_left_out, read_raw};
@@ -2698,7 +2698,7 @@ fn a_restated_object_that_is_not_what_the_plan_was_made_from_refuses_by_name() {
     for (change, words) in [
         (
             "DROP TRIGGER tr2; CREATE TRIGGER tr2 BEFORE UPDATE OF a ON t BEGIN SELECT 22; END",
-            "the trigger `tr2` was changed since the plan was made",
+            "the stored text of the trigger `tr2` is not the text the plan holds",
         ),
         (
             "CREATE TRIGGER tr3 AFTER DELETE ON t BEGIN SELECT 1; END",
@@ -2710,11 +2710,11 @@ fn a_restated_object_that_is_not_what_the_plan_was_made_from_refuses_by_name() {
         ),
         (
             "DROP TRIGGER tr1",
-            "the trigger `tr1` the plan writes again is not on the table",
+            "the plan lists the trigger `tr1` and the table does not have it",
         ),
         (
             "DROP TRIGGER tr1; CREATE TRIGGER tr1 AFTER INSERT ON t BEGIN SELECT 1; END",
-            "its triggers are not in the order the plan was made for",
+            "the table's triggers are not in the order the plan holds them",
         ),
     ] {
         let made = [OWN, "; ", change].concat();
@@ -2746,7 +2746,7 @@ fn a_hand_edited_restated_text_refuses_and_nothing_of_it_runs() {
         .unwrap();
     let said = precheck(c, &check).expect_err("refused").to_string();
     assert!(
-        said.contains("the trigger `tr2` was changed since the plan was made"),
+        said.contains("the stored text of the trigger `tr2` is not the text the plan holds"),
         "{said}"
     );
     let rows = c.query("SELECT count(*) FROM t", &[]).unwrap()[0]
@@ -2765,14 +2765,15 @@ fn a_hand_edited_restated_text_refuses_and_nothing_of_it_runs() {
     );
 }
 
-/// SQLite's own schema test, asked once before the plan's statements where the
-/// plan restates something: a schema that already fails it is refused by the
-/// object the engine names, since the test reports one error and could not judge
-/// what the rebuild writes again behind it. Not asked where nothing is
-/// restated. The three ways the test does not see a gone name are the engine's
-/// and are pinned here (DEC-2950.44).
+/// SQLite's own schema test, asked once by the precheck of the plan's first
+/// rebuild where the plan restates something: a schema the engine's test
+/// refuses is refused by the object the engine names, whatever broke it and
+/// whenever (the plan's earlier statement included), since the test reports one
+/// error and could not judge what the rebuild writes again behind it. Not asked
+/// where nothing is restated. The three ways the test does not see a gone name
+/// are the engine's and are pinned here (DEC-2950.44).
 #[test]
-fn a_schema_that_already_fails_the_engines_test_is_refused_by_the_object_it_names() {
+fn a_schema_the_engines_test_refuses_is_refused_by_the_object_it_names() {
     let base = "CREATE TABLE t(a integer, b text); CREATE TABLE o(x); \
                 CREATE TRIGGER tr1 AFTER INSERT ON t BEGIN SELECT 1; END";
     let asked = RebuildCheck {
@@ -2787,8 +2788,9 @@ fn a_schema_that_already_fails_the_engines_test_is_refused_by_the_object_it_name
     .concat();
     let said = checked(&broken, &asked).expect_err("refused");
     assert!(
-        said.contains("the rebuild of `main.t`: SQLite's own schema test already fails")
-            && said.contains("error in trigger bad: no such column: zz"),
+        said.contains(
+            "the rebuild of `main.t`: SQLite's own schema test, asked before the rebuild, reports: "
+        ) && said.contains("error in trigger bad: no such column: zz"),
         "{said}"
     );
     // Not asked, not refused.
@@ -2801,6 +2803,18 @@ fn a_schema_that_already_fails_the_engines_test_is_refused_by_the_object_it_name
             }
         ),
         Ok(())
+    );
+    // Broken by a statement that ran just before, as an earlier statement of the
+    // plan would: the same words, which claim nothing about when it broke.
+    let earlier = [
+        base,
+        "; CREATE TABLE gone(y); CREATE VIEW over_gone AS SELECT y FROM gone; DROP TABLE gone",
+    ]
+    .concat();
+    let said = checked(&earlier, &asked).expect_err("refused");
+    assert!(
+        said.contains("reports: ") && said.contains("error in view over_gone"),
+        "{said}"
     );
     // A broken view is named too.
     let view = [base, "; CREATE VIEW v AS SELECT zz FROM t"].concat();
@@ -2935,4 +2949,48 @@ fn a_trigger_whose_stored_text_is_not_text_is_refused_by_name() {
             "{what}: {said}"
         );
     }
+}
+
+/// The column the test renames is the stored table's own first one: where the
+/// plan's first column is not what the table has, the columns comparison refuses
+/// first, in its own words, and the engine's "no such column" is never reported
+/// as a failure of the schema. Negative: the plan's own columns are asked.
+#[test]
+fn the_schema_test_never_names_a_column_the_stored_table_lacks() {
+    let sql = "CREATE TABLE t(a integer, b text); CREATE TRIGGER tr1 AFTER INSERT ON t BEGIN SELECT 1; END";
+    let asked = RebuildCheck {
+        columns: vec!["a".into(), "b".into()],
+        schema_test_first: true,
+        ..restating(sql)
+    };
+    assert_eq!(checked(sql, &asked), Ok(()));
+    let first_gone = RebuildCheck {
+        columns: vec!["zz".into(), "b".into()],
+        ..asked
+    };
+    let said = checked(sql, &first_gone).expect_err("refused");
+    assert!(
+        said.contains("its columns, in order, are (a, b) and the plan was made for (zz, b)")
+            && !said.contains("schema test"),
+        "{said}"
+    );
+}
+
+/// A name `quoted` refuses leaves no savepoint open on the connection: the
+/// names are quoted before it opens. Negative: a name it accepts leaves none
+/// either.
+#[test]
+fn a_name_the_schema_test_cannot_quote_leaves_no_savepoint_open() {
+    let mut db = database("CREATE TABLE t(a integer)");
+    let c = db.connection();
+    for (table, column) in [("t", "a\0b"), ("t\0", "a"), ("t", "")] {
+        schema_test(c, table, column).expect_err("not quotable");
+        let said = c
+            .execute_batch("RELEASE pbps_schema_test")
+            .expect_err("no savepoint is open")
+            .to_string();
+        assert!(said.contains("no such savepoint"), "{said}");
+    }
+    assert_eq!(schema_test(c, "t", "a").expect("asked"), None);
+    assert!(c.execute_batch("RELEASE pbps_schema_test").is_err());
 }

@@ -608,13 +608,13 @@ fn restated_moved(
             .find(|r| ident::same(&r.name, &object.name))
         else {
             return Ok(Some(format!(
-                "the trigger `{}` is on the table and the plan does not list it; plan again",
+                "the trigger `{}` is on the table and the plan does not list it",
                 Escaped(&object.name)
             )));
         };
         if listed.text != object.text {
             return Ok(Some(format!(
-                "the trigger `{}` was changed since the plan was made; plan again",
+                "the stored text of the trigger `{}` is not the text the plan holds",
                 Escaped(&object.name)
             )));
         }
@@ -622,7 +622,7 @@ fn restated_moved(
     for listed in &check.restated {
         if !stored.iter().any(|o| ident::same(&o.name, &listed.name)) {
             return Ok(Some(format!(
-                "the trigger `{}` the plan writes again is not on the table; plan again",
+                "the plan lists the trigger `{}` and the table does not have it",
                 Escaped(&listed.name)
             )));
         }
@@ -632,7 +632,7 @@ fn restated_moved(
     };
     if order(&stored) != order(&check.restated) {
         return Ok(Some(
-            "its triggers are not in the order the plan was made for; plan again".to_owned(),
+            "the table's triggers are not in the order the plan holds them".to_owned(),
         ));
     }
     Ok(None)
@@ -652,8 +652,11 @@ fn schema_test(c: &Connection, table: &str, column: &str) -> Result<Option<Strin
             "SQLite's schema test cannot be asked while legacy_alter_table is on".to_owned(),
         ));
     }
-    c.execute_batch("SAVEPOINT pbps_schema_test")?;
+    // Both names are quoted before the savepoint opens: nothing that can fail
+    // stands between it and its rollback, so none is left open on the
+    // connection.
     let (table, column) = (quoted(table)?, quoted(column)?);
+    c.execute_batch("SAVEPOINT pbps_schema_test")?;
     let asked = c.execute(
         &format!("ALTER TABLE main.{table} RENAME COLUMN {column} TO {column}"),
         &[],
@@ -1021,12 +1024,17 @@ pub fn precheck(c: &Connection, check: &RebuildCheck) -> Result<(), DbError> {
         .collect::<Result<Vec<_>, DbError>>()?;
     // Once for the plan, before its first statement: a schema that fails the
     // test already cannot be judged for what the rebuild writes again.
+    //
+    // The column is the stored table's own first one, which the comparison above
+    // has shown to be the plan's: the engine's "no such column" could not come
+    // from the column asked about.
     if check.schema_test_first
-        && let Some(first) = check.columns.first()
-        && let Some(words) = schema_test(c, table, first.raw())?
+        && let Some(first) = columns.first()
+        && let Some(words) = schema_test(c, table, first)?
     {
         return refuse(format!(
-            "SQLite's own schema test already fails before the plan's statements: {words}"
+            "SQLite's own schema test, asked before the rebuild, reports: {}",
+            Escaped(&words)
         ));
     }
 
