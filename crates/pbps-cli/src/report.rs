@@ -8,6 +8,7 @@
 
 use std::borrow::Cow;
 
+use pbps_dialect::AddedByRebuild;
 use pbps_diff::{Blocker, RenameSide};
 use pbps_model::ColumnChange;
 use pbps_model::ConstraintChange;
@@ -1460,6 +1461,38 @@ fn performed<'a>(
         .zip(&cs.changes)
         .map(|(head, p)| {
             let head = &cs.changes.get(head?)?.change;
+            // What the copy does with a column only the rebuild can add, as the
+            // emitter decides it (DEC-3544.6, DEC-3544.8): what the plan does to
+            // the rows that exist, and nothing of the rows written later, which
+            // is the engine's ordinary behaviour. A new rowid has none to say:
+            // the head's line says the rows have no value for it.
+            if let Change::Table(TableChange::RebuildTable { after, .. }) = head
+                && let Some(how) =
+                    dialect.rebuild_writes_added_column(&p.change, Some(after.as_ref()))
+            {
+                match how {
+                    AddedByRebuild::Null => {
+                        return Some(
+                            "  (done by the rebuild above; the rows that exist hold NULL in it)"
+                                .into(),
+                        );
+                    }
+                    AddedByRebuild::Default => {
+                        return Some(
+                            "  (done by the rebuild above; the rows that exist take the default)"
+                                .into(),
+                        );
+                    }
+                    AddedByRebuild::Nothing => {
+                        return Some(
+                            "  (done by the rebuild above; nothing gives the rows that exist a \
+                             value, and the copy fails on a table that has a row)"
+                                .into(),
+                        );
+                    }
+                    AddedByRebuild::Key => {}
+                }
+            }
             let Change::Column(ColumnChange::AlterColumnType {
                 column, from, to, ..
             }) = &p.change

@@ -222,6 +222,7 @@ mod tests {
             key_changes: false,
             sequence: None,
             new_key: None,
+            written_for_default: Vec::new(),
         });
         statement
     }

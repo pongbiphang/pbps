@@ -38,6 +38,7 @@ use crate::catalog::{
 };
 use crate::emit::table::action;
 use crate::layout::matched;
+use crate::lexis;
 use crate::pragma::{self, foreign_key_list, index_list, table_list, table_xinfo};
 use crate::{ident, names, types};
 
@@ -646,6 +647,104 @@ pub fn over_row_cap(
     )))
 }
 
+#[cfg(test)]
+thread_local! {
+    /// How many probe connections this thread opened, which a test counts.
+    static PROBES_OPENED: std::cell::Cell<usize> = const { std::cell::Cell::new(0) };
+}
+
+/// The engine's own test of a default, on a connection of its own (DEC-3544.7).
+/// Whether `ADD COLUMN` takes a default does not depend on the database but on
+/// the library and its settings, so it is asked of a private in-memory
+/// database of the same library, opened and set up as every connection of this
+/// tool is: nothing is run on the apply's connection, which keeps its
+/// `last_insert_rowid()`, `changes()` and `total_changes()` (a `NOT NULL
+/// DEFAULT (last_insert_rowid())` column the copy fills would otherwise read the
+/// probe's), its hooks and its transaction. One connection serves every column
+/// of a precheck, each asked as a column of its own name.
+struct DefaultProbe {
+    engine: Connection,
+    asked: std::cell::Cell<usize>,
+}
+
+impl DefaultProbe {
+    /// Opens the connection and its one-row table, which the engine's test
+    /// needs (it adds a default in place only where no row holds a value for it).
+    fn open() -> Result<Self, DbError> {
+        let engine = Connection::open_in_memory()?;
+        engine.execute_batch("CREATE TABLE p(x); INSERT INTO p VALUES (1)")?;
+        #[cfg(test)]
+        PROBES_OPENED.with(|opened| opened.set(opened.get() + 1));
+        Ok(Self {
+            engine,
+            asked: std::cell::Cell::new(0),
+        })
+    }
+
+    /// Whether the engine's own `ADD COLUMN` takes `default` on a table that
+    /// has a row: the test the text of a default only approximates. An answer
+    /// that cannot be read is an error, and a refusal.
+    fn adds_in_place(&self, default: &str) -> Result<bool, DbError> {
+        self.asked.set(self.asked.get() + 1);
+        // The driver says "more than one statement" only when it can prepare
+        // the rest: a tail that does not prepare (`1; DROP TABLE main.t`, with
+        // no such table here) comes back as that statement's own SQL error,
+        // which would read as the engine's judgement. A `;` outside a string,
+        // a name or a comment is the second statement, and an error.
+        if lexis::pieces(default)
+            .iter()
+            .any(|piece| matches!(piece, lexis::Piece::Code(code) if code.contains(';')))
+        {
+            return Err(holds_two_statements(default));
+        }
+        // One prepared statement, which the driver refuses with more text
+        // behind it: the default comes from a declaration, or from a saved plan
+        // edited by hand and guarded by its checksum alone. A text of two
+        // statements is an error and not an answer.
+        judged(
+            self.engine.execute(
+                &format!(
+                    "ALTER TABLE p ADD COLUMN c{} DEFAULT {default}",
+                    self.asked.get()
+                ),
+                &[],
+            ),
+            default,
+        )
+    }
+}
+
+fn holds_two_statements(default: &str) -> DbError {
+    DbError::Refused(format!(
+        "the default `{}` holds more than one statement",
+        Escaped(default)
+    ))
+}
+
+/// What the engine's answer to the probe's `ALTER` says. Only the engine's own
+/// SQL error for that statement (result code `SQLITE_ERROR`, the code of a
+/// syntax error, of "non-constant default" and of a missing collation, whose
+/// extended code is 257: measured) is "not added in place". A text of two
+/// statements, a busy or locked database, an interrupt, a full or unreadable
+/// store are not the engine's judgement of the default, and are errors: the
+/// rebuild is not told that nothing was there to fill (DEC-3544.7).
+fn judged(added: Result<u64, DbError>, default: &str) -> Result<bool, DbError> {
+    match added {
+        Ok(_) => Ok(true),
+        // The driver has no typed variant for it, only this message and no code;
+        // reworded, it falls to the last arm and is still an error.
+        Err(DbError::Driver {
+            code: None,
+            message,
+            ..
+        }) if message == "Multiple statements provided" => Err(holds_two_statements(default)),
+        Err(DbError::Driver {
+            code: Some(code), ..
+        }) if code.parse::<i64>().is_ok_and(|code| code & 0xff == 1) => Ok(false),
+        Err(other) => Err(other),
+    }
+}
+
 /// Why a rebuild that changes the table's primary key would move a foreign key
 /// of another table without a word, or `None`. A key that names no column of its
 /// parent binds to whatever the primary key is: writing the parent again with
@@ -861,6 +960,21 @@ pub fn precheck(c: &Connection, check: &RebuildCheck) -> Result<(), DbError> {
     }
     if let Some(why) = over_row_cap(c, &check.table, check.max_rows)? {
         return refuse(why);
+    }
+    // Asked of a connection of its own, one for every column of the mark.
+    if !check.written_for_default.is_empty() {
+        let probe = DefaultProbe::open()?;
+        for (column, default) in &check.written_for_default {
+            if probe.adds_in_place(default)? {
+                return refuse(format!(
+                    "the engine adds `{shown}`.`{}` in place with the default `{}`, and the \
+                     rebuild the plan makes instead would not leave the rows that exist what \
+                     that add does",
+                    column.shown(),
+                    Escaped(default)
+                ));
+            }
+        }
     }
 
     // The statements write the order the plan carries. The drift checksum does

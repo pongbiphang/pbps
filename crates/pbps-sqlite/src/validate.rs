@@ -202,6 +202,9 @@ fn literal(text: &str) -> bool {
     if types::signed_number(text) {
         return true;
     }
+    if let Some(plain) = without_separators(text) {
+        return types::signed_number(&plain);
+    }
     if matches!(
         text.to_ascii_lowercase().as_str(),
         "null" | "true" | "false"
@@ -221,6 +224,30 @@ fn literal(text: &str) -> bool {
         return lexis::is_one_string(literal) && (!blob || hex);
     }
     false
+}
+
+/// A number with its digit separators taken out (`1_000`, `0x1_0`, `1.5_5`,
+/// `1e1_0`), where each `_` stands between two digits of the number's base: the
+/// form SQLite reads from 3.46 on (measured on 3.53.1 and 3.54.1; `1__0`, `1_`
+/// and `1_e3` are not numbers there). `None` where there is no separator, or a
+/// misplaced one, or the text is not a number's: strings and names go by their
+/// own rules.
+fn without_separators(text: &str) -> Option<String> {
+    if !text.contains('_') || text.contains(['\'', '"']) {
+        return None;
+    }
+    let body = text.strip_prefix(['+', '-']).unwrap_or(text).trim_start();
+    let digit: fn(&char) -> bool = if body.starts_with("0x") || body.starts_with("0X") {
+        |c| c.is_ascii_hexdigit()
+    } else {
+        |c| c.is_ascii_digit()
+    };
+    let chars: Vec<char> = text.chars().collect();
+    let placed = chars.iter().enumerate().all(|(at, c)| {
+        *c != '_'
+            || (at > 0 && at + 1 < chars.len() && digit(&chars[at - 1]) && digit(&chars[at + 1]))
+    });
+    placed.then(|| text.replace('_', ""))
 }
 
 /// The constant a default that [`default_value`] accepts is, if it is one: a number, a
@@ -2357,5 +2384,107 @@ mod tests {
                 assert!(errors(&table).is_empty(), "{what} named {name}");
             }
         }
+    }
+
+    /// The text of a default only approximates the engine's own test of a
+    /// constant (DEC-3544.7). Each spelling is asked of the bundled engine, on a
+    /// table that has a row, and of the classifier. Where the classifier says
+    /// constant the engine must take it in place, or a plan would send a
+    /// default to the in-place add that fails loudly at apply; where it says
+    /// not and the engine takes it, the rebuild's precheck asks the engine
+    /// before it writes NULL, and each such spelling is named here, so that a
+    /// newer engine's change shows. Negative: separators out of place are no
+    /// number to either.
+    #[test]
+    fn the_classifier_never_calls_a_constant_what_the_engine_adds_in_place_and_names_its_gaps() {
+        let spellings = [
+            "1",
+            "-1",
+            "+1",
+            "+ +1",
+            "- -1",
+            "1_000",
+            "(1_000)",
+            "1_0_0",
+            "1__0",
+            "1_",
+            "_1",
+            "0x10",
+            "0x1_0",
+            "-0x10",
+            "0x",
+            "1.",
+            ".5",
+            ".5e1",
+            "1e3",
+            "1e",
+            "1_000.5",
+            "1.5_5",
+            "1e1_0",
+            "1_e3",
+            "9223372036854775808",
+            "1e999",
+            "'a'",
+            "'a' 'b'",
+            "'a''b'",
+            "\"a\"",
+            "X''",
+            "x'41'",
+            "X'4'",
+            "NULL",
+            "TRUE",
+            "FALSE",
+            "CURRENT_TIMESTAMP",
+            "((1))",
+            "(1) ",
+            "(1)(1)",
+            "(-1)",
+            "(+1)",
+            "-(1)",
+            "(-(1))",
+            "(1+1)",
+            "(abs(-1))",
+            "(random())",
+            "('a'||'b')",
+            "(CAST(1 AS text))",
+            "(NULL)",
+            "(1 /* c */)",
+            "(1 IS NULL)",
+            "(+ +1)",
+            "(- -1)",
+            "(1_0)",
+            "(1,2)",
+            "()",
+        ];
+        let mut gaps = Vec::new();
+        for text in spellings {
+            let mut fresh = crate::tests::Fresh::memory();
+            let c = fresh.connection();
+            c.execute_batch("CREATE TABLE t(a); INSERT INTO t VALUES (1)")
+                .unwrap();
+            let engine = c
+                .execute_batch(&format!("ALTER TABLE t ADD COLUMN c DEFAULT {text}\n"))
+                .is_ok();
+            let class = default_constant(text).is_some();
+            assert!(
+                !class || engine,
+                "the classifier takes {text:?} for a constant"
+            );
+            if engine && !class {
+                gaps.push(text);
+            }
+        }
+        assert_eq!(
+            gaps,
+            [
+                "_1",
+                "\"a\"",
+                "(-(1))",
+                "(CAST(1 AS text))",
+                "(1 IS NULL)",
+                "(+ +1)",
+                "(- -1)"
+            ]
+        );
     }
 }
