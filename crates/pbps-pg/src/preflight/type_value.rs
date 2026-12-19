@@ -9,7 +9,7 @@ pub(super) fn preflight<'v, 'p: 'v>(
     names: &impl Deref<Target = AsStored<'v, 'p>>,
     unchecked: &mut Vec<Unchecked>,
     label_arrays: usize,
-    earlier: &[pbps_model::PlannedChange],
+    replay: replay::Replay<'_, '_>,
 ) -> Result<Vec<Probe>, DialectError> {
     match type_value {
         // The cast to the replacement refuses a label it does not have, naming
@@ -30,8 +30,13 @@ pub(super) fn preflight<'v, 'p: 'v>(
             let quoted = quote(stored.name.raw())?;
             // The engine judges a domain's values where they meet the
             // replacement.
-            if names.values_as_stored(column)
-                && let Some(poured) = pour::rebuild(change, earlier, &table, &quoted)
+            if let Some(source) = replay.poured_from(names, column)?
+                && let Some(poured) = pour::rebuild(
+                    change,
+                    &replay.plan.changes()[..replay.step],
+                    source,
+                    &quote(column.name.raw())?,
+                )
             {
                 return Ok(vec![poured]);
             }

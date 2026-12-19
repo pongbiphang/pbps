@@ -196,7 +196,7 @@ pub(crate) async fn run_probes_observed(
             progress,
             "apply.preflight",
             format!(
-                "Pre-flight: {at_apply} conversion(s) are asked of the engine at apply, on a \
+                "Pre-flight: {at_apply} question(s) are asked of the engine at apply, on a \
                  rolled-back copy of the rows; the plan makes no copy."
             ),
         );

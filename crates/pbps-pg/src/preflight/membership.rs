@@ -40,7 +40,32 @@ pub(super) fn sources(
         }) => column,
         _ => return None,
     };
-    let parent = owner(names, &column.table, At::Before(step))?;
+    let tables = members(names, step, before, &column.table)?;
+    Some((|| {
+        let tables = tables?;
+        unchanged(names, step, before, &tables.iter().collect::<Vec<_>>())?;
+        tables
+            .iter()
+            .map(|table| {
+                owner(names, table, At::Before(step)).ok_or_else(|| {
+                    unavailable("a selected row contribution has no current table identity")
+                })?;
+                locate(names, step, before, &table.column(&column.name))
+            })
+            .collect()
+    })())
+}
+
+/// The relations `table`'s rows are in at `step`, `table` first, where the plan
+/// attaches, detaches or drops a partition of it. `None` where none moves.
+#[allow(clippy::wildcard_enum_match_arm)]
+pub(super) fn members(
+    names: &PlanNames<'_>,
+    step: usize,
+    before: Snapshot<'_>,
+    table: &TableName,
+) -> Option<Result<Vec<TableName>, DialectError>> {
+    let parent = owner(names, table, At::Before(step))?;
     let mut moving = false;
     for (at, p) in names.changes().iter().enumerate() {
         let found = match &p.change {
@@ -71,34 +96,34 @@ pub(super) fn sources(
         let physical = PhysicalSources::of(names.clone(), before.schema, before.ids)
             .map_err(|e| unavailable(&e.to_string()))?;
         let pbps_model::physical_sources::Located::Present(members) =
-            physical.members_at(&column.table, At::Before(step))
+            physical.members_at(table, At::Before(step))
         else {
             return Err(unavailable("the selected membership set is unavailable"));
         };
-        let mut tables = vec![column.table.clone()];
+        let mut tables = vec![table.clone()];
         tables.extend(members);
-        unchanged(names, step, before, &tables.iter().collect::<Vec<_>>())?;
-        let mut sources = Vec::new();
-        for table in tables {
-            owner(names, &table, At::Before(step)).ok_or_else(|| {
-                unavailable("a selected row contribution has no current table identity")
-            })?;
-            match physical.source(&table.column(&column.name), At::Before(step)) {
-                Source::Stored(source) => sources.push(source),
-                Source::Created { .. } => {
-                    return Err(unavailable(
-                        "the selected membership input is created by this plan and cannot be read before apply",
-                    ));
-                }
-                Source::Retired | Source::Unavailable => {
-                    return Err(unavailable(
-                        "the selected membership input has no stored physical source",
-                    ));
-                }
-            }
-        }
-        Ok(sources)
+        Ok(tables)
     })())
+}
+
+/// Where a column a member holds at `step` is stored now.
+pub(super) fn locate(
+    names: &PlanNames<'_>,
+    step: usize,
+    before: Snapshot<'_>,
+    column: &ColumnRef,
+) -> Result<ColumnRef, DialectError> {
+    let physical = PhysicalSources::of(names.clone(), before.schema, before.ids)
+        .map_err(|e| unavailable(&e.to_string()))?;
+    match physical.source(column, At::Before(step)) {
+        Source::Stored(source) => Ok(source),
+        Source::Created { .. } => Err(unavailable(
+            "the selected membership input is created by this plan and cannot be read before apply",
+        )),
+        Source::Retired | Source::Unavailable => Err(unavailable(
+            "the selected membership input has no stored physical source",
+        )),
+    }
 }
 /// Physical continuity proves addresses, not the values after a rewrite.
 /// Share this conservative rule with range scans; metadata probes stay separate.
@@ -325,7 +350,7 @@ mod tests {
                 .probes
                 .into_iter()
                 .filter(|p| {
-                    p.description.contains("cannot become")
+                    p.description.contains("the conversion")
                         || p.description.contains("existing NULLs")
                 })
                 .collect())
@@ -350,7 +375,10 @@ mod tests {
                 .unwrap()
                 .unwrap();
                 assert_eq!(probes.len(), 1);
-                let sql = &probes[0].sql;
+                // The pour reads each selected relation, and asks row security
+                // of each.
+                let pour = probes[0].pour.as_ref().expect("poured");
+                let sql = &pour.rows;
                 assert!(
                     sql.contains("ONLY \"app\".\"p\"") && sql.contains("ONLY \"app\".\"b\""),
                     "{sql}"
@@ -362,8 +390,10 @@ mod tests {
                 );
                 if attaching == move_first {
                     assert!(
-                        sql.contains("row_security_active(E'\"app\".\"a\"'::regclass)"),
-                        "{sql}"
+                        pour.batches
+                            .contains("row_security_active(E'\"app\".\"a\"'::pg_catalog.regclass)"),
+                        "{}",
+                        pour.batches
                     );
                 }
             }
@@ -410,7 +440,7 @@ mod tests {
         assert_eq!(format!("{old:?}"), format!("{new:?}"));
     }
     #[test]
-    fn selected_inputs_with_row_writes_or_using_are_unchecked() {
+    fn selected_inputs_with_row_writes_are_unchecked_and_a_using_reads_each_of_them() {
         for using in [false, true] {
             let (schema, ids, after, mut steps) = fixture(true, true);
             if using {
@@ -445,12 +475,24 @@ mod tests {
                     ids: &ids,
                 },
             );
+            if using {
+                assert!(
+                    report
+                        .probes
+                        .iter()
+                        .any(|p| p.pour.as_ref().is_some_and(|pour| {
+                            pour.rows.contains("SELECT (d::smallint) FROM (SELECT ")
+                                && pour.rows.contains(") AS \"p\"")
+                        })),
+                    "{report:#?}"
+                );
+                continue;
+            }
             assert!(
-                report.unchecked.iter().any(|u| u.reason.contains(if using {
-                    "conversion expression"
-                } else {
-                    "preceding row writes"
-                })),
+                report
+                    .unchecked
+                    .iter()
+                    .any(|u| u.reason.contains("preceding row writes")),
                 "{report:?}"
             );
             assert!(

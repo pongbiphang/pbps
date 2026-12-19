@@ -7508,7 +7508,7 @@ fn a_narrowed_domain_base_reports_the_rows_that_do_not_fit_and_rolls_back_a_late
         assert_eq!(code(&out), 0, "{}", stderr(&out));
         let said = format!("{}{}", stdout(&out), stderr(&out));
         assert!(
-            said.contains("3 conversion(s) are asked of the engine at apply"),
+            said.contains("3 question(s) are asked of the engine at apply"),
             "{said}"
         );
         let refused = apply_allowing(&d, db, &path, &["type-rebuild", "narrowing"]);
