@@ -11974,7 +11974,7 @@ the path) and in which none runs.
 
 <a id="dec-3536-2"></a>
 
-**DEC-3536.2. On SQLite, whether a check, an index predicate or an index key holds a column is the engine's answer, and the text scan stays only where the engine cannot say (#3536).**
+**DEC-3536.2. On SQLite, whether a check, an index predicate or an index key holds a column is the engine's answer to the drop itself, and the text scan stays only where the engine cannot say (#3536).**
 
 DEC-3272.1 refused a column drop by name under any check, predicate or key whose text a scan reads as naming the
 column, and DEC-3544.3 already held that a text only chooses a route. The scan holds a name for a call
@@ -11983,39 +11983,54 @@ engine reads as a column, and refused valid plans, offline and connected. This e
 PostgreSQL and SQL Server are unchanged (their engines drop what a column holds without a word, which a fact must
 refuse; their facts are the catalog's, not asked here).
 
-- **The question.** `reads::columns_read` prepares, and never runs, `SELECT 1 FROM probe WHERE (<text>)` on a private,
-  empty, in-memory database of the bundled engine (DEC-3171.1; `docs/ARCHITECTURE.md`: a dialect may ask one how a
-  declared text resolves, and it reaches no target, file or network). The table's columns are the words of the
-  text, since the text alone is given and the column asked about is a column of the table it belongs to; the
-  authorizer reports each column the compile reads. A word that is none (a call, a type, a collation, a string) is
-  never reported. The connection is its own: nothing runs on a user connection.
-- **Three answers, never two.** The columns it reads; none (a constant, `1 > 0`, `random() > 0`: measured); and
-  "cannot say" where the engine will not prepare the text (an unknown function, a name qualified by a table
-  (`t.b`, `main.t.b`, `t.'b'`), a subquery, a second statement, an unclosed quote) or the text cannot be
-  tokenized. On "cannot say" the scan decides as before, the stricter way: an error never reads as "reads nothing".
+- **The question is the one the callers ask: does the engine still accept the text when the column is gone.**
+  `reads::hold` runs it on a private, empty, in-memory database of the bundled engine (DEC-3171.1;
+  `docs/ARCHITECTURE.md`: a dialect may ask one how a declared text resolves, and it reaches no target, file or
+  network): a table `p` whose columns are the words of the text and a spare no text spells, the text held as a
+  check (`CHECK (<text>)`), as an index predicate (`CREATE INDEX .. ON p (spare) WHERE (<text>)`) and as an index key
+  (`CREATE INDEX .. ON p ((<text>))`), and `ALTER TABLE p DROP COLUMN <asked>`. The columns are plain, so the engine
+  has no reason of its own to refuse the drop (not the last column, no key). The connection is its own; nothing runs
+  on a user connection. A first design asked the compile of a `SELECT` through the authorizer; it was a proxy for
+  this question and was wrong twice (measured: `a > 0 OR (0 AND c > 0)` reads `a` alone to a compile, which folds
+  `0 AND ..` away, and the drop refuses it with `no such column: c`).
+- **Three answers, never two.** The drop is accepted: not held. The drop is refused in the engine's words for a name
+  that is gone, naming the asked column and the holder (`error in table p after drop column: no such column: c`,
+  `error in index i after drop column: no such column: c`, and for a double-quoted spelling the column followed by
+  ` - should this be a string literal in single-quotes?`; a test pins all of them): held. Anything else is "cannot say"
+  and the scan decides, the stricter way: a holder that will not take the text (an unknown function, a subquery, a
+  second statement, an unclosed quote, `random()` in an index), another error (`cannot drop rowid alias: oid`), a
+  name qualified by any table (`t.b`, `main.t.b`, `p.b`, `t.'b'`: a scope the probe does not hold, its own table
+  and `main` included), a column the text does not spell as a word (`'c'`, a string). The holders that take the
+  text must agree; if they differ the answer is "cannot say". An error never reads as "not held".
+- **Measured** on the bundled SQLite 3.54.1: the three holders answer alike for every text of the table in
+  `the_engine_says_whether_a_text_holds_a_column` that any takes, and `random()` is taken by the check alone. `length(b) > 0`
+  over `length`, `CAST(b AS c) > 0` over `c` and `(b COLLATE nocase) > 0` over `nocase` are not held; `b > 0`,
+  `(b + 1)`, `length > 0`, a quoted name in `"…"`, `` `…` `` or `[…]`, and `json_extract(b,'$.c') > 0` over `b` are held;
+  `0 AND c > 0`, `1 OR c`, `c AND 0`, `CASE WHEN 0 THEN c END`, `coalesce(1, c)` and `iif(1, 2, c)` over `c` are held
+  though a compile folds each away. A question takes about 285 µs with its connection and three holders (800
+  questions 227 ms, 3,200 questions 912 ms) and is asked only of a text the scan says may name the column, for a plan
+  that drops, renames or retypes one. The engine's own `DROP COLUMN` of a real table behaves as the probe's: with a
+  check `length(b) > 0` over a column `length`, or an index predicate `CAST(b AS c) > 0` over a column `c`, the drop
+  runs and the object stands; with a check or a predicate over `b`, an index over `(b + 1)` or a generated column
+  over `b` it is refused with `no such column: b` and nothing changes. So with the name refusal out nothing is lost
+  silently, and beside a rebuild the declaration still holds the object and the create judges it.
 - **Where it is asked.** `Dialect::generation_may_read_column` (the differ's `refuse_holders_of_dropped_column`, a
-  generated column's inputs) and `Dialect::may_name` (the ordering effects of `engine_effects`, a computed
-  column's text, a module's scan) answer `scan && engine`, so the scan keeps the first word, and the engine is asked only of a
-  text that may name the column: a view's or a trigger's text does not prepare as an expression and keeps the scan.
+  generated column's inputs) and `Dialect::may_name` (the ordering effects of `engine_effects`, a computed column's
+  text, a module's scan) answer `scan && engine`: the scan keeps the first word and the engine is asked only of a
+  text that may name the column; a view's or a trigger's text is no expression the holders take and keeps the scan.
   `may_name` is asked about a column; `generation_may_call` asked a call, a table or a type by the same method, so
-  SQLite now answers that by the scan alone. No change in `pbps-dialect`, `pbps-pg` or `pbps-mssql`.
-- **Measured** on the bundled SQLite 3.54.1: `length(b) > 0`, `"length"(b) > 0`, `b <> 'c'`, `CAST(b AS c) > 0`,
-  `(b COLLATE nocase) > 0`, `json_extract(b,'$.c') > 0` and `date('now') > b` read `b` alone; `length > 0` reads
-  `length`; a quoted name, in `"…"`, `` `…` `` or `[…]`, is read as a column; `rowid` is read as `rowid`. One
-  prepare takes about 45 µs with its connection (800 calls 37 ms, 3,200 calls 130 ms), and it is asked only of a
-  text the scan says may name the column, for a plan that drops, renames or retypes one. The dropped column, in
-  place, is judged by the engine's own `DROP COLUMN` (bundled, measured): with a check `length(b) > 0` over a
-  column `length`, or an index predicate `CAST(b AS c) > 0` over a column `c`, the drop runs and the object stands;
-  with a check or a predicate over `b`, an index over `(b + 1)` or a generated column over `b`, it is refused
-  with `error in table t after drop column: no such column: b` and nothing changes. So with the name refusal out
-  nothing is lost silently, and beside a rebuild the declaration still holds the object and the create judges it.
+  SQLite answers that by the scan alone. For every caller "the text survives the drop" is the question or a
+  safe over-approximation of it: a text that does not survive the drop of a column reads it. No change in
+  `pbps-dialect`, `pbps-pg` or `pbps-mssql`.
 - **Offline.** The question needs no database, so the offline plan answers as the connected one: a drop that only
-  spells the name is planned, one that reads it is refused by name (pinned by `a_column_a_text_only_spells_is_dropped_and_what_reads_the_other_columns_stands`).
+  spells the name is planned, one that reads it is refused by name (pinned by
+  `a_column_a_text_only_spells_is_dropped_and_what_reads_the_other_columns_stands`, folded `OR (0 AND c > 0)` included).
 - **Not changed.** The ordering effects' requirement that a dependent be dropped first stays; for a check or an
-  index the plan replaces it is redundant on SQLite (the replacement is a drop and a create) and the plan's order is the same
-  as before.
+  index the plan replaces it is redundant on SQLite (the replacement is a drop and a create) and the plan's order is
+  the same as before.
 
-Pinned by `the_engine_says_which_columns_a_text_reads` and `a_column_is_read_only_where_the_engine_says_so`
-(`reads.rs`), `a_name_the_engine_does_not_read_as_a_column_is_no_hold` (`dialect.rs`) and, through the tool,
+Pinned by `the_engine_says_whether_a_text_holds_a_column`, `the_three_holders_agree_over_the_texts_they_take`,
+`the_engines_words_for_a_held_column_are_pinned` and `a_column_is_held_only_where_the_engine_says_so` (`reads.rs`),
+`a_name_the_engine_does_not_read_as_a_column_is_no_hold` (`dialect.rs`) and, through the tool,
 `a_column_a_text_only_spells_is_dropped_and_what_reads_the_other_columns_stands` and
 `a_check_that_reads_the_replaced_column_refuses_one_plan_and_two_alike` (`flow_sqlite.rs`).

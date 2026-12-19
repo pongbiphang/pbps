@@ -71,14 +71,14 @@ impl Dialect for Sqlite {
 
     /// A name in code, read with SQLite's own lexis: the shared scanner nests
     /// block comments, so it could miss a name SQLite reads as code. Where the
-    /// text is one expression the engine prepares, the name must also be a
-    /// column it reads: the callers that ask about a column of one table (a
-    /// check, a predicate, an index key, a generated column) get the engine's
-    /// answer, and a text it will not prepare (a view's or a trigger's) keeps
-    /// the scan (DEC-3536.2). A call, a type or a collation is asked through
-    /// [`Self::generation_may_call`], which stays the scan.
+    /// engine will hold the text as a check, a predicate or a key, the name must
+    /// also be one whose drop it refuses: the callers that ask about a column of
+    /// one table (a check, a predicate, an index key, a generated column) get
+    /// the engine's answer, and a text it will not hold (a view's or a
+    /// trigger's) keeps the scan (DEC-3536.2). A call, a type or a collation is
+    /// asked through [`Self::generation_may_call`], which stays the scan.
     fn may_name(&self, text: &str, name: &str) -> bool {
-        ordering::may_name(text, name) && reads::reads_column(text, name).unwrap_or(true)
+        ordering::may_name(text, name) && reads::holds_column(text, name).unwrap_or(true)
     }
 
     fn generation_may_call(&self, text: &str, name: &str) -> bool {
@@ -89,12 +89,12 @@ impl Dialect for Sqlite {
     /// and a single-quoted name after a qualifier's dot, which the engine reads
     /// as a column (`t.'v'`). A generated column cannot hold a qualifier (the
     /// engine refuses it), so its inputs are what [`Self::may_name`] says. A
-    /// column the engine says the text does not read is not one, whatever the
+    /// column the engine drops with the text standing is not held, whatever the
     /// scan thinks (`length(b)` over a column `length`); where it cannot say,
     /// the scan decides (DEC-3536.2).
     fn generation_may_read_column(&self, text: &str, column: &pbps_model::ColumnName) -> bool {
         ordering::may_read_column(text, column.raw())
-            && reads::reads_column(text, column.raw()).unwrap_or(true)
+            && reads::holds_column(text, column.raw()).unwrap_or(true)
     }
 
     /// SQLite has the one schema, `main`: a name qualified with it is the name.
@@ -1318,6 +1318,15 @@ mod tests {
             ("length > 0", "length"),
             ("CAST(b AS c) > 0", "b"),
             ("\"c\" > 0", "c"),
+            // What a compile folds away is still held: a drop does not fold.
+            ("a > 0 OR (0 AND c > 0)", "c"),
+            ("1 OR c", "c"),
+            ("coalesce(1, c)", "c"),
+            ("CASE WHEN 0 THEN c END", "c"),
+            // A qualified name is no question of the engine's: the scan decides.
+            ("probe.'oid' > 0", "oid"),
+            ("p.b > 0", "b"),
+            ("main.t.b > 0", "b"),
             // The engine will not prepare these, so the scan decides.
             ("nosuchfn(b) > 0", "b"),
             ("t.b > 0", "b"),

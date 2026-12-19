@@ -8155,6 +8155,11 @@ fn a_column_a_text_only_spells_is_dropped_and_what_reads_the_other_columns_stand
             "column `c` is dropped while the check holds it",
         ),
         (
+            "folded",
+            "checks:\n  ck: {expression: \"b <> '' OR (0 AND c > 0)\"}\n",
+            "column `c` is dropped while the check holds it",
+        ),
+        (
             "predicate",
             "indexes:\n  ip: {columns: [b], where: \"CAST(c AS text) > 'a'\"}\n",
             "column `c` is dropped while the index holds it",
