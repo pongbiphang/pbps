@@ -5267,6 +5267,69 @@ mod tests {
         assert_eq!(hints.rebuilds.keys().collect::<Vec<_>>(), [&table_uid("a")]);
     }
 
+    /// One `plan --db` sends one query for the triggers of the database, whatever
+    /// the number of tables: the facts read before the differ ask it, and the
+    /// refusal after the order, which builds a snapshot of its own, does not
+    /// (DEC-2950.44). Negative: the facts of a plan with no differing table ask
+    /// none.
+    #[test]
+    fn a_plan_asks_for_the_triggers_of_the_database_once_whatever_its_tables() {
+        use pbps_model::{ChangeSet, PlannedChange, TableChange};
+        let queries = || pbps_sqlite::rebuild::TRIGGER_QUERIES.with(std::cell::Cell::get);
+        let asked = |tables: usize| {
+            let (_tmp, mut conn) = TempDb::create();
+            for i in 0..tables {
+                now(conn.execute(&format!(
+                    "CREATE TABLE t{i} (x integer, y text); \
+                     CREATE TRIGGER g{i} AFTER INSERT ON t{i} BEGIN SELECT 1; END"
+                )))
+                .expect("table");
+            }
+            let base = pbps_sqlite::catalog::introspect(sqlite_conn(&mut conn).expect("SQLite"))
+                .expect("read")
+                .schema;
+            let mut ids = IdsFile::default();
+            for name in base.tables.keys() {
+                ids.tables.insert(table_uid(&name.name), name.clone());
+            }
+            let name = TableName::new("main", "t0");
+            let before = base.tables[&name].clone();
+            let mut after = before.clone();
+            after.columns.values_mut().next().expect("a column").ty = "text".parse().expect("type");
+            let mut declared = base.clone();
+            declared.tables.insert(name.clone(), after.clone());
+
+            let start = queries();
+            let hints = rebuild_facts(&mut conn, &base, &declared, &ids).expect("reads");
+            let facts = &hints.rebuilds[&table_uid("t0")];
+            assert_eq!(facts.restated.len(), 1);
+            let changes = ChangeSet {
+                changes: vec![PlannedChange::new(pbps_model::Change::Table(
+                    TableChange::RebuildTable {
+                        restated: facts.restated.clone(),
+                        rowid: Default::default(),
+                        uid: table_uid("t0"),
+                        name,
+                        before: Box::new(before),
+                        after: Box::new(after),
+                        layout: Box::new(facts.layout.clone()),
+                        statistics: false,
+                        max_rows: pbps_model::DEFAULT_REBUILD_MAX_ROWS,
+                    },
+                ))],
+            };
+            refuse_rebuilds(sqlite_conn(&mut conn).expect("SQLite"), &changes).expect("passes");
+            queries() - start
+        };
+        assert_eq!(asked(4), 1);
+        assert_eq!(asked(41), 1);
+
+        let (_tmp, mut conn, base, ids) = three_tables();
+        let start = queries();
+        rebuild_facts(&mut conn, &base, &base, &ids).expect("reads");
+        assert_eq!(queries(), start);
+    }
+
     /// A database that cannot be read fails the plan; it is not a database
     /// without the table.
     #[test]

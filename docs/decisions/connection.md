@@ -4505,15 +4505,24 @@ Only triggers, in this decision: see the last bullet for the indexes.
   added column beside the rebuild leaves the text byte for byte; a rename of the
   table itself is refused above. The comparison's refusal states the fact that
   holds in every case, the stored text is not the text the plan holds, and
-  advises nothing. Cost: the triggers of every table are read once, when the plan is made
-  (`Snapshot::read`: one query on `sqlite_schema` in rowid order, grouped by the
-  table's folded name, the text as stored), and a table's baseline takes its own
-  from it; the question for one table (`restated_of`) is asked once per rebuild by
-  the precheck only, which must read the present state. Measured (system SQLite
-  3.46.1, a table with an index each and a trigger on every tenth), asking per
-  table of every table costs 6.7 ms for 400 tables and 101 ms for 1,600 (a scan
-  each, quadratic), and the one reading 0.04 ms and 0.13 ms. A test pins that the
-  statements sent do not grow with the tables.
+  advises nothing. Cost: the triggers of every table are read by one query on
+  `sqlite_schema` in rowid order, grouped by the table's folded name, the text as
+  stored, when the first baseline asks (`Snapshot::baseline`), and each table's
+  baseline takes its own from it. One `plan --db` sends that query once: the facts
+  read before the differ ask it, and the snapshot the refusal after the order
+  builds asks no baseline and sends none (pinned through the plan session for 4 and
+  41 tables, with `Snapshot::read` alone sending none). The question for one table
+  (`restated_of`) is asked once per rebuild by the precheck only, which must read
+  the present state. Measured (bundled SQLite 3.54.1, test profile, a trigger on
+  every table): the query takes 0.19, 0.69 and 2.79 ms at 400, 1,600 and 6,400
+  tables, against 17, 95 and 860 ms for the whole snapshot; `plan --db
+  --no-rehearse` with one rebuild takes 0.5 s at 400 tables and 2.9 s at 1,600
+  (debug binary). Asking the table's triggers one table at a time for every
+  table cost 6.7 ms for 400 tables and 101 ms for 1,600 (system SQLite 3.46.1, a
+  scan each, quadratic). The precheck's comparison of a table's triggers with the
+  plan's is by name for each trigger: identical lists of 100 triggers take 0.1 ms
+  and of 1,000 take 7 ms beside 8 ms to read them and 27 ms to create them, so it
+  is not changed.
 - **Indexes the reader leaves out stay refused, and so is every index no
   declaration holds.** A file with an expression index or one with a collation on
   a key in the managed set is refused before any plan (`Refusing to compare, plan

@@ -234,6 +234,13 @@ pub fn baselines(
         .collect()
 }
 
+thread_local! {
+    /// How many queries for triggers this thread sent, which the tests of the
+    /// command path read to pin that a plan sends the one (DEC-2950.44).
+    #[doc(hidden)]
+    pub static TRIGGER_QUERIES: std::cell::Cell<usize> = const { std::cell::Cell::new(0) };
+}
+
 /// One reading of the catalog, which every question a plan asks of the tables it
 /// rebuilds is answered from: N tables cost one reading, and only what is asked
 /// of one table's rows and indexes is read again for it.
@@ -252,9 +259,9 @@ pub struct Snapshot {
     /// not hold of the table.
     left_out: HashMap<String, Vec<usize>>,
     /// The same, to the table's triggers as `sqlite_schema` stores them, oldest
-    /// first. The catalog reader lists them by name and this is the order they
-    /// fire in, so they are read here, once for the plan (DEC-2950.44).
-    triggers: HashMap<String, Vec<Restated>>,
+    /// first (the catalog reader lists them by name; this is the order they fire
+    /// in). Read when first asked, so a snapshot that only refuses does not.
+    triggers: OnceCell<HashMap<String, Vec<Restated>>>,
     /// The names `sqlite_stat1` holds rows under, as written. Read when first
     /// asked: it has no index to ask one name of.
     statistics: OnceCell<HashSet<String>>,
@@ -280,26 +287,13 @@ impl Snapshot {
             .map(|(row, age)| Ok((row.text(0)?.to_ascii_lowercase(), age)))
             .collect::<Result<_, DbError>>()?;
         let left_out = places(assembled.left_out.iter().map(|(of, _)| of.as_str()));
-        #[cfg(test)]
-        tests::TRIGGER_READS.with(|count| count.set(count.get() + 1));
-        let mut triggers: HashMap<String, Vec<Restated>> = HashMap::new();
-        for row in c.query(
-            "SELECT tbl_name, name, sql FROM main.sqlite_schema WHERE type = 'trigger' \
-             ORDER BY rowid",
-            &[],
-        )? {
-            triggers
-                .entry(row.text(0)?.to_ascii_lowercase())
-                .or_default()
-                .push(restated_row(&row, 1, 2)?);
-        }
         Ok(Self {
             raw,
             assembled,
             tables,
             ages,
             left_out,
-            triggers,
+            triggers: OnceCell::new(),
             statistics: OnceCell::new(),
         })
     }
@@ -333,7 +327,7 @@ impl Snapshot {
             ))
         })?;
         let restated = self
-            .triggers
+            .triggers(c)?
             .get(&name.to_ascii_lowercase())
             .cloned()
             .unwrap_or_default();
@@ -344,6 +338,26 @@ impl Snapshot {
             age: *age,
             restated,
         }))
+    }
+
+    /// Every trigger of `main` by table, in one query, once for the snapshot
+    /// (DEC-2950.44).
+    fn triggers(&self, c: &Connection) -> Result<&HashMap<String, Vec<Restated>>, DbError> {
+        if let Some(read) = self.triggers.get() {
+            return Ok(read);
+        }
+        TRIGGER_QUERIES.with(|count| count.set(count.get() + 1));
+        let mut read: HashMap<String, Vec<Restated>> = HashMap::new();
+        for row in c.query(
+            "SELECT tbl_name, name, sql FROM main.sqlite_schema WHERE type = 'trigger' \
+             ORDER BY rowid",
+            &[],
+        )? {
+            read.entry(row.text(0)?.to_ascii_lowercase())
+                .or_default()
+                .push(restated_row(&row, 1, 2)?);
+        }
+        Ok(self.triggers.get_or_init(|| read))
     }
 
     fn statistics(&self, c: &Connection) -> Result<&HashSet<String>, DbError> {
@@ -588,12 +602,11 @@ fn undeclared_index(
 
 /// The triggers of `table`, oldest first, as `sqlite_schema` stores them, by the
 /// catalog's own `tbl_name`, read now: the precheck asks the present state, and
-/// the plan reads them once for all its tables ([`Snapshot::read`]): nothing of a body is read to say whose it is. A
+/// the plan reads them once for all its tables ([`Snapshot::baseline`]): nothing of a body is read to say whose it is. A
 /// row whose text is missing or is not text is refused by the trigger's name,
 /// never read as a trigger with no text.
 fn restated_of(c: &Connection, table: &str) -> Result<Vec<Restated>, DbError> {
-    #[cfg(test)]
-    tests::TRIGGER_READS.with(|count| count.set(count.get() + 1));
+    TRIGGER_QUERIES.with(|count| count.set(count.get() + 1));
     c.query(
         "SELECT name, sql FROM main.sqlite_schema WHERE type = 'trigger' \
          AND tbl_name = ?1 COLLATE NOCASE ORDER BY rowid",

@@ -2804,14 +2804,10 @@ fn a_trigger_whose_stored_text_is_not_text_is_refused_by_name() {
     }
 }
 
-thread_local! {
-    /// How often this thread asked `sqlite_schema` for triggers.
-    pub(super) static TRIGGER_READS: std::cell::Cell<usize> = const { std::cell::Cell::new(0) };
-}
-
 /// The triggers of every table are read once for a plan, in `sqlite_schema` order
 /// and as stored, and each table's baseline takes its own from that reading: the
-/// statements sent for N tables do not grow with N. Negative: a table with none
+/// statements sent for N tables do not grow with N, and a snapshot nobody asks a
+/// baseline of sends none. Negative: a table with none
 /// gets none, a table's name in another case finds its own, and the precheck's
 /// question of the present state is still asked of one table.
 #[test]
@@ -2829,8 +2825,10 @@ fn the_triggers_of_all_tables_are_read_once_for_a_plan() {
         let mut db =
             database(&["PRAGMA foreign_keys = OFF; ", &ddl, "CREATE TABLE bare(x)"].concat());
         let c = db.connection();
-        let before = TRIGGER_READS.with(std::cell::Cell::get);
+        let before = super::TRIGGER_QUERIES.with(std::cell::Cell::get);
         let snapshot = Snapshot::read(c).expect("reads");
+        // A snapshot that is only asked to refuse asks no one for a trigger.
+        assert_eq!(super::TRIGGER_QUERIES.with(std::cell::Cell::get), before);
         let mut found = Vec::new();
         for i in 0..tables {
             let name = format!("t{i}");
@@ -2855,7 +2853,7 @@ fn the_triggers_of_all_tables_are_read_once_for_a_plan() {
             "{:?}",
             found[0][0].text
         );
-        TRIGGER_READS.with(std::cell::Cell::get) - before
+        super::TRIGGER_QUERIES.with(std::cell::Cell::get) - before
     };
     assert_eq!(counted(4), 1);
     assert_eq!(counted(41), 1);
