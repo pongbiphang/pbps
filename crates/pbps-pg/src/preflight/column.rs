@@ -9,6 +9,7 @@ pub(super) fn preflight<'v, 'p: 'v>(
     names: &impl Deref<Target = AsStored<'v, 'p>>,
     unchecked: &mut Vec<Unchecked>,
     sources: Option<&[ColumnRef]>,
+    replay: replay::Replay<'_, '_>,
 ) -> Result<Vec<Probe>, DialectError> {
     match column {
         // A new column the declarations require a value in, with nothing to
@@ -91,6 +92,15 @@ pub(super) fn preflight<'v, 'p: 'v>(
                 let (from, reads) = scalar_read(sources)?;
                 return Ok(vec![count_probes::nulls(&COUNTS, column, &from, &reads)]);
             }
+            // A value an earlier step changes is counted where the engine
+            // left it. Written rows keep the projection below.
+            if !names.moved.contains_key(&column.table) {
+                match replay.not_null(names, column)? {
+                    replay::NotNull::Copy(probe) => return Ok(vec![probe]),
+                    replay::NotNull::Unknown(why) => return Ok(skip(change, &why, unchecked)),
+                    replay::NotNull::Stored => {}
+                }
+            }
             let Some(rows) = rows_after(
                 names,
                 &column.table,
@@ -121,9 +131,6 @@ pub(super) fn preflight<'v, 'p: 'v>(
             let Some(stored) = names.column(column) else {
                 return Ok(skip(change, "the column does not exist before apply", unchecked));
             };
-            if sources.is_some() && using.is_some() {
-                return Ok(skip(change, "a membership conversion expression cannot be evaluated over selected stored columns before apply", unchecked));
-            }
             let (table, quoted) = match sources {
                 Some(sources) => scalar_read(sources)?,
                 None => (qualified(&stored.table)?, quote(stored.name.raw())?),
@@ -153,7 +160,12 @@ pub(super) fn preflight<'v, 'p: 'v>(
                     },
                     pbps_dialect::ValueProbe::None
                 );
-            if sources.is_none() && !silent && can_fail && names.values_as_stored(column) {
+            let poured_from = if !silent && can_fail {
+                replay.poured_from(names, column, using.is_some())?
+            } else {
+                None
+            };
+            if let Some(source) = poured_from {
                 let Ok(target) = crate::types::normalize(to) else {
                     return Ok(skip(change, "the conversion's target type cannot be normalized", unchecked));
                 };
@@ -167,6 +179,9 @@ pub(super) fn preflight<'v, 'p: 'v>(
                 } else if *from_nullable && !*to_nullable {
                     out.push(count_probes::nulls(&COUNTS, column, &table, &quoted));
                 }
+                // The pour reads the column under the plan's name for it,
+                // which the expression and the copy use.
+                let quoted = quote(column.name.raw())?;
                 let (what, value) = match using {
                     Some(expression) => (
                         format!(
@@ -181,8 +196,11 @@ pub(super) fn preflight<'v, 'p: 'v>(
                         quoted,
                     ),
                 };
-                out.push(Probe::poured(what, pour::conversion(&table, &target.raw().to_string(), &value, Vec::new(), &[], counts)));
+                out.push(Probe::poured(what, pour::conversion(source, &target.raw().to_string(), &value, Vec::new(), Vec::new(), counts)?));
                 return Ok(out);
+            }
+            if sources.is_some() && using.is_some() {
+                return Ok(skip(change, "a membership conversion expression cannot be evaluated over selected stored columns before apply", unchecked));
             }
             let mut out = Vec::new();
             // A recorded conversion is evaluated over every stored row, and
@@ -222,6 +240,18 @@ pub(super) fn preflight<'v, 'p: 'v>(
                     return Ok(out);
                 };
                 let value = format!("({expression})");
+                // The expression spells the columns as the plan names them,
+                // and this probe refuses when it fails. Where the plan moves a
+                // name, the stored table would give it another column, or none.
+                let table = if names.renames_in(&column.table) || names.passes_a_name(&column.table)
+                {
+                    let Some(read) = replay.poured_from(names, column, true)? else {
+                        return Ok(skip(change, "its expression may read a column this plan renames", unchecked));
+                    };
+                    read.sql(None)?
+                } else {
+                    table
+                };
                 out.push(
                     Probe::new(
                         format!(

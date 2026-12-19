@@ -57,6 +57,9 @@ mod domain2469;
 #[path = "support/annotations2469.rs"]
 mod annotations2469;
 
+#[path = "support/replay3442.rs"]
+mod replay3442;
+
 #[path = "support/commutation.rs"]
 mod commutation;
 
@@ -27597,7 +27600,7 @@ async fn a_conversion_is_poured_batch_by_batch_and_answered_by_the_engine() {
     assert_eq!(
         text(
             &mut conn,
-            "SELECT count(*)::text FROM pg_catalog.pg_type WHERE typname IN ('pbps_pour', 'pbps_pour_type')"
+            "SELECT count(*)::text FROM pg_catalog.pg_type WHERE typname LIKE 'pbps\\_pour%'"
         )
         .await,
         "0"

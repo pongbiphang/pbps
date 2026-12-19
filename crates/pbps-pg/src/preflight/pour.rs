@@ -12,10 +12,11 @@
 use super::*;
 
 /// The copy, one per batch. The batch's rollback drops it with its file.
-const COPY: &str = "pg_temp.pbps_pour";
+pub(super) const COPY: &str = "pg_temp.pbps_pour";
 
 /// A rebuilt type's replacement, made beside the copy and dropped with it.
-const TYPE: &str = "pg_temp.pbps_pour_type";
+/// Numbered, one per column of a copy that takes one.
+const TYPE: &str = "pbps_pour_type";
 
 /// Pages read per batch: 512 MB of the stored table at the default block size.
 /// Measured on ten million rows, batches cost 6% more time than one pour, and
@@ -45,17 +46,32 @@ const REFUSING: &[&str] = &["22", "23", "0A000", "42804"];
 /// runs: it runs as the copy is made, before the batch turns read-only, and a
 /// rollback does not undo all it does (DEC-3442.3). A trigger on other commands
 /// fires on nothing the pour runs, so it leaves the question asked.
-fn batches(table: &str, tags: &[&str]) -> String {
-    let relation = format!("{}::pg_catalog.regclass", value_literal(table));
-    let tags = tags
+fn batches(tables: &[String], tags: &[&str]) -> String {
+    let relations: Vec<String> = tables
         .iter()
-        .map(|tag| value_literal(tag))
+        .map(|table| format!("{}::pg_catalog.regclass", value_literal(table)))
+        .collect();
+    // Several where the tree moves, and one of them may hold another.
+    let (roots, union) = match relations.as_slice() {
+        [one] => (format!("SELECT {one}::pg_catalog.oid"), "UNION ALL"),
+        many => (
+            format!(
+                "SELECT pg_catalog.unnest(ARRAY[{}])::pg_catalog.oid",
+                many.join(", ")
+            ),
+            "UNION",
+        ),
+    };
+    let filtered = relations
+        .iter()
+        .map(|r| format!("pg_catalog.row_security_active({r})"))
         .collect::<Vec<_>>()
-        .join(", ");
+        .join(" OR ");
+    let triggered = triggered(tags);
     format!(
         "WITH RECURSIVE tree(oid) AS (\n\
-         \x20 SELECT {relation}::pg_catalog.oid\n\
-         \x20 UNION ALL SELECT i.inhrelid FROM pg_catalog.pg_inherits AS i JOIN tree AS t ON i.inhparent = t.oid\n\
+         \x20 {roots}\n\
+         \x20 {union} SELECT i.inhrelid FROM pg_catalog.pg_inherits AS i JOIN tree AS t ON i.inhparent = t.oid\n\
          ), sizes(p) AS (\n\
          \x20 SELECT pg_catalog.pg_relation_size(t.oid)\n\
          \x20   / pg_catalog.current_setting('block_size')::pg_catalog.int8 FROM tree AS t\n\
@@ -74,49 +90,177 @@ fn batches(table: &str, tags: &[&str]) -> String {
          )\n\
          SELECT b AS first,\n\
          \x20 COALESCE(pg_catalog.lead(b) OVER (ORDER BY b), 4294967295)::pg_catalog.int8 AS last,\n\
-         \x20 CASE WHEN pg_catalog.row_security_active({relation}) THEN\n\
+         \x20 CASE WHEN {filtered} THEN\n\
          \x20   'row security would hide rows from the copy'\n\
-         \x20 WHEN EXISTS (SELECT FROM pg_catalog.pg_event_trigger AS e WHERE e.evtenabled <> 'D'\n\
-         \x20   AND e.evtevent IN ('ddl_command_start', 'ddl_command_end')\n\
-         \x20   AND (e.evttags IS NULL OR e.evttags && ARRAY[{tags}]::pg_catalog.text[]))\n\
+         \x20 WHEN {triggered}\n\
          \x20 THEN 'an event trigger would run as the copy is made' END AS unasked\n\
          FROM cuts ORDER BY b;"
     )
 }
 
-/// The values of `value`, read from `table`, poured into a copy of type
-/// `target`, as SQL spells it. `setup` runs first, in the read-write part: the
-/// replacement a rebuilt type's copy needs, made by the commands `setup_tags`
-/// name. `counts` are asked of the copy's column `v`.
-pub(super) fn conversion(
-    table: &str,
-    target: &str,
-    value: &str,
-    setup: Vec<String>,
-    setup_tags: &[&str],
+/// Whether an event trigger would run for any of these commands.
+fn triggered(tags: &[&str]) -> String {
+    let tags = tags
+        .iter()
+        .map(|tag| value_literal(tag))
+        .collect::<Vec<_>>()
+        .join(", ");
+    format!(
+        "EXISTS (SELECT FROM pg_catalog.pg_event_trigger AS e WHERE e.evtenabled <> 'D'\n\
+         \x20   AND e.evtevent IN ('ddl_command_start', 'ddl_command_end')\n\
+         \x20   AND (e.evttags IS NULL OR e.evttags && ARRAY[{tags}]::pg_catalog.text[]))"
+    )
+}
+
+/// A column of a copy whose values an earlier step or the question's own
+/// change gives: `NULL` cast to its new type, which evaluates nothing.
+pub(super) fn empty(ty: &str) -> String {
+    format!("CAST(NULL AS {ty})")
+}
+
+/// A rebuilt type's replacement, made in `pg_temp` from the plan's own
+/// definition.
+pub(super) struct Replacement {
+    pub(super) name: String,
+    pub(super) setup: Vec<String>,
+    /// The command that makes it, as an event trigger sees it.
+    pub(super) tag: &'static str,
+}
+
+/// `None` where the definition cannot be spelled.
+pub(super) fn replacement(
+    definition: &pbps_model::ManagedType,
+    schema: &str,
+    index: usize,
+) -> Option<Replacement> {
+    let own = format!("{TYPE}_{index}");
+    let name = format!("pg_temp.{own}");
+    let address = TableName::new("pg_temp", own);
+    let (setup, tag) = match definition {
+        pbps_model::ManagedType::Enum { values } => {
+            let labels: Vec<String> = values.iter().map(|v| value_literal(v)).collect();
+            (
+                vec![format!(
+                    "CREATE TYPE {name} AS ENUM ({});",
+                    labels.join(", ")
+                )],
+                "CREATE TYPE",
+            )
+        }
+        // On the domain's own path, as the plan's `Create` is, so its checks
+        // bind the same functions. The path is put back to empty inside the
+        // batch, whose rollback undoes both.
+        pbps_model::ManagedType::Domain { .. } => {
+            let sql = crate::emit::domain_sql(&address, definition).ok()?;
+            let statement = crate::emit::scoped(&crate::Postgres::new(), schema, &sql).ok()?;
+            let setup = match statement.execution {
+                Some(run) => run.commands.into_iter().chain(run.cleanup).collect(),
+                None => vec![statement.sql],
+            };
+            (setup, "CREATE DOMAIN")
+        }
+    };
+    Some(Replacement { name, setup, tag })
+}
+
+/// One column of a copy.
+pub(super) struct CopyColumn {
+    /// Its name on the copy, quoted.
+    pub(super) name: String,
+    /// What gives the copy its type: the stored column, or [`empty`].
+    pub(super) shape: String,
+    /// What the pour selects for it. `None` leaves it to its default, or
+    /// `NULL`.
+    pub(super) value: Option<String>,
+    pub(super) default: Option<String>,
+}
+
+/// The copy a question is counted over: the rows read from the stored
+/// relations, as the steps before it leave them.
+pub(super) struct Shape {
+    pub(super) source: replay::Relation,
+    pub(super) columns: Vec<CopyColumn>,
+    /// The types the copy needs, made before it, by the commands `tags` name.
+    pub(super) setup: Vec<String>,
+    pub(super) tags: Vec<&'static str>,
+}
+
+/// Pours `shape` and asks `counts` of the copy. `refusing` names the states of
+/// the pour that are the data's refusal of the question itself.
+pub(super) fn pour(
+    shape: Shape,
     counts: Vec<Probe>,
-) -> pbps_dialect::Pour {
-    let tags: Vec<&str> = std::iter::once("CREATE TABLE AS")
-        .chain(setup_tags.iter().copied())
+    refusing: &'static [&'static str],
+) -> Result<pbps_dialect::Pour, DialectError> {
+    let Shape {
+        source,
+        columns,
+        setup,
+        tags,
+    } = shape;
+    let mut commands: Vec<&str> = std::iter::once("CREATE TABLE AS")
+        .chain(tags.iter().copied())
         .collect();
+    let items: Vec<String> = columns
+        .iter()
+        .map(|c| format!("{} AS {}", c.shape, c.name))
+        .collect();
+    // A column read off the stored table keeps its type, length and collation;
+    // a shape with none reads nothing.
+    let from = if columns.iter().any(|c| c.shape == c.name) {
+        format!(" FROM {}", source.sql(None)?)
+    } else {
+        String::new()
+    };
     let mut before = vec!["SAVEPOINT pbps_pour;".to_owned()];
     before.extend(setup);
     before.push(format!(
-        "CREATE TEMP TABLE pbps_pour AS SELECT CAST(NULL AS {target}) AS v WITH NO DATA;"
+        "CREATE TEMP TABLE pbps_pour AS SELECT {}{from} WITH NO DATA;",
+        items.join(", ")
     ));
+    for column in &columns {
+        if let Some(default) = &column.default {
+            before.push(format!(
+                "ALTER TABLE {COPY} ALTER COLUMN {} SET DEFAULT ({default}\n);",
+                column.name
+            ));
+            commands.push("ALTER TABLE");
+        }
+    }
     before.push("SET TRANSACTION READ ONLY;".to_owned());
-    pbps_dialect::Pour {
+    let (names, values): (Vec<&str>, Vec<&str>) = columns
+        .iter()
+        .filter_map(|c| c.value.as_deref().map(|v| (c.name.as_str(), v)))
+        .unzip();
+    let names = if names.is_empty() {
+        String::new()
+    } else {
+        format!(" ({})", names.join(", "))
+    };
+    // One space after `SELECT` where there is something to select.
+    let values = values
+        .iter()
+        .enumerate()
+        .map(|(i, v)| format!("{} {v}", if i == 0 { "" } else { "," }))
+        .collect::<String>();
+    let window = "ctid >= pg_catalog.format('(%s,0)', $1::pg_catalog.int8)::pg_catalog.tid\n\
+                  \x20 AND ctid < pg_catalog.format('(%s,0)', $2::pg_catalog.int8)::pg_catalog.tid";
+    let tables = source
+        .tables
+        .iter()
+        .map(qualified)
+        .collect::<Result<Vec<_>, _>>()?;
+    Ok(pbps_dialect::Pour {
         framing: pbps_dialect::TransactionFraming {
             begin: "BEGIN ISOLATION LEVEL REPEATABLE READ;".into(),
             commit: "COMMIT;".into(),
             rollback: "ROLLBACK;".into(),
         },
-        batches: batches(table, &tags),
+        batches: batches(&tables, &commands),
         before,
         rows: format!(
-            "INSERT INTO {COPY} (v) SELECT {value} FROM {table}\n\
-             WHERE ctid >= pg_catalog.format('(%s,0)', $1::pg_catalog.int8)::pg_catalog.tid\n\
-             \x20 AND ctid < pg_catalog.format('(%s,0)', $2::pg_catalog.int8)::pg_catalog.tid;"
+            "INSERT INTO {COPY}{names} SELECT{values} FROM {};",
+            source.sql(Some(window))?
         ),
         counts,
         // Left open, the savepoints nest, and past 64 the session's list of
@@ -125,8 +269,34 @@ pub(super) fn conversion(
             "ROLLBACK TO SAVEPOINT pbps_pour;".to_owned(),
             "RELEASE SAVEPOINT pbps_pour;".to_owned(),
         ],
-        refusing: REFUSING,
-    }
+        refusing,
+    })
+}
+
+/// The values of `value`, read from `source`, poured into a copy of type
+/// `target`, as SQL spells it. `setup` runs first, in the read-write part: the
+/// replacement a rebuilt type's copy needs, made by the commands `setup_tags`
+/// name. `counts` are asked of the copy's column `v`.
+pub(super) fn conversion(
+    source: replay::Relation,
+    target: &str,
+    value: &str,
+    setup: Vec<String>,
+    setup_tags: Vec<&'static str>,
+    counts: Vec<Probe>,
+) -> Result<pbps_dialect::Pour, DialectError> {
+    let shape = Shape {
+        source,
+        columns: vec![CopyColumn {
+            name: "v".to_owned(),
+            shape: empty(target),
+            value: Some(value.to_owned()),
+            default: None,
+        }],
+        setup,
+        tags: setup_tags,
+    };
+    pour(shape, counts, REFUSING)
 }
 
 /// A domain rebuild's retype poured into its replacement, made in `pg_temp`
@@ -135,14 +305,13 @@ pub(super) fn conversion(
 /// `None` keeps today's probe. An enum's removed labels stay an exact count,
 /// which names the labels and the rows, and so does a base change that clears
 /// host bits without an error (DEC-3442.2). A replacement that can refuse no
-/// value keeps having none. A replacement built over
-/// another replacement needs that one made first, which waits for the copy to
-/// replay earlier steps.
+/// value keeps having none. A replacement built over another replacement needs
+/// that one made first, which nothing here does.
 #[allow(clippy::wildcard_enum_match_arm)] // Only the rebuild's own `Create` makes its replacement.
 pub(super) fn rebuild(
     change: &Change,
     earlier: &[pbps_model::PlannedChange],
-    table: &str,
+    source: replay::Relation,
     quoted: &str,
 ) -> Option<Probe> {
     let Change::TypeValue(TypeValueChange::EnumRebuild {
@@ -194,32 +363,25 @@ pub(super) fn rebuild(
     {
         return None;
     }
-    // On the domain's own path, as the plan's `Create` is, so its checks bind
-    // the same functions. The path is put back to empty inside the batch,
-    // whose rollback undoes both.
-    let address = TableName::new("pg_temp", "pbps_pour_type");
-    let sql = crate::emit::domain_sql(&address, definition).ok()?;
-    let statement = crate::emit::scoped(&crate::Postgres::new(), name.schema(), &sql).ok()?;
-    let setup = match statement.execution {
-        Some(run) => run.commands.into_iter().chain(run.cleanup).collect(),
-        None => vec![statement.sql],
-    };
+    let replacement = replacement(definition, name.schema(), 0)?;
     // The values are assigned, as the plan's retype assigns them.
-    let target = format!("{TYPE}{}", if *array { "[]" } else { "" });
+    let target = format!("{}{}", replacement.name, if *array { "[]" } else { "" });
+    let pour = conversion(
+        source,
+        &target,
+        quoted,
+        replacement.setup,
+        vec![replacement.tag],
+        Vec::new(),
+    )
+    .ok()?;
     Some(Probe::poured(
         format!(
             "the conversion of {} to the rebuilt {}",
             column.shown(),
             name.shown()
         ),
-        conversion(
-            table,
-            &target,
-            quoted,
-            setup,
-            &["CREATE DOMAIN"],
-            Vec::new(),
-        ),
+        pour,
     ))
 }
 

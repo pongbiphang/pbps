@@ -141,6 +141,7 @@ mod partition;
 mod permission;
 mod policy;
 mod pour;
+pub(crate) mod replay;
 mod row;
 mod table;
 mod table_property;
@@ -493,23 +494,6 @@ struct AsStored<'v, 'p> {
     /// put on such a table may be ordered after the deletes, so the values
     /// it continues past are not all the ones stored now (#1930 review).
     deleted_from: BTreeSet<TableName>,
-}
-
-impl AsStored<'_, '_> {
-    /// Whether the values a change of `column` meets are the stored ones: no
-    /// earlier step adds, converts or recomputes it, or writes, deletes or
-    /// attaches rows of its table. Only then may the stored table be read in
-    /// their place (ADR-0021); otherwise the change keeps today's probe.
-    fn values_as_stored(&self, column: &ColumnRef) -> bool {
-        !self.columns_added.contains_key(column)
-            && !self.retyped.contains_key(column)
-            && !self.recorded.contains_key(column)
-            && !self.enum_rebuilt.contains(column)
-            && !self.recomputed.contains(column)
-            && !self.moved.contains_key(&column.table)
-            && !self.attached.contains_key(&column.table)
-            && !self.deleted_from.contains(&column.table)
-    }
 }
 
 /// A column this plan adds, as the probes need it.
@@ -2274,7 +2258,7 @@ fn build<'v, 'p: 'v>(
     unchecked: &mut Vec<Unchecked>,
     label_arrays: usize,
     sources: Option<&[ColumnRef]>,
-    earlier: &[pbps_model::PlannedChange],
+    replay: replay::Replay<'_, '_>,
 ) -> Result<Vec<Probe>, DialectError> {
     if reads_recomputed(names, change) {
         return Ok(skip(
@@ -2286,8 +2270,12 @@ fn build<'v, 'p: 'v>(
     match change {
         Change::Table(table) => table::preflight(table),
         Change::TableProperty(table_property) => table_property::preflight(table_property),
-        Change::Partition(partition) => partition::preflight(change, partition, names, unchecked),
-        Change::Column(column) => column::preflight(change, column, names, unchecked, sources),
+        Change::Partition(partition) => {
+            partition::preflight(change, partition, names, unchecked, replay)
+        }
+        Change::Column(column) => {
+            column::preflight(change, column, names, unchecked, sources, replay)
+        }
         Change::Constraint(constraint) => {
             constraint::preflight(change, constraint, names, unchecked)
         }
@@ -2297,7 +2285,7 @@ fn build<'v, 'p: 'v>(
         Change::Module(module) => module::preflight(module),
         Change::Permission(permission) => permission::preflight(permission),
         Change::TypeValue(type_value) => {
-            type_value::preflight(change, type_value, names, unchecked, label_arrays, earlier)
+            type_value::preflight(change, type_value, names, unchecked, label_arrays, replay)
         }
         // Roles and grants are Phase 5 step 6, and `emit` refuses every one of
         // them by name until it lands. The securable probe the other dialect
@@ -2620,6 +2608,7 @@ pub(crate) fn probes(
     // DEFAULT partitions a create earlier in the plan moves rows out of, in
     // the plan's names (#1547).
     let mut moved_out: Vec<&TableName> = Vec::new();
+    let physical = before.map(|before| membership::Physical::of(plan_names, before));
     for (step, p) in plan_names.changes().iter().enumerate() {
         let names = LazyCell::new(|| {
             let mut names = AsStored::of(facts.before(step), partitions, immutable);
@@ -2642,7 +2631,9 @@ pub(crate) fn probes(
             }
             names
         });
-        let sources = before.and_then(|before| membership::sources(plan_names, step, before));
+        let sources = physical
+            .as_ref()
+            .and_then(|physical| membership::sources(physical, step));
         let selected = sources
             .as_ref()
             .and_then(|result| result.as_ref().ok())
@@ -2676,7 +2667,12 @@ pub(crate) fn probes(
                 &mut unchecked,
                 relabel_arrays(&p.change, plan_names),
                 selected,
-                &plan_names.changes()[..step],
+                replay::Replay {
+                    plan: plan_names,
+                    step,
+                    physical: physical.as_ref(),
+                    immutable,
+                },
             ),
         };
         match built {
@@ -2846,7 +2842,7 @@ pub(crate) fn probes(
     partition_probes(
         plan_names,
         &facts,
-        before,
+        physical.as_ref(),
         partitions,
         &mut out,
         &mut unchecked,
@@ -2867,7 +2863,7 @@ pub(crate) fn probes(
 fn partition_probes(
     plan_names: &PlanNames<'_>,
     facts: &PlanFacts,
-    before: Option<pbps_model::operation::Snapshot<'_>>,
+    physical: Option<&membership::Physical<'_, '_>>,
     partitions: &pbps_model::Partitions,
     out: &mut Vec<Probe>,
     unchecked: &mut Vec<Unchecked>,
@@ -2893,8 +2889,8 @@ fn partition_probes(
         });
         let names = &projection;
         let rows = |tables: &[&TableName], probe: Result<Probe, DialectError>| {
-            if let Some(before) = before {
-                membership::unchanged(plan_names, step, before, tables)?;
+            if let Some(physical) = &physical {
+                membership::unchanged(physical, step, tables)?;
             }
             probe
         };
@@ -4656,11 +4652,11 @@ mod tests {
                 && pour
                     .before
                     .iter()
-                    .any(|s| s.contains("CREATE DOMAIN \"pg_temp\".\"pbps_pour_type\""))
+                    .any(|s| s.contains("CREATE DOMAIN \"pg_temp\".\"pbps_pour_type_0\""))
                 && pour
                     .before
                     .iter()
-                    .any(|s| s.contains("CAST(NULL AS pg_temp.pbps_pour_type[])"))
+                    .any(|s| s.contains("CAST(NULL AS pg_temp.pbps_pour_type_0[])"))
                 && pour.rows.contains("SELECT \"v\" FROM"),
             "{pour:#?}"
         );
@@ -6838,14 +6834,12 @@ mod tests {
             ]),
             &partitions,
         );
-        assert!(readded.probes.is_empty(), "{readded:#?}");
-        assert!(
-            readded
-                .unchecked
-                .iter()
-                .any(|u| format!("{u:?}").contains("added by this plan")),
-            "{readded:#?}"
-        );
+        // The parent's new column holds no value in the partition's rows, which
+        // the copy shows.
+        let [probe] = readded.probes.as_slice() else {
+            panic!("{readded:#?}");
+        };
+        assert!(probe.pour.is_some(), "{readded:#?}");
         // Negative: a NOT NULL on a column the parent keeps is probed.
         let kept = probes_with(
             &set(vec![

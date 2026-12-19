@@ -450,7 +450,12 @@ fn explain(
         .drain(..)
         .flat_map(|p| {
             let counts = p.pour.map(|pour| pour.counts).unwrap_or_default();
-            std::iter::once(p.description).chain(counts.into_iter().map(|c| c.description))
+            // A count asked of a copy describes itself: it is not listed twice.
+            let counts = counts.into_iter().map(|c| c.description).filter({
+                let first = p.description.clone();
+                move |d| *d != first
+            });
+            std::iter::once(p.description).chain(counts)
         })
         .collect();
     if !plan.type_routines.is_empty() {
@@ -817,8 +822,9 @@ fn render(plan: &SavedPlan, e: &Explanation, dialect: &dyn pbps_dialect::Dialect
         // Only a plan that has one is told so; SQL Server's probes count.
         out.push_str(if e.poured {
             "  Each counts the rows that would break, or, for a conversion, converts the stored\n  \
-             values on a copy that is rolled back. A non-zero count, or a value the engine\n  \
-             refuses, stops the apply before the first statement runs.\n"
+             values on a copy that is rolled back. A question that follows such a change is\n  \
+             asked of a copy the same way. A non-zero count, or a value the engine refuses,\n  \
+             stops the apply before the first statement runs.\n"
         } else {
             "  Each counts the rows that would break. A non-zero count stops the apply before\n  \
              the first statement runs.\n"
@@ -1108,5 +1114,66 @@ mod tests {
         let result = read_plan(&path);
         std::fs::remove_file(path).unwrap();
         assert!(result.is_err());
+    }
+
+    /// A `NOT NULL` counted on a copy is both the probe and its only count
+    /// (ADR-0021), and is one check to a reader.
+    #[test]
+    fn a_question_asked_of_a_copy_is_listed_once() {
+        use pbps_model::{Change, ColumnChange, PlannedChange, Uid, UidKind};
+        let table: pbps_model::TableName = "app.t".parse().unwrap();
+        let uid = Uid::derived(UidKind::Column, "v", 0);
+        let ty = |t: &str| t.parse::<pbps_model::ColumnType>().unwrap();
+        let changes = [
+            ColumnChange::AlterColumnType {
+                uid: uid.clone(),
+                column: table.column("v"),
+                from: ty("bigint"),
+                to: ty("integer"),
+                from_nullable: true,
+                to_nullable: true,
+                from_collation: None,
+                to_collation: None,
+                through_external_partitions: false,
+                using: None,
+            },
+            ColumnChange::AlterColumnNullability {
+                uid: uid.clone(),
+                column: table.column("v"),
+                ty: ty("integer"),
+                to_nullable: false,
+                through_external_partitions: false,
+                collation: None,
+            },
+        ];
+        let mut ids = pbps_model::IdsFile::default();
+        ids.tables
+            .insert(Uid::derived(UidKind::Table, "t", 0), table.clone());
+        ids.columns.insert(uid, table.column("v"));
+        let plan = SavedPlan::new(
+            pbps_model::PlanOrigin::Database,
+            "postgres",
+            "fixture",
+            pbps_model::PlanBaseline {
+                time_zone: None,
+                description: "fixture".into(),
+                checksum: "00".repeat(32),
+                database_collation: None,
+            },
+            pbps_model::ChangeSet {
+                changes: changes
+                    .into_iter()
+                    .map(|c| PlannedChange::new(Change::Column(c)))
+                    .collect(),
+            },
+            ids,
+        );
+        let selected = crate::emission::SelectedDialect::Postgres(pbps_pg::Postgres::new());
+        let path = std::path::Path::new("plan.json");
+        let e = explain(&plan, &selected, path, &Resolved::None, None).unwrap();
+        assert!(e.poured);
+        let listed = |start: &str| e.probes.iter().filter(|p| p.starts_with(start)).count();
+        assert_eq!(listed("existing NULLs in app.t.v,"), 1, "{:?}", e.probes);
+        assert_eq!(listed("the conversion"), 1, "{:?}", e.probes);
     }
 }

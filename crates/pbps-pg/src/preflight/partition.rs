@@ -8,6 +8,7 @@ pub(super) fn preflight<'v, 'p: 'v>(
     partition: &PartitionChange,
     names: &impl Deref<Target = AsStored<'v, 'p>>,
     unchecked: &mut Vec<Unchecked>,
+    replay: replay::Replay<'_, '_>,
 ) -> Result<Vec<Probe>, DialectError> {
     match partition {
         PartitionChange::RebuildPartitionedTable(_) => {
@@ -31,6 +32,13 @@ pub(super) fn preflight<'v, 'p: 'v>(
             ..
         } => {
             let column = table.column(column);
+            if !names.moved.contains_key(&column.table) {
+                match replay.not_null(names, &column)? {
+                    replay::NotNull::Copy(probe) => return Ok(vec![probe]),
+                    replay::NotNull::Unknown(why) => return Ok(skip(change, &why, unchecked)),
+                    replay::NotNull::Stored => {}
+                }
+            }
             // A column the parent adds in this plan is not in the stored
             // rows, or is there under its name as the column leaving it.
             if names.columns_added.contains_key(&column) {

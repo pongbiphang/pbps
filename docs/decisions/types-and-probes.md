@@ -6896,3 +6896,19 @@ nothing is unchecked, never passed. An answer added later, such as the counts
 #3442 PR 3 asks of a replayed copy, is worded once there. `explain` describes
 the kinds of answer before any is given, so it shows none. The change is
 wording only: no plan is admitted or refused differently.
+
+<a id="dec-3442-5"></a>
+
+**DEC-3442.5. Only a constant literal is a default the copy can repeat (#3442).**
+ADR-0021 leaves a question unchecked where it reads a column whose default is
+not certified `IMMUTABLE`. Certifying a default expression needs a binding of
+its own (the recorded-conversion certification binds a conversion, not a
+default), the checks on a literal's input function (DEC-2378.1) and the
+volatility of every function, operator and cast it reaches. That is 80 to 100
+lines for defaults that call an immutable function, which are rare. So the
+replay reuses the constant-literal rule the other probes already use: a
+literal, with its cast, is certain; every other expression is unchecked.
+
+This holds until PR 3 of #3442 adds the declared-row writes and keys, which
+also certifies default expressions by the mechanism recorded conversions use.
+It widens what is certain without changing what an unchecked question means.
