@@ -4296,18 +4296,41 @@ nothing, and then the trait drops the defaults.
   The rebuild's mark carries each column it writes for its default, with the
   default's text (`RebuildCheck::written_for_default`). The precheck, which runs in
   the apply transaction before the first statement and in the rehearsal as well,
-  asks the engine for each: in a savepoint, a temporary table with one row takes
-  `ALTER TABLE .. ADD COLUMN c DEFAULT <text>`, and the savepoint is rolled
-  back. If the engine takes it, the rebuild is refused (the wording is in the
-  rule below; nothing was changed). The probe leaves
-  nothing (measured: no schema version moved, no temporary object, no row). The
-  `ALTER` is one prepared statement, which the driver refuses with more text
-  behind it, and that refusal is an error and not an answer: the default comes
-  from a declaration, where `validate` refuses every text that is not one value,
-  or from a saved plan edited by hand and guarded by its checksum alone, and run
-  as a batch the text `1; COMMIT` ended the apply's transaction and `1; ROLLBACK`
-  rolled it back (measured; `1; DROP TABLE main.t` ran and only the savepoint
-  undid it). The engine's answer does not depend on the type, `COLLATE`, `CHECK`
+  asks the engine for each, **on a connection of its own**: a private in-memory
+  database of the same library (`Connection::open_in_memory`, as every
+  connection of the tool is opened and set up; one for the whole precheck, and
+  none where the mark lists no column), with one table of one row, takes
+  `ALTER TABLE .. ADD COLUMN cN DEFAULT <text>`, each column under a name of its
+  own. If the engine takes it, the rebuild is refused (the wording is in the
+  rule below; nothing was changed).
+- **Why not on the apply's connection** (PR #3584 round 4). A probe there, in a
+  savepoint rolled back, still moves what a rollback does not restore: measured,
+  `last_insert_rowid()` 5 became 1, `total_changes()` 7 became 8 (`changes()` is
+  the probe's too), and a `NOT NULL DEFAULT (last_insert_rowid())` column the
+  copy fills read 1 where it reads 4 with no probe; the authorizer and hooks of
+  the connection see the probe's statements as well. The schema versions (main
+  and temp), `data_version` and the temporary objects did not move. Whether a
+  default is a constant does not depend on the database, so the question goes to
+  a connection that holds nothing of it; the apply's keeps what it held. The
+  engine's answer does not depend on the connection's settings (measured on all
+  112 spellings: `legacy_alter_table`, `foreign_keys`, `trusted_schema`,
+  `defensive`, `DQS_DDL`, `DQS_DML`, the encoding and the rest change none; the
+  one difference is the artefact of a comment to the end of the text under
+  `writable_schema`), and the tool registers no function or collation on its
+  connections, so a fresh connection answers as the apply's does (the
+  double-quoted word, whose meaning is the setting's, answers the same on both,
+  by a test).
+- **The probe's statement.** The `ALTER` is one prepared statement, which the
+  driver refuses with more text behind it, and that refusal is an error and not
+  an answer: the default comes from a declaration, where `validate` refuses every
+  text that is not one value, or from a saved plan edited by hand and guarded by
+  its checksum alone, and run as a batch on the apply's connection the text
+  `1; COMMIT` ended the apply's transaction and `1; ROLLBACK` rolled it back
+  (measured). The driver says "more than one statement" only where it can
+  prepare the rest; a tail that does not prepare (`1; DROP TABLE main.t`, no such
+  table on the probe) comes back as that statement's own error, so a `;` outside
+  a string, a name or a comment is refused as two statements before the `ALTER`
+  is asked. The engine's answer does not depend on the type, `COLLATE`, `CHECK`
   or `REFERENCES` beside the default (measured on eight forms of eight
   defaults), so the probe gives the column none. Only the engine's own SQL error
   for that statement says "not added in place": the driver carries the extended
@@ -4317,10 +4340,7 @@ nothing, and then the trait drops the defaults.
   code (busy, locked, no memory, read-only, interrupt, I/O, full) and an error
   with no code are returned as the errors they are, and the precheck fails with
   nothing changed. Two statements have no code or typed variant in the driver,
-  only its message, and reworded they are still an error. The probe's savepoint
-  is closed whether or not its setup worked, so a table of the probe's name
-  already there (measured) or a store that cannot be written leaves the
-  caller's transaction as it was. So
+  only its message, and reworded they are still an error. So
   `plan --db` refuses before a plan is written; a plan saved with
   `--no-rehearse` is refused at apply, with the table as it was (measured).
 - **The text learns what the fuzz supports.** A digit separator between two
