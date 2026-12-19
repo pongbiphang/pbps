@@ -4066,8 +4066,8 @@ nothing, and then the trait drops the defaults.
 
 - **The rule is the maintainer's** (M5, #2950, 2026-12-03): the rebuild is
   planned, and the copy refuses when the table has rows. A plan cannot know the
-  rows offline, and the other half of row 8, a default no `ADD COLUMN` takes,
-  is not decided here and is refused as before.
+  rows offline. The other half of row 8, a default no `ADD COLUMN` takes, was
+  refused here and is decided in DEC-3544.6.
 - **What one plan is.** The rebuild writes the new table with the column
   `NOT NULL` and the copy does not list it (the mechanism a column the rebuild
   alone writes already has, DEC-3544.1). A table with no row takes it; a table
@@ -4224,3 +4224,44 @@ nothing, and then the trait drops the defaults.
   managed table that names the new name refuses the plan before any of them
   (measured). A key to the old name is rewritten by the plan's rename, and is
   seen under the old name when the plan is made and under the new one at apply.
+
+<a id="dec-3544-6"></a>
+
+**DEC-3544.6. A column with a default `ADD COLUMN` refuses is written by the rebuild: NULL in the rows that exist where it may hold NULL, the default where it may not (#3544, row 8, second half).**
+
+- **The rule is the maintainer's** (#3544, 2026-12-19): a nullable column keeps
+  NULL in the rows that exist; a `NOT NULL` column takes the declared default in
+  them, since it cannot be built otherwise; rows written later take the default
+  in both cases, as the engine does.
+- **What the engine does (measured, SQLite 3.53.1).** `ADD COLUMN` with
+  `CURRENT_TIMESTAMP`, `CURRENT_DATE`, `CURRENT_TIME`, `(1+1)`, `(random())`,
+  `(datetime('now'))` or `(abs(-1))`, nullable or `NOT NULL`, fails on a table
+  that has rows ("Cannot add a column with non-constant default") and is taken
+  by a table with none. A constant (`1`, `'x'`, `(1)`, `(-1)`) is taken and the
+  rows that exist hold it. So the plan cannot know offline, as for DEC-3544.5,
+  and the rule is one fact about the column: `needs_table_rebuild` says it needs
+  the rebuild because of its default, and nothing else asks.
+- **One plan against two (measured).** Two plans, the column nullable and
+  then its default, leave NULL in the rows that exist and the default in later
+  rows, as the one plan does for a nullable column. For a `NOT NULL` column the
+  second plan is refused by the copy over rows that hold NULL, while the one plan
+  gives each row the default: that is the difference, and it is the maintainer's
+  rule. A table with no row has no difference. A constant default stays the
+  engine's own `ADD COLUMN`, which fills the rows that exist: that path is not
+  touched.
+- **How the copy writes it.** A column left out of the copy's list takes its
+  default for each row, evaluated by the statement: `CURRENT_TIMESTAMP` and
+  `(datetime('now'))` give one value to every row of the statement, `(1+1)` the
+  same, `(random())` a value for each row (measured). A `NOT NULL` column is left
+  out. A nullable one is named in the list and `NULL` is selected for it (measured:
+  NULL in each row, and an insert that leaves it out afterwards takes the default,
+  in a STRICT table with a generated column beside it too).
+- **How the differ tells it apart.** `moved()` asks the dialect whether the add
+  would still need the rebuild with the column nullable and with no default; if
+  not, the nullability or the default was the only reason and the column is the
+  rebuild's to write, beside the rest. A name of the rowid still asks it and is
+  refused by name as before. The plan's line for the added column says what the
+  rows that exist will hold.
+- **Kept refused by a fact:** a column replaced under its own name that is added
+  this way ("the rebuild itself would write the new column", DEC-3544.3), and a
+  table whose only column it would replace.

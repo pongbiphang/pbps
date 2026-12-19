@@ -315,6 +315,105 @@ fn the_rows_hold_what_add_column_gives_an_added_column() {
     );
 }
 
+/// A column with a default `ADD COLUMN` refuses is the rebuild's to write
+/// (DEC-3544.6): a nullable one keeps NULL in the rows that exist, a `NOT NULL`
+/// one takes the default in them, and a row written later takes it in both.
+/// Negative: a constant default is added in place and the copy carries it.
+#[test]
+fn a_default_add_column_refuses_is_null_in_old_rows_when_nullable_and_the_default_when_not() {
+    let with = |default: &str, nullable: bool| {
+        let mut added = col("text");
+        added.value_source = ValueSource::Default(default.into());
+        added.nullable = nullable;
+        added
+    };
+    let held = |statements: &[pbps_dialect::Statement], more: &str| {
+        let mut fresh = crate::tests::Fresh::memory();
+        let c = fresh.connection();
+        c.execute_batch("CREATE TABLE t(a integer); INSERT INTO t(a) VALUES (1), (2), (3)")
+            .unwrap();
+        run(c, statements).expect("runs");
+        c.execute_batch(more).unwrap();
+        rows(c, "SELECT a, quote(n) FROM t ORDER BY a", &[])
+    };
+    let before = table(&[("a", col("integer"))]);
+    let made = |default: &str, nullable: bool| {
+        let added = with(default, nullable);
+        let after = table(&[("a", col("integer")), ("n", added.clone())]);
+        emitted(&[rebuild(&before, &after), add_column("n", added)]).expect("emits")
+    };
+    let copy = |statements: &[pbps_dialect::Statement]| {
+        statements
+            .iter()
+            .find(|s| s.sql.starts_with("INSERT INTO"))
+            .expect("a copy")
+            .sql
+            .clone()
+    };
+    for default in [
+        "CURRENT_TIMESTAMP",
+        "CURRENT_DATE",
+        "CURRENT_TIME",
+        "(1+1)",
+        "(random())",
+        "(datetime('now'))",
+        "(abs(-1))",
+    ] {
+        // Nullable: the copy names the column and gives NULL; no `ADD COLUMN`.
+        let nullable = made(default, true);
+        assert!(
+            nullable.iter().all(|s| !s.sql.contains(" ADD COLUMN ")),
+            "{default}"
+        );
+        assert!(
+            copy(&nullable).contains("\"n\") SELECT") && copy(&nullable).contains(", NULL FROM"),
+            "{default}: {}",
+            copy(&nullable)
+        );
+        let left = held(&nullable, "INSERT INTO t(a) VALUES (9)");
+        assert_eq!(
+            left[..3],
+            [vec!["1", "NULL"], vec!["2", "NULL"], vec!["3", "NULL"]],
+            "{default}"
+        );
+        assert_ne!(
+            left[3][1], "NULL",
+            "a later row takes the default: {default}"
+        );
+        // `NOT NULL`: the copy leaves it out and the default fills each row.
+        let required = made(default, false);
+        assert!(
+            !copy(&required).contains("\"n\""),
+            "{default}: {}",
+            copy(&required)
+        );
+        let left = held(&required, "INSERT INTO t(a) VALUES (9)");
+        assert!(
+            left.iter().all(|row| row[1] != "NULL"),
+            "{default}: {left:?}"
+        );
+    }
+    // The value is the default itself, row by row.
+    let left = held(&made("(1+1)", false), "");
+    assert!(left.iter().all(|row| row[1] == "'2'"), "{left:?}");
+    let left = held(&made("(random())", false), "");
+    let distinct: std::collections::BTreeSet<&String> = left.iter().map(|row| &row[1]).collect();
+    assert_eq!(
+        distinct.len(),
+        3,
+        "random() is asked for each row: {left:?}"
+    );
+    // Negative: a constant default is the engine's own `ADD COLUMN`, and the
+    // rows that exist hold it, nullable or not.
+    for nullable in [true, false] {
+        let constant = made("'k'", nullable);
+        assert!(constant.iter().any(|s| s.sql.contains(" ADD COLUMN ")));
+        assert!(!copy(&constant).contains("NULL"), "{}", copy(&constant));
+        let left = held(&constant, "");
+        assert!(left.iter().all(|row| row[1] == "'k'"), "{left:?}");
+    }
+}
+
 fn drop_unique(name: &str) -> PlannedChange {
     PlannedChange::new(Change::Constraint(ConstraintChange::DropUnique {
         table: tn("t"),

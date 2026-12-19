@@ -589,20 +589,18 @@ fn a_change_of_name_or_column_beside_a_rebuild_is_refused_by_name() {
     beside(&check("ck"), &retyped);
     // One whose drop only a rebuild makes.
     beside(&check("unnamed_ck"), &without);
-    // A column no statement adds or drops as declared.
+    // A default no `ADD COLUMN` takes is the rebuild's to write too, alone or
+    // beside a retype, whether the column may hold NULL or not (DEC-3544.6).
     for declared in [
         c(|c| c.value_source = ValueSource::Default("now()".into())),
-        // Both a default no `ADD COLUMN` takes and `NOT NULL`: the default is
-        // what still asks the rebuild once the column may hold NULL.
         c(|c| {
             c.value_source = ValueSource::Default("now()".into());
             c.nullable = false;
         }),
     ] {
-        assert_eq!(
-            refused(&plain, &declared, "t"),
-            not_built("add the column `c`")
-        );
+        let planned = steps(&plan(&plain, &declared, &facts(&[("t", 1)])));
+        assert_eq!(planned[0], "rebuild table t", "{planned:?}");
+        assert!(planned.contains(&"add column t".to_owned()), "{planned:?}");
     }
     // A `NOT NULL` column with no default is the rebuild's to write, beside the
     // retype and alone: planned, with the column as a part of the rebuild
@@ -632,7 +630,8 @@ fn a_change_of_name_or_column_beside_a_rebuild_is_refused_by_name() {
         not_built("drop the column `rowid`")
     );
     // Beside a column only a rebuild could add, one that is the rebuild's to
-    // write (`NOT NULL`, no default) is not named, nor one `ADD COLUMN` takes.
+    // write (`NOT NULL`, no default, or a default `ADD COLUMN` refuses) is not
+    // named, nor one `ADD COLUMN` takes.
     let mut both = side(&[(
         "t",
         &[
@@ -645,7 +644,11 @@ fn a_change_of_name_or_column_beside_a_rebuild_is_refused_by_name() {
     both.0.tables.get_mut(&name("t")).unwrap().columns[3].nullable = false;
     both.0.tables.get_mut(&name("t")).unwrap().columns[2].value_source =
         ValueSource::Default("now()".into());
-    assert_eq!(refused(&plain, &both, "t"), not_built("add the column `c`"));
+    let planned = steps(&plan(&plain, &both, &facts(&[("t", 1)])));
+    assert!(
+        planned.contains(&"rebuild table t".to_owned()),
+        "{planned:?}"
+    );
 }
 
 /// `ADD COLUMN` appends a column and moves no name, so a rebuild beside it is

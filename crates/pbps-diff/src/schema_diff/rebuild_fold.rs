@@ -312,24 +312,29 @@ pub fn unplanned_rebuilds(
 /// name the plan declares. A rename of the table moves none: the engine's own
 /// statement runs ahead of the rebuild (DEC-3544.4). A column `ADD COLUMN` takes is appended
 /// and moves none; one that only a rebuild could add counts (DEC-3544.1), except
-/// a `NOT NULL` column with no default (DEC-3544.5). A
+/// a `NOT NULL` column with no default (DEC-3544.5) or with a default `ADD
+/// COLUMN` refuses (DEC-3544.6). A
 /// column `DROP COLUMN` takes leaves the others where they are and moves none
 /// either, unless it is named like the rowid (DEC-3544.2). A column dropped and
 /// added again under one name is both of those, in place, in that order
 /// (DEC-3544.3).
 fn moved<'a>(change: &'a Change, dialect: &(impl Dialect + ?Sized)) -> Option<&'a TableName> {
-    if let Change::Column(ColumnChange::AddColumn { table, column, .. }) = change {
-        // Needing no rebuild once the column may hold NULL is what makes a
-        // `NOT NULL` column with no default one the rebuild writes beside the
-        // rest: the copy leaves it out and the engine refuses a table that has
-        // rows (DEC-3544.5). A default `ADD COLUMN` refuses, or a name of the
-        // rowid, still asks one and still counts.
-        let mut nullable = change.clone();
-        if let Change::Column(ColumnChange::AddColumn { column, .. }) = &mut nullable {
+    if let Change::Column(ColumnChange::AddColumn { table, .. }) = change {
+        // Needing no rebuild once the column may hold NULL and has no default is
+        // what makes a `NOT NULL` column with no default, or a default `ADD
+        // COLUMN` refuses, one the rebuild writes beside the rest: the copy
+        // leaves it out or writes NULL, and the engine refuses a table whose rows
+        // cannot take it (DEC-3544.5, DEC-3544.6). A name of the rowid still asks
+        // one and still counts.
+        let mut bare = change.clone();
+        if let Change::Column(ColumnChange::AddColumn { column, .. }) = &mut bare {
             column.nullable = true;
+            if matches!(column.value_source, pbps_model::ValueSource::Default(_)) {
+                column.value_source = pbps_model::ValueSource::None;
+            }
         }
-        let required_alone = !column.nullable && !dialect.needs_table_rebuild(&nullable);
-        return (dialect.needs_table_rebuild(change) && !required_alone).then_some(table);
+        let written_alone = !dialect.needs_table_rebuild(&bare);
+        return (dialect.needs_table_rebuild(change) && !written_alone).then_some(table);
     }
     if let Change::Column(ColumnChange::RenameColumn { table, .. }) = change {
         return Some(table);

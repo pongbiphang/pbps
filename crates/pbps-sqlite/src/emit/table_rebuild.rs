@@ -669,8 +669,27 @@ pub(crate) fn emit(changes: &[PlannedChange], head: usize) -> Sql {
              its rows by"
         )));
     }
+    // A nullable column the rebuild writes with a default the engine cannot add
+    // keeps NULL in the rows that exist: the copy names it and gives NULL, where
+    // a column left out takes its default in each row (DEC-3544.6). A `NOT NULL`
+    // one is left out and takes it.
+    let nulled: Vec<String> = written
+        .columns
+        .iter()
+        .filter(|(column, def)| {
+            added.contains(column)
+                && !in_place.contains(column)
+                && def.nullable
+                && matches!(def.value_source, ValueSource::Default(_))
+        })
+        .map(|(column, _)| local(column.raw()))
+        .collect::<Result<_, _>>()?;
     let copy = (!columns.is_empty()).then(|| {
-        let columns = columns.join(", ");
+        let values = [columns.clone(), vec!["NULL".to_owned(); nulled.len()]].concat();
+        let (columns, values) = (
+            [columns.clone(), nulled].concat().join(", "),
+            values.join(", "),
+        );
         statement(
             [
                 "INSERT INTO ",
@@ -678,7 +697,7 @@ pub(crate) fn emit(changes: &[PlannedChange], head: usize) -> Sql {
                 " (",
                 &columns,
                 ") SELECT ",
-                &columns,
+                &values,
                 " FROM ",
                 &from,
             ]
