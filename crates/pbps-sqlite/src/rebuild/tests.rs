@@ -1,5 +1,6 @@
 //! What a rebuild could not restate, asked of real SQLite databases.
 
+use super::{DefaultProbe, PROBES_OPENED, judged};
 use pbps_db::sqlite::{Connection, OpenMode};
 use pbps_dialect::{NewKey, RebuildCheck, RebuildSequence, WrittenTable};
 use pbps_model::{
@@ -401,6 +402,7 @@ fn mark() -> RebuildCheck {
         key_changes: false,
         sequence: None,
         new_key: None,
+        written_for_default: Vec::new(),
     }
 }
 
@@ -434,6 +436,344 @@ fn lost(sql: &str, check: &RebuildCheck, words: &str) {
 }
 
 const PLAIN: &str = "CREATE TABLE t(a integer, b text)";
+
+/// The text of a default only approximates the engine's test of a constant, so
+/// the precheck asks the engine for each column the copy would leave NULL
+/// (DEC-3544.7): a default it adds in place, which would fill the rows that
+/// exist, refuses the rebuild by name, and one it does not passes. The probe
+/// leaves nothing: no row, no temporary table and no moved schema version.
+#[test]
+fn a_default_the_engine_adds_in_place_refuses_a_rebuild_that_would_leave_the_rows_null() {
+    let nulling = |default: &str| RebuildCheck {
+        written_for_default: vec![("c".into(), default.to_owned())],
+        columns: vec!["a".into(), "b".into()],
+        ..mark()
+    };
+    let table = "CREATE TABLE t(a integer, b text); INSERT INTO t VALUES (1, 'x')";
+    // The engine adds each of these in place and gives the rows its value.
+    for default in [
+        "(CAST(1 AS text))",
+        "(- -1)",
+        "\"a\"",
+        "(1 IS NULL)",
+        "1_000",
+    ] {
+        let said = checked(table, &nulling(default)).expect_err(default);
+        assert!(
+            said.contains("the rebuild of `main.t`: the engine adds `main.t`.`c` in place")
+                && said.contains("would not leave the rows that exist what that add does")
+                && said.ends_with("nothing was changed"),
+            "{default}: {said}"
+        );
+    }
+    // It does not add these: the plan's NULL is the rule (DEC-3544.6).
+    for default in [
+        "CURRENT_TIMESTAMP",
+        "(1+1)",
+        "(random())",
+        "(datetime('now'))",
+    ] {
+        assert_eq!(checked(table, &nulling(default)), Ok(()), "{default}");
+    }
+    // Nothing of the database moves.
+    let mut db = database(&["PRAGMA foreign_keys = OFF; ", table].concat());
+    let version = |db: &mut crate::tests::Fresh| {
+        db.connection()
+            .query("PRAGMA schema_version", &[])
+            .expect("version")[0]
+            .integer(0)
+            .expect("number")
+    };
+    let before = version(&mut db);
+    precheck(db.connection(), &nulling("(CAST(1 AS text))")).expect_err("refused");
+    assert_eq!(version(&mut db), before);
+    let temp = db
+        .connection()
+        .query("SELECT count(*) FROM sqlite_temp_master", &[])
+        .expect("temp");
+    assert_eq!(temp[0].integer(0).expect("number"), 0);
+    // No column to ask about asks nothing.
+    assert_eq!(
+        checked(
+            table,
+            &RebuildCheck {
+                columns: vec!["a".into(), "b".into()],
+                ..mark()
+            }
+        ),
+        Ok(())
+    );
+}
+
+/// The text of a default comes from the declarations, or from a saved plan
+/// that was edited by hand and is guarded only by its checksum. The probe runs
+/// it as one statement, so no text can run a second one: it ends the apply's
+/// transaction, drops a table or leaves the savepoint (DEC-3544.7). Each of
+/// these leaves `main` as it was, the transaction open and the savepoints as
+/// they stood, whether the engine takes it or not; the ones that hold more than
+/// one statement are errors, and so a refusal, not an answer.
+#[test]
+fn a_default_text_that_holds_more_than_one_statement_runs_nothing_and_is_refused() {
+    let table = "CREATE TABLE t(a integer, b text); INSERT INTO t VALUES (1, 'x')";
+    let texts = [
+        "1; CREATE TABLE main.z(a)",
+        "1); DROP TABLE main.t; --",
+        "1 /*",
+        "(1",
+        "1; COMMIT",
+        "1; ROLLBACK TO x",
+        "1; RELEASE x",
+        "1; ROLLBACK",
+        "1; DROP TABLE main.t",
+        "1; PRAGMA foreign_keys = ON",
+    ];
+    for text in texts {
+        let mut db = database(&["PRAGMA foreign_keys = OFF; ", table].concat());
+        let c = db.connection();
+        c.execute_batch("BEGIN; SAVEPOINT outer_one").unwrap();
+        let version = |c: &pbps_db::sqlite::Connection| {
+            c.query("PRAGMA schema_version", &[]).unwrap()[0]
+                .integer(0)
+                .unwrap()
+        };
+        let before = version(c);
+        let direct = DefaultProbe::open().unwrap().adds_in_place(text);
+        let check = RebuildCheck {
+            written_for_default: vec![("c".into(), text.to_owned())],
+            columns: vec!["a".into(), "b".into()],
+            ..mark()
+        };
+        let checked = precheck(c, &check);
+        // Two statements are an error; text that only ends the expression badly
+        // is the engine's syntax error, which is no in-place add.
+        let two = text.contains(';');
+        assert!(
+            if two {
+                direct.is_err()
+            } else {
+                matches!(direct, Ok(false))
+            },
+            "{text}: {direct:?}"
+        );
+        if two {
+            let said = checked.expect_err(text).to_string();
+            assert!(
+                said.contains("holds more than one statement"),
+                "{text}: {said}"
+            );
+        } else {
+            assert!(checked.is_ok(), "{text}: {checked:?}");
+        }
+        // `main` is as it was: its table, its row, no table of the text's, the
+        // same version, and foreign keys as they were.
+        let names = c
+            .query("SELECT name FROM sqlite_master ORDER BY name", &[])
+            .unwrap();
+        assert_eq!(names.len(), 1, "{text}");
+        assert_eq!(version(c), before, "{text}");
+        let rows = c.query("SELECT count(*) FROM t", &[]).unwrap();
+        assert_eq!(rows[0].integer(0).unwrap(), 1, "{text}");
+        let enforced = c.query("PRAGMA foreign_keys", &[]).unwrap();
+        assert_eq!(enforced[0].integer(0).unwrap(), 0, "{text}");
+        // The transaction is open and the savepoint stack is as before: the
+        // outer savepoint releases, and the transaction commits.
+        c.execute_batch("RELEASE outer_one").expect(text);
+        c.execute_batch("COMMIT").expect(text);
+    }
+    // Negative: a text that is one statement still answers, either way.
+    let mut db = database(&["PRAGMA foreign_keys = OFF; ", table].concat());
+    let _ = db.connection();
+    let probe = DefaultProbe::open().unwrap();
+    assert!(matches!(probe.adds_in_place("1_000"), Ok(true)));
+    assert!(matches!(
+        probe.adds_in_place("CURRENT_TIMESTAMP"),
+        Ok(false)
+    ));
+    // The one connection serves every column: asking again does not collide
+    // with a column an earlier answer added.
+    assert!(matches!(probe.adds_in_place("1_000"), Ok(true)));
+}
+
+/// Only the engine's own SQL error for the probe's statement says the default is
+/// not added in place; any other error (busy, locked, interrupt, no memory, a
+/// full or read-only store) is the error it is, not an answer (DEC-3544.7). The
+/// codes are what the driver carries (measured: the extended code, as a string;
+/// every refusal of a default is 1, a missing collation 257, two statements
+/// none). Reworded, the driver's message for two statements is still an error.
+#[test]
+fn an_error_that_is_not_the_engines_judgement_of_the_default_is_an_error() {
+    let driver = |code: Option<&str>, message: &str| {
+        Err(pbps_db::DbError::Driver {
+            code: code.map(str::to_owned),
+            message: message.to_owned(),
+            diagnostic: None,
+        })
+    };
+    for judgement in [
+        "Cannot add a column with non-constant default",
+        "incomplete input",
+    ] {
+        assert!(matches!(
+            judged(driver(Some("1"), judgement), "x"),
+            Ok(false)
+        ));
+    }
+    assert!(matches!(
+        judged(driver(Some("257"), "no such collation"), "x"),
+        Ok(false)
+    ));
+    assert!(matches!(judged(Ok(0), "x"), Ok(true)));
+    // Busy (5), locked (6), no memory (7), read-only (8), interrupt (9), I/O
+    // (10, and 266 with its extended bits), full (13), cannot open (14).
+    for code in ["5", "6", "7", "8", "9", "10", "266", "13", "14", "517"] {
+        let said = judged(driver(Some(code), "database is locked"), "x")
+            .expect_err(code)
+            .to_string();
+        assert!(said.contains("database is locked"), "{code}: {said}");
+    }
+    // No code and another message, and two statements by a reworded message.
+    assert!(judged(driver(None, "something else"), "x").is_err());
+    assert!(judged(driver(None, "Several statements"), "1; COMMIT").is_err());
+    let said = judged(driver(None, "Multiple statements provided"), "1; COMMIT")
+        .expect_err("two statements")
+        .to_string();
+    assert!(said.contains("holds more than one statement"), "{said}");
+
+    // For real: an apply connection that cannot write (`query_only`) is no
+    // matter to the probe, which is not on it: the answer is the engine's.
+    let mut db = database("PRAGMA foreign_keys = OFF; CREATE TABLE t(a integer, b text)");
+    let c = db.connection();
+    c.execute_batch("PRAGMA query_only = ON").unwrap();
+    let check = RebuildCheck {
+        written_for_default: vec![("c".into(), "(CAST(1 AS text))".to_owned())],
+        columns: vec!["a".into(), "b".into()],
+        ..mark()
+    };
+    let said = precheck(c, &check).expect_err("refused").to_string();
+    assert!(
+        said.contains("the engine adds `main.t`.`c` in place"),
+        "{said}"
+    );
+}
+
+/// The probe runs on a connection of its own, so the apply's connection keeps
+/// what it holds (DEC-3544.7): `last_insert_rowid()`, `changes()` and
+/// `total_changes()` (which a `ROLLBACK TO` does not restore: measured, 5 became
+/// 1 and 7 became 8), its schema versions and temporary objects, and a
+/// `NOT NULL DEFAULT (last_insert_rowid())` column the copy fills reads the
+/// same value as with no probe at all (measured: 4, and 1 once the probe had
+/// run on the connection). One probe connection serves every column.
+#[test]
+fn the_probe_leaves_the_apply_connection_as_it_was() {
+    let history = "CREATE TABLE t(a integer, b text); CREATE TABLE log(x); \
+                   INSERT INTO t VALUES (1, 'x'); INSERT INTO t VALUES (2, 'y'); \
+                   INSERT INTO log VALUES (1); INSERT INTO log VALUES (2); \
+                   INSERT INTO log VALUES (3); INSERT INTO log VALUES (4)";
+    let state = |c: &pbps_db::sqlite::Connection| {
+        let one = |sql: &str| c.query(sql, &[]).unwrap()[0].integer(0).unwrap();
+        [
+            one("SELECT last_insert_rowid()"),
+            one("SELECT changes()"),
+            one("SELECT total_changes()"),
+            one("PRAGMA data_version"),
+            one("PRAGMA main.schema_version"),
+            one("PRAGMA temp.schema_version"),
+            one("SELECT count(*) FROM sqlite_temp_master"),
+        ]
+    };
+    let copied = |c: &pbps_db::sqlite::Connection| {
+        c.execute_batch(
+            "CREATE TABLE n(a integer, c integer NOT NULL DEFAULT (last_insert_rowid())); \
+             INSERT INTO n(a) SELECT a FROM t",
+        )
+        .unwrap();
+        c.query("SELECT group_concat(c) FROM n", &[]).unwrap()[0]
+            .text(0)
+            .unwrap()
+            .to_owned()
+    };
+    let asked = RebuildCheck {
+        written_for_default: ["(1+1)", "(random())", "(CAST(1 AS text))"]
+            .iter()
+            .enumerate()
+            .map(|(at, text)| (format!("c{at}").into(), (*text).to_owned()))
+            .collect(),
+        columns: vec!["a".into(), "b".into()],
+        ..mark()
+    };
+    let mut quiet = database(&["PRAGMA foreign_keys = OFF; ", history].concat());
+    let mut probed = database(&["PRAGMA foreign_keys = OFF; ", history].concat());
+    let (without, with) = (quiet.connection(), probed.connection());
+    assert_eq!(state(without), state(with));
+    let opened = PROBES_OPENED.with(std::cell::Cell::get);
+    let said = precheck(with, &asked).expect_err("the third is added in place");
+    assert!(said.to_string().contains("`c2` in place"), "{said}");
+    assert_eq!(
+        PROBES_OPENED.with(std::cell::Cell::get),
+        opened + 1,
+        "one probe connection for three columns"
+    );
+    assert_eq!(
+        state(without),
+        state(with),
+        "nothing of the connection moved"
+    );
+    assert_eq!(copied(without), copied(with));
+    // Negative: the value is the history's, not a constant of the probe: the
+    // last row written before the copy gives the rowid the connection held.
+    assert_ne!(copied_value_of(&mut database(history)), "1,1");
+}
+
+/// The value a `last_insert_rowid()` default gives after `history`'s inserts.
+fn copied_value_of(db: &mut crate::tests::Fresh) -> String {
+    let c = db.connection();
+    c.execute_batch(
+        "CREATE TABLE n(a integer, c integer NOT NULL DEFAULT (last_insert_rowid())); \
+         INSERT INTO n(a) SELECT a FROM t",
+    )
+    .unwrap();
+    c.query("SELECT group_concat(c) FROM n", &[]).unwrap()[0]
+        .text(0)
+        .unwrap()
+        .to_owned()
+}
+
+/// A default's reading depends on the library and its settings, which the probe
+/// connection and the apply's share: both are opened and set up by the one
+/// driver. Measured on 112 spellings, no pragma changes the engine's answer
+/// (`legacy_alter_table`, `foreign_keys`, `trusted_schema`, `defensive`,
+/// `DQS_DDL`, `DQS_DML`), and the tool registers no function or collation. The
+/// double-quoted word, whose meaning is the setting's (a gap spelling), answers
+/// the same on both.
+#[test]
+fn the_probe_connection_answers_as_the_apply_connection_does() {
+    let mut db = database("CREATE TABLE t(a integer, b text); INSERT INTO t VALUES (1, 'x')");
+    let apply = db.connection();
+    let probe = DefaultProbe::open().unwrap();
+    for text in [
+        "\"a\"",
+        "\"zz\"",
+        "'a'",
+        "(1+1)",
+        "(random())",
+        "1_000",
+        "(CAST(1 AS text))",
+        "CURRENT_TIMESTAMP",
+        "(abs(-1))",
+        "(- -1)",
+    ] {
+        let there = apply.execute(&format!("ALTER TABLE t ADD COLUMN q DEFAULT {text}"), &[]);
+        let here = probe.adds_in_place(text);
+        assert_eq!(
+            there.is_ok(),
+            matches!(here, Ok(true)),
+            "{text}: {there:?} {here:?}"
+        );
+        if there.is_ok() {
+            apply.execute_batch("ALTER TABLE t DROP COLUMN q").unwrap();
+        }
+    }
+}
 
 #[test]
 fn a_table_that_holds_nothing_a_rebuild_would_lose_passes() {

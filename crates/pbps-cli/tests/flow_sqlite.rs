@@ -3111,14 +3111,15 @@ fn a_refusal_beside_a_column_change_promises_no_route() {
     declare(&p, &[("t", c, key)], &[]);
     one_plan(&p, "reference.plan.json", "constraint,table-rebuild");
 
-    // A column `ADD COLUMN` does not take as declared, alone or beside a retype.
+    // A column `ADD COLUMN` does not take as declared is the rebuild's to write
+    // (DEC-3544.6).
     // (`NOT NULL` with no default is not here: the rebuild writes it, DEC-3544.5.)
     let p = a_and_b("route-now", "");
     declare(&p, &[("t", c, "")], &[]);
     assert_eq!(code(&p.pbps(&["plan"])), 0);
     let as_declared = format!("{both}  c: {{type: text, default: CURRENT_TIMESTAMP}}\n");
     declare(&p, &[("t", &as_declared, "")], &[]);
-    refused_beside(&p, &not_built("add the column `c`"));
+    one_plan(&p, "now.plan.json", "table-rebuild");
 
     // A name of the rowid, which no statement adds or drops.
     // Nothing committed: the offline plan has no baseline to refuse against,
@@ -3144,13 +3145,14 @@ fn a_refusal_beside_a_column_change_promises_no_route() {
     dropped(&p, "main.t.rowid");
     refused_beside(&p, &not_built("drop the column `rowid`"));
 
-    // A column replaced under its name by one only a rebuild could add. (One
-    // `ADD COLUMN` takes is planned: DEC-3544.3.)
+    // A column replaced under its name by one only a rebuild could add: the
+    // table's only column has no order the engine performs. (One `ADD COLUMN`
+    // takes is planned: DEC-3544.3.)
     let was = "columns:\n  k: {type: text}\n";
     let without = "columns:\n  z: {type: text}\n";
     let now = "columns:\n  k: {type: text, default: CURRENT_TIMESTAMP}\n";
     let p = replaced_column("route-sole", was, without, now, "k");
-    refused_against_the_database(&p, &not_built("add the column `k`"));
+    refused_against_the_database(&p, "replaces every one of its columns");
 }
 
 /// Negatives of the refusals above: over the same names and columns, each
@@ -7049,6 +7051,292 @@ fn a_key_to_a_name_the_plan_takes_from_another_table_goes_with_that_table() {
     }
 }
 
+/// A column with a default `ADD COLUMN` refuses is written by the rebuild, in one
+/// plan: a nullable one holds NULL in the rows that exist and a `NOT NULL` one
+/// the default, and a row written later takes the default in both (the
+/// maintainer's decision on #3544, DEC-3544.6). The line says so. Two plans (the
+/// column nullable, then its default) leave the same rows where the column may
+/// hold NULL; a `NOT NULL` one is what two plans cannot make over rows. Negative:
+/// a constant default is added in place, with no rebuild planned.
+#[test]
+fn a_default_add_column_refuses_is_written_by_the_rebuild_and_the_rows_hold_what_is_decided() {
+    let both = "  a: {type: integer}\n  b: {type: text}\n";
+    let column = |default: &str, nullable: bool| {
+        let null = if nullable { "" } else { ", nullable: false" };
+        format!("{both}  c: {{type: text{null}, default: \"{default}\"}}\n")
+    };
+    for (tag, default, shape) in [
+        ("now", "CURRENT_TIMESTAMP", "____-__-__ __:__:__"),
+        ("date", "CURRENT_DATE", "____-__-__"),
+        ("sum", "(1+1)", "2"),
+        ("abs", "(abs(-1))", "1"),
+        ("clock", "(datetime('now'))", "____-__-__ __:__:__"),
+    ] {
+        let shaped = |value: &str| {
+            value.len() == shape.len()
+                && value
+                    .chars()
+                    .zip(shape.chars())
+                    .all(|(v, s)| if s == '_' { v.is_ascii_digit() } else { v == s })
+        };
+        for nullable in [true, false] {
+            let tag = format!("dflt-{tag}-{}", if nullable { "null" } else { "nn" });
+            let p = a_and_b(&tag, "");
+            exec_sqlite(&p.db, "INSERT INTO t VALUES (2, 3, 'y')");
+            committed(&p);
+            declare(&p, &[("t", &column(default, nullable), "")], &[]);
+            p.pbps(&["plan"]);
+            let (plan, said) = planned(&p, "one.plan.json", &[]);
+            assert!(said.contains("~ rebuild table main.t"), "{tag}: {said}");
+            let note = if nullable {
+                "the rows that exist hold NULL in it"
+            } else {
+                "the rows that exist take the default"
+            };
+            assert!(
+                said.contains(&format!("(done by the rebuild above; {note})")),
+                "{tag}: {said}"
+            );
+            applies_and_settles(&p, &plan, RENAME_ALLOW);
+            let old = names(&p.db, "SELECT coalesce(c, 'NULL') FROM t ORDER BY id");
+            if nullable {
+                assert_eq!(old, ["NULL", "NULL"], "{tag}");
+            } else {
+                assert!(old.iter().all(|v| shaped(v)), "{tag}: {old:?}");
+            }
+            exec_sqlite(&p.db, "INSERT INTO t(id, a, b) VALUES (9, 9, 'new')");
+            let later = names(&p.db, "SELECT c FROM t WHERE id = 9");
+            assert!(
+                shaped(&later[0]),
+                "{tag}: a later row takes the default: {later:?}"
+            );
+            assert_eq!(
+                names(&p.db, "SELECT integrity_check FROM pragma_integrity_check"),
+                ["ok"],
+                "{tag}"
+            );
+        }
+        // Two plans: the column nullable, then its default. The rows hold NULL
+        // as the one plan leaves them.
+        let two = a_and_b(&format!("dflt-{tag}-two"), "");
+        exec_sqlite(&two.db, "INSERT INTO t VALUES (2, 3, 'y')");
+        committed(&two);
+        declare(
+            &two,
+            &[("t", &format!("{both}  c: {{type: text}}\n"), "")],
+            &[],
+        );
+        one_plan(&two, "first.plan.json", "");
+        declare(&two, &[("t", &column(default, true), "")], &[]);
+        one_plan(&two, "second.plan.json", "table-rebuild");
+        assert_eq!(
+            names(&two.db, "SELECT coalesce(c, 'NULL') FROM t ORDER BY id"),
+            ["NULL", "NULL"],
+            "{tag}"
+        );
+    }
+    // An empty table: the same plan, nothing to give a row.
+    let p = built_from("dflt-empty", &[("t", both, "")]);
+    declare(&p, &[("t", &column("CURRENT_TIMESTAMP", false), "")], &[]);
+    one_plan(&p, "empty.plan.json", RENAME_ALLOW);
+    exec_sqlite(&p.db, "INSERT INTO t(id, a, b) VALUES (1, 1, 'x')");
+    assert_eq!(
+        names(&p.db, "SELECT CAST(length(c) AS text) FROM t"),
+        ["19"]
+    );
+    // Negative: a constant default stays the engine's own, with no rebuild.
+    let p = a_and_b("dflt-constant", "");
+    declare(&p, &[("t", &column("'k'", false), "")], &[]);
+    p.pbps(&["plan"]);
+    let (plan, said) = planned(&p, "constant.plan.json", &[]);
+    assert!(!said.contains("rebuild"), "{said}");
+    applies_and_settles(&p, &plan, "not-null");
+    assert_eq!(names(&p.db, "SELECT c FROM t"), ["k"]);
+}
+
+/// A default's text only approximates the engine's own test of a constant
+/// (DEC-3544.7). A digit separator is a constant to both, so it goes in place
+/// and the rows that exist hold it. A default the engine adds in place that the
+/// text does not read as one (`(CAST(1 AS text))`) would be sent to the
+/// rebuild and leave the rows NULL where the engine fills them: the rebuild is
+/// refused by name, by the plan against the database, and nothing is written.
+/// A `NOT NULL` column leaves the rows what the engine gives them either way.
+#[test]
+fn a_default_the_engine_adds_in_place_is_never_written_as_null_by_the_rebuild() {
+    let both = "  a: {type: integer}\n  b: {type: text}\n";
+    let column = |default: &str, nullable: bool| {
+        let null = if nullable { "" } else { ", nullable: false" };
+        format!("{both}  c: {{type: text{null}, default: \"{default}\"}}\n")
+    };
+    // A separator: in place, with the number.
+    let p = a_and_b("sep-null", "");
+    exec_sqlite(&p.db, "INSERT INTO t VALUES (2, 3, 'y')");
+    committed(&p);
+    declare(&p, &[("t", &column("1_000", true), "")], &[]);
+    p.pbps(&["plan"]);
+    let (plan, said) = planned(&p, "sep.plan.json", &[]);
+    assert!(!said.contains("rebuild"), "{said}");
+    applies_and_settles(&p, &plan, "");
+    assert_eq!(names(&p.db, "SELECT quote(c) FROM t"), ["'1000'", "'1000'"]);
+    // A gap of the text: refused by name, nullable or `NOT NULL`, nothing
+    // written. A `NOT NULL` column left to its default is no safer: the engine's
+    // own add stores a text column's default as written (`'1.00'`), the copy as
+    // the engine evaluates it (`'1.0'`), measured (DEC-3544.7).
+    for default in [
+        "(CAST(1 AS text))",
+        "(- -1)",
+        "(1 IS NULL)",
+        "(+ +1.00)",
+        "(CAST(1.00 AS TEXT))",
+    ] {
+        let tag = format!(
+            "gap-{}",
+            default
+                .chars()
+                .filter(|c| c.is_ascii_alphanumeric())
+                .collect::<String>()
+        );
+        for nullable in [true, false] {
+            let p = a_and_b(&format!("{tag}-{nullable}"), "");
+            exec_sqlite(&p.db, "INSERT INTO t VALUES (2, 3, 'y')");
+            committed(&p);
+            declare(&p, &[("t", &column(default, nullable), "")], &[]);
+            p.pbps(&["plan"]);
+            refused_against_the_database(
+                &p,
+                "the engine adds `main.t`.`c` in place with the default",
+            );
+            assert_eq!(
+                names(&p.db, "SELECT CAST(count(*) AS text) FROM t"),
+                ["2"],
+                "{default}"
+            );
+            assert_eq!(
+                names(
+                    &p.db,
+                    "SELECT CAST(count(*) AS text) FROM pragma_table_info('t')"
+                ),
+                ["3"],
+                "{default}: nothing was written"
+            );
+        }
+    }
+    // Negative: a default the engine does not add is still the rebuild's, NULL
+    // in the rows that exist.
+    let p = a_and_b("gap-none", "");
+    exec_sqlite(&p.db, "INSERT INTO t VALUES (2, 3, 'y')");
+    committed(&p);
+    declare(&p, &[("t", &column("CURRENT_TIMESTAMP", true), "")], &[]);
+    p.pbps(&["plan"]);
+    let (plan, _) = planned(&p, "none.plan.json", &[]);
+    applies_and_settles(&p, &plan, RENAME_ALLOW);
+    assert_eq!(
+        names(&p.db, "SELECT coalesce(c, 'NULL') FROM t"),
+        ["NULL", "NULL"]
+    );
+    // And `NOT NULL`: still the rebuild's, each row taking the default.
+    let p = a_and_b("gap-none-nn", "");
+    exec_sqlite(&p.db, "INSERT INTO t VALUES (2, 3, 'y')");
+    committed(&p);
+    declare(&p, &[("t", &column("CURRENT_TIMESTAMP", false), "")], &[]);
+    p.pbps(&["plan"]);
+    let (plan, _) = planned(&p, "nn.plan.json", &[]);
+    applies_and_settles(&p, &plan, RENAME_ALLOW);
+    let rows = names(&p.db, "SELECT c FROM t");
+    assert!(rows.iter().all(|v| v.len() == 19), "{rows:?}");
+}
+
+/// The plan's line for an added column the rebuild writes says what the plan
+/// does to the rows that exist, as the emitter decides it, and nothing of rows
+/// written later (DEC-3544.8). Each shape through the tool: a nullable
+/// non-constant default holds NULL; a `NOT NULL` one takes the default; `NOT
+/// NULL` with the default `NULL` or none is filled by nothing, which the line
+/// says (on an empty table, where the plan is made at all); the new rowid alias
+/// takes no sentence about its default, whose value the engine never uses; the
+/// offline plan prints no such line, as it plans no rebuild.
+#[test]
+fn the_line_of_a_column_the_rebuild_writes_says_what_the_copy_does_and_no_more() {
+    let both = "  a: {type: integer}\n  b: {type: text}\n";
+    let line = |said: &str| {
+        said.lines()
+            .filter(|l| l.contains("add column") && l.contains("done by the rebuild"))
+            .collect::<Vec<_>>()
+            .join("|")
+    };
+    for (tag, column, words) in [
+        (
+            "nullable",
+            "  c: {type: text, default: CURRENT_TIMESTAMP}\n",
+            "(done by the rebuild above; the rows that exist hold NULL in it)",
+        ),
+        (
+            "required",
+            "  c: {type: text, nullable: false, default: CURRENT_TIMESTAMP}\n",
+            "(done by the rebuild above; the rows that exist take the default)",
+        ),
+        (
+            "default-null",
+            "  c: {type: text, nullable: false, default: \"NULL\"}\n",
+            "nothing gives the rows that exist a value, and the copy fails on a table that has a row",
+        ),
+        (
+            "none",
+            "  c: {type: text, nullable: false}\n",
+            "nothing gives the rows that exist a value, and the copy fails on a table that has a row",
+        ),
+    ] {
+        // On an empty table, where the plan is made.
+        let p = built_from(&format!("note-{tag}"), &[("t", both, "")]);
+        committed(&p);
+        declare(&p, &[("t", &format!("{both}{column}"), "")], &[]);
+        let off = p.pbps(&["plan"]);
+        let said = format!("{}{}", stdout(&off), stderr(&off));
+        assert!(line(&said).is_empty(), "{tag}: {said}");
+        let (_, said) = planned(&p, "note.plan.json", &[]);
+        assert!(line(&said).contains(words), "{tag}: {said}");
+        assert!(!said.contains("written later"), "{tag}: {said}");
+    }
+    // Rows: the two a copy cannot fill are refused by the plan against the
+    // database and print no line; the others are planned with theirs.
+    for tag in ["default-null", "none"] {
+        let column = if tag == "none" {
+            "  c: {type: text, nullable: false}\n"
+        } else {
+            "  c: {type: text, nullable: false, default: \"NULL\"}\n"
+        };
+        let p = a_and_b(&format!("note-rows-{tag}"), "");
+        declare(&p, &[("t", &format!("{both}{column}"), "")], &[]);
+        p.pbps(&["plan"]);
+        refused_against_the_database(&p, "the rehearsal scratch rejected statement");
+    }
+    // The new rowid alias, `NOT NULL DEFAULT (40+2)`: the rebuild refuses a
+    // table that has rows (the engine numbers them, never 42), and on an empty
+    // one the line says nothing of the default.
+    let key = |p: &SqliteProject| {
+        p.write_schema(
+            "main.t.yml",
+            "table: main.t\ncolumns:\n  id: {type: integer, nullable: false}\n  a: {type: integer}\n  b: {type: text}\n  k: {type: integer, nullable: false, default: \"(40+2)\"}\nprimary_key: [k]\n",
+        );
+    };
+    let p = a_and_b("note-key-rows", "");
+    key(&p);
+    p.pbps(&["plan"]);
+    refused_against_the_database(&p, "the rows have no value for it");
+    let p = built_from("note-key-empty", &[("t", both, "")]);
+    committed(&p);
+    key(&p);
+    p.pbps(&["plan"]);
+    let (_, said) = planned(&p, "key.plan.json", &[]);
+    let added = said
+        .lines()
+        .find(|l| l.contains("+ add column k"))
+        .expect("the line");
+    assert!(
+        !added.contains("take the default") && !added.contains("hold NULL"),
+        "{said}"
+    );
+}
+
 /// Records the identities of what was declared since. A plan that needs a
 /// rebuild is refused offline after it has written them, so nothing is asked of
 /// the answer.
@@ -7305,8 +7593,8 @@ fn a_replaced_column_no_order_can_make_is_refused_by_name_and_two_plans_make_it(
         ["a", "b", "c"]
     );
 
-    // The rebuild itself would write a column only it could add: the plan says
-    // what is not built, as for any such column.
+    // The rebuild itself would write a column only it could add: the emitter
+    // says that fact, as for any such column (DEC-3544.3).
     let p = SqliteProject::new("rp-written");
     p.write_schema("main.t.yml", &replaced_text("integer", c, ""));
     let p = deployed(p, ROWS, &[]);
@@ -7321,10 +7609,8 @@ fn a_replaced_column_no_order_can_make_is_refused_by_name_and_two_plans_make_it(
             "",
         ),
     );
-    let out = p.pbps(&["plan"]);
-    let said = format!("{}{}", stdout(&out), stderr(&out));
-    assert_ne!(code(&out), 0, "{said}");
-    assert!(said.contains(&not_built("add the column `c`")), "{said}");
+    p.pbps(&["plan"]);
+    refused_against_the_database(&p, "the rebuild itself would write the new column");
 }
 
 /// A table's only column replaced under another name is two statements in one
@@ -8448,23 +8734,6 @@ fn a_required_column_with_no_default_is_refused_by_the_copy_when_the_table_has_r
 #[test]
 fn a_required_column_is_still_refused_where_something_else_asks_the_rebuild() {
     let both = "  a: {type: integer}\n  b: {type: text}\n";
-    let c = "  a: {type: integer}\n  b: {type: text}\n  c: {type: text}\n";
-    for (tag, declared) in [
-        (
-            "nn-now",
-            "{type: text, nullable: false, default: CURRENT_TIMESTAMP}",
-        ),
-        (
-            "nn-expr",
-            "{type: text, nullable: false, default: \"(lower('X'))\"}",
-        ),
-    ] {
-        let p = a_and_b(tag, "");
-        declare(&p, &[("t", c, "")], &[]);
-        assert_eq!(code(&p.pbps(&["plan"])), 0);
-        declare(&p, &[("t", &format!("{both}  c: {declared}\n"), "")], &[]);
-        refused_beside(&p, &not_built("add the column `c`"));
-    }
     // A name of the rowid.
     let p = built_from("nn-rowid", &[("t", both, "")]);
     declare(

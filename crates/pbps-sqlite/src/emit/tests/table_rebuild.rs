@@ -3,7 +3,7 @@
 //! planned ones.
 
 use pbps_dialect::lower::lower_all;
-use pbps_dialect::{Dialect as _, NewKey, PlanDialect as _, RebuildSequence};
+use pbps_dialect::{AddedByRebuild, Dialect as _, NewKey, PlanDialect as _, RebuildSequence};
 use pbps_model::{
     ChangeSet, CheckConstraint, ColumnChange, ColumnName, ConstraintChange, DropGuard,
     DropRequirement, ForeignKey, IdsFile, Index, IndexChange, IndexColumn, IndexKey,
@@ -312,6 +312,223 @@ fn the_rows_hold_what_add_column_gives_an_added_column() {
     assert_eq!(
         keyed("NULL")[0].rebuild.as_ref().expect("marked").new_key,
         Some(NewKey::Unfilled("n".into()))
+    );
+}
+
+/// A column with a default `ADD COLUMN` refuses is the rebuild's to write
+/// (DEC-3544.6): a nullable one keeps NULL in the rows that exist, a `NOT NULL`
+/// one takes the default in them, and a row written later takes it in both.
+/// Negative: a constant default is added in place and the copy carries it.
+#[test]
+fn a_default_add_column_refuses_is_null_in_old_rows_when_nullable_and_the_default_when_not() {
+    let with = |default: &str, nullable: bool| {
+        let mut added = col("text");
+        added.value_source = ValueSource::Default(default.into());
+        added.nullable = nullable;
+        added
+    };
+    let held = |statements: &[pbps_dialect::Statement], more: &str| {
+        let mut fresh = crate::tests::Fresh::memory();
+        let c = fresh.connection();
+        c.execute_batch("CREATE TABLE t(a integer); INSERT INTO t(a) VALUES (1), (2), (3)")
+            .unwrap();
+        run(c, statements).expect("runs");
+        c.execute_batch(more).unwrap();
+        rows(c, "SELECT a, quote(n) FROM t ORDER BY a", &[])
+    };
+    let before = table(&[("a", col("integer"))]);
+    let made = |default: &str, nullable: bool| {
+        let added = with(default, nullable);
+        let after = table(&[("a", col("integer")), ("n", added.clone())]);
+        emitted(&[rebuild(&before, &after), add_column("n", added)]).expect("emits")
+    };
+    let copy = |statements: &[pbps_dialect::Statement]| {
+        statements
+            .iter()
+            .find(|s| s.sql.starts_with("INSERT INTO"))
+            .expect("a copy")
+            .sql
+            .clone()
+    };
+    for default in [
+        "CURRENT_TIMESTAMP",
+        "CURRENT_DATE",
+        "CURRENT_TIME",
+        "(1+1)",
+        "(random())",
+        "(datetime('now'))",
+        "(abs(-1))",
+    ] {
+        // Nullable: the copy names the column and gives NULL; no `ADD COLUMN`.
+        let nullable = made(default, true);
+        assert!(
+            nullable.iter().all(|s| !s.sql.contains(" ADD COLUMN ")),
+            "{default}"
+        );
+        assert!(
+            copy(&nullable).contains("\"n\") SELECT") && copy(&nullable).contains(", NULL FROM"),
+            "{default}: {}",
+            copy(&nullable)
+        );
+        let left = held(&nullable, "INSERT INTO t(a) VALUES (9)");
+        assert_eq!(
+            left[..3],
+            [vec!["1", "NULL"], vec!["2", "NULL"], vec!["3", "NULL"]],
+            "{default}"
+        );
+        assert_ne!(
+            left[3][1], "NULL",
+            "a later row takes the default: {default}"
+        );
+        // `NOT NULL`: the copy leaves it out and the default fills each row.
+        let required = made(default, false);
+        assert!(
+            !copy(&required).contains("\"n\""),
+            "{default}: {}",
+            copy(&required)
+        );
+        let left = held(&required, "INSERT INTO t(a) VALUES (9)");
+        assert!(
+            left.iter().all(|row| row[1] != "NULL"),
+            "{default}: {left:?}"
+        );
+    }
+    // The mark asks the engine about every column written for its default,
+    // nullable or not: one list from the one answer (DEC-3544.7). Nothing is
+    // asked of a column nothing fills, nor of one in place.
+    for nullable in [true, false] {
+        let out = made("(1+1)", nullable);
+        let asked = &out[0].rebuild.as_ref().expect("marked").written_for_default;
+        assert_eq!(asked.len(), 1, "{nullable}");
+        assert_eq!(asked[0].0.raw(), "n");
+        assert_eq!(asked[0].1, "(1+1)");
+    }
+    let mut none = col("text");
+    none.nullable = false;
+    let after = table(&[("a", col("integer")), ("n", none.clone())]);
+    let out = emitted(&[rebuild(&before, &after), add_column("n", none)]).expect("emits");
+    assert!(
+        out[0]
+            .rebuild
+            .as_ref()
+            .expect("marked")
+            .written_for_default
+            .is_empty()
+    );
+    assert!(
+        made("'k'", true)[0]
+            .rebuild
+            .as_ref()
+            .expect("marked")
+            .written_for_default
+            .is_empty()
+    );
+    // The value is the default itself, row by row.
+    let left = held(&made("(1+1)", false), "");
+    assert!(left.iter().all(|row| row[1] == "'2'"), "{left:?}");
+    let left = held(&made("(random())", false), "");
+    let distinct: std::collections::BTreeSet<&String> = left.iter().map(|row| &row[1]).collect();
+    assert_eq!(
+        distinct.len(),
+        3,
+        "random() is asked for each row: {left:?}"
+    );
+    // Negative: a constant default is the engine's own `ADD COLUMN`, and the
+    // rows that exist hold it, nullable or not.
+    for nullable in [true, false] {
+        let constant = made("'k'", nullable);
+        assert!(constant.iter().any(|s| s.sql.contains(" ADD COLUMN ")));
+        assert!(!copy(&constant).contains("NULL"), "{}", copy(&constant));
+        let left = held(&constant, "");
+        assert!(left.iter().all(|row| row[1] == "'k'"), "{left:?}");
+    }
+}
+
+/// The rebuild writes an added column for its default only where the default
+/// is what needs it. A constant default, in any spelling the engine takes in
+/// place, is never the rebuild's (it would hold NULL in the rows that exist
+/// where `ADD COLUMN` gives the constant); nor is a name of the rowid with one.
+#[test]
+fn only_a_default_add_column_refuses_makes_the_rebuild_write_the_column() {
+    let d = Sqlite::default();
+    let with = |default: &str, nullable: bool| {
+        let mut added = col("text");
+        added.value_source = ValueSource::Default(default.into());
+        added.nullable = nullable;
+        added
+    };
+    for default in [
+        "'k'", "1", "(1)", "(-1)", "('x')", "(NULL)", "(+1)", "+1", "TRUE", "((1))",
+    ] {
+        for nullable in [true, false] {
+            let change = add_column("n", with(default, nullable));
+            assert!(
+                d.rebuild_writes_added_column(&change.change, None)
+                    .is_none()
+                    || (!nullable && default.contains("NULL")),
+                "{default} {nullable}"
+            );
+        }
+        assert!(
+            !d.needs_table_rebuild(&add_column("n", with(default, true)).change)
+                || default.contains("NULL"),
+            "{default}"
+        );
+    }
+    for default in ["CURRENT_TIMESTAMP", "(1+1)", "(random())"] {
+        for nullable in [true, false] {
+            let change = add_column("n", with(default, nullable));
+            let how = d.rebuild_writes_added_column(&change.change, None);
+            assert_eq!(
+                how,
+                Some(if nullable {
+                    AddedByRebuild::Null
+                } else {
+                    AddedByRebuild::Default
+                }),
+                "{default} {nullable}"
+            );
+        }
+    }
+    // `NOT NULL` that nothing fills: no default, or the default NULL.
+    let mut none = col("text");
+    none.nullable = false;
+    assert_eq!(
+        d.rebuild_writes_added_column(&add_column("n", none).change, None),
+        Some(AddedByRebuild::Nothing)
+    );
+    assert_eq!(
+        d.rebuild_writes_added_column(&add_column("n", with("NULL", false)).change, None),
+        Some(AddedByRebuild::Nothing)
+    );
+    // The column that is the table's rowid alias has no value for the rows,
+    // whatever its default says.
+    let mut keyed = table(&[("a", col("integer")), ("n", with("(40+2)", false))]);
+    keyed.columns["n"].ty = "integer".parse().unwrap();
+    keyed.primary_key = Some(key("n"));
+    let mut serial = with("(40+2)", false);
+    serial.ty = "integer".parse().unwrap();
+    assert_eq!(
+        d.rebuild_writes_added_column(&add_column("n", serial).change, Some(&keyed)),
+        Some(AddedByRebuild::Key)
+    );
+    // A name of the rowid is refused by the engine whatever it holds: the
+    // rebuild does not write it, and a constant default is never turned to NULL.
+    let rowid = add_column("rowid", with("'k'", true));
+    assert!(d.needs_table_rebuild(&rowid.change));
+    assert_eq!(d.rebuild_writes_added_column(&rowid.change, None), None);
+    let before = table(&[("a", col("integer"))]);
+    let after = table(&[("a", col("integer")), ("rowid", with("'k'", true))]);
+    if let Ok(out) = emitted(&[rebuild(&before, &after), rowid]) {
+        assert!(
+            out.iter().all(|s| !s.sql.contains(", NULL FROM")),
+            "{out:?}"
+        );
+    }
+    // Not an added column at all.
+    assert_eq!(
+        d.rebuild_writes_added_column(&retype("a", "integer", "text").change, None),
+        None
     );
 }
 
@@ -1599,6 +1816,50 @@ fn a_rebuild_that_drops_and_adds_nothing_at_the_limit_names_the_copy_and_no_spli
         retype("c0", "text", "integer"),
     ])
     .expect("1,999 columns and the rowid fit");
+}
+
+/// The `NULL`s the copy gives a nullable column with a default `ADD COLUMN`
+/// refuses are listed in its select list and its insert list, so they count in
+/// its width (measured: 2,000 expressions pass and 2,001 are refused, with and
+/// without a rowid alias). One column over the limit is refused by name, and
+/// the width before it is rebuilt.
+#[test]
+fn the_nulls_the_copy_gives_count_in_its_width() {
+    let now = || {
+        let mut added = col("text");
+        added.value_source = ValueSource::Default("CURRENT_TIMESTAMP".into());
+        added
+    };
+    let standing = |n: usize| {
+        let names: Vec<String> = (0..n).map(|i| format!("c{i}")).collect();
+        let columns: Vec<(&str, Column)> = names
+            .iter()
+            .map(|name| (name.as_str(), col("text")))
+            .collect();
+        (table(&columns), names)
+    };
+    let over = |n: usize| {
+        let (before, _) = standing(n);
+        let mut after = before.clone();
+        after.columns.insert("n".into(), now());
+        emitted(&[rebuild(&before, &after), add_column("n", now())])
+    };
+    let why = over(1999).expect_err("2,001 expressions").to_string();
+    assert!(
+        why.contains("its copy would list 2001 columns, the rowid included")
+            && why.contains("and SQLite allows 2000 (#3544)"),
+        "{why}"
+    );
+    // Negative: one column fewer is rebuilt, with 2,000 expressions.
+    let out = over(1998).expect("2,000 fit");
+    assert!(out.iter().any(|s| s.sql.contains(", NULL FROM")));
+    // Negative: a `NOT NULL` column is left out of the copy and counts nothing.
+    let (before, _) = standing(1999);
+    let mut required = now();
+    required.nullable = false;
+    let mut after = before.clone();
+    after.columns.insert("n".into(), required.clone());
+    emitted(&[rebuild(&before, &after), add_column("n", required)]).expect("2,000 fit");
 }
 
 /// Every column replaced by new ones that `ADD COLUMN` takes, beside a rebuild

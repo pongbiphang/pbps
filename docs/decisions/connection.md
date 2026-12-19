@@ -4066,8 +4066,8 @@ nothing, and then the trait drops the defaults.
 
 - **The rule is the maintainer's** (M5, #2950, 2026-12-03): the rebuild is
   planned, and the copy refuses when the table has rows. A plan cannot know the
-  rows offline, and the other half of row 8, a default no `ADD COLUMN` takes,
-  is not decided here and is refused as before.
+  rows offline. The other half of row 8, a default no `ADD COLUMN` takes, was
+  refused here and is decided in DEC-3544.6.
 - **What one plan is.** The rebuild writes the new table with the column
   `NOT NULL` and the copy does not list it (the mechanism a column the rebuild
   alone writes already has, DEC-3544.1). A table with no row takes it; a table
@@ -4224,3 +4224,191 @@ nothing, and then the trait drops the defaults.
   managed table that names the new name refuses the plan before any of them
   (measured). A key to the old name is rewritten by the plan's rename, and is
   seen under the old name when the plan is made and under the new one at apply.
+
+<a id="dec-3544-6"></a>
+
+**DEC-3544.6. A column with a default `ADD COLUMN` refuses is written by the rebuild: NULL in the rows that exist where it may hold NULL, the default where it may not (#3544, row 8, second half).**
+
+- **The rule is the maintainer's** (#3544, 2026-12-19): a nullable column keeps
+  NULL in the rows that exist; a `NOT NULL` column takes the declared default in
+  them, since it cannot be built otherwise; rows written later take the default
+  in both cases, as the engine does. The last is the engine's ordinary
+  behaviour and no act of the plan, so the plan's line does not say it
+  (DEC-3544.8).
+- **What the engine does (measured, SQLite 3.53.1).** `ADD COLUMN` with
+  `CURRENT_TIMESTAMP`, `CURRENT_DATE`, `CURRENT_TIME`, `(1+1)`, `(random())`,
+  `(datetime('now'))` or `(abs(-1))`, nullable or `NOT NULL`, fails on a table
+  that has rows ("Cannot add a column with non-constant default") and is taken
+  by a table with none. A constant (`1`, `'x'`, `(1)`, `(-1)`) is taken and the
+  rows that exist hold it. So the plan cannot know offline, as for DEC-3544.5,
+  and the rule is one fact about the column: `needs_table_rebuild` says it needs
+  the rebuild because of its default, and nothing else asks.
+- **One plan against two (measured).** Two plans, the column nullable and
+  then its default, leave NULL in the rows that exist and the default in later
+  rows, as the one plan does for a nullable column. For a `NOT NULL` column the
+  second plan is refused by the copy over rows that hold NULL, while the one plan
+  gives each row the default: that is the difference, and it is the maintainer's
+  rule. A table with no row has no difference. A constant default stays the
+  engine's own `ADD COLUMN`, which fills the rows that exist: that path is not
+  touched.
+- **How the copy writes it.** A column left out of the copy's list takes its
+  default for each row, evaluated by the statement: `CURRENT_TIMESTAMP` and
+  `(datetime('now'))` give one value to every row of the statement, `(1+1)` the
+  same, `(random())` a value for each row (measured). A `NOT NULL` column is left
+  out. A nullable one is named in the list and `NULL` is selected for it (measured:
+  NULL in each row, and an insert that leaves it out afterwards takes the default,
+  in a STRICT table with a generated column beside it too).
+- **How the differ tells it apart.** `moved()` asks the dialect whether the add
+  would still need the rebuild with the column nullable and with no default; if
+  not, the nullability or the default was the only reason and the column is the
+  rebuild's to write, beside the rest. A name of the rowid still asks it and is
+  refused by name as before. The plan's line for the added column says what the
+  rows that exist will hold. That question is one dialect function
+  (`rebuild_writes_added_column`), asked by the differ, the emitter's copy and
+  the plan's line alike, so that they cannot disagree: a constant default is
+  never written as NULL by the rebuild (the emitter once asked only "nullable,
+  has a default, not added in place", which a name of the rowid with a constant
+  default also met). The default's text is still only an approximation of the
+  engine's test, which DEC-3544.7 answers.
+- **Kept refused by a fact:** a column replaced under its own name that is added
+  this way ("the rebuild itself would write the new column", DEC-3544.3), and a
+  table whose only column it would replace.
+
+<a id="dec-3544-7"></a>
+
+**DEC-3544.7. The engine, not the text of a default, judges before a rebuild writes NULL (#3544, PR #3584 review).**
+
+- **The text of a default is an approximation, and now decides data.** DEC-3544.6
+  sends a nullable column whose default the classifier does not read as a
+  constant to the rebuild, which gives the rows that exist NULL. Where the engine
+  adds that default in place, it fills them with it: a wrong result with no
+  error. Measured on 113 spellings of a default, on a table with a row, on 3.53.1
+  and the bundled 3.54.1 (identical): the engine takes in place, and the text did
+  not read as a constant, `1_000`, `(1_000)`, `1_0_0`, `0x1_0`, `1_000.5`, `1.5_5`,
+  `1e1_0`, `(1_0)` (digit separators), `_1` and `"a"` (a name or a double-quoted
+  word read as a string), `(-(1))`, `(+ +1)`, `(- -1)`, `(CAST(1 AS text))`,
+  `(CAST('1' AS integer))` and `(1 IS NULL)` (an expression of constants, which
+  the engine folds). The other way, text says constant and the engine refuses,
+  there was none, apart from a comment to the end of the text, which the emitter
+  closes.
+- **The plan still chooses the route by the text** (an offline plan has no
+  engine to ask), and **a fact from the engine judges before data is written.**
+  The rebuild's mark carries each column it writes for its default, with the
+  default's text (`RebuildCheck::written_for_default`). The precheck, which runs in
+  the apply transaction before the first statement and in the rehearsal as well,
+  asks the engine for each, **on a connection of its own**: a private in-memory
+  database of the same library (`Connection::open_in_memory`, as every
+  connection of the tool is opened and set up; one for the whole precheck, and
+  none where the mark lists no column), with one table of one row, takes
+  `ALTER TABLE .. ADD COLUMN cN DEFAULT <text>`, each column under a name of its
+  own. If the engine takes it, the rebuild is refused (the wording is in the
+  rule below; nothing was changed).
+- **Why not on the apply's connection** (PR #3584 round 4). A probe there, in a
+  savepoint rolled back, still moves what a rollback does not restore: measured,
+  `last_insert_rowid()` 5 became 1, `total_changes()` 7 became 8 (`changes()` is
+  the probe's too), and a `NOT NULL DEFAULT (last_insert_rowid())` column the
+  copy fills read 1 where it reads 4 with no probe; the authorizer and hooks of
+  the connection see the probe's statements as well. The schema versions (main
+  and temp), `data_version` and the temporary objects did not move. Whether a
+  default is a constant does not depend on the database, so the question goes to
+  a connection that holds nothing of it; the apply's keeps what it held. The
+  engine's answer does not depend on the connection's settings (measured on all
+  112 spellings: `legacy_alter_table`, `foreign_keys`, `trusted_schema`,
+  `defensive`, `DQS_DDL`, `DQS_DML`, the encoding and the rest change none; the
+  one difference is the artefact of a comment to the end of the text under
+  `writable_schema`), and the tool registers no function or collation on its
+  connections, so a fresh connection answers as the apply's does (the
+  double-quoted word, whose meaning is the setting's, answers the same on both,
+  by a test).
+- **The probe's statement.** The `ALTER` is one prepared statement, which the
+  driver refuses with more text behind it, and that refusal is an error and not
+  an answer: the default comes from a declaration, where `validate` refuses every
+  text that is not one value, or from a saved plan edited by hand and guarded by
+  its checksum alone, and run as a batch on the apply's connection the text
+  `1; COMMIT` ended the apply's transaction and `1; ROLLBACK` rolled it back
+  (measured). The driver says "more than one statement" only where it can
+  prepare the rest; a tail that does not prepare (`1; DROP TABLE main.t`, no such
+  table on the probe) comes back as that statement's own error, so a `;` outside
+  a string, a name or a comment is refused as two statements before the `ALTER`
+  is asked. The engine's answer does not depend on the type, `COLLATE`, `CHECK`
+  or `REFERENCES` beside the default (measured on eight forms of eight
+  defaults), so the probe gives the column none. Only the engine's own SQL error
+  for that statement says "not added in place": the driver carries the extended
+  result code as text, and every refusal of a default measured (non-constant,
+  a syntax error, an unrecognised token, an incomplete input, a column named in
+  the default) is 1, a missing collation 257 (primary code 1 in both). Any other
+  code (busy, locked, no memory, read-only, interrupt, I/O, full) and an error
+  with no code are returned as the errors they are, and the precheck fails with
+  nothing changed. Two statements have no code or typed variant in the driver,
+  only its message, and reworded they are still an error. So
+  `plan --db` refuses before a plan is written; a plan saved with
+  `--no-rehearse` is refused at apply, with the table as it was (measured).
+- **The text learns what the fuzz supports.** A digit separator between two
+  digits of the number's base is a number (`1__0`, `1_`, `_1` as a number and
+  `1_e3` are not, to the engine too), so those go in place. Nothing else is
+  taught: the rest of the table stays a gap the precheck covers, and a test names
+  the gaps, so that an engine that changes shows.
+- **The rule is one, for a column of either nullability: the rebuild writes a
+  column for its default only when the engine itself refuses to add that column
+  in place.** A `NOT NULL` column left to its default does depend on the text:
+  an earlier version of this entry said it did not, on seven spellings that
+  happen to agree, and that was wrong. The engine's in-place add stores a text
+  column's default as written, and the copy stores the value as the engine
+  evaluates it: `text NOT NULL DEFAULT (+ +1.00)` and `(CAST(1.00 AS TEXT))` give
+  `'1.00'` in place and `'1.0'` through the copy, `(+ +1.50)` `'1.50'` against
+  `'1.5'`, `(- -1.00)` `'1'` against `'1.0'` (measured on 3.53.1 and 3.54.1, 888
+  and 906 in-place cases of every spelling above, each of the affinities `text`,
+  `integer`, `real`, `numeric`, `blob` and none, nullable and `NOT NULL`: 44
+  differences, all a text value; `integer`, `real`, `numeric` and the rest agree
+  in value and in `typeof`). So the mark carries, and the precheck asks the
+  engine for, every column the one answer calls `Null` or `Default`, and an
+  accepted probe refuses the rebuild whatever the nullability: "the engine adds
+  `main.t`.`c` in place with the default `..`, and the rebuild the plan makes
+  instead would not leave the rows that exist what that add does", which is true
+  of both (NULL where the engine fills; a value it evaluates otherwise).
+  `RebuildCheck::written_for_default` is the list. The probe's answer does not
+  change with `NOT NULL` on the column (measured on all 112 spellings, the only
+  one that differs is the default `NULL`, which is `Nothing` and written from no
+  default). Nothing else reaches the rebuild for its default: a spelling the
+  classifier calls constant goes in place (the engine stores it), whatever the
+  affinity, so no difference between the two can arise there.
+- **The copy's width counts the `NULL`s.** The insert list and the select list
+  both hold them, and 2,001 expressions are refused (measured, with and without a
+  rowid alias: 1,999 columns with no alias and one `NULL` is 2,001). The width
+  refusal counts them. No other place counts the copy: the peak while the adds
+  run holds the in-place adds only, and the written table's width already holds
+  the column.
+
+<a id="dec-3544-8"></a>
+
+**DEC-3544.8. The plan's line for a column the rebuild writes is the emitter's own decision, and says only what the plan does to the rows that exist (#3544, PR #3584 review).**
+
+- **One function.** `Dialect::rebuild_writes_added_column(change, after)` answers
+  what the copy does with an added column the rebuild writes: `Null` (the copy
+  names it and gives NULL: a nullable column with a default `ADD COLUMN`
+  refuses), `Default` (left out; its default gives each row a value: the same
+  `NOT NULL`), `Nothing` (left out and nothing fills it: `NOT NULL` with no
+  default or with the default `NULL`; a table that has a row is refused by the
+  copy), `Key` (the column is the table's new rowid alias, which the rows have no
+  value for: the rebuild refuses a table that has rows, and the engine numbers
+  them whatever the default is). Its answer is `None` for any other change. The
+  differ asks it without the table and reads "is there an answer"; the emitter
+  builds the copy from it; the plan's line reads it. A rowid name, a column in
+  place and a generated column (refused before any plan) get none.
+- **The sentence per case**, measured through the tool on the branch: `Null`:
+  "the rows that exist hold NULL in it"; `Default`: "the rows that exist take
+  the default"; `Nothing`: "nothing gives the rows that exist a value, and the
+  copy fails on a table that has a row" (a table that has one is refused by the
+  plan against the database, so the line shows on an empty table); `Key`: none,
+  the head's line says the rows have no value for the key.
+- **No promise about rows written later.** It is the engine's behaviour, not the
+  plan's, and was false for the two shapes above: a rowid alias (`NOT NULL
+  DEFAULT (40+2)` numbers rows, never 42) and `NOT NULL DEFAULT NULL` (an insert
+  that leaves the column out is refused).
+- **An offline plan prints no such line** (measured): a rebuild is planned only
+  against a database, so offline it exits "needs `--db`" with the add line alone.
+  The connected plan has run the rehearsal and its precheck, including DEC-3544.7's
+  probe, before it prints, so a line it prints for a nullable column is one the
+  probe has accepted. A plan made with `--no-rehearse` prints it before the
+  probe and is refused by it at apply, with the fact: the line says what the plan
+  does, and apply says what the engine does instead.

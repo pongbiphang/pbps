@@ -9,7 +9,9 @@
 
 use std::collections::{BTreeMap, BTreeSet};
 
-use pbps_dialect::{Created, DialectError, NewKey, RebuildCheck, RebuildSequence, WrittenTable};
+use pbps_dialect::{
+    AddedByRebuild, Created, DialectError, NewKey, RebuildCheck, RebuildSequence, WrittenTable,
+};
 use pbps_model::{
     Change, ColumnChange, ColumnName, ConstraintChange, DropGuard, IndexChange, IndexKey,
     ModuleChange, ModuleKind, PlannedChange, RowidColumns, Table, TableChange, TableName,
@@ -423,6 +425,9 @@ pub(crate) fn emit(changes: &[PlannedChange], head: usize) -> Sql {
     // `1.00` and `1.0`, DEC-3544.1).
     let mut added: BTreeSet<&ColumnName> = BTreeSet::new();
     let mut in_place: BTreeSet<&ColumnName> = BTreeSet::new();
+    // What the copy does with each added column the rebuild itself writes: the
+    // one answer the differ and the plan's note read too (DEC-3544.8).
+    let mut written_as: BTreeMap<&ColumnName, AddedByRebuild> = BTreeMap::new();
     // `DROP COLUMN` takes the columns it can, from the table that stands, and
     // the rebuild does not write them. Where the table holds such a column in
     // a key, a check or an index the rebuild itself takes away, the engine
@@ -436,6 +441,9 @@ pub(crate) fn emit(changes: &[PlannedChange], head: usize) -> Sql {
             added.insert(name);
             if need::reason(&planned.change).is_none() {
                 in_place.insert(name);
+            }
+            if let Some(how) = need::written_by_the_rebuild(&planned.change, Some(after)) {
+                written_as.insert(name, how);
             }
         }
         if let Change::Column(ColumnChange::DropColumn { column, .. }) = &planned.change
@@ -573,8 +581,38 @@ pub(crate) fn emit(changes: &[PlannedChange], head: usize) -> Sql {
     let order = layout::arranged(stored, before, &written);
     let mut create = table::body(&between, &written, &order)?;
     create.creates.push(Created::Table(between.clone()));
+    // A column the rebuild writes for its default, which the engine cannot add:
+    // a nullable one keeps NULL in the rows that exist (the copy names it and
+    // gives NULL), a `NOT NULL` one is left out and its default fills each row
+    // (DEC-3544.6). Chosen by the text of the default, which only approximates
+    // the engine's own test and its reading of the value, so the precheck asks
+    // the engine for each of them, of either kind, before any row is written
+    // (DEC-3544.7).
+    let for_default: Vec<(ColumnName, String)> = written
+        .columns
+        .iter()
+        .filter(|(column, _)| {
+            matches!(
+                written_as.get(column),
+                Some(AddedByRebuild::Null | AddedByRebuild::Default)
+            )
+        })
+        .filter_map(|(column, def)| {
+            let ValueSource::Default(text) = &def.value_source else {
+                return None;
+            };
+            Some((column.clone(), super::closed(text)))
+        })
+        .collect();
+    let nulled: Vec<String> = written
+        .columns
+        .keys()
+        .filter(|column| written_as.get(column) == Some(&AddedByRebuild::Null))
+        .map(|column| local(column.raw()))
+        .collect::<Result<_, _>>()?;
     let check = RebuildCheck {
         table: name.clone(),
+        written_for_default: for_default,
         columns: before.columns.keys().cloned().collect(),
         layout: (**stored).clone(),
         statistics: *statistics,
@@ -639,7 +677,9 @@ pub(crate) fn emit(changes: &[PlannedChange], head: usize) -> Sql {
     // too, so one plan can need more room than the two plans it replaces. It is
     // said here by name, with the count, before any statement is run, and not
     // left to the engine's words at the rehearsal (#3544).
-    let (written_width, copy_width) = (written.columns.len(), columns.len());
+    // The `NULL`s the copy gives are listed too, in its insert list and its select
+    // list (measured: 2,001 expressions are refused).
+    let (written_width, copy_width) = (written.columns.len(), columns.len() + nulled.len());
     let over = [
         (
             at_most,
@@ -670,7 +710,11 @@ pub(crate) fn emit(changes: &[PlannedChange], head: usize) -> Sql {
         )));
     }
     let copy = (!columns.is_empty()).then(|| {
-        let columns = columns.join(", ");
+        let values = [columns.clone(), vec!["NULL".to_owned(); nulled.len()]].concat();
+        let (columns, values) = (
+            [columns.clone(), nulled].concat().join(", "),
+            values.join(", "),
+        );
         statement(
             [
                 "INSERT INTO ",
@@ -678,7 +722,7 @@ pub(crate) fn emit(changes: &[PlannedChange], head: usize) -> Sql {
                 " (",
                 &columns,
                 ") SELECT ",
-                &columns,
+                &values,
                 " FROM ",
                 &from,
             ]
