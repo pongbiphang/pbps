@@ -37,7 +37,11 @@ pub(super) fn preflight<'v, 'p: 'v>(
                     }
                     // Without a read set the count below stays wherever the
                     // plan cannot change its answer (DEC-3442.4).
-                    Some(Err(why)) if why == replay::NOT_ADMITTED || replay.stale(names, table) => {
+                    Some(Err(why))
+                        if why == replay::NOT_ADMITTED
+                            || why == replay::OTHER_BINDING
+                            || replay.stale(names, table) =>
+                    {
                         return Ok(skip(change, why, unchecked));
                     }
                     None if replay.stale(names, table) => {

@@ -187,6 +187,9 @@ of them is unchecked. Today's pre-flight does not answer these either:
 - **What an earlier step replaces, reached without a column.** A rebuilt type a
   check names, a renamed label it reaches through a named type, and code it runs
   while an enum is rebuilt or has a label renamed (DEC-3442.8).
+- **An expression the count would bind otherwise.** It is bound on the plan's
+  write path and again on the empty path the count runs on; where the two trees
+  differ, it is unchecked (DEC-3442.9).
 
 Without an earlier step none of this applies: the question reads the stored
 table.

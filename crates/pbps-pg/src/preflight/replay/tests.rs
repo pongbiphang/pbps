@@ -890,6 +890,8 @@ fn the_shape_holds_every_column_under_the_name_the_plan_has_at_the_step() {
         "ALTER TABLE pg_temp.\"items\" ADD CONSTRAINT pbps_reads CHECK (price > 0\n) NOT VALID;"
     );
     assert_eq!(empty, "SET LOCAL search_path = '';");
+    // Run on that empty path, and spelled as long as the first.
+    assert_eq!(ask.again, bound.replace("pbps_reads", "pbps_again"));
 
     // Nothing to replay, nothing to ask.
     for quiet in [vec![check("price > 0")], vec![delete(), check("price > 0")]] {
@@ -1093,21 +1095,23 @@ fn without_a_read_set_only_a_count_the_plan_cannot_change_is_kept() {
 }
 
 #[test]
-fn a_check_whose_binding_is_not_admitted_is_counted_nowhere() {
-    // With and without a step the stored count could not stand beside.
-    for earlier in [
-        retype("qty", "bigint", "integer", None),
-        add("note", Column::new(ty("text"))),
-    ] {
-        let out = report_with(
-            vec![earlier, check("qty > 0")],
-            &ApplyFacts {
-                reads: [(1, Err(super::NOT_ADMITTED.to_owned()))].into(),
-                ..Default::default()
-            },
-        );
-        assert_eq!(left(&out), super::NOT_ADMITTED);
-        assert!(out.at_apply.is_empty(), "{out:#?}");
+fn a_check_whose_binding_no_count_can_stand_for_is_counted_nowhere() {
+    for why in [super::NOT_ADMITTED, super::OTHER_BINDING] {
+        // With and without a step the stored count could not stand beside.
+        for earlier in [
+            retype("qty", "bigint", "integer", None),
+            add("note", Column::new(ty("text"))),
+        ] {
+            let out = report_with(
+                vec![earlier, check("qty > 0")],
+                &ApplyFacts {
+                    reads: [(1, Err(why.to_owned()))].into(),
+                    ..Default::default()
+                },
+            );
+            assert_eq!(left(&out), why);
+            assert!(out.at_apply.is_empty(), "{out:#?}");
+        }
     }
 }
 

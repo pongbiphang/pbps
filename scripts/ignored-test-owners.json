@@ -2711,6 +2711,7 @@
         "replay3442::a_check_on_relabelled_values_is_not_refused_on_the_old_ones",
         "replay3442::a_retype_onto_an_unadmitted_overload_leaves_the_check_unevaluated",
         "replay3442::a_check_reaching_past_its_columns_is_not_judged_on_what_the_plan_replaces",
+        "replay3442::a_check_the_copy_would_bind_differently_is_unchecked_by_name",
         "replay3442::what_the_copy_cannot_know_is_unchecked_by_name",
         "replay3442::an_event_trigger_keeps_the_shape_unmade",
         "a_length_probe_agrees_with_the_engine_for_every_rendering_the_pins_decide",

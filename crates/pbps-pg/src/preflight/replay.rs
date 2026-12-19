@@ -889,6 +889,11 @@ impl Relation {
 
 /// The constraint put on a shape to ask what an expression reads.
 const READS: &str = "pbps_reads";
+/// Its second binding, on the path its count runs on.
+const AGAIN: &str = "pbps_again";
+/// Why an expression is unchecked when the two bindings differ.
+pub(super) const OTHER_BINDING: &str =
+    "the copy would bind it to other routines than the plan's statement";
 
 /// Why a question is unchecked whose expression, bound over the shape, is not
 /// admitted or cannot be judged. Nothing evaluates it then, over a copy or
@@ -940,6 +945,8 @@ pub(super) struct Ask {
     tags: Vec<&'static str>,
     /// The shape.
     shape: String,
+    /// The expression bound a second time, on the path its count runs on.
+    again: String,
 }
 
 /// The steps whose expression has to be asked about. `Err` is why one's shape
@@ -1057,11 +1064,13 @@ impl Replay<'_, '_> {
         ));
         // Bound on the path the plan's own statement is bound on (DECISIONS
         // 259), and read back on the empty one (DEC-1564.1).
+        let bind = |name: &str| {
+            format!("ALTER TABLE {shape} ADD CONSTRAINT {name} CHECK ({check}) NOT VALID;")
+        };
         statements.push(format!("SET LOCAL search_path = {path};"));
-        statements.push(format!(
-            "ALTER TABLE {shape} ADD CONSTRAINT {READS} CHECK ({check}) NOT VALID;"
-        ));
+        statements.push(bind(READS));
         statements.push("SET LOCAL search_path = '';".to_owned());
+        let again = bind(AGAIN);
         Ok(Ask {
             statements,
             tags: ["CREATE TABLE AS", "ALTER TABLE"]
@@ -1069,6 +1078,7 @@ impl Replay<'_, '_> {
                 .chain(types.tags)
                 .collect(),
             shape,
+            again,
         })
     }
 }
@@ -1180,6 +1190,24 @@ async fn ask_one(conn: &mut Conn, admission: &Admission, ask: &Ask) -> Result<Re
                 reads.named.insert(of);
             }
         }
+    }
+    // The count runs on the empty path, so it answers for the plan's statement
+    // only where both bind alike (DEC-3442.9). The two names are of one length:
+    // on 16 a stored tree holds positions in the statement's text.
+    conn.execute(&ask.again).await.map_err(|_| OTHER_BINDING)?;
+    let trees = conn
+        .query_with(
+            &format!(
+                "SELECT DISTINCT c.conbin::pg_catalog.text FROM pg_catalog.pg_constraint AS c\n\
+                 \x20WHERE c.conrelid = $1::pg_catalog.text::pg_catalog.regclass\n\
+                 \x20  AND c.conname IN ('{READS}', '{AGAIN}');"
+            ),
+            &[Param::Str(&ask.shape)],
+        )
+        .await
+        .map_err(failed)?;
+    if trees.len() != 1 {
+        return Err(OTHER_BINDING.to_owned());
     }
     Ok(reads)
 }

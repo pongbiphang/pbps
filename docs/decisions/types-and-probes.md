@@ -7000,3 +7000,22 @@ A generated column is computed in a copy under the same rules.
 Left: `pg_typeof(column)::text` compared with a string names no type, so after a
 rebuild the copy answers with the replacement's name; and a copy's enum lacks a
 value an earlier step adds, which `enum_last(NULL::app.e)` would show.
+
+<a id="dec-3442-9"></a>
+
+**DEC-3442.9. A check is counted only where it binds on the count's path as on the plan's (#3442).**
+The plan's statement binds a `CHECK` or a generated expression on its table's
+schema, and the ask binds it there. The count runs the same text on the empty
+path, so an unqualified name can reach other code: with an `app.lower(varchar)`,
+`lower(v)` over a column converted to `varchar` calls it in the statement and
+the built-in `lower(text)` in the count. So the ask binds the expression a second
+time on the empty path and compares the two stored trees. Where they differ, or
+the second binding fails, the question is unchecked, also where the stored count
+would otherwise stand (DEC-3442.4). The path the probes run on is not changed.
+
+Identical statements give identical tree text on 16 and 18. On 16 the tree holds
+positions in the statement's text, so the second constraint's name has the length
+of the first; a longer one makes every pair differ.
+
+Only an expression that is asked is compared. A check no earlier step reaches is
+counted over the stored rows as before.

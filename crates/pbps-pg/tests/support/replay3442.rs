@@ -1663,3 +1663,113 @@ async fn a_check_reaching_past_its_columns_is_not_judged_on_what_the_plan_replac
         drop_schema(&mut conn, s).await;
     }
 }
+
+/// The plan's statement binds a check on its table's schema, and a count runs
+/// the same text on the empty path. Where a function of that schema takes an
+/// argument more closely than the built-in, the two call different code.
+#[tokio::test]
+#[ignore = "needs live PostgreSQL 16 and 18; run scripts/live-tests-pg.sh"]
+async fn a_check_the_copy_would_bind_differently_is_unchecked_by_name() {
+    const OTHER: &str = "the copy would bind it to other routines than the plan's statement";
+    for server in servers() {
+        let mut conn = on(&server).await;
+        let s = "replay3442_check_bound";
+        fresh(&mut conn, s).await;
+        conn.execute(&format!(
+            "CREATE FUNCTION {s}.lower(varchar) RETURNS text LANGUAGE sql IMMUTABLE
+               SET search_path = '' AS $$ SELECT 'mine'::pg_catalog.text $$;
+             CREATE FUNCTION {s}.only_here(varchar) RETURNS boolean LANGUAGE sql IMMUTABLE
+               SET search_path = '' AS $$ SELECT $1 OPERATOR(pg_catalog.<>) 'zz' $$;
+             CREATE TABLE {s}.items (v text);
+             CREATE TABLE {s}.kept (k varchar, spare integer);
+             CREATE TABLE {s}.made (g varchar);
+             INSERT INTO {s}.items VALUES ('X'), ('keep');
+             INSERT INTO {s}.kept VALUES ('X', 1), ('keep', 2);
+             INSERT INTO {s}.made VALUES ('X'), ('keep');"
+        ))
+        .await
+        .unwrap();
+        let items = TableName::new(s, "items");
+        let kept = TableName::new(s, "kept");
+        let made = TableName::new(s, "made");
+        let computed = |name: &str, expression: &str| {
+            add(
+                &made,
+                name,
+                "text",
+                ValueSource::Generated(Generated {
+                    expression: expression.into(),
+                    stored: true,
+                }),
+            )
+        };
+        let qualified = format!("{s}.lower(v) = 'mine' AND v = 'keep'");
+        let checks = [
+            (&items, "ck_shadowed", "lower(v) = 'mine'", OTHER),
+            // It does not bind at all on the empty path.
+            (&items, "ck_only_here", "only_here(v)", OTHER),
+            (&items, "ck_qualified", qualified.as_str(), "counted"),
+            (&items, "ck_built_in", "upper(v) = 'KEEP'", "counted"),
+            // No conversion and no rename: the stored rows would be counted
+            // where the bindings agree.
+            (&kept, "ck_kept", "lower(k) = 'mine'", OTHER),
+            (&kept, "ck_kept_plain", "upper(k) = 'KEEP'", "counted"),
+        ];
+        let mut changes = vec![
+            retype(&items, "v", "text", "varchar", None),
+            Change::Column(ColumnChange::DropColumn {
+                uid: uid("spare"),
+                column: kept.column("spare"),
+            }),
+            computed("low", "lower(g)"),
+            computed("up", "upper(g)"),
+        ];
+        changes.extend(checks.iter().map(|(t, name, p, _)| check(t, name, p)));
+        changes.push(check(&made, "ck_low", "low = 'mine'"));
+        changes.push(check(&made, "ck_up", "up = 'KEEP'"));
+        let report = asking(
+            &mut conn,
+            &set(changes),
+            &[kept.column("k"), made.column("g")],
+        )
+        .await;
+
+        let generated = format!("column `low`: {OTHER}");
+        let expected: Vec<_> = checks
+            .iter()
+            .map(|(_, name, _, why)| (*name, (*why).to_owned()))
+            .chain([("ck_low", generated), ("ck_up", "counted".to_owned())])
+            .collect();
+        let answered: Vec<_> = expected
+            .iter()
+            .map(|(name, _)| (*name, outcome(&report, name)))
+            .collect();
+        assert_eq!(answered, expected);
+        for name in ["ck_qualified", "ck_built_in", "ck_kept_plain", "ck_up"] {
+            assert_eq!(broken(&mut conn, &report, name).await, 1, "{name}");
+        }
+
+        // The engine takes what was left, on the path the plan writes on.
+        let path = format!("SET LOCAL search_path = {s}, pg_temp;");
+        for (t, name, predicate, why) in checks {
+            if why == "counted" {
+                continue;
+            }
+            let step = if *t == items {
+                format!("ALTER TABLE {s}.items ALTER COLUMN v TYPE varchar;")
+            } else {
+                format!("ALTER TABLE {s}.kept DROP COLUMN spare;")
+            };
+            let table = format!("{s}.{}", t.name);
+            let ran = check_taken(&mut conn, &format!("{path} {step}"), &table, predicate).await;
+            assert!(ran.is_ok(), "{name}: {ran:?}");
+        }
+        let steps = format!(
+            "{path} ALTER TABLE {s}.made ADD COLUMN low text
+               GENERATED ALWAYS AS (lower(g)) STORED;"
+        );
+        let ran = check_taken(&mut conn, &steps, &format!("{s}.made"), "low = 'mine'").await;
+        assert!(ran.is_ok(), "{ran:?}");
+        drop_schema(&mut conn, s).await;
+    }
+}
