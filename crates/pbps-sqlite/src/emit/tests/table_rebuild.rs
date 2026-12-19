@@ -3078,6 +3078,83 @@ fn a_replaced_column_is_dropped_then_added_ahead_of_the_rebuild_and_copied_once(
     );
 }
 
+/// A plan edited by hand can hold one column dropped and added several times
+/// (the replay fits, since each drop follows an add), or a column added and
+/// dropped that the table never held. The differ plans neither; written, the
+/// first would drop the name three times and the second would count more drops
+/// than the table has columns. Refused by name before anything is written
+/// (DEC-3544.3). Negatives: a column replaced once, and two columns each
+/// replaced once, are written.
+#[test]
+fn a_name_dropped_or_added_twice_among_the_parts_is_refused_by_name() {
+    for width in [2usize, 3, 4] {
+        let names = ["a", "b", "c", "d"];
+        let cols = |ty: &str| {
+            table(
+                &names[..width]
+                    .iter()
+                    .map(|n| (*n, col(ty)))
+                    .collect::<Vec<_>>(),
+            )
+        };
+        let before = cols("text");
+        let mut kept: Vec<(&str, Column)> =
+            names[..width].iter().map(|n| (*n, col("text"))).collect();
+        kept[0].1 = col("integer");
+        let after = table(&kept);
+        let mut list = vec![rebuild(&before, &after), retype("a", "text", "integer")];
+        for _ in 0..3 {
+            list.push(drop_column("b"));
+            list.push(add_column("b", col("text")));
+        }
+        let said = emitted(&list).expect_err("three pairs").to_string();
+        assert!(
+            said.contains("the column `b` is dropped more than once")
+                && said.contains("(DEC-3544.3)"),
+            "{said}"
+        );
+    }
+    // A column the table does not hold, added and dropped again.
+    let before = table(&[("a", col("text"))]);
+    let after = table(&[("a", col("integer"))]);
+    let said = emitted(&[
+        rebuild(&before, &after),
+        retype("a", "text", "integer"),
+        add_column("x", col("text")),
+        add_column("y", col("text")),
+        drop_column("x"),
+        drop_column("y"),
+    ])
+    .expect_err("added then dropped")
+    .to_string();
+    assert!(
+        said.contains("the column `x` is dropped, and the table does not hold it"),
+        "{said}"
+    );
+    // Negative: one column replaced once, and two columns each replaced once.
+    let before = table(&[("a", col("text")), ("b", col("text")), ("c", col("text"))]);
+    let after = table(&[
+        ("a", col("integer")),
+        ("b", col("text")),
+        ("c", col("text")),
+    ]);
+    for replaced in [&["b"][..], &["b", "c"][..]] {
+        let mut list = vec![rebuild(&before, &after), retype("a", "text", "integer")];
+        for name in replaced {
+            list.push(drop_column(name));
+            list.push(add_column(name, col("text")));
+        }
+        let out = emitted(&list).expect("emits");
+        assert_eq!(
+            sql_text(&out)
+                .iter()
+                .filter(|s| s.contains("DROP COLUMN"))
+                .count(),
+            replaced.len()
+        );
+    }
+}
+
 /// Where every column goes, the one that stays until another stands is the last that the
 /// plan does not add again under its name; the replaced ones go first and are
 /// added at once (DEC-3544.3).

@@ -419,6 +419,37 @@ pub(crate) fn emit(changes: &[PlannedChange], head: usize) -> Sql {
         )));
     }
 
+    // A name is dropped once at most and added once at most, and a drop names a
+    // column the table stands with: the drops run ahead of the rebuild on that
+    // table, and every count below takes a name once. The differ plans a column
+    // replaced as one drop and one add, so only a hand-edited plan holds more
+    // (DEC-3544.3).
+    let (mut dropped, mut adds): (Vec<&ColumnName>, Vec<&ColumnName>) = (Vec::new(), Vec::new());
+    for planned in parts(changes, head, name) {
+        let (list, what, column) =
+            if let Change::Column(ColumnChange::DropColumn { column, .. }) = &planned.change {
+                (&mut dropped, "dropped", &column.name)
+            } else if let Change::Column(ColumnChange::AddColumn { name, .. }) = &planned.change {
+                (&mut adds, "added", name)
+            } else {
+                continue;
+            };
+        let held = listed(before.columns.keys(), column);
+        let why = if listed(list.iter().copied(), column) {
+            format!("{what} more than once")
+        } else if what == "dropped" && !held {
+            "dropped, and the table does not hold it".to_owned()
+        } else {
+            list.push(column);
+            continue;
+        };
+        return Err(invalid(format!(
+            "the rebuild of `{shown}`: the column `{}` is {why}; the changes a rebuild performs hold \
+             one drop and one add of a name at most (DEC-3544.3)",
+            column.shown()
+        )));
+    }
+
     // Sets: each column of a wide table asks them. What `ADD COLUMN` takes is
     // added by it, to the table that stands, and copied with the rest: a row's
     // default is the engine's own reading there, which is not what an insert
@@ -470,15 +501,6 @@ pub(crate) fn emit(changes: &[PlannedChange], head: usize) -> Sql {
     // ahead of the rebuild (DEC-3544.3). Two shapes have no such order here, and
     // the order of the engine's statements is `order_of_drops_and_adds`'s. Names are compared as the engine
     // does: `c` replaced by `C` is this row.
-    let dropped: Vec<&ColumnName> = parts(changes, head, name)
-        .filter_map(|planned| {
-            if let Change::Column(ColumnChange::DropColumn { column, .. }) = &planned.change {
-                Some(&column.name)
-            } else {
-                None
-            }
-        })
-        .collect();
     for column in added
         .iter()
         .copied()
