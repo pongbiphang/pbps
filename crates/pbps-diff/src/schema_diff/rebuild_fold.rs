@@ -50,6 +50,7 @@ pub(super) fn add_heads(
     base: Side<'_>,
     declared: Side<'_>,
     identity: &pbps_model::IdsIndex<'_>,
+    renames: &Renames,
     dialect: &(impl Dialect + ?Sized),
     hints: &Hints,
     changes: &mut Vec<Change>,
@@ -111,7 +112,10 @@ pub(super) fn add_heads(
             continue;
         };
         let uid = uid.clone();
-        let before = comparable(stood.clone(), dialect);
+        // As the plan's renames leave it, so that every name a key spells (its
+        // own table's, a parent's) is the one the declarations spell
+        // (DEC-3544.4).
+        let before = comparable(renames.apply(stood, base_name).into_owned(), dialect);
         let mut after = comparable(declares.clone(), dialect);
         keep_key_name(&before, &mut after);
         let rowid =

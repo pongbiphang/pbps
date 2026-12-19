@@ -4016,12 +4016,29 @@ nothing, and then the trait drops the defaults.
   object, the rows with their rowids, `foreign_key_check`, `integrity_check`, the
   view, and the log the trigger writes are the same. The plan runs the rename
   first (the plan's operations are `rename_table`, `rebuild_table`, ...).
+- **`before` is the table as the plan's renames leave it.** Every rebuild's
+  `before` is the standing table with the carried renames applied
+  (`Renames::apply`, as `tables.rs` compares the same tables), not only the
+  renamed table's: a key spells a table by name (its own, as a self-reference,
+  or a parent's), and a rebuilt child of a renamed parent, which is not renamed
+  itself, spelled the old name until then and was refused by the emitter's
+  replay ("the changes that follow it do not make the whole difference ..."),
+  with or without the rename of the child. Measured one plan against two plans
+  for a self-referencing key, a rebuilt child of a renamed parent (the parent
+  rebuilt or not) and a renamed, rebuilt child of a renamed parent: the same
+  schema text, rows, `foreign_key_check` and integrity. Text is not read: an
+  index predicate that qualifies a column by the old name is carried by the
+  engine's rename as in two plans; a check that names its own table is refused
+  by the rebuild itself, in the plan that rebuilds it, one plan and two alike.
 - **The plan's checks read the database under the name it holds.** At the plan
   the database still holds the table under its old name: the rebuild's refusals
   (`refuse_rebuilds`) are asked of that name, and the order of the tables, which
   of two child tables is newer, reads the plan's names back through its renames
   (`reordered_by_the_plan`): a rename moves nothing in that order, so the
-  refusal is made, and worded, with the database's names. At the run the
+  refusal is made, and worded, with the database's names. The map from the
+  plan's name to the held one is built once (`held_names`) for both. A message
+  about the stored database (which child was made after which) names the stored
+  tables; every other message of the plan names what the plan declares. At the run the
   rename has been made and the rebuild's own check is asked of the new name, as
   it is of any rebuild.
 - **A name another table leaves is no new case.** The rename intent refuses to

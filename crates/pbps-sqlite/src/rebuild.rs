@@ -676,6 +676,29 @@ pub fn changes_the_key(before: &Table, after: &Table) -> bool {
         != crate::emit::table_rebuild::key_columns(after)
 }
 
+/// The name the database holds each table the plan renames under, by the name
+/// the plan gives it: a rebuild is written under the new name, after the rename,
+/// while the plan's checks of the database read it as it stands (DEC-3544.4).
+pub fn held_names(
+    changes: &[pbps_model::PlannedChange],
+) -> HashMap<&pbps_model::TableName, &pbps_model::TableName> {
+    changes
+        .iter()
+        .filter_map(|planned| {
+            if let pbps_model::Change::Table(pbps_model::TableChange::RenameTable {
+                from,
+                to,
+                ..
+            }) = &planned.change
+            {
+                Some((to, from))
+            } else {
+                None
+            }
+        })
+        .collect()
+}
+
 /// Why the plan's rebuilds, taken together, would change which of two child
 /// tables of a parent SQLite acts on first, or `None`. Asked when the plan is
 /// made, of the order its changes leave, with the words the precheck uses
@@ -683,6 +706,7 @@ pub fn changes_the_key(before: &Table, after: &Table) -> bool {
 pub fn reordered_by_the_plan(
     c: &Connection,
     changes: &[pbps_model::PlannedChange],
+    held: &HashMap<&pbps_model::TableName, &pbps_model::TableName>,
 ) -> Result<Option<String>, DbError> {
     let mut sequence = crate::emit::table_rebuild::sequence(changes);
     if sequence.rebuilds.is_empty() {
@@ -692,33 +716,18 @@ pub fn reordered_by_the_plan(
     // plan's names are the new ones: a rename moves nothing in the order of the
     // tables or the keys between them, so the sequence is read under the old
     // ones (DEC-3544.4).
-    let renames: Vec<_> = changes
-        .iter()
-        .filter_map(|planned| {
-            if let pbps_model::Change::Table(pbps_model::TableChange::RenameTable {
-                from,
-                to,
-                ..
-            }) = &planned.change
-            {
-                Some((from, to))
-            } else {
-                None
-            }
-        })
-        .collect();
-    let held = |name: &mut pbps_model::TableName| {
-        if let Some((from, _)) = renames.iter().find(|(_, to)| *to == &*name) {
+    let back = |name: &mut pbps_model::TableName| {
+        if let Some(from) = held.get(&*name) {
             *name = (*from).clone();
         }
     };
     for written in sequence.rebuilds.iter_mut().chain(&mut sequence.creates) {
-        held(&mut written.table);
+        back(&mut written.table);
         for (_, key) in &mut written.foreign_keys {
-            held(&mut key.references_table);
+            back(&mut key.references_table);
         }
     }
-    sequence.trigger_tables.iter_mut().for_each(held);
+    sequence.trigger_tables.iter_mut().for_each(back);
     let triggers = triggers(c)?;
     let stored = triggers
         .iter()

@@ -53,6 +53,7 @@ pub(in crate::engine) fn sqlite_conn(
 /// (#2950, DEC-2950.34, DEC-2950.43). A foreign key in or out is no reason.
 fn refuse_rebuilds(c: &pbps_db::sqlite::Connection, changes: &ChangeSet) -> anyhow::Result<()> {
     use pbps_model::{Change, ModuleChange, TableChange};
+    let held = pbps_sqlite::rebuild::held_names(&changes.changes);
     // Each under the name the database holds: a plan that renames a table
     // rebuilds it under its new name, after the rename (DEC-3544.4).
     let rebuilds: Vec<_> = changes
@@ -68,20 +69,7 @@ fn refuse_rebuilds(c: &pbps_db::sqlite::Connection, changes: &ChangeSet) -> anyh
                 ..
             }) = &planned.change
             {
-                let held = changes
-                    .changes
-                    .iter()
-                    .find_map(|renamed| {
-                        if let Change::Table(TableChange::RenameTable { from, to, .. }) =
-                            &renamed.change
-                            && to == name
-                        {
-                            Some(from)
-                        } else {
-                            None
-                        }
-                    })
-                    .unwrap_or(name);
+                let held = held.get(name).copied().unwrap_or(name);
                 return Some((
                     name,
                     held,
@@ -125,7 +113,7 @@ fn refuse_rebuilds(c: &pbps_db::sqlite::Connection, changes: &ChangeSet) -> anyh
         }
     }
     // One answer for the plan: the order of the tables is the whole plan's.
-    if let Some(why) = pbps_sqlite::rebuild::reordered_by_the_plan(c, &changes.changes)? {
+    if let Some(why) = pbps_sqlite::rebuild::reordered_by_the_plan(c, &changes.changes, &held)? {
         anyhow::bail!("{why}; nothing was planned");
     }
     Ok(())
