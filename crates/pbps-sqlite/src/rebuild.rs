@@ -251,6 +251,10 @@ pub struct Snapshot {
     /// The same, to the places in `assembled.left_out` of what the model does
     /// not hold of the table.
     left_out: HashMap<String, Vec<usize>>,
+    /// The same, to the table's triggers as `sqlite_schema` stores them, oldest
+    /// first. The catalog reader lists them by name and this is the order they
+    /// fire in, so they are read here, once for the plan (DEC-2950.44).
+    triggers: HashMap<String, Vec<Restated>>,
     /// The names `sqlite_stat1` holds rows under, as written. Read when first
     /// asked: it has no index to ask one name of.
     statistics: OnceCell<HashSet<String>>,
@@ -276,12 +280,26 @@ impl Snapshot {
             .map(|(row, age)| Ok((row.text(0)?.to_ascii_lowercase(), age)))
             .collect::<Result<_, DbError>>()?;
         let left_out = places(assembled.left_out.iter().map(|(of, _)| of.as_str()));
+        #[cfg(test)]
+        tests::TRIGGER_READS.with(|count| count.set(count.get() + 1));
+        let mut triggers: HashMap<String, Vec<Restated>> = HashMap::new();
+        for row in c.query(
+            "SELECT tbl_name, name, sql FROM main.sqlite_schema WHERE type = 'trigger' \
+             ORDER BY rowid",
+            &[],
+        )? {
+            triggers
+                .entry(row.text(0)?.to_ascii_lowercase())
+                .or_default()
+                .push(restated_row(&row, 1, 2)?);
+        }
         Ok(Self {
             raw,
             assembled,
             tables,
             ages,
             left_out,
+            triggers,
             statistics: OnceCell::new(),
         })
     }
@@ -314,7 +332,11 @@ impl Snapshot {
                 Escaped(&name)
             ))
         })?;
-        let restated = restated_of(c, &name)?;
+        let restated = self
+            .triggers
+            .get(&name.to_ascii_lowercase())
+            .cloned()
+            .unwrap_or_default();
         Ok(Some(RebuildBaseline {
             text: stored.map(|table| table.sql.clone()),
             layout,
@@ -565,30 +587,37 @@ fn undeclared_index(
 }
 
 /// The triggers of `table`, oldest first, as `sqlite_schema` stores them, by the
-/// catalog's own `tbl_name`: nothing of a body is read to say whose it is. A
+/// catalog's own `tbl_name`, read now: the precheck asks the present state, and
+/// the plan reads them once for all its tables ([`Snapshot::read`]): nothing of a body is read to say whose it is. A
 /// row whose text is missing or is not text is refused by the trigger's name,
 /// never read as a trigger with no text.
 fn restated_of(c: &Connection, table: &str) -> Result<Vec<Restated>, DbError> {
+    #[cfg(test)]
+    tests::TRIGGER_READS.with(|count| count.set(count.get() + 1));
     c.query(
         "SELECT name, sql FROM main.sqlite_schema WHERE type = 'trigger' \
          AND tbl_name = ?1 COLLATE NOCASE ORDER BY rowid",
         &[Value::Text(table.to_owned())],
     )?
     .iter()
-    .map(|row| {
-        let name = row.text(0)?.to_owned();
-        let Ok(Some(text)) = row.optional_text(1) else {
-            return Err(DbError::Refused(format!(
-                "the trigger `{}` has no stored text a rebuild could write again",
-                Escaped(&name)
-            )));
-        };
-        Ok(Restated {
-            name,
-            text: text.to_owned(),
-        })
-    })
+    .map(|row| restated_row(row, 0, 1))
     .collect()
+}
+
+/// A trigger row of `sqlite_schema` as the plan holds it, its name and its text
+/// at the two places given.
+fn restated_row(row: &Record, name: usize, text: usize) -> Result<Restated, DbError> {
+    let name = row.text(name)?.to_owned();
+    let Ok(Some(text)) = row.optional_text(text) else {
+        return Err(DbError::Refused(format!(
+            "the trigger `{}` has no stored text a rebuild could write again",
+            Escaped(&name)
+        )));
+    };
+    Ok(Restated {
+        name,
+        text: text.to_owned(),
+    })
 }
 
 /// Why the table's triggers are not what the plan restates, or `None`: every
@@ -638,7 +667,8 @@ fn restated_moved(
     Ok(None)
 }
 
-/// The words of the refusal for a table the schema test cannot be asked through.
+/// Why a table the plan restates something of cannot carry the schema test: the
+/// plan refuses it when it is made, once, and the statements never meet it.
 pub const NO_TEST_COLUMN: &str = "every column of the table is named as the row's number, and \
      SQLite's schema test cannot be asked through it, which the triggers the rebuild writes \
      again need";
@@ -647,9 +677,9 @@ pub const NO_TEST_COLUMN: &str = "every column of the table is named as the row'
 /// order: the first whose name the engine does not refuse for that statement
 /// (`cannot rename from rowid alias`, measured for `oid`, `rowid` and `_rowid_`
 /// in every case and quoting, and for nothing else about a column or a table,
-/// DEC-2950.44). One pick for the precheck, which asks it of the stored table,
-/// and the emitter, which asks it of the rebuilt one, and the plan, which
-/// refuses a table with none.
+/// DEC-2950.44). One pick, for the plan's one target: asked of the stored table
+/// by the precheck, of the rebuilt one by the statements, and of both by the plan,
+/// which refuses a table with none.
 pub fn schema_test_column<'a>(columns: impl IntoIterator<Item = &'a str>) -> Option<&'a str> {
     columns
         .into_iter()
@@ -1043,14 +1073,26 @@ pub fn precheck(c: &Connection, check: &RebuildCheck) -> Result<(), DbError> {
     // Once for the plan, before its first statement: a schema that fails the
     // test already cannot be judged for what the rebuild writes again.
     //
-    // The column is one of the stored table's own, which the comparison above
-    // has shown to be the plan's: the engine's "no such column" could not come
-    // from the column asked about.
-    if check.schema_test_first {
-        let Some(column) = schema_test_column(columns.iter().copied()) else {
-            return refuse(NO_TEST_COLUMN.to_owned());
-        };
-        if let Some(words) = schema_test(c, table, column)? {
+    // The engine's "no such column" could not come from the column asked about:
+    // it is a column of this table, which the comparison above has shown to be the
+    // plan's, or the check above has found in the other.
+    if let Some(test) = &check.schema_test {
+        // The test is asked through a table of the plan that may be another than
+        // this one, as the plan found it: a column or table it no longer has is a
+        // fact, not a failure of the schema.
+        let held = pragma::columns(c, &test.table.name)?;
+        let found = held
+            .iter()
+            .map(|column| column.text(table_xinfo::NAME))
+            .collect::<Result<Vec<_>, _>>()?;
+        if !found.contains(&test.column.as_str()) {
+            return refuse(format!(
+                "`{}` no longer holds the column `{}` the plan asks the schema test through",
+                Escaped(&test.table.name),
+                Escaped(&test.column)
+            ));
+        }
+        if let Some(words) = schema_test(c, &test.table.name, &test.column)? {
             return refuse(format!(
                 "SQLite's own schema test, asked before the rebuild, reports: {}",
                 Escaped(&words)

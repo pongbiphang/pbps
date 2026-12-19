@@ -9225,3 +9225,60 @@ fn a_column_named_as_the_rows_number_does_not_stop_the_restatement() {
     ]);
     assert_eq!(code(&out), 0, "{}{}", stdout(&out), stderr(&out));
 }
+
+/// The schema test is the plan's, asked through the table that writes triggers
+/// again, so a table beside it that holds none and whose every column is named as
+/// the row's number is rebuilt all the same, whichever of the two the plan
+/// rebuilds first. Negative: it is the plan's one trigger that is written again.
+#[test]
+fn a_plain_table_of_row_number_names_is_rebuilt_beside_a_restating_one_in_either_order() {
+    for (restating, plain) in [("a", "z"), ("z", "a")] {
+        let file = format!(
+            "CREATE TABLE {restating} (oid integer, b text); \
+             CREATE TABLE {plain} (oid integer, rowid text); \
+             CREATE TRIGGER tg AFTER INSERT ON {restating} BEGIN SELECT 1; END; \
+             INSERT INTO {plain} VALUES (1, 'q'); INSERT INTO {restating} VALUES (1, 'q');"
+        );
+        let p = adopted(&format!("restated-either-{restating}"), &file);
+        let before = names(
+            &p.db,
+            "SELECT sql FROM sqlite_schema WHERE type = 'trigger'",
+        );
+        edit_schema(
+            &p,
+            &format!("main.{restating}.yml"),
+            "type: text",
+            "type: integer",
+        );
+        edit_schema(
+            &p,
+            &format!("main.{plain}.yml"),
+            "type: text",
+            "type: integer",
+        );
+        let plan = p.dir.join("either.plan.json");
+        let out = p.pbps(&["plan", "--db", p.db_str(), "--out", plan.to_str().unwrap()]);
+        let said = format!("{}{}", stdout(&out), stderr(&out));
+        assert_eq!(code(&out), 0, "{restating}: {said}");
+        assert_eq!(
+            said.matches("written again from their stored text").count(),
+            1,
+            "{said}"
+        );
+        let out = apply_saved(&p, &plan, "narrowing,table-rebuild");
+        assert_eq!(
+            code(&out),
+            0,
+            "{restating}: {}{}",
+            stdout(&out),
+            stderr(&out)
+        );
+        assert_eq!(
+            names(
+                &p.db,
+                "SELECT sql FROM sqlite_schema WHERE type = 'trigger'"
+            ),
+            before
+        );
+    }
+}

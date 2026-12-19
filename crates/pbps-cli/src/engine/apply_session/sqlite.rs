@@ -292,7 +292,7 @@ mod tests {
             new_key: None,
             written_for_default: Vec::new(),
             restated: Vec::new(),
-            schema_test_first: false,
+            schema_test: None,
         });
         let framing = pbps_dialect::Dialect::transaction_framing(
             &Sqlite::default(),

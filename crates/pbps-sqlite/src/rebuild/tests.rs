@@ -2,7 +2,7 @@
 
 use super::{DefaultProbe, PROBES_OPENED, judged};
 use pbps_db::sqlite::{Connection, OpenMode};
-use pbps_dialect::{NewKey, RebuildCheck, RebuildSequence, WrittenTable};
+use pbps_dialect::{NewKey, RebuildCheck, RebuildSequence, SchemaTest, WrittenTable};
 use pbps_model::{
     ForeignKey, ObjectLocalName, ReferentialAction, Restated, StoredKey, StoredLayout, TableName,
 };
@@ -404,7 +404,7 @@ fn mark() -> RebuildCheck {
         new_key: None,
         written_for_default: Vec::new(),
         restated: Vec::new(),
-        schema_test_first: false,
+        schema_test: None,
     }
 }
 
@@ -2600,7 +2600,7 @@ fn a_precheck_asks_the_engine_the_same_questions_whatever_the_number_of_tables()
         // The table's own objects are restated and the engine's schema test is
         // asked: neither reads another table's.
         let check = RebuildCheck {
-            schema_test_first: true,
+            schema_test: Some(through("t", "a")),
             ..restating(OWN)
         };
         let before = now();
@@ -2777,7 +2777,7 @@ fn a_schema_the_engines_test_refuses_is_refused_by_the_object_it_names() {
     let base = "CREATE TABLE t(a integer, b text); CREATE TABLE o(x); \
                 CREATE TRIGGER tr1 AFTER INSERT ON t BEGIN SELECT 1; END";
     let asked = RebuildCheck {
-        schema_test_first: true,
+        schema_test: Some(through("t", "a")),
         ..restating(base)
     };
     assert_eq!(checked(base, &asked), Ok(()));
@@ -2798,7 +2798,7 @@ fn a_schema_the_engines_test_refuses_is_refused_by_the_object_it_names() {
         checked(
             &broken,
             &RebuildCheck {
-                schema_test_first: false,
+                schema_test: None,
                 ..asked.clone()
             }
         ),
@@ -2829,7 +2829,7 @@ fn a_schema_the_engines_test_refuses_is_refused_by_the_object_it_names() {
     ] {
         let made = [base, "; ", body].concat();
         let own = RebuildCheck {
-            schema_test_first: true,
+            schema_test: Some(through("t", "a")),
             ..restating(&made)
         };
         assert_eq!(checked(&made, &own), Ok(()), "{body}");
@@ -2877,7 +2877,7 @@ fn the_schema_test_leaves_the_connection_as_it_was() {
     let before = state(c);
     let check = RebuildCheck {
         columns: vec!["id".into(), "A".into(), "b".into()],
-        schema_test_first: true,
+        schema_test: Some(through("t", "A")),
         ..restating(sql)
     };
     assert!(!check.restated.is_empty());
@@ -2897,7 +2897,7 @@ fn the_schema_test_is_not_asked_while_legacy_alter_table_is_on() {
     let mut db = database("PRAGMA foreign_keys = OFF; CREATE TABLE t(a integer, b text)");
     let c = db.connection();
     let check = RebuildCheck {
-        schema_test_first: true,
+        schema_test: Some(through("t", "a")),
         ..mark()
     };
     c.execute_batch("PRAGMA legacy_alter_table = ON").unwrap();
@@ -2960,18 +2960,27 @@ fn the_schema_test_never_names_a_column_the_stored_table_lacks() {
     let sql = "CREATE TABLE t(a integer, b text); CREATE TRIGGER tr1 AFTER INSERT ON t BEGIN SELECT 1; END";
     let asked = RebuildCheck {
         columns: vec!["a".into(), "b".into()],
-        schema_test_first: true,
+        schema_test: Some(through("t", "a")),
         ..restating(sql)
     };
     assert_eq!(checked(sql, &asked), Ok(()));
     let first_gone = RebuildCheck {
         columns: vec!["zz".into(), "b".into()],
-        ..asked
+        ..asked.clone()
     };
     let said = checked(sql, &first_gone).expect_err("refused");
     assert!(
         said.contains("its columns, in order, are (a, b) and the plan was made for (zz, b)")
             && !said.contains("schema test"),
+        "{said}"
+    );
+    let target_gone = RebuildCheck {
+        schema_test: Some(through("t", "zz")),
+        ..asked
+    };
+    let said = checked(sql, &target_gone).expect_err("refused");
+    assert!(
+        said.contains("no longer holds the column `zz`") && !said.contains("no such column"),
         "{said}"
     );
 }
@@ -3036,32 +3045,116 @@ fn the_schema_test_asks_through_a_column_the_engine_does_not_refuse() {
         .map(str::to_owned);
     assert_eq!(before, after);
 
-    // The precheck asks through the second column, and a table with no other
-    // is refused by the fact.
+    // The precheck asks through the column the plan names, whichever table the
+    // rebuild is of.
     let asked = RebuildCheck {
         columns: vec!["oid".into(), "b".into()],
-        schema_test_first: true,
+        schema_test: Some(through("t", "b")),
         ..restating(sql)
     };
     assert_eq!(checked(sql, &asked), Ok(()));
-    let alias_only = "CREATE TABLE t(oid int, rowid int); \
-        CREATE TRIGGER tr1 AFTER INSERT ON t BEGIN SELECT 1; END";
-    let only = RebuildCheck {
-        columns: vec!["oid".into(), "rowid".into()],
-        schema_test_first: true,
-        ..restating(alias_only)
+    // Negative: the engine's own refusal of the name is what asking through
+    // `oid` would have reported, as a failure of the schema.
+    let through_oid = RebuildCheck {
+        schema_test: Some(through("t", "oid")),
+        ..asked
     };
-    let said = checked(alias_only, &only).expect_err("refused");
-    assert!(
-        said.contains(
-            "the rebuild of `main.t`: every column of the table is named as the row's number"
-        ),
-        "{said}"
-    );
-    // Not asked, not refused.
-    let not_asked = RebuildCheck {
-        schema_test_first: false,
-        ..only
+    let said = checked(sql, &through_oid).expect_err("refused");
+    assert!(said.contains("cannot rename from rowid alias"), "{said}");
+}
+
+/// The schema test is the plan's, asked through one table whichever rebuild
+/// comes first: the rebuild of `u`, which holds no trigger, asks it through `t`,
+/// that is rebuilt later, and the engine accepts it with the connection as it
+/// was (measured). A broken trigger anywhere is refused by its name there.
+/// Negative: the target named in another table that is not there is a fact.
+#[test]
+fn the_schema_test_is_asked_through_another_table_of_the_plan() {
+    let base = "CREATE TABLE t(oid int, b text); CREATE TABLE u(x int, rowid int); \
+                CREATE TRIGGER tr1 AFTER INSERT ON t BEGIN SELECT new.b; END";
+    let rebuild_of_u = RebuildCheck {
+        table: TableName::new("main", "u"),
+        columns: vec!["x".into(), "rowid".into()],
+        schema_test: Some(through("t", "b")),
+        ..mark()
     };
-    assert_eq!(checked(alias_only, &not_asked), Ok(()));
+    assert_eq!(checked(base, &rebuild_of_u), Ok(()));
+    let broken = [
+        base,
+        "; CREATE TRIGGER bad AFTER INSERT ON t BEGIN SELECT zz FROM t; END",
+    ]
+    .concat();
+    let said = checked(&broken, &rebuild_of_u).expect_err("refused");
+    assert!(said.contains("error in trigger bad"), "{said}");
+    let gone = RebuildCheck {
+        schema_test: Some(through("nowhere", "b")),
+        ..rebuild_of_u
+    };
+    let said = checked(base, &gone).expect_err("refused");
+    assert!(said.contains("no longer holds the column `b`"), "{said}");
+}
+
+/// The target the plan names for the schema test: a table and a column of it.
+fn through(table: &str, column: &str) -> SchemaTest {
+    SchemaTest {
+        table: TableName::new("main", table),
+        column: column.to_owned(),
+    }
+}
+
+thread_local! {
+    /// How often this thread asked `sqlite_schema` for triggers.
+    pub(super) static TRIGGER_READS: std::cell::Cell<usize> = const { std::cell::Cell::new(0) };
+}
+
+/// The triggers of every table are read once for a plan, in `sqlite_schema` order
+/// and as stored, and each table's baseline takes its own from that reading: the
+/// statements sent for N tables do not grow with N. Negative: a table with none
+/// gets none, a table's name in another case finds its own, and the precheck's
+/// question of the present state is still asked of one table.
+#[test]
+fn the_triggers_of_all_tables_are_read_once_for_a_plan() {
+    let counted = |tables: u32| {
+        let ddl: String = (0..tables)
+            .map(|i| {
+                format!(
+                    "CREATE TABLE T{i}(a integer, b text); \
+                     CREATE TRIGGER z{i} AFTER INSERT ON t{i} BEGIN SELECT  {i}; END; \
+                     CREATE TRIGGER a{i} AFTER DELETE ON T{i} BEGIN SELECT {i}; END; "
+                )
+            })
+            .collect();
+        let mut db =
+            database(&["PRAGMA foreign_keys = OFF; ", &ddl, "CREATE TABLE bare(x)"].concat());
+        let c = db.connection();
+        let before = TRIGGER_READS.with(std::cell::Cell::get);
+        let snapshot = Snapshot::read(c).expect("reads");
+        let mut found = Vec::new();
+        for i in 0..tables {
+            let name = format!("t{i}");
+            found.push(
+                snapshot
+                    .baseline(c, &name, &name)
+                    .expect("reads")
+                    .expect("a table")
+                    .restated,
+            );
+        }
+        let bare = snapshot
+            .baseline(c, "bare", "bare")
+            .expect("reads")
+            .expect("a table");
+        assert!(bare.restated.is_empty());
+        // Oldest first, and the text as stored, two spaces and all.
+        let names: Vec<&str> = found[0].iter().map(|r| r.name.as_str()).collect();
+        assert_eq!(names, ["z0", "a0"]);
+        assert!(
+            found[0][0].text.contains("SELECT  0;"),
+            "{:?}",
+            found[0][0].text
+        );
+        TRIGGER_READS.with(std::cell::Cell::get) - before
+    };
+    assert_eq!(counted(4), 1);
+    assert_eq!(counted(41), 1);
 }

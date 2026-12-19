@@ -4505,6 +4505,18 @@ Only triggers, in this decision: see the last bullet for the indexes.
   number, and the schema test cannot be asked through it), and again by the
   precheck and the emitter should a plan reach them; another table's column is
   not borrowed, which would put a second table into the rebuild's statements.
+  The test is the plan's, not each rebuild's: it reads the whole schema whatever
+  table it names, so one function (`plan_test`) decides it from the plan's first
+  rebuild that writes a trigger again, which the plan-time check has shown has
+  a column to ask through. The precheck of the plan's first rebuild asks it
+  through that table in the shape it has before, whichever table that rebuild is
+  of (measured: through a table rebuilt later in the same transaction it is
+  accepted and leaves the state as it was), and the statements after the plan's
+  last rebuild ask it through the table in the shape it has after, which no
+  later rebuild changes: a table is rebuilt at most once in a plan. A table of no
+  trigger whose every column is named as the row's number is rebuilt beside it,
+  in either order. The refusal for a table with no such column is the plan-time
+  one alone; the statements and the precheck carry no copy of it.
   Every object failure the test reports reads `error in <view|trigger> ...` and
   is reported in the engine's own words, not matched on; after the pick no
   statement-level refusal of the test remains.
@@ -4520,11 +4532,15 @@ Only triggers, in this decision: see the last bullet for the indexes.
   added column beside the rebuild leaves the text byte for byte; a rename of the
   table itself is refused above. The comparison's refusal states the fact that
   holds in every case, the stored text is not the text the plan holds, and
-  advises nothing. Plan-time cost: `restated_of` is one query on `sqlite_schema`
-  per rebuilt table, which scans it: a micro-measure (system SQLite 3.46.1,
-  tables with an index each and a trigger on every tenth) gives 8 ms for 400
-  tables and 108 ms for 1,600 per pass, quadratic and small; the #3311 harness
-  fixtures were gone and were not rebuilt.
+  advises nothing. Cost: the triggers of every table are read once, when the plan is made
+  (`Snapshot::read`: one query on `sqlite_schema` in rowid order, grouped by the
+  table's folded name, the text as stored), and a table's baseline takes its own
+  from it; the question for one table (`restated_of`) is asked once per rebuild by
+  the precheck only, which must read the present state. Measured (system SQLite
+  3.46.1, a table with an index each and a trigger on every tenth), asking per
+  table of every table costs 6.7 ms for 400 tables and 101 ms for 1,600 (a scan
+  each, quadratic), and the one reading 0.04 ms and 0.13 ms. A test pins that the
+  statements sent do not grow with the tables.
 - **What the test does not see**, accepted and said in the rebuild's line in the
   plan: a column named only in an `UPDATE`'s `SET`, in `UPDATE OF`, and an
   unknown function (measured: each passes the test and fails when the trigger

@@ -10,7 +10,8 @@
 use std::collections::{BTreeMap, BTreeSet};
 
 use pbps_dialect::{
-    AddedByRebuild, Created, DialectError, NewKey, RebuildCheck, RebuildSequence, WrittenTable,
+    AddedByRebuild, Created, DialectError, NewKey, RebuildCheck, RebuildSequence, SchemaTest,
+    WrittenTable,
 };
 use pbps_model::{
     Change, ColumnChange, ColumnName, ConstraintChange, DropGuard, IndexChange, IndexKey,
@@ -232,6 +233,8 @@ thread_local! {
     pub(crate) static HEAD_WALKS: std::cell::Cell<usize> = const { std::cell::Cell::new(0) };
     /// How often it checked every rebuild of a plan.
     pub(crate) static WHOLE_PLAN_CHECKS: std::cell::Cell<usize> = const { std::cell::Cell::new(0) };
+    /// How often it decided the plan's one schema-test target.
+    pub(crate) static PLAN_TESTS: std::cell::Cell<usize> = const { std::cell::Cell::new(0) };
     /// How many changes the looks back for an earlier rebuild read.
     pub(crate) static READ_BACK: std::cell::Cell<usize> = const { std::cell::Cell::new(0) };
 }
@@ -344,12 +347,58 @@ fn first_rebuild(changes: &[PlannedChange], head: usize) -> bool {
     })
 }
 
-/// Whether any rebuild of the plan writes an object again from its stored text.
-fn restates(changes: &[PlannedChange]) -> bool {
-    changes.iter().any(|planned| {
-        matches!(&planned.change, Change::Table(TableChange::RebuildTable { restated, .. })
-            if !restated.is_empty())
-    })
+/// Where SQLite's schema test is asked in a plan: one table, and one column of it
+/// in each shape the test meets it in. The test reads the whole schema whatever
+/// table it names, so the plan decides it once, from its first rebuild that writes
+/// triggers again, and not for each rebuild (DEC-2950.44).
+struct PlanTest {
+    /// The table and a column it holds before its rebuild: asked before the plan's
+    /// first statement, whichever table that rebuilds.
+    stored: SchemaTest,
+    /// The column it holds after: asked after the plan's last rebuild, when the
+    /// table is rebuilt and no later rebuild touches it (a table is rebuilt at most
+    /// once in a plan, `each_rebuild_stands_whole`).
+    rebuilt: String,
+}
+
+/// The plan's one [`PlanTest`], or `None` where no rebuild writes a trigger again.
+/// A table with no column to ask through has been refused when the plan was made,
+/// so reaching one here is a plan that was not made by `plan`.
+fn plan_test(changes: &[PlannedChange]) -> Result<Option<PlanTest>, DialectError> {
+    #[cfg(test)]
+    PLAN_TESTS.with(|count| count.set(count.get() + 1));
+    let Some((name, before, after)) = changes.iter().find_map(|planned| {
+        let Change::Table(TableChange::RebuildTable {
+            name,
+            before,
+            after,
+            restated,
+            ..
+        }) = &planned.change
+        else {
+            return None;
+        };
+        (!restated.is_empty()).then_some((name, before, after))
+    }) else {
+        return Ok(None);
+    };
+    fn pick(table: &Table) -> Option<&str> {
+        crate::rebuild::schema_test_column(table.columns.keys().map(ColumnName::raw))
+    }
+    let (Some(stored), Some(rebuilt)) = (pick(before), pick(after)) else {
+        return Err(invalid(format!(
+            "the rebuild of `{}`: {}; the plan was not made by `plan`",
+            name.shown(),
+            crate::rebuild::NO_TEST_COLUMN
+        )));
+    };
+    Ok(Some(PlanTest {
+        stored: SchemaTest {
+            table: name.clone(),
+            column: stored.to_owned(),
+        },
+        rebuilt: rebuilt.to_owned(),
+    }))
 }
 
 /// The parts of the rebuild of `table` at `head`.
@@ -418,6 +467,16 @@ pub(crate) fn emit(changes: &[PlannedChange], head: usize) -> Sql {
     if first {
         each_rebuild_stands_whole(changes)?;
     }
+    // The plan's one target: decided where the plan is first met, and again only
+    // at its last rebuild, which writes the statements that ask it.
+    let last = !changes[head + 1..]
+        .iter()
+        .any(|planned| rebuilt(&planned.change).is_some());
+    let test = if first || last {
+        plan_test(changes)?
+    } else {
+        None
+    };
     let made = replayed(before, parts(changes, head, name))
         .map_err(|why| invalid(format!("the rebuild of `{shown}`: {why}")))?;
     if compared(&made) != compared(after) {
@@ -623,7 +682,10 @@ pub(crate) fn emit(changes: &[PlannedChange], head: usize) -> Sql {
         table: name.clone(),
         written_for_default: for_default,
         restated: restated.clone(),
-        schema_test_first: first && restates(changes),
+        schema_test: test
+            .as_ref()
+            .filter(|_| first)
+            .map(|test| test.stored.clone()),
         columns: before.columns.keys().cloned().collect(),
         layout: (**stored).clone(),
         statistics: *statistics,
@@ -778,21 +840,8 @@ pub(crate) fn emit(changes: &[PlannedChange], head: usize) -> Sql {
     // and trigger of the schema again and refuses the first that fails, naming
     // it. Run in a savepoint that is rolled back, which leaves the schema as it
     // was (DEC-2950.44).
-    if restates(changes)
-        && !changes[head + 1..]
-            .iter()
-            .any(|planned| rebuilt(&planned.change).is_some())
-    {
-        let Some(column) =
-            crate::rebuild::schema_test_column(after.columns.keys().map(ColumnName::raw))
-        else {
-            return Err(invalid(format!(
-                "`{}`: {}",
-                name.shown(),
-                crate::rebuild::NO_TEST_COLUMN
-            )));
-        };
-        let (table, column) = (qualified(name)?, local(column)?);
+    if let Some(test) = test.filter(|_| last) {
+        let (table, column) = (qualified(&test.stored.table)?, local(&test.rebuilt)?);
         out.extend([
             statement("SAVEPOINT pbps_schema_test".to_owned()),
             statement(

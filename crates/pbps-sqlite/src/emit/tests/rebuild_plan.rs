@@ -82,7 +82,7 @@ fn applied(ddl: &str, seeds: &[(&str, &str)], edit: impl FnOnce(&mut Schema)) ->
     let sql = statements.iter().map(|s| s.sql.clone()).collect();
     let asked = statements
         .iter()
-        .filter_map(|s| s.rebuild.as_ref().map(|check| check.schema_test_first))
+        .filter_map(|s| s.rebuild.as_ref().map(|check| check.schema_test.is_some()))
         .collect();
     Outcome {
         plan,
@@ -619,6 +619,103 @@ fn the_schema_test_renames_a_column_the_engine_accepts() {
             out.rows("SELECT name FROM sqlite_schema WHERE type = 'trigger'"),
             [["tt"]],
             "{first}"
+        );
+    }
+}
+
+/// A plan has one target for the engine's test of the schema: the first table
+/// it writes triggers again of, in the shape it has before (asked by the first
+/// rebuild's precheck, whichever table that rebuilds) and after (asked after the
+/// last rebuild). A table with nothing to restate whose every column is named as
+/// the row's number is rebuilt beside it, first or last. Negative: the table
+/// that restates is never asked through the one that does not.
+#[test]
+fn the_schema_test_is_asked_through_the_table_that_restates_whichever_order() {
+    for (restating, plain) in [("a", "z"), ("z", "a")] {
+        let ddl = format!(
+            "CREATE TABLE {restating}(oid int, b text); CREATE TABLE {plain}(oid int, rowid int); \
+             CREATE TRIGGER tg AFTER INSERT ON {restating} BEGIN SELECT 1; END; \
+             INSERT INTO {plain} VALUES (1, 2)"
+        );
+        let out = applied(&ddl, &[], |s| {
+            for (table, column) in [(restating, "b"), (plain, "rowid")] {
+                let to = if column == "b" { "integer" } else { "text" };
+                let t = s.tables.get_mut(&tn(table)).expect("table");
+                t.columns
+                    .get_mut(&ColumnName::from(column))
+                    .expect("column")
+                    .ty = ty(to);
+            }
+        });
+        assert_eq!(
+            out.rebuilt().len(),
+            2,
+            "{restating}: {:#?}",
+            out.plan
+                .iter()
+                .map(|p| format!("{:?}", p.change)
+                    .chars()
+                    .take(160)
+                    .collect::<String>())
+                .collect::<Vec<_>>()
+        );
+        let renames: Vec<&String> = out
+            .sql
+            .iter()
+            .filter(|s| s.contains("RENAME COLUMN"))
+            .collect();
+        assert_eq!(renames.len(), 1, "{renames:?}");
+        assert!(
+            renames[0].contains(&format!(
+                "main.\"{restating}\" RENAME COLUMN \"b\" TO \"b\""
+            )),
+            "{renames:?}"
+        );
+        assert_eq!(
+            out.asked.iter().filter(|a| **a).count(),
+            1,
+            "{:?}",
+            out.asked
+        );
+        assert_eq!(out.asked.len(), 2);
+        // The plan puts the table that restates first; the target does not depend
+        // on that: with the plain table's rebuild first, its precheck asks the
+        // test through the other table, and its statements, which come first and
+        // not last, ask nothing.
+        let heads: Vec<usize> = out
+            .plan
+            .iter()
+            .enumerate()
+            .filter(|(_, p)| matches!(p.change, Change::Table(TableChange::RebuildTable { .. })))
+            .map(|(at, _)| at)
+            .collect();
+        let mut swapped = out.plan[heads[1]..].to_vec();
+        swapped.extend_from_slice(&out.plan[..heads[1]]);
+        let first = crate::emit::table_rebuild::emit(&swapped, 0).expect("emits");
+        let test = first[0]
+            .rebuild
+            .as_ref()
+            .and_then(|c| c.schema_test.as_ref());
+        assert_eq!(
+            test.map(|t| (t.table.name.as_str(), t.column.as_str())),
+            Some((restating, "b")),
+            "{restating}"
+        );
+        assert!(first.iter().all(|s| !s.sql.contains("RENAME COLUMN")));
+        let second =
+            crate::emit::table_rebuild::emit(&swapped, out.plan.len() - heads[1]).expect("emits");
+        assert!(
+            second[0]
+                .rebuild
+                .as_ref()
+                .is_some_and(|c| c.schema_test.is_none())
+        );
+        assert!(
+            second
+                .iter()
+                .any(|s| s.sql.contains("RENAME COLUMN \"b\" TO \"b\"")),
+            "{:?}",
+            second
         );
     }
 }
