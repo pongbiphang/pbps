@@ -6886,6 +6886,94 @@ fn a_primary_key_that_moves_under_a_key_naming_no_column_is_refused_while_the_pl
     assert!(!wrote, "a refused plan is not written");
 }
 
+/// A key that names no column and names the new name of a table the plan renames
+/// binds to that table's primary key once the rename has run, so a plan that
+/// renames the table and moves the key is refused while it is made, as the two
+/// plans are (#3536). With the rehearsal off too: it is no later check's to find.
+/// Negative: the same plan without the child is planned and applied, and so is
+/// one whose key names its column.
+#[test]
+fn a_key_naming_the_new_name_is_seen_when_a_plan_renames_the_table_and_moves_its_key() {
+    let table = |key: &str| {
+        format!(
+            "table: main.dst\ncolumns:\n  id: {{type: integer, nullable: false}}\n  \
+             v: {{type: text, nullable: false}}\n{key}"
+        )
+    };
+    let (keeps, moves) = (
+        table("primary_key: [id]\n"),
+        table("primary_key: [v]\nunique:\n  p_id: [id]\n"),
+    );
+    let start = |tag: &str, child: Option<&str>| {
+        let p = built_from(
+            &format!("rn-key-{tag}"),
+            &[("p", "  v: {type: text, nullable: false}\n", "")],
+        );
+        exec_sqlite(&p.db, "INSERT INTO p VALUES (1, 'a'), (2, 'b')");
+        if let Some(child) = child {
+            exec_sqlite(
+                &p.db,
+                &format!(
+                    "PRAGMA foreign_keys = OFF; CREATE TABLE kid(p integer REFERENCES {child}); \
+                     INSERT INTO kid VALUES (1)"
+                ),
+            );
+        }
+        committed(&p);
+        p.remove_schema("main.p.yml");
+        p.write_schema("main.dst.yml", &keeps);
+        let out = p.pbps(&["intent", "--rename-table", "main.p", "main.dst"]);
+        assert_eq!(code(&out), 0, "{}", stderr(&out));
+        p
+    };
+    let refused = |said: &str, wrote: bool| {
+        assert!(
+            said.contains("a foreign key of `kid` references the table without naming a column")
+                && said.contains("nothing was planned"),
+            "{said}"
+        );
+        assert!(!wrote, "a refused plan is not written");
+    };
+    // One plan, with the rehearsal on and off: the plan's own check says it.
+    for (tag, extra) in [("on", None), ("off", Some("--no-rehearse"))] {
+        let p = start(tag, Some("dst"));
+        p.write_schema("main.dst.yml", &moves);
+        p.pbps(&["plan"]);
+        let file = p.dir.join("one.plan.json");
+        let mut plan = vec!["plan", "--db", p.db_str(), "--out", file.to_str().unwrap()];
+        plan.extend(extra);
+        let out = p.pbps(&plan);
+        assert_ne!(code(&out), 0, "{tag}");
+        refused(&format!("{}{}", stdout(&out), stderr(&out)), file.exists());
+    }
+    // Two plans: the rename, then the key. The second sees the key under the name.
+    let p = start("two", Some("dst"));
+    one_plan(&p, "first.plan.json", RENAME_ALLOW);
+    p.write_schema("main.dst.yml", &moves);
+    let (rc, said, wrote) = plan_db(&p, "second.plan.json");
+    assert_ne!(rc, 0, "{said}");
+    refused(&said, wrote);
+    // A key to the old name: the rename rewrites it, and the plan sees it.
+    let p = start("old", Some("p"));
+    p.write_schema("main.dst.yml", &moves);
+    let (rc, said, wrote) = plan_db(&p, "old.plan.json");
+    assert_ne!(rc, 0, "{said}");
+    refused(&said, wrote);
+    // Negatives: no child, and a key that names its column.
+    for (tag, child) in [("none", None), ("column", Some("dst(id)"))] {
+        let p = start(tag, child);
+        p.write_schema("main.dst.yml", &moves);
+        let (rc, said, _) = plan_db(&p, "n.plan.json");
+        assert_eq!(rc, 0, "{tag}: {said}");
+        applies_and_settles(&p, &p.dir.join("n.plan.json"), RENAME_ALLOW);
+        assert_eq!(
+            names(&p.db, "SELECT id || v FROM dst ORDER BY id"),
+            ["1a", "2b"],
+            "{tag}"
+        );
+    }
+}
+
 /// Records the identities of what was declared since. A plan that needs a
 /// rebuild is refused offline after it has written them, so nothing is asked of
 /// the answer.

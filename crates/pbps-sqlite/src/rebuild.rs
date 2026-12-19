@@ -705,6 +705,19 @@ impl<'a> Held<'a> {
         self.tables.get(name).copied().unwrap_or(name)
     }
 
+    /// Every name a key can hold the table the plan calls `name` under while the
+    /// plan is made: the one the database holds it under, and the one the plan
+    /// gives it, which a key to a table of that name that does not exist yet
+    /// already holds (#3536).
+    pub fn names<'b>(&'b self, name: &'b pbps_model::TableName) -> Vec<&'b str> {
+        let held = self.table(name);
+        let mut names = vec![held.name.as_str()];
+        if !ident::same(&held.name, &name.name) {
+            names.push(name.name.as_str());
+        }
+        names
+    }
+
     /// The name the database holds the column the plan calls `name`, of the
     /// table the plan calls `table`, under.
     pub fn column<'b>(

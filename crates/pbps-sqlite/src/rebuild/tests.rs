@@ -7,8 +7,8 @@ use pbps_model::{
 };
 
 use super::{
-    Object, Reason, Snapshot, Unrestatable, baseline, baselines, layout_in, moves_with_the_key,
-    over_row_cap, precheck, unrestatable, unrestatable_in,
+    Held, Object, Reason, Snapshot, Unrestatable, baseline, baselines, layout_in,
+    moves_with_the_key, over_row_cap, precheck, unrestatable, unrestatable_in,
 };
 use crate::catalog::text::qualifies;
 use crate::catalog::{RawCatalog, assemble_with_left_out, read_raw};
@@ -1391,6 +1391,32 @@ fn one_table_that_is_not_read_refuses_the_whole_reading() {
 
 fn name(table: &str) -> TableName {
     TableName::new("main", table)
+}
+
+/// A key can name a table under the name the database holds it by or the one a
+/// rename of the plan gives it (#3536): the plan's rename gives both, a table
+/// that is not renamed one, and a rename that only changes the letter case none
+/// more. Negative: another table's rename names nothing of this one.
+#[test]
+fn a_renamed_table_is_asked_under_the_name_it_has_and_the_name_it_will_have() {
+    use pbps_model::{Change, PlannedChange, TableChange, Uid, UidKind};
+    let rename = |from: &str, to: &str| {
+        PlannedChange::new(Change::Table(TableChange::RenameTable {
+            uid: Uid::derived(UidKind::Table, from, 0),
+            from: name(from),
+            to: name(to),
+            defaults: Vec::new(),
+        }))
+    };
+    let (src, dst, other) = (name("src"), name("dst"), name("other"));
+    let changes = [rename("src", "dst"), rename("elsewhere", "other")];
+    let held = Held::of(&changes);
+    assert_eq!(held.names(&dst), ["src", "dst"]);
+    assert_eq!(held.names(&other), ["elsewhere", "other"]);
+    assert_eq!(held.names(&src), ["src"], "a name the plan does not give");
+    assert_eq!(Held::of(&[]).names(&dst), ["dst"]);
+    let changes = [rename("Dst", "dst")];
+    assert_eq!(Held::of(&changes).names(&dst), ["Dst"]);
 }
 
 /// A key out, a key in, a key to itself and a cycle of two are no reason to

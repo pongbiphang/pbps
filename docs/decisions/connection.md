@@ -4177,3 +4177,32 @@ nothing, and then the trait drops the defaults.
   needs a second model of what each statement does to the schema, and a missed
   effect is a check that passes where it should refuse. The scope removes the
   same cost with no state.
+
+<a id="dec-3536-1"></a>
+
+**DEC-3536.1. The plan asks which keys bind to a rebuilt table under both of its names (#3536).**
+
+- **Two names, one place.** A plan that renames a table and rebuilds it is made
+  while the database still holds the table under its old name, and runs the
+  rebuild under the new one. A foreign key that names no column binds to the
+  primary key of the table its name finds, and a key to a table that does not
+  exist yet is one SQLite accepts. So the plan's question "would a rebuild that
+  moves the key move a key with it" is asked of the name the database holds
+  and of the name the plan gives, through `Held::names`, the one place that
+  maps a plan's table name to the database's (DEC-3544.4).
+- **Why:** measured on master, a plan that renames `p` to `dst` and moves its
+  key beside an unmanaged `kid(p REFERENCES dst)` was refused only by the
+  rehearsal (so no plan was written) or, with the rehearsal off, by the apply
+  (written, then `nothing was changed`). The two plans refused it when the
+  second was made. The apply-side precheck was right already: it runs after the
+  rename and asks under the table's name then. Only the plan's own question
+  asked under the old name alone.
+- **What else was asked by name and is right:** every other question the plan
+  asks of a rebuilt table (what its text loses, undeclared indexes, triggers on
+  it, the row cap, statistics, the order of its children) reads the table the
+  database holds now, and is asked under the stored name; a key left out of a
+  managed table that names the new name refuses the plan before any of them.
+  A key to the old name is rewritten by the engine's rename and is seen under
+  the new one at apply and under the old one when the plan is made. A table
+  renamed onto the name a key dangles to is another table's key, not this
+  rebuild's.
