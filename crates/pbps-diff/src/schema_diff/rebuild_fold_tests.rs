@@ -33,6 +33,11 @@ impl Dialect for Rebuilds {
         Ok(Vec::new())
     }
 
+    fn rebuild_writes_added_column(&self, change: &Change) -> bool {
+        matches!(change, Change::Column(ColumnChange::AddColumn { name, .. }) if name.raw() != "rowid")
+            && self.needs_table_rebuild(change)
+    }
+
     fn needs_table_rebuild(&self, change: &Change) -> bool {
         if let Change::Column(ColumnChange::AddColumn { name, column, .. }) = change {
             return name.raw() == "rowid"

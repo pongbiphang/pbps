@@ -198,6 +198,10 @@ impl Dialect for Sqlite {
         crate::emit::need::reason(change).is_some()
     }
 
+    fn rebuild_writes_added_column(&self, change: &pbps_model::Change) -> bool {
+        crate::emit::need::written_by_the_rebuild(change)
+    }
+
     fn rebuild_performs(&self, change: &pbps_model::Change) -> bool {
         crate::emit::table_rebuild::performs(change)
     }

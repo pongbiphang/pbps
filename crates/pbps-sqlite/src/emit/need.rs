@@ -184,6 +184,22 @@ fn add_column(table: &TableName, name: &ColumnName, column: &Column) -> Option<S
     })
 }
 
+/// Whether `change` adds a column that needs the rebuild only because it is
+/// `NOT NULL` with nothing to fill the rows, or because of its default: asked
+/// again nullable and with no default, it needs none. A name of the rowid
+/// needs one either way, so it is not this (DEC-3544.5, DEC-3544.6).
+pub(crate) fn written_by_the_rebuild(change: &Change) -> bool {
+    if !matches!(change, Change::Column(ColumnChange::AddColumn { .. })) {
+        return false;
+    }
+    let mut bare = change.clone();
+    if let Change::Column(ColumnChange::AddColumn { column, .. }) = &mut bare {
+        column.nullable = true;
+        column.value_source = ValueSource::None;
+    }
+    reason(change).is_some() && reason(&bare).is_none()
+}
+
 /// Whether `ADD COLUMN` gives the rows that stand a value: the column has a
 /// constant default other than NULL.
 pub(super) fn fills(column: &Column) -> bool {

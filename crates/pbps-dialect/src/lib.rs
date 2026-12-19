@@ -3882,6 +3882,16 @@ pub trait Dialect {
     /// foreign key on a table the same plan creates, which needs no rebuild.
     fn needs_table_rebuild(&self, change: &Change) -> bool;
 
+    /// Whether `change` is an added column that needs the rebuild only because
+    /// of what it holds or its default, so that the rebuild writes it beside
+    /// the rest: asking again with the column nullable and with no default says
+    /// no (SQLite, DEC-3544.5, DEC-3544.6). One answer for the differ, the
+    /// emitter and the plan's notes, so that the three cannot disagree. `false`
+    /// where no engine's add needs a rebuild.
+    fn rebuild_writes_added_column(&self, _change: &Change) -> bool {
+        false
+    }
+
     /// The stored definition `stored` of a table with each column of `retypes`
     /// declared as asked, where the engine can write that text in place of the
     /// old one with no stored value moving (SQLite, #3485). The differ asks it

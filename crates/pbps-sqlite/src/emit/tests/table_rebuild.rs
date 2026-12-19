@@ -414,6 +414,59 @@ fn a_default_add_column_refuses_is_null_in_old_rows_when_nullable_and_the_defaul
     }
 }
 
+/// The rebuild writes an added column for its default only where the default
+/// is what needs it. A constant default, in any spelling the engine takes in
+/// place, is never the rebuild's (it would hold NULL in the rows that exist
+/// where `ADD COLUMN` gives the constant); nor is a name of the rowid with one.
+#[test]
+fn only_a_default_add_column_refuses_makes_the_rebuild_write_the_column() {
+    let d = Sqlite::default();
+    let with = |default: &str, nullable: bool| {
+        let mut added = col("text");
+        added.value_source = ValueSource::Default(default.into());
+        added.nullable = nullable;
+        added
+    };
+    for default in [
+        "'k'", "1", "(1)", "(-1)", "('x')", "(NULL)", "(+1)", "+1", "TRUE", "((1))",
+    ] {
+        for nullable in [true, false] {
+            let change = add_column("n", with(default, nullable));
+            assert!(
+                !d.rebuild_writes_added_column(&change.change)
+                    || (!nullable && default.contains("NULL")),
+                "{default} {nullable}"
+            );
+        }
+        assert!(
+            !d.needs_table_rebuild(&add_column("n", with(default, true)).change)
+                || default.contains("NULL"),
+            "{default}"
+        );
+    }
+    for default in ["CURRENT_TIMESTAMP", "(1+1)", "(random())"] {
+        for nullable in [true, false] {
+            let change = add_column("n", with(default, nullable));
+            assert!(d.rebuild_writes_added_column(&change.change), "{default}");
+        }
+    }
+    // A name of the rowid is refused by the engine whatever it holds: the
+    // rebuild does not write it, and a constant default is never turned to NULL.
+    let rowid = add_column("rowid", with("'k'", true));
+    assert!(d.needs_table_rebuild(&rowid.change));
+    assert!(!d.rebuild_writes_added_column(&rowid.change));
+    let before = table(&[("a", col("integer"))]);
+    let after = table(&[("a", col("integer")), ("rowid", with("'k'", true))]);
+    if let Ok(out) = emitted(&[rebuild(&before, &after), rowid]) {
+        assert!(
+            out.iter().all(|s| !s.sql.contains(", NULL FROM")),
+            "{out:?}"
+        );
+    }
+    // Not an added column at all.
+    assert!(!d.rebuild_writes_added_column(&retype("a", "integer", "text").change));
+}
+
 fn drop_unique(name: &str) -> PlannedChange {
     PlannedChange::new(Change::Constraint(ConstraintChange::DropUnique {
         table: tn("t"),

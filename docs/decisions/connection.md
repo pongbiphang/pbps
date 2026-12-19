@@ -4261,7 +4261,12 @@ nothing, and then the trait drops the defaults.
   not, the nullability or the default was the only reason and the column is the
   rebuild's to write, beside the rest. A name of the rowid still asks it and is
   refused by name as before. The plan's line for the added column says what the
-  rows that exist will hold.
+  rows that exist will hold. That question is one dialect function
+  (`rebuild_writes_added_column`), asked by the differ, the emitter's copy and
+  the plan's line alike, so that they cannot disagree: a constant default is
+  never written as NULL by the rebuild (the emitter once asked only "nullable,
+  has a default, not added in place", which a name of the rowid with a constant
+  default also met).
 - **Kept refused by a fact:** a column replaced under its own name that is added
   this way ("the rebuild itself would write the new column", DEC-3544.3), and a
   table whose only column it would replace.

@@ -1465,7 +1465,7 @@ fn performed<'a>(
             // not (DEC-3544.6).
             if let Change::Column(ColumnChange::AddColumn { column, .. }) = &p.change
                 && matches!(column.value_source, pbps_model::ValueSource::Default(_))
-                && dialect.needs_table_rebuild(&p.change)
+                && dialect.rebuild_writes_added_column(&p.change)
             {
                 return Some(if column.nullable {
                     "  (done by the rebuild above; the rows that exist hold NULL in it, and a row \

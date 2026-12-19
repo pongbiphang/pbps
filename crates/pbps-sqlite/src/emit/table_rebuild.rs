@@ -423,6 +423,9 @@ pub(crate) fn emit(changes: &[PlannedChange], head: usize) -> Sql {
     // `1.00` and `1.0`, DEC-3544.1).
     let mut added: BTreeSet<&ColumnName> = BTreeSet::new();
     let mut in_place: BTreeSet<&ColumnName> = BTreeSet::new();
+    // Added columns that need the rebuild only for what they hold or their
+    // default, not a name of the rowid (DEC-3544.6).
+    let mut by_default: BTreeSet<&ColumnName> = BTreeSet::new();
     // `DROP COLUMN` takes the columns it can, from the table that stands, and
     // the rebuild does not write them. Where the table holds such a column in
     // a key, a check or an index the rebuild itself takes away, the engine
@@ -436,6 +439,9 @@ pub(crate) fn emit(changes: &[PlannedChange], head: usize) -> Sql {
             added.insert(name);
             if need::reason(&planned.change).is_none() {
                 in_place.insert(name);
+            }
+            if need::written_by_the_rebuild(&planned.change) {
+                by_default.insert(name);
             }
         }
         if let Change::Column(ColumnChange::DropColumn { column, .. }) = &planned.change
@@ -677,8 +683,7 @@ pub(crate) fn emit(changes: &[PlannedChange], head: usize) -> Sql {
         .columns
         .iter()
         .filter(|(column, def)| {
-            added.contains(column)
-                && !in_place.contains(column)
+            by_default.contains(column)
                 && def.nullable
                 && matches!(def.value_source, ValueSource::Default(_))
         })

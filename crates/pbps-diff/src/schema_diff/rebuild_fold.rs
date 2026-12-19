@@ -320,21 +320,14 @@ pub fn unplanned_rebuilds(
 /// (DEC-3544.3).
 fn moved<'a>(change: &'a Change, dialect: &(impl Dialect + ?Sized)) -> Option<&'a TableName> {
     if let Change::Column(ColumnChange::AddColumn { table, .. }) = change {
-        // Needing no rebuild once the column may hold NULL and has no default is
-        // what makes a `NOT NULL` column with no default, or a default `ADD
-        // COLUMN` refuses, one the rebuild writes beside the rest: the copy
-        // leaves it out or writes NULL, and the engine refuses a table whose rows
-        // cannot take it (DEC-3544.5, DEC-3544.6). A name of the rowid still asks
-        // one and still counts.
-        let mut bare = change.clone();
-        if let Change::Column(ColumnChange::AddColumn { column, .. }) = &mut bare {
-            column.nullable = true;
-            if matches!(column.value_source, pbps_model::ValueSource::Default(_)) {
-                column.value_source = pbps_model::ValueSource::None;
-            }
-        }
-        let written_alone = !dialect.needs_table_rebuild(&bare);
-        return (dialect.needs_table_rebuild(change) && !written_alone).then_some(table);
+        // A `NOT NULL` column with no default, or a default `ADD COLUMN` refuses,
+        // is the rebuild's to write beside the rest: the copy leaves it out or
+        // writes NULL, and the engine refuses a table whose rows cannot take it
+        // (DEC-3544.5, DEC-3544.6). A name of the rowid still counts. The
+        // dialect answers, the one place the emitter and the notes ask too.
+        return (dialect.needs_table_rebuild(change)
+            && !dialect.rebuild_writes_added_column(change))
+        .then_some(table);
     }
     if let Change::Column(ColumnChange::RenameColumn { table, .. }) = change {
         return Some(table);
