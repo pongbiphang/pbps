@@ -651,9 +651,11 @@ pub fn over_row_cap(
 /// parent binds to whatever the primary key is: writing the parent again with
 /// another moves it. One function for the precheck, which asks where the plan
 /// runs, and for the plan, which asks when it is made (DEC-2950.43).
-pub fn moves_with_the_key(c: &Connection, table: &str) -> Result<Option<String>, DbError> {
+pub fn moves_with_the_key(c: &Connection, tables: &[&str]) -> Result<Option<String>, DbError> {
+    // One scan of the keys for every name the table can be held under (#3536).
     for (child, key) in keys_held(c, |_| false)? {
-        if ident::same(key.text(foreign_key_list::TABLE)?, table)
+        let parent = key.text(foreign_key_list::TABLE)?;
+        if tables.iter().any(|table| ident::same(parent, table))
             && key.optional_text(foreign_key_list::TO)?.is_none()
         {
             return Ok(Some(format!(
@@ -681,6 +683,8 @@ pub struct Held<'a> {
     tables: HashMap<&'a pbps_model::TableName, &'a pbps_model::TableName>,
     /// By the plan's table name and the column's new name.
     columns: HashMap<(&'a pbps_model::TableName, &'a ColumnName), &'a ColumnName>,
+    /// The names the plan's renames take from a table of the database.
+    vacated: Vec<&'a pbps_model::TableName>,
 }
 
 impl<'a> Held<'a> {
@@ -690,6 +694,7 @@ impl<'a> Held<'a> {
         for planned in changes {
             if let Change::Table(TableChange::RenameTable { from, to, .. }) = &planned.change {
                 held.tables.insert(to, from);
+                held.vacated.push(from);
             } else if let Change::Column(ColumnChange::RenameColumn {
                 table, from, to, ..
             }) = &planned.change
@@ -703,6 +708,25 @@ impl<'a> Held<'a> {
     /// The name the database holds the table the plan calls `name` under.
     pub fn table<'b>(&'b self, name: &'b pbps_model::TableName) -> &'b pbps_model::TableName {
         self.tables.get(name).copied().unwrap_or(name)
+    }
+
+    /// The names a key can bind to the table the plan calls `name` by when the
+    /// plan's statements run: the one the database holds it under, and the one
+    /// the plan gives it, which a key to a table that does not exist yet already
+    /// holds (#3536). Not the one a table of the database holds now that the
+    /// plan's rename takes from it: the engine rewrites a key to that table with
+    /// the rename, so the key is not this table's.
+    pub fn names<'b>(&'b self, name: &'b pbps_model::TableName) -> Vec<&'b str> {
+        let held = self.table(name);
+        let mut names = vec![held.name.as_str()];
+        let vacated = self
+            .vacated
+            .iter()
+            .any(|from| ident::same(&from.name, &name.name));
+        if !vacated && !ident::same(&held.name, &name.name) {
+            names.push(name.name.as_str());
+        }
+        names
     }
 
     /// The name the database holds the column the plan calls `name`, of the
@@ -831,7 +855,7 @@ pub fn precheck(c: &Connection, check: &RebuildCheck) -> Result<(), DbError> {
     }
 
     if check.key_changes
-        && let Some(why) = moves_with_the_key(c, table)?
+        && let Some(why) = moves_with_the_key(c, &[table])?
     {
         return refuse(why);
     }

@@ -69,6 +69,7 @@ fn refuse_rebuilds(c: &pbps_db::sqlite::Connection, changes: &ChangeSet) -> anyh
                 ..
             }) = &planned.change
             {
+                let called = held.names(name);
                 let held = held.table(name);
                 return Some((
                     name,
@@ -76,6 +77,7 @@ fn refuse_rebuilds(c: &pbps_db::sqlite::Connection, changes: &ChangeSet) -> anyh
                     layout,
                     *max_rows,
                     pbps_sqlite::rebuild::changes_the_key(before, after),
+                    called,
                 ));
             }
             None
@@ -99,10 +101,11 @@ fn refuse_rebuilds(c: &pbps_db::sqlite::Connection, changes: &ChangeSet) -> anyh
         })
         .collect();
     let snapshot = pbps_sqlite::rebuild::Snapshot::read(c)?.without_triggers(&dropped_triggers);
-    for (name, held, layout, max_rows, key_changes) in rebuilds {
+    for (name, held, layout, max_rows, key_changes, called) in rebuilds {
         let why = match snapshot.refusal_to_plan(c, held, layout, max_rows)? {
             Some(why) => Some(why),
-            None if key_changes => pbps_sqlite::rebuild::moves_with_the_key(c, &held.name)?,
+            // One scan for the names a key can bind to the table (#3536).
+            None if key_changes => pbps_sqlite::rebuild::moves_with_the_key(c, &called)?,
             None => None,
         };
         if let Some(why) = why {

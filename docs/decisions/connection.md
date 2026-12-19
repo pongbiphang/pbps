@@ -4177,3 +4177,50 @@ nothing, and then the trait drops the defaults.
   needs a second model of what each statement does to the schema, and a missed
   effect is a check that passes where it should refuse. The scope removes the
   same cost with no state.
+
+<a id="dec-3536-1"></a>
+
+**DEC-3536.1. The plan asks which keys bind to a rebuilt table under the names it will be held by, in one scan (#3536).**
+
+- **Two names, one place.** A plan that renames a table and rebuilds it is made
+  while the database still holds the table under its old name, and runs the
+  rebuild under the new one. A foreign key that names no column binds to the
+  primary key of the table its name finds, and SQLite accepts a key to a table
+  that does not exist yet. So the plan's question "would a rebuild that moves
+  the key move a key with it" is asked of the name the database holds and of
+  the name the plan gives, through `Held::names`, the place that maps a plan's
+  table name to the database's (DEC-3544.4).
+- **The rule, one sentence about facts:** the name the plan gives is asked
+  unless the plan's `RenameTable` takes that name from a table of the database,
+  because the engine's rename rewrites a key to that table with it. Measured: a
+  plan that renames `b` to `c` and `a` to `b` beside an unmanaged
+  `kid(p REFERENCES b)` is applied with `kid` now naming `c` and no row of
+  `foreign_key_check`, and so is a chain of three (`c` to `d`, `b` to `c`, `a`
+  to `b`), with `kid` naming `c`. The rule reads the plan's renames as a set
+  and not in their order; both plans above were applied under it.
+- **Measured on master, for the case with no `b`:** a plan that renames `p` to
+  `dst` and moves its key beside an unmanaged `kid(p REFERENCES dst)` was
+  refused only by the rehearsal (no plan written) or, with the rehearsal off,
+  by apply (written, then `nothing was changed`); the two plans refused it when
+  the second was made. The apply-side precheck was right already: it runs after
+  the rename and asks under the name then. In the engine alone the key moves
+  with the primary key and `foreign_key_check` lists `kid`, in each of
+  `foreign_keys` ON and OFF with `legacy_alter_table` ON and OFF.
+- **One scan.** `moves_with_the_key` takes the names as a slice and asks the
+  keys of each table once, whatever the number of names: on 5 tables it asks 5
+  questions for one name and for two, on 42 tables 42 (a test counts them). Two
+  calls asked twice that, and the second one ran when the first had found a key.
+- **Not reachable, measured:** a plan that drops `b` while `kid` references it
+  is refused by the drop check before the rename's question is reached on
+  master ("a foreign key on `kid` references `b`"); a rename onto the name of a
+  view is refused by the plan's claim on names; two renames that swap names are
+  refused by the rename intent ("a table `b` already exists"). A table `b` in
+  an attached schema does not hold the name in `main`: the engine binds the key
+  to the table the rename makes in `main`.
+- **What else was asked by name and is right:** every other question the plan
+  asks of a rebuilt table (what its text loses, undeclared indexes, triggers on
+  it, the row cap, statistics, the order of its children) reads the table the
+  database holds now and is asked under the stored name; a key left out of a
+  managed table that names the new name refuses the plan before any of them
+  (measured). A key to the old name is rewritten by the plan's rename, and is
+  seen under the old name when the plan is made and under the new one at apply.

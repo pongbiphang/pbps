@@ -7,8 +7,8 @@ use pbps_model::{
 };
 
 use super::{
-    Object, Reason, Snapshot, Unrestatable, baseline, baselines, layout_in, moves_with_the_key,
-    over_row_cap, precheck, unrestatable, unrestatable_in,
+    Held, Object, Reason, Snapshot, Unrestatable, baseline, baselines, layout_in,
+    moves_with_the_key, over_row_cap, precheck, unrestatable, unrestatable_in,
 };
 use crate::catalog::text::qualifies;
 use crate::catalog::{RawCatalog, assemble_with_left_out, read_raw};
@@ -1393,6 +1393,90 @@ fn name(table: &str) -> TableName {
     TableName::new("main", table)
 }
 
+/// A key can bind to a table by the name the database holds it by, or by the one
+/// the plan gives it (#3536): a table that is renamed has both, one that is not
+/// has one, and a rename that only changes the letter case none more. A name
+/// that the plan's rename takes from another table is not one: the engine
+/// rewrites a key to that table with it, in a chain of any length. Negative:
+/// another table's rename names nothing of this one.
+#[test]
+fn a_renamed_table_is_asked_under_the_name_it_has_and_the_name_it_will_have() {
+    use pbps_model::{Change, PlannedChange, TableChange, Uid, UidKind};
+    let rename = |from: &str, to: &str| {
+        PlannedChange::new(Change::Table(TableChange::RenameTable {
+            uid: Uid::derived(UidKind::Table, from, 0),
+            from: name(from),
+            to: name(to),
+            defaults: Vec::new(),
+        }))
+    };
+    let (src, dst, other) = (name("src"), name("dst"), name("other"));
+    let changes = [rename("src", "dst"), rename("elsewhere", "other")];
+    let held = Held::of(&changes);
+    assert_eq!(held.names(&dst), ["src", "dst"]);
+    assert_eq!(held.names(&other), ["elsewhere", "other"]);
+    assert_eq!(held.names(&src), ["src"], "a name the plan does not give");
+    assert_eq!(Held::of(&[]).names(&dst), ["dst"]);
+    let changes = [rename("Dst", "dst")];
+    assert_eq!(Held::of(&changes).names(&dst), ["Dst"]);
+    // `b` goes to `c`, and `a` takes `b`: a key to `b` goes with the first.
+    let changes = [rename("b", "c"), rename("a", "b")];
+    let held = Held::of(&changes);
+    assert_eq!(held.names(&name("b")), ["a"]);
+    assert_eq!(held.names(&name("c")), ["b", "c"]);
+    // A chain of three: only the last name of the chain is not taken from a table.
+    let changes = [rename("c", "d"), rename("b", "c"), rename("a", "b")];
+    let held = Held::of(&changes);
+    assert_eq!(held.names(&name("b")), ["a"]);
+    assert_eq!(held.names(&name("c")), ["b"]);
+    assert_eq!(held.names(&name("d")), ["c", "d"]);
+    // The plan's name maps back to the database's one link at a time.
+    for (to, from) in [("b", "a"), ("c", "b"), ("d", "c")] {
+        assert_eq!(held.table(&name(to)), &name(from));
+    }
+}
+
+/// The keys of the database are scanned once for a rebuild, whatever the number
+/// of names the table can be held under and the number of tables: one question
+/// to each table (#3536). The scan finds a key to any of the names. Negative:
+/// a name no key holds finds none, and the answers of one name and of two agree.
+#[test]
+fn a_key_scan_is_made_once_for_all_the_names_of_the_table() {
+    use crate::pragma::ABOUT_ASKS;
+    let counted = |others: u32| {
+        let sql: String = (0..others)
+            .map(|i| format!("CREATE TABLE u{i}(x integer); "))
+            .collect();
+        let mut db = database(
+            &[
+                "PRAGMA foreign_keys = OFF; CREATE TABLE t(a integer PRIMARY KEY, b text); \
+                 CREATE TABLE kid(p integer REFERENCES dst); ",
+                &sql,
+            ]
+            .concat(),
+        );
+        let c = db.connection();
+        let ask = |names: &[&str]| {
+            let before = ABOUT_ASKS.get();
+            let found = moves_with_the_key(c, names).expect("reads").is_some();
+            (found, ABOUT_ASKS.get() - before)
+        };
+        (
+            ask(&["t"]),
+            ask(&["t", "dst"]),
+            ask(&["dst", "t"]),
+            ask(&["t", "t2"]),
+        )
+    };
+    let (small, large) = (counted(3), counted(40));
+    assert_eq!(small.0, (false, 5), "a name no key holds");
+    assert_eq!(small.1, (true, 5), "two names, one scan");
+    assert_eq!(small.2, small.1, "the order of the names");
+    assert_eq!(small.3, (false, 5));
+    assert_eq!(large.1, (true, 42), "one question to each table");
+    assert_eq!((large.0, large.3), ((false, 42), (false, 42)));
+}
+
 /// A key out, a key in, a key to itself and a cycle of two are no reason to
 /// refuse a rebuild (DEC-2950.43): each is planned like a table with none, and
 /// the measured outcome of running it is pinned in `flow_sqlite`. Negative: what
@@ -1528,7 +1612,7 @@ fn a_deferrable_key_to_the_table_does_not_refuse_its_rebuild() {
             "{table}"
         );
     }
-    assert_eq!(moves_with_the_key(c, "t").expect("reads"), None);
+    assert_eq!(moves_with_the_key(c, &["t"]).expect("reads"), None);
 }
 
 /// The reader reads not every table, and each holds keys as any other does: one
@@ -1560,7 +1644,7 @@ fn a_key_held_by_a_table_the_reader_does_not_read_refuses_the_rebuild() {
             None,
             "{child}: a key is no reason to refuse"
         );
-        let why = moves_with_the_key(c, "t")
+        let why = moves_with_the_key(c, &["t"])
             .expect("reads")
             .expect("a key names no column");
         assert!(
@@ -1579,7 +1663,7 @@ fn a_key_held_by_a_table_the_reader_does_not_read_refuses_the_rebuild() {
         assert_eq!(checked(&holding("other"), &changes), Ok(()), "{child}");
         let mut db = database(&["PRAGMA foreign_keys = OFF; ", &holding("other")].concat());
         assert_eq!(
-            moves_with_the_key(db.connection(), "t").expect("reads"),
+            moves_with_the_key(db.connection(), &["t"]).expect("reads"),
             None
         );
     }
