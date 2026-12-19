@@ -1,11 +1,15 @@
 //! Connected vetting of recorded conversion expressions (DEC-2798.23).
 
-use std::collections::BTreeSet;
+use std::collections::{BTreeMap, BTreeSet};
 
+use anyhow::Context as _;
 use pbps_cli::resolver::server::PlanningDialect;
 use pbps_db::Conn;
+use pbps_dialect::ReadSet;
 use pbps_dialect::routines::RoutineAdmission;
-use pbps_model::{Change, ColumnRef, PlannedChange};
+use pbps_model::operation::Snapshot;
+use pbps_model::plan_names::PlanNames;
+use pbps_model::{Change, ColumnRef, Partitions, PlannedChange};
 
 use super::Features;
 use crate::engine::apply_session::sqlite::refuse_if;
@@ -29,6 +33,17 @@ pub(crate) trait Feature<E: crate::emission::Engine + PlanningDialect> {
         changes: &[PlannedChange],
     ) -> anyhow::Result<BTreeSet<ColumnRef>>;
 
+    /// Asks the engine what the expressions the pre-flight replays read
+    /// (ADR-0021), keyed by the plan's step.
+    async fn reads(
+        dialect: &E,
+        conn: &mut Conn,
+        admission: &RoutineAdmission,
+        names: &PlanNames<'_>,
+        partitions: &Partitions,
+        before: Option<Snapshot<'_>>,
+    ) -> anyhow::Result<BTreeMap<usize, Result<ReadSet, String>>>;
+
     /// Reviews conversions at the planning position after guarded-drop vetting.
     async fn review_plan_sites(
         dialect: &E,
@@ -46,6 +61,18 @@ pub(crate) async fn vet<E: Features>(
     changes: &[PlannedChange],
 ) -> anyhow::Result<BTreeSet<ColumnRef>> {
     E::Conversions::vet(dialect, conn, admission, changes).await
+}
+
+/// Dispatches [`Feature::reads`] from a concrete `dialect` value.
+pub(crate) async fn reads<E: Features>(
+    dialect: &E,
+    conn: &mut Conn,
+    admission: &RoutineAdmission,
+    names: &PlanNames<'_>,
+    partitions: &Partitions,
+    before: Option<Snapshot<'_>>,
+) -> anyhow::Result<BTreeMap<usize, Result<ReadSet, String>>> {
+    E::Conversions::reads(dialect, conn, admission, names, partitions, before).await
 }
 
 /// Dispatches [`Feature::review_plan_sites`] from a concrete `dialect` value.
@@ -71,6 +98,17 @@ impl<E: crate::emission::Engine + PlanningDialect> Feature<E> for Absent {
         _changes: &[PlannedChange],
     ) -> anyhow::Result<BTreeSet<ColumnRef>> {
         Ok(BTreeSet::new())
+    }
+
+    async fn reads(
+        _dialect: &E,
+        _conn: &mut Conn,
+        _admission: &RoutineAdmission,
+        _names: &PlanNames<'_>,
+        _partitions: &Partitions,
+        _before: Option<Snapshot<'_>>,
+    ) -> anyhow::Result<BTreeMap<usize, Result<ReadSet, String>>> {
+        Ok(BTreeMap::new())
     }
 
     async fn review_plan_sites(
@@ -130,6 +168,19 @@ impl Feature<pbps_pg::Postgres> for Postgres {
         Ok(immutable)
     }
 
+    async fn reads(
+        _dialect: &pbps_pg::Postgres,
+        conn: &mut Conn,
+        admission: &RoutineAdmission,
+        names: &PlanNames<'_>,
+        partitions: &Partitions,
+        before: Option<Snapshot<'_>>,
+    ) -> anyhow::Result<BTreeMap<usize, Result<ReadSet, String>>> {
+        pbps_pg::ask_reads(conn, admission, names, partitions, before)
+            .await
+            .context("could not open or close the transaction a read set is asked in")
+    }
+
     async fn review_plan_sites(
         dialect: &pbps_pg::Postgres,
         conn: &mut Conn,
@@ -168,6 +219,17 @@ impl Feature<pbps_sqlite::dialect::Sqlite> for Sqlite {
             "SQLite does not support recorded `USING` conversion expressions",
         )?;
         Ok(BTreeSet::new())
+    }
+
+    async fn reads(
+        _dialect: &pbps_sqlite::dialect::Sqlite,
+        _conn: &mut Conn,
+        _admission: &RoutineAdmission,
+        _names: &PlanNames<'_>,
+        _partitions: &Partitions,
+        _before: Option<Snapshot<'_>>,
+    ) -> anyhow::Result<BTreeMap<usize, Result<ReadSet, String>>> {
+        Ok(BTreeMap::new())
     }
 
     async fn review_plan_sites(

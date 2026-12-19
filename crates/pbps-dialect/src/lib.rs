@@ -919,6 +919,40 @@ impl Pour {
 pub struct Preflight {
     pub probes: Vec<Probe>,
     pub unchecked: Vec<Unchecked>,
+    /// Questions only an apply can put to the engine, by description: what one
+    /// reads has to be asked first, in a transaction that is not read-only
+    /// (ADR-0021, DEC-3442.4).
+    pub at_apply: Vec<String>,
+}
+
+/// Facts about a plan read from the engine at apply, which a probe may rely
+/// on. A missing fact grants nothing: the question that needs it is left.
+#[derive(Debug, Clone, Default, PartialEq, Eq)]
+pub struct ApplyFacts {
+    /// Columns whose recorded conversion, obtained from the vetted bound
+    /// expression, gives the same value each time it is evaluated.
+    pub immutable: std::collections::BTreeSet<pbps_model::ColumnRef>,
+    /// What the expression a step introduces reads, keyed by the step's
+    /// position in the plan. `Err` is why the engine could not say.
+    pub reads: BTreeMap<usize, Result<ReadSet, String>>,
+}
+
+/// What an expression reads and reaches, as the engine bound it.
+#[derive(Debug, Clone, Default, PartialEq, Eq)]
+pub struct ReadSet {
+    /// By the names they have at the step that introduces the expression.
+    pub columns: std::collections::BTreeSet<pbps_model::ColumnName>,
+    /// The enum types it reaches, through a column or a type it names, by
+    /// schema and name.
+    pub enums: std::collections::BTreeSet<(String, String)>,
+    /// The types it reaches without a column: those it names, and what they
+    /// hold.
+    pub named: std::collections::BTreeSet<(String, String)>,
+    /// Its answer may depend on more than the row: code the engine does not
+    /// hold to be immutable, or a domain's checks.
+    pub impure: bool,
+    /// It reads the whole row or a system column, which no copy holds.
+    pub beyond: bool,
 }
 
 /// A check whose answer cannot be obtained before the plan runs.
@@ -4384,14 +4418,14 @@ pub trait Dialect {
         self.preflight(names)
     }
 
-    /// Apply-time conversion facts, obtained from vetted bound expressions.
-    /// Missing facts grant no repeatable-value projection; they are not plan data.
-    fn preflight_with_conversions(
+    /// The probes with what apply has read from the engine. Missing facts
+    /// grant nothing; they are not plan data.
+    fn preflight_with_facts(
         &self,
         names: &pbps_model::plan_names::PlanNames<'_>,
         partitions: &Partitions,
         before: Option<pbps_model::operation::Snapshot<'_>>,
-        _immutable: &std::collections::BTreeSet<pbps_model::ColumnRef>,
+        _facts: &ApplyFacts,
     ) -> Preflight {
         match before {
             Some(before) => self.preflight_with_sources(names, partitions, before),

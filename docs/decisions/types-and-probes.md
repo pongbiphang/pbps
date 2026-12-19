@@ -6842,7 +6842,7 @@ A pour runs the deployer's casts and a domain's checks, so it runs only once the
 plan is approved, as a recorded conversion's expression does (DEC-2563.2).
 `plan --db` makes no copy. It runs apply's probes only for a rebuild that removes enum
 labels or changes a domain's base (DEC-1635.7), and there it says how many
-conversions apply will ask. An ordinary retype was never probed by the plan, and
+questions apply will ask. An ordinary retype was never probed by the plan, and
 neither is a domain rebuilt over the same base: apply pours either without a
 word from the plan, and `explain` lists each conversion it will ask. In JSON
 that notice, like the probes' other notices, is a finding in the envelope, not a
@@ -6912,3 +6912,121 @@ literal, with its cast, is certain; every other expression is unchecked.
 This holds until PR 3 of #3442 adds the declared-row writes and keys, which
 also certifies default expressions by the mechanism recorded conversions use.
 It widens what is certain without changing what an unchecked question means.
+
+<a id="dec-3442-4"></a>
+
+**DEC-3442.4. What a check reads is asked at apply; without the answer, only a count the plan cannot change is kept (#3442).**
+The columns a check reads are the engine's answer on an empty shape
+(ADR-0021), and making a shape is DDL. So only an approved plan asks, in a
+transaction of its own that is rolled back before any pour. `explain`, and
+`plan --db` where it runs probes (DEC-1635.7), name a check that waits for the
+answer beside the other questions left to apply (`Preflight::at_apply`).
+
+The answer may not come: `plan --db` does not ask, and the ask can fail on an
+event trigger on the shape's DDL (DEC-3442.3), a missing right, or an
+expression that does not bind on the shape. The count over the stored table is
+still right unless the plan retypes a column of the table, hands one of its
+names on, moves a partition of it, or renames a label of an enum. In those
+cases the check waits for apply, or is unchecked with the engine's reason
+where the ask failed; in every other it is counted as written. Giving that
+count up would refuse nothing less and report less.
+
+With the answer, two readings stay unchecked by name. A copy does not hold the
+whole row or a system column as the plan leaves them. And it holds the labels
+an enum has today, so after a step that renames a label a count over it could
+refuse a check the engine takes, and pass one it refuses.
+
+Rows the plan writes are not replayed: a check beside them keeps the answer it
+had before.
+
+<a id="dec-3442-7"></a>
+
+**DEC-3442.7. The binding a copy evaluates is judged where it is read (#3442).**
+Apply's vet binds a new check over the stored table (DEC-2563.4). A copy binds
+it over the types the earlier steps leave, and there the same text can call
+another routine: after `integer` to `bigint`, `app.valid(v)` is the `bigint`
+overload (measured on 16 and 18). So the read-set ask also judges the routines
+of the binding it makes, with apply's admission and in the same transaction.
+One that is not admitted, or cannot be judged, leaves the check unchecked by
+name. Nothing evaluates it, neither over a copy nor over the stored rows, and it
+is not a refusal: the statement's own vet still decides that. A generated column
+is computed in a copy only where the same ask of it passed.
+
+A rebuilt domain's checks need no second judgement, since the replacement binds
+them as apply's vet of the domain does. That vet's result now holds: a domain a
+retype rebuilds that is refused or cannot be bound leaves every probe of the
+plan unrun, as other expressions do.
+
+<a id="dec-3442-8"></a>
+
+**DEC-3442.8. A check is left where it reaches past its columns into what an earlier step replaces (#3442).**
+`conkey` names the columns a check reads, not what else it meets. A copy, like
+the stored table, holds the types and labels as they are before the plan: a
+rebuilt type's replacement is another type than the one `NULL::app.state` names,
+and `enum_first(NULL::app.e)` still gives the old label. So the ask also reads
+what the binding names, from both places, since neither is complete
+(measured on 16 and 18): `pg_depend` has the target of a `reg*` constant, which
+the tree holds only as a value, and the tree has the type of an array
+constructor, which `pg_depend` does not record. The types are followed through
+arrays, domains, ranges and composite fields. A check is unchecked by name where
+it names a type an earlier step rebuilds, or where an enum it reaches has a label
+renamed. What it runs is DEC-3442.10's. A generated column is computed in a copy
+under the same rules.
+
+Left: `pg_typeof(column)::text` compared with a string names no type, so after a
+rebuild the copy answers with the replacement's name; and a copy's enum lacks a
+value an earlier step adds, which `enum_last(NULL::app.e)` would show.
+
+<a id="dec-3442-9"></a>
+
+**DEC-3442.9. A check is counted only where it binds on the count's path as on the plan's (#3442).**
+The plan's statement binds a `CHECK` or a generated expression on its table's
+schema, and the ask binds it there. The count runs the same text on the empty
+path, so an unqualified name can reach other code: with an `app.lower(varchar)`,
+`lower(v)` over a column converted to `varchar` calls it in the statement and
+the built-in `lower(text)` in the count. So the ask binds the expression a second
+time on the empty path and compares the two stored trees. Where they differ, or
+the second binding fails, the question is unchecked, also where the stored count
+would otherwise stand (DEC-3442.4). The path the probes run on is not changed.
+
+Identical statements give identical tree text on 16 and 18. On 16 the tree holds
+positions in the statement's text, so the second constraint's name has the length
+of the first; a longer one makes every pair differ.
+
+Only an expression that is asked is compared. A check no earlier step reaches is
+counted over the stored rows as before.
+
+<a id="dec-3442-10"></a>
+
+**DEC-3442.10. A check is replayed only where the row alone decides its answer (#3442).**
+A count over a copy, or of the stored rows after a step, runs somewhere else than
+the plan's statement: `READ ONLY`, `REPEATABLE READ`, another transaction, the
+labels and types of before. `current_setting('transaction_read_only') = 'off'`
+is true in the statement and false in the count.
+
+So a check is impure where the judge finds a routine that is not built in (a
+function, an operator's, a cast's, or a row comparison's through its operator
+family), one that is not immutable, or a domain coercion, whose checks
+PostgreSQL does not look into. The judge does not see
+type input and output functions, so where it finds nothing the engine is asked:
+the ask adds the expression to the shape as a stored generated column, which
+takes only what is immutable. Any failure means impure. Where an event trigger
+would see that, a `table_rewrite` one included, nothing is asked.
+
+A user routine's `IMMUTABLE` label is never trusted by this rule. PostgreSQL
+folds an immutable call with constant arguments while it plans the generated
+column, in a transaction that can write: a function declared `IMMUTABLE` that
+calls `nextval` kept its number after the rollback (measured). So the engine is
+not asked of a check that calls one, and nothing else certifies it.
+
+An impure check gets the count made before there was a replay: the stored rows,
+unless the plan retypes a column of the table or hands one of its names on, where
+it is unchecked by name. A renamed label or a moving partition tree leaves it
+counted, although DEC-3442.4 waits there for a check it has no read set of. The
+two reasons DEC-3442.4 and DEC-3442.8 give by name still come first. A generated column a copy would compute is unknown where the
+judge finds it impure, a user routine included: the engine holds its expression
+immutable only by that routine's label.
+
+This replaces the guess from what a check runs: a user routine or a domain was
+left only while an enum changed, and nothing else was. An extension's operator,
+such as `citext`'s, is a routine that is not built in.

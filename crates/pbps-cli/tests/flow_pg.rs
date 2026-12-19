@@ -134,6 +134,9 @@ mod domain_defaults2537;
 
 #[path = "support/gin_tsvector1984.rs"]
 mod gin_tsvector1984;
+#[path = "support/replayed_preflight3442.rs"]
+mod replayed_preflight3442;
+
 #[path = "support/managed_types.rs"]
 mod managed_types;
 #[path = "support/pull_type3498.rs"]

@@ -1,5 +1,6 @@
-//! What each earlier step does to a later `NOT NULL` or conversion (ADR-0021),
-//! asked through the public pre-flight as apply asks it.
+//! What each earlier step does to a later `NOT NULL`, conversion or `CHECK`
+//! (ADR-0021), asked through the public pre-flight as apply asks it, with the
+//! read sets the engine would answer written out.
 
 #[expect(dead_code, reason = "only its identities are used here")]
 mod plan_fixture {
@@ -9,12 +10,12 @@ mod plan_fixture {
     ));
 }
 
-use pbps_dialect::{Dialect, Preflight, Probe};
+use pbps_dialect::{ApplyFacts, Dialect, Preflight, Probe, ReadSet};
 use pbps_model::plan_names::PlanNames;
 use pbps_model::{
-    Change, ChangeSet, Column, ColumnChange, ColumnRef, ColumnType, EnumRebuildStep, Generated,
-    ManagedType, PlannedChange, RowChange, TableName, TypeValueChange, Uid, UidKind, ValueChange,
-    ValueSource,
+    Change, ChangeSet, CheckConstraint, Column, ColumnChange, ColumnRef, ColumnType,
+    ConstraintChange, EnumRebuildStep, Generated, ManagedType, PlannedChange, RowChange, TableName,
+    TypeChange, TypeValueChange, Uid, UidKind, ValueChange, ValueSource,
 };
 use std::collections::BTreeSet;
 
@@ -131,13 +132,38 @@ fn delete() -> Change {
     })
 }
 
-fn report_certified(changes: Vec<Change>, immutable: &BTreeSet<ColumnRef>) -> Preflight {
-    let set = ChangeSet {
+fn planned(changes: Vec<Change>) -> ChangeSet {
+    ChangeSet {
         changes: changes.into_iter().map(PlannedChange::new).collect(),
-    };
-    let ids = plan_fixture::ids(&set);
+    }
+}
+
+fn report_with(changes: Vec<Change>, facts: &ApplyFacts) -> Preflight {
+    report_holding(&[], changes, facts)
+}
+
+/// The same, the table also holding the columns `held`, which no step names.
+fn report_holding(held: &[&str], changes: Vec<Change>, facts: &ApplyFacts) -> Preflight {
+    let set = planned(changes);
+    let mut ids = plan_fixture::ids(&set);
+    for name in held {
+        // A step that renames it has already given its final name.
+        ids.columns
+            .entry(uid(name))
+            .or_insert_with(|| t().column(*name));
+    }
     let names = PlanNames::of(&set.changes, &ids).unwrap();
-    crate::Postgres::new().preflight_with_conversions(&names, &Default::default(), None, immutable)
+    crate::Postgres::new().preflight_with_facts(&names, &Default::default(), None, facts)
+}
+
+fn report_certified(changes: Vec<Change>, immutable: &BTreeSet<ColumnRef>) -> Preflight {
+    report_with(
+        changes,
+        &ApplyFacts {
+            immutable: immutable.clone(),
+            ..Default::default()
+        },
+    )
 }
 
 fn report(changes: Vec<Change>) -> Preflight {
@@ -270,7 +296,7 @@ fn a_column_the_plan_numbers_is_unknown_to_the_copy() {
             ValueSource::Default("now()".into()),
             "not known to give the same value again",
         ),
-        (generated, "the plan computes it"),
+        (generated, "can be asked only at apply"),
     ] {
         let out = report(vec![add("seq", valued("bigint", source)), tighten("seq")]);
         assert!(why(&out, "seq").contains(reason), "{out:#?}");
@@ -548,4 +574,667 @@ fn a_using_asked_of_the_stored_rows_reads_them_under_the_plans_names() {
             .any(|u| u.reason.contains("may read a column this plan renames")),
         "{unchecked:#?}"
     );
+}
+
+const CHECK: &str = "new check items_check";
+
+fn check(expression: &str) -> Change {
+    Change::Constraint(ConstraintChange::AddCheck {
+        table: t(),
+        name: "items_check".into(),
+        constraint: CheckConstraint {
+            expression: expression.to_owned(),
+        },
+    })
+}
+
+fn reading(columns: &[&str]) -> ReadSet {
+    ReadSet {
+        columns: columns.iter().map(|c| (*c).into()).collect(),
+        ..Default::default()
+    }
+}
+
+fn answers(answered: Vec<(usize, ReadSet)>) -> ApplyFacts {
+    ApplyFacts {
+        reads: answered
+            .into_iter()
+            .map(|(step, reads)| (step, Ok(reads)))
+            .collect(),
+        ..Default::default()
+    }
+}
+
+/// The report where the last step's expression reads `reads`.
+fn asked(changes: Vec<Change>, reads: ReadSet) -> Preflight {
+    let step = changes.len() - 1;
+    report_with(changes, &answers(vec![(step, reads)]))
+}
+
+/// The probe of the new check, poured or not.
+fn checked(report: &Preflight) -> &Probe {
+    report
+        .probes
+        .iter()
+        .find(|p| p.description.contains(CHECK))
+        .unwrap_or_else(|| panic!("{report:#?}"))
+}
+
+/// Why the new check is not counted.
+fn left(report: &Preflight) -> &str {
+    assert!(
+        !report.probes.iter().any(|p| p.description.contains(CHECK)),
+        "{report:#?}"
+    );
+    &report
+        .unchecked
+        .iter()
+        .find(|u| u.description.contains("items_check"))
+        .unwrap_or_else(|| panic!("{report:#?}"))
+        .reason
+}
+
+/// The check is counted on the stored table, as written.
+fn stored(report: &Preflight) {
+    let probe = checked(report);
+    assert!(
+        probe.pour.is_none() && probe.sql.contains("FROM \"app\".\"items\" WHERE NOT ("),
+        "{report:#?}"
+    );
+}
+
+/// A step of one rebuild of `app.state`, replaced by `labels`.
+fn rebuild(step: EnumRebuildStep) -> Change {
+    Change::TypeValue(TypeValueChange::EnumRebuild {
+        uid: Uid::derived(UidKind::Type, "app.state", 0),
+        name: "app.state".parse().unwrap(),
+        tmp: "app.pbps_rebuild_y".parse().unwrap(),
+        step,
+    })
+}
+
+fn replaced(labels: &[&str]) -> Change {
+    rebuild(EnumRebuildStep::Create {
+        definition: Box::new(ManagedType::Enum {
+            values: labels.iter().map(|l| (*l).to_owned()).collect(),
+        }),
+        removed: Vec::new(),
+        ordinal: 0,
+        over: None,
+        why: None,
+    })
+}
+
+fn onto_replacement(column: &str, array: bool) -> Change {
+    rebuild(EnumRebuildStep::Retype {
+        column_uid: uid(column),
+        column: t().column(column),
+        to: ty(if array { "app.state[]" } else { "app.state" }),
+        array,
+        values: Box::new(ValueChange::Relabel {
+            removed: Vec::new(),
+        }),
+    })
+}
+
+fn relabelled() -> Change {
+    Change::TypeValue(TypeValueChange::RenameEnumValue {
+        uid: Uid::derived(UidKind::Type, "app.state", 0),
+        name: "app.state".parse().unwrap(),
+        from: "old".into(),
+        to: "new".into(),
+        ordinal: 0,
+        retained: Vec::new(),
+        definition: Box::new(ManagedType::Enum {
+            values: vec!["new".into()],
+        }),
+    })
+}
+
+#[test]
+fn a_check_after_a_conversion_is_counted_over_a_copy_of_the_converted_values() {
+    let out = asked(
+        vec![
+            retype("price", "numeric(10,2)", "numeric(10,0)", None),
+            check("price = round(price) AND qty > 0"),
+        ],
+        reading(&["price", "qty"]),
+    );
+    let pour = checked(&out).pour.as_ref().expect("poured");
+    assert!(
+        pour.before.iter().any(|sql| sql.starts_with(
+            "CREATE TEMP TABLE pbps_pour AS SELECT CAST(NULL AS numeric(10, 0)) AS \"price\", \
+             \"qty\" AS \"qty\" FROM \"app\".\"items\""
+        )),
+        "{pour:#?}"
+    );
+    assert!(
+        pour.rows.starts_with(
+            "INSERT INTO pg_temp.pbps_pour (\"price\", \"qty\") SELECT \"price\", \"qty\" \
+             FROM \"app\".\"items\""
+        ),
+        "{}",
+        pour.rows
+    );
+    assert!(
+        pour.counts[0]
+            .sql
+            .contains("FROM pg_temp.pbps_pour AS \"items\" WHERE NOT (price = round(price)"),
+        "{}",
+        pour.counts[0].sql
+    );
+    // A state the pour stops on is the conversion's to refuse, not the check's.
+    assert!(!pour.refuses("22003"), "{pour:#?}");
+
+    // Another column changes, which the check does not read.
+    for earlier in [
+        retype("qty", "bigint", "integer", None),
+        add("note", Column::new(ty("text"))),
+        rename("qty", "count"),
+    ] {
+        let out = asked(vec![earlier, check("price > 0")], reading(&["price"]));
+        stored(&out);
+    }
+
+    // A recorded conversion is replayed only where it repeats.
+    let changes = || {
+        vec![
+            retype("price", "bigint", "smallint", Some("price::smallint")),
+            check("price > 0"),
+        ]
+    };
+    let out = asked(changes(), reading(&["price"]));
+    assert!(left(&out).contains("may give another value"), "{out:#?}");
+    let certified = report_with(
+        changes(),
+        &ApplyFacts {
+            immutable: [t().column("price")].into(),
+            ..answers(vec![(1, reading(&["price"]))])
+        },
+    );
+    let pour = checked(&certified).pour.as_ref().expect("poured");
+    assert!(
+        pour.rows.contains("SELECT (price::smallint\n) FROM"),
+        "{}",
+        pour.rows
+    );
+}
+
+#[test]
+fn a_check_after_an_enum_rebuild_is_counted_over_a_copy_of_the_replacement() {
+    let out = asked(
+        vec![
+            replaced(&["b", "a"]),
+            onto_replacement("state", false),
+            onto_replacement("was", false),
+            onto_replacement("tags", true),
+            check("state >= was AND state = ANY (tags)"),
+        ],
+        reading(&["state", "was", "tags"]),
+    );
+    let pour = checked(&out).pour.as_ref().expect("poured");
+    // One replacement for the type: two would not compare with each other.
+    let made: Vec<_> = pour
+        .before
+        .iter()
+        .filter(|sql| sql.starts_with("CREATE TYPE"))
+        .collect();
+    assert_eq!(
+        made,
+        ["CREATE TYPE pg_temp.pbps_pour_type_0 AS ENUM (E'b', E'a');"],
+        "{pour:#?}"
+    );
+    for value in [
+        "\"state\"::pg_catalog.text::pg_temp.pbps_pour_type_0",
+        "\"was\"::pg_catalog.text::pg_temp.pbps_pour_type_0",
+        "\"tags\"::pg_catalog.text[]::pg_temp.pbps_pour_type_0[]",
+    ] {
+        assert!(pour.rows.contains(value), "{value}: {}", pour.rows);
+    }
+    assert!(!pour.rows.contains("[][]"), "{}", pour.rows);
+    assert!(pour.batches.contains("'CREATE TYPE'"), "{}", pour.batches);
+}
+
+#[test]
+fn a_check_reads_a_renamed_or_swapped_column_under_its_stored_name() {
+    let out = asked(
+        vec![rename("cost", "price"), check("price > 0")],
+        reading(&["price"]),
+    );
+    let probe = checked(&out);
+    assert!(
+        probe.pour.is_none()
+            && probe.sql.contains(
+                "FROM (SELECT \"cost\" AS \"price\" FROM \"app\".\"items\") AS \"items\" \
+                 WHERE NOT (price > 0)"
+            ),
+        "{out:#?}"
+    );
+
+    let changes = swapped().into_iter().chain([check("a > b")]).collect();
+    let out = asked(changes, reading(&["a", "b"]));
+    let probe = checked(&out);
+    assert!(
+        probe.pour.is_none()
+            && probe.sql.contains("\"b\" AS \"a\"")
+            && probe.sql.contains("\"a\" AS \"b\""),
+        "{out:#?}"
+    );
+
+    // The name's stored values belong to the column that left it.
+    let out = asked(
+        vec![
+            renamed("old", "cost", "old"),
+            add(
+                "cost",
+                valued("text", ValueSource::Default("'new'::text".into())),
+            ),
+            check("cost = 'new'"),
+        ],
+        reading(&["cost"]),
+    );
+    let pour = checked(&out).pour.as_ref().expect("poured");
+    assert!(
+        pour.rows
+            .starts_with("INSERT INTO pg_temp.pbps_pour SELECT FROM \"app\".\"items\""),
+        "{}",
+        pour.rows
+    );
+}
+
+#[test]
+fn the_shape_holds_every_column_under_the_name_the_plan_has_at_the_step() {
+    let set = planned(vec![
+        Change::Column(ColumnChange::DropColumn {
+            uid: uid("gone"),
+            column: t().column("gone"),
+        }),
+        rename("cost", "price"),
+        retype("qty", "bigint", "integer", None),
+        add("note", Column::new(ty("text"))),
+        check("price > 0"),
+    ]);
+    let mut ids = plan_fixture::ids(&set);
+    // A column no step names, which the check may read all the same.
+    ids.columns.insert(uid("kept"), t().column("kept"));
+    let names = PlanNames::of(&set.changes, &ids).unwrap();
+    let asks = super::asks(&names, &Default::default(), None);
+    let [(4, Ok(ask))] = asks.as_slice() else {
+        panic!("{} asks", asks.len());
+    };
+    let made = ask
+        .statements
+        .iter()
+        .find(|sql| sql.starts_with("CREATE TEMP TABLE \"items\" AS SELECT "))
+        .unwrap_or_else(|| panic!("{:#?}", ask.statements));
+    assert!(
+        made.ends_with(" FROM \"app\".\"items\" WITH NO DATA;"),
+        "{made}"
+    );
+    for item in [
+        "\"kept\" AS \"kept\"",
+        "\"cost\" AS \"price\"",
+        "CAST(NULL AS integer) AS \"qty\"",
+        "CAST(NULL AS text) AS \"note\"",
+    ] {
+        assert!(made.contains(item), "{item}: {made}");
+    }
+    assert!(!made.contains("gone"), "{made}");
+    // Bound on a schema path, read back on the empty one (DEC-1564.1).
+    let [.., path, bound, empty] = ask.statements.as_slice() else {
+        panic!("{:#?}", ask.statements);
+    };
+    assert!(path.starts_with("SET LOCAL search_path = ") && path.contains("app"));
+    assert_eq!(
+        bound,
+        "ALTER TABLE pg_temp.\"items\" ADD CONSTRAINT pbps_reads CHECK (price > 0\n) NOT VALID;"
+    );
+    assert_eq!(empty, "SET LOCAL search_path = '';");
+    // Run on that empty path, and spelled as long as the first.
+    assert_eq!(ask.again, bound.replace("pbps_reads", "pbps_again"));
+
+    // Nothing to replay, nothing to ask.
+    for quiet in [vec![check("price > 0")], vec![delete(), check("price > 0")]] {
+        let set = planned(quiet);
+        let ids = plan_fixture::ids(&set);
+        let names = PlanNames::of(&set.changes, &ids).unwrap();
+        assert!(super::asks(&names, &Default::default(), None).is_empty());
+    }
+}
+
+#[test]
+fn a_check_reading_a_generated_column_computes_it_in_the_pour() {
+    let generated = || {
+        add(
+            "twice",
+            valued(
+                "integer",
+                ValueSource::Generated(Generated {
+                    expression: "qty * 2".into(),
+                    stored: true,
+                }),
+            ),
+        )
+    };
+    let facts = |add: usize| {
+        answers(vec![
+            (add, reading(&["qty"])),
+            (add + 1, reading(&["twice"])),
+        ])
+    };
+    let computed = "INSERT INTO pg_temp.pbps_pour (\"twice\") SELECT (qty * 2\n) FROM";
+    let report = |changes, facts: &ApplyFacts| report_holding(&["qty"], changes, facts);
+    let out = report(vec![generated(), check("twice > 0")], &facts(0));
+    let pour = checked(&out).pour.as_ref().expect("poured");
+    assert!(pour.rows.starts_with(computed), "{}", pour.rows);
+
+    // The same over a `NOT NULL` of it.
+    let out = report(vec![generated(), tighten("twice")], &facts(0));
+    let pour = counted(&out, "twice").pour.as_ref().expect("poured");
+    assert!(pour.rows.starts_with(computed), "{}", pour.rows);
+
+    // An input converted first would need two pours.
+    let out = report(
+        vec![
+            retype("qty", "bigint", "integer", None),
+            generated(),
+            check("twice > 0"),
+        ],
+        &facts(1),
+    );
+    assert!(left(&out).contains("an earlier step changes"), "{out:#?}");
+
+    // So would an input renamed since the column was added: the expression
+    // spells the old name.
+    let out = report(
+        vec![
+            generated(),
+            renamed("qty", "qty", "count"),
+            check("twice > 0"),
+        ],
+        &answers(vec![(0, reading(&["qty"])), (2, reading(&["twice"]))]),
+    );
+    assert!(left(&out).contains("an earlier step changes"), "{out:#?}");
+
+    // Both are asked of the engine, the generated one first.
+    let set = planned(vec![generated(), check("twice > 0")]);
+    let ids = plan_fixture::ids(&set);
+    let names = PlanNames::of(&set.changes, &ids).unwrap();
+    let steps: Vec<usize> = super::asks(&names, &Default::default(), None)
+        .into_iter()
+        .map(|(step, _)| step)
+        .collect();
+    assert_eq!(steps, [0, 1]);
+}
+
+#[test]
+fn a_check_reading_relabelled_values_is_unchecked() {
+    let of = |name: &str| ReadSet {
+        enums: [("app".to_owned(), name.to_owned())].into(),
+        ..reading(&["state"])
+    };
+    let out = asked(
+        vec![relabelled(), check("state::text <> 'old'")],
+        of("state"),
+    );
+    assert!(left(&out).contains("renames labels"), "{out:#?}");
+
+    // The catalog still has the type's old name when the check is asked about.
+    let renamed_type = Change::Type(TypeChange::RenameType {
+        uid: Uid::derived(UidKind::Type, "app.state", 0),
+        from: "app.was".parse().unwrap(),
+        to: "app.state".parse().unwrap(),
+        definition: Box::new(ManagedType::Enum {
+            values: vec!["new".into()],
+        }),
+    });
+    let out = asked(
+        vec![renamed_type, relabelled(), check("state IS NOT NULL")],
+        of("was"),
+    );
+    assert!(left(&out).contains("renames labels"), "{out:#?}");
+
+    // Another enum's labels say nothing about this one, and a `NOT NULL` does
+    // not read labels at all.
+    let out = asked(vec![relabelled(), check("state IS NOT NULL")], of("other"));
+    stored(&out);
+    let out = report(vec![relabelled(), tighten("state")]);
+    assert!(counted(&out, "state").pour.is_none(), "{out:#?}");
+}
+
+#[test]
+fn a_check_reading_the_whole_row_after_a_step_is_unchecked() {
+    let whole = || ReadSet {
+        beyond: true,
+        ..Default::default()
+    };
+    let out = asked(
+        vec![
+            retype("qty", "bigint", "integer", None),
+            check("items IS NOT NULL"),
+        ],
+        whole(),
+    );
+    assert!(left(&out).contains("the whole row"), "{out:#?}");
+    // With no earlier step the stored table answers that.
+    stored(&asked(vec![check("items IS NOT NULL")], whole()));
+}
+
+#[test]
+fn an_added_column_a_check_cannot_be_given_is_named() {
+    for (source, reason) in [
+        (
+            ValueSource::Default("now()".into()),
+            "not known to give the same value again",
+        ),
+        (
+            ValueSource::Identity(pbps_model::Identity {
+                seed: 1,
+                increment: 1,
+                options: Default::default(),
+            }),
+            "the plan numbers it",
+        ),
+    ] {
+        let out = asked(
+            vec![add("seq", valued("bigint", source)), check("seq > 0")],
+            reading(&["seq"]),
+        );
+        let why = left(&out);
+        assert!(
+            why.contains("column `seq`") && why.contains(reason),
+            "{why}"
+        );
+    }
+}
+
+#[test]
+fn without_a_read_set_only_a_count_the_plan_cannot_change_is_kept() {
+    let waits = ["rows that violate the new check items_check"];
+    let converted = || retype("qty", "bigint", "integer", None);
+    let passed_name = || {
+        [
+            renamed("old", "qty", "old"),
+            add("qty", Column::new(ty("integer"))),
+        ]
+    };
+    for earlier in [vec![converted()], passed_name().into(), vec![relabelled()]] {
+        let changes = earlier.into_iter().chain([check("qty > 0")]).collect();
+        let out = report(changes);
+        assert_eq!(out.at_apply, waits, "{out:#?}");
+        assert!(
+            !out.probes.iter().any(|p| p.description.contains(CHECK)),
+            "{out:#?}"
+        );
+    }
+
+    // An ask that failed leaves it unchecked by the engine's reason.
+    let failed = |earlier: Change| {
+        report_with(
+            vec![earlier, check("qty > 0")],
+            &ApplyFacts {
+                reads: [(1, Err("SQLSTATE 42501".to_owned()))].into(),
+                ..Default::default()
+            },
+        )
+    };
+    let out = failed(converted());
+    assert_eq!(left(&out), "SQLSTATE 42501");
+    assert!(out.at_apply.is_empty(), "{out:#?}");
+
+    // No value or name the count reads can change here.
+    let kept = || add("note", Column::new(ty("text")));
+    for out in [
+        failed(kept()),
+        report(vec![kept(), check("qty > 0")]),
+        report(vec![check("qty > 0")]),
+    ] {
+        stored(&out);
+        assert!(out.at_apply.is_empty(), "{out:#?}");
+    }
+}
+
+#[test]
+fn a_check_whose_binding_no_count_can_stand_for_is_counted_nowhere() {
+    for why in [super::NOT_ADMITTED, super::OTHER_BINDING] {
+        // With and without a step the stored count could not stand beside.
+        for earlier in [
+            retype("qty", "bigint", "integer", None),
+            add("note", Column::new(ty("text"))),
+        ] {
+            let out = report_with(
+                vec![earlier, check("qty > 0")],
+                &ApplyFacts {
+                    reads: [(1, Err(why.to_owned()))].into(),
+                    ..Default::default()
+                },
+            );
+            assert_eq!(left(&out), why);
+            assert!(out.at_apply.is_empty(), "{out:#?}");
+        }
+    }
+}
+
+#[test]
+fn what_a_check_reaches_without_a_column_is_left_where_a_copy_holds_the_old_one() {
+    let naming = |name: &str| ReadSet {
+        named: [("app".to_owned(), name.to_owned())].into(),
+        ..reading(&["qty"])
+    };
+    let enumerating = |name: &str| ReadSet {
+        enums: [("app".to_owned(), name.to_owned())].into(),
+        ..naming(name)
+    };
+    let after = |earlier: Vec<Change>, reads: ReadSet| {
+        asked(
+            earlier.into_iter().chain([check("qty > 0")]).collect(),
+            reads,
+        )
+    };
+    let rebuild = || vec![replaced(&["b", "a"]), onto_replacement("state", false)];
+
+    assert_eq!(
+        left(&after(rebuild(), naming("state"))),
+        "it names a type an earlier step rebuilds, which a copy cannot hold"
+    );
+    stored(&after(rebuild(), naming("other")));
+
+    assert_eq!(
+        left(&after(vec![relabelled()], enumerating("state"))),
+        "an earlier step renames labels of an enum it reads"
+    );
+    stored(&after(vec![relabelled()], enumerating("other")));
+}
+
+#[test]
+fn an_impure_check_is_answered_as_without_a_replay() {
+    let impure = |columns: &[&str]| ReadSet {
+        impure: true,
+        ..reading(columns)
+    };
+    let after = |earlier: Vec<Change>, reads: ReadSet| {
+        asked(
+            earlier.into_iter().chain([check("qty > 0")]).collect(),
+            reads,
+        )
+    };
+    let note = || add("note", Column::new(ty("text")));
+    let converted = || retype("qty", "integer", "bigint", None);
+
+    // Nothing retypes the table or reuses a name: the stored rows, as written,
+    // whatever a replay would have read.
+    for (earlier, column) in [
+        (vec![note()], "qty"),
+        (vec![note()], "note"),
+        (vec![relabelled()], "qty"),
+        (vec![rename("cost", "price")], "price"),
+    ] {
+        stored(&after(earlier, impure(&[column])));
+    }
+    let renamed = after(vec![rename("cost", "price")], reading(&["price"]));
+    assert!(checked(&renamed).sql.contains("\"cost\" AS \"price\""));
+
+    // Past either, only a replay could answer, and it is not asked.
+    let swap = || swapped().to_vec();
+    let elsewhere = || vec![retype("price", "numeric(10,2)", "numeric(10,0)", None)];
+    for (earlier, column) in [
+        (vec![converted()], "qty"),
+        (elsewhere(), "qty"),
+        (swap(), "a"),
+    ] {
+        let out = after(earlier.clone(), impure(&[column]));
+        assert_eq!(left(&out), super::IMPURE, "{earlier:?}");
+        assert!(out.at_apply.is_empty(), "{out:#?}");
+        checked(&after(earlier, reading(&[column])));
+    }
+
+    // A more particular reason is kept.
+    let whole = ReadSet {
+        beyond: true,
+        ..impure(&["qty"])
+    };
+    assert!(left(&after(vec![converted()], whole)).contains("the whole row"));
+
+    // A generated column the pour would compute is held to the same.
+    let generated = || {
+        add(
+            "twice",
+            valued(
+                "integer",
+                ValueSource::Generated(Generated {
+                    expression: "app.twice(qty)".into(),
+                    stored: true,
+                }),
+            ),
+        )
+    };
+    let computed = |inputs: ReadSet| {
+        report_holding(
+            &["qty"],
+            vec![generated(), check("twice > 0")],
+            &answers(vec![(0, inputs), (1, reading(&["twice"]))]),
+        )
+    };
+    let out = computed(impure(&["qty"]));
+    assert!(left(&out).ends_with(super::IMPURE), "{out:#?}");
+    assert!(checked(&computed(reading(&["qty"]))).pour.is_some());
+}
+
+#[test]
+fn a_check_after_written_rows_keeps_the_answer_it_had() {
+    let out = asked(vec![delete(), check("qty > 0")], reading(&["qty"]));
+    let probe = checked(&out);
+    assert!(
+        probe.pour.is_none() && probe.sql.contains("\"id\" NOT IN ("),
+        "{out:#?}"
+    );
+    let out = asked(
+        vec![
+            retype("qty", "bigint", "integer", None),
+            delete(),
+            check("qty > 0"),
+        ],
+        reading(&["qty"]),
+    );
+    assert!(left(&out).contains("retyped columns"), "{out:#?}");
 }

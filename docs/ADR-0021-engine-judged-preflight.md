@@ -98,8 +98,8 @@ for the pour, where the same calls are refused with 25006:
 - a check is counted over the poured rows.
 
 A `CHECK` goes on a shape only as `NOT VALID`, to ask the engine which columns it
-reads (`pg_constraint.conkey`). That is done in a savepoint of its own and rolled
-back before the pour: `NOT VALID` still holds for new rows, so a check left on
+reads (`pg_constraint.conkey`). That is done in a transaction of its own and rolled
+back before any pour: `NOT VALID` still holds for new rows, so a check left on
 the shape stops the pour at the first violation instead of leaving it to be
 counted. Asking the engine also ends decision 410's coarse rule, which gives up
 every check on a table of which any column is retyped.
@@ -184,6 +184,15 @@ of them is unchecked. Today's pre-flight does not answer these either:
 - **The whole row or a system column,** read by a check after an earlier step.
   The copy holds a few columns under its own `tableoid`. The engine names both in
   `conkey`: 0 for the whole row, a negative number for a system column.
+- **What an earlier step replaces, reached without a column.** A rebuilt type a
+  check names and a renamed label it reaches through a named type (DEC-3442.8).
+- **A check whose answer may depend on more than the row,** after a retype: a
+  user routine, what the engine does not hold to be immutable, or a domain's
+  checks. Without a retype or a reused name it is counted over the stored rows
+  (DEC-3442.10).
+- **An expression the count would bind otherwise.** It is bound on the plan's
+  write path and again on the empty path the count runs on; where the two trees
+  differ, it is unchecked (DEC-3442.9).
 
 Without an earlier step none of this applies: the question reads the stored
 table.
@@ -313,7 +322,9 @@ The bound:
 - Casts, domain checks and input functions run as the deployer, on the same
   values the plan's statement will give them. The copy runs after the same
   admission as today's probes (`conversions::vet`, `table_sites`) and is skipped
-  exactly where those skip them.
+  exactly where those skip them. A check's binding over the types earlier steps
+  leave can differ from the one `table_sites` judged, so it is judged again
+  where its read set is asked (DEC-3442.7).
 - `CREATE TEMP TABLE` and the other DDL on a shape fire the database's event
   triggers, in the `READ WRITE` part. One that calls `nextval` keeps its number
   after the rollback. The plan's own DDL fires the same triggers; a refused apply now fires

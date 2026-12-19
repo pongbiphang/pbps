@@ -26,6 +26,7 @@ use pbps_model::ConstraintChange;
 use pbps_model::IndexChange;
 use pbps_model::PolicyChange;
 use pbps_model::TableChange;
+use pbps_model::TypeValueChange;
 use pbps_model::escape::Escaped;
 use pbps_model::table_expressions::{carries, domain_code, judged};
 use pbps_model::{Change, ManagedType, TableName, TypeRef, ValueSource};
@@ -321,8 +322,8 @@ fn bound_table(change: &Change) -> Option<&str> {
 /// Whether a pre-flight probe can evaluate the expressions `change` carries over
 /// stored rows, so that leaving them unjudged must leave the probe unrun. The
 /// only probe that evaluates an index is the duplicate count of a unique index
-/// under a filter; no probe evaluates a policy, a domain or an exclusion
-/// constraint, whose own add is the one evaluation.
+/// under a filter; no probe evaluates a policy, a domain the plan creates or
+/// alters, or an exclusion constraint, whose own add is the one evaluation.
 #[must_use]
 #[allow(
     clippy::wildcard_enum_match_arm,
@@ -338,6 +339,9 @@ pub fn probed(change: &Change) -> bool {
         }
         Change::Policy(PolicyChange::CreatePolicy { .. })
         | Change::Constraint(ConstraintChange::SetExclusion { .. }) => false,
+        // A retype's copy makes a rebuilt domain's replacement, whose checks
+        // run over the stored rows (ADR-0021).
+        Change::TypeValue(TypeValueChange::EnumRebuild { .. }) => true,
         _ => domain_code(change).is_none(),
     }
 }
@@ -1292,5 +1296,38 @@ mod tests {
             panic!("left to the statement");
         };
         assert!(!notes[0].contains("schema ext"), "{notes:?}");
+    }
+
+    #[test]
+    fn an_unjudged_rebuilt_domain_keeps_the_probes_from_running() {
+        let step = |definition| {
+            Change::TypeValue(TypeValueChange::EnumRebuild {
+                uid: "y_000001".parse().unwrap(),
+                name: "app.d".parse().unwrap(),
+                tmp: "app.tmp".parse().unwrap(),
+                step: pbps_model::EnumRebuildStep::Create {
+                    definition: Box::new(definition),
+                    removed: Vec::new(),
+                    ordinal: 0,
+                    over: None,
+                    why: None,
+                },
+            })
+        };
+        let domain = ManagedType::Domain {
+            base: "integer".parse().unwrap(),
+            collation: None,
+            default: None,
+            not_null: false,
+            checks: [("c".into(), "app.valid(VALUE)".to_owned())].into(),
+        };
+        // A retype's copy makes the replacement and runs that check.
+        assert!(probed(&step(domain.clone())));
+        // Nothing evaluates a domain the plan creates.
+        assert!(!probed(&Change::Type(pbps_model::TypeChange::CreateType {
+            uid: "y_000001".parse().unwrap(),
+            name: "app.d".parse().unwrap(),
+            definition: Box::new(domain),
+        })));
     }
 }
