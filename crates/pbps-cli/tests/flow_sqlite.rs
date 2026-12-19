@@ -7154,6 +7154,78 @@ fn a_default_add_column_refuses_is_written_by_the_rebuild_and_the_rows_hold_what
     assert_eq!(names(&p.db, "SELECT c FROM t"), ["k"]);
 }
 
+/// A default's text only approximates the engine's own test of a constant
+/// (DEC-3544.7). A digit separator is a constant to both, so it goes in place
+/// and the rows that exist hold it. A default the engine adds in place that the
+/// text does not read as one (`(CAST(1 AS text))`) would be sent to the
+/// rebuild and leave the rows NULL where the engine fills them: the rebuild is
+/// refused by name, by the plan against the database, and nothing is written.
+/// A `NOT NULL` column leaves the rows what the engine gives them either way.
+#[test]
+fn a_default_the_engine_adds_in_place_is_never_written_as_null_by_the_rebuild() {
+    let both = "  a: {type: integer}\n  b: {type: text}\n";
+    let column = |default: &str, nullable: bool| {
+        let null = if nullable { "" } else { ", nullable: false" };
+        format!("{both}  c: {{type: text{null}, default: \"{default}\"}}\n")
+    };
+    // A separator: in place, with the number.
+    let p = a_and_b("sep-null", "");
+    exec_sqlite(&p.db, "INSERT INTO t VALUES (2, 3, 'y')");
+    committed(&p);
+    declare(&p, &[("t", &column("1_000", true), "")], &[]);
+    p.pbps(&["plan"]);
+    let (plan, said) = planned(&p, "sep.plan.json", &[]);
+    assert!(!said.contains("rebuild"), "{said}");
+    applies_and_settles(&p, &plan, "");
+    assert_eq!(names(&p.db, "SELECT quote(c) FROM t"), ["'1000'", "'1000'"]);
+    // A gap of the text: refused by name for a nullable column, nothing written.
+    for default in ["(CAST(1 AS text))", "(- -1)", "(1 IS NULL)"] {
+        let tag = format!(
+            "gap-{}",
+            default
+                .chars()
+                .filter(|c| c.is_ascii_alphanumeric())
+                .collect::<String>()
+        );
+        let p = a_and_b(&format!("{tag}-null"), "");
+        exec_sqlite(&p.db, "INSERT INTO t VALUES (2, 3, 'y')");
+        committed(&p);
+        declare(&p, &[("t", &column(default, true), "")], &[]);
+        p.pbps(&["plan"]);
+        refused_against_the_database(&p, "the engine adds `main.t`.`c` in place with the default");
+        assert_eq!(
+            names(&p.db, "SELECT CAST(count(*) AS text) FROM t"),
+            ["2"],
+            "{default}"
+        );
+        // `NOT NULL`: the rebuild leaves the column to its default, which is what
+        // the engine's own add gives each row.
+        let p = a_and_b(&format!("{tag}-nn"), "");
+        exec_sqlite(&p.db, "INSERT INTO t VALUES (2, 3, 'y')");
+        committed(&p);
+        declare(&p, &[("t", &column(default, false), "")], &[]);
+        p.pbps(&["plan"]);
+        let (plan, said) = planned(&p, "nn.plan.json", &[]);
+        assert!(said.contains("rebuild"), "{default}: {said}");
+        applies_and_settles(&p, &plan, RENAME_ALLOW);
+        let rows = names(&p.db, "SELECT quote(c) FROM t");
+        assert!(rows[0] != "NULL", "{default}: {rows:?}");
+    }
+    // Negative: a default the engine does not add is still the rebuild's, NULL
+    // in the rows that exist.
+    let p = a_and_b("gap-none", "");
+    exec_sqlite(&p.db, "INSERT INTO t VALUES (2, 3, 'y')");
+    committed(&p);
+    declare(&p, &[("t", &column("CURRENT_TIMESTAMP", true), "")], &[]);
+    p.pbps(&["plan"]);
+    let (plan, _) = planned(&p, "none.plan.json", &[]);
+    applies_and_settles(&p, &plan, RENAME_ALLOW);
+    assert_eq!(
+        names(&p.db, "SELECT coalesce(c, 'NULL') FROM t"),
+        ["NULL", "NULL"]
+    );
+}
+
 /// Records the identities of what was declared since. A plan that needs a
 /// rebuild is refused offline after it has written them, so nothing is asked of
 /// the answer.

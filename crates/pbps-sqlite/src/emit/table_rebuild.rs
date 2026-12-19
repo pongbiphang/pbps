@@ -579,8 +579,30 @@ pub(crate) fn emit(changes: &[PlannedChange], head: usize) -> Sql {
     let order = layout::arranged(stored, before, &written);
     let mut create = table::body(&between, &written, &order)?;
     create.creates.push(Created::Table(between.clone()));
+    // A nullable column the rebuild writes with a default the engine cannot add
+    // keeps NULL in the rows that exist: the copy names it and gives NULL, where
+    // a column left out takes its default in each row (DEC-3544.6). A `NOT NULL`
+    // one is left out and takes it. Chosen by the text of the default, which
+    // only approximates the engine's own test, so the precheck asks the engine
+    // for each of these before any row is written (DEC-3544.7).
+    let nulled_defaults: Vec<(ColumnName, String)> = written
+        .columns
+        .iter()
+        .filter(|(column, def)| by_default.contains(column) && def.nullable)
+        .filter_map(|(column, def)| {
+            let ValueSource::Default(text) = &def.value_source else {
+                return None;
+            };
+            Some((column.clone(), super::closed(text)))
+        })
+        .collect();
+    let nulled: Vec<String> = nulled_defaults
+        .iter()
+        .map(|(column, _)| local(column.raw()))
+        .collect::<Result<_, _>>()?;
     let check = RebuildCheck {
         table: name.clone(),
+        nulled: nulled_defaults,
         columns: before.columns.keys().cloned().collect(),
         layout: (**stored).clone(),
         statistics: *statistics,
@@ -645,7 +667,9 @@ pub(crate) fn emit(changes: &[PlannedChange], head: usize) -> Sql {
     // too, so one plan can need more room than the two plans it replaces. It is
     // said here by name, with the count, before any statement is run, and not
     // left to the engine's words at the rehearsal (#3544).
-    let (written_width, copy_width) = (written.columns.len(), columns.len());
+    // The `NULL`s the copy gives are listed too, in its insert list and its select
+    // list (measured: 2,001 expressions are refused).
+    let (written_width, copy_width) = (written.columns.len(), columns.len() + nulled.len());
     let over = [
         (
             at_most,
@@ -675,20 +699,6 @@ pub(crate) fn emit(changes: &[PlannedChange], head: usize) -> Sql {
              its rows by"
         )));
     }
-    // A nullable column the rebuild writes with a default the engine cannot add
-    // keeps NULL in the rows that exist: the copy names it and gives NULL, where
-    // a column left out takes its default in each row (DEC-3544.6). A `NOT NULL`
-    // one is left out and takes it.
-    let nulled: Vec<String> = written
-        .columns
-        .iter()
-        .filter(|(column, def)| {
-            by_default.contains(column)
-                && def.nullable
-                && matches!(def.value_source, ValueSource::Default(_))
-        })
-        .map(|(column, _)| local(column.raw()))
-        .collect::<Result<_, _>>()?;
     let copy = (!columns.is_empty()).then(|| {
         let values = [columns.clone(), vec!["NULL".to_owned(); nulled.len()]].concat();
         let (columns, values) = (

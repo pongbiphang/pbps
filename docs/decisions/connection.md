@@ -4266,7 +4266,55 @@ nothing, and then the trait drops the defaults.
   the plan's line alike, so that they cannot disagree: a constant default is
   never written as NULL by the rebuild (the emitter once asked only "nullable,
   has a default, not added in place", which a name of the rowid with a constant
-  default also met).
+  default also met). The default's text is still only an approximation of the
+  engine's test, which DEC-3544.7 answers.
 - **Kept refused by a fact:** a column replaced under its own name that is added
   this way ("the rebuild itself would write the new column", DEC-3544.3), and a
   table whose only column it would replace.
+
+<a id="dec-3544-7"></a>
+
+**DEC-3544.7. The engine, not the text of a default, judges before a rebuild writes NULL (#3544, PR #3584 review).**
+
+- **The text of a default is an approximation, and now decides data.** DEC-3544.6
+  sends a nullable column whose default the classifier does not read as a
+  constant to the rebuild, which gives the rows that exist NULL. Where the engine
+  adds that default in place, it fills them with it: a wrong result with no
+  error. Measured on 113 spellings of a default, on a table with a row, on 3.53.1
+  and the bundled 3.54.1 (identical): the engine takes in place, and the text did
+  not read as a constant, `1_000`, `(1_000)`, `1_0_0`, `0x1_0`, `1_000.5`, `1.5_5`,
+  `1e1_0`, `(1_0)` (digit separators), `_1` and `"a"` (a name or a double-quoted
+  word read as a string), `(-(1))`, `(+ +1)`, `(- -1)`, `(CAST(1 AS text))`,
+  `(CAST('1' AS integer))` and `(1 IS NULL)` (an expression of constants, which
+  the engine folds). The other way, text says constant and the engine refuses,
+  there was none, apart from a comment to the end of the text, which the emitter
+  closes.
+- **The plan still chooses the route by the text** (an offline plan has no
+  engine to ask), and **a fact from the engine judges before data is written.**
+  The rebuild's mark carries each column the copy gives NULL for its default,
+  with the default's text (`RebuildCheck::nulled`). The precheck, which runs in
+  the apply transaction before the first statement and in the rehearsal as well,
+  asks the engine for each: in a savepoint, a temporary table with one row takes
+  `ALTER TABLE .. ADD COLUMN c DEFAULT <text>`, and the savepoint is rolled
+  back. If the engine takes it, the rebuild is refused: "the engine adds
+  `main.t`.`c` in place with the default `..` and fills the rows that exist with
+  it, and the plan would leave them NULL; nothing was changed". The probe leaves
+  nothing (measured: no schema version moved, no temporary object, no row). So
+  `plan --db` refuses before a plan is written; a plan saved with
+  `--no-rehearse` is refused at apply, with the table as it was (measured).
+- **The text learns what the fuzz supports.** A digit separator between two
+  digits of the number's base is a number (`1__0`, `1_`, `_1` as a number and
+  `1_e3` are not, to the engine too), so those go in place. Nothing else is
+  taught: the rest of the table stays a gap the precheck covers, and a test names
+  the gaps, so that an engine that changes shows.
+- **A `NOT NULL` column does not depend on the text.** The rebuild leaves it
+  to its default; measured on seven of the spellings above (`(CAST(1 AS text))`,
+  `(- -1)`, `"a"`, `(1 IS NULL)`, `_1`, `(-(1))`, `(CAST('1' AS integer))`), the
+  rows hold the same value as the engine's in-place add, and a later insert takes
+  it too.
+- **The copy's width counts the `NULL`s.** The insert list and the select list
+  both hold them, and 2,001 expressions are refused (measured, with and without a
+  rowid alias: 1,999 columns with no alias and one `NULL` is 2,001). The width
+  refusal counts them. No other place counts the copy: the peak while the adds
+  run holds the in-place adds only, and the written table's width already holds
+  the column.

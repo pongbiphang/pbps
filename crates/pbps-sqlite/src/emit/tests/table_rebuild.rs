@@ -1753,6 +1753,50 @@ fn a_rebuild_that_drops_and_adds_nothing_at_the_limit_names_the_copy_and_no_spli
     .expect("1,999 columns and the rowid fit");
 }
 
+/// The `NULL`s the copy gives a nullable column with a default `ADD COLUMN`
+/// refuses are listed in its select list and its insert list, so they count in
+/// its width (measured: 2,000 expressions pass and 2,001 are refused, with and
+/// without a rowid alias). One column over the limit is refused by name, and
+/// the width before it is rebuilt.
+#[test]
+fn the_nulls_the_copy_gives_count_in_its_width() {
+    let now = || {
+        let mut added = col("text");
+        added.value_source = ValueSource::Default("CURRENT_TIMESTAMP".into());
+        added
+    };
+    let standing = |n: usize| {
+        let names: Vec<String> = (0..n).map(|i| format!("c{i}")).collect();
+        let columns: Vec<(&str, Column)> = names
+            .iter()
+            .map(|name| (name.as_str(), col("text")))
+            .collect();
+        (table(&columns), names)
+    };
+    let over = |n: usize| {
+        let (before, _) = standing(n);
+        let mut after = before.clone();
+        after.columns.insert("n".into(), now());
+        emitted(&[rebuild(&before, &after), add_column("n", now())])
+    };
+    let why = over(1999).expect_err("2,001 expressions").to_string();
+    assert!(
+        why.contains("its copy would list 2001 columns, the rowid included")
+            && why.contains("and SQLite allows 2000 (#3544)"),
+        "{why}"
+    );
+    // Negative: one column fewer is rebuilt, with 2,000 expressions.
+    let out = over(1998).expect("2,000 fit");
+    assert!(out.iter().any(|s| s.sql.contains(", NULL FROM")));
+    // Negative: a `NOT NULL` column is left out of the copy and counts nothing.
+    let (before, _) = standing(1999);
+    let mut required = now();
+    required.nullable = false;
+    let mut after = before.clone();
+    after.columns.insert("n".into(), required.clone());
+    emitted(&[rebuild(&before, &after), add_column("n", required)]).expect("2,000 fit");
+}
+
 /// Every column replaced by new ones that `ADD COLUMN` takes, beside a rebuild
 /// that a unique constraint asks for: the drops go ahead of the adds but the
 /// last of them, which the engine would refuse while no column stands, and that

@@ -401,6 +401,7 @@ fn mark() -> RebuildCheck {
         key_changes: false,
         sequence: None,
         new_key: None,
+        nulled: Vec::new(),
     }
 }
 
@@ -434,6 +435,74 @@ fn lost(sql: &str, check: &RebuildCheck, words: &str) {
 }
 
 const PLAIN: &str = "CREATE TABLE t(a integer, b text)";
+
+/// The text of a default only approximates the engine's test of a constant, so
+/// the precheck asks the engine for each column the copy would leave NULL
+/// (DEC-3544.7): a default it adds in place, which would fill the rows that
+/// exist, refuses the rebuild by name, and one it does not passes. The probe
+/// leaves nothing: no row, no temporary table and no moved schema version.
+#[test]
+fn a_default_the_engine_adds_in_place_refuses_a_rebuild_that_would_leave_the_rows_null() {
+    let nulling = |default: &str| RebuildCheck {
+        nulled: vec![("c".into(), default.to_owned())],
+        columns: vec!["a".into(), "b".into()],
+        ..mark()
+    };
+    let table = "CREATE TABLE t(a integer, b text); INSERT INTO t VALUES (1, 'x')";
+    // The engine adds each of these in place and gives the rows its value.
+    for default in [
+        "(CAST(1 AS text))",
+        "(- -1)",
+        "\"a\"",
+        "(1 IS NULL)",
+        "1_000",
+    ] {
+        let said = checked(table, &nulling(default)).expect_err(default);
+        assert!(
+            said.contains("the rebuild of `main.t`: the engine adds `main.t`.`c` in place")
+                && said.contains("leave them NULL")
+                && said.ends_with("nothing was changed"),
+            "{default}: {said}"
+        );
+    }
+    // It does not add these: the plan's NULL is the rule (DEC-3544.6).
+    for default in [
+        "CURRENT_TIMESTAMP",
+        "(1+1)",
+        "(random())",
+        "(datetime('now'))",
+    ] {
+        assert_eq!(checked(table, &nulling(default)), Ok(()), "{default}");
+    }
+    // Nothing of the database moves.
+    let mut db = database(&["PRAGMA foreign_keys = OFF; ", table].concat());
+    let version = |db: &mut crate::tests::Fresh| {
+        db.connection()
+            .query("PRAGMA schema_version", &[])
+            .expect("version")[0]
+            .integer(0)
+            .expect("number")
+    };
+    let before = version(&mut db);
+    precheck(db.connection(), &nulling("(CAST(1 AS text))")).expect_err("refused");
+    assert_eq!(version(&mut db), before);
+    let temp = db
+        .connection()
+        .query("SELECT count(*) FROM sqlite_temp_master", &[])
+        .expect("temp");
+    assert_eq!(temp[0].integer(0).expect("number"), 0);
+    // No column to ask about asks nothing.
+    assert_eq!(
+        checked(
+            table,
+            &RebuildCheck {
+                columns: vec!["a".into(), "b".into()],
+                ..mark()
+            }
+        ),
+        Ok(())
+    );
+}
 
 #[test]
 fn a_table_that_holds_nothing_a_rebuild_would_lose_passes() {

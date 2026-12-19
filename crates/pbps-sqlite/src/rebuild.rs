@@ -646,6 +646,24 @@ pub fn over_row_cap(
     )))
 }
 
+/// Whether the engine's own `ADD COLUMN` takes `default` on a table that has a
+/// row, which is the test it makes of a constant: the text of a default is only
+/// an approximation of it (DEC-3544.7). Asked of a temporary table in a
+/// savepoint that is rolled back, so nothing of the database changes (measured:
+/// no main schema cookie moves, and a temporary table is no part of a scoped
+/// reading). An answer that cannot be read is an error, and a refusal.
+fn engine_adds_in_place(c: &Connection, default: &str) -> Result<bool, DbError> {
+    const PROBE: &str = "temp.__pbps_default_probe";
+    c.execute_batch(&format!(
+        "SAVEPOINT __pbps_default_probe; CREATE TABLE {PROBE}(x); INSERT INTO {PROBE} VALUES (1)"
+    ))?;
+    let added = c.execute_batch(&format!(
+        "ALTER TABLE {PROBE} ADD COLUMN c DEFAULT {default}"
+    ));
+    c.execute_batch("ROLLBACK TO __pbps_default_probe; RELEASE __pbps_default_probe")?;
+    Ok(added.is_ok())
+}
+
 /// Why a rebuild that changes the table's primary key would move a foreign key
 /// of another table without a word, or `None`. A key that names no column of its
 /// parent binds to whatever the primary key is: writing the parent again with
@@ -861,6 +879,15 @@ pub fn precheck(c: &Connection, check: &RebuildCheck) -> Result<(), DbError> {
     }
     if let Some(why) = over_row_cap(c, &check.table, check.max_rows)? {
         return refuse(why);
+    }
+    for (column, default) in &check.nulled {
+        if engine_adds_in_place(c, default)? {
+            return refuse(format!(
+                "the engine adds `{shown}`.`{}` in place with the default `{}` and fills the rows                  that exist with it, and the plan would leave them NULL",
+                column.shown(),
+                Escaped(default)
+            ));
+        }
     }
 
     // The statements write the order the plan carries. The drift checksum does
