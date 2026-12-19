@@ -749,22 +749,14 @@ async fn a_replay_reads_beside_writers_locks_moves_no_sequence_and_leaves_no_cop
             text(&mut conn, &format!("SELECT is_called::text FROM {s}.seen")).await,
             "false"
         );
-        // The shape and the ask take no stronger lock, and the count over the
-        // copy is stopped like the conversion.
+        // The shape and the ask take no stronger lock, and nothing of the ask
+        // runs a function of constant arguments, which planning would.
         let changes = set(vec![
             retype(&t, "qty", "integer", "bigint", None),
             check(&t, "ck_constant", &format!("qty > {s}.counting(1)")),
         ]);
         let report = asking(&mut conn, &changes, &[]).await;
-        let pour = of_check(&report, "ck_constant")
-            .pour
-            .clone()
-            .unwrap_or_else(|| panic!("asked, and counted over a copy: {report:#?}"));
-        let answer = conn.pour(&pour).await.unwrap();
-        assert!(
-            matches!(&answer, ProbeAnswer::Unchecked { .. }),
-            "{answer:?}"
-        );
+        left(&report, "ck_constant", "depend on more than the row");
         assert_eq!(
             text(&mut conn, &format!("SELECT is_called::text FROM {s}.seen")).await,
             "false"
@@ -1357,10 +1349,18 @@ async fn an_event_trigger_keeps_the_shape_unmade() {
     ]);
     let report = asking(conn, &changes, &[]).await;
     left(&report, "ck_qty", "event trigger");
+    conn.execute(
+        "DROP EVENT TRIGGER counting;
+         CREATE EVENT TRIGGER rewriting ON table_rewrite EXECUTE FUNCTION public.counting();",
+    )
+    .await
+    .unwrap();
+    let report = asking(conn, &changes, &[]).await;
     assert_eq!(
         text(conn, "SELECT is_called::text FROM public.seen").await,
         "false"
     );
+    left(&report, "ck_qty", "event trigger");
     db.drop().await;
 }
 
@@ -1404,7 +1404,8 @@ async fn a_retype_onto_an_unadmitted_overload_leaves_the_check_unevaluated() {
             "its binding over what the earlier steps leave is not admitted",
         );
 
-        // One overload, which both bindings reach: counted on the copy.
+        // One overload, which both bindings reach: admitted, and left for
+        // being a user's routine past a retype (DEC-3442.10).
         conn.execute(&format!(
             "DROP FUNCTION {s}.valid(bigint);
              DROP FUNCTION {s}.valid(integer);
@@ -1414,8 +1415,7 @@ async fn a_retype_onto_an_unadmitted_overload_leaves_the_check_unevaluated() {
         .await
         .unwrap();
         let report = asking(&mut conn, &changes, &[t.column("id")]).await;
-        assert!(of_check(&report, "ck_valid").pour.is_some(), "{report:#?}");
-        assert_eq!(broken(&mut conn, &report, "ck_valid").await, 1);
+        left(&report, "ck_valid", "depend on more than the row");
         drop_schema(&mut conn, s).await;
         conn.execute(&format!("DROP ROLE {owner}")).await.unwrap();
     }
@@ -1444,7 +1444,8 @@ fn outcome(report: &Preflight, name: &str) -> String {
 async fn a_check_reaching_past_its_columns_is_not_judged_on_what_the_plan_replaces() {
     const NAMED: &str = "it names a type an earlier step rebuilds, which a copy cannot hold";
     const LABELS: &str = "an earlier step renames labels of an enum it reads";
-    const CODE: &str = "a routine it calls may read labels an earlier step renames";
+    const IMPURE: &str = "its answer may depend on more than the row";
+    const TAIL: &str = ", which a copy cannot reproduce";
     for server in servers() {
         let mut conn = on(&server).await;
         let s = "replay3442_check_reached";
@@ -1490,14 +1491,10 @@ async fn a_check_reaching_past_its_columns_is_not_judged_on_what_the_plan_replac
                 NAMED,
             ),
             // Its body names the type, which no catalog row records.
-            (
-                "ck_call",
-                format!("{s}.b_is_first(qty)"),
-                "a routine it calls may read a type an earlier step rebuilds",
-            ),
+            ("ck_call", format!("{s}.b_is_first(qty)"), IMPURE),
             (
                 "ck_beside",
-                format!("qty::text <> COALESCE((NULL::{s}.other)::text, '0')"),
+                format!("qty > 0 AND 'x'::{s}.other IS NOT NULL"),
                 "counted",
             ),
         ];
@@ -1525,7 +1522,7 @@ async fn a_check_reaching_past_its_columns_is_not_judged_on_what_the_plan_replac
         let report = asking(&mut conn, &set(changes), &[t.column("qty")]).await;
         let answered: Vec<_> = rebuilt
             .iter()
-            .map(|(name, ..)| (*name, outcome(&report, name)))
+            .map(|(name, ..)| (*name, outcome(&report, name).replace(TAIL, "")))
             .collect();
         let expected: Vec<_> = rebuilt
             .iter()
@@ -1558,7 +1555,7 @@ async fn a_check_reaching_past_its_columns_is_not_judged_on_what_the_plan_replac
                SET search_path = ''
                AS $$ BEGIN RETURN $1 > 0 AND enum_first(NULL::{s}.e)::text = 'new'; END $$;
              CREATE FUNCTION {s}.above_one(bigint) RETURNS boolean LANGUAGE plpgsql
-               SET search_path = '' AS $$ BEGIN RETURN $1 > 1; END $$;
+               IMMUTABLE SET search_path = '' AS $$ BEGIN RETURN $1 > 1; END $$;
              CREATE TYPE {s}.boxed AS (d {s}.labelled);
              CREATE FUNCTION {s}.same_while_new(integer, integer) RETURNS boolean LANGUAGE plpgsql
                SET search_path = ''
@@ -1593,22 +1590,22 @@ async fn a_check_reaching_past_its_columns_is_not_judged_on_what_the_plan_replac
             (
                 "ck_input",
                 format!("qty > 0 AND ('(' || left('new' || qty, 3) || ')')::{s}.boxed IS NOT NULL"),
-                CODE,
+                IMPURE,
             ),
             (
                 "ck_operator",
                 format!("qty::integer OPERATOR({s}.===) qty::integer"),
-                CODE,
+                IMPURE,
             ),
-            ("ck_routine", format!("{s}.first_is_new(qty)"), CODE),
+            ("ck_routine", format!("{s}.first_is_new(qty)"), IMPURE),
             (
                 "ck_domain",
                 format!("qty > 0 AND 'new'::{s}.labelled IS NOT NULL"),
-                CODE,
+                IMPURE,
             ),
             (
                 "ck_beside",
-                format!("qty > 1 AND enum_first(NULL::{s}.other)::text = 'x'"),
+                format!("qty > 1 AND 'x'::{s}.other IS NOT NULL"),
                 "counted",
             ),
         ];
@@ -1634,7 +1631,7 @@ async fn a_check_reaching_past_its_columns_is_not_judged_on_what_the_plan_replac
         .await;
         let answered: Vec<_> = relabelled
             .iter()
-            .map(|(name, ..)| (*name, outcome(&report, name)))
+            .map(|(name, ..)| (*name, outcome(&report, name).replace(TAIL, "")))
             .collect();
         let expected: Vec<_> = relabelled
             .iter()
@@ -1653,13 +1650,186 @@ async fn a_check_reaching_past_its_columns_is_not_judged_on_what_the_plan_replac
             }
         }
 
-        // The same routine-calling shape with no label renamed is counted.
+        // Nor is a user's routine counted past a retype with no label renamed.
         let changes = set(vec![
             widened,
             check(&t, "ck_above", &format!("{s}.above_one(qty)")),
         ]);
         let report = asking(&mut conn, &changes, &[]).await;
-        assert_eq!(broken(&mut conn, &report, "ck_above").await, 1);
+        left(&report, "ck_above", IMPURE);
+        drop_schema(&mut conn, s).await;
+    }
+}
+
+/// A check whose answer the row alone may not decide is counted over no copy,
+/// and after no retype; where the stored rows answer without a replay, they
+/// still do (DEC-3442.10).
+#[tokio::test]
+#[ignore = "needs live PostgreSQL 16 and 18; run scripts/live-tests-pg.sh"]
+async fn a_check_that_reads_more_than_its_row_is_answered_as_without_a_replay() {
+    const IMPURE: &str =
+        "its answer may depend on more than the row, which a copy cannot reproduce";
+    const ENV: &str = "current_setting('transaction_read_only') = 'off'";
+    for server in servers() {
+        let mut conn = on(&server).await;
+        let s = "replay3442_impure";
+        fresh(&mut conn, s).await;
+        conn.execute(&format!(
+            "CREATE TYPE {s}.state AS ENUM ('old', 'x');
+             CREATE TYPE {s}.other AS ENUM ('a');
+             CREATE DOMAIN {s}.writable AS text CHECK (pg_catalog.{ENV});
+             CREATE FUNCTION {s}.body(bigint) RETURNS boolean LANGUAGE sql IMMUTABLE
+               RETURN $1 > 0 AND pg_catalog.{ENV};
+             CREATE FUNCTION {s}.positive(bigint) RETURNS boolean LANGUAGE sql IMMUTABLE
+               RETURN $1 > 0;
+             CREATE FUNCTION {s}.same(bigint, bigint) RETURNS boolean LANGUAGE sql IMMUTABLE
+               RETURN $1 = $2;
+             CREATE OPERATOR {s}.=== (FUNCTION = {s}.same, LEFTARG = bigint, RIGHTARG = bigint);
+             CREATE FUNCTION {s}.ranked({s}.other) RETURNS integer LANGUAGE sql IMMUTABLE
+               SET search_path = '' AS $$ SELECT 1 $$;
+             CREATE CAST ({s}.other AS integer) WITH FUNCTION {s}.ranked({s}.other);
+             CREATE FUNCTION {s}.order8(bigint, bigint) RETURNS integer LANGUAGE sql IMMUTABLE
+               SET search_path = '' AS $$ SELECT pg_catalog.btint8cmp($1, $2) $$;
+             CREATE OPERATOR {s}.<<< (FUNCTION = pg_catalog.int8lt,
+               LEFTARG = bigint, RIGHTARG = bigint);
+             CREATE OPERATOR CLASS {s}.ordered FOR TYPE bigint USING btree AS
+               OPERATOR 1 {s}.<<<, FUNCTION 1 {s}.order8(bigint, bigint);
+             CREATE TABLE {s}.items (qty integer, state {s}.state, at timestamptz, name text);
+             CREATE TABLE {s}.beside (other integer);
+             INSERT INTO {s}.items
+               VALUES (1, 'old', '2020-01-01', 'a'), (2, 'old', '2020-01-01', 'b');
+             INSERT INTO {s}.beside VALUES (1);"
+        ))
+        .await
+        .unwrap();
+        let t = TableName::new(s, "items");
+        let beside = TableName::new(s, "beside");
+        let columns = [
+            t.column("qty"),
+            t.column("state"),
+            t.column("at"),
+            t.column("name"),
+            beside.column("other"),
+        ];
+        let answers = |report: &Preflight, checks: &[(&str, String, &str)]| {
+            let answered: Vec<_> = checks
+                .iter()
+                .map(|(name, ..)| (*name, outcome(report, name)))
+                .collect();
+            let expected: Vec<_> = checks
+                .iter()
+                .map(|(name, _, why)| (*name, (*why).to_owned()))
+                .collect();
+            assert_eq!(answered, expected);
+        };
+
+        let retyped = [
+            ("ck_env", format!("qty > 0 AND {ENV}"), IMPURE),
+            // Only the engine sees an output function.
+            ("ck_text", "state::text <> 'x'".into(), IMPURE),
+            ("ck_now", "at < now()".into(), IMPURE),
+            // Only the judge sees a domain's check, and past a body's label.
+            (
+                "ck_domain",
+                format!("name::{s}.writable IS NOT NULL"),
+                IMPURE,
+            ),
+            ("ck_body", format!("{s}.body(qty)"), IMPURE),
+            // A user's routine, however honest its label: a function, an
+            // operator's and a cast's.
+            ("ck_positive", format!("{s}.positive(qty)"), IMPURE),
+            ("ck_operator", format!("qty OPERATOR({s}.===) qty"), IMPURE),
+            (
+                "ck_cast",
+                format!("qty > 0 AND 'a'::{s}.other::integer = 1"),
+                IMPURE,
+            ),
+            // A row comparison runs its family's support function, which no
+            // node names.
+            (
+                "ck_row",
+                format!("ROW(qty, qty) OPERATOR({s}.<<<) ROW(qty + 1, qty + 1)"),
+                IMPURE,
+            ),
+            ("ck_state", "state <> 'x'".into(), "counted"),
+            ("ck_broken", "qty > 1".into(), "counted"),
+        ];
+        let widened = retype(&t, "qty", "integer", "bigint", None);
+        let mut changes = vec![widened];
+        changes.extend(retyped.iter().map(|(name, p, _)| check(&t, name, p)));
+        // No step reaches this table: the stored rows are counted, as without
+        // a read set.
+        changes.push(check(&beside, "ck_beside", &format!("other > 0 AND {ENV}")));
+        let report = asking(&mut conn, &set(changes), &columns).await;
+        answers(&report, &retyped);
+        assert_eq!(broken(&mut conn, &report, "ck_broken").await, 1);
+        assert!(of_check(&report, "ck_beside").pour.is_none());
+        let steps = format!("ALTER TABLE {s}.items ALTER COLUMN qty TYPE bigint;");
+        for (name, predicate, why) in &retyped {
+            if *why != "counted" {
+                let ran = check_taken(&mut conn, &steps, &format!("{s}.items"), predicate).await;
+                assert!(ran.is_ok(), "{name}: {ran:?}");
+            }
+        }
+
+        // Only a label renamed: the stored rows answer, as without a replay.
+        let relabel = Change::TypeValue(TypeValueChange::RenameEnumValue {
+            uid: "y_000003".parse().unwrap(),
+            name: format!("{s}.other").parse().unwrap(),
+            from: "a".into(),
+            to: "b".into(),
+            ordinal: 0,
+            retained: Vec::new(),
+            definition: Box::new(ManagedType::Enum {
+                values: vec!["b".into()],
+            }),
+        });
+        let renamed = [
+            ("ck_positive", format!("{s}.positive(qty)"), "counted"),
+            ("ck_now", "qty > 1 AND at < now()".into(), "counted"),
+        ];
+        let mut changes = vec![relabel];
+        changes.extend(renamed.iter().map(|(name, p, _)| check(&t, name, p)));
+        let report = asking(&mut conn, &set(changes), &columns[..4]).await;
+        answers(&report, &renamed);
+        let probe = of_check(&report, "ck_now");
+        assert!(
+            probe.pour.is_none()
+                && probe
+                    .sql
+                    .contains(&format!("FROM \"{s}\".\"items\" WHERE NOT (")),
+            "{probe:#?}"
+        );
+        assert_eq!(broken(&mut conn, &report, "ck_now").await, 1);
+
+        // A generated column the copy would compute is held to the same.
+        let generated = |name: &str, of: &str, expression: String| {
+            add(
+                &t,
+                name,
+                of,
+                ValueSource::Generated(Generated {
+                    expression,
+                    stored: true,
+                }),
+            )
+        };
+        let report = asking(
+            &mut conn,
+            &set(vec![
+                generated("note", "text", format!("(name)::{s}.writable")),
+                generated("twice", "integer", "qty * 2".into()),
+                generated("flag", "boolean", format!("{s}.positive(qty)")),
+                check(&t, "ck_note", "note <> 'z'"),
+                check(&t, "ck_twice", "twice > 2"),
+                check(&t, "ck_flag", "flag"),
+            ]),
+            &columns[..4],
+        )
+        .await;
+        left(&report, "ck_note", IMPURE);
+        left(&report, "ck_flag", IMPURE);
+        assert_eq!(broken(&mut conn, &report, "ck_twice").await, 1);
         drop_schema(&mut conn, s).await;
     }
 }
@@ -1671,6 +1841,8 @@ async fn a_check_reaching_past_its_columns_is_not_judged_on_what_the_plan_replac
 #[ignore = "needs live PostgreSQL 16 and 18; run scripts/live-tests-pg.sh"]
 async fn a_check_the_copy_would_bind_differently_is_unchecked_by_name() {
     const OTHER: &str = "the copy would bind it to other routines than the plan's statement";
+    const IMPURE: &str =
+        "its answer may depend on more than the row, which a copy cannot reproduce";
     for server in servers() {
         let mut conn = on(&server).await;
         let s = "replay3442_check_bound";
@@ -1708,7 +1880,8 @@ async fn a_check_the_copy_would_bind_differently_is_unchecked_by_name() {
             (&items, "ck_shadowed", "lower(v) = 'mine'", OTHER),
             // It does not bind at all on the empty path.
             (&items, "ck_only_here", "only_here(v)", OTHER),
-            (&items, "ck_qualified", qualified.as_str(), "counted"),
+            // Bound alike, and left for calling a user's routine past a retype.
+            (&items, "ck_qualified", qualified.as_str(), IMPURE),
             (&items, "ck_built_in", "upper(v) = 'KEEP'", "counted"),
             // No conversion and no rename: the stored rows would be counted
             // where the bindings agree.
@@ -1745,14 +1918,14 @@ async fn a_check_the_copy_would_bind_differently_is_unchecked_by_name() {
             .map(|(name, _)| (*name, outcome(&report, name)))
             .collect();
         assert_eq!(answered, expected);
-        for name in ["ck_qualified", "ck_built_in", "ck_kept_plain", "ck_up"] {
+        for name in ["ck_built_in", "ck_kept_plain", "ck_up"] {
             assert_eq!(broken(&mut conn, &report, name).await, 1, "{name}");
         }
 
         // The engine takes what was left, on the path the plan writes on.
         let path = format!("SET LOCAL search_path = {s}, pg_temp;");
         for (t, name, predicate, why) in checks {
-            if why == "counted" {
+            if why != OTHER {
                 continue;
             }
             let step = if *t == items {

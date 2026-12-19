@@ -16,7 +16,6 @@
 use super::*;
 use crate::admission::Admission;
 use crate::input_path::{Part, Use, is_builtin, judge_trees};
-use crate::user_types::Oid;
 use pbps_db::{Conn, DbError, Param};
 use pbps_dialect::{ApplyFacts, ReadSet};
 use pbps_model::plan_names::At;
@@ -446,12 +445,6 @@ impl<'a, 'p> Replay<'a, 'p> {
         if old_labels {
             return Some("an earlier step renames labels of an enum it reads");
         }
-        if reads.runs_code && !relabelled.is_empty() {
-            return Some("a routine it calls may read labels an earlier step renames");
-        }
-        if reads.runs_code && !rebuilt.is_empty() {
-            return Some("a routine it calls may read a type an earlier step rebuilds");
-        }
         None
     }
 
@@ -536,6 +529,15 @@ impl<'a, 'p> Replay<'a, 'p> {
         }
         if let Some(why) = self.unanswerable(reads, &self.touched(names, table)) {
             return Ok(Asked::Unknown(why.to_owned()));
+        }
+        // No replay answers an impure check. The stored rows still do, except
+        // past a retype or a reused name (DEC-3442.10).
+        if reads.impure {
+            return Ok(if names.retypes_in(table) || names.passes_a_name(table) {
+                Asked::Unknown(IMPURE.to_owned())
+            } else {
+                Asked::Stored
+            });
         }
         self.asked(names, table, &reads.columns, Question::Check)
     }
@@ -724,7 +726,10 @@ impl<'a, 'p> Replay<'a, 'p> {
                                 Some(Err(why)) => return Ok(unknown(name, why)),
                                 Some(Ok(inputs)) => inputs,
                             };
-                            if let Some(why) = self.unanswerable(inputs, &touched) {
+                            if let Some(why) = self
+                                .unanswerable(inputs, &touched)
+                                .or(inputs.impure.then_some(IMPURE))
+                            {
                                 return Ok(unknown(name, why));
                             }
                             if inputs.beyond
@@ -901,6 +906,9 @@ pub(super) const OTHER_BINDING: &str =
 pub(super) const NOT_ADMITTED: &str =
     "its binding over what the earlier steps leave is not admitted";
 
+/// Why an impure question has no count: nothing but a replay could answer it.
+const IMPURE: &str = "its answer may depend on more than the row, which a copy cannot reproduce";
+
 /// Asks the engine what each expression a later question replays reads: every
 /// check the pre-flight counts after an earlier step reaches its table, and
 /// every generated column such a question may read. Each is bound `NOT VALID`
@@ -947,6 +955,8 @@ pub(super) struct Ask {
     shape: String,
     /// The expression bound a second time, on the path its count runs on.
     again: String,
+    /// For a check, what the engine refuses unless it is immutable.
+    pure: Option<String>,
 }
 
 /// The steps whose expression has to be asked about. `Err` is why one's shape
@@ -968,14 +978,14 @@ pub(super) fn asks(
             planned.change,
             Change::Column(ColumnChange::AddColumn { .. })
         );
-        let (table, check) =
+        let (table, check, checked) =
             if let Change::Constraint(ConstraintChange::AddCheck {
                 table, constraint, ..
             }) = &planned.change
                 && !adds_check_unvalidated(planned)
                 && !planned.judged_by_rebuilt_routines()
             {
-                (table, format!("{}\n", constraint.expression))
+                (table, format!("{}\n", constraint.expression), true)
             } else if let Change::Column(ColumnChange::AddColumn { table, column, .. }) =
                 &planned.change
                 && let ValueSource::Generated(generated) = &column.value_source
@@ -994,6 +1004,7 @@ pub(super) fn asks(
                 (
                     table,
                     format!("(({}\n) IS NULL) OR true", generated.expression),
+                    false,
                 )
             } else {
                 continue;
@@ -1012,7 +1023,7 @@ pub(super) fn asks(
             continue;
         }
         if let Some(stored) = names.view().table(table) {
-            out.push((step, replay.ask(&names, table, &stored, &check)));
+            out.push((step, replay.ask(&names, table, &stored, &check, checked)));
         }
     }
     out
@@ -1027,6 +1038,7 @@ impl Replay<'_, '_> {
         table: &TableName,
         stored: &TableName,
         check: &str,
+        checked: bool,
     ) -> Result<Ask, String> {
         let failed = |e: DialectError| e.to_string();
         let touched = self.touched(names, table);
@@ -1071,6 +1083,15 @@ impl Replay<'_, '_> {
         statements.push(bind(READS));
         statements.push("SET LOCAL search_path = '';".to_owned());
         let again = bind(AGAIN);
+        // The engine's own test: a stored generated column takes only what is
+        // immutable, type input and output included. A generated expression is
+        // held to that already.
+        let pure = checked.then(|| {
+            format!(
+                "SET LOCAL search_path = {path}; ALTER TABLE {shape} ADD COLUMN pbps_pure \
+                 pg_catalog.bool GENERATED ALWAYS AS ({check}) STORED;"
+            )
+        });
         Ok(Ask {
             statements,
             tags: ["CREATE TABLE AS", "ALTER TABLE"]
@@ -1079,6 +1100,7 @@ impl Replay<'_, '_> {
                 .collect(),
             shape,
             again,
+            pure,
         })
     }
 }
@@ -1089,9 +1111,15 @@ async fn ask_one(conn: &mut Conn, admission: &Admission, ask: &Ask) -> Result<Re
         Some(code) => format!("its read set could not be asked: SQLSTATE {code}"),
         None => format!("its read set could not be asked: {e}"),
     };
+    // Adding the generated column rewrites the shape, which only a
+    // `table_rewrite` trigger sees.
+    let rewrite = ask.pure.as_ref().map_or("", |_| {
+        " OR EXISTS (SELECT FROM pg_catalog.pg_event_trigger AS e \
+         WHERE e.evtenabled <> 'D' AND e.evtevent = 'table_rewrite')"
+    });
     let triggered = conn
         .query(&format!(
-            "SELECT {} AS triggered;",
+            "SELECT {}{rewrite} AS triggered;",
             pour::triggered(&ask.tags)
         ))
         .await
@@ -1165,7 +1193,7 @@ async fn ask_one(conn: &mut Conn, admission: &Admission, ask: &Ask) -> Result<Re
         .map_err(failed)?;
     let unreadable = "its read set could not be asked: a column it reads is unreadable";
     let mut reads = ReadSet {
-        runs_code: binding.runs_code,
+        impure: binding.impure,
         ..Default::default()
     };
     for row in &rows {
@@ -1209,6 +1237,15 @@ async fn ask_one(conn: &mut Conn, admission: &Admission, ask: &Ask) -> Result<Re
     if trees.len() != 1 {
         return Err(OTHER_BINDING.to_owned());
     }
+    // Last, since a refusal aborts the transaction, and only where the judge
+    // found nothing: planning it runs an immutable function of constant
+    // arguments, in a transaction that can write. Any failure leaves the check
+    // impure.
+    if let Some(pure) = &ask.pure
+        && !reads.impure
+    {
+        reads.impure = conn.execute(pure).await.is_err();
+    }
     Ok(reads)
 }
 
@@ -1216,9 +1253,9 @@ async fn ask_one(conn: &mut Conn, admission: &Admission, ask: &Ask) -> Result<Re
 struct Binding {
     /// Every type its tree names.
     types: BTreeSet<u32>,
-    /// It calls a user routine or operator, checks a domain, or reads text
-    /// into a user type, which can check one inside it.
-    runs_code: bool,
+    /// The judge found a user's routine, code that is not immutable, or a
+    /// domain's checks.
+    impure: bool,
 }
 
 /// Judges the routines the expression bound on `shape` calls, as apply's vet
@@ -1230,12 +1267,7 @@ async fn judge(conn: &mut Conn, admission: &Admission, shape: &str) -> Option<Bi
     let rows = conn
         .query_with(
             &format!(
-                "SELECT c.conbin::pg_catalog.text AS tree,\n\
-                 \x20      EXISTS (SELECT FROM pg_catalog.pg_depend AS d\n\
-                 \x20        WHERE d.classid = 'pg_catalog.pg_constraint'::pg_catalog.regclass\n\
-                 \x20          AND d.objid = c.oid\n\
-                 \x20          AND d.refclassid IN ('pg_catalog.pg_proc'::pg_catalog.regclass,\n\
-                 \x20              'pg_catalog.pg_operator'::pg_catalog.regclass)) AS calls\n\
+                "SELECT c.conbin::pg_catalog.text AS tree\n\
                  \x20 FROM pg_catalog.pg_constraint AS c\n\
                  \x20WHERE c.conrelid = $1::pg_catalog.text::pg_catalog.regclass\n\
                  \x20  AND c.conname = '{READS}';"
@@ -1246,7 +1278,6 @@ async fn judge(conn: &mut Conn, admission: &Admission, shape: &str) -> Option<Bi
         .ok()?;
     let row = rows.first()?;
     let tree: &str = row.try_get("tree").ok().flatten()?;
-    let calls: bool = row.try_get("calls").ok().flatten()?;
     let used = Use {
         ty: shape.to_owned(),
         part: Part::TableExpression,
@@ -1260,16 +1291,27 @@ async fn judge(conn: &mut Conn, admission: &Admission, shape: &str) -> Option<Bi
     )
     .await
     .ok()?;
+    // A user's routine is not taken at its label: the engine's test would run
+    // one that says `IMMUTABLE` and is not. Nor does that test look into a
+    // domain's checks.
+    // A row comparison runs its family's support function, which no node
+    // names, so a user's operator or family there counts as well.
+    let called = judged.functions.keys().any(|f| !is_builtin(*f))
+        || judged.bounds.iter().any(|(_, b)| {
+            b.row_compares.iter().any(|(operator, family)| {
+                !is_builtin((*operator).into()) || !is_builtin((*family).into())
+            })
+        });
+    let domains = judged
+        .bounds
+        .iter()
+        .any(|(_, b)| !b.domain_coercions.is_empty());
+    let impure = called || judged.non_immutable || domains;
     // The first tree is this expression's own; the judgement appends the
     // bodies it proved.
     let (_, bound) = judged.bounds.into_iter().next()?;
     Some(Binding {
-        runs_code: calls
-            || !bound.domain_coercions.is_empty()
-            || bound
-                .input_coercions
-                .iter()
-                .any(|oid| !is_builtin(Oid::from(*oid))),
+        impure,
         types: bound.types,
     })
 }

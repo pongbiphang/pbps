@@ -923,11 +923,6 @@ pub struct Preflight {
     /// reads has to be asked first, in a transaction that is not read-only
     /// (ADR-0021, DEC-3442.4).
     pub at_apply: Vec<String>,
-    /// A step that rebuilds a type changes what its column may hold, or asks
-    /// something of its rows. It decides whether planning against the database
-    /// runs these probes too, so that only the dialect says where rows are
-    /// asked about (DEC-3442.6).
-    pub rebuild_asks: bool,
 }
 
 /// Facts about a plan read from the engine at apply, which a probe may rely
@@ -953,9 +948,9 @@ pub struct ReadSet {
     /// The types it reaches without a column: those it names, and what they
     /// hold.
     pub named: std::collections::BTreeSet<(String, String)>,
-    /// It runs code whose text pbps does not read: a user routine or operator,
-    /// or the checks of a domain it coerces to or reads text into.
-    pub runs_code: bool,
+    /// Its answer may depend on more than the row: code the engine does not
+    /// hold to be immutable, or a domain's checks.
+    pub impure: bool,
     /// It reads the whole row or a system column, which no copy holds.
     pub beyond: bool,
 }

@@ -6840,10 +6840,11 @@ change can refuse a value.
 
 A pour runs the deployer's casts and a domain's checks, so it runs only once the
 plan is approved, as a recorded conversion's expression does (DEC-2563.2).
-`plan --db` makes no copy. It runs apply's probes only for a type rebuild that
-asks something of its rows (DEC-3442.6), and there it says how many questions
-apply will ask. An ordinary retype was never probed by the plan: apply pours it
-without a word from the plan, and `explain` lists each conversion it will ask. In JSON
+`plan --db` makes no copy. It runs apply's probes only for a rebuild that removes enum
+labels or changes a domain's base (DEC-1635.7), and there it says how many
+questions apply will ask. An ordinary retype was never probed by the plan, and
+neither is a domain rebuilt over the same base: apply pours either without a
+word from the plan, and `explain` lists each conversion it will ask. In JSON
 that notice, like the probes' other notices, is a finding in the envelope, not a
 line before it. A narrowed domain whose stored rows do not fit is refused by
 apply's pre-flight, before anything runs, instead of by the plan (DEC-1635.9
@@ -6918,7 +6919,7 @@ It widens what is certain without changing what an unchecked question means.
 The columns a check reads are the engine's answer on an empty shape
 (ADR-0021), and making a shape is DDL. So only an approved plan asks, in a
 transaction of its own that is rolled back before any pour. `explain`, and
-`plan --db` where it runs probes (DEC-3442.6), name a check that waits for the
+`plan --db` where it runs probes (DEC-1635.7), name a check that waits for the
 answer beside the other questions left to apply (`Preflight::at_apply`).
 
 The answer may not come: `plan --db` does not ask, and the ask can fail on an
@@ -6937,29 +6938,6 @@ refuse a check the engine takes, and pass one it refuses.
 
 Rows the plan writes are not replayed: a check beside them keeps the answer it
 had before.
-
-<a id="dec-3442-6"></a>
-
-**DEC-3442.6. `plan --db` runs the probes where the dialect says a type rebuild asks something (#3442).**
-It ran apply's probes for a rebuild that removes enum labels or changes a
-domain's base (DEC-1635.7). A domain rebuilt over the same base, for a new
-collation say, also asks its rows about the replacement's check and `NOT
-NULL`, and apply asked them with no word from the plan. The gate is now
-`Preflight::rebuild_asks`: a removed label or a changed base as before, or
-any probe or unchecked question of a rebuild's retype. So what is poured stays
-one rule, in the dialect.
-
-Such a plan now runs all of apply's probes at `plan --db`, so stored data or a
-recorded conversion that apply would refuse before its first statement is
-refused there, with no plan written. A retype that rebuilds nothing, and a
-rebuild that asks nothing, are planned as before.
-
-Pinned by `a_same_base_domain_rebuild_with_a_check_or_not_null_asks_something`,
-`a_rebuild_that_changes_labels_or_the_base_asks_as_before`,
-`what_a_rebuild_asks_does_not_depend_on_what_only_apply_knows` (`pbps-pg`),
-`postgres_probes_only_where_the_dialect_says_a_rebuild_asks` (`pbps-cli`) and
-`plan_against_the_database_counts_the_stored_data_beside_a_same_base_domain_rebuild`
-(`flow_pg`).
 
 <a id="dec-3442-7"></a>
 
@@ -6986,16 +6964,14 @@ plan unrun, as other expressions do.
 the stored table, holds the types and labels as they are before the plan: a
 rebuilt type's replacement is another type than the one `NULL::app.state` names,
 and `enum_first(NULL::app.e)` still gives the old label. So the ask also reads
-what the binding names and runs, from both places, since neither is complete
+what the binding names, from both places, since neither is complete
 (measured on 16 and 18): `pg_depend` has the target of a `reg*` constant, which
 the tree holds only as a value, and the tree has the type of an array
 constructor, which `pg_depend` does not record. The types are followed through
 arrays, domains, ranges and composite fields. A check is unchecked by name where
-it names a type an earlier step rebuilds; where an enum it reaches has a label
-renamed; and, while any enum is rebuilt or has a label renamed, where it runs
-code that is not read: a user routine or operator, a domain coercion, or text
-read into a user type, which checks a domain inside it with no node saying so.
-A generated column is computed in a copy under the same rules.
+it names a type an earlier step rebuilds, or where an enum it reaches has a label
+renamed. What it runs is DEC-3442.10's. A generated column is computed in a copy
+under the same rules.
 
 Left: `pg_typeof(column)::text` compared with a string names no type, so after a
 rebuild the copy answers with the replacement's name; and a copy's enum lacks a
@@ -7019,3 +6995,38 @@ of the first; a longer one makes every pair differ.
 
 Only an expression that is asked is compared. A check no earlier step reaches is
 counted over the stored rows as before.
+
+<a id="dec-3442-10"></a>
+
+**DEC-3442.10. A check is replayed only where the row alone decides its answer (#3442).**
+A count over a copy, or of the stored rows after a step, runs somewhere else than
+the plan's statement: `READ ONLY`, `REPEATABLE READ`, another transaction, the
+labels and types of before. `current_setting('transaction_read_only') = 'off'`
+is true in the statement and false in the count.
+
+So a check is impure where the judge finds a routine that is not built in (a
+function, an operator's, a cast's, or a row comparison's through its operator
+family), one that is not immutable, or a domain coercion, whose checks
+PostgreSQL does not look into. The judge does not see
+type input and output functions, so where it finds nothing the engine is asked:
+the ask adds the expression to the shape as a stored generated column, which
+takes only what is immutable. Any failure means impure. Where an event trigger
+would see that, a `table_rewrite` one included, nothing is asked.
+
+A user routine's `IMMUTABLE` label is never trusted by this rule. PostgreSQL
+folds an immutable call with constant arguments while it plans the generated
+column, in a transaction that can write: a function declared `IMMUTABLE` that
+calls `nextval` kept its number after the rollback (measured). So the engine is
+not asked of a check that calls one, and nothing else certifies it.
+
+An impure check gets the count made before there was a replay: the stored rows,
+unless the plan retypes a column of the table or hands one of its names on, where
+it is unchecked by name. A renamed label or a moving partition tree leaves it
+counted, although DEC-3442.4 waits there for a check it has no read set of. The
+two reasons DEC-3442.4 and DEC-3442.8 give by name still come first. A generated column a copy would compute is unknown where the
+judge finds it impure, a user routine included: the engine holds its expression
+immutable only by that routine's label.
+
+This replaces the guess from what a check runs: a user routine or a domain was
+left only while an enum changed, and nothing else was. An extension's operator,
+such as `citext`'s, is a routine that is not built in.

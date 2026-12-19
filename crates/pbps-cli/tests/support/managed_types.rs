@@ -7425,17 +7425,7 @@ fn a_domains_base_or_collation_change_is_rebuilt_under_its_uid_with_its_columns_
             succeeds(d.run(&["plan"]));
             d.commit();
             let path = d.dir.join("rebuild.plan.json");
-            // `plan --db` says the three columns of the domain are asked at
-            // apply, also where the base stays and only the collation changes.
-            let out = d.run(&["plan", "--db", db, "--out", path.to_str().unwrap()]);
-            assert_eq!(code(&out), 0, "{base}: {}", stderr(&out));
-            let said = format!("{}{}", stdout(&out), stderr(&out));
-            assert!(
-                said.contains("3 question(s) are asked of the engine at apply"),
-                "{base}: {said}"
-            );
-            let plan: pbps_model::SavedPlan =
-                serde_json::from_slice(&std::fs::read(&path).unwrap()).unwrap();
+            let plan = label_plan(&d, db, &path);
             let kinds = changes_of(&plan);
             assert!(
                 kinds.iter().all(|k| k == "EnumRebuild"),
@@ -7487,85 +7477,6 @@ fn a_domains_base_or_collation_change_is_rebuilt_under_its_uid_with_its_columns_
             );
             assert!(label_plan(&d, db, &path).changes.is_empty(), "{base}");
             succeeds(d.run(&["verify", "--db", db]));
-        }
-    }
-}
-
-/// A rebuild that keeps the base asks its rows about the domain's own check, so
-/// planning against the database runs the probes, and with them every other
-/// count of the stored data.
-#[test]
-#[ignore = "needs live PostgreSQL 16 and 18"]
-fn plan_against_the_database_counts_the_stored_data_beside_a_same_base_domain_rebuild() {
-    for server in [
-        server(),
-        std::env::var("PBPS_TEST_PG_OLD_DB").expect("PG 16 fixture"),
-    ] {
-        // With no check and no `NOT NULL` the replacement refuses no value.
-        for checked in [true, false] {
-            let constraint = if checked {
-                " CONSTRAINT c1 CHECK (VALUE <> '')"
-            } else {
-                ""
-            };
-            let (own, d) = adopted(
-                &server,
-                "domain_beside3442",
-                &format!(
-                    "CREATE SCHEMA app;
-                     CREATE DOMAIN app.name AS varchar(20) DEFAULT 'x'{constraint};
-                     CREATE TABLE app.t (id integer PRIMARY KEY, v app.name, code text);
-                     INSERT INTO app.t VALUES (1, 'abc', 'same'), (2, 'xyz', 'same');"
-                ),
-            );
-            let db = own.connection();
-            let mut domain = name_domain("varchar(20)", Some("pg_catalog.\"C\""));
-            if !checked {
-                domain.truncate(domain.find("checks:").expect("the check's key"));
-            }
-            std::fs::write(d.dir.join("schema/app.name.type.yml"), domain).unwrap();
-            let table = d.dir.join("schema/app.t.yml");
-            let declared = std::fs::read_to_string(&table).unwrap();
-            std::fs::write(
-                &table,
-                format!("{declared}unique:\n  uq_code: {{columns: [code]}}\n"),
-            )
-            .unwrap();
-            succeeds(d.run(&["plan"]));
-            d.commit();
-            let path = d.dir.join("beside.plan.json");
-            let plan = || d.run(&["plan", "--db", db, "--out", path.to_str().unwrap()]);
-            let duplicates = "rows that would collide under the new unique constraint uq_code";
-            let out = plan();
-            if !checked {
-                assert_eq!(code(&out), 0, "{}", stderr(&out));
-                let refused = apply_allowing(&d, db, &path, &["type-rebuild", "constraint"]);
-                assert_ne!(code(&refused), 0);
-                assert!(
-                    stderr(&refused).contains(duplicates),
-                    "{}",
-                    stderr(&refused)
-                );
-                continue;
-            }
-            assert_ne!(code(&out), 0, "{}", stdout(&out));
-            assert!(stderr(&out).contains(duplicates), "{}", stderr(&out));
-            assert!(!path.exists(), "a refused plan is not written");
-
-            on_server(db, "UPDATE app.t SET code = id::text");
-            let out = plan();
-            assert_eq!(code(&out), 0, "{}", stderr(&out));
-            let said = format!("{}{}", stdout(&out), stderr(&out));
-            assert!(
-                said.contains("1 question(s) are asked of the engine at apply"),
-                "{said}"
-            );
-            succeeds(apply_allowing(
-                &d,
-                db,
-                &path,
-                &["type-rebuild", "constraint"],
-            ));
         }
     }
 }

@@ -185,8 +185,11 @@ of them is unchecked. Today's pre-flight does not answer these either:
   The copy holds a few columns under its own `tableoid`. The engine names both in
   `conkey`: 0 for the whole row, a negative number for a system column.
 - **What an earlier step replaces, reached without a column.** A rebuilt type a
-  check names, a renamed label it reaches through a named type, and code it runs
-  while an enum is rebuilt or has a label renamed (DEC-3442.8).
+  check names and a renamed label it reaches through a named type (DEC-3442.8).
+- **A check whose answer may depend on more than the row,** after a retype: a
+  user routine, what the engine does not hold to be immutable, or a domain's
+  checks. Without a retype or a reused name it is counted over the stored rows
+  (DEC-3442.10).
 - **An expression the count would bind otherwise.** It is bound on the plan's
   write path and again on the empty path the count runs on; where the two trees
   differ, it is unchecked (DEC-3442.9).
@@ -332,9 +335,8 @@ The bound:
 - Row security: the pour would silently copy only the visible rows. Today's rule
   stays: where `row_security_active` says the session is filtered, the question
   is unchecked.
-- **`plan --db` makes no copy.** It stays read-only. It runs apply's data probes
-  only for a type rebuild that asks something of its rows (DEC-3442.6), and what
-  needs a copy is named there as left to apply.
+- **`plan --db` makes no copy.** It stays read-only. Its one data probe, labels a
+  removed enum value would strand, stays a count.
 - **Staged plans and `CONCURRENTLY`:** the copy runs once, before the first
   stage, and answers for every stage. A row written between two stages is the
   engine's to refuse, as today.

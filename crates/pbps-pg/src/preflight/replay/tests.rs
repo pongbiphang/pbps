@@ -1125,10 +1125,6 @@ fn what_a_check_reaches_without_a_column_is_left_where_a_copy_holds_the_old_one(
         enums: [("app".to_owned(), name.to_owned())].into(),
         ..naming(name)
     };
-    let running = || ReadSet {
-        runs_code: true,
-        ..reading(&["qty"])
-    };
     let after = |earlier: Vec<Change>, reads: ReadSet| {
         asked(
             earlier.into_iter().chain([check("qty > 0")]).collect(),
@@ -1136,7 +1132,6 @@ fn what_a_check_reaches_without_a_column_is_left_where_a_copy_holds_the_old_one(
         )
     };
     let rebuild = || vec![replaced(&["b", "a"]), onto_replacement("state", false)];
-    let converted = || vec![retype("price", "numeric(10,2)", "numeric(10,0)", None)];
 
     assert_eq!(
         left(&after(rebuild(), naming("state"))),
@@ -1149,37 +1144,80 @@ fn what_a_check_reaches_without_a_column_is_left_where_a_copy_holds_the_old_one(
         "an earlier step renames labels of an enum it reads"
     );
     stored(&after(vec![relabelled()], enumerating("other")));
+}
 
-    assert_eq!(
-        left(&after(vec![relabelled()], running())),
-        "a routine it calls may read labels an earlier step renames"
-    );
-    assert_eq!(
-        left(&after(rebuild(), running())),
-        "a routine it calls may read a type an earlier step rebuilds"
-    );
-    stored(&after(converted(), running()));
+#[test]
+fn an_impure_check_is_answered_as_without_a_replay() {
+    let impure = |columns: &[&str]| ReadSet {
+        impure: true,
+        ..reading(columns)
+    };
+    let after = |earlier: Vec<Change>, reads: ReadSet| {
+        asked(
+            earlier.into_iter().chain([check("qty > 0")]).collect(),
+            reads,
+        )
+    };
+    let note = || add("note", Column::new(ty("text")));
+    let converted = || retype("qty", "integer", "bigint", None);
+
+    // Nothing retypes the table or reuses a name: the stored rows, as written,
+    // whatever a replay would have read.
+    for (earlier, column) in [
+        (vec![note()], "qty"),
+        (vec![note()], "note"),
+        (vec![relabelled()], "qty"),
+        (vec![rename("cost", "price")], "price"),
+    ] {
+        stored(&after(earlier, impure(&[column])));
+    }
+    let renamed = after(vec![rename("cost", "price")], reading(&["price"]));
+    assert!(checked(&renamed).sql.contains("\"cost\" AS \"price\""));
+
+    // Past either, only a replay could answer, and it is not asked.
+    let swap = || swapped().to_vec();
+    let elsewhere = || vec![retype("price", "numeric(10,2)", "numeric(10,0)", None)];
+    for (earlier, column) in [
+        (vec![converted()], "qty"),
+        (elsewhere(), "qty"),
+        (swap(), "a"),
+    ] {
+        let out = after(earlier.clone(), impure(&[column]));
+        assert_eq!(left(&out), super::IMPURE, "{earlier:?}");
+        assert!(out.at_apply.is_empty(), "{out:#?}");
+        checked(&after(earlier, reading(&[column])));
+    }
+
+    // A more particular reason is kept.
+    let whole = ReadSet {
+        beyond: true,
+        ..impure(&["qty"])
+    };
+    assert!(left(&after(vec![converted()], whole)).contains("the whole row"));
 
     // A generated column the pour would compute is held to the same.
-    let generated = add(
-        "twice",
-        valued(
-            "integer",
-            ValueSource::Generated(Generated {
-                expression: "app.twice(qty)".into(),
-                stored: true,
-            }),
-        ),
-    );
-    let out = report_holding(
-        &["qty"],
-        vec![relabelled(), generated, check("twice > 0")],
-        &answers(vec![(1, running()), (2, reading(&["twice"]))]),
-    );
-    assert!(
-        left(&out).ends_with("a routine it calls may read labels an earlier step renames"),
-        "{out:#?}"
-    );
+    let generated = || {
+        add(
+            "twice",
+            valued(
+                "integer",
+                ValueSource::Generated(Generated {
+                    expression: "app.twice(qty)".into(),
+                    stored: true,
+                }),
+            ),
+        )
+    };
+    let computed = |inputs: ReadSet| {
+        report_holding(
+            &["qty"],
+            vec![generated(), check("twice > 0")],
+            &answers(vec![(0, inputs), (1, reading(&["twice"]))]),
+        )
+    };
+    let out = computed(impure(&["qty"]));
+    assert!(left(&out).ends_with(super::IMPURE), "{out:#?}");
+    assert!(checked(&computed(reading(&["qty"]))).pour.is_some());
 }
 
 #[test]

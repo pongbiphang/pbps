@@ -2263,16 +2263,6 @@ struct Deferred {
     read: Option<Vec<TableName>>,
 }
 
-/// Whether a rebuild's retype changes what its column may hold: a label it
-/// removes, or a base it changes. Planning against the database has always
-/// counted those (DEC-1635.7).
-fn changes_values(change: &pbps_model::ValueChange) -> bool {
-    match change {
-        pbps_model::ValueChange::Cast { from, to, .. } => from != to,
-        pbps_model::ValueChange::Relabel { removed } => !removed.is_empty(),
-    }
-}
-
 /// The probes one change implies, using facts before that statement.
 fn build<'v, 'p: 'v>(
     change: &Change,
@@ -2630,7 +2620,6 @@ pub(crate) fn probes(
     let mut out = Vec::new();
     let mut unchecked = Vec::new();
     let mut at_apply = Vec::new();
-    let mut rebuild_asks = false;
     // DEFAULT partitions a create earlier in the plan moves rows out of, in
     // the plan's names (#1547).
     let mut moved_out: Vec<&TableName> = Vec::new();
@@ -2665,7 +2654,6 @@ pub(crate) fn probes(
             .and_then(|result| result.as_ref().ok())
             .map(Vec::as_slice);
         let mut deferred = Deferred::default();
-        let asked_before = (out.len(), unchecked.len());
         let built = match sources.as_ref() {
             // A check added `NOT VALID` under `revalidate: skip` reads no
             // stored row, so its rows are not counted either (#3383 review):
@@ -2747,13 +2735,6 @@ pub(crate) fn probes(
                 }
             }
             Err(error) => unchecked.push(Unchecked::for_change(&p.change, error.to_string())),
-        }
-        if let Change::TypeValue(TypeValueChange::EnumRebuild {
-            step: pbps_model::EnumRebuildStep::Retype { values, .. },
-            ..
-        }) = &p.change
-        {
-            rebuild_asks |= changes_values(values) || (out.len(), unchecked.len()) != asked_before;
         }
         if let Change::Table(TableChange::CreateTable {
             beside_default: Some(default),
@@ -2893,7 +2874,6 @@ pub(crate) fn probes(
         probes: out,
         unchecked,
         at_apply,
-        rebuild_asks,
     }
 }
 
@@ -4986,120 +4966,6 @@ mod tests {
     /// base cannot hold are counted by the built-in expression alone, and a
     /// domain that only widens, or whose column is an array, counts none
     /// (DEC-1635.9).
-    /// The create and retype of one rebuild of the domain of `app.t.v`, its
-    /// base going `from` one type `to` another.
-    fn domain_rebuild(from: &str, to: &str, not_null: bool, check: Option<&str>) -> Vec<Change> {
-        let ty = |text: &str| crate::types::normalize(&text.parse().unwrap()).unwrap();
-        let step = |step| {
-            Change::TypeValue(TypeValueChange::EnumRebuild {
-                uid: "y_000001".parse().unwrap(),
-                name: "app.name".parse().unwrap(),
-                tmp: "app.tmp".parse().unwrap(),
-                step,
-            })
-        };
-        vec![
-            step(pbps_model::EnumRebuildStep::Create {
-                definition: Box::new(pbps_model::ManagedType::Domain {
-                    base: ty(to),
-                    collation: None,
-                    default: None,
-                    not_null,
-                    checks: check
-                        .into_iter()
-                        .map(|expression| ("positive".into(), expression.to_owned()))
-                        .collect(),
-                }),
-                removed: Vec::new(),
-                ordinal: 0,
-                over: None,
-                why: None,
-            }),
-            step(pbps_model::EnumRebuildStep::Retype {
-                column_uid: "c_aaaaaa".parse().unwrap(),
-                column: "app.t.v".parse().unwrap(),
-                to: pbps_model::ColumnType::reference("app.name".parse().unwrap()),
-                array: false,
-                values: Box::new(pbps_model::ValueChange::Cast {
-                    from: ty(from),
-                    to: ty(to),
-                    arrays: 0,
-                    using: None,
-                }),
-            }),
-        ]
-    }
-
-    /// The retype of `app.t.v` onto a replacement enum without `removed`.
-    fn enum_retype(removed: &[&str]) -> Change {
-        Change::TypeValue(TypeValueChange::EnumRebuild {
-            uid: "y_000001".parse().unwrap(),
-            name: "app.mood".parse().unwrap(),
-            tmp: "app.tmp".parse().unwrap(),
-            step: pbps_model::EnumRebuildStep::Retype {
-                column_uid: "c_aaaaaa".parse().unwrap(),
-                column: "app.t.v".parse().unwrap(),
-                to: pbps_model::ColumnType::reference("app.mood".parse().unwrap()),
-                array: false,
-                values: Box::new(pbps_model::ValueChange::Relabel {
-                    removed: removed.iter().map(|l| (*l).to_owned()).collect(),
-                }),
-            },
-        })
-    }
-
-    #[test]
-    fn a_same_base_domain_rebuild_with_a_check_or_not_null_asks_something() {
-        let asks = |not_null, check| {
-            preflight(&set(domain_rebuild("text", "text", not_null, check))).rebuild_asks
-        };
-        assert!(asks(true, None));
-        assert!(asks(false, Some("VALUE <> ''")));
-        // Nothing of the replacement can refuse a stored value.
-        assert!(!asks(false, None));
-    }
-
-    #[test]
-    fn a_rebuild_that_changes_labels_or_the_base_asks_as_before() {
-        let asks = |changes| preflight(&set(changes)).rebuild_asks;
-        assert!(asks(domain_rebuild(
-            "varchar(9)",
-            "varchar(5)",
-            false,
-            None
-        )));
-        // A widening has no probe and counted as a changed base before.
-        let widening = preflight(&set(domain_rebuild("varchar(5)", "text", false, None)));
-        assert!(
-            widening.rebuild_asks && widening.probes.is_empty(),
-            "{widening:#?}"
-        );
-        assert!(asks(vec![enum_retype(&["meh"])]));
-        // A reorder removes nothing, and a plan that retypes no column has
-        // no rows to ask about.
-        assert!(!asks(vec![enum_retype(&[])]));
-        let mut created = domain_rebuild("varchar(9)", "varchar(5)", true, None);
-        created.truncate(1);
-        assert!(!asks(created));
-    }
-
-    #[test]
-    fn what_a_rebuild_asks_does_not_depend_on_what_only_apply_knows() {
-        let certified = [("app.t.v".parse().unwrap())].into();
-        for changes in [
-            domain_rebuild("text", "text", true, None),
-            domain_rebuild("text", "text", false, None),
-            vec![enum_retype(&[])],
-        ] {
-            let changes = set(changes);
-            assert_eq!(
-                preflight(&changes).rebuild_asks,
-                preflight_with_immutable(&changes, &certified).rebuild_asks,
-                "{changes:?}"
-            );
-        }
-    }
-
     #[test]
     fn a_domains_narrowing_rebuild_counts_the_rows_that_do_not_fit() {
         let table: TableName = "app.t".parse().unwrap();
