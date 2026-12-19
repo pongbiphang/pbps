@@ -38,6 +38,7 @@ pub(crate) trait Feature<E: crate::emission::Engine + PlanningDialect> {
     async fn reads(
         dialect: &E,
         conn: &mut Conn,
+        admission: &RoutineAdmission,
         names: &PlanNames<'_>,
         partitions: &Partitions,
         before: Option<Snapshot<'_>>,
@@ -66,11 +67,12 @@ pub(crate) async fn vet<E: Features>(
 pub(crate) async fn reads<E: Features>(
     dialect: &E,
     conn: &mut Conn,
+    admission: &RoutineAdmission,
     names: &PlanNames<'_>,
     partitions: &Partitions,
     before: Option<Snapshot<'_>>,
 ) -> anyhow::Result<BTreeMap<usize, Result<ReadSet, String>>> {
-    E::Conversions::reads(dialect, conn, names, partitions, before).await
+    E::Conversions::reads(dialect, conn, admission, names, partitions, before).await
 }
 
 /// Dispatches [`Feature::review_plan_sites`] from a concrete `dialect` value.
@@ -101,6 +103,7 @@ impl<E: crate::emission::Engine + PlanningDialect> Feature<E> for Absent {
     async fn reads(
         _dialect: &E,
         _conn: &mut Conn,
+        _admission: &RoutineAdmission,
         _names: &PlanNames<'_>,
         _partitions: &Partitions,
         _before: Option<Snapshot<'_>>,
@@ -168,11 +171,12 @@ impl Feature<pbps_pg::Postgres> for Postgres {
     async fn reads(
         _dialect: &pbps_pg::Postgres,
         conn: &mut Conn,
+        admission: &RoutineAdmission,
         names: &PlanNames<'_>,
         partitions: &Partitions,
         before: Option<Snapshot<'_>>,
     ) -> anyhow::Result<BTreeMap<usize, Result<ReadSet, String>>> {
-        pbps_pg::ask_reads(conn, names, partitions, before)
+        pbps_pg::ask_reads(conn, admission, names, partitions, before)
             .await
             .context("could not open or close the transaction a read set is asked in")
     }
@@ -220,6 +224,7 @@ impl Feature<pbps_sqlite::dialect::Sqlite> for Sqlite {
     async fn reads(
         _dialect: &pbps_sqlite::dialect::Sqlite,
         _conn: &mut Conn,
+        _admission: &RoutineAdmission,
         _names: &PlanNames<'_>,
         _partitions: &Partitions,
         _before: Option<Snapshot<'_>>,

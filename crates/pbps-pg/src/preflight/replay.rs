@@ -14,6 +14,8 @@
 //! the answer it had, and nothing here is asked for it.
 
 use super::*;
+use crate::admission::Admission;
+use crate::input_path::{Part, Use, judge_trees};
 use pbps_db::{Conn, DbError, Param};
 use pbps_dialect::{ApplyFacts, ReadSet};
 use pbps_model::plan_names::At;
@@ -855,6 +857,12 @@ impl Relation {
 /// The constraint put on a shape to ask what an expression reads.
 const READS: &str = "pbps_reads";
 
+/// Why a question is unchecked whose expression, bound over the shape, is not
+/// admitted or cannot be judged. Nothing evaluates it then, over a copy or
+/// over the stored rows.
+pub(super) const NOT_ADMITTED: &str =
+    "its binding over what the earlier steps leave is not admitted";
+
 /// Asks the engine what each expression a later question replays reads: every
 /// check the pre-flight counts after an earlier step reaches its table, and
 /// every generated column such a question may read. Each is bound `NOT VALID`
@@ -865,6 +873,7 @@ const READS: &str = "pbps_reads";
 /// judged (DEC-2563.2). `Err` is a transaction that would not open or close.
 pub async fn ask_reads(
     conn: &mut Conn,
+    admission: &Admission,
     plan: &PlanNames<'_>,
     partitions: &pbps_model::Partitions,
     before: Option<pbps_model::operation::Snapshot<'_>>,
@@ -879,7 +888,7 @@ pub async fn ask_reads(
         let answer = match ask {
             Ok(ask) => {
                 conn.begin(&framing).await?;
-                let answer = ask_one(conn, &ask).await;
+                let answer = ask_one(conn, admission, &ask).await;
                 conn.rollback(&framing).await?;
                 answer
             }
@@ -1031,7 +1040,7 @@ impl Replay<'_, '_> {
     }
 }
 
-async fn ask_one(conn: &mut Conn, ask: &Ask) -> Result<ReadSet, String> {
+async fn ask_one(conn: &mut Conn, admission: &Admission, ask: &Ask) -> Result<ReadSet, String> {
     // The server's text may quote a value (DECISIONS 455).
     let failed = |e: DbError| match e.server_error_code() {
         Some(code) => format!("its read set could not be asked: SQLSTATE {code}"),
@@ -1053,6 +1062,9 @@ async fn ask_one(conn: &mut Conn, ask: &Ask) -> Result<ReadSet, String> {
     for statement in &ask.statements {
         conn.execute(statement).await.map_err(failed)?;
     }
+    judge(conn, admission, &ask.shape)
+        .await
+        .ok_or(NOT_ADMITTED)?;
     // Each column of `conkey`, followed through arrays and domains to the
     // enum it may hold.
     let rows = conn
@@ -1099,6 +1111,39 @@ async fn ask_one(conn: &mut Conn, ask: &Ask) -> Result<ReadSet, String> {
         }
     }
     Ok(reads)
+}
+
+/// Judges the routines the expression bound on `shape` calls, as apply's vet
+/// judges a table expression (DEC-2563.2). Apply's vet binds it over the
+/// stored types; a type an earlier step changes can give it another routine,
+/// and this binding is the one a copy evaluates.
+async fn judge(conn: &mut Conn, admission: &Admission, shape: &str) -> Option<()> {
+    let rows = conn
+        .query_with(
+            &format!(
+                "SELECT c.conbin::pg_catalog.text AS tree FROM pg_catalog.pg_constraint AS c\n\
+                 \x20WHERE c.conrelid = $1::pg_catalog.text::pg_catalog.regclass\n\
+                 \x20  AND c.conname = '{READS}';"
+            ),
+            &[Param::Str(shape)],
+        )
+        .await
+        .ok()?;
+    let tree: &str = rows.first()?.try_get("tree").ok().flatten()?;
+    let used = Use {
+        ty: shape.to_owned(),
+        part: Part::TableExpression,
+    };
+    judge_trees(
+        conn,
+        admission,
+        vec![(used, tree.to_owned())],
+        false,
+        &str::to_owned,
+    )
+    .await
+    .ok()
+    .map(drop)
 }
 
 #[cfg(test)]

@@ -1093,6 +1093,25 @@ fn without_a_read_set_only_a_count_the_plan_cannot_change_is_kept() {
 }
 
 #[test]
+fn a_check_whose_binding_is_not_admitted_is_counted_nowhere() {
+    // With and without a step the stored count could not stand beside.
+    for earlier in [
+        retype("qty", "bigint", "integer", None),
+        add("note", Column::new(ty("text"))),
+    ] {
+        let out = report_with(
+            vec![earlier, check("qty > 0")],
+            &ApplyFacts {
+                reads: [(1, Err(super::NOT_ADMITTED.to_owned()))].into(),
+                ..Default::default()
+            },
+        );
+        assert_eq!(left(&out), super::NOT_ADMITTED);
+        assert!(out.at_apply.is_empty(), "{out:#?}");
+    }
+}
+
+#[test]
 fn a_check_after_written_rows_keeps_the_answer_it_had() {
     let out = asked(vec![delete(), check("qty > 0")], reading(&["qty"]));
     let probe = checked(&out);

@@ -313,7 +313,9 @@ The bound:
 - Casts, domain checks and input functions run as the deployer, on the same
   values the plan's statement will give them. The copy runs after the same
   admission as today's probes (`conversions::vet`, `table_sites`) and is skipped
-  exactly where those skip them.
+  exactly where those skip them. A check's binding over the types earlier steps
+  leave can differ from the one `table_sites` judged, so it is judged again
+  where its read set is asked (DEC-3442.7).
 - `CREATE TEMP TABLE` and the other DDL on a shape fire the database's event
   triggers, in the `READ WRITE` part. One that calls `nextval` keeps its number
   after the rollback. The plan's own DDL fires the same triggers; a refused apply now fires

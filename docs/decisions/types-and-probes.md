@@ -6960,3 +6960,21 @@ Pinned by `a_same_base_domain_rebuild_with_a_check_or_not_null_asks_something`,
 `postgres_probes_only_where_the_dialect_says_a_rebuild_asks` (`pbps-cli`) and
 `plan_against_the_database_counts_the_stored_data_beside_a_same_base_domain_rebuild`
 (`flow_pg`).
+
+<a id="dec-3442-7"></a>
+
+**DEC-3442.7. The binding a copy evaluates is judged where it is read (#3442).**
+Apply's vet binds a new check over the stored table (DEC-2563.4). A copy binds
+it over the types the earlier steps leave, and there the same text can call
+another routine: after `integer` to `bigint`, `app.valid(v)` is the `bigint`
+overload (measured on 16 and 18). So the read-set ask also judges the routines
+of the binding it makes, with apply's admission and in the same transaction.
+One that is not admitted, or cannot be judged, leaves the check unchecked by
+name. Nothing evaluates it, neither over a copy nor over the stored rows, and it
+is not a refusal: the statement's own vet still decides that. A generated column
+is computed in a copy only where the same ask of it passed.
+
+A rebuilt domain's checks need no second judgement, since the replacement binds
+them as apply's vet of the domain does. That vet's result now holds: a domain a
+retype rebuilds that is refused or cannot be bound leaves every probe of the
+plan unrun, as other expressions do.

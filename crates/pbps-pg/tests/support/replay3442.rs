@@ -708,9 +708,11 @@ async fn a_replay_reads_beside_writers_locks_moves_no_sequence_and_leaves_no_cop
         let mut conn = on(&server).await;
         let s = "replay3442_quiet";
         fresh(&mut conn, s).await;
+        // With its path fixed it is admitted, so a copy does call it.
         conn.execute(&format!(
             "CREATE SEQUENCE {s}.seen;
              CREATE FUNCTION {s}.counting(integer) RETURNS bigint LANGUAGE sql IMMUTABLE
+               SET search_path = ''
                AS $$ SELECT pg_catalog.nextval('{s}.seen') $$;
              CREATE TABLE {s}.items (qty integer);
              INSERT INTO {s}.items VALUES (1), (2);"
@@ -796,7 +798,7 @@ async fn asking(conn: &mut Conn, changes: &ChangeSet, columns: &[ColumnRef]) -> 
     }
     let names = PlanNames::of(&changes.changes, &ids).unwrap();
     let facts = pbps_dialect::ApplyFacts {
-        reads: pbps_pg::ask_reads(conn, &names, &Default::default(), None)
+        reads: pbps_pg::ask_reads(conn, &Default::default(), &names, &Default::default(), None)
             .await
             .expect("the shape's transaction opens and closes"),
         ..Default::default()
@@ -1201,9 +1203,15 @@ async fn a_check_after_a_detach_does_not_count_the_detached_rows() {
                 ids: &ids,
             };
             let facts = pbps_dialect::ApplyFacts {
-                reads: pbps_pg::ask_reads(&mut conn, &names, &partitions, Some(before))
-                    .await
-                    .unwrap(),
+                reads: pbps_pg::ask_reads(
+                    &mut conn,
+                    &Default::default(),
+                    &names,
+                    &partitions,
+                    Some(before),
+                )
+                .await
+                .unwrap(),
                 ..Default::default()
             };
             let report =
@@ -1354,4 +1362,61 @@ async fn an_event_trigger_keeps_the_shape_unmade() {
         "false"
     );
     db.drop().await;
+}
+
+/// A retype can give a check's call another overload than the one apply's vet
+/// judged over the stored table. A copy evaluates only an admitted binding.
+#[tokio::test]
+#[ignore = "needs live PostgreSQL 16 and 18; run scripts/live-tests-pg.sh"]
+async fn a_retype_onto_an_unadmitted_overload_leaves_the_check_unevaluated() {
+    for server in servers() {
+        let mut conn = on(&server).await;
+        let s = "replay3442_check_overload";
+        let owner = "replay3442_overload_owner";
+        fresh(&mut conn, s).await;
+        conn.execute(&format!(
+            "DROP ROLE IF EXISTS {owner}; CREATE ROLE {owner} NOLOGIN;
+             CREATE TABLE {s}.items (id integer, v integer);
+             INSERT INTO {s}.items VALUES (1, 1), (2, -1);
+             CREATE FUNCTION {s}.valid(integer) RETURNS boolean LANGUAGE sql IMMUTABLE
+               RETURN $1 > 0;
+             CREATE FUNCTION {s}.valid(bigint) RETURNS boolean LANGUAGE plpgsql
+               SET search_path = ''
+               AS $$ BEGIN RAISE EXCEPTION USING ERRCODE = '22023'; END $$;
+             ALTER FUNCTION {s}.valid(bigint) OWNER TO {owner};"
+        ))
+        .await
+        .unwrap();
+        let t = TableName::new(s, "items");
+        let changes = set(vec![
+            retype(&t, "v", "integer", "bigint", None),
+            check(&t, "ck_valid", &format!("{s}.valid(v)")),
+        ]);
+        let report = asking(&mut conn, &changes, &[t.column("id")]).await;
+        // The overload raises, so a count that called it is one nothing reads.
+        for pour in report.probes.iter().filter_map(|p| p.pour.as_ref()) {
+            let answer = format!("{:?}", conn.pour(pour).await.unwrap());
+            assert!(!answer.contains("no readable count"), "called: {answer}");
+        }
+        left(
+            &report,
+            "ck_valid",
+            "its binding over what the earlier steps leave is not admitted",
+        );
+
+        // One overload, which both bindings reach: counted on the copy.
+        conn.execute(&format!(
+            "DROP FUNCTION {s}.valid(bigint);
+             DROP FUNCTION {s}.valid(integer);
+             CREATE FUNCTION {s}.valid(numeric) RETURNS boolean LANGUAGE sql IMMUTABLE
+               RETURN $1 > 0;"
+        ))
+        .await
+        .unwrap();
+        let report = asking(&mut conn, &changes, &[t.column("id")]).await;
+        assert!(of_check(&report, "ck_valid").pour.is_some(), "{report:#?}");
+        assert_eq!(broken(&mut conn, &report, "ck_valid").await, 1);
+        drop_schema(&mut conn, s).await;
+        conn.execute(&format!("DROP ROLE {owner}")).await.unwrap();
+    }
 }

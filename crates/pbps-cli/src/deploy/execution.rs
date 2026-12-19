@@ -134,7 +134,7 @@ pub(crate) async fn run_probes_observed(
     };
     if let Some(approved) = approved {
         facts.reads = pbps_cli::with_plan_dialect!(&selected, |session| {
-            conversions::reads(session, conn, names, partitions, sources).await?
+            conversions::reads(session, conn, admission, names, partitions, sources).await?
         });
         approved
             .check(conn, crate::pins::Check::BeforeProbes)
