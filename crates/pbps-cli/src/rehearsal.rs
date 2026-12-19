@@ -792,7 +792,7 @@ mod table_rebuild_tests {
                 key_changes: false,
                 sequence: None,
                 new_key: None,
-                nulled: Vec::new(),
+                written_for_default: Vec::new(),
             });
             let statements = [statement];
             let failed =

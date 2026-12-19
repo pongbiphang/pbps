@@ -581,16 +581,22 @@ pub(crate) fn emit(changes: &[PlannedChange], head: usize) -> Sql {
     let order = layout::arranged(stored, before, &written);
     let mut create = table::body(&between, &written, &order)?;
     create.creates.push(Created::Table(between.clone()));
-    // A nullable column the rebuild writes with a default the engine cannot add
-    // keeps NULL in the rows that exist: the copy names it and gives NULL, where
-    // a column left out takes its default in each row (DEC-3544.6). A `NOT NULL`
-    // one is left out and takes it. Chosen by the text of the default, which
-    // only approximates the engine's own test, so the precheck asks the engine
-    // for each of these before any row is written (DEC-3544.7).
-    let nulled_defaults: Vec<(ColumnName, String)> = written
+    // A column the rebuild writes for its default, which the engine cannot add:
+    // a nullable one keeps NULL in the rows that exist (the copy names it and
+    // gives NULL), a `NOT NULL` one is left out and its default fills each row
+    // (DEC-3544.6). Chosen by the text of the default, which only approximates
+    // the engine's own test and its reading of the value, so the precheck asks
+    // the engine for each of them, of either kind, before any row is written
+    // (DEC-3544.7).
+    let for_default: Vec<(ColumnName, String)> = written
         .columns
         .iter()
-        .filter(|(column, _)| written_as.get(column) == Some(&AddedByRebuild::Null))
+        .filter(|(column, _)| {
+            matches!(
+                written_as.get(column),
+                Some(AddedByRebuild::Null | AddedByRebuild::Default)
+            )
+        })
         .filter_map(|(column, def)| {
             let ValueSource::Default(text) = &def.value_source else {
                 return None;
@@ -598,13 +604,15 @@ pub(crate) fn emit(changes: &[PlannedChange], head: usize) -> Sql {
             Some((column.clone(), super::closed(text)))
         })
         .collect();
-    let nulled: Vec<String> = nulled_defaults
-        .iter()
-        .map(|(column, _)| local(column.raw()))
+    let nulled: Vec<String> = written
+        .columns
+        .keys()
+        .filter(|column| written_as.get(column) == Some(&AddedByRebuild::Null))
+        .map(|column| local(column.raw()))
         .collect::<Result<_, _>>()?;
     let check = RebuildCheck {
         table: name.clone(),
-        nulled: nulled_defaults,
+        written_for_default: for_default,
         columns: before.columns.keys().cloned().collect(),
         layout: (**stored).clone(),
         statistics: *statistics,

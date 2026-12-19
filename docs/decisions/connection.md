@@ -4293,14 +4293,13 @@ nothing, and then the trait drops the defaults.
   closes.
 - **The plan still chooses the route by the text** (an offline plan has no
   engine to ask), and **a fact from the engine judges before data is written.**
-  The rebuild's mark carries each column the copy gives NULL for its default,
-  with the default's text (`RebuildCheck::nulled`). The precheck, which runs in
+  The rebuild's mark carries each column it writes for its default, with the
+  default's text (`RebuildCheck::written_for_default`). The precheck, which runs in
   the apply transaction before the first statement and in the rehearsal as well,
   asks the engine for each: in a savepoint, a temporary table with one row takes
   `ALTER TABLE .. ADD COLUMN c DEFAULT <text>`, and the savepoint is rolled
-  back. If the engine takes it, the rebuild is refused: "the engine adds
-  `main.t`.`c` in place with the default `..` and fills the rows that exist with
-  it, and the plan would leave them NULL; nothing was changed". The probe leaves
+  back. If the engine takes it, the rebuild is refused (the wording is in the
+  rule below; nothing was changed). The probe leaves
   nothing (measured: no schema version moved, no temporary object, no row). The
   `ALTER` is one prepared statement, which the driver refuses with more text
   behind it, and that refusal is an error and not an answer: the default comes
@@ -4329,11 +4328,30 @@ nothing, and then the trait drops the defaults.
   `1_e3` are not, to the engine too), so those go in place. Nothing else is
   taught: the rest of the table stays a gap the precheck covers, and a test names
   the gaps, so that an engine that changes shows.
-- **A `NOT NULL` column does not depend on the text.** The rebuild leaves it
-  to its default; measured on seven of the spellings above (`(CAST(1 AS text))`,
-  `(- -1)`, `"a"`, `(1 IS NULL)`, `_1`, `(-(1))`, `(CAST('1' AS integer))`), the
-  rows hold the same value as the engine's in-place add, and a later insert takes
-  it too.
+- **The rule is one, for a column of either nullability: the rebuild writes a
+  column for its default only when the engine itself refuses to add that column
+  in place.** A `NOT NULL` column left to its default does depend on the text:
+  an earlier version of this entry said it did not, on seven spellings that
+  happen to agree, and that was wrong. The engine's in-place add stores a text
+  column's default as written, and the copy stores the value as the engine
+  evaluates it: `text NOT NULL DEFAULT (+ +1.00)` and `(CAST(1.00 AS TEXT))` give
+  `'1.00'` in place and `'1.0'` through the copy, `(+ +1.50)` `'1.50'` against
+  `'1.5'`, `(- -1.00)` `'1'` against `'1.0'` (measured on 3.53.1 and 3.54.1, 888
+  and 906 in-place cases of every spelling above, each of the affinities `text`,
+  `integer`, `real`, `numeric`, `blob` and none, nullable and `NOT NULL`: 44
+  differences, all a text value; `integer`, `real`, `numeric` and the rest agree
+  in value and in `typeof`). So the mark carries, and the precheck asks the
+  engine for, every column the one answer calls `Null` or `Default`, and an
+  accepted probe refuses the rebuild whatever the nullability: "the engine adds
+  `main.t`.`c` in place with the default `..`, and the rebuild the plan makes
+  instead would not leave the rows that exist what that add does", which is true
+  of both (NULL where the engine fills; a value it evaluates otherwise).
+  `RebuildCheck::written_for_default` is the list. The probe's answer does not
+  change with `NOT NULL` on the column (measured on all 112 spellings, the only
+  one that differs is the default `NULL`, which is `Nothing` and written from no
+  default). Nothing else reaches the rebuild for its default: a spelling the
+  classifier calls constant goes in place (the engine stores it), whatever the
+  affinity, so no difference between the two can arise there.
 - **The copy's width counts the `NULL`s.** The insert list and the select list
   both hold them, and 2,001 expressions are refused (measured, with and without a
   rowid alias: 1,999 columns with no alias and one `NULL` is 2,001). The width

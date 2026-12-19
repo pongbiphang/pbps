@@ -7178,8 +7178,17 @@ fn a_default_the_engine_adds_in_place_is_never_written_as_null_by_the_rebuild() 
     assert!(!said.contains("rebuild"), "{said}");
     applies_and_settles(&p, &plan, "");
     assert_eq!(names(&p.db, "SELECT quote(c) FROM t"), ["'1000'", "'1000'"]);
-    // A gap of the text: refused by name for a nullable column, nothing written.
-    for default in ["(CAST(1 AS text))", "(- -1)", "(1 IS NULL)"] {
+    // A gap of the text: refused by name, nullable or `NOT NULL`, nothing
+    // written. A `NOT NULL` column left to its default is no safer: the engine's
+    // own add stores a text column's default as written (`'1.00'`), the copy as
+    // the engine evaluates it (`'1.0'`), measured (DEC-3544.7).
+    for default in [
+        "(CAST(1 AS text))",
+        "(- -1)",
+        "(1 IS NULL)",
+        "(+ +1.00)",
+        "(CAST(1.00 AS TEXT))",
+    ] {
         let tag = format!(
             "gap-{}",
             default
@@ -7187,29 +7196,30 @@ fn a_default_the_engine_adds_in_place_is_never_written_as_null_by_the_rebuild() 
                 .filter(|c| c.is_ascii_alphanumeric())
                 .collect::<String>()
         );
-        let p = a_and_b(&format!("{tag}-null"), "");
-        exec_sqlite(&p.db, "INSERT INTO t VALUES (2, 3, 'y')");
-        committed(&p);
-        declare(&p, &[("t", &column(default, true), "")], &[]);
-        p.pbps(&["plan"]);
-        refused_against_the_database(&p, "the engine adds `main.t`.`c` in place with the default");
-        assert_eq!(
-            names(&p.db, "SELECT CAST(count(*) AS text) FROM t"),
-            ["2"],
-            "{default}"
-        );
-        // `NOT NULL`: the rebuild leaves the column to its default, which is what
-        // the engine's own add gives each row.
-        let p = a_and_b(&format!("{tag}-nn"), "");
-        exec_sqlite(&p.db, "INSERT INTO t VALUES (2, 3, 'y')");
-        committed(&p);
-        declare(&p, &[("t", &column(default, false), "")], &[]);
-        p.pbps(&["plan"]);
-        let (plan, said) = planned(&p, "nn.plan.json", &[]);
-        assert!(said.contains("rebuild"), "{default}: {said}");
-        applies_and_settles(&p, &plan, RENAME_ALLOW);
-        let rows = names(&p.db, "SELECT quote(c) FROM t");
-        assert!(rows[0] != "NULL", "{default}: {rows:?}");
+        for nullable in [true, false] {
+            let p = a_and_b(&format!("{tag}-{nullable}"), "");
+            exec_sqlite(&p.db, "INSERT INTO t VALUES (2, 3, 'y')");
+            committed(&p);
+            declare(&p, &[("t", &column(default, nullable), "")], &[]);
+            p.pbps(&["plan"]);
+            refused_against_the_database(
+                &p,
+                "the engine adds `main.t`.`c` in place with the default",
+            );
+            assert_eq!(
+                names(&p.db, "SELECT CAST(count(*) AS text) FROM t"),
+                ["2"],
+                "{default}"
+            );
+            assert_eq!(
+                names(
+                    &p.db,
+                    "SELECT CAST(count(*) AS text) FROM pragma_table_info('t')"
+                ),
+                ["3"],
+                "{default}: nothing was written"
+            );
+        }
     }
     // Negative: a default the engine does not add is still the rebuild's, NULL
     // in the rows that exist.
@@ -7224,6 +7234,16 @@ fn a_default_the_engine_adds_in_place_is_never_written_as_null_by_the_rebuild() 
         names(&p.db, "SELECT coalesce(c, 'NULL') FROM t"),
         ["NULL", "NULL"]
     );
+    // And `NOT NULL`: still the rebuild's, each row taking the default.
+    let p = a_and_b("gap-none-nn", "");
+    exec_sqlite(&p.db, "INSERT INTO t VALUES (2, 3, 'y')");
+    committed(&p);
+    declare(&p, &[("t", &column("CURRENT_TIMESTAMP", false), "")], &[]);
+    p.pbps(&["plan"]);
+    let (plan, _) = planned(&p, "nn.plan.json", &[]);
+    applies_and_settles(&p, &plan, RENAME_ALLOW);
+    let rows = names(&p.db, "SELECT c FROM t");
+    assert!(rows.iter().all(|v| v.len() == 19), "{rows:?}");
 }
 
 /// The plan's line for an added column the rebuild writes says what the plan

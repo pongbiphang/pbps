@@ -920,10 +920,11 @@ pub fn precheck(c: &Connection, check: &RebuildCheck) -> Result<(), DbError> {
     if let Some(why) = over_row_cap(c, &check.table, check.max_rows)? {
         return refuse(why);
     }
-    for (column, default) in &check.nulled {
+    for (column, default) in &check.written_for_default {
         if engine_adds_in_place(c, default)? {
             return refuse(format!(
-                "the engine adds `{shown}`.`{}` in place with the default `{}` and fills the rows                  that exist with it, and the plan would leave them NULL",
+                "the engine adds `{shown}`.`{}` in place with the default `{}`, and the rebuild \
+                 the plan makes instead would not leave the rows that exist what that add does",
                 column.shown(),
                 Escaped(default)
             ));

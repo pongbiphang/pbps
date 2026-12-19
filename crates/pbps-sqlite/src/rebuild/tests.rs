@@ -402,7 +402,7 @@ fn mark() -> RebuildCheck {
         key_changes: false,
         sequence: None,
         new_key: None,
-        nulled: Vec::new(),
+        written_for_default: Vec::new(),
     }
 }
 
@@ -445,7 +445,7 @@ const PLAIN: &str = "CREATE TABLE t(a integer, b text)";
 #[test]
 fn a_default_the_engine_adds_in_place_refuses_a_rebuild_that_would_leave_the_rows_null() {
     let nulling = |default: &str| RebuildCheck {
-        nulled: vec![("c".into(), default.to_owned())],
+        written_for_default: vec![("c".into(), default.to_owned())],
         columns: vec!["a".into(), "b".into()],
         ..mark()
     };
@@ -461,7 +461,7 @@ fn a_default_the_engine_adds_in_place_refuses_a_rebuild_that_would_leave_the_row
         let said = checked(table, &nulling(default)).expect_err(default);
         assert!(
             said.contains("the rebuild of `main.t`: the engine adds `main.t`.`c` in place")
-                && said.contains("leave them NULL")
+                && said.contains("would not leave the rows that exist what that add does")
                 && said.ends_with("nothing was changed"),
             "{default}: {said}"
         );
@@ -539,7 +539,7 @@ fn a_default_text_that_holds_more_than_one_statement_runs_nothing_and_is_refused
         let before = version(c);
         let direct = engine_adds_in_place(c, text);
         let check = RebuildCheck {
-            nulled: vec![("c".into(), text.to_owned())],
+            written_for_default: vec![("c".into(), text.to_owned())],
             columns: vec!["a".into(), "b".into()],
             ..mark()
         };

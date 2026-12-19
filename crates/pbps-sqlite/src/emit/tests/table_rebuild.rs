@@ -393,6 +393,36 @@ fn a_default_add_column_refuses_is_null_in_old_rows_when_nullable_and_the_defaul
             "{default}: {left:?}"
         );
     }
+    // The mark asks the engine about every column written for its default,
+    // nullable or not: one list from the one answer (DEC-3544.7). Nothing is
+    // asked of a column nothing fills, nor of one in place.
+    for nullable in [true, false] {
+        let out = made("(1+1)", nullable);
+        let asked = &out[0].rebuild.as_ref().expect("marked").written_for_default;
+        assert_eq!(asked.len(), 1, "{nullable}");
+        assert_eq!(asked[0].0.raw(), "n");
+        assert_eq!(asked[0].1, "(1+1)");
+    }
+    let mut none = col("text");
+    none.nullable = false;
+    let after = table(&[("a", col("integer")), ("n", none.clone())]);
+    let out = emitted(&[rebuild(&before, &after), add_column("n", none)]).expect("emits");
+    assert!(
+        out[0]
+            .rebuild
+            .as_ref()
+            .expect("marked")
+            .written_for_default
+            .is_empty()
+    );
+    assert!(
+        made("'k'", true)[0]
+            .rebuild
+            .as_ref()
+            .expect("marked")
+            .written_for_default
+            .is_empty()
+    );
     // The value is the default itself, row by row.
     let left = held(&made("(1+1)", false), "");
     assert!(left.iter().all(|row| row[1] == "'2'"), "{left:?}");

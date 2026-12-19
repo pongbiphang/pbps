@@ -532,11 +532,13 @@ pub struct RebuildCheck {
     pub sequence: Option<RebuildSequence>,
     /// The column that becomes the table's rowid.
     pub new_key: Option<NewKey>,
-    /// The columns the copy gives NULL in the rows that exist, each with the
-    /// text of the default the plan took for one the engine cannot add: the
-    /// text only approximates the engine's own test, so whoever runs the mark
-    /// asks the engine before a row is written (SQLite, DEC-3544.7).
-    pub nulled: Vec<(pbps_model::ColumnName, String)>,
+    /// The columns the rebuild writes for their default, each with the text of
+    /// the default the plan took for one the engine cannot add: the copy gives
+    /// a nullable one NULL and leaves a `NOT NULL` one to its default. The text
+    /// only approximates the engine's own test and its reading of the value, so
+    /// whoever runs the mark asks the engine, of each, before a row is written
+    /// (SQLite, DEC-3544.7).
+    pub written_for_default: Vec<(pbps_model::ColumnName, String)>,
 }
 
 /// What must hold before one statement of an edit of stored table texts runs
