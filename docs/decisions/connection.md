@@ -4156,11 +4156,16 @@ nothing, and then the trait drops the defaults.
   attached under another schema), and a case where the answer changes without
   the parents shows the comparison can tell. A count test holds that the
   questions a precheck asks the engine are the same on 4 and on 41 tables.
-- **The one difference a scope makes:** an object outside the scope that cannot
-  be read (a view with text that is not UTF-8, a table the reader refuses) no
-  longer stops the precheck of another table. It has no part in what the
-  rebuild of this table would lose; the closing read of the apply reads the
-  whole file and still says it.
+- **What a scope does not read:** a scoped reading does not check the objects
+  outside its scope for missing text, does not check that every table of the
+  schema is listed, and does not take their triggers. It still selects every
+  row of `sqlite_schema`, so an object outside the scope whose text is not
+  valid UTF-8 stops it as it stops the whole reading. No command shows a
+  difference: `plan` and `apply` read the whole catalog before any precheck
+  and stop there, and SQLite refuses a file whose objects have no text when it
+  opens it (measured with both readings, on the function and through the
+  commands). Not measured: a damaged object that appears between an apply's
+  first reading and a precheck.
 - **What stays whole-schema:** `reordered` (the order of children, asked once
   at the last rebuild, DEC-3291.3) and `moves_with_the_key` (a key change asks
   the foreign keys of every table, one question for each; not measured and not
