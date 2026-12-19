@@ -4299,7 +4299,16 @@ nothing, and then the trait drops the defaults.
   back. If the engine takes it, the rebuild is refused: "the engine adds
   `main.t`.`c` in place with the default `..` and fills the rows that exist with
   it, and the plan would leave them NULL; nothing was changed". The probe leaves
-  nothing (measured: no schema version moved, no temporary object, no row). So
+  nothing (measured: no schema version moved, no temporary object, no row). The
+  `ALTER` is one prepared statement, which the driver refuses with more text
+  behind it, and that refusal is an error and not an answer: the default comes
+  from a declaration, where `validate` refuses every text that is not one value,
+  or from a saved plan edited by hand and guarded by its checksum alone, and run
+  as a batch the text `1; COMMIT` ended the apply's transaction and `1; ROLLBACK`
+  rolled it back (measured; `1; DROP TABLE main.t` ran and only the savepoint
+  undid it). The engine's answer does not depend on the type, `COLLATE`, `CHECK`
+  or `REFERENCES` beside the default (measured on eight forms of eight
+  defaults), so the probe gives the column none. So
   `plan --db` refuses before a plan is written; a plan saved with
   `--no-rehearse` is refused at apply, with the table as it was (measured).
 - **The text learns what the fuzz supports.** A digit separator between two

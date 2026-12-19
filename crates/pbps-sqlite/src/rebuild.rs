@@ -657,11 +657,27 @@ fn engine_adds_in_place(c: &Connection, default: &str) -> Result<bool, DbError> 
     c.execute_batch(&format!(
         "SAVEPOINT __pbps_default_probe; CREATE TABLE {PROBE}(x); INSERT INTO {PROBE} VALUES (1)"
     ))?;
-    let added = c.execute_batch(&format!(
-        "ALTER TABLE {PROBE} ADD COLUMN c DEFAULT {default}"
-    ));
+    // One prepared statement, which the driver refuses with more text behind it:
+    // the default comes from a declaration, or from a saved plan edited by hand
+    // and guarded by its checksum alone, and a text that ran a second statement
+    // could end the apply's transaction (`1; COMMIT`). A text of two statements
+    // is an error and not an answer. Any other refusal is the engine's: it does
+    // not add the default in place.
+    let added = c.execute(
+        &format!("ALTER TABLE {PROBE} ADD COLUMN c DEFAULT {default}"),
+        &[],
+    );
     c.execute_batch("ROLLBACK TO __pbps_default_probe; RELEASE __pbps_default_probe")?;
-    Ok(added.is_ok())
+    match added {
+        Ok(_) => Ok(true),
+        Err(DbError::Driver { message, .. }) if message == "Multiple statements provided" => {
+            Err(DbError::Refused(format!(
+                "the default `{}` holds more than one statement",
+                Escaped(default)
+            )))
+        }
+        Err(_) => Ok(false),
+    }
 }
 
 /// Why a rebuild that changes the table's primary key would move a foreign key

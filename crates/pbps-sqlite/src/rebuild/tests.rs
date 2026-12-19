@@ -1,5 +1,6 @@
 //! What a rebuild could not restate, asked of real SQLite databases.
 
+use super::engine_adds_in_place;
 use pbps_db::sqlite::{Connection, OpenMode};
 use pbps_dialect::{NewKey, RebuildCheck, RebuildSequence, WrittenTable};
 use pbps_model::{
@@ -502,6 +503,93 @@ fn a_default_the_engine_adds_in_place_refuses_a_rebuild_that_would_leave_the_row
         ),
         Ok(())
     );
+}
+
+/// The text of a default comes from the declarations, or from a saved plan
+/// that was edited by hand and is guarded only by its checksum. The probe runs
+/// it as one statement, so no text can run a second one: it ends the apply's
+/// transaction, drops a table or leaves the savepoint (DEC-3544.7). Each of
+/// these leaves `main` as it was, the transaction open and the savepoints as
+/// they stood, whether the engine takes it or not; the ones that hold more than
+/// one statement are errors, and so a refusal, not an answer.
+#[test]
+fn a_default_text_that_holds_more_than_one_statement_runs_nothing_and_is_refused() {
+    let table = "CREATE TABLE t(a integer, b text); INSERT INTO t VALUES (1, 'x')";
+    let texts = [
+        "1; CREATE TABLE main.z(a)",
+        "1); DROP TABLE main.t; --",
+        "1 /*",
+        "(1",
+        "1; COMMIT",
+        "1; ROLLBACK TO __pbps_default_probe",
+        "1; RELEASE __pbps_default_probe",
+        "1; ROLLBACK",
+        "1; DROP TABLE main.t",
+        "1; PRAGMA foreign_keys = ON",
+    ];
+    for text in texts {
+        let mut db = database(&["PRAGMA foreign_keys = OFF; ", table].concat());
+        let c = db.connection();
+        c.execute_batch("BEGIN; SAVEPOINT outer_one").unwrap();
+        let version = |c: &pbps_db::sqlite::Connection| {
+            c.query("PRAGMA schema_version", &[]).unwrap()[0]
+                .integer(0)
+                .unwrap()
+        };
+        let before = version(c);
+        let direct = engine_adds_in_place(c, text);
+        let check = RebuildCheck {
+            nulled: vec![("c".into(), text.to_owned())],
+            columns: vec!["a".into(), "b".into()],
+            ..mark()
+        };
+        let checked = precheck(c, &check);
+        // Two statements are an error; text that only ends the expression badly
+        // is the engine's syntax error, which is no in-place add.
+        let two = text.contains(';') && !text.contains("--");
+        assert!(
+            if two {
+                direct.is_err()
+            } else {
+                matches!(direct, Ok(false))
+            },
+            "{text}: {direct:?}"
+        );
+        if two {
+            let said = checked.expect_err(text).to_string();
+            assert!(
+                said.contains("holds more than one statement"),
+                "{text}: {said}"
+            );
+        } else {
+            assert!(checked.is_ok(), "{text}: {checked:?}");
+        }
+        // `main` is as it was: its table, its row, no table of the text's, the
+        // same version, and foreign keys as they were.
+        let names = c
+            .query("SELECT name FROM sqlite_master ORDER BY name", &[])
+            .unwrap();
+        assert_eq!(names.len(), 1, "{text}");
+        assert_eq!(version(c), before, "{text}");
+        let rows = c.query("SELECT count(*) FROM t", &[]).unwrap();
+        assert_eq!(rows[0].integer(0).unwrap(), 1, "{text}");
+        let enforced = c.query("PRAGMA foreign_keys", &[]).unwrap();
+        assert_eq!(enforced[0].integer(0).unwrap(), 0, "{text}");
+        // The transaction is open and the savepoint stack is as before: the
+        // outer savepoint releases, and the transaction commits.
+        c.execute_batch("RELEASE outer_one").expect(text);
+        c.execute_batch("COMMIT").expect(text);
+    }
+    // Negative: a text that is one statement still answers, either way.
+    let mut db = database(&["PRAGMA foreign_keys = OFF; ", table].concat());
+    assert!(matches!(
+        engine_adds_in_place(db.connection(), "1_000"),
+        Ok(true)
+    ));
+    assert!(matches!(
+        engine_adds_in_place(db.connection(), "CURRENT_TIMESTAMP"),
+        Ok(false)
+    ));
 }
 
 #[test]
