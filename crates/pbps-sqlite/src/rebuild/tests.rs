@@ -7,10 +7,12 @@ use pbps_model::{
 };
 
 use super::{
-    Object, Reason, Snapshot, Unrestatable, baseline, baselines, moves_with_the_key, over_row_cap,
-    precheck, unrestatable,
+    Object, Reason, Snapshot, Unrestatable, baseline, baselines, layout_in, moves_with_the_key,
+    over_row_cap, precheck, unrestatable, unrestatable_in,
 };
 use crate::catalog::text::qualifies;
+use crate::catalog::{RawCatalog, assemble_with_left_out, read_raw};
+use crate::ident;
 use crate::tests::{Fresh, refusal};
 
 /// [`Snapshot::refusal_to_plan`] of a catalog read for this one question.
@@ -1934,4 +1936,266 @@ fn a_table_gone_between_its_listing_and_its_reading_is_not_read() {
         .expect("reads")
         .expect("there");
     assert_eq!(facts.columns.len(), 2);
+}
+
+/// What a precheck's reading gives for `table`, as every consumer of it asks:
+/// what the model leaves out of the table, how its text declares its parts, the
+/// table as the model holds it, and the two answers of the precheck.
+fn answered(c: &Connection, raw: &RawCatalog, table: &str) -> String {
+    let assembled = assemble_with_left_out(raw);
+    let stored = raw.tables.iter().find(|t| ident::same(&t.name, table));
+    let left_out: Vec<_> = assembled
+        .left_out
+        .iter()
+        .filter(|(of, _)| ident::same(of, table))
+        .collect();
+    format!(
+        "{left_out:?}\n{:?}\n{:?}\n{:?}\n{:?}",
+        stored.and_then(|t| assembled.declared.get(&t.name)),
+        stored.and_then(|t| assembled
+            .pulled
+            .schema
+            .tables
+            .get(&TableName::new("main", &t.name))),
+        unrestatable_in(c, raw, &assembled, assembled.left_out.iter(), stored, table),
+        layout_in(c, raw, &assembled, stored, table),
+    )
+}
+
+/// Holds the scoped reading to the whole one (#3311, DEC-3311.2): for `only`,
+/// or for every table the whole reading finds and one that is not there, what
+/// the scoped reading of that table and its parents gives is what the whole
+/// reading gives. Returns how many tables it compared. Called by `precheck`
+/// and `introspect` in a test build, so every database the tests of the reader
+/// and of the rebuild build is a case. A database whose whole reading fails
+/// is none: an unreadable object that is no parent of the table is what the
+/// scoped reading no longer reads.
+pub(crate) fn scoped_agrees(c: &Connection, only: Option<&str>) -> usize {
+    use crate::catalog::{CATALOG_READS, read_scoped, scope_of};
+    use crate::pragma::{ABOUT_ASKS, NAMED_TABLE_LISTS, TABLE_LISTS};
+    // What this asks is not what the test that called it counts.
+    let before = (
+        CATALOG_READS.get(),
+        TABLE_LISTS.get(),
+        NAMED_TABLE_LISTS.get(),
+        ABOUT_ASKS.get(),
+    );
+    let compared = (|| {
+        let Ok(whole) = read_raw(c) else { return 0 };
+        let tables: Vec<String> = match only {
+            Some(table) => vec![table.to_owned()],
+            None => whole
+                .tables
+                .iter()
+                .map(|t| t.name.clone())
+                .chain(whole.virtuals.iter().cloned())
+                .chain(whole.intermediates.iter().cloned())
+                .chain(["nowhere".to_owned()])
+                .collect(),
+        };
+        for table in &tables {
+            let scoped = read_scoped(c, Some(&scope_of(c, table).expect("the parents read")))
+                .expect("a scoped reading reads what the whole one reads");
+            assert_eq!(
+                answered(c, &whole, table),
+                answered(c, &scoped, table),
+                "the scoped reading of `{table}` is not the whole one"
+            );
+        }
+        tables.len()
+    })();
+    CATALOG_READS.set(before.0);
+    TABLE_LISTS.set(before.1);
+    NAMED_TABLE_LISTS.set(before.2);
+    ABOUT_ASKS.set(before.3);
+    compared
+}
+
+/// The shapes of parent a table's answer could depend on, each with whether the
+/// answer for the child changes when its parent is left out of the scope (so
+/// that a case is not one that nothing depends on).
+const PARENTS: [(&str, &str, bool); 11] = [
+    (
+        "a parent the model cannot hold",
+        "CREATE TABLE p(a int DEFAULT foo); CREATE TABLE c(a int, CONSTRAINT f FOREIGN KEY (a) REFERENCES p(a))",
+        false,
+    ),
+    (
+        "a parent whose key the model leaves out",
+        "CREATE TABLE p(a int, PRIMARY KEY (a, a)); CREATE TABLE c(x int, CONSTRAINT f FOREIGN KEY (x) REFERENCES p(a))",
+        false,
+    ),
+    (
+        "a parent named in another letter case",
+        "CREATE TABLE \"PaRent\"(id integer PRIMARY KEY); CREATE TABLE c(a int REFERENCES parent)",
+        true,
+    ),
+    (
+        "a foreign key to a table that is not there",
+        "CREATE TABLE c(a int, CONSTRAINT f FOREIGN KEY (a) REFERENCES nowhere(a))",
+        false,
+    ),
+    (
+        "a parent that is a view",
+        "CREATE TABLE b(x); CREATE VIEW p AS SELECT x FROM b; CREATE TABLE c(a int REFERENCES p(x))",
+        false,
+    ),
+    (
+        "a parent that is a virtual table",
+        "CREATE VIRTUAL TABLE p USING rtree(id, x0, x1); CREATE TABLE c(a int REFERENCES p(id))",
+        false,
+    ),
+    (
+        "a table that is its own parent",
+        "CREATE TABLE c(id integer PRIMARY KEY, up int REFERENCES c)",
+        false,
+    ),
+    (
+        "a parent two levels up",
+        "CREATE TABLE g(id integer PRIMARY KEY); CREATE TABLE p(id integer PRIMARY KEY, g int REFERENCES g); \
+         CREATE TABLE c(a int REFERENCES p)",
+        true,
+    ),
+    (
+        "a WITHOUT ROWID parent",
+        "CREATE TABLE p(a int PRIMARY KEY) WITHOUT ROWID; CREATE TABLE c(x int REFERENCES p)",
+        true,
+    ),
+    (
+        "a parent with a composite key",
+        "CREATE TABLE p(a int, b int, PRIMARY KEY (a, b)); CREATE TABLE c(x int, y int, FOREIGN KEY (x, y) REFERENCES p)",
+        true,
+    ),
+    (
+        "a table of the same name attached under another schema",
+        "ATTACH DATABASE ':memory:' AS o; CREATE TABLE o.p(z int); CREATE TABLE o.c(z int); \
+         CREATE TABLE p(id integer PRIMARY KEY); CREATE TABLE c(a int REFERENCES p)",
+        true,
+    ),
+];
+
+#[test]
+fn the_scoped_reading_of_a_table_gives_what_the_whole_reading_gives_for_each_shape_of_parent() {
+    use crate::catalog::{read_scoped, scope_of};
+    for (shape, sql, depends) in PARENTS {
+        let mut db = database(sql);
+        let c = db.connection();
+        // The hook of `precheck` and `introspect` is the same comparison; run
+        // here for every table of the case, at least the child and its parent.
+        assert!(scoped_agrees(c, None) >= 2, "{shape}");
+        // Negative: without its parents in the scope the child is read as a
+        // table whose parent is not read, which is not what the whole reading
+        // says where the answer depends on the parent.
+        let whole = answered(c, &read_raw(c).expect("reads"), "c");
+        let alone = read_scoped(c, Some(&["c".to_owned()])).expect("reads");
+        assert_eq!(whole != answered(c, &alone, "c"), depends, "{shape}");
+        let full = read_scoped(c, Some(&scope_of(c, "c").expect("scope"))).expect("reads");
+        assert_eq!(whole, answered(c, &full, "c"), "{shape}");
+    }
+}
+
+/// Whether a grandparent changes the answer for the table: it does not for the
+/// child, and it does for the parent, so that the scope of a table is its
+/// parents and not their parents (#3311, DEC-3311.2).
+#[test]
+fn what_a_table_is_read_as_does_not_depend_on_its_grandparent() {
+    let chain = |grandparent: &str| {
+        format!(
+            "{grandparent}; CREATE TABLE p(id integer PRIMARY KEY, g int REFERENCES g); \
+             CREATE TABLE c(a int REFERENCES p)"
+        )
+    };
+    let read = |grandparent: &str| {
+        let mut db = database(&chain(grandparent));
+        let raw = read_raw(db.connection()).expect("reads");
+        (
+            answered(db.connection(), &raw, "c"),
+            answered(db.connection(), &raw, "p"),
+        )
+    };
+    let (kept_c, kept_p) = read("CREATE TABLE g(id integer PRIMARY KEY)");
+    let (lost_c, lost_p) = read("CREATE TABLE g(id integer PRIMARY KEY, x int DEFAULT foo)");
+    let (gone_c, gone_p) = read("CREATE TABLE unrelated(x int)");
+    assert_eq!(
+        kept_c, lost_c,
+        "the child is read alike whatever the grandparent"
+    );
+    assert_eq!(kept_c, gone_c, "{kept_c}");
+    // Negative: the parent's own answer does depend on its parent, so the
+    // comparison can tell a grandparent's effect where there is one.
+    assert_ne!(kept_p, gone_p);
+    assert_ne!(kept_p, lost_p);
+}
+
+/// What one precheck asks the engine does not grow with the tables (#3311,
+/// DEC-3311.2): the readings, the walks of the schema and the questions about
+/// one named object are equal on 4 and on 41 tables, a table with a parent, one
+/// that is its own and one with a missing parent among them.
+#[test]
+fn a_precheck_asks_the_engine_the_same_questions_whatever_the_number_of_tables() {
+    use crate::catalog::CATALOG_READS;
+    use crate::pragma::{ABOUT_ASKS, NAMED_TABLE_LISTS, TABLE_LISTS};
+    let counted = |others: u32| {
+        let sql: String = (0..others)
+            .map(|i| {
+                format!("CREATE TABLE u{i}(x integer PRIMARY KEY, y text REFERENCES u0(x)); CREATE INDEX i{i} ON u{i}(y); ")
+            })
+            .collect();
+        let mut db = database(
+            &[
+                "PRAGMA foreign_keys = OFF; ",
+                PLAIN,
+                "; CREATE TABLE own(id integer PRIMARY KEY, up int REFERENCES own); \
+                 CREATE TABLE lost(a int REFERENCES nowhere); ",
+                &sql,
+            ]
+            .concat(),
+        );
+        let now = || {
+            (
+                CATALOG_READS.get(),
+                TABLE_LISTS.get(),
+                NAMED_TABLE_LISTS.get(),
+                ABOUT_ASKS.get(),
+            )
+        };
+        let before = now();
+        precheck(db.connection(), &mark()).expect("passes");
+        let after = now();
+        (
+            after.0 - before.0,
+            after.1 - before.1,
+            after.2 - before.2,
+            after.3 - before.3,
+        )
+    };
+    let (small, large) = (counted(0), counted(37));
+    assert_eq!(small, large, "the questions do not grow with the tables");
+    assert_eq!(small.0, 1, "one reading");
+    // Negative: the whole reading asks about each table, so the count would
+    // grow with them; it is the scope that holds it still.
+    let whole = |others: u32| {
+        let sql: String = (0..others)
+            .map(|i| format!("CREATE TABLE w{i}(x); "))
+            .collect();
+        let mut db = database(&["PRAGMA foreign_keys = OFF; ", PLAIN, "; ", &sql].concat());
+        let before = ABOUT_ASKS.get();
+        read_raw(db.connection()).expect("reads");
+        ABOUT_ASKS.get() - before
+    };
+    assert!(whole(37) > whole(0));
+}
+
+/// A table the plan names that is not there is refused as it was, by the
+/// scoped reading as by the whole one.
+#[test]
+fn a_precheck_of_a_table_the_database_does_not_have_says_so() {
+    let mut db = database(
+        "PRAGMA foreign_keys = OFF; CREATE TABLE other(x int); CREATE TABLE parent(id integer PRIMARY KEY)",
+    );
+    let error = precheck(db.connection(), &mark()).expect_err("refused");
+    assert!(
+        error.to_string().contains("the database has no such table"),
+        "{error}"
+    );
 }

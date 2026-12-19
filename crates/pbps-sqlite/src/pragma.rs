@@ -127,6 +127,8 @@ fn answered(pragma: &str, rows: Vec<Record>) -> Result<Vec<Record>, DbError> {
 
 /// What `main` says about one object; no row when it holds none of that name.
 fn about(c: &Connection, pragma: &str, name: &str) -> Result<Vec<Record>, DbError> {
+    #[cfg(test)]
+    ABOUT_ASKS.with(|count| count.set(count.get() + 1));
     c.query(&format!("PRAGMA main.{pragma}({})", argument(name)?), &[])
 }
 
@@ -136,6 +138,8 @@ thread_local! {
     pub(crate) static TABLE_LISTS: std::cell::Cell<usize> = const { std::cell::Cell::new(0) };
     /// How often this thread asked `table_list` for one name.
     pub(crate) static NAMED_TABLE_LISTS: std::cell::Cell<usize> = const { std::cell::Cell::new(0) };
+    /// How often this thread asked a pragma about one named object.
+    pub(crate) static ABOUT_ASKS: std::cell::Cell<usize> = const { std::cell::Cell::new(0) };
 }
 
 /// Counts, in a test build, one walk of the whole schema: what `table_list`

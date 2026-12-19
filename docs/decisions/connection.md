@@ -4117,7 +4117,58 @@ nothing, and then the trait drops the defaults.
   columns has no column, which no table has, so it is still the error "listed
   by the catalog and then not found". The named question stays for the one
   caller with no listing row (`sqlite_stat1`, once per precheck).
-- **What is not changed:** the reading is still of the whole database, so the
-  cost of a plan of N rebuilds is still N x N reads of one table's pragmas; only
-  a precheck that reads its own table would end that, and it needs the parents'
-  keys for implicit references, which is not decided here.
+- **What was not changed here:** the reading was still of the whole database,
+  so the cost of a plan of N rebuilds was still N x N reads of one table's
+  pragmas. DEC-3311.2 ends that.
+
+<a id="dec-3311-2"></a>
+
+**DEC-3311.2. A rebuild's precheck reads its table and that table's parents, and no other table (#3311).**
+
+- **The scope is the table and the tables its foreign keys name.** What the
+  precheck asks is asked of one table: what the model leaves out of it, the
+  order its text declares its parts in, the table as the model holds it. The
+  assembly of that table looks up its parents (an unnamed reference takes the
+  parent's primary key, a named one must be a key of the parent that is still
+  read, and the synthetic names of unnamed constraints take the parent's
+  spelling) and nothing else of the file. So the reading takes the table and
+  the parents its own `foreign_key_list` names (names compared with the ASCII
+  case folded; a self-reference is the table; a name with no table, or a view
+  or virtual table, is read as it is in the whole reading). A parent's parents
+  are not in the scope: what a table is read as does not depend on its
+  grandparent, and a test holds both sides of that (the child is read alike
+  whatever the grandparent is, and the parent is not).
+- **One function reads, with a scope or without.** `read_scoped(c, scope)` is
+  `read_raw` with the rows of the tables outside the scope skipped (their
+  per-table pragmas are not asked), and the whole reading is `read_scoped(c,
+  None)`. A scoped reading takes no view, trigger, attached or temporary
+  object and does not check that every table of the schema is listed: those
+  are warnings and a consistency check of the file, which `introspect` and the
+  closing read of an apply still make, and no answer of the precheck is made of
+  them. Two readings that could drift are one reading.
+- **The proof is a comparison, not a count.** In a test build `precheck` and
+  `introspect` read the scope and the whole and assert, for the table (every
+  table, in `introspect`), the same left-out parts, declared order, table as
+  held, `unrestatable_in` and `layout_in`; every database the tests of the
+  reader and of the rebuild build is a case. Named cases hold each shape of
+  parent (unreadable, left out, another letter case, missing, a view, a virtual
+  table, itself, two levels up, WITHOUT ROWID, composite key, a namesake
+  attached under another schema), and a case where the answer changes without
+  the parents shows the comparison can tell. A count test holds that the
+  questions a precheck asks the engine are the same on 4 and on 41 tables.
+- **The one difference a scope makes:** an object outside the scope that cannot
+  be read (a view with text that is not UTF-8, a table the reader refuses) no
+  longer stops the precheck of another table. It has no part in what the
+  rebuild of this table would lose; the closing read of the apply reads the
+  whole file and still says it.
+- **What stays whole-schema:** `reordered` (the order of children, asked once
+  at the last rebuild, DEC-3291.3) and `moves_with_the_key` (a key change asks
+  the foreign keys of every table, one question for each; not measured and not
+  exercised by a plan that keeps the key, so left as it was).
+- **Why not one reading for the transaction:** an earlier rebuild of the plan
+  rewrites `sqlite_schema`, its order, the statistics and the text of the
+  children, which the precheck of a later one must see as they are now
+  (DEC-2950.27, DEC-3291.1, DEC-3311.1). A reading carried across the steps
+  needs a second model of what each statement does to the schema, and a missed
+  effect is a check that passes where it should refuse. The scope removes the
+  same cost with no state.
