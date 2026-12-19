@@ -72,6 +72,40 @@ fn rename(from: &str, to: &str) -> Change {
     })
 }
 
+/// One rename of the column `uid(of)`, which `of` spells by its last name.
+fn renamed(of: &str, from: &str, to: &str) -> Change {
+    Change::Column(ColumnChange::RenameColumn {
+        uid: uid(of),
+        table: t(),
+        table_was: None,
+        from: from.into(),
+        to: to.into(),
+    })
+}
+
+/// `a` and `b` exchange their names.
+fn swapped() -> [Change; 3] {
+    [
+        renamed("b", "a", "tmp"),
+        renamed("a", "b", "a"),
+        renamed("b", "tmp", "b"),
+    ]
+}
+
+/// The `INSERT` of each pour whose probe is about `column`.
+fn poured<'a>(report: &'a Preflight, column: &str) -> Vec<&'a str> {
+    let about = format!("app.items.{column}");
+    let rows: Vec<&str> = report
+        .probes
+        .iter()
+        .filter(|p| p.description.contains(&about))
+        .filter_map(|p| p.pour.as_deref())
+        .map(|pour| pour.rows.as_str())
+        .collect();
+    assert!(!rows.is_empty(), "{report:#?}");
+    rows
+}
+
 fn tighten(column: &str) -> Change {
     Change::Column(ColumnChange::AlterColumnNullability {
         uid: uid(column),
@@ -359,5 +393,159 @@ fn a_question_after_written_rows_keeps_the_answer_it_had() {
     assert!(
         probe.pour.is_none() && probe.sql.contains("\"id\" NOT IN ("),
         "{out:#?}"
+    );
+}
+
+#[test]
+fn a_retype_after_a_rename_is_copied_from_the_old_name() {
+    let out = report(vec![
+        rename("cost", "price"),
+        retype("price", "bigint", "integer", None),
+        tighten("price"),
+    ]);
+    let rows = poured(&out, "price");
+    assert_eq!(rows.len(), 2, "{out:#?}");
+    for rows in rows {
+        assert!(
+            rows.contains(
+                "SELECT \"price\" FROM (SELECT \"cost\" AS \"price\" FROM \"app\".\"items\""
+            ),
+            "{rows}"
+        );
+    }
+}
+
+#[test]
+fn a_retype_after_a_swap_reads_the_column_the_swap_left_there() {
+    let changes = swapped()
+        .into_iter()
+        .chain([retype("a", "numeric", "integer", None), tighten("a")])
+        .collect();
+    let out = report(changes);
+    for rows in poured(&out, "a") {
+        assert!(rows.contains("(SELECT \"b\" AS \"a\" FROM"), "{rows}");
+    }
+}
+
+#[test]
+fn a_using_reads_every_column_under_the_name_the_plan_moved_to() {
+    let using = || retype("c", "integer", "bigint", Some("a + c"));
+    let certified = [t().column("c")].into();
+    let changes = swapped()
+        .into_iter()
+        .chain([using(), tighten("c"), tighten("b")])
+        .collect();
+    let out = report_certified(changes, &certified);
+    let rows = poured(&out, "c");
+    assert_eq!(rows.len(), 2, "{out:#?}");
+    for rows in rows {
+        for item in ["\"a\" AS \"b\"", "\"b\" AS \"a\"", "\"c\" AS \"c\""] {
+            assert!(rows.contains(item), "{item}: {rows}");
+        }
+    }
+    // With no name moved the expression reads the table as it is.
+    let out = report_certified(vec![using(), tighten("c")], &certified);
+    for rows in poured(&out, "c") {
+        assert!(rows.contains("FROM \"app\".\"items\""), "{rows}");
+        assert!(!rows.contains("FROM (SELECT"), "{rows}");
+    }
+}
+
+#[test]
+fn a_using_is_not_shown_a_column_the_plan_drops_under_a_name_it_reuses() {
+    let out = report(vec![
+        Change::Column(ColumnChange::DropColumn {
+            uid: uid("old"),
+            column: t().column("a"),
+        }),
+        add("a", Column::new(ty("integer"))),
+        retype("c", "integer", "bigint", Some("a")),
+    ]);
+    // The new `a` is not stored, so the expression finds no `a` and the
+    // engine says so, rather than reading the column that is going.
+    for rows in poured(&out, "c") {
+        assert!(rows.contains("(SELECT \"c\" AS \"c\" FROM"), "{rows}");
+    }
+}
+
+#[test]
+fn a_domain_rebuild_of_a_renamed_column_pours_it_under_its_new_name() {
+    let of = Uid::generate(UidKind::Type);
+    let step = |step| {
+        Change::TypeValue(TypeValueChange::EnumRebuild {
+            uid: of.clone(),
+            name: "app.amount".parse().unwrap(),
+            tmp: "app.pbps_rebuild_y".parse().unwrap(),
+            step,
+        })
+    };
+    let out = report(vec![
+        rename("cost", "price"),
+        step(EnumRebuildStep::Create {
+            definition: Box::new(ManagedType::Domain {
+                base: ty("integer"),
+                not_null: false,
+                default: None,
+                checks: [("positive".into(), "VALUE > 0".to_owned())].into(),
+                collation: None,
+            }),
+            removed: Vec::new(),
+            ordinal: 0,
+            over: None,
+            why: None,
+        }),
+        step(EnumRebuildStep::Retype {
+            column_uid: uid("price"),
+            column: t().column("price"),
+            to: ty("app.amount"),
+            array: false,
+            values: Box::new(ValueChange::Cast {
+                from: ty("integer"),
+                to: ty("integer"),
+                arrays: 0,
+                using: None,
+            }),
+        }),
+    ]);
+    for rows in poured(&out, "price") {
+        assert!(
+            rows.contains(
+                "SELECT \"price\" FROM (SELECT \"cost\" AS \"price\" FROM \"app\".\"items\""
+            ),
+            "{rows}"
+        );
+    }
+}
+
+#[test]
+fn a_using_asked_of_the_stored_rows_reads_them_under_the_plans_names() {
+    // `inet` to `cidr` changes values without an error, so it is not poured.
+    let silent = || retype("c", "inet", "cidr", Some("set_masklen(c, m)"));
+    let asked = |changes| {
+        let out = report(changes);
+        let probes: Vec<String> = out
+            .probes
+            .iter()
+            .filter(|p| p.description.contains("USING"))
+            .map(|p| {
+                assert!(p.pour.is_none(), "{p:#?}");
+                p.sql.clone()
+            })
+            .collect();
+        (probes, out.unchecked)
+    };
+    let (probes, _) = asked(vec![rename("n", "m"), silent()]);
+    assert!(
+        matches!(probes.as_slice(), [sql] if sql.contains("\"n\" AS \"m\"")),
+        "{probes:#?}"
+    );
+    // Rows written first leave no such reading, and a stored one would refuse.
+    let (probes, unchecked) = asked(vec![delete(), rename("n", "m"), silent()]);
+    assert!(probes.is_empty(), "{probes:#?}");
+    assert!(
+        unchecked
+            .iter()
+            .any(|u| u.reason.contains("may read a column this plan renames")),
+        "{unchecked:#?}"
     );
 }

@@ -2608,6 +2608,7 @@ pub(crate) fn probes(
     // DEFAULT partitions a create earlier in the plan moves rows out of, in
     // the plan's names (#1547).
     let mut moved_out: Vec<&TableName> = Vec::new();
+    let physical = before.map(|before| membership::Physical::of(plan_names, before));
     for (step, p) in plan_names.changes().iter().enumerate() {
         let names = LazyCell::new(|| {
             let mut names = AsStored::of(facts.before(step), partitions, immutable);
@@ -2630,7 +2631,9 @@ pub(crate) fn probes(
             }
             names
         });
-        let sources = before.and_then(|before| membership::sources(plan_names, step, before));
+        let sources = physical
+            .as_ref()
+            .and_then(|physical| membership::sources(physical, step));
         let selected = sources
             .as_ref()
             .and_then(|result| result.as_ref().ok())
@@ -2667,7 +2670,7 @@ pub(crate) fn probes(
                 replay::Replay {
                     plan: plan_names,
                     step,
-                    before,
+                    physical: physical.as_ref(),
                     immutable,
                 },
             ),
@@ -2839,7 +2842,7 @@ pub(crate) fn probes(
     partition_probes(
         plan_names,
         &facts,
-        before,
+        physical.as_ref(),
         partitions,
         &mut out,
         &mut unchecked,
@@ -2860,7 +2863,7 @@ pub(crate) fn probes(
 fn partition_probes(
     plan_names: &PlanNames<'_>,
     facts: &PlanFacts,
-    before: Option<pbps_model::operation::Snapshot<'_>>,
+    physical: Option<&membership::Physical<'_, '_>>,
     partitions: &pbps_model::Partitions,
     out: &mut Vec<Probe>,
     unchecked: &mut Vec<Unchecked>,
@@ -2886,8 +2889,8 @@ fn partition_probes(
         });
         let names = &projection;
         let rows = |tables: &[&TableName], probe: Result<Probe, DialectError>| {
-            if let Some(before) = before {
-                membership::unchanged(plan_names, step, before, tables)?;
+            if let Some(physical) = &physical {
+                membership::unchanged(physical, step, tables)?;
             }
             probe
         };

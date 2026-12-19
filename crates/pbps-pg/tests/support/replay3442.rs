@@ -66,8 +66,13 @@ fn add(table: &TableName, name: &str, of: &str, source: ValueSource) -> Change {
 }
 
 fn rename(table: &TableName, from: &str, to: &str) -> Change {
+    renamed(table, to, from, to)
+}
+
+/// One rename of the column `uid(of)`, which `of` spells by its last name.
+fn renamed(table: &TableName, of: &str, from: &str, to: &str) -> Change {
     Change::Column(ColumnChange::RenameColumn {
-        uid: uid(to),
+        uid: uid(of),
         table: table.clone(),
         table_was: None,
         from: from.into(),
@@ -84,6 +89,26 @@ fn tighten(table: &TableName, column: &str, of: &str) -> Change {
         through_external_partitions: false,
         collation: None,
     })
+}
+
+/// `child` as a partition of `parent`, as the plan's snapshot states it.
+fn tree(parent: &TableName, child: &TableName) -> Partitions {
+    let mut stored = pbps_model::Schema::default();
+    stored
+        .tables
+        .insert(parent.clone(), pbps_model::Table::default());
+    stored.tables.insert(
+        child.clone(),
+        pbps_model::Table {
+            partition_of: Some(pbps_model::PartitionOf {
+                parent: parent.clone(),
+                bound: pbps_model::PartitionBound::Default,
+                columns: Default::default(),
+            }),
+            ..pbps_model::Table::default()
+        },
+    );
+    Partitions::of(&stored)
 }
 
 /// The pre-flight as apply runs it, `certified` naming the columns whose
@@ -130,6 +155,19 @@ async fn engine_takes(conn: &mut Conn, statements: &str) -> Result<(), String> {
     let ran = conn.execute(statements).await;
     conn.execute("ROLLBACK").await.unwrap();
     ran.map_err(|e| sqlstate(&e).to_owned())
+}
+
+/// The `NULL`s `column` holds once the engine has run `statements`.
+async fn nulls_after(conn: &mut Conn, statements: &str, table: &str, column: &str) -> String {
+    conn.execute("BEGIN").await.unwrap();
+    conn.execute(statements).await.unwrap();
+    let counted = text(
+        conn,
+        &format!("SELECT count(*)::text FROM {table} WHERE {column} IS NULL"),
+    )
+    .await;
+    conn.execute("ROLLBACK").await.unwrap();
+    counted
 }
 
 async fn temporary_objects(conn: &mut Conn) -> String {
@@ -225,23 +263,7 @@ async fn an_added_columns_not_null_is_counted_over_what_fills_it() {
         .unwrap();
         let p = TableName::new(s, "p");
         let p_1 = TableName::new(s, "p_1");
-        // The tree as the plan's snapshot states it.
-        let mut stored = pbps_model::Schema::default();
-        stored
-            .tables
-            .insert(p.clone(), pbps_model::Table::default());
-        stored.tables.insert(
-            p_1.clone(),
-            pbps_model::Table {
-                partition_of: Some(pbps_model::PartitionOf {
-                    parent: p.clone(),
-                    bound: pbps_model::PartitionBound::Default,
-                    columns: Default::default(),
-                }),
-                ..pbps_model::Table::default()
-            },
-        );
-        let partitions = Partitions::of(&stored);
+        let partitions = tree(&p, &p_1);
         // A partition's own `NOT NULL` on a column its parent adds.
         let own = |column: &str| {
             Change::Partition(PartitionChange::SetPartitionNotNull {
@@ -358,6 +380,164 @@ async fn a_recorded_conversion_of_a_renamed_column_is_asked_of_the_engine() {
 
 #[tokio::test]
 #[ignore = "needs live PostgreSQL 16 and 18; run scripts/live-tests-pg.sh"]
+async fn a_retype_after_a_rename_is_asked_of_the_column_under_its_old_name() {
+    for server in servers() {
+        let mut conn = on(&server).await;
+        let s = "replay3442_retyped";
+        fresh(&mut conn, s).await;
+        conn.execute(&format!(
+            "CREATE TABLE {s}.p (id integer, cost integer) PARTITION BY RANGE (id);
+             CREATE TABLE {s}.p_1 PARTITION OF {s}.p FOR VALUES FROM (0) TO (10);
+             INSERT INTO {s}.p VALUES (1, NULL), (2, 5);
+             CREATE DOMAIN {s}.amount AS integer;
+             CREATE TABLE {s}.d (cost {s}.amount);
+             INSERT INTO {s}.d VALUES (1), (-1);"
+        ))
+        .await
+        .unwrap();
+        let p = TableName::new(s, "p");
+        let p_1 = TableName::new(s, "p_1");
+        // A partition's own `NOT NULL`, after its parent's rename and retype.
+        let changes = set(vec![
+            rename(&p, "cost", "price"),
+            retype(&p, "price", "integer", "bigint", None),
+            Change::Partition(PartitionChange::SetPartitionNotNull {
+                uid: "t_aaaaaa".parse().unwrap(),
+                table: p_1.clone(),
+                column: "price".into(),
+                not_null: true,
+            }),
+        ]);
+        let report = preflight(&changes, &tree(&p, &p_1), &Default::default());
+        assert_eq!(nulls(&mut conn, &report, &p_1.column("price")).await, 1);
+        let steps = format!(
+            "ALTER TABLE {s}.p RENAME COLUMN cost TO price;
+             ALTER TABLE {s}.p ALTER COLUMN price TYPE bigint;"
+        );
+        assert_eq!(
+            engine_takes(
+                &mut conn,
+                &format!("{steps} ALTER TABLE {s}.p_1 ALTER COLUMN price SET NOT NULL;")
+            )
+            .await,
+            Err("23502".to_owned())
+        );
+        // A domain rebuild after a rename, over a value the new one refuses.
+        let d = TableName::new(s, "d");
+        let of: Uid = "y_000002".parse().unwrap();
+        let step = |step| {
+            Change::TypeValue(TypeValueChange::EnumRebuild {
+                uid: of.clone(),
+                name: format!("{s}.amount").parse().unwrap(),
+                tmp: format!("{s}.pbps_rebuild_y_000002").parse().unwrap(),
+                step,
+            })
+        };
+        let changes = set(vec![
+            rename(&d, "cost", "price"),
+            step(EnumRebuildStep::Create {
+                definition: Box::new(ManagedType::Domain {
+                    base: ty("integer"),
+                    not_null: false,
+                    default: None,
+                    checks: [("positive".into(), "VALUE > 0".to_owned())].into(),
+                    collation: None,
+                }),
+                removed: Vec::new(),
+                ordinal: 0,
+                over: None,
+                why: None,
+            }),
+            step(EnumRebuildStep::Retype {
+                column_uid: uid("price"),
+                column: d.column("price"),
+                to: ty(&format!("{s}.amount")),
+                array: false,
+                values: Box::new(ValueChange::Cast {
+                    from: ty("integer"),
+                    to: ty("integer"),
+                    arrays: 0,
+                    using: None,
+                }),
+            }),
+        ]);
+        let report = plain(&changes);
+        let pour = report
+            .probes
+            .iter()
+            .find_map(|p| p.pour.as_deref())
+            .unwrap_or_else(|| panic!("poured: {report:#?}"));
+        assert_eq!(
+            conn.pour(pour).await.unwrap(),
+            ProbeAnswer::Refused {
+                sqlstate: "23514".to_owned()
+            }
+        );
+        assert_eq!(temporary_objects(&mut conn).await, "0");
+        drop_schema(&mut conn, s).await;
+    }
+}
+
+#[tokio::test]
+#[ignore = "needs live PostgreSQL 16 and 18; run scripts/live-tests-pg.sh"]
+async fn a_retype_after_a_swap_reads_the_column_the_swap_left_there() {
+    for server in servers() {
+        let mut conn = on(&server).await;
+        let s = "replay3442_swapped";
+        fresh(&mut conn, s).await;
+        // One `NULL` under `a` and two under `b`.
+        conn.execute(&format!(
+            "CREATE TABLE {s}.items (a integer, b integer, c integer);
+             INSERT INTO {s}.items VALUES (1, NULL, 0), (2, NULL, 0), (3, 0, 0), (NULL, 5, 0);"
+        ))
+        .await
+        .unwrap();
+        let t = TableName::new(s, "items");
+        let table = format!("{s}.items");
+        let swap = || {
+            [
+                renamed(&t, "b", "a", "tmp"),
+                renamed(&t, "a", "b", "a"),
+                renamed(&t, "b", "tmp", "b"),
+            ]
+        };
+        let swapped = format!(
+            "ALTER TABLE {table} RENAME COLUMN a TO tmp;
+             ALTER TABLE {table} RENAME COLUMN b TO a;
+             ALTER TABLE {table} RENAME COLUMN tmp TO b;"
+        );
+        let changes = set(swap()
+            .into_iter()
+            .chain([
+                retype(&t, "a", "integer", "bigint", None),
+                tighten(&t, "a", "bigint"),
+            ])
+            .collect());
+        let report = plain(&changes);
+        assert_eq!(nulls(&mut conn, &report, &t.column("a")).await, 2);
+        let steps = format!("{swapped} ALTER TABLE {table} ALTER COLUMN a TYPE bigint;");
+        assert_eq!(nulls_after(&mut conn, &steps, &table, "a").await, "2");
+        // A recorded conversion reading a column it does not convert.
+        let using = "NULLIF(a, 0)";
+        let changes = set(swap()
+            .into_iter()
+            .chain([
+                retype(&t, "c", "integer", "bigint", Some(using)),
+                tighten(&t, "c", "bigint"),
+            ])
+            .collect());
+        let report = preflight(&changes, &Default::default(), &[t.column("c")].into());
+        assert_eq!(nulls(&mut conn, &report, &t.column("c")).await, 3);
+        let steps =
+            format!("{swapped} ALTER TABLE {table} ALTER COLUMN c TYPE bigint USING {using};");
+        assert_eq!(nulls_after(&mut conn, &steps, &table, "c").await, "3");
+        assert_eq!(temporary_objects(&mut conn).await, "0");
+        drop_schema(&mut conn, s).await;
+    }
+}
+
+#[tokio::test]
+#[ignore = "needs live PostgreSQL 16 and 18; run scripts/live-tests-pg.sh"]
 async fn a_not_null_after_an_enum_rebuild_is_counted_over_the_replacement() {
     for server in servers() {
         let mut conn = on(&server).await;
@@ -411,6 +591,105 @@ async fn a_not_null_after_an_enum_rebuild_is_counted_over_the_replacement() {
         assert_eq!(nulls(&mut conn, &report, &t.column("state")).await, 2);
         assert_eq!(nulls(&mut conn, &report, &t.column("states")).await, 2);
         assert_eq!(temporary_objects(&mut conn).await, "0");
+        drop_schema(&mut conn, s).await;
+    }
+}
+
+/// `inet` to `cidr` changes values without an error, so its recorded
+/// expression is asked of the stored rows and not of a copy.
+#[tokio::test]
+#[ignore = "needs live PostgreSQL 16 and 18; run scripts/live-tests-pg.sh"]
+async fn a_stored_using_probe_reads_the_columns_the_renames_left() {
+    for server in servers() {
+        let mut conn = on(&server).await;
+        let s = "replay3442_stored";
+        fresh(&mut conn, s).await;
+        conn.execute(&format!(
+            "CREATE TABLE {s}.items (m integer, n integer, c inet);
+             INSERT INTO {s}.items VALUES (24, 99, '10.0.0.1');"
+        ))
+        .await
+        .unwrap();
+        let t = TableName::new(s, "items");
+        let table = format!("{s}.items");
+        let swap = vec![
+            renamed(&t, "n", "m", "tmp"),
+            renamed(&t, "m", "n", "m"),
+            renamed(&t, "n", "tmp", "n"),
+        ];
+        let swapped = format!(
+            "ALTER TABLE {table} RENAME COLUMN m TO tmp;
+             ALTER TABLE {table} RENAME COLUMN n TO m;
+             ALTER TABLE {table} RENAME COLUMN tmp TO n;"
+        );
+        let renamed_only = vec![rename(&t, "m", "bits")];
+        let renaming = format!("ALTER TABLE {table} RENAME COLUMN m TO bits;");
+        // What the engine does with the plan, and what the questions answer.
+        let mut seen = Vec::new();
+        for (label, values, changes, steps, using) in [
+            // The swapped-in `m` holds 99, which no mask takes.
+            ("swap", "24, 99", &swap, &swapped, "set_masklen(c, m)"),
+            // The reverse: the engine takes it.
+            ("swap back", "99, 24", &swap, &swapped, "set_masklen(c, m)"),
+            (
+                "rename",
+                "24, 99",
+                &renamed_only,
+                &renaming,
+                "set_masklen(c, bits)",
+            ),
+            (
+                "renamed value refused",
+                "99, 24",
+                &renamed_only,
+                &renaming,
+                "set_masklen(c, bits)",
+            ),
+        ] {
+            conn.execute(&format!("UPDATE {table} SET (m, n) = ({values})"))
+                .await
+                .unwrap();
+            let changes = set(changes
+                .iter()
+                .cloned()
+                .chain([retype(&t, "c", "inet", "cidr", Some(using))])
+                .collect());
+            let report = plain(&changes);
+            let mut answered = Vec::new();
+            for probe in &report.probes {
+                assert!(probe.pour.is_none(), "{probe:#?}");
+                answered.push(match conn.query(&probe.sql).await {
+                    Ok(rows) => Ok(rows[0].try_get_at::<i32>(0).unwrap().unwrap()),
+                    Err(error) => {
+                        assert!(probe.refuses_when_it_fails, "{probe:#?} {error}");
+                        Err(error.server_error_code().unwrap_or_default())
+                    }
+                });
+            }
+            let engine = engine_takes(
+                &mut conn,
+                &format!("{steps} ALTER TABLE {table} ALTER COLUMN c TYPE cidr USING {using};"),
+            )
+            .await;
+            seen.push((label, engine, answered));
+        }
+        assert_eq!(
+            seen,
+            [
+                (
+                    "swap",
+                    Err("22023".to_owned()),
+                    vec![Err("22023".to_owned())]
+                ),
+                ("swap back", Ok(()), vec![Ok(0)]),
+                ("rename", Ok(()), vec![Ok(0)]),
+                (
+                    "renamed value refused",
+                    Err("22023".to_owned()),
+                    vec![Err("22023".to_owned())]
+                ),
+            ]
+        );
         drop_schema(&mut conn, s).await;
     }
 }

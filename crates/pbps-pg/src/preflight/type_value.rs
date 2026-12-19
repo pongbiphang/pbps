@@ -30,7 +30,7 @@ pub(super) fn preflight<'v, 'p: 'v>(
             let quoted = quote(stored.name.raw())?;
             // The engine judges a domain's values where they meet the
             // replacement.
-            if let Some(source) = replay.poured_from(names, column)?
+            if let Some(source) = replay.poured_from(names, column, false)?
                 && let Some(poured) = pour::rebuild(
                     change,
                     &replay.plan.changes()[..replay.step],

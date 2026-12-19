@@ -161,7 +161,7 @@ pub(super) fn preflight<'v, 'p: 'v>(
                     pbps_dialect::ValueProbe::None
                 );
             let poured_from = if !silent && can_fail {
-                replay.poured_from(names, column)?
+                replay.poured_from(names, column, using.is_some())?
             } else {
                 None
             };
@@ -240,6 +240,18 @@ pub(super) fn preflight<'v, 'p: 'v>(
                     return Ok(out);
                 };
                 let value = format!("({expression})");
+                // The expression spells the columns as the plan names them,
+                // and this probe refuses when it fails. Where the plan moves a
+                // name, the stored table would give it another column, or none.
+                let table = if names.renames_in(&column.table) || names.passes_a_name(&column.table)
+                {
+                    let Some(read) = replay.poured_from(names, column, true)? else {
+                        return Ok(skip(change, "its expression may read a column this plan renames", unchecked));
+                    };
+                    read.sql(None)?
+                } else {
+                    table
+                };
                 out.push(
                     Probe::new(
                         format!(

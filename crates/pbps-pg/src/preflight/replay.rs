@@ -11,6 +11,7 @@
 //! the answer it had, and nothing here is asked for it.
 
 use super::*;
+use pbps_model::plan_names::At;
 use pbps_model::{Column, ColumnType, ManagedType, PlannedChange, ValueChange};
 
 /// How an earlier step changes the values of one column.
@@ -269,12 +270,23 @@ fn copied(shape: pour::Shape, count: Probe) -> Result<Probe, DialectError> {
     ))
 }
 
+/// What reads the rows, which decides whether unchanged ones need a relation.
+#[derive(Clone, Copy)]
+enum Question {
+    /// Unchanged values keep the count they had, so none is built for them.
+    NotNull,
+    /// A conversion's own stored values; `using` when it is a recorded
+    /// expression.
+    Conversion { using: bool },
+}
+
 /// The plan around one question.
 #[derive(Clone, Copy)]
 pub(super) struct Replay<'a, 'p> {
     pub(super) plan: &'a PlanNames<'p>,
     pub(super) step: usize,
-    pub(super) before: Option<pbps_model::operation::Snapshot<'a>>,
+    /// The pre-flight's one projection, where it was given a snapshot.
+    pub(super) physical: Option<&'a membership::Physical<'a, 'p>>,
     /// The columns whose recorded conversion was certified `IMMUTABLE`.
     pub(super) immutable: &'a BTreeSet<ColumnRef>,
 }
@@ -287,7 +299,7 @@ impl<'a, 'p> Replay<'a, 'p> {
     /// The relations `table`'s rows are in at this step, where the plan moves
     /// partitions of its tree before it.
     fn members(&self, table: &TableName) -> Option<Result<Vec<TableName>, DialectError>> {
-        membership::members(self.plan, self.step, self.before?, table)
+        membership::members(self.physical?, self.step, table)
     }
 
     /// A `NOT NULL` asked of `column` after the steps before it.
@@ -297,32 +309,41 @@ impl<'a, 'p> Replay<'a, 'p> {
         column: &ColumnRef,
     ) -> Result<NotNull, DialectError> {
         let reads = [column.name.clone()].into();
-        Ok(match self.asked(names, &column.table, &reads)? {
-            // Unchanged values keep the count they had, which reads them
-            // through the same names.
-            Asked::Stored | Asked::Read(_) => NotNull::Stored,
-            Asked::Copy(shape) => {
-                let count =
-                    count_probes::nulls(&COUNTS, column, pour::COPY, &quote(column.name.raw())?);
-                NotNull::Copy(copied(*shape, count)?)
-            }
-            Asked::Unknown(why) => NotNull::Unknown(why),
-        })
+        Ok(
+            match self.asked(names, &column.table, &reads, Question::NotNull)? {
+                // Unchanged values keep the count they had, which reads them
+                // through the same names.
+                Asked::Stored | Asked::Read(_) => NotNull::Stored,
+                Asked::Copy(shape) => {
+                    let count = count_probes::nulls(
+                        &COUNTS,
+                        column,
+                        pour::COPY,
+                        &quote(column.name.raw())?,
+                    );
+                    NotNull::Copy(copied(*shape, count)?)
+                }
+                Asked::Unknown(why) => NotNull::Unknown(why),
+            },
+        )
     }
 
     /// Where a conversion's own stored values are read from to be poured, or
     /// `None` where no pour can ask it: rows of its table are written first,
-    /// or an earlier step changes the column itself.
+    /// or an earlier step changes the column itself. `using` says the
+    /// conversion is a recorded expression.
     pub(super) fn poured_from(
         &self,
         names: &AsStored<'_, '_>,
         column: &ColumnRef,
+        using: bool,
     ) -> Result<Option<Relation>, DialectError> {
         if names.moved.contains_key(&column.table) || names.deleted_from.contains(&column.table) {
             return Ok(None);
         }
         let reads = [column.name.clone()].into();
-        Ok(match self.asked(names, &column.table, &reads)? {
+        let question = Question::Conversion { using };
+        Ok(match self.asked(names, &column.table, &reads, question)? {
             Asked::Stored => names
                 .column(column)
                 .map(|stored| Relation::table(stored.table)),
@@ -331,12 +352,13 @@ impl<'a, 'p> Replay<'a, 'p> {
         })
     }
 
-    /// How the rows of `table` are read for a question over `reads`.
-    pub(super) fn asked(
+    /// How the rows of `table` are read for a `question` over `reads`.
+    fn asked(
         &self,
         names: &AsStored<'_, '_>,
         table: &TableName,
         reads: &BTreeSet<ColumnName>,
+        question: Question,
     ) -> Result<Asked, DialectError> {
         let touched = touched(self.earlier(), &names.partitions, table, self.immutable);
         if let Some(why) = touched.unknown {
@@ -361,12 +383,24 @@ impl<'a, 'p> Replay<'a, 'p> {
             }
         }
         let renamed = reads.iter().any(|c| {
-            !touched.columns.contains_key(c)
-                && names
-                    .column(&table.column(c))
-                    .is_some_and(|stored| stored.name != *c)
+            names
+                .column(&table.column(c))
+                .is_some_and(|stored| stored.name != *c)
         });
-        if !changed && !renamed && members.is_none() {
+        // An expression may name any column, not only the ones in `reads`.
+        // Where the plan moves a name, the stored table would hand it another
+        // column's values under that name.
+        let expression = matches!(question, Question::Conversion { using: true })
+            || reads.iter().any(|c| {
+                matches!(
+                    touched.columns.get(c),
+                    Some(Fate::Retyped { using: Some(_), .. })
+                )
+            });
+        let every = expression && (names.renames_in(table) || names.passes_a_name(table));
+        if !changed
+            && (matches!(question, Question::NotNull) || (!renamed && !every && members.is_none()))
+        {
             return Ok(Asked::Stored);
         }
 
@@ -475,9 +509,24 @@ impl<'a, 'p> Replay<'a, 'p> {
             columns.push(copied);
         }
 
+        // So every stored column is listed, under the name the plan calls it
+        // by. With a partition moving only `reads` are, and an expression
+        // naming another column fails instead of reading it.
+        if every && members.is_none() {
+            let at = At::Before(self.step);
+            let owner = names.partitions.parent(table).unwrap_or(table);
+            stored_columns.extend(
+                self.plan
+                    .columns_at(at)
+                    .filter(|(_, c)| c.table == *owner && self.plan.stored_column(c, at).is_some())
+                    .map(|(_, c)| c.name),
+            );
+        }
+
         let relations = members.clone().unwrap_or_else(|| vec![table.clone()]);
         let mut tables = Vec::new();
         let mut selects = Vec::new();
+        let mut elsewhere = false;
         for relation in &relations {
             let Some(stored) = names.view().table(relation) else {
                 return Ok(Asked::Unknown(
@@ -487,10 +536,8 @@ impl<'a, 'p> Replay<'a, 'p> {
             let mut items = Vec::new();
             for name in &stored_columns {
                 let column = relation.column(name);
-                let at = match (self.before, &members) {
-                    (Some(before), Some(_)) => {
-                        membership::locate(self.plan, self.step, before, &column)?
-                    }
+                let at = match (self.physical, &members) {
+                    (Some(physical), Some(_)) => membership::locate(physical, self.step, &column)?,
                     _ => names.column(&column).ok_or_else(|| DialectError::Invalid {
                         dialect: "postgres",
                         message: "a column it reads does not exist before apply".into(),
@@ -501,6 +548,7 @@ impl<'a, 'p> Replay<'a, 'p> {
                     quote(at.name.raw())?,
                     quote(name.raw())?
                 ));
+                elsewhere |= at.name != *name;
             }
             tables.push(stored);
             selects.push(items);
@@ -509,7 +557,7 @@ impl<'a, 'p> Replay<'a, 'p> {
             tables,
             alias: quote(&table.name)?,
             only: members.is_some(),
-            selects: (members.is_some() || renamed).then_some(selects),
+            selects: (members.is_some() || elsewhere || every).then_some(selects),
         };
         Ok(if changed {
             Asked::Copy(Box::new(pour::Shape {

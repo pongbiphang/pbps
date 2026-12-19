@@ -10,6 +10,7 @@ use pbps_model::{
     physical_sources::{PhysicalSources, Source},
     plan_names::{At, Holder},
 };
+use std::cell::OnceCell;
 
 fn unavailable(why: &str) -> DialectError {
     DialectError::Invalid {
@@ -17,6 +18,42 @@ fn unavailable(why: &str) -> DialectError {
         message: why.into(),
     }
 }
+/// The physical projection of one pre-flight, built when first asked and
+/// shared by every question. Building it walks the baseline and replays the
+/// plan, so one per relation made a partition tree's cost quadratic.
+pub(super) struct Physical<'a, 'p> {
+    names: &'a PlanNames<'p>,
+    before: Snapshot<'a>,
+    built: OnceCell<Result<PhysicalSources<'p>, String>>,
+}
+
+#[cfg(test)]
+thread_local! {
+    static BUILDS: std::cell::Cell<usize> = const { std::cell::Cell::new(0) };
+}
+
+impl<'a, 'p> Physical<'a, 'p> {
+    pub(super) fn of(names: &'a PlanNames<'p>, before: Snapshot<'a>) -> Self {
+        Self {
+            names,
+            before,
+            built: OnceCell::new(),
+        }
+    }
+
+    fn projection(&self) -> Result<&PhysicalSources<'p>, DialectError> {
+        self.built
+            .get_or_init(|| {
+                #[cfg(test)]
+                BUILDS.with(|builds| builds.set(builds.get() + 1));
+                PhysicalSources::of(self.names.clone(), self.before.schema, self.before.ids)
+                    .map_err(|e| e.to_string())
+            })
+            .as_ref()
+            .map_err(|e| unavailable(e))
+    }
+}
+
 fn owner(names: &PlanNames<'_>, name: &TableName, at: At) -> Option<Uid> {
     match names.holder(name, at) {
         Holder::Tracked(u) => Some(u.clone()),
@@ -26,10 +63,10 @@ fn owner(names: &PlanNames<'_>, name: &TableName, at: At) -> Option<Uid> {
 /// None keeps the old probe byte-for-byte for a plan without this meeting.
 #[allow(clippy::wildcard_enum_match_arm)]
 pub(super) fn sources(
-    names: &PlanNames<'_>,
+    physical: &Physical<'_, '_>,
     step: usize,
-    before: Snapshot<'_>,
 ) -> Option<Result<Vec<ColumnRef>, DialectError>> {
+    let names = physical.names;
     let change = &names.changes()[step].change;
     let column = match change {
         Change::Column(ColumnChange::AlterColumnType { column, .. })
@@ -40,17 +77,17 @@ pub(super) fn sources(
         }) => column,
         _ => return None,
     };
-    let tables = members(names, step, before, &column.table)?;
+    let tables = members(physical, step, &column.table)?;
     Some((|| {
         let tables = tables?;
-        unchanged(names, step, before, &tables.iter().collect::<Vec<_>>())?;
+        unchanged(physical, step, &tables.iter().collect::<Vec<_>>())?;
         tables
             .iter()
             .map(|table| {
                 owner(names, table, At::Before(step)).ok_or_else(|| {
                     unavailable("a selected row contribution has no current table identity")
                 })?;
-                locate(names, step, before, &table.column(&column.name))
+                locate(physical, step, &table.column(&column.name))
             })
             .collect()
     })())
@@ -60,11 +97,11 @@ pub(super) fn sources(
 /// attaches, detaches or drops a partition of it. `None` where none moves.
 #[allow(clippy::wildcard_enum_match_arm)]
 pub(super) fn members(
-    names: &PlanNames<'_>,
+    physical: &Physical<'_, '_>,
     step: usize,
-    before: Snapshot<'_>,
     table: &TableName,
 ) -> Option<Result<Vec<TableName>, DialectError>> {
+    let (names, before) = (physical.names, physical.before);
     let parent = owner(names, table, At::Before(step))?;
     let mut moving = false;
     for (at, p) in names.changes().iter().enumerate() {
@@ -93,10 +130,8 @@ pub(super) fn members(
         return None;
     }
     Some((|| {
-        let physical = PhysicalSources::of(names.clone(), before.schema, before.ids)
-            .map_err(|e| unavailable(&e.to_string()))?;
         let pbps_model::physical_sources::Located::Present(members) =
-            physical.members_at(table, At::Before(step))
+            physical.projection()?.members_at(table, At::Before(step))
         else {
             return Err(unavailable("the selected membership set is unavailable"));
         };
@@ -108,14 +143,11 @@ pub(super) fn members(
 
 /// Where a column a member holds at `step` is stored now.
 pub(super) fn locate(
-    names: &PlanNames<'_>,
+    physical: &Physical<'_, '_>,
     step: usize,
-    before: Snapshot<'_>,
     column: &ColumnRef,
 ) -> Result<ColumnRef, DialectError> {
-    let physical = PhysicalSources::of(names.clone(), before.schema, before.ids)
-        .map_err(|e| unavailable(&e.to_string()))?;
-    match physical.source(column, At::Before(step)) {
+    match physical.projection()?.source(column, At::Before(step)) {
         Source::Stored(source) => Ok(source),
         Source::Created { .. } => Err(unavailable(
             "the selected membership input is created by this plan and cannot be read before apply",
@@ -131,11 +163,11 @@ pub(super) fn locate(
 /// either (DEC-2296.11), so no second conversion projection is introduced here.
 #[allow(clippy::wildcard_enum_match_arm)]
 pub(super) fn unchanged(
-    names: &PlanNames<'_>,
+    physical: &Physical<'_, '_>,
     step: usize,
-    before: Snapshot<'_>,
     tables: &[&TableName],
 ) -> Result<(), DialectError> {
+    let names = physical.names;
     // Rebuild phases deliberately have no ordinary PlanFacts row events.
     // Their later recertification cannot supply evidence to an earlier probe.
     if names.changes()[..step]
@@ -186,8 +218,7 @@ pub(super) fn unchanged(
             "the selected contribution has preceding row writes or value changes which cannot be evaluated before apply",
         )
     };
-    let physical = PhysicalSources::of(names.clone(), before.schema, before.ids)
-        .map_err(|e| unavailable(&e.to_string()))?;
+    let physical = physical.projection()?;
     let mut reads = BTreeSet::new();
     for table in tables {
         reads.insert(owner(names, table, At::Before(step)).ok_or_else(reason)?);
@@ -339,7 +370,7 @@ mod tests {
         step: usize,
         before: Snapshot<'_>,
     ) -> Option<Result<Vec<Probe>, DialectError>> {
-        let _selected = sources(names, step, before)?;
+        let _selected = sources(&Physical::of(names, before), step)?;
         let report = crate::Postgres::new().preflight_with_sources(
             names,
             &pbps_model::Partitions::of(before.schema).renamed(names),
@@ -427,14 +458,14 @@ mod tests {
             schema: &schema,
             ids: &ids,
         };
-        let selected = sources(&names, 0, before).unwrap().unwrap();
+        let selected = sources(&Physical::of(&names, before), 0).unwrap().unwrap();
         assert_eq!(selected.len(), 1);
         assert_eq!(selected[0].table, "app.p".parse().unwrap());
         let ordinary = &steps[..1];
         let names = PlanNames::of(ordinary, &after).unwrap();
         let pg = crate::Postgres::new();
         let partitions = pbps_model::Partitions::of(&schema).renamed(&names);
-        assert!(sources(&names, 0, before).is_none());
+        assert!(sources(&Physical::of(&names, before), 0).is_none());
         let old = pg.preflight_with(&names, &partitions);
         let new = pg.preflight_with_sources(&names, &partitions, before);
         assert_eq!(format!("{old:?}"), format!("{new:?}"));
@@ -504,6 +535,49 @@ mod tests {
         }
     }
     #[test]
+    fn a_preflight_builds_the_physical_projection_once() {
+        let (mut schema, mut ids, mut after, mut steps) = fixture(true, true);
+        // An earlier value change elsewhere, so that `unchanged` projects too.
+        let u: TableName = "app.unrelated".parse().unwrap();
+        schema
+            .tables
+            .insert(u.clone(), pbps_model::Table::default());
+        for held in [&mut ids, &mut after] {
+            held.tables.insert("t_dddddd".parse().unwrap(), u.clone());
+            held.columns
+                .insert("c_ffffff".parse().unwrap(), u.column("d"));
+        }
+        steps.insert(
+            0,
+            pbps_model::PlannedChange::new(Change::Column(ColumnChange::AlterColumnExpression {
+                uid: "c_ffffff".parse().unwrap(),
+                column: u.column("d"),
+                from: "1".into(),
+                to: "2".into(),
+            })),
+        );
+        let names = PlanNames::of(&steps, &after).unwrap();
+        BUILDS.with(|builds| builds.set(0));
+        let report = crate::Postgres::new().preflight_with_sources(
+            &names,
+            &pbps_model::Partitions::of(&schema).renamed(&names),
+            Snapshot {
+                schema: &schema,
+                ids: &ids,
+            },
+        );
+        // The pour over several relations: the members, their stored columns,
+        // the earlier change and the copy's own read all asked.
+        assert!(
+            report.probes.iter().any(|p| p
+                .pour
+                .as_ref()
+                .is_some_and(|pour| pour.rows.contains("UNION ALL"))),
+            "{report:#?}"
+        );
+        assert_eq!(BUILDS.with(std::cell::Cell::get), 1);
+    }
+    #[test]
     fn prior_source_value_rewrites_are_unchecked_and_later_ones_are_not_borrowed() {
         let (schema, ids, after, steps) = fixture(true, true);
         let a: TableName = "app.a".parse().unwrap();
@@ -545,15 +619,12 @@ mod tests {
                     vec![steps[1].clone(), rewrite, steps[0].clone()]
                 };
                 let names = PlanNames::of(&input, &after).unwrap();
-                let result = sources(
-                    &names,
-                    if earlier { 2 } else { 0 },
-                    Snapshot {
-                        schema: &schema,
-                        ids: &ids,
-                    },
-                )
-                .unwrap();
+                let before = Snapshot {
+                    schema: &schema,
+                    ids: &ids,
+                };
+                let result =
+                    sources(&Physical::of(&names, before), if earlier { 2 } else { 0 }).unwrap();
                 assert_eq!(result.is_err(), earlier, "{change:?}: {result:?}");
             }
         }
@@ -593,12 +664,14 @@ mod tests {
         let names = PlanNames::of(&steps, &after).unwrap();
         assert!(
             sources(
-                &names,
-                3,
-                Snapshot {
-                    schema: &schema,
-                    ids: &ids
-                }
+                &Physical::of(
+                    &names,
+                    Snapshot {
+                        schema: &schema,
+                        ids: &ids
+                    }
+                ),
+                3
             )
             .unwrap()
             .is_ok()
@@ -647,9 +720,9 @@ mod tests {
             schema: &schema,
             ids: &ids,
         };
-        assert!(unchanged(&names, 0, before, &[&a]).is_ok());
+        assert!(unchanged(&Physical::of(&names, before), 0, &[&a]).is_ok());
         assert!(
-            unchanged(&names, 1, before, &[&a])
+            unchanged(&Physical::of(&names, before), 1, &[&a])
                 .unwrap_err()
                 .to_string()
                 .contains("preceding rebuild phase")
