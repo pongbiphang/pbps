@@ -543,21 +543,6 @@ pub struct RebuildCheck {
     /// text the plan carries. The table must hold these and no others, in this
     /// order, each with that text byte for byte (SQLite, DEC-2950.44).
     pub restated: Vec<pbps_model::Restated>,
-    /// On the first rebuild of a plan that restates something, anywhere in the
-    /// plan: the engine's own schema test is asked before the statements, through
-    /// this table and column of the stored shape, so that a schema it refuses is
-    /// refused by the object it names, and not blamed on what the rebuild writes
-    /// again (SQLite, DEC-2950.44).
-    pub schema_test: Option<SchemaTest>,
-}
-
-/// The table and column the engine's schema test is asked through: a column of
-/// the table the plan restates something of, which the engine accepts for the
-/// statement (SQLite, DEC-2950.44).
-#[derive(Debug, Clone, PartialEq, Eq)]
-pub struct SchemaTest {
-    pub table: pbps_model::TableName,
-    pub column: String,
 }
 
 /// What must hold before one statement of an edit of stored table texts runs

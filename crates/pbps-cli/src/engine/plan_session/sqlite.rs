@@ -77,7 +77,6 @@ fn refuse_rebuilds(c: &pbps_db::sqlite::Connection, changes: &ChangeSet) -> anyh
                     held,
                     layout,
                     restated,
-                    (before, after),
                     *max_rows,
                     pbps_sqlite::rebuild::changes_the_key(before, after),
                     called,
@@ -90,7 +89,7 @@ fn refuse_rebuilds(c: &pbps_db::sqlite::Connection, changes: &ChangeSet) -> anyh
         return Ok(());
     }
     let snapshot = pbps_sqlite::rebuild::Snapshot::read(c)?;
-    for (name, held, layout, restated, (before, after), max_rows, key_changes, called) in rebuilds {
+    for (name, held, layout, restated, max_rows, key_changes, called) in rebuilds {
         // The stored text names the table the database holds, which the plan's
         // rename rewrites in a quoting that cannot be predicted: what the
         // rebuild writes again would be another text (DEC-2950.44).
@@ -105,19 +104,6 @@ fn refuse_rebuilds(c: &pbps_db::sqlite::Connection, changes: &ChangeSet) -> anyh
                  it in the next; nothing was planned",
                 name.shown(),
                 objects.join(", ")
-            );
-        }
-        // The schema test is asked through a column of the table before and of the
-        // table after, and the engine refuses the row's numbers' names.
-        let askable = |table: &pbps_model::Table| {
-            pbps_sqlite::rebuild::schema_test_column(table.columns.keys().map(|k| k.raw()))
-                .is_some()
-        };
-        if !restated.is_empty() && !(askable(before) && askable(after)) {
-            anyhow::bail!(
-                "the rebuild of `{}`: {}; nothing was planned",
-                name.shown(),
-                pbps_sqlite::rebuild::NO_TEST_COLUMN
             );
         }
         let why = match snapshot.refusal_to_plan(c, held, layout, max_rows)? {

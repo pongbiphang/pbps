@@ -2484,17 +2484,17 @@ fn describe_step(c: &Change, revalidate: pbps_model::Revalidate) -> String {
                     column.shown()
                 ));
             }
-            // Listed as it stands in the plan, and said once what the engine's
-            // test of the schema does not see (DEC-2950.44).
+            // Listed as it stands in the plan, and said once what the check at the
+            // end of the plan asks of them (DEC-2950.44, DEC-2950.25).
             if !restated.is_empty() {
                 let objects: Vec<String> = restated
                     .iter()
                     .map(|object| format!("trigger `{}`", Escaped(&object.name)))
                     .collect();
                 line.push_str(&format!(
-                    "; written again from their stored text: {}; SQLite checks every view and \
-                     trigger of the schema before the commit, and does not see a column named \
-                     only in an UPDATE's SET or in UPDATE OF, or an unknown function",
+                    "; written again from their stored text: {}; before the commit every insert, \
+                     update and delete of every table is compiled again, and a plan that leaves \
+                     one failing that compiled before is refused",
                     objects.join(", ")
                 ));
             }
@@ -3180,8 +3180,8 @@ mod tests {
             "{explained}"
         );
         // What the rebuild writes again from stored text is listed on its line,
-        // with what the engine's schema test does not see, as the emitter's
-        // list has it (DEC-2950.44). Negative: an empty list says nothing.
+        // with what the check at the end of the plan asks of it, as the
+        // emitter's list has it (DEC-2950.44). Negative: an empty list says nothing.
         let mut restating = plan.clone();
         let Change::Table(TableChange::RebuildTable { restated, .. }) =
             &mut restating.changes[0].change
@@ -3201,9 +3201,9 @@ mod tests {
         let said = super::changes_for(&restating, sqlite.as_ref());
         assert!(
             said.contains(
-                "; written again from their stored text: trigger `tr`, trigger `tr2`; SQLite \
-                 checks every view and trigger of the schema before the commit, and does not see \
-                 a column named only in an UPDATE's SET or in UPDATE OF, or an unknown function"
+                "; written again from their stored text: trigger `tr`, trigger `tr2`; before the \
+                 commit every insert, update and delete of every table is compiled again, and a \
+                 plan that leaves one failing that compiled before is refused"
             ),
             "{said}"
         );

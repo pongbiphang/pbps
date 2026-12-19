@@ -4456,70 +4456,43 @@ Only triggers, in this decision: see the last bullet for the indexes.
   run (`no such table`) while the text read after it has been rewritten by the
   engine, in a quoting that cannot be predicted. The remedy is the maintainer's:
   rename it in one plan and rebuild it in the next.
-- **SQLite's own schema test.** With `legacy_alter_table` off,
-  `ALTER TABLE t RENAME COLUMN c TO c` makes the engine read every view and
-  trigger of the schema again and refuse the first that fails, naming it (`error
-  in trigger g: no such column: new.zz`). It also rewrites the stored text of
-  every object that spells the column another way (measured: `a` for a column
-  declared `A` in a check, an index, a view and a trigger). So it runs in a
-  savepoint that is rolled back (`SAVEPOINT; ALTER ..; ROLLBACK TO; RELEASE`), as
-  plan statements, once, after the plan's last rebuild, and only where a rebuild
-  restated something; a rebuild that restates nothing pays nothing. Pinned by a
-  trigger that spells the first column in capitals: its stored text is byte for
-  byte after the apply, and without the savepoint it is not. Measured on the
-  apply's connection, after the rollback: `last_insert_rowid()`, `changes()`,
-  `total_changes()`, both schema versions (the main one is one higher inside the
-  savepoint), `data_version`, `legacy_alter_table`, the stored text of every
-  object, `sqlite_stat1`, `foreign_key_check`, the temporary objects and the
-  statements the tool prepares are as before; the error, when there is one, is
-  the engine's. The cost is linear and small (measured: 4 ms at 100 tables, 16 ms
-  at 800), which is why once per plan and not once per rebuild.
-- **A schema the test refuses is refused**, by the object the engine names: the
-  test reports one error at a time, so it could not judge what the rebuild
-  writes again behind it. The words are "SQLite's own schema test, asked before
-  the rebuild, reports: <the engine's words>", which claim nothing about when or
-  by what the schema broke: the precheck of the plan's first rebuild runs after
-  the plan's earlier statements, so an object one of them broke is named in the
-  same words. Asked on the apply connection inside its transaction and in the
-  rehearsal, before the rebuild's statements, and by no other rebuild of the
-  plan (a test pins the flag and the precheck's questions are the same whatever
-  the number of tables). The column it renames is the stored table's own first
-  one, which the columns comparison before it has shown to be the plan's, so the
-  engine's "no such column" is never reported as a broken schema. Both names are
-  quoted before the savepoint opens, so none is left open when a name cannot be
-  quoted. With `legacy_alter_table` on the test would pass a broken trigger
-  (measured), so then it is an error and not a pass.
-- **The column the test renames is picked by one function.** The engine refuses
-  `RENAME COLUMN c TO c` for a column named `oid`, `rowid` or `_rowid_` ("cannot
-  rename from rowid alias"), in any case and quoting, and for no other reason
-  about a column or a table (measured on the bundled library: the refusal
-  stands beside an `INTEGER PRIMARY KEY` column; an `INTEGER PRIMARY KEY` or other
-  primary-key column, a generated one, one in a unique constraint, a check, a
-  foreign key or an index, a table with one column, and the `WITHOUT ROWID` and
-  `STRICT` tables a rebuild refuses anyway, are all accepted, a `WITHOUT ROWID`
-  table's `oid` included, which the pick skips all the same). `rebuild::schema_test_column` takes the first column
-  whose name `emit::is_rowid_name` (#3514's list) does not give, in stored order
-  at the precheck and in the declared order of the rebuilt table at the emitter.
-  A table with no such column and a trigger to write again is refused when the
-  plan is made, by the fact (every column of the table is named as the row's
-  number, and the schema test cannot be asked through it), and again by the
-  precheck and the emitter should a plan reach them; another table's column is
-  not borrowed, which would put a second table into the rebuild's statements.
-  The test is the plan's, not each rebuild's: it reads the whole schema whatever
-  table it names, so one function (`plan_test`) decides it from the plan's first
-  rebuild that writes a trigger again, which the plan-time check has shown has
-  a column to ask through. The precheck of the plan's first rebuild asks it
-  through that table in the shape it has before, whichever table that rebuild is
-  of (measured: through a table rebuilt later in the same transaction it is
-  accepted and leaves the state as it was), and the statements after the plan's
-  last rebuild ask it through the table in the shape it has after, which no
-  later rebuild changes: a table is rebuilt at most once in a plan. A table of no
-  trigger whose every column is named as the row's number is rebuilt beside it,
-  in either order. The refusal for a table with no such column is the plan-time
-  one alone; the statements and the precheck carry no copy of it.
-  Every object failure the test reports reads `error in <view|trigger> ...` and
-  is reported in the engine's own words, not matched on; after the pick no
-  statement-level refusal of the test remains.
+- **What judges the restated triggers is the check at the end of the plan, and
+  there is no schema test of its own.** A rebuild's transaction already takes
+  the verdict of DEC-2950.25 before its commit, at apply and in the rehearsal:
+  every insert, every delete and one update for each writable column of every
+  table is compiled (`Connection::prepares`, DEC-3347.1), and a failure that
+  did not exist before the plan is refused with the engine's words, the
+  transaction rolled back. A trigger is compiled by the write that fires it,
+  so the triggers a rebuild writes again are judged after every edit, drop and
+  rebuild of the plan has run. Measured through the tool: a plan that adds a
+  column under a trigger that writes `t` by position, or `INSERT INTO u SELECT
+  * FROM t`, is refused by the rehearsal (`table t has 3 columns but 2 values
+  were supplied`), and with `--no-rehearse` by the apply at its end, rolled
+  back and byte for byte as it was; a plan that drops a view, edits the
+  trigger that read it and rebuilds the table is planned and applied. A column
+  a restated trigger names that the plan drops, in a body's `UPDATE .. SET` or
+  in a `WHEN`, is refused when the plan is made by DEC-3093.6. What the plan did
+  not break is not the plan's: a trigger broken on another table, a restated
+  trigger already broken, and one listing `UPDATE OF` a column the table lacks
+  (the engine accepts the `CREATE TRIGGER`) are planned, applied and stand byte
+  for byte as they did.
+  A self-rename of a column (`ALTER TABLE t RENAME COLUMN c TO c` in a
+  savepoint, with `legacy_alter_table` off) was built first and is gone. Measured
+  against the verdict on the bundled library, on the same schema: the compile
+  sees a positional insert, `UPDATE .. SET` of a gone column, an unknown
+  function in a body or a `WHEN`, which the rename test passes; the rename test
+  sees a dormant trigger (`UPDATE OF` a gone column with a broken body) that the
+  compile cannot fire, and it names the trigger where the compile names the
+  column, table or function. Its own faults, each found by review: the
+  engine refuses the statement for a column named `oid`, `rowid` or `_rowid_`
+  (`cannot rename from rowid alias`), so a valid rebuild was refused; its
+  target was decided per rebuild; it read the stored triggers before the plan's
+  own edits and drops ran, so a valid plan (a dropped view, an edited trigger)
+  was refused; and it refused a database whose schema was broken before the
+  plan, which the verdict does not call the plan's (maintainer decision 2 of
+  2026-12-03 in DEC-2950.25 said the same). A plan with no rebuild has no
+  verdict at apply: with the rehearsal off an in-place add of a column under
+  the same trigger applies and leaves it failing (measured; not this change's).
 - **A rename beside the rebuild never leaves a stale text.** The engine rewrites
   the stored text of a trigger that names a table or column the plan renames, and
   a rename (classes 1 and 3) runs before a rebuild (class 5, docs/ORDERING.md),
@@ -4541,11 +4514,6 @@ Only triggers, in this decision: see the last bullet for the indexes.
   table of every table costs 6.7 ms for 400 tables and 101 ms for 1,600 (a scan
   each, quadratic), and the one reading 0.04 ms and 0.13 ms. A test pins that the
   statements sent do not grow with the tables.
-- **What the test does not see**, accepted and said in the rebuild's line in the
-  plan: a column named only in an `UPDATE`'s `SET`, in `UPDATE OF`, and an
-  unknown function (measured: each passes the test and fails when the trigger
-  fires). They are the engine's, and an in-place `DROP COLUMN` has them today.
-  A test pins each.
 - **Indexes the reader leaves out stay refused, and so is every index no
   declaration holds.** A file with an expression index or one with a collation on
   a key in the managed set is refused before any plan (`Refusing to compare, plan

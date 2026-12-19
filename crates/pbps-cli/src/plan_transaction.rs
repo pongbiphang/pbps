@@ -224,7 +224,6 @@ mod tests {
             new_key: None,
             written_for_default: Vec::new(),
             restated: Vec::new(),
-            schema_test: None,
         });
         statement
     }

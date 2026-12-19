@@ -2,14 +2,14 @@
 
 use super::{DefaultProbe, PROBES_OPENED, judged};
 use pbps_db::sqlite::{Connection, OpenMode};
-use pbps_dialect::{NewKey, RebuildCheck, RebuildSequence, SchemaTest, WrittenTable};
+use pbps_dialect::{NewKey, RebuildCheck, RebuildSequence, WrittenTable};
 use pbps_model::{
     ForeignKey, ObjectLocalName, ReferentialAction, Restated, StoredKey, StoredLayout, TableName,
 };
 
 use super::{
     Held, Object, Reason, Snapshot, Unrestatable, baseline, baselines, layout_in,
-    moves_with_the_key, over_row_cap, precheck, schema_test, unrestatable, unrestatable_in,
+    moves_with_the_key, over_row_cap, precheck, unrestatable, unrestatable_in,
 };
 use crate::catalog::text::qualifies;
 use crate::catalog::{RawCatalog, assemble_with_left_out, read_raw};
@@ -404,7 +404,6 @@ fn mark() -> RebuildCheck {
         new_key: None,
         written_for_default: Vec::new(),
         restated: Vec::new(),
-        schema_test: None,
     }
 }
 
@@ -2597,12 +2596,8 @@ fn a_precheck_asks_the_engine_the_same_questions_whatever_the_number_of_tables()
                 ABOUT_ASKS.get(),
             )
         };
-        // The table's own objects are restated and the engine's schema test is
-        // asked: neither reads another table's.
-        let check = RebuildCheck {
-            schema_test: Some(through("t", "a")),
-            ..restating(OWN)
-        };
+        // The table's own objects are restated, which reads no other table's.
+        let check = restating(OWN);
         let before = now();
         precheck(db.connection(), &check).expect("passes");
         let after = now();
@@ -2765,148 +2760,6 @@ fn a_hand_edited_restated_text_refuses_and_nothing_of_it_runs() {
     );
 }
 
-/// SQLite's own schema test, asked once by the precheck of the plan's first
-/// rebuild where the plan restates something: a schema the engine's test
-/// refuses is refused by the object the engine names, whatever broke it and
-/// whenever (the plan's earlier statement included), since the test reports one
-/// error and could not judge what the rebuild writes again behind it. Not asked
-/// where nothing is restated. The three ways the test does not see a gone name
-/// are the engine's and are pinned here (DEC-2950.44).
-#[test]
-fn a_schema_the_engines_test_refuses_is_refused_by_the_object_it_names() {
-    let base = "CREATE TABLE t(a integer, b text); CREATE TABLE o(x); \
-                CREATE TRIGGER tr1 AFTER INSERT ON t BEGIN SELECT 1; END";
-    let asked = RebuildCheck {
-        schema_test: Some(through("t", "a")),
-        ..restating(base)
-    };
-    assert_eq!(checked(base, &asked), Ok(()));
-    let broken = [
-        base,
-        "; CREATE TRIGGER bad AFTER INSERT ON o BEGIN SELECT zz FROM t; END",
-    ]
-    .concat();
-    let said = checked(&broken, &asked).expect_err("refused");
-    assert!(
-        said.contains(
-            "the rebuild of `main.t`: SQLite's own schema test, asked before the rebuild, reports: "
-        ) && said.contains("error in trigger bad: no such column: zz"),
-        "{said}"
-    );
-    // Not asked, not refused.
-    assert_eq!(
-        checked(
-            &broken,
-            &RebuildCheck {
-                schema_test: None,
-                ..asked.clone()
-            }
-        ),
-        Ok(())
-    );
-    // Broken by a statement that ran just before, as an earlier statement of the
-    // plan would: the same words, which claim nothing about when it broke.
-    let earlier = [
-        base,
-        "; CREATE TABLE gone(y); CREATE VIEW over_gone AS SELECT y FROM gone; DROP TABLE gone",
-    ]
-    .concat();
-    let said = checked(&earlier, &asked).expect_err("refused");
-    assert!(
-        said.contains("reports: ") && said.contains("error in view over_gone"),
-        "{said}"
-    );
-    // A broken view is named too.
-    let view = [base, "; CREATE VIEW v AS SELECT zz FROM t"].concat();
-    let said = checked(&view, &asked).expect_err("refused");
-    assert!(said.contains("error in view v"), "{said}");
-    // The engine does not see these: a column named only in an UPDATE's SET or
-    // in UPDATE OF, and an unknown function.
-    for body in [
-        "CREATE TRIGGER g AFTER INSERT ON o BEGIN UPDATE t SET zz = 1; END",
-        "CREATE TRIGGER g BEFORE UPDATE OF zz ON t BEGIN SELECT 1; END",
-        "CREATE TRIGGER g AFTER INSERT ON o BEGIN SELECT nofn(1); END",
-    ] {
-        let made = [base, "; ", body].concat();
-        let own = RebuildCheck {
-            schema_test: Some(through("t", "a")),
-            ..restating(&made)
-        };
-        assert_eq!(checked(&made, &own), Ok(()), "{body}");
-    }
-}
-
-/// The schema test runs where nothing of it is kept: the connection holds what
-/// it held (the three counters, both schema versions, the data version, the
-/// stored text of every object though one spells a column another way, the
-/// statistics), and a rebuild's other statements read the same (DEC-2950.44).
-#[test]
-fn the_schema_test_leaves_the_connection_as_it_was() {
-    let sql = "CREATE TABLE t(id integer primary key, A integer, b text, CHECK (a <> 1)); \
-        CREATE TABLE log(x); CREATE INDEX i1 ON t(\"A\", b); \
-        CREATE TRIGGER g AFTER UPDATE OF a ON t BEGIN UPDATE log SET x = new.A; END; \
-        CREATE VIEW v AS SELECT a FROM t; INSERT INTO t VALUES (1, 5, 'x'); \
-        INSERT INTO log VALUES (1); INSERT INTO log VALUES (2); ANALYZE";
-    let mut db = database(&["PRAGMA foreign_keys = OFF; ", sql].concat());
-    let c = db.connection();
-    c.execute_batch("BEGIN; INSERT INTO log VALUES (9)")
-        .unwrap();
-    let state = |c: &Connection| {
-        let one = |sql: &str| c.query(sql, &[]).unwrap()[0].integer(0).unwrap();
-        let text = |sql: &str| {
-            c.query(sql, &[]).unwrap()[0]
-                .optional_text(0)
-                .unwrap()
-                .map(str::to_owned)
-        };
-        (
-            [
-                one("SELECT last_insert_rowid()"),
-                one("SELECT changes()"),
-                one("SELECT total_changes()"),
-                one("PRAGMA main.schema_version"),
-                one("PRAGMA temp.schema_version"),
-                one("PRAGMA data_version"),
-                one("PRAGMA legacy_alter_table"),
-                one("SELECT count(*) FROM sqlite_temp_master"),
-            ],
-            text("SELECT group_concat(type || name || sql, char(10)) FROM sqlite_schema"),
-            text("SELECT group_concat(tbl || coalesce(idx, '') || stat, ';') FROM sqlite_stat1"),
-        )
-    };
-    let before = state(c);
-    let check = RebuildCheck {
-        columns: vec!["id".into(), "A".into(), "b".into()],
-        schema_test: Some(through("t", "A")),
-        ..restating(sql)
-    };
-    assert!(!check.restated.is_empty());
-    precheck(c, &check).expect("passes");
-    assert_eq!(state(c), before);
-    // Negative: the test does rewrite the text of what spells a column another
-    // way, which is why it is not run outside a savepoint.
-    c.execute_batch("ALTER TABLE t RENAME COLUMN A TO A")
-        .unwrap();
-    assert_ne!(state(c).1, before.1);
-}
-
-/// `legacy_alter_table` on would let a broken trigger pass the test, so the test
-/// is not asked then, and that is an error and not a pass.
-#[test]
-fn the_schema_test_is_not_asked_while_legacy_alter_table_is_on() {
-    let mut db = database("PRAGMA foreign_keys = OFF; CREATE TABLE t(a integer, b text)");
-    let c = db.connection();
-    let check = RebuildCheck {
-        schema_test: Some(through("t", "a")),
-        ..mark()
-    };
-    c.execute_batch("PRAGMA legacy_alter_table = ON").unwrap();
-    let said = precheck(c, &check).expect_err("an error").to_string();
-    assert!(said.contains("legacy_alter_table"), "{said}");
-    c.execute_batch("PRAGMA legacy_alter_table = OFF").unwrap();
-    assert!(precheck(c, &check).is_ok());
-}
-
 /// A trigger row of `sqlite_schema` whose text is NULL or a blob (a hand-made
 /// row; a number is stored as text by the column's affinity, measured) is refused by the trigger's name where the plan reads the
 /// catalog (a blob in the row-shape words of the reader, which do not name it),
@@ -2948,157 +2801,6 @@ fn a_trigger_whose_stored_text_is_not_text_is_refused_by_name() {
                 || (value != "NULL" && said.contains("is a blob, expected text")),
             "{what}: {said}"
         );
-    }
-}
-
-/// The column the test renames is the stored table's own first one: where the
-/// plan's first column is not what the table has, the columns comparison refuses
-/// first, in its own words, and the engine's "no such column" is never reported
-/// as a failure of the schema. Negative: the plan's own columns are asked.
-#[test]
-fn the_schema_test_never_names_a_column_the_stored_table_lacks() {
-    let sql = "CREATE TABLE t(a integer, b text); CREATE TRIGGER tr1 AFTER INSERT ON t BEGIN SELECT 1; END";
-    let asked = RebuildCheck {
-        columns: vec!["a".into(), "b".into()],
-        schema_test: Some(through("t", "a")),
-        ..restating(sql)
-    };
-    assert_eq!(checked(sql, &asked), Ok(()));
-    let first_gone = RebuildCheck {
-        columns: vec!["zz".into(), "b".into()],
-        ..asked.clone()
-    };
-    let said = checked(sql, &first_gone).expect_err("refused");
-    assert!(
-        said.contains("its columns, in order, are (a, b) and the plan was made for (zz, b)")
-            && !said.contains("schema test"),
-        "{said}"
-    );
-    let target_gone = RebuildCheck {
-        schema_test: Some(through("t", "zz")),
-        ..asked
-    };
-    let said = checked(sql, &target_gone).expect_err("refused");
-    assert!(
-        said.contains("no longer holds the column `zz`") && !said.contains("no such column"),
-        "{said}"
-    );
-}
-
-/// A name `quoted` refuses leaves no savepoint open on the connection: the
-/// names are quoted before it opens. Negative: a name it accepts leaves none
-/// either.
-#[test]
-fn a_name_the_schema_test_cannot_quote_leaves_no_savepoint_open() {
-    let mut db = database("CREATE TABLE t(a integer)");
-    let c = db.connection();
-    for (table, column) in [("t", "a\0b"), ("t\0", "a"), ("t", "")] {
-        schema_test(c, table, column).expect_err("not quotable");
-        let said = c
-            .execute_batch("RELEASE pbps_schema_test")
-            .expect_err("no savepoint is open")
-            .to_string();
-        assert!(said.contains("no such savepoint"), "{said}");
-    }
-    assert_eq!(schema_test(c, "t", "a").expect("asked"), None);
-    assert!(c.execute_batch("RELEASE pbps_schema_test").is_err());
-}
-
-/// The engine refuses `RENAME COLUMN c TO c` for `oid`, `rowid` and `_rowid_`
-/// in any case and quoting (`cannot rename from rowid alias`), whatever the table
-/// holds, and for nothing else about a column or a table (measured). One pick,
-/// the first column it does not refuse, serves the precheck and the emitter.
-/// Negative: a name that only looks like one, and a table of no other column.
-#[test]
-fn the_schema_test_asks_through_a_column_the_engine_does_not_refuse() {
-    use super::schema_test_column;
-    for first in ["oid", "OID", "RowId", "_rowid_", "ROWID"] {
-        assert_eq!(schema_test_column([first, "b", "c"]), Some("b"), "{first}");
-    }
-    assert_eq!(schema_test_column(["rowid2", "b"]), Some("rowid2"));
-    assert_eq!(schema_test_column(["oid", "rowid", "_rowid_"]), None);
-    assert_eq!(schema_test_column([]), None);
-
-    // What the engine does, on the bundled library: each refused name is
-    // refused as a statement, the picked column is not, and the schema is as it
-    // was after.
-    let sql = "CREATE TABLE t(oid int, b text); \
-        CREATE TRIGGER tr1 AFTER INSERT ON t BEGIN SELECT new.OID; END";
-    let mut db = database(&["PRAGMA foreign_keys = OFF; ", sql].concat());
-    let c = db.connection();
-    let before = c
-        .query("SELECT group_concat(sql, char(10)) FROM sqlite_schema", &[])
-        .unwrap()[0]
-        .optional_text(0)
-        .unwrap()
-        .map(str::to_owned);
-    let said = schema_test(c, "t", "oid")
-        .expect("a code 1 answer")
-        .expect("refused");
-    assert!(said.contains("cannot rename from rowid alias"), "{said}");
-    assert_eq!(schema_test(c, "t", "b").expect("asked"), None);
-    let after = c
-        .query("SELECT group_concat(sql, char(10)) FROM sqlite_schema", &[])
-        .unwrap()[0]
-        .optional_text(0)
-        .unwrap()
-        .map(str::to_owned);
-    assert_eq!(before, after);
-
-    // The precheck asks through the column the plan names, whichever table the
-    // rebuild is of.
-    let asked = RebuildCheck {
-        columns: vec!["oid".into(), "b".into()],
-        schema_test: Some(through("t", "b")),
-        ..restating(sql)
-    };
-    assert_eq!(checked(sql, &asked), Ok(()));
-    // Negative: the engine's own refusal of the name is what asking through
-    // `oid` would have reported, as a failure of the schema.
-    let through_oid = RebuildCheck {
-        schema_test: Some(through("t", "oid")),
-        ..asked
-    };
-    let said = checked(sql, &through_oid).expect_err("refused");
-    assert!(said.contains("cannot rename from rowid alias"), "{said}");
-}
-
-/// The schema test is the plan's, asked through one table whichever rebuild
-/// comes first: the rebuild of `u`, which holds no trigger, asks it through `t`,
-/// that is rebuilt later, and the engine accepts it with the connection as it
-/// was (measured). A broken trigger anywhere is refused by its name there.
-/// Negative: the target named in another table that is not there is a fact.
-#[test]
-fn the_schema_test_is_asked_through_another_table_of_the_plan() {
-    let base = "CREATE TABLE t(oid int, b text); CREATE TABLE u(x int, rowid int); \
-                CREATE TRIGGER tr1 AFTER INSERT ON t BEGIN SELECT new.b; END";
-    let rebuild_of_u = RebuildCheck {
-        table: TableName::new("main", "u"),
-        columns: vec!["x".into(), "rowid".into()],
-        schema_test: Some(through("t", "b")),
-        ..mark()
-    };
-    assert_eq!(checked(base, &rebuild_of_u), Ok(()));
-    let broken = [
-        base,
-        "; CREATE TRIGGER bad AFTER INSERT ON t BEGIN SELECT zz FROM t; END",
-    ]
-    .concat();
-    let said = checked(&broken, &rebuild_of_u).expect_err("refused");
-    assert!(said.contains("error in trigger bad"), "{said}");
-    let gone = RebuildCheck {
-        schema_test: Some(through("nowhere", "b")),
-        ..rebuild_of_u
-    };
-    let said = checked(base, &gone).expect_err("refused");
-    assert!(said.contains("no longer holds the column `b`"), "{said}");
-}
-
-/// The target the plan names for the schema test: a table and a column of it.
-fn through(table: &str, column: &str) -> SchemaTest {
-    SchemaTest {
-        table: TableName::new("main", table),
-        column: column.to_owned(),
     }
 }
 

@@ -13,8 +13,6 @@ type Edit = fn(&mut Schema);
 struct Outcome {
     plan: Vec<PlannedChange>,
     sql: Vec<String>,
-    /// Per rebuild, whether its precheck asks the engine's schema test first.
-    asked: Vec<bool>,
     db: Fresh,
     declared: Schema,
 }
@@ -80,14 +78,9 @@ fn applied(ddl: &str, seeds: &[(&str, &str)], edit: impl FnOnce(&mut Schema)) ->
     .expect("plans");
     run(c, &statements).expect("runs");
     let sql = statements.iter().map(|s| s.sql.clone()).collect();
-    let asked = statements
-        .iter()
-        .filter_map(|s| s.rebuild.as_ref().map(|check| check.schema_test.is_some()))
-        .collect();
     Outcome {
         plan,
         sql,
-        asked,
         db,
         declared,
     }
@@ -483,7 +476,7 @@ const FIRED: &str = "INSERT INTO t(id, a, b, c) VALUES (100, 100, 'z', 1); \
 /// SQLite itself leaves of a table nobody rebuilt: the stored text of each
 /// trigger byte for byte, the order `index_list` reads in, the order triggers
 /// fire in (newest first), the rows, and a database that is whole. Negative: a
-/// table with nothing to write again pays no schema test (DEC-2950.44).
+/// table with nothing to write again writes no trigger (DEC-2950.44).
 #[test]
 fn a_rebuild_writes_the_triggers_of_the_table_as_they_were() {
     let mut was = built(OWNED);
@@ -518,204 +511,21 @@ fn a_rebuild_writes_the_triggers_of_the_table_as_they_were() {
     assert_eq!(rows(c, "SELECT v FROM log ORDER BY n", &[]), fired);
     assert_eq!(rows(c, "PRAGMA integrity_check", &[]), [["ok"]]);
     assert!(rows(c, "PRAGMA foreign_key_check", &[]).is_empty());
-    // The test of the schema ran once, in a savepoint, after the last statement
-    // that writes the table. `tr4` spells the first column `ID` where the table
-    // spells it `id`, which the engine's rename of a column to itself would
-    // rewrite (measured): that the stored text is still byte for byte is what
-    // the savepoint and its rollback are for.
-    let test: Vec<_> = out
-        .sql
-        .iter()
-        .filter(|s| s.contains("pbps_schema_test"))
-        .collect();
-    assert_eq!(test.len(), 3, "{test:?}");
-    assert_eq!(
+    // The triggers are written again from their stored text and nothing asks
+    // the engine's schema test beside the check at the end of the plan: no
+    // statement renames a column or opens a savepoint (DEC-2950.44).
+    assert!(
         out.sql
             .iter()
-            .filter(|s| s.contains("RENAME COLUMN"))
-            .count(),
-        1
+            .all(|s| !s.contains("RENAME COLUMN") && !s.contains("SAVEPOINT")),
+        "{:?}",
+        out.sql
     );
 
     // Negative: a table with nothing to write again pays nothing for it.
     let plain = applied(PLAIN, &[], |s| column(s, "a").ty = ty("text"));
-    assert!(plain.sql.iter().all(|s| !s.contains("pbps_schema_test")));
     assert!(matches!(
         &plain.plan[0].change,
         Change::Table(TableChange::RebuildTable { restated, .. }) if restated.is_empty()
     ));
-}
-
-/// Two tables rebuilt in one plan, each with a trigger: each writes its own
-/// again, and the engine's test is asked once, after the last of them.
-#[test]
-fn the_schema_test_runs_once_after_the_last_rebuild_of_a_plan() {
-    let ddl = "CREATE TABLE t(id integer PRIMARY KEY, c integer); \
-               CREATE TABLE u(id integer PRIMARY KEY, c integer); \
-               CREATE TRIGGER tt AFTER INSERT ON t BEGIN SELECT 1; END; \
-               CREATE TRIGGER tu AFTER INSERT ON u BEGIN SELECT 1; END";
-    let out = applied(ddl, &[], |s| {
-        column(s, "c").ty = ty("text");
-        let u = s.tables.get_mut(&tn("u")).expect("u");
-        u.columns.get_mut(&ColumnName::from("c")).expect("c").ty = ty("text");
-    });
-    let at = |needle: &str| -> Vec<usize> {
-        (0..out.sql.len())
-            .filter(|i| out.sql[*i].contains(needle))
-            .collect()
-    };
-    assert_eq!(
-        at("CREATE TRIGGER tt").len() + at("CREATE TRIGGER tu").len(),
-        2
-    );
-    let (first, last) = (
-        at("SAVEPOINT pbps_schema_test"),
-        at("RELEASE pbps_schema_test"),
-    );
-    assert_eq!((first.len(), last.len()), (1, 1), "{:?}", out.sql);
-    let triggers = [at("CREATE TRIGGER tt")[0], at("CREATE TRIGGER tu")[0]];
-    assert!(
-        triggers.iter().all(|t| *t < first[0]),
-        "after both: {:?}",
-        out.sql
-    );
-    assert!(at("RENAME COLUMN")[0] > first[0] && at("RENAME COLUMN")[0] < last[0]);
-    // Asked of the first rebuild's precheck only, never of each.
-    assert_eq!(out.asked, [true, false], "{:?}", out.asked);
-}
-
-/// The engine's test of the schema renames a column of the rebuilt table to
-/// itself, and refuses that for a column named as the row's number: the
-/// statement asks through the first column it does not refuse. Negative: a table
-/// whose first column is an ordinary one is asked through it.
-#[test]
-fn the_schema_test_renames_a_column_the_engine_accepts() {
-    let ddl = |first: &str| {
-        format!(
-            "CREATE TABLE t({first} int, b text); CREATE TABLE log(n integer PRIMARY KEY, v text); \
-             CREATE TRIGGER tt AFTER INSERT ON t BEGIN INSERT INTO log(v) VALUES ('x'); END; \
-             INSERT INTO t VALUES (1, 'q')"
-        )
-    };
-    let retype = |s: &mut Schema| {
-        let t = s.tables.get_mut(&tn("t")).expect("t");
-        t.columns.get_mut(&ColumnName::from("b")).expect("b").ty = ty("integer");
-    };
-    for (first, asks) in [("oid", "\"b\""), ("RowId", "\"b\""), ("a", "\"a\"")] {
-        let mut out = applied(&ddl(first), &[], retype);
-        assert_eq!(out.rebuilt(), ["t"], "{first}");
-        let renames: Vec<&String> = out
-            .sql
-            .iter()
-            .filter(|s| s.contains("RENAME COLUMN"))
-            .collect();
-        assert_eq!(renames.len(), 1, "{first}");
-        assert!(
-            renames[0].ends_with(&format!("RENAME COLUMN {asks} TO {asks};")),
-            "{renames:?}"
-        );
-        assert_eq!(out.asked, [true], "{first}");
-        assert_eq!(
-            out.rows("SELECT name FROM sqlite_schema WHERE type = 'trigger'"),
-            [["tt"]],
-            "{first}"
-        );
-    }
-}
-
-/// A plan has one target for the engine's test of the schema: the first table
-/// it writes triggers again of, in the shape it has before (asked by the first
-/// rebuild's precheck, whichever table that rebuilds) and after (asked after the
-/// last rebuild). A table with nothing to restate whose every column is named as
-/// the row's number is rebuilt beside it, first or last. Negative: the table
-/// that restates is never asked through the one that does not.
-#[test]
-fn the_schema_test_is_asked_through_the_table_that_restates_whichever_order() {
-    for (restating, plain) in [("a", "z"), ("z", "a")] {
-        let ddl = format!(
-            "CREATE TABLE {restating}(oid int, b text); CREATE TABLE {plain}(oid int, rowid int); \
-             CREATE TRIGGER tg AFTER INSERT ON {restating} BEGIN SELECT 1; END; \
-             INSERT INTO {plain} VALUES (1, 2)"
-        );
-        let out = applied(&ddl, &[], |s| {
-            for (table, column) in [(restating, "b"), (plain, "rowid")] {
-                let to = if column == "b" { "integer" } else { "text" };
-                let t = s.tables.get_mut(&tn(table)).expect("table");
-                t.columns
-                    .get_mut(&ColumnName::from(column))
-                    .expect("column")
-                    .ty = ty(to);
-            }
-        });
-        assert_eq!(
-            out.rebuilt().len(),
-            2,
-            "{restating}: {:#?}",
-            out.plan
-                .iter()
-                .map(|p| format!("{:?}", p.change)
-                    .chars()
-                    .take(160)
-                    .collect::<String>())
-                .collect::<Vec<_>>()
-        );
-        let renames: Vec<&String> = out
-            .sql
-            .iter()
-            .filter(|s| s.contains("RENAME COLUMN"))
-            .collect();
-        assert_eq!(renames.len(), 1, "{renames:?}");
-        assert!(
-            renames[0].contains(&format!(
-                "main.\"{restating}\" RENAME COLUMN \"b\" TO \"b\""
-            )),
-            "{renames:?}"
-        );
-        assert_eq!(
-            out.asked.iter().filter(|a| **a).count(),
-            1,
-            "{:?}",
-            out.asked
-        );
-        assert_eq!(out.asked.len(), 2);
-        // The plan puts the table that restates first; the target does not depend
-        // on that: with the plain table's rebuild first, its precheck asks the
-        // test through the other table, and its statements, which come first and
-        // not last, ask nothing.
-        let heads: Vec<usize> = out
-            .plan
-            .iter()
-            .enumerate()
-            .filter(|(_, p)| matches!(p.change, Change::Table(TableChange::RebuildTable { .. })))
-            .map(|(at, _)| at)
-            .collect();
-        let mut swapped = out.plan[heads[1]..].to_vec();
-        swapped.extend_from_slice(&out.plan[..heads[1]]);
-        let first = crate::emit::table_rebuild::emit(&swapped, 0).expect("emits");
-        let test = first[0]
-            .rebuild
-            .as_ref()
-            .and_then(|c| c.schema_test.as_ref());
-        assert_eq!(
-            test.map(|t| (t.table.name.as_str(), t.column.as_str())),
-            Some((restating, "b")),
-            "{restating}"
-        );
-        assert!(first.iter().all(|s| !s.sql.contains("RENAME COLUMN")));
-        let second =
-            crate::emit::table_rebuild::emit(&swapped, out.plan.len() - heads[1]).expect("emits");
-        assert!(
-            second[0]
-                .rebuild
-                .as_ref()
-                .is_some_and(|c| c.schema_test.is_none())
-        );
-        assert!(
-            second
-                .iter()
-                .any(|s| s.sql.contains("RENAME COLUMN \"b\" TO \"b\"")),
-            "{:?}",
-            second
-        );
-    }
 }

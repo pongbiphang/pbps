@@ -3492,22 +3492,3 @@ fn the_keeper_leaves_after_the_first_add_so_the_peak_is_the_width_the_plan_ends_
     let said = plan(1999).expect_err("one more").to_string();
     assert!(said.contains("SQLite allows 2000"), "{said}");
 }
-
-/// The target of the schema test is decided for the plan: asking for the
-/// statements of every rebuild decides it at the first rebuild and at the last,
-/// and not at each, so the work does not grow with the rebuilds of a plan that
-/// writes nothing again. Negative: one rebuild decides it once.
-#[test]
-fn a_plan_decides_where_the_schema_test_is_asked_once_not_per_rebuild() {
-    use table_rebuild::PLAN_TESTS;
-    let asked = |tables: usize| {
-        let changes: Vec<PlannedChange> =
-            (0..tables).flat_map(|i| block(&format!("t{i}"))).collect();
-        let before = PLAN_TESTS.with(std::cell::Cell::get);
-        counted(&changes, PlanMode::Transactional).expect("counted");
-        PLAN_TESTS.with(std::cell::Cell::get) - before
-    };
-    assert_eq!(asked(1), 1);
-    assert_eq!(asked(4), asked(12));
-    assert!(asked(12) <= 2, "{}", asked(12));
-}

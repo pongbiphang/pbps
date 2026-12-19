@@ -667,60 +667,6 @@ fn restated_moved(
     Ok(None)
 }
 
-/// Why a table the plan restates something of cannot carry the schema test: the
-/// plan refuses it when it is made, once, and the statements never meet it.
-pub const NO_TEST_COLUMN: &str = "every column of the table is named as the row's number, and \
-     SQLite's schema test cannot be asked through it, which the triggers the rebuild writes \
-     again need";
-
-/// The column the schema test renames to itself, among `columns` in table
-/// order: the first whose name the engine does not refuse for that statement
-/// (`cannot rename from rowid alias`, measured for `oid`, `rowid` and `_rowid_`
-/// in every case and quoting, and for nothing else about a column or a table,
-/// DEC-2950.44). One pick, for the plan's one target: asked of the stored table
-/// by the precheck, of the rebuilt one by the statements, and of both by the plan,
-/// which refuses a table with none.
-pub fn schema_test_column<'a>(columns: impl IntoIterator<Item = &'a str>) -> Option<&'a str> {
-    columns
-        .into_iter()
-        .find(|name| !crate::emit::is_rowid_name(name))
-}
-
-/// SQLite's own schema test, run where nothing is kept of it: with
-/// `legacy_alter_table` off, a rename of a column to itself makes the engine read
-/// every view and trigger of the schema again and report the first that fails,
-/// by name. It also rewrites the stored text of every object that spells the
-/// column another way, so it runs in a savepoint that is rolled back, which
-/// leaves the schema, the counters and everything else of the connection as it
-/// was (measured, DEC-2950.44). `Ok(None)` where it passes.
-fn schema_test(c: &Connection, table: &str, column: &str) -> Result<Option<String>, DbError> {
-    let legacy = c.query("PRAGMA legacy_alter_table", &[])?;
-    if legacy.first().map(|row| row.integer(0)).transpose()? != Some(0) {
-        return Err(DbError::Refused(
-            "SQLite's schema test cannot be asked while legacy_alter_table is on".to_owned(),
-        ));
-    }
-    // Both names are quoted before the savepoint opens: nothing that can fail
-    // stands between it and its rollback, so none is left open on the
-    // connection.
-    let (table, column) = (quoted(table)?, quoted(column)?);
-    c.execute_batch("SAVEPOINT pbps_schema_test")?;
-    let asked = c.execute(
-        &format!("ALTER TABLE main.{table} RENAME COLUMN {column} TO {column}"),
-        &[],
-    );
-    c.execute_batch("ROLLBACK TO pbps_schema_test; RELEASE pbps_schema_test")?;
-    match asked {
-        Ok(_) => Ok(None),
-        Err(DbError::Driver {
-            code: Some(code),
-            message,
-            ..
-        }) if code.parse::<i64>().is_ok_and(|code| code & 0xff == 1) => Ok(Some(message)),
-        Err(other) => Err(other),
-    }
-}
-
 /// Every trigger of `main`: its name, then its table.
 fn triggers(c: &Connection) -> Result<Vec<Record>, DbError> {
     c.query(
@@ -1070,36 +1016,6 @@ pub fn precheck(c: &Connection, check: &RebuildCheck) -> Result<(), DbError> {
         .iter()
         .map(|trigger| Ok((trigger.text(0)?, trigger.text(1)?)))
         .collect::<Result<Vec<_>, DbError>>()?;
-    // Once for the plan, before its first statement: a schema that fails the
-    // test already cannot be judged for what the rebuild writes again.
-    //
-    // The engine's "no such column" could not come from the column asked about:
-    // it is a column of this table, which the comparison above has shown to be the
-    // plan's, or the check above has found in the other.
-    if let Some(test) = &check.schema_test {
-        // The test is asked through a table of the plan that may be another than
-        // this one, as the plan found it: a column or table it no longer has is a
-        // fact, not a failure of the schema.
-        let held = pragma::columns(c, &test.table.name)?;
-        let found = held
-            .iter()
-            .map(|column| column.text(table_xinfo::NAME))
-            .collect::<Result<Vec<_>, _>>()?;
-        if !found.contains(&test.column.as_str()) {
-            return refuse(format!(
-                "`{}` no longer holds the column `{}` the plan asks the schema test through",
-                Escaped(&test.table.name),
-                Escaped(&test.column)
-            ));
-        }
-        if let Some(words) = schema_test(c, &test.table.name, &test.column)? {
-            return refuse(format!(
-                "SQLite's own schema test, asked before the rebuild, reports: {}",
-                Escaped(&words)
-            ));
-        }
-    }
-
     if check.key_changes
         && let Some(why) = moves_with_the_key(c, &[table])?
     {
