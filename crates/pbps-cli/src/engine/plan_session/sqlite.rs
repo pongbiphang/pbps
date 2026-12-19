@@ -104,16 +104,8 @@ fn refuse_rebuilds(c: &pbps_db::sqlite::Connection, changes: &ChangeSet) -> anyh
     for (name, held, layout, max_rows, key_changes, called) in rebuilds {
         let why = match snapshot.refusal_to_plan(c, held, layout, max_rows)? {
             Some(why) => Some(why),
-            // A key names the table under the name the database holds now, or
-            // under the one the plan gives it, which a key to a table that does
-            // not exist yet may already hold (#3536).
-            None if key_changes => {
-                let mut why = None;
-                for asked in called {
-                    why = why.or(pbps_sqlite::rebuild::moves_with_the_key(c, asked)?);
-                }
-                why
-            }
+            // One scan for the names a key can bind to the table (#3536).
+            None if key_changes => pbps_sqlite::rebuild::moves_with_the_key(c, &called)?,
             None => None,
         };
         if let Some(why) = why {

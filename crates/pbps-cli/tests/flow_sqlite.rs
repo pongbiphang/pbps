@@ -6974,6 +6974,81 @@ fn a_key_naming_the_new_name_is_seen_when_a_plan_renames_the_table_and_moves_its
     }
 }
 
+/// A name the plan's rename takes from a table of the database is not one a key
+/// can dangle to: the key to that table is rewritten with it, so a plan that then
+/// gives the name to another table and moves its key is planned and applied, with
+/// two renames or with a chain of three, and the key goes with the table it
+/// named (#3536). Negative: a key to a name no table of the database holds is
+/// still refused (the test above), and the key stays on the table it named.
+#[test]
+fn a_key_to_a_name_the_plan_takes_from_another_table_goes_with_that_table() {
+    let yaml = |name: &str, moves: bool| {
+        let key = if moves {
+            "primary_key: [v]\nunique:\n  p_id: [id]\n"
+        } else {
+            "primary_key: [id]\n"
+        };
+        format!(
+            "table: main.{name}\ncolumns:\n  id: {{type: integer, nullable: false}}\n  \
+             v: {{type: text, nullable: false}}\n{key}"
+        )
+    };
+    let v = "  v: {type: text, nullable: false}\n";
+    // Each step is a rename in a revision of its own, recorded before the plan.
+    for (tag, tables, steps) in [
+        (
+            "two",
+            &["a", "b"][..],
+            &[("b", "c", false), ("a", "b", true)][..],
+        ),
+        (
+            "three",
+            &["a", "b", "c"][..],
+            &[("c", "d", false), ("b", "c", false), ("a", "b", true)][..],
+        ),
+    ] {
+        let specs: Vec<(&str, &str, &str)> = tables.iter().map(|t| (*t, v, "")).collect();
+        let p = built_from(&format!("rn-take-{tag}"), &specs);
+        let rows: String = tables
+            .iter()
+            .map(|t| format!("INSERT INTO {t} VALUES (1, 'a'), (2, 'b'); "))
+            .collect();
+        exec_sqlite(
+            &p.db,
+            &format!(
+                "PRAGMA foreign_keys = OFF; CREATE TABLE kid(p integer REFERENCES b); {rows} \
+                 INSERT INTO kid VALUES (1)"
+            ),
+        );
+        committed(&p);
+        for (from, to, moves) in steps {
+            p.remove_schema(&format!("main.{from}.yml"));
+            p.write_schema(&format!("main.{to}.yml"), &yaml(to, *moves));
+            let out = p.pbps(&[
+                "intent",
+                "--rename-table",
+                &format!("main.{from}"),
+                &format!("main.{to}"),
+            ]);
+            assert_eq!(code(&out), 0, "{tag}: {}", stderr(&out));
+            p.pbps(&["plan"]);
+        }
+        let (rc, said, _) = plan_db(&p, "take.plan.json");
+        assert_eq!(rc, 0, "{tag}: {said}");
+        applies_and_settles(&p, &p.dir.join("take.plan.json"), RENAME_ALLOW);
+        assert_eq!(
+            names(&p.db, "SELECT sql FROM sqlite_schema WHERE name = 'kid'"),
+            ["CREATE TABLE kid(p integer REFERENCES \"c\")"],
+            "{tag}: the key goes with the table it named"
+        );
+        assert_eq!(
+            names(&p.db, "SELECT \"table\" FROM pragma_foreign_key_check"),
+            Vec::<String>::new(),
+            "{tag}"
+        );
+    }
+}
+
 /// Records the identities of what was declared since. A plan that needs a
 /// rebuild is refused offline after it has written them, so nothing is asked of
 /// the answer.
