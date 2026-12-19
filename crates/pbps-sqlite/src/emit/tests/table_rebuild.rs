@@ -62,6 +62,7 @@ fn rebuild_of(
     statistics: bool,
 ) -> PlannedChange {
     PlannedChange::new(Change::Table(TableChange::RebuildTable {
+        restated: Vec::new(),
         rowid: pbps_model::RowidColumns::between(
             table_rebuild::alias(before),
             table_rebuild::alias(after),

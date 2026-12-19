@@ -1285,6 +1285,7 @@ mod tests {
         retype.risks.insert(RiskClass::Narrowing);
         let said = |name: TableName| {
             let head = PlannedChange::new(Change::Table(TableChange::RebuildTable {
+                restated: Vec::new(),
                 rowid: Default::default(),
                 uid: "t_aaaaaa".parse().unwrap(),
                 name,
@@ -1320,6 +1321,7 @@ mod tests {
         let column = table().column("n");
         let head = |taken: Option<&ColumnName>, given_up: Option<&ColumnName>| {
             PlannedChange::new(Change::Table(TableChange::RebuildTable {
+                restated: Vec::new(),
                 uid: "t_aaaaaa".parse().unwrap(),
                 name: table(),
                 before: Box::default(),

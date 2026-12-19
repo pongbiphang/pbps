@@ -101,8 +101,8 @@ fn ops_listed() -> String {
 const ACCEPTED: &[(&str, &str, &str)] = &[
     (
         r"a table rebuild",
-        r#"{"op":"rebuild_table","uid":"t_aaaaaa","name":"main.t","before":{"columns":{"id":{"type":"integer","nullable":false}}},"after":{"columns":{"id":{"type":"integer","nullable":true}}},"layout":{"keys":[],"checks":[],"foreign_keys":[],"indexes":[]},"statistics":false,"max_rows":1000000,"rowid":{"taken":null,"given_up":null}}"#,
-        r#"{"op":"rebuild_table","uid":"t_aaaaaa","name":"main.t","before":{"columns":{"id":{"type":"integer","nullable":false}}},"after":{"columns":{"id":{"type":"integer","nullable":true}}},"layout":{"keys":[],"checks":[],"foreign_keys":[],"indexes":[]},"statistics":false,"max_rows":1000000,"rowid":{"taken":null,"given_up":null}}"#,
+        r#"{"op":"rebuild_table","uid":"t_aaaaaa","name":"main.t","before":{"columns":{"id":{"type":"integer","nullable":false}}},"after":{"columns":{"id":{"type":"integer","nullable":true}}},"layout":{"keys":[],"checks":[],"foreign_keys":[],"indexes":[]},"statistics":false,"max_rows":1000000,"restated":[],"rowid":{"taken":null,"given_up":null}}"#,
+        r#"{"op":"rebuild_table","uid":"t_aaaaaa","name":"main.t","before":{"columns":{"id":{"type":"integer","nullable":false}}},"after":{"columns":{"id":{"type":"integer","nullable":true}}},"layout":{"keys":[],"checks":[],"foreign_keys":[],"indexes":[]},"statistics":false,"max_rows":1000000,"rowid":{"taken":null,"given_up":null},"restated":[]}"#,
     ),
     (
         r"an edit of stored types",

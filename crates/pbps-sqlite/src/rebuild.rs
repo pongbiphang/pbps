@@ -26,7 +26,7 @@ use pbps_db::sqlite::{Connection, Record, Value};
 use pbps_dialect::{NewKey, RebuildCheck, RebuildSequence};
 use pbps_model::escape::Escaped;
 use pbps_model::{
-    ColumnName, ForeignKey, ReferentialAction, StoredKey, StoredLayout, Table, TableName,
+    ColumnName, ForeignKey, ReferentialAction, Restated, StoredKey, StoredLayout, Table, TableName,
 };
 
 use crate::catalog::facts::Facts;
@@ -195,6 +195,9 @@ pub struct RebuildBaseline {
     pub age: u64,
     /// The stored `CREATE TABLE` text (#3485).
     pub text: Option<String>,
+    /// The table's triggers, as stored, in the order a rebuild writes them
+    /// again (DEC-2950.44).
+    pub restated: Vec<Restated>,
 }
 
 /// What a plan's rebuild of the table `table` of `main` is made from, beside
@@ -248,9 +251,6 @@ pub struct Snapshot {
     /// The same, to the places in `assembled.left_out` of what the model does
     /// not hold of the table.
     left_out: HashMap<String, Vec<usize>>,
-    /// The same, to the places in `raw.triggers` of the triggers on the table
-    /// that a rebuild would find.
-    triggers: HashMap<String, Vec<usize>>,
     /// The names `sqlite_stat1` holds rows under, as written. Read when first
     /// asked: it has no index to ask one name of.
     statistics: OnceCell<HashSet<String>>,
@@ -276,31 +276,14 @@ impl Snapshot {
             .map(|(row, age)| Ok((row.text(0)?.to_ascii_lowercase(), age)))
             .collect::<Result<_, DbError>>()?;
         let left_out = places(assembled.left_out.iter().map(|(of, _)| of.as_str()));
-        let triggers = places(raw.triggers.iter().map(|trigger| trigger.table.as_str()));
         Ok(Self {
             raw,
             assembled,
             tables,
             ages,
             left_out,
-            triggers,
             statistics: OnceCell::new(),
         })
-    }
-
-    /// Forgets the triggers the plan drops: each is gone before a rebuild's
-    /// statements run, as the precheck finds it.
-    pub fn without_triggers(mut self, dropped: &[&str]) -> Self {
-        let dropped: HashSet<String> = dropped.iter().map(|n| n.to_ascii_lowercase()).collect();
-        for on in self.triggers.values_mut() {
-            on.retain(|at| {
-                self.raw
-                    .triggers
-                    .get(*at)
-                    .is_some_and(|t| !dropped.contains(&t.name.to_ascii_lowercase()))
-            });
-        }
-        self
     }
 
     fn stored(&self, table: &str) -> Option<&RawTable> {
@@ -331,11 +314,13 @@ impl Snapshot {
                 Escaped(&name)
             ))
         })?;
+        let restated = restated_of(c, &name)?;
         Ok(Some(RebuildBaseline {
             text: stored.map(|table| table.sql.clone()),
             layout,
             statistics: self.statistics(c)?.contains(runs_as),
             age: *age,
+            restated,
         }))
     }
 
@@ -361,9 +346,8 @@ impl Snapshot {
     /// asks again: it is the same functions [`precheck`] asks, and one more, the
     /// foreign keys of the database that name the table. A table the database
     /// does not hold or holds in a way no rebuild writes back, an index no
-    /// declaration holds, a trigger the plan does not drop first
-    /// ([`Snapshot::without_triggers`]), a foreign key that names it, and more
-    /// rows than `max_rows`.
+    /// declaration holds, a foreign key that names it, and more rows than
+    /// `max_rows`. A trigger is no reason: it is written again (DEC-2950.44).
     ///
     /// The words are the precheck's, without its prefix.
     pub fn refusal_to_plan(
@@ -388,18 +372,6 @@ impl Snapshot {
             return Ok(Some(why));
         }
         if let Some(why) = undeclared_index(c, name, layout)? {
-            return Ok(Some(why));
-        }
-        let held = self
-            .triggers
-            .get(&name.to_ascii_lowercase())
-            .into_iter()
-            .flatten()
-            .filter_map(|at| self.raw.triggers.get(*at));
-        if let Some(why) = trigger_on(
-            held.map(|trigger| (trigger.name.as_str(), trigger.table.as_str())),
-            name,
-        ) {
             return Ok(Some(why));
         }
         over_row_cap(c, table, max_rows)
@@ -567,7 +539,9 @@ fn lost_in_text(lost: &[Unrestatable]) -> Option<String> {
 }
 
 /// The first index of `table` the declarations do not hold, which `DROP TABLE`
-/// would take and the rebuild would not write again.
+/// would take and the rebuild would not write again. A file with an index the
+/// reader leaves out is refused before any plan, so this is the refusal for one
+/// the declarations do not know (DEC-2950.44).
 fn undeclared_index(
     c: &Connection,
     table: &str,
@@ -590,27 +564,118 @@ fn undeclared_index(
     Ok(None)
 }
 
+/// The triggers of `table`, oldest first, as `sqlite_schema` stores them, by the
+/// catalog's own `tbl_name`: nothing of a body is read to say whose it is. A
+/// row whose text is missing or is not text is refused by the trigger's name,
+/// never read as a trigger with no text.
+fn restated_of(c: &Connection, table: &str) -> Result<Vec<Restated>, DbError> {
+    c.query(
+        "SELECT name, sql FROM main.sqlite_schema WHERE type = 'trigger' \
+         AND tbl_name = ?1 COLLATE NOCASE ORDER BY rowid",
+        &[Value::Text(table.to_owned())],
+    )?
+    .iter()
+    .map(|row| {
+        let name = row.text(0)?.to_owned();
+        let Ok(Some(text)) = row.optional_text(1) else {
+            return Err(DbError::Refused(format!(
+                "the trigger `{}` has no stored text a rebuild could write again",
+                Escaped(&name)
+            )));
+        };
+        Ok(Restated {
+            name,
+            text: text.to_owned(),
+        })
+    })
+    .collect()
+}
+
+/// Why the table's triggers are not what the plan restates, or `None`: every
+/// stored trigger is one the plan lists with the text it listed, every listed
+/// one is there, and they stand in the order the plan wrote them. Nothing of a
+/// text is read.
+fn restated_moved(
+    c: &Connection,
+    table: &str,
+    check: &RebuildCheck,
+) -> Result<Option<String>, DbError> {
+    let stored = restated_of(c, table)?;
+    for object in &stored {
+        let Some(listed) = check
+            .restated
+            .iter()
+            .find(|r| ident::same(&r.name, &object.name))
+        else {
+            return Ok(Some(format!(
+                "the trigger `{}` is on the table and the plan does not list it; plan again",
+                Escaped(&object.name)
+            )));
+        };
+        if listed.text != object.text {
+            return Ok(Some(format!(
+                "the trigger `{}` was changed since the plan was made; plan again",
+                Escaped(&object.name)
+            )));
+        }
+    }
+    for listed in &check.restated {
+        if !stored.iter().any(|o| ident::same(&o.name, &listed.name)) {
+            return Ok(Some(format!(
+                "the trigger `{}` the plan writes again is not on the table; plan again",
+                Escaped(&listed.name)
+            )));
+        }
+    }
+    let order = |of: &[Restated]| -> Vec<String> {
+        of.iter().map(|o| o.name.to_ascii_lowercase()).collect()
+    };
+    if order(&stored) != order(&check.restated) {
+        return Ok(Some(
+            "its triggers are not in the order the plan was made for; plan again".to_owned(),
+        ));
+    }
+    Ok(None)
+}
+
+/// SQLite's own schema test, run where nothing is kept of it: with
+/// `legacy_alter_table` off, a rename of a column to itself makes the engine read
+/// every view and trigger of the schema again and report the first that fails,
+/// by name. It also rewrites the stored text of every object that spells the
+/// column another way, so it runs in a savepoint that is rolled back, which
+/// leaves the schema, the counters and everything else of the connection as it
+/// was (measured, DEC-2950.44). `Ok(None)` where it passes.
+fn schema_test(c: &Connection, table: &str, column: &str) -> Result<Option<String>, DbError> {
+    let legacy = c.query("PRAGMA legacy_alter_table", &[])?;
+    if legacy.first().map(|row| row.integer(0)).transpose()? != Some(0) {
+        return Err(DbError::Refused(
+            "SQLite's schema test cannot be asked while legacy_alter_table is on".to_owned(),
+        ));
+    }
+    c.execute_batch("SAVEPOINT pbps_schema_test")?;
+    let (table, column) = (quoted(table)?, quoted(column)?);
+    let asked = c.execute(
+        &format!("ALTER TABLE main.{table} RENAME COLUMN {column} TO {column}"),
+        &[],
+    );
+    c.execute_batch("ROLLBACK TO pbps_schema_test; RELEASE pbps_schema_test")?;
+    match asked {
+        Ok(_) => Ok(None),
+        Err(DbError::Driver {
+            code: Some(code),
+            message,
+            ..
+        }) if code.parse::<i64>().is_ok_and(|code| code & 0xff == 1) => Ok(Some(message)),
+        Err(other) => Err(other),
+    }
+}
+
 /// Every trigger of `main`: its name, then its table.
 fn triggers(c: &Connection) -> Result<Vec<Record>, DbError> {
     c.query(
         "SELECT name, tbl_name FROM main.sqlite_schema WHERE type = 'trigger'",
         &[],
     )
-}
-
-/// The first of `triggers`, each a name and its table, that is on `table`,
-/// which `DROP TABLE` would take.
-fn trigger_on<'a>(
-    triggers: impl IntoIterator<Item = (&'a str, &'a str)>,
-    table: &str,
-) -> Option<String> {
-    let (name, _) = triggers
-        .into_iter()
-        .find(|(_, on)| ident::same(on, table))?;
-    Some(format!(
-        "the table has the trigger `{}`, which a rebuild does not restore yet",
-        Escaped(name)
-    ))
 }
 
 /// What a rebuild is refused for a table that holds more rows than its cap, or
@@ -940,8 +1005,13 @@ pub fn precheck(c: &Connection, check: &RebuildCheck) -> Result<(), DbError> {
         ));
     }
 
-    // `DROP TABLE` takes the indexes and triggers with it.
+    // `DROP TABLE` takes the indexes and triggers with it: no index but the
+    // declarations', and the triggers the plan writes again, with the text it
+    // was made from.
     if let Some(why) = undeclared_index(c, table, &check.layout)? {
+        return refuse(why);
+    }
+    if let Some(why) = restated_moved(c, table, check)? {
         return refuse(why);
     }
     let triggers = triggers(c)?;
@@ -949,8 +1019,15 @@ pub fn precheck(c: &Connection, check: &RebuildCheck) -> Result<(), DbError> {
         .iter()
         .map(|trigger| Ok((trigger.text(0)?, trigger.text(1)?)))
         .collect::<Result<Vec<_>, DbError>>()?;
-    if let Some(why) = trigger_on(stored_triggers.iter().copied(), table) {
-        return refuse(why);
+    // Once for the plan, before its first statement: a schema that fails the
+    // test already cannot be judged for what the rebuild writes again.
+    if check.schema_test_first
+        && let Some(first) = check.columns.first()
+        && let Some(words) = schema_test(c, table, first.raw())?
+    {
+        return refuse(format!(
+            "SQLite's own schema test already fails before the plan's statements: {words}"
+        ));
     }
 
     if check.key_changes

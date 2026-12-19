@@ -793,6 +793,8 @@ mod table_rebuild_tests {
                 sequence: None,
                 new_key: None,
                 written_for_default: Vec::new(),
+                restated: Vec::new(),
+                schema_test_first: false,
             });
             let statements = [statement];
             let failed =

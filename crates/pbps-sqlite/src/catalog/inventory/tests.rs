@@ -2049,6 +2049,7 @@ fn drop_blockers_refuses_rebuild_changes_absent_targets_and_unreadable_or_missin
 /// shape from it.
 fn rebuild_of(table: &str) -> Change {
     Change::Table(TableChange::RebuildTable {
+        restated: Vec::new(),
         rowid: Default::default(),
         uid: uid(UidKind::Table, &format!("main.{table}")),
         name: TableName::new("main", table),
@@ -2073,6 +2074,7 @@ fn rebuild_keyed(table: &str, key: &[&str]) -> Change {
         filegroup: None,
     });
     Change::Table(TableChange::RebuildTable {
+        restated: Vec::new(),
         rowid: Default::default(),
         uid: uid(UidKind::Table, &format!("main.{table}")),
         name: TableName::new("main", table),
@@ -2118,6 +2120,7 @@ fn a_rebuild_frees_the_columns_of_the_foreign_keys_it_does_not_write_back() {
             );
         }
         Change::Table(TableChange::RebuildTable {
+            restated: Vec::new(),
             rowid: Default::default(),
             uid: uid(UidKind::Table, "main.t"),
             name: TableName::new("main", "t"),
@@ -2190,6 +2193,7 @@ fn matching_a_rebuilt_tables_foreign_keys_grows_with_their_number_not_its_square
             );
         }
         let rebuild = Change::Table(TableChange::RebuildTable {
+            restated: Vec::new(),
             rowid: Default::default(),
             uid: uid(UidKind::Table, "main.t"),
             name: TableName::new("main", "t"),

@@ -4,7 +4,7 @@ use super::{DefaultProbe, PROBES_OPENED, judged};
 use pbps_db::sqlite::{Connection, OpenMode};
 use pbps_dialect::{NewKey, RebuildCheck, RebuildSequence, WrittenTable};
 use pbps_model::{
-    ForeignKey, ObjectLocalName, ReferentialAction, StoredKey, StoredLayout, TableName,
+    ForeignKey, ObjectLocalName, ReferentialAction, Restated, StoredKey, StoredLayout, TableName,
 };
 
 use super::{
@@ -403,6 +403,8 @@ fn mark() -> RebuildCheck {
         sequence: None,
         new_key: None,
         written_for_default: Vec::new(),
+        restated: Vec::new(),
+        schema_test_first: false,
     }
 }
 
@@ -1844,33 +1846,34 @@ fn a_table_with_a_foreign_key_in_or_out_is_planned_like_one_without() {
             "{table}"
         );
     }
-    // Negative: a trigger on a keyed table is still the table's own reason.
+    // Negative: a trigger on a keyed table is no reason either: the rebuild
+    // writes it again from its stored text (DEC-2950.44).
     c.execute_batch("CREATE TRIGGER t1 AFTER INSERT ON c BEGIN SELECT 1; END")
         .expect("made");
-    let why = refusal_to_plan(c, &name("c"), &StoredLayout::default(), 10)
+    assert_eq!(
+        refusal_to_plan(c, &name("c"), &StoredLayout::default(), 10).expect("reads"),
+        None
+    );
+    let kept = baseline(c, "c", "c")
         .expect("reads")
-        .expect("a trigger");
-    assert!(why.contains("`t1`"), "{why}");
+        .expect("there")
+        .restated;
+    assert!(matches!(&kept[..], [Restated { name, .. }] if name == "t1"));
 }
 
 /// Planning refuses for what the precheck refuses for, in its words; a table
-/// with none of it is let through.
+/// with none of it is let through. A trigger is no reason: it is written again
+/// (DEC-2950.44); an index no declaration holds still is.
 #[test]
 fn planning_refuses_what_the_precheck_refuses_in_the_same_words() {
     let plain = "CREATE TABLE t(a integer, b text)";
     for (sql, words) in [
         (
-            &[
-                "CREATE TABLE t(a integer, b text); CREATE TRIGGER x AFTER INSERT ON t BEGIN SELECT 1; END",
-            ][0],
-            "the trigger `x`",
-        ),
-        (
-            &["CREATE TABLE t(a integer, b text); CREATE INDEX i ON t(a)"][0],
+            "CREATE TABLE t(a integer, b text); CREATE INDEX i ON t(a)",
             "the index `i`",
         ),
         (
-            &["CREATE TABLE t(a integer, b text COLLATE NOCASE UNIQUE)"][0],
+            "CREATE TABLE t(a integer, b text COLLATE NOCASE UNIQUE)",
             "cannot write back",
         ),
     ] {
@@ -1891,6 +1894,15 @@ fn planning_refuses_what_the_precheck_refuses_in_the_same_words() {
         .to_string();
         assert!(run.contains(&why), "{sql}: {run}");
     }
+    // Negative: a trigger is no reason.
+    let mut db = database(
+        "PRAGMA foreign_keys = OFF; CREATE TABLE t(a integer, b text); \
+         CREATE TRIGGER x AFTER INSERT ON t BEGIN SELECT 1; END",
+    );
+    assert_eq!(
+        refusal_to_plan(db.connection(), &name("t"), &StoredLayout::default(), 10).expect("reads"),
+        None
+    );
     // Negative: a table with an index the layout holds, and rows under the cap.
     let mut db = database(
         &[
@@ -2023,8 +2035,8 @@ fn a_catalog_that_cannot_be_read_is_an_error_when_planning() {
 }
 
 /// One reading answers each table with what is its own, found under its name in
-/// any case: its statistics, a trigger unless the plan drops it, and a key that
-/// names it. Negative: nothing of a neighbour's is answered for a free table.
+/// any case: its statistics, the triggers it writes again, and a key that names
+/// it. Negative: nothing of a neighbour's is answered for a free table.
 #[test]
 fn one_reading_answers_each_table_with_what_is_its_own() {
     let mut db = database(
@@ -2036,36 +2048,37 @@ fn one_reading_answers_each_table_with_what_is_its_own() {
     );
     let c = db.connection();
     let tables = ["triggered", "named", "counted", "free"];
-    let why = |snapshot: &Snapshot, c: &Connection, table: &str| {
-        let layout = snapshot
-            .baseline(c, table, table)
-            .expect("reads")
-            .expect("there")
-            .layout;
-        snapshot
-            .refusal_to_plan(c, &name(table), &layout, 10)
-            .expect("reads")
-    };
     let snapshot = Snapshot::read(c).expect("reads");
-    let statistics = tables.map(|table| {
+    let read = tables.map(|table| {
         snapshot
             .baseline(c, table, table)
             .expect("reads")
             .expect("there")
-            .statistics
     });
-    assert_eq!(statistics, [false, false, true, false]);
-    let held = tables.map(|table| why(&snapshot, c, table));
-    assert!(
-        held[0].as_ref().is_some_and(|w| w.contains("`Kept`")),
-        "{held:?}"
+    assert_eq!(
+        read.each_ref().map(|found| found.statistics),
+        [false, false, true, false]
     );
-    assert_eq!(held[1], None, "a key to it is no reason: {held:?}");
-    assert_eq!(held[3], None, "{held:?}");
-
-    let dropped = snapshot.without_triggers(&["KEPT"]);
-    assert_eq!(why(&dropped, c, "triggered"), None);
-    assert_eq!(why(&dropped, c, "named"), None);
+    let restated = read.each_ref().map(|found| found.restated.len());
+    assert_eq!(
+        restated,
+        [1, 0, 0, 0],
+        "the index is the model's, not restated"
+    );
+    assert!(
+        matches!(&read[0].restated[..], [Restated { name, .. }] if name == "Kept"),
+        "{:?}",
+        read[0].restated
+    );
+    for (table, found) in tables.iter().zip(&read) {
+        assert_eq!(
+            snapshot
+                .refusal_to_plan(c, &name(table), &found.layout, 10)
+                .expect("reads"),
+            None,
+            "{table}: a trigger and a key to it are no reason"
+        );
+    }
 }
 
 /// Every question a plan asks of its candidates is answered from the one
@@ -2099,7 +2112,8 @@ fn several_tables_are_answered_from_one_reading_of_the_catalog() {
     assert_eq!(together[0].0.as_ref().expect("a").age, 0);
     assert_eq!(together[2].0.as_ref().expect("c").age, 2);
     assert!(
-        together[1].1.as_ref().expect("b").contains("`on_b`"),
+        matches!(&together[1].0.as_ref().expect("b").restated[..],
+            [Restated { name, .. }] if name == "on_b"),
         "{together:?}"
     );
     assert!(together[3].0.is_none());
@@ -2562,13 +2576,13 @@ fn a_precheck_asks_the_engine_the_same_questions_whatever_the_number_of_tables()
     let counted = |others: u32| {
         let sql: String = (0..others)
             .map(|i| {
-                format!("CREATE TABLE u{i}(x integer PRIMARY KEY, y text REFERENCES u0(x)); CREATE INDEX i{i} ON u{i}(y); ")
+                format!("CREATE TABLE u{i}(x integer PRIMARY KEY, y text REFERENCES u0(x)); CREATE INDEX i{i} ON u{i}(y); CREATE INDEX x{i} ON u{i}(lower(y)); CREATE TRIGGER g{i} AFTER INSERT ON u{i} BEGIN SELECT 1; END; ")
             })
             .collect();
         let mut db = database(
             &[
                 "PRAGMA foreign_keys = OFF; ",
-                PLAIN,
+                OWN,
                 "; CREATE TABLE own(id integer PRIMARY KEY, up int REFERENCES own); \
                  CREATE TABLE lost(a int REFERENCES nowhere); ",
                 &sql,
@@ -2583,8 +2597,14 @@ fn a_precheck_asks_the_engine_the_same_questions_whatever_the_number_of_tables()
                 ABOUT_ASKS.get(),
             )
         };
+        // The table's own objects are restated and the engine's schema test is
+        // asked: neither reads another table's.
+        let check = RebuildCheck {
+            schema_test_first: true,
+            ..restating(OWN)
+        };
         let before = now();
-        precheck(db.connection(), &mark()).expect("passes");
+        precheck(db.connection(), &check).expect("passes");
         let after = now();
         (
             after.0 - before.0,
@@ -2622,4 +2642,297 @@ fn a_precheck_of_a_table_the_database_does_not_have_says_so() {
         error.to_string().contains("the database has no such table"),
         "{error}"
     );
+}
+
+/// The mark a plan made from the database `sql` builds carries, restated
+/// objects included.
+fn restating(sql: &str) -> RebuildCheck {
+    let mut db = database(&["PRAGMA foreign_keys = OFF; ", sql].concat());
+    let found = baseline(db.connection(), "t", "t")
+        .expect(sql)
+        .expect("the table is there");
+    RebuildCheck {
+        layout: found.layout,
+        statistics: found.statistics,
+        restated: found.restated,
+        ..mark()
+    }
+}
+
+const OWN: &str = "CREATE TABLE t(a integer, b text); \
+    CREATE INDEX i_held ON t(a); CREATE INDEX i_plain ON t(b); \
+    CREATE TRIGGER tr1 AFTER INSERT ON t BEGIN SELECT 1; END; \
+    CREATE TRIGGER tr2 BEFORE UPDATE OF a ON t BEGIN SELECT 2; END";
+
+/// What a plan restates is read from the catalog by the table's own name: every
+/// trigger, in the order the database made them (DEC-2950.44). Negative: the
+/// indexes the model holds and another table's trigger are not in it.
+#[test]
+fn a_table_restates_its_triggers_in_stored_order_and_nothing_else() {
+    let other = "; CREATE TABLE o(x); CREATE TRIGGER on_o AFTER INSERT ON o BEGIN SELECT 3; END";
+    let mut db = database(&["PRAGMA foreign_keys = OFF; ", OWN, other].concat());
+    let found = baseline(db.connection(), "t", "t")
+        .expect("reads")
+        .expect("there");
+    let listed: Vec<&str> = found.restated.iter().map(|o| o.name.as_str()).collect();
+    assert_eq!(listed, ["tr1", "tr2"]);
+    assert!(found.restated[0].text.starts_with("CREATE TRIGGER tr1 "));
+    // The mark that carries them is accepted by the database it was read from.
+    assert_eq!(
+        checked(
+            &["PRAGMA foreign_keys = OFF; ", OWN].concat(),
+            &restating(OWN)
+        ),
+        Ok(())
+    );
+}
+
+/// The precheck compares the table's own triggers with the plan's, text
+/// included, and refuses by name what differs: a changed text, one the plan does
+/// not list, a listed one that is gone, triggers that stand in another order;
+/// an index no declaration holds is refused as before. Negative: the unchanged
+/// database passes.
+#[test]
+fn a_restated_object_that_is_not_what_the_plan_was_made_from_refuses_by_name() {
+    let check = restating(OWN);
+    for (change, words) in [
+        (
+            "DROP TRIGGER tr2; CREATE TRIGGER tr2 BEFORE UPDATE OF a ON t BEGIN SELECT 22; END",
+            "the trigger `tr2` was changed since the plan was made",
+        ),
+        (
+            "CREATE TRIGGER tr3 AFTER DELETE ON t BEGIN SELECT 1; END",
+            "the trigger `tr3` is on the table and the plan does not list it",
+        ),
+        (
+            "CREATE INDEX i_new ON t(lower(a))",
+            "the index `i_new` is not one the declarations hold, and would be gone",
+        ),
+        (
+            "DROP TRIGGER tr1",
+            "the trigger `tr1` the plan writes again is not on the table",
+        ),
+        (
+            "DROP TRIGGER tr1; CREATE TRIGGER tr1 AFTER INSERT ON t BEGIN SELECT 1; END",
+            "its triggers are not in the order the plan was made for",
+        ),
+    ] {
+        let made = [OWN, "; ", change].concat();
+        lost(&made, &check, words);
+    }
+}
+
+/// A plan file edited by hand carries another text than the database stores:
+/// the comparison is made before anything runs, so the text never does.
+/// Negative: the text as stored passes.
+#[test]
+fn a_hand_edited_restated_text_refuses_and_nothing_of_it_runs() {
+    let mut check = restating(OWN);
+    let Some(Restated { text, .. }) = check.restated.last_mut() else {
+        panic!("a trigger last");
+    };
+    text.push_str("; DROP TABLE t");
+    let mut db = database(
+        &[
+            "PRAGMA foreign_keys = OFF; ",
+            OWN,
+            "; INSERT INTO t VALUES (1, 'x')",
+        ]
+        .concat(),
+    );
+    let c = db.connection();
+    let version = c.query("PRAGMA schema_version", &[]).unwrap()[0]
+        .integer(0)
+        .unwrap();
+    let said = precheck(c, &check).expect_err("refused").to_string();
+    assert!(
+        said.contains("the trigger `tr2` was changed since the plan was made"),
+        "{said}"
+    );
+    let rows = c.query("SELECT count(*) FROM t", &[]).unwrap()[0]
+        .integer(0)
+        .unwrap();
+    assert_eq!(rows, 1);
+    assert_eq!(
+        c.query("PRAGMA schema_version", &[]).unwrap()[0]
+            .integer(0)
+            .unwrap(),
+        version
+    );
+    assert_eq!(
+        precheck(c, &restating(OWN)).map_err(|e| e.to_string()),
+        Ok(())
+    );
+}
+
+/// SQLite's own schema test, asked once before the plan's statements where the
+/// plan restates something: a schema that already fails it is refused by the
+/// object the engine names, since the test reports one error and could not judge
+/// what the rebuild writes again behind it. Not asked where nothing is
+/// restated. The three ways the test does not see a gone name are the engine's
+/// and are pinned here (DEC-2950.44).
+#[test]
+fn a_schema_that_already_fails_the_engines_test_is_refused_by_the_object_it_names() {
+    let base = "CREATE TABLE t(a integer, b text); CREATE TABLE o(x); \
+                CREATE TRIGGER tr1 AFTER INSERT ON t BEGIN SELECT 1; END";
+    let asked = RebuildCheck {
+        schema_test_first: true,
+        ..restating(base)
+    };
+    assert_eq!(checked(base, &asked), Ok(()));
+    let broken = [
+        base,
+        "; CREATE TRIGGER bad AFTER INSERT ON o BEGIN SELECT zz FROM t; END",
+    ]
+    .concat();
+    let said = checked(&broken, &asked).expect_err("refused");
+    assert!(
+        said.contains("the rebuild of `main.t`: SQLite's own schema test already fails")
+            && said.contains("error in trigger bad: no such column: zz"),
+        "{said}"
+    );
+    // Not asked, not refused.
+    assert_eq!(
+        checked(
+            &broken,
+            &RebuildCheck {
+                schema_test_first: false,
+                ..asked.clone()
+            }
+        ),
+        Ok(())
+    );
+    // A broken view is named too.
+    let view = [base, "; CREATE VIEW v AS SELECT zz FROM t"].concat();
+    let said = checked(&view, &asked).expect_err("refused");
+    assert!(said.contains("error in view v"), "{said}");
+    // The engine does not see these: a column named only in an UPDATE's SET or
+    // in UPDATE OF, and an unknown function.
+    for body in [
+        "CREATE TRIGGER g AFTER INSERT ON o BEGIN UPDATE t SET zz = 1; END",
+        "CREATE TRIGGER g BEFORE UPDATE OF zz ON t BEGIN SELECT 1; END",
+        "CREATE TRIGGER g AFTER INSERT ON o BEGIN SELECT nofn(1); END",
+    ] {
+        let made = [base, "; ", body].concat();
+        let own = RebuildCheck {
+            schema_test_first: true,
+            ..restating(&made)
+        };
+        assert_eq!(checked(&made, &own), Ok(()), "{body}");
+    }
+}
+
+/// The schema test runs where nothing of it is kept: the connection holds what
+/// it held (the three counters, both schema versions, the data version, the
+/// stored text of every object though one spells a column another way, the
+/// statistics), and a rebuild's other statements read the same (DEC-2950.44).
+#[test]
+fn the_schema_test_leaves_the_connection_as_it_was() {
+    let sql = "CREATE TABLE t(id integer primary key, A integer, b text, CHECK (a <> 1)); \
+        CREATE TABLE log(x); CREATE INDEX i1 ON t(\"A\", b); \
+        CREATE TRIGGER g AFTER UPDATE OF a ON t BEGIN UPDATE log SET x = new.A; END; \
+        CREATE VIEW v AS SELECT a FROM t; INSERT INTO t VALUES (1, 5, 'x'); \
+        INSERT INTO log VALUES (1); INSERT INTO log VALUES (2); ANALYZE";
+    let mut db = database(&["PRAGMA foreign_keys = OFF; ", sql].concat());
+    let c = db.connection();
+    c.execute_batch("BEGIN; INSERT INTO log VALUES (9)")
+        .unwrap();
+    let state = |c: &Connection| {
+        let one = |sql: &str| c.query(sql, &[]).unwrap()[0].integer(0).unwrap();
+        let text = |sql: &str| {
+            c.query(sql, &[]).unwrap()[0]
+                .optional_text(0)
+                .unwrap()
+                .map(str::to_owned)
+        };
+        (
+            [
+                one("SELECT last_insert_rowid()"),
+                one("SELECT changes()"),
+                one("SELECT total_changes()"),
+                one("PRAGMA main.schema_version"),
+                one("PRAGMA temp.schema_version"),
+                one("PRAGMA data_version"),
+                one("PRAGMA legacy_alter_table"),
+                one("SELECT count(*) FROM sqlite_temp_master"),
+            ],
+            text("SELECT group_concat(type || name || sql, char(10)) FROM sqlite_schema"),
+            text("SELECT group_concat(tbl || coalesce(idx, '') || stat, ';') FROM sqlite_stat1"),
+        )
+    };
+    let before = state(c);
+    let check = RebuildCheck {
+        columns: vec!["id".into(), "A".into(), "b".into()],
+        schema_test_first: true,
+        ..restating(sql)
+    };
+    assert!(!check.restated.is_empty());
+    precheck(c, &check).expect("passes");
+    assert_eq!(state(c), before);
+    // Negative: the test does rewrite the text of what spells a column another
+    // way, which is why it is not run outside a savepoint.
+    c.execute_batch("ALTER TABLE t RENAME COLUMN A TO A")
+        .unwrap();
+    assert_ne!(state(c).1, before.1);
+}
+
+/// `legacy_alter_table` on would let a broken trigger pass the test, so the test
+/// is not asked then, and that is an error and not a pass.
+#[test]
+fn the_schema_test_is_not_asked_while_legacy_alter_table_is_on() {
+    let mut db = database("PRAGMA foreign_keys = OFF; CREATE TABLE t(a integer, b text)");
+    let c = db.connection();
+    let check = RebuildCheck {
+        schema_test_first: true,
+        ..mark()
+    };
+    c.execute_batch("PRAGMA legacy_alter_table = ON").unwrap();
+    let said = precheck(c, &check).expect_err("an error").to_string();
+    assert!(said.contains("legacy_alter_table"), "{said}");
+    c.execute_batch("PRAGMA legacy_alter_table = OFF").unwrap();
+    assert!(precheck(c, &check).is_ok());
+}
+
+/// A trigger row of `sqlite_schema` whose text is NULL or a blob (a hand-made
+/// row; a number is stored as text by the column's affinity, measured) is refused by the trigger's name where the plan reads the
+/// catalog (a blob in the row-shape words of the reader, which do not name it),
+/// and the precheck refuses it too; it is never read as a trigger with no text.
+/// Negative: the same table with the text as it was is read.
+#[test]
+fn a_trigger_whose_stored_text_is_not_text_is_refused_by_name() {
+    for (what, value) in [("NULL", "NULL"), ("a blob", "x'4142'")] {
+        let mut db = database(
+            "PRAGMA foreign_keys = OFF; CREATE TABLE t(a integer, b text); \
+             CREATE TRIGGER tr1 AFTER INSERT ON t BEGIN SELECT 1; END",
+        );
+        let c = db.connection();
+        assert_eq!(
+            baseline(c, "t", "t")
+                .expect(what)
+                .expect("there")
+                .restated
+                .len(),
+            1
+        );
+        c.execute_batch(&format!(
+            "PRAGMA writable_schema = ON; UPDATE sqlite_schema SET sql = {value} \
+             WHERE name = 'tr1'; PRAGMA writable_schema = OFF"
+        ))
+        .expect("made");
+        // Planning reads the catalog, which refuses the row: by the trigger's
+        // name for NULL, and with its own row-shape words for a blob.
+        let said = baseline(c, "t", "t").expect_err(what).to_string();
+        assert!(
+            said.contains("`tr1`") || said.contains("is a blob, expected text"),
+            "{what}: {said}"
+        );
+        // The precheck refuses it: by the trigger's name for NULL, and for a blob
+        // in the row-shape words of the catalog reader, which meets it first.
+        let said = precheck(c, &mark()).expect_err(what).to_string();
+        assert!(
+            said.contains("the trigger `tr1` has no stored text a rebuild could write again")
+                || (value != "NULL" && said.contains("is a blob, expected text")),
+            "{what}: {said}"
+        );
+    }
 }

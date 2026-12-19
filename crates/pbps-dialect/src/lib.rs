@@ -539,6 +539,15 @@ pub struct RebuildCheck {
     /// whoever runs the mark asks the engine, of each, before a row is written
     /// (SQLite, DEC-3544.7).
     pub written_for_default: Vec<(pbps_model::ColumnName, String)>,
+    /// The table's triggers, which the statements write again from the stored
+    /// text the plan carries. The table must hold these and no others, in this
+    /// order, each with that text byte for byte (SQLite, DEC-2950.44).
+    pub restated: Vec<pbps_model::Restated>,
+    /// On the first rebuild of a plan that restates something: the engine's own
+    /// schema test is asked before the statements, so that a schema that fails
+    /// it already is refused by the object it names, and not blamed on what the
+    /// rebuild writes again (SQLite, DEC-2950.44).
+    pub schema_test_first: bool,
 }
 
 /// What must hold before one statement of an edit of stored table texts runs

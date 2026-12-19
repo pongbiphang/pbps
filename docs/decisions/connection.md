@@ -3152,6 +3152,10 @@ one, or cannot be read, refuses by name with nothing written:
 - a column that becomes the rowid holds no NULL, and where an added column does,
   the table holds no row (DEC-2950.28).
 
+Changed by DEC-2950.44: the third bullet is gone. The table holds the triggers
+the plan writes again from stored text, and no others, each with the plan's
+text. The fourth stands: an index no declaration holds still refuses.
+
 Apply also asks its baseline question again inside a rebuild's transaction,
 before the first statement, and refuses a database whose drift checksum is no
 longer the plan's. SPEC §7.6 promises that a change another session makes between
@@ -4412,3 +4416,85 @@ nothing, and then the trait drops the defaults.
   probe has accepted. A plan made with `--no-rehearse` prints it before the
   probe and is refused by it at apply, with the fact: the line says what the plan
   does, and apply says what the engine does instead.
+
+<a id="dec-2950-44"></a>
+
+**DEC-2950.44. A rebuild writes the triggers of its table again, from the text the database stores (#2950, item D).**
+`DROP TABLE` takes with it every trigger and every explicit index on the table
+(measured on SQLite 3.53.1 and the bundled 3.54.1, equal). A trigger on another
+table that names this one, and a view over it, survive the drop and the rename
+and still work, so they are not touched. DEC-2950.27 refused the table for a
+trigger; the maintainer decided on 2026-12-19 (#2950) that they are restated.
+Only triggers, in this decision: see the last bullet for the indexes.
+
+- **What is restated, read from the catalog.** The `sqlite_schema` rows of type
+  `trigger` whose `tbl_name` is the table (ASCII case folded), oldest first
+  (`ORDER BY rowid`), with their `sql`. Nothing of a body is read to say whose it
+  is. Triggers are restated in stored order, which keeps which fires first
+  (measured: the newest fires first, and `tr3` then `tr1` fired in that order
+  after the rebuild).
+- **The text is in the plan.** `RebuildTable.restated` (no default; a name and
+  a text each) is read when the plan is made, under the checksum. The precheck, in
+  the apply transaction and in the rehearsal, compares the table's own triggers
+  with it before any statement runs, and refuses by name a trigger the plan does
+  not list, a listed one that is gone, a text that differs byte for byte, and
+  triggers in another order. A hand-edited text therefore never runs. A plan made
+  before this field has none and is not read: no number moves (DEC-2412.2),
+  because the plan's fingerprint is made of the schema of what the plan holds,
+  which now has the field (pinned by a test). A trigger row with no text is
+  refused by the trigger's name.
+- **One list.** The differ builds it (`rebuild_fold::add_heads`, from the facts the
+  plan session reads, less the triggers the plan drops, which are gone before the
+  rebuild runs: names compare as SQLite does, ASCII case folded only, measured on
+  `é` and `É`); the emitter, the precheck and the plan's line read
+  `RebuildTable.restated` and nothing reads the facts a second time. A declared
+  trigger the plan leaves alone is restated like an undeclared one; one the plan
+  edits is dropped and made again by the plan's own module changes, as before.
+- **A table renamed in the same plan** that holds a restated trigger is refused
+  when the plan is made, by the fact that the plan renames it: the in-place
+  `RENAME` runs first (DEC-3544.4), and the stored text read before it fails to
+  run (`no such table`) while the text read after it has been rewritten by the
+  engine, in a quoting that cannot be predicted. The remedy is the maintainer's:
+  rename it in one plan and rebuild it in the next.
+- **SQLite's own schema test.** With `legacy_alter_table` off,
+  `ALTER TABLE t RENAME COLUMN c TO c` makes the engine read every view and
+  trigger of the schema again and refuse the first that fails, naming it (`error
+  in trigger g: no such column: new.zz`). It also rewrites the stored text of
+  every object that spells the column another way (measured: `a` for a column
+  declared `A` in a check, an index, a view and a trigger). So it runs in a
+  savepoint that is rolled back (`SAVEPOINT; ALTER ..; ROLLBACK TO; RELEASE`), as
+  plan statements, once, after the plan's last rebuild, and only where a rebuild
+  restated something; a rebuild that restates nothing pays nothing. Pinned by a
+  trigger that spells the first column in capitals: its stored text is byte for
+  byte after the apply, and without the savepoint it is not. Measured on the
+  apply's connection, after the rollback: `last_insert_rowid()`, `changes()`,
+  `total_changes()`, both schema versions (the main one is one higher inside the
+  savepoint), `data_version`, `legacy_alter_table`, the stored text of every
+  object, `sqlite_stat1`, `foreign_key_check`, the temporary objects and the
+  statements the tool prepares are as before; the error, when there is one, is
+  the engine's. The cost is linear and small (measured: 4 ms at 100 tables, 16 ms
+  at 800), which is why once per plan and not once per rebuild.
+- **A schema that already fails the test is refused**, by the object the engine
+  names: the test reports one error at a time, so it could not judge what the
+  rebuild writes again behind it. Asked by the precheck of the plan's first
+  rebuild, on the apply connection inside its transaction and in the rehearsal,
+  before the statements, and by no other rebuild of the plan (a test pins the
+  flag and the precheck's questions are the same whatever the number of tables).
+  With `legacy_alter_table` on the test would pass a broken trigger (measured),
+  so then it is an error and not a pass.
+- **What the test does not see**, accepted and said in the rebuild's line in the
+  plan: a column named only in an `UPDATE`'s `SET`, in `UPDATE OF`, and an
+  unknown function (measured: each passes the test and fails when the trigger
+  fires). They are the engine's, and an in-place `DROP COLUMN` has them today.
+  A test pins each.
+- **Indexes the reader leaves out stay refused, and so is every index no
+  declaration holds.** A file with an expression index or one with a collation on
+  a key in the managed set is refused before any plan (`Refusing to compare, plan
+  from, or record a partial schema`, measured), so no command reaches a rebuild
+  of a table that holds one, and writing it again would be code no command runs.
+  The refusal of DEC-2950.27 for an index no declaration holds is therefore kept
+  as it was. When the reader stops leaving such an index out, the rebuild must
+  restate it from its stored text, between the held indexes where it stood so that
+  `index_list` reads as it did (measured: restating in the reverse order reverses
+  it); `an_index_the_reader_leaves_out_refuses_the_plan_before_any_rebuild` is the
+  test that shows it.

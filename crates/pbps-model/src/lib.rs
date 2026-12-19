@@ -118,7 +118,7 @@ pub use change::{
     DetachedKind, DetachedName, Dropped, ExtensionChange, GrantChange, IndexChange, IndexPart,
     ModuleAfter, ModuleChange, ModuleEdit, NumberingKind, Part, PartAfter, PartChange,
     PartDefinition, PartitionChange, PermissionChange, PlannedChange, PolicyChange, Presence,
-    Provenance, PublicAccess, RiskClass, RoleChange, RoutineOrigin, RowAfter, RowChange,
+    Provenance, PublicAccess, Restated, RiskClass, RoleChange, RoutineOrigin, RowAfter, RowChange,
     RowSecurityOrigin, RowidColumns, SearchChange, StoredRetype, TableChange, TablePropertyChange,
     TypeChange, TypeValueChange,
 };

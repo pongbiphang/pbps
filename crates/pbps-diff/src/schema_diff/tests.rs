@@ -714,6 +714,7 @@ fn a_table_rebuild_runs_after_the_renames_and_before_a_table_is_dropped() {
     let name: pbps_model::TableName = "main.t".parse().unwrap();
     let uid: pbps_model::Uid = "t_000001".parse().unwrap();
     let rebuild = Change::Table(TableChange::RebuildTable {
+        restated: Vec::new(),
         rowid: Default::default(),
         uid: uid.clone(),
         name: name.clone(),

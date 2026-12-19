@@ -18,7 +18,7 @@ use pbps_model::{
     ValueSource,
 };
 
-use super::{Sql, column, index, local, need, qualified, statement, table};
+use super::{Sql, closed, column, index, local, need, qualified, statement, table};
 use crate::catalog::text;
 use crate::validate::{self, invalid};
 use crate::{ident, layout, types};
@@ -344,6 +344,14 @@ fn first_rebuild(changes: &[PlannedChange], head: usize) -> bool {
     })
 }
 
+/// Whether any rebuild of the plan writes an object again from its stored text.
+fn restates(changes: &[PlannedChange]) -> bool {
+    changes.iter().any(|planned| {
+        matches!(&planned.change, Change::Table(TableChange::RebuildTable { restated, .. })
+            if !restated.is_empty())
+    })
+}
+
 /// The parts of the rebuild of `table` at `head`.
 fn parts<'a>(
     changes: &'a [PlannedChange],
@@ -395,6 +403,7 @@ pub(crate) fn emit(changes: &[PlannedChange], head: usize) -> Sql {
         statistics,
         max_rows,
         rowid,
+        restated,
     }) = &changes[head].change
     else {
         return Err(invalid("this change is not a table rebuild".to_owned()));
@@ -613,6 +622,8 @@ pub(crate) fn emit(changes: &[PlannedChange], head: usize) -> Sql {
     let check = RebuildCheck {
         table: name.clone(),
         written_for_default: for_default,
+        restated: restated.clone(),
+        schema_test_first: first && restates(changes),
         columns: before.columns.keys().cloned().collect(),
         layout: (**stored).clone(),
         statistics: *statistics,
@@ -748,6 +759,11 @@ pub(crate) fn emit(changes: &[PlannedChange], head: usize) -> Sql {
             &written.indexes[index_name],
         )?);
     }
+    // The triggers are written again from the text the database stores, in the
+    // order it holds them (DEC-2950.44).
+    for object in restated {
+        out.push(statement(closed(&object.text)));
+    }
     for column in &late {
         out.extend(column::drop_column(name, column)?);
     }
@@ -756,6 +772,35 @@ pub(crate) fn emit(changes: &[PlannedChange], head: usize) -> Sql {
     // `ANALYZE "main"` alone is the whole database.
     if *statistics {
         out.push(statement(["ANALYZE ", &from].concat()));
+    }
+    // SQLite's own schema test, once for the plan, after its last rebuild: with
+    // `legacy_alter_table` off a rename of a column to itself reads every view
+    // and trigger of the schema again and refuses the first that fails, naming
+    // it. Run in a savepoint that is rolled back, which leaves the schema as it
+    // was (DEC-2950.44).
+    if restates(changes)
+        && !changes[head + 1..]
+            .iter()
+            .any(|planned| rebuilt(&planned.change).is_some())
+        && let Some(column) = after.columns.keys().next()
+    {
+        let (table, column) = (qualified(name)?, local(column.raw())?);
+        out.extend([
+            statement("SAVEPOINT pbps_schema_test".to_owned()),
+            statement(
+                [
+                    "ALTER TABLE ",
+                    &table,
+                    " RENAME COLUMN ",
+                    &column,
+                    " TO ",
+                    &column,
+                ]
+                .concat(),
+            ),
+            statement("ROLLBACK TO pbps_schema_test".to_owned()),
+            statement("RELEASE pbps_schema_test".to_owned()),
+        ]);
     }
     // Asked before the rebuild's first statement, whichever that is.
     out[0].rebuild = Some(check);

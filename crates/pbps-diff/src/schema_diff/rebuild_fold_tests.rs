@@ -182,6 +182,7 @@ fn facts(tables: &[(&str, u64)]) -> Hints {
                 layout: StoredLayout::default(),
                 statistics: false,
                 age: *age,
+                restated: Vec::new(),
             },
         );
     }
@@ -1269,4 +1270,64 @@ fn a_key_over_columns_another_key_holds_on_both_sides_is_no_block_order() {
         &facts(&[("c", 2), ("p", 1)]),
     );
     assert_eq!(said.errors, [], "dropped");
+}
+
+/// A trigger the plan drops is gone before the rebuild runs, so the rebuild
+/// writes again only the objects that stay (DEC-2950.44). Negative: with no
+/// drop, every one the database holds stays in the list, in its order.
+#[test]
+fn a_trigger_the_plan_drops_is_not_restated_by_the_rebuild() {
+    let trigger = |on: &TableName, name: &str| pbps_model::ModuleId::Trigger {
+        on: pbps_model::ObjectName::new(&on.schema, &on.name),
+        name: name.into(),
+    };
+    let module = |name: &str| pbps_model::Module {
+        kind: pbps_model::ModuleKind::Trigger,
+        description: None,
+        options: Default::default(),
+        definition: format!("AFTER INSERT ON t BEGIN SELECT '{name}'; END"),
+    };
+    let restated = |name: &str| pbps_model::Restated {
+        name: name.into(),
+        text: format!("CREATE TRIGGER {name} AFTER INSERT ON t BEGIN SELECT '{name}'; END"),
+    };
+    let mut base = side(&[("t", &[("a", "int", "a")])]);
+    let declared = side(&[("t", &[("a", "bigint", "a")])]);
+    let mut hints = facts(&[("t", 0)]);
+    let rebuild = hints.rebuilds.values_mut().next().expect("facts");
+    rebuild.restated = vec![restated("TR_DROP"), restated("tr_keep"), restated("É_x")];
+    let listed = |diffed: &Diffed| -> Vec<String> {
+        let found = diffed.changes.changes.iter().find_map(|p| {
+            let Change::Table(TableChange::RebuildTable { restated, .. }) = &p.change else {
+                return None;
+            };
+            Some(restated)
+        });
+        found
+            .expect("a rebuild")
+            .iter()
+            .map(|object| object.name.clone())
+            .collect()
+    };
+    let kept = plan(&base, &declared, &hints);
+    assert_eq!(listed(&kept), ["TR_DROP", "tr_keep", "É_x"]);
+    for name in ["tr_drop", "tr_keep", "é_x"] {
+        base.0
+            .modules
+            .insert(trigger(&name_of_t(), name), module(name));
+    }
+    // Declared keeps `tr_keep` and not `tr_drop`; names compare without case.
+    let mut declared = declared;
+    declared
+        .0
+        .modules
+        .insert(trigger(&name_of_t(), "tr_keep"), module("tr_keep"));
+    let dropped = plan(&base, &declared, &hints);
+    // SQLite folds the case of ASCII letters only (measured, `ident::same`): the
+    // plan drops `é_x`, which is not `É_x`, so `É_x` is still restated.
+    assert_eq!(listed(&dropped), ["tr_keep", "É_x"]);
+}
+
+fn name_of_t() -> TableName {
+    name("t")
 }

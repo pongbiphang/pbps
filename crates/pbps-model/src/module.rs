@@ -1213,6 +1213,10 @@ pub struct RebuildFacts {
     /// The table's `CREATE TABLE` as the database stores it, which an edit of
     /// its stored types is written from (#3485). `None` where none was read.
     pub text: Option<String>,
+    /// The table's triggers, as the database stores them, in the order they are
+    /// written again. The differ drops from it the triggers the plan drops and
+    /// puts the rest in the rebuild (DEC-2950.44).
+    pub restated: Vec<crate::Restated>,
 }
 
 impl Hints {
