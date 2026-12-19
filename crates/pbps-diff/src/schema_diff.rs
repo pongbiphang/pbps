@@ -818,6 +818,7 @@ pub(crate) fn diff_partial_rebuilding(
         base,
         declared,
         &index.declared,
+        &renames,
         dialect,
         hints,
         &mut changes,

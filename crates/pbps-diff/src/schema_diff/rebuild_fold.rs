@@ -12,9 +12,11 @@
 //! entry is left as the changes found it, so the engine refuses them by name:
 //! an offline plan writes no rebuild.
 //!
-//! A rebuild is planned only where the plan keeps its table's name and every
-//! standing column under its name ([`refuse_beside_columns`], DEC-2950.42). A
-//! column `ADD COLUMN` takes may be added beside it (DEC-3544.1).
+//! A rebuild is planned only where the plan keeps every standing column of its
+//! table under its name ([`refuse_beside_columns`], DEC-2950.42). A column
+//! `ADD COLUMN` takes may be added beside it (DEC-3544.1), and the table may be
+//! renamed: the engine's own rename runs first and the rebuild writes the table
+//! under its new name (DEC-3544.4).
 //!
 //! Where all a plan would rebuild for is retypes the dialect can write into the
 //! stored definitions ([`Dialect::retype_stored`]), it gets one
@@ -48,6 +50,7 @@ pub(super) fn add_heads(
     base: Side<'_>,
     declared: Side<'_>,
     identity: &pbps_model::IdsIndex<'_>,
+    renames: &Renames,
     dialect: &(impl Dialect + ?Sized),
     hints: &Hints,
     changes: &mut Vec<Change>,
@@ -109,7 +112,10 @@ pub(super) fn add_heads(
             continue;
         };
         let uid = uid.clone();
-        let before = comparable(stood.clone(), dialect);
+        // As the plan's renames leave it, so that every name a key spells (its
+        // own table's, a parent's) is the one the declarations spell
+        // (DEC-3544.4).
+        let before = comparable(renames.apply(stood, base_name).into_owned(), dialect);
         let mut after = comparable(declares.clone(), dialect);
         keep_key_name(&before, &mut after);
         let rowid =
@@ -302,8 +308,9 @@ pub fn unplanned_rebuilds(
         .collect()
 }
 
-/// The table whose standing columns, column names or own name `change` moves,
-/// under the name the plan declares. A column `ADD COLUMN` takes is appended
+/// The table whose standing columns or column names `change` moves, under the
+/// name the plan declares. A rename of the table moves none: the engine's own
+/// statement runs ahead of the rebuild (DEC-3544.4). A column `ADD COLUMN` takes is appended
 /// and moves none; one that only a rebuild could add counts (DEC-3544.1). A
 /// column `DROP COLUMN` takes leaves the others where they are and moves none
 /// either, unless it is named like the rowid (DEC-3544.2). A column dropped and
@@ -318,9 +325,6 @@ fn moved<'a>(change: &'a Change, dialect: &(impl Dialect + ?Sized)) -> Option<&'
     }
     if let Change::Column(ColumnChange::DropColumn { column, .. }) = change {
         return dialect.needs_table_rebuild(change).then_some(&column.table);
-    }
-    if let Change::Table(TableChange::RenameTable { to, .. }) = change {
-        return Some(to);
     }
     None
 }
@@ -381,8 +385,6 @@ fn why_beside(moves: &[&Change], rest: &[&Change], dialect: &(impl Dialect + ?Si
                 from.shown(),
                 to.shown()
             ));
-        } else if let Change::Table(TableChange::RenameTable { from, .. }) = change {
-            said.push(format!("rename the table from `{}`", from.shown()));
         }
     }
     let said = said.join(", ");
@@ -404,7 +406,7 @@ fn why_beside(moves: &[&Change], rest: &[&Change], dialect: &(impl Dialect + ?Si
     }
     format!(
         "the plan would {said}, beside what needs the table rebuilt ({}), and a rebuild is planned \
-         only where the table keeps its name and every column under its name; make the column or \
+         only where the table keeps every column under its name; make the column or \
          name change and the other changes in separate plans; each plan is checked when it is \
          made, and may itself be refused (#3544)",
         needing.join(", ")

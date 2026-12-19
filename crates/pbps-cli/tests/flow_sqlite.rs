@@ -2279,8 +2279,8 @@ fn dropped(p: &SqliteProject, object: &str) {
 
 /// What every refusal beside a column or name change ends with, but where the
 /// change is itself what only a rebuild makes. It promises no other plan.
-const SEPARATE: &str = "and a rebuild is planned only where the table keeps its name and every \
-                        column under its name; make the column or name change and the other \
+const SEPARATE: &str = "and a rebuild is planned only where the table keeps every column under \
+                        its name; make the column or name change and the other \
                         changes in separate plans; each plan is checked when it is made, and may \
                         itself be refused (#3544) (DEC-2950.42)";
 
@@ -2291,13 +2291,11 @@ fn not_built(said: &str) -> String {
     )
 }
 
-/// A rebuild is planned only where the table keeps its name and every column
-/// under its name (DEC-2950.42). Here two plans make the same difference, which
-/// the refusal does not promise.
+/// A rebuild is planned only where the table keeps every column under its name
+/// (DEC-2950.42). Here two plans make the same difference, which the refusal
+/// does not promise. A renamed table is no such change (DEC-3544.4).
 #[test]
-fn a_column_or_name_change_beside_a_rebuild_is_refused_and_two_plans_make_it() {
-    let retyped = "  a: {type: text}\n  b: {type: text}\n";
-
+fn a_column_change_beside_a_rebuild_is_refused_and_two_plans_make_it() {
     // A renamed column: the rename first, then the retype.
     let renamed = "  a: {type: text}\n  z: {type: text}\n";
     let p = a_and_b("two-rename", "");
@@ -2314,17 +2312,6 @@ fn a_column_or_name_change_beside_a_rebuild_is_refused_and_two_plans_make_it() {
     declare(&p, &[("t", renamed, "")], &[]);
     one_plan(&p, "retype.plan.json", "narrowing,table-rebuild");
     assert_eq!(names(&p.db, "SELECT z || typeof(a) FROM t"), ["xtext"]);
-
-    // A renamed table. A dropped column stands beside the rebuild (DEC-3544.2).
-    let p = a_and_b("two-table", "");
-    p.remove_schema("main.t.yml");
-    p.write_schema("main.u.yml", &renaming_table("u", retyped, ""));
-    let out = p.pbps(&["intent", "--rename-table", "main.t", "main.u"]);
-    assert_eq!(code(&out), 0, "{}", stderr(&out));
-    refused_beside(
-        &p,
-        "the plan would rename the table from `main.t`, beside what needs the table rebuilt",
-    );
 }
 
 /// A table with no key of its own, so that a row's rowid is no column's value;
@@ -6628,6 +6615,53 @@ fn a_plan_that_would_change_which_child_is_newer_is_refused_while_it_is_made() {
     assert!(wrote, "{said}");
 }
 
+/// The order of the tables is the database's: a table renamed beside its rebuild
+/// is read under the name the database holds, and the plan that would change
+/// which child is newer is still refused, naming it as the database does
+/// (DEC-3544.4). Negative: the same plan without the rename is refused alike.
+#[test]
+fn a_renamed_table_is_still_held_to_the_order_of_the_children_of_its_parent() {
+    let child = |name: &str, b: &str| {
+        format!(
+            "table: main.{name}\ncolumns:\n  a: {{type: integer, nullable: false}}\n  b: {{type: {b}}}\n\
+             primary_key: [a]\nforeign_keys:\n  t_p:\n    columns: [a]\n    references: main.p(id)\n    \
+             on_delete: cascade\n"
+        )
+    };
+    for rename in [false, true] {
+        let p = SqliteProject::new(&format!("newer-child-rename-{rename}"));
+        p.write_schema(
+            "main.p.yml",
+            "table: main.p\ncolumns:\n  id: {type: integer, nullable: false}\nprimary_key: [id]\n",
+        );
+        p.write_schema("main.t.yml", &child("t", "text"));
+        p.write_schema("main.y.yml", Y.1);
+        identities(&p);
+        let boot = p.pbps(&["bootstrap", "--db", p.db_str(), "--create"]);
+        assert_eq!(code(&boot), 0, "{}", stderr(&boot));
+        committed(&p);
+        if rename {
+            p.remove_schema("main.t.yml");
+            p.write_schema("main.s.yml", &child("s", "integer"));
+            p.write_schema("main.y.yml", &Y.1.replace("main.t(a)", "main.s(a)"));
+            let out = p.pbps(&["intent", "--rename-table", "main.t", "main.s"]);
+            assert_eq!(code(&out), 0, "{}", stderr(&out));
+        } else {
+            p.write_schema("main.t.yml", &child("t", "integer"));
+        }
+        let (rc, said, wrote) = plan_db(&p, "newer.plan.json");
+        assert_ne!(rc, 0, "{rename}: {said}");
+        for words in [
+            "`main.t` and `main.y` both have foreign keys to `p`",
+            "`y` was made after `t`",
+            "nothing was planned",
+        ] {
+            assert!(said.contains(words), "{rename}: {words}: {said}");
+        }
+        assert!(!wrote, "a refused plan is not written");
+    }
+}
+
 /// A parent's primary key moves while its old key stays unique: the child's key
 /// still finds its parent, so the child is not rebuilt (DEC-2950.43).
 #[test]
@@ -7463,4 +7497,604 @@ fn a_check_the_plan_drops_that_reads_the_replaced_column_is_judged_by_the_engine
         names(&p.db, "SELECT name FROM pragma_table_xinfo('t')"),
         ["a", "b", "c"]
     );
+}
+
+const RENAME_ALLOW: &str = "rename,destructive,narrowing,constraint,table-rebuild";
+
+/// The declarations of a table `name` of `id`, `a` (of type `a`) and `b`, an
+/// index on `a`, a child table that references it, a view and a trigger of
+/// another table that read it, as they read it under `name`.
+fn renamed_files(p: &SqliteProject, name: &str, a: &str) {
+    p.write_schema(
+        &format!("main.{name}.yml"),
+        &format!(
+            "table: main.{name}\ncolumns:\n  id: {{type: integer, nullable: false}}\n  a: {{type: {a}}}\n  \
+             b: {{type: text}}\nprimary_key: [id]\nindexes:\n  ix_a: {{columns: [a]}}\n"
+        ),
+    );
+    p.write_schema(
+        "main.k.yml",
+        &format!(
+            "table: main.k\ncolumns:\n  id: {{type: integer, nullable: false}}\n  r: {{type: integer}}\n\
+             primary_key: [id]\nforeign_keys:\n  fk_r:\n    columns: [r]\n    references: main.{name}(id)\n"
+        ),
+    );
+    p.write_schema(
+        "main.log.yml",
+        "table: main.log\ncolumns:\n  v: {type: text}\n",
+    );
+    p.write_schema(
+        "main.v.yml",
+        &format!("view: main.v\ndefinition: |-\n  SELECT a, b FROM main.{name}\n"),
+    );
+    p.write_schema(
+        "main.k_log.yml",
+        &format!(
+            "trigger: main.k_log\non: main.k\ndefinition: AFTER INSERT ON k BEGIN INSERT INTO log \
+             SELECT b FROM {name} WHERE id = NEW.r; END\n"
+        ),
+    );
+}
+
+/// What the database of [`renamed_files`] holds and answers under `name`, with
+/// the trigger fired once.
+fn renamed_readings(p: &SqliteProject, name: &str) -> Vec<Vec<String>> {
+    exec_sqlite(&p.db, "INSERT INTO k VALUES (9, 1)");
+    [
+        "SELECT sql FROM sqlite_schema WHERE sql IS NOT NULL \
+         AND substr(name, 1, 7) <> '__pbps_' ORDER BY name"
+            .to_owned(),
+        format!(
+            "SELECT rowid || ':' || quote(id) || quote(a) || quote(b) FROM {name} ORDER BY rowid"
+        ),
+        "SELECT count(*) || '' FROM pragma_foreign_key_check".to_owned(),
+        "SELECT integrity_check FROM pragma_integrity_check".to_owned(),
+        "SELECT a || b FROM v ORDER BY a".to_owned(),
+        "SELECT v FROM log".to_owned(),
+        "SELECT name FROM sqlite_schema WHERE name IN ('t', 'w') ORDER BY name".to_owned(),
+    ]
+    .iter()
+    .map(|sql| names(&p.db, sql))
+    .collect()
+}
+
+fn renamed_start(tag: &str) -> SqliteProject {
+    let p = SqliteProject::new(tag);
+    renamed_files(&p, "t", "integer");
+    assert_eq!(code(&p.pbps(&["plan"])), 0);
+    let boot = p.pbps(&["bootstrap", "--db", p.db_str(), "--create"]);
+    assert_eq!(code(&boot), 0, "{}", stderr(&boot));
+    exec_sqlite(
+        &p.db,
+        "INSERT INTO t(rowid, id, a, b) VALUES (7, 1, 10, 'x'), (40, 2, 20, 'y'); \
+         INSERT INTO log VALUES ('seed')",
+    );
+    committed(&p);
+    p
+}
+
+/// Moves the table to its new name in the declarations and records the rename.
+fn renamed_to_w(p: &SqliteProject, a: &str) {
+    p.remove_schema("main.t.yml");
+    renamed_files(p, "w", a);
+    let out = p.pbps(&["intent", "--rename-table", "main.t", "main.w"]);
+    assert_eq!(code(&out), 0, "{}", stderr(&out));
+}
+
+/// A table renamed beside a retype is made by one plan, and it leaves what the
+/// two plans leave: the engine's own rename first, which rewrites the index, the
+/// view, the child's key and the trigger, and then the rebuild under the new
+/// name (DEC-3544.4).
+#[test]
+fn one_plan_renames_a_table_beside_a_rebuild_as_the_two_plans_do() {
+    let one = renamed_start("rn-one");
+    renamed_to_w(&one, "text");
+    one_plan(&one, "one.plan.json", RENAME_ALLOW);
+    // The rename is ahead of the rebuild: the table is never made under its new
+    // name, which would leave the view, the key and the trigger on the old one.
+    let text = std::fs::read_to_string(one.dir.join("one.plan.json")).unwrap();
+    let (rename, rebuild) = (
+        text.find("\"op\": \"rename_table\""),
+        text.find("\"op\": \"rebuild_table\""),
+    );
+    assert!(rename.is_some() && rename < rebuild, "{text}");
+    let two = renamed_start("rn-two");
+    renamed_to_w(&two, "integer");
+    one_plan(&two, "first.plan.json", RENAME_ALLOW);
+    renamed_files(&two, "w", "text");
+    one_plan(&two, "second.plan.json", RENAME_ALLOW);
+    let made = renamed_readings(&one, "w");
+    assert_eq!(made, renamed_readings(&two, "w"));
+    assert_eq!(made[2], ["0"]);
+    assert_eq!(made[3], ["ok"]);
+    assert_eq!(made[1].len(), 2);
+    assert_eq!(made[6], ["w"]);
+}
+
+fn renamed_table_file(p: &SqliteProject, name: &str, columns: &str) {
+    p.write_schema(
+        &format!("main.{name}.yml"),
+        &format!(
+            "table: main.{name}\ncolumns:\n  id: {{type: integer, nullable: false}}\n{columns}\
+             primary_key: [id]\nindexes:\n  ix_a: {{columns: [a]}}\n"
+        ),
+    );
+}
+
+/// A table renamed beside every change a rebuild can stand beside: a retype, a
+/// dropped column, a replaced one and an added one. One plan runs the engine's
+/// statements under the name the table has when they run, and leaves what the
+/// two plans leave (DEC-3544.4).
+#[test]
+fn a_renamed_table_takes_the_in_place_drop_add_and_replace_beside_its_rebuild() {
+    let start = "  a: {type: integer}\n  b: {type: text}\n  c: {type: text}\n";
+    let end = "  a: {type: text}\n  c: {type: integer}\n  e: {type: text}\n";
+    let without_c = "  a: {type: integer}\n";
+    let build = |tag: &str| {
+        let p = SqliteProject::new(tag);
+        renamed_table_file(&p, "t", start);
+        assert_eq!(code(&p.pbps(&["plan"])), 0);
+        let boot = p.pbps(&["bootstrap", "--db", p.db_str(), "--create"]);
+        assert_eq!(code(&boot), 0, "{}", stderr(&boot));
+        exec_sqlite(
+            &p.db,
+            "INSERT INTO t(rowid, id, a, b, c) VALUES (7, 1, 10, 'x', 'p'), (40, 2, 20, 'y', 'q')",
+        );
+        committed(&p);
+        p
+    };
+    let rename = |p: &SqliteProject, columns: &str| {
+        p.remove_schema("main.t.yml");
+        renamed_table_file(p, "w", columns);
+        let out = p.pbps(&["intent", "--rename-table", "main.t", "main.w"]);
+        assert_eq!(code(&out), 0, "{}", stderr(&out));
+    };
+    let more = [
+        "SELECT rowid || ':' || quote(id) || quote(a) || quote(c) FROM w ORDER BY rowid",
+        "SELECT name FROM pragma_table_xinfo('w')",
+        "SELECT sql FROM sqlite_schema WHERE sql IS NOT NULL AND substr(name, 1, 7) <> '__pbps_' \
+         ORDER BY name",
+        "SELECT integrity_check FROM pragma_integrity_check",
+    ];
+    let read = |p: &SqliteProject| -> Vec<Vec<String>> {
+        more.iter().map(|sql| names(&p.db, sql)).collect()
+    };
+    // One plan: the rename is recorded, the column leaves, and is declared anew.
+    let one = build("rn-all-one");
+    one.remove_schema("main.t.yml");
+    renamed_table_file(&one, "w", without_c);
+    let out = one.pbps(&[
+        "intent",
+        "--rename-table",
+        "main.t",
+        "main.w",
+        "--drop",
+        "main.w.b",
+        "gone",
+        "--drop",
+        "main.w.c",
+        "gone",
+    ]);
+    assert_eq!(code(&out), 0, "{}", stderr(&out));
+    one.pbps(&["plan"]);
+    renamed_table_file(&one, "w", end);
+    one_plan(&one, "one.plan.json", RENAME_ALLOW);
+    // Two plans: the rename, then the rest.
+    let two = build("rn-all-two");
+    rename(&two, start);
+    one_plan(&two, "first.plan.json", RENAME_ALLOW);
+    renamed_table_file(&two, "w", without_c);
+    let out = two.pbps(&[
+        "intent", "--drop", "main.w.b", "gone", "--drop", "main.w.c", "gone",
+    ]);
+    assert_eq!(code(&out), 0, "{}", stderr(&out));
+    two.pbps(&["plan"]);
+    renamed_table_file(&two, "w", end);
+    one_plan(&two, "second.plan.json", RENAME_ALLOW);
+    let made = read(&one);
+    assert_eq!(made, read(&two));
+    assert_eq!(made[1], ["id", "a", "c", "e"]);
+}
+
+/// A table cannot take a name another table of the declarations holds, or one
+/// it frees in the same revision, with or without a rebuild beside it: the
+/// rename intent refuses it, as it does for the two plans (DEC-3544.4).
+#[test]
+fn a_table_renamed_onto_a_name_another_table_leaves_is_refused_beside_a_rebuild_too() {
+    for (tag, retyped) in [("plain", "integer"), ("beside-a-retype", "text")] {
+        let p = SqliteProject::new(&format!("rn-onto-{tag}"));
+        renamed_table_file(&p, "t", "  a: {type: integer}\n  b: {type: text}\n");
+        p.write_schema(
+            "main.u.yml",
+            "table: main.u\ncolumns:\n  id: {type: integer, nullable: false}\n  q: {type: text}\n\
+             primary_key: [id]\n",
+        );
+        assert_eq!(code(&p.pbps(&["plan"])), 0);
+        let boot = p.pbps(&["bootstrap", "--db", p.db_str(), "--create"]);
+        assert_eq!(code(&boot), 0, "{}", stderr(&boot));
+        committed(&p);
+        // `t` takes the name `u`, which the old `u` is dropped from.
+        p.remove_schema("main.t.yml");
+        renamed_table_file(
+            &p,
+            "u",
+            &format!("  a: {{type: {retyped}}}\n  b: {{type: text}}\n"),
+        );
+        let out = p.pbps(&[
+            "intent",
+            "--rename-table",
+            "main.t",
+            "main.u",
+            "--drop-table",
+            "main.u",
+            "gone",
+        ]);
+        let said = format!("{}{}", stdout(&out), stderr(&out));
+        assert_ne!(code(&out), 0, "{tag}: {said}");
+        assert!(
+            said.contains("rename target main.u already exists in the declarations"),
+            "{tag}: {said}"
+        );
+    }
+}
+
+/// The files removed, the files the project starts from, those it holds after
+/// the rename alone, and those it ends with.
+type RenamedSteps<'a> = (
+    &'a [&'a str],
+    &'a [(&'a str, String)],
+    &'a [(&'a str, String)],
+    &'a [(&'a str, String)],
+);
+
+/// A project built from `start`, then taken to `end` by one plan and by two (the
+/// rename first, `after_rename` being what that plan leaves declared), each on
+/// a project of its own. Returns what the one plan leaves, equal to what the
+/// two leave: the schema text of every object, the rows with their rowids, and
+/// what the engine's own checks find.
+fn renamed_one_against_two(
+    tag: &str,
+    (removed, start, after_rename, end): RenamedSteps,
+    intent: &[&str],
+    rows: &str,
+    queries: &[&str],
+) -> Vec<Vec<String>> {
+    let build = |route: &str| {
+        let p = SqliteProject::new(&format!("{tag}-{route}"));
+        for (file, text) in start {
+            p.write_schema(file, text);
+        }
+        assert_eq!(code(&p.pbps(&["plan"])), 0);
+        let boot = p.pbps(&["bootstrap", "--db", p.db_str(), "--create"]);
+        assert_eq!(code(&boot), 0, "{}", stderr(&boot));
+        exec_sqlite(&p.db, rows);
+        committed(&p);
+        for file in removed {
+            p.remove_schema(file);
+        }
+        p
+    };
+    let intend = |p: &SqliteProject| {
+        let mut args = vec!["intent"];
+        args.extend_from_slice(intent);
+        let out = p.pbps(&args);
+        assert_eq!(code(&out), 0, "{}", stderr(&out));
+    };
+    let two = build("two");
+    for (file, text) in after_rename {
+        two.write_schema(file, text);
+    }
+    intend(&two);
+    one_plan(&two, "first.plan.json", RENAME_ALLOW);
+    for (file, text) in end {
+        two.write_schema(file, text);
+    }
+    one_plan(&two, "second.plan.json", RENAME_ALLOW);
+    let one = build("one");
+    for (file, text) in end {
+        one.write_schema(file, text);
+    }
+    intend(&one);
+    one_plan(&one, "one.plan.json", RENAME_ALLOW);
+    let read = |p: &SqliteProject| -> Vec<Vec<String>> {
+        [
+            "SELECT sql FROM sqlite_schema WHERE sql IS NOT NULL AND substr(name, 1, 7) <> '__pbps_' \
+             ORDER BY name",
+            "SELECT count(*) || '' FROM pragma_foreign_key_check",
+            "SELECT integrity_check FROM pragma_integrity_check",
+        ]
+        .iter()
+        .chain(queries)
+        .map(|sql| names(&p.db, sql))
+        .collect()
+    };
+    let made = read(&one);
+    assert_eq!(made, read(&two), "{tag}");
+    assert_eq!(made[1], ["0"], "{tag}");
+    assert_eq!(made[2], ["ok"], "{tag}");
+    made
+}
+
+fn yaml_table(name: &str, columns: &str, rest: &str) -> String {
+    format!(
+        "table: main.{name}\ncolumns:\n  id: {{type: integer, nullable: false}}\n{columns}\
+         primary_key: [id]\n{rest}"
+    )
+}
+
+fn fk_to(table: &str, column: &str, name: &str) -> String {
+    format!("foreign_keys:\n  {name}:\n    columns: [{column}]\n    references: main.{table}(id)\n")
+}
+
+/// What a plan that renames tables beside a rebuild must leave as two plans do,
+/// whatever the foreign keys of the tables say of the names they held: the key
+/// of the rebuilt table to itself, the key of a rebuilt child to a renamed
+/// parent, and a renamed child to a renamed parent (DEC-3544.4).
+const INT_A: &str = "  a: {type: integer}\n";
+const TEXT_A: &str = "  a: {type: text}\n";
+const PAR: &str = "  par: {type: integer}\n";
+const PID: &str = "  pid: {type: integer}\n";
+
+fn own_key(name: &str, a: &str) -> String {
+    yaml_table(name, &format!("{a}{PAR}"), &fk_to(name, "par", "fk_self"))
+}
+
+fn child_of(name: &str, a: &str, to: &str) -> String {
+    yaml_table(name, &format!("{a}{PID}"), &fk_to(to, "pid", "fk_p"))
+}
+
+fn parent_x(name: &str, x: &str) -> String {
+    yaml_table(name, &format!("  x: {{type: {x}}}\n"), "")
+}
+
+#[test]
+fn a_renamed_table_that_references_itself_is_rebuilt_as_two_plans_do() {
+    let made = renamed_one_against_two(
+        "rn-self",
+        (
+            &["main.t.yml"],
+            &[("main.t.yml", own_key("t", INT_A))],
+            &[("main.w.yml", own_key("w", INT_A))],
+            &[("main.w.yml", own_key("w", TEXT_A))],
+        ),
+        &["--rename-table", "main.t", "main.w"],
+        "INSERT INTO t(rowid, id, a, par) VALUES (7, 1, 10, NULL), (40, 2, 20, 1)",
+        &["SELECT rowid || ':' || quote(a) || quote(par) FROM w ORDER BY rowid"],
+    );
+    assert_eq!(made[3].len(), 2);
+}
+
+#[test]
+fn a_rebuilt_child_of_a_renamed_parent_is_rebuilt_as_two_plans_do() {
+    for (tag, x_end) in [
+        ("rn-child-of-renamed", "integer"),
+        ("rn-child-of-rebuilt", "text"),
+    ] {
+        let made = renamed_one_against_two(
+            tag,
+            (
+                &["main.p.yml"],
+                &[
+                    ("main.p.yml", parent_x("p", "integer")),
+                    ("main.c.yml", child_of("c", INT_A, "p")),
+                ],
+                &[
+                    ("main.q.yml", parent_x("q", "integer")),
+                    ("main.c.yml", child_of("c", INT_A, "q")),
+                ],
+                &[
+                    ("main.q.yml", parent_x("q", x_end)),
+                    ("main.c.yml", child_of("c", TEXT_A, "q")),
+                ],
+            ),
+            &["--rename-table", "main.p", "main.q"],
+            "INSERT INTO p(rowid, id, x) VALUES (3, 1, 5); \
+             INSERT INTO c(rowid, id, a, pid) VALUES (7, 1, 10, 1)",
+            &["SELECT rowid || ':' || quote(a) || quote(pid) FROM c ORDER BY rowid"],
+        );
+        assert_eq!(made[3].len(), 1, "{tag}");
+    }
+}
+
+#[test]
+fn a_renamed_rebuilt_child_of_a_renamed_parent_is_rebuilt_as_two_plans_do() {
+    let made = renamed_one_against_two(
+        "rn-child-renamed-too",
+        (
+            &["main.p.yml", "main.c.yml"],
+            &[
+                ("main.p.yml", parent_x("p", "integer")),
+                ("main.c.yml", child_of("c", INT_A, "p")),
+            ],
+            &[
+                ("main.q.yml", parent_x("q", "integer")),
+                ("main.d.yml", child_of("d", INT_A, "q")),
+            ],
+            &[
+                ("main.q.yml", parent_x("q", "integer")),
+                ("main.d.yml", child_of("d", TEXT_A, "q")),
+            ],
+        ),
+        &[
+            "--rename-table",
+            "main.p",
+            "main.q",
+            "--rename-table",
+            "main.c",
+            "main.d",
+        ],
+        "INSERT INTO p(rowid, id, x) VALUES (3, 1, 5); \
+         INSERT INTO c(rowid, id, a, pid) VALUES (7, 1, 10, 1)",
+        &["SELECT rowid || ':' || quote(a) || quote(pid) FROM d ORDER BY rowid"],
+    );
+    assert_eq!(made[3].len(), 1);
+}
+
+/// Text that spells the table's own old name is not read by the plan: an index
+/// predicate that qualifies a column by the old name is carried by the engine's
+/// rename and written back, as in two plans; a check that names its own table is
+/// refused by the rebuild itself, in the plan that rebuilds it, in one plan and
+/// in two alike (DEC-3544.4).
+#[test]
+fn text_that_spells_the_old_name_of_a_renamed_table_is_as_in_two_plans() {
+    let make =
+        |name: &str, a: &str, rest: &str| yaml_table(name, &format!("  a: {{type: {a}}}\n"), rest);
+    let predicate = |on: &str| format!("indexes:\n  ix: {{columns: [a], where: \"{on}.a > 0\"}}\n");
+    let made = renamed_one_against_two(
+        "rn-text-index",
+        (
+            &["main.t.yml"],
+            &[("main.t.yml", make("t", "integer", &predicate("t")))],
+            &[("main.w.yml", make("w", "integer", &predicate("w")))],
+            &[("main.w.yml", make("w", "text", &predicate("w")))],
+        ),
+        &["--rename-table", "main.t", "main.w"],
+        "INSERT INTO t(rowid, id, a) VALUES (7, 1, 10)",
+        &["SELECT rowid || ':' || quote(a) FROM w"],
+    );
+    assert_eq!(made[3], ["1:'10'"]);
+
+    // Negative: the check that names its own table is refused where it is
+    // rebuilt, with the words of the rebuild, and the two plans' second one is
+    // refused the same.
+    let check = |on: &str| format!("checks:\n  ck: {{expression: \"{on}.a > 0\"}}\n");
+    let words = "a check that names its own table";
+    let p = SqliteProject::new("rn-text-check");
+    p.write_schema("main.t.yml", &make("t", "integer", &check("t")));
+    assert_eq!(code(&p.pbps(&["plan"])), 0);
+    let boot = p.pbps(&["bootstrap", "--db", p.db_str(), "--create"]);
+    assert_eq!(code(&boot), 0, "{}", stderr(&boot));
+    committed(&p);
+    p.remove_schema("main.t.yml");
+    p.write_schema("main.w.yml", &make("w", "text", &check("w")));
+    let out = p.pbps(&["intent", "--rename-table", "main.t", "main.w"]);
+    assert_eq!(code(&out), 0, "{}", stderr(&out));
+    p.pbps(&["plan"]);
+    committed(&p);
+    refused_against_the_database(&p, words);
+    p.write_schema("main.w.yml", &make("w", "integer", &check("w")));
+    one_plan(&p, "first.plan.json", RENAME_ALLOW);
+    p.write_schema("main.w.yml", &make("w", "text", &check("w")));
+    p.pbps(&["plan"]);
+    committed(&p);
+    refused_against_the_database(&p, words);
+}
+
+fn keyed_parent(pk: &str) -> String {
+    format!(
+        "table: main.p\ncolumns:\n  {pk}: {{type: integer, nullable: false}}\n  x: {{type: integer}}\n\
+         primary_key: [{pk}]\n"
+    )
+}
+
+/// A parent's referenced column renamed beside a rebuilt child is made as the
+/// two plans make it: the engine's rename carries the child's key, and the
+/// child's rebuild writes the key under the new name. Also where the parent is
+/// renamed too (DEC-3544.4).
+#[test]
+fn a_renamed_parent_column_beside_a_rebuilt_child_is_made_as_two_plans_do() {
+    let child = |a: &str, parent: &str, pk: &str| {
+        format!(
+            "table: main.c\ncolumns:\n  id: {{type: integer, nullable: false}}\n  a: {{type: {a}}}\n  \
+             pid: {{type: integer}}\nprimary_key: [id]\nforeign_keys:\n  fk_p:\n    columns: [pid]\n    \
+             references: main.{parent}({pk})\n"
+        )
+    };
+    let parent = |name: &str, pk: &str| keyed_parent(pk).replace("main.p", &format!("main.{name}"));
+    let rows = "INSERT INTO p(rowid, id, x) VALUES (3, 1, 5); \
+                INSERT INTO c(rowid, id, a, pid) VALUES (7, 1, 10, 1)";
+    let made = renamed_one_against_two(
+        "rn-pcol",
+        (
+            &[],
+            &[
+                ("main.p.yml", parent("p", "id")),
+                ("main.c.yml", child("integer", "p", "id")),
+            ],
+            &[
+                ("main.p.yml", parent("p", "pk")),
+                ("main.c.yml", child("integer", "p", "pk")),
+            ],
+            &[
+                ("main.p.yml", parent("p", "pk")),
+                ("main.c.yml", child("text", "p", "pk")),
+            ],
+        ),
+        &["--rename", "main.p.id", "pk"],
+        rows,
+        &["SELECT rowid || ':' || quote(a) || quote(pid) FROM c"],
+    );
+    assert_eq!(made[3], ["1:'10'1"]);
+    // The parent renamed too.
+    let made = renamed_one_against_two(
+        "rn-pcol-table",
+        (
+            &["main.p.yml"],
+            &[
+                ("main.p.yml", parent("p", "id")),
+                ("main.c.yml", child("integer", "p", "id")),
+            ],
+            &[
+                ("main.q.yml", parent("q", "pk")),
+                ("main.c.yml", child("integer", "q", "pk")),
+            ],
+            &[
+                ("main.q.yml", parent("q", "pk")),
+                ("main.c.yml", child("text", "q", "pk")),
+            ],
+        ),
+        &[
+            "--rename-table",
+            "main.p",
+            "main.q",
+            "--rename",
+            "main.q.id",
+            "pk",
+        ],
+        rows,
+        &["SELECT rowid || ':' || quote(a) || quote(pid) FROM c"],
+    );
+    assert_eq!(made[3], ["1:'10'1"]);
+}
+
+/// The order of the children is read under the names the database holds, the
+/// parent's column included: a plan that renames the parent's key column and
+/// rebuilds its older child is refused while it is made, with or without the
+/// rehearsal, and no plan file is saved for `apply` to refuse (DEC-3544.4).
+#[test]
+fn the_order_of_children_is_read_under_the_parent_columns_the_database_holds() {
+    let t = |b: &str, pk: &str| {
+        format!(
+            "table: main.t\ncolumns:\n  a: {{type: integer, nullable: false}}\n  b: {{type: {b}}}\n\
+             primary_key: [a]\nforeign_keys:\n  t_p:\n    columns: [a]\n    references: main.p({pk})\n    \
+             on_delete: cascade\n"
+        )
+    };
+    let y = |pk: &str| Y.1.replace("main.p(id)", &format!("main.p({pk})"));
+    let p = SqliteProject::new("rn-order-col");
+    p.write_schema("main.p.yml", &keyed_parent("id"));
+    p.write_schema("main.t.yml", &t("text", "id"));
+    p.write_schema("main.y.yml", &y("id"));
+    identities(&p);
+    let boot = p.pbps(&["bootstrap", "--db", p.db_str(), "--create"]);
+    assert_eq!(code(&boot), 0, "{}", stderr(&boot));
+    committed(&p);
+    p.write_schema("main.p.yml", &keyed_parent("pk"));
+    p.write_schema("main.t.yml", &t("integer", "pk"));
+    p.write_schema("main.y.yml", &y("pk"));
+    let out = p.pbps(&["intent", "--rename", "main.p.id", "pk"]);
+    assert_eq!(code(&out), 0, "{}", stderr(&out));
+    p.pbps(&["plan"]);
+    for (tag, extra) in [("rehearsed", None), ("no-rehearse", Some("--no-rehearse"))] {
+        let file = p.dir.join(format!("{tag}.plan.json"));
+        let mut args = vec!["plan", "--db", p.db_str(), "--out", file.to_str().unwrap()];
+        args.extend(extra);
+        let out = p.pbps(&args);
+        let said = format!("{}{}", stdout(&out), stderr(&out));
+        assert_ne!(code(&out), 0, "{tag}: {said}");
+        for words in ["`y` was made after `t`", "nothing was planned"] {
+            assert!(said.contains(words), "{tag}: {words}: {said}");
+        }
+        assert!(!file.exists(), "{tag}: a refused plan is not saved");
+    }
 }

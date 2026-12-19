@@ -783,9 +783,9 @@ is not read is left out with it.
   default, a primary key or unique constraint, the drop of an unnamed
   constraint). A column `ADD COLUMN` takes may be added, and a column `DROP COLUMN` takes
   dropped, or dropped and added again under one name, by the same plan
-  (DEC-3544.1, DEC-3544.2, DEC-3544.3). Refused by name beside a column
-  renamed, or added or dropped only by a rebuild, or the table renamed
-  (DEC-2950.42). A table with a foreign key
+  (DEC-3544.1, DEC-3544.2, DEC-3544.3), and the table renamed first
+  (DEC-3544.4). Refused by name beside a column renamed, or added or dropped
+  only by a rebuild (DEC-2950.42). A table with a foreign key
   in or out is rebuilt like any other (DEC-2950.43); a plan that would change
   which of two children of one parent is newer, or move a key that names no
   column, is refused while it is made. A retype that moves no value is not one

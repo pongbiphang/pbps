@@ -3578,7 +3578,8 @@ A plan that holds a change needing a rebuild, and also adds, drops or renames a
 column of that table or renames the table, is refused by name, offline and
 connected alike (`rebuild_fold::refuse_beside_columns`). It is said of a plan
 and never of a comparison, which writes nothing. Amended by DEC-3544.1: a
-column `ADD COLUMN` takes may be added beside the rebuild.
+column `ADD COLUMN` takes may be added beside the rebuild; by DEC-3544.4: the
+table may be renamed.
 
 Why. A rebuild writes the whole table again from the declared text, so what that
 text binds moves with any name or column the same plan moves, and SQLite reports
@@ -3986,3 +3987,75 @@ nothing, and then the trait drops the defaults.
   column itself, and under a name of another case. A table's only column
   replaced under another name needs no code: it already runs, alone or beside a
   rebuild.
+
+<a id="dec-3544-4"></a>
+
+**DEC-3544.4. A table renamed beside a rebuild is made by the two plans' statements in order (#3544, row 4).**
+
+- **What one plan is.** The engine's own `ALTER TABLE .. RENAME TO`, as the plain
+  rename writes it (`legacy_alter_table` off), and then the rebuild of the table
+  under its NEW name; the parts of the rebuild (a retype, an in-place add, a
+  drop, a column replaced under its own name) run on the table under the name it
+  has then. `RebuildTable.name` is that name and `before` the table as the
+  rename leaves it. The differ no longer counts a `RenameTable` as a change that
+  moves the table (`rebuild_fold::moved`); the sort already puts a rename ahead
+  of the rebuild head of its table.
+- **The table is never created under its new name.** Measured on the bundled
+  SQLite 3.54.1: with `legacy_alter_table` off the engine's rename rewrites the
+  table's indexes, every view that reads it, the key of a child table that
+  references it and the triggers that name it, with foreign keys on or off; a
+  rebuild that creates the new name, copies and drops the old one rewrites none
+  of them, and the first `INSERT` or `SELECT` through a view or a trigger then
+  fails with `no such table: main.t`. The rebuild's own inner rename (the
+  intermediate table to the table's name) runs with `legacy_alter_table` on and
+  keeps every text as it stands, which is what the two plans do as well.
+- **Measured, one plan against two plans** (a table with an index, a view, a
+  child table's key, a trigger of another table that reads it, rows and rowids;
+  the table renamed beside a retype, and beside a retype, a dropped column, a
+  column replaced under its own name and an added one): the schema text of every
+  object, the rows with their rowids, `foreign_key_check`, `integrity_check`, the
+  view, and the log the trigger writes are the same. The plan runs the rename
+  first (the plan's operations are `rename_table`, `rebuild_table`, ...).
+- **`before` is the table as the plan's renames leave it.** Every rebuild's
+  `before` is the standing table with the carried renames applied
+  (`Renames::apply`, as `tables.rs` compares the same tables), not only the
+  renamed table's: a key spells a table by name (its own, as a self-reference,
+  or a parent's), and a rebuilt child of a renamed parent, which is not renamed
+  itself, spelled the old name until then and was refused by the emitter's
+  replay ("the changes that follow it do not make the whole difference ..."),
+  with or without the rename of the child. Measured one plan against two plans
+  for a self-referencing key, a rebuilt child of a renamed parent (the parent
+  rebuilt or not) and a renamed, rebuilt child of a renamed parent: the same
+  schema text, rows, `foreign_key_check` and integrity. Text is not read: an
+  index predicate that qualifies a column by the old name is carried by the
+  engine's rename as in two plans; a check that names its own table is refused
+  by the rebuild itself, in the plan that rebuilds it, one plan and two alike.
+- **The plan's checks read the database under the name it holds.** At the plan
+  the database still holds the table under its old name: the rebuild's refusals
+  (`refuse_rebuilds`) are asked of that name, and the order of the tables, which
+  of two child tables is newer, reads the plan's names back through its renames
+  (`reordered_by_the_plan`): a rename moves nothing in that order, so the
+  refusal is made, and worded, with the database's names. The map from the
+  plan's name to the held one, tables and columns (`Held`, from the plan's
+  `RenameTable` and `RenameColumn`), is built once and read by every check of
+  the database: the refusal at plan time and the order of the children. A parent's
+  referenced column renamed beside a rebuilt child is made as two plans make it,
+  and an order the rebuild would change is refused in `plan`, never saved for
+  `apply` to refuse. A message
+  about the stored database (which child was made after which) names the stored
+  tables; every other message of the plan names what the plan declares. At the run the
+  rename has been made and the rebuild's own check is asked of the new name, as
+  it is of any rebuild.
+- **A name another table leaves is no new case.** The rename intent refuses to
+  take a name another declared table holds, or one freed in the same revision
+  (a swap, a chain, a rename onto a dropped table): "rename target ... already
+  exists in the declarations", with or without a rebuild beside. Two plans make
+  it by freeing the name first; one plan does not, and that is the intent's rule
+  for every rename and not this row's.
+- **No place found where one plan is stricter than two.** The rebuild is asked
+  after the rename in both. A rename of a COLUMN beside a rebuild stays refused
+  (DEC-2950.42): it needs what the engine rebinds silently (#3540).
+- **What the apply does with foreign keys.** The tool's transaction runs with
+  foreign keys off (the rebuild's precheck refuses otherwise), so no measured
+  comparison with them on is made: the plain rename rewrites the child's key in
+  both states, as measured.
