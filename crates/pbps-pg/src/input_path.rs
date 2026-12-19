@@ -498,7 +498,7 @@ fn quoted(names: &[pbps_model::RoleName]) -> String {
 /// by schema, since a superuser can create a function in `pg_catalog` that has
 /// an OID above it (#2061).
 #[must_use]
-fn is_builtin(oid: Oid) -> bool {
+pub(crate) fn is_builtin(oid: Oid) -> bool {
     oid < Oid::from(FIRST_NORMAL_OBJECT_ID)
 }
 

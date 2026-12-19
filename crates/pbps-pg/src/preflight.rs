@@ -147,6 +147,8 @@ mod table;
 mod table_property;
 mod type_value;
 
+pub use replay::ask_reads;
+
 use pbps_model::ColumnName;
 use pbps_model::ValueSource;
 use std::cell::LazyCell;
@@ -155,7 +157,7 @@ use std::ops::Deref;
 
 use pbps_dialect::count_probes::{self, CountSql, Gone, UniqueNulls};
 use pbps_dialect::plan_rows::{Event, PlanFacts, Removal, RowWrites, View, WrittenCell};
-use pbps_dialect::{Dialect, DialectError, Preflight, Probe, Unchecked};
+use pbps_dialect::{ApplyFacts, Dialect, DialectError, Preflight, Probe, Unchecked};
 #[cfg(test)]
 use pbps_model::ChangeSet;
 use pbps_model::ColumnChange;
@@ -2251,6 +2253,16 @@ fn counter_probe(change: &Change, ordinal: usize) -> bool {
             || carried_counter(from, to).is_some()))
 }
 
+/// What a change's question leaves beside its probes.
+#[derive(Default)]
+struct Deferred {
+    /// Questions only an apply can ask.
+    at_apply: Vec<String>,
+    /// The stored relations its probes read, where they are not the change's
+    /// own table alone.
+    read: Option<Vec<TableName>>,
+}
+
 /// The probes one change implies, using facts before that statement.
 fn build<'v, 'p: 'v>(
     change: &Change,
@@ -2259,6 +2271,7 @@ fn build<'v, 'p: 'v>(
     label_arrays: usize,
     sources: Option<&[ColumnRef]>,
     replay: replay::Replay<'_, '_>,
+    deferred: &mut Deferred,
 ) -> Result<Vec<Probe>, DialectError> {
     if reads_recomputed(names, change) {
         return Ok(skip(
@@ -2277,7 +2290,7 @@ fn build<'v, 'p: 'v>(
             column::preflight(change, column, names, unchecked, sources, replay)
         }
         Change::Constraint(constraint) => {
-            constraint::preflight(change, constraint, names, unchecked)
+            constraint::preflight(change, constraint, names, unchecked, replay, deferred)
         }
         Change::Index(index) => index::preflight(change, index, names, unchecked),
         Change::Policy(policy) => policy::preflight(policy),
@@ -2487,7 +2500,7 @@ fn without_filtered_rows(
     sql: &str,
     change: &Change,
     names: &AsStored<'_, '_>,
-    sources: Option<&[ColumnRef]>,
+    sources: Option<&[TableName]>,
 ) -> Result<String, DialectError> {
     let mut relations = BTreeSet::new();
     if let Some(table) = change.table() {
@@ -2505,7 +2518,7 @@ fn without_filtered_rows(
         );
     }
     let stored: BTreeSet<_> = match sources {
-        Some(sources) => sources.iter().map(|c| c.table.clone()).collect(),
+        Some(sources) => sources.iter().cloned().collect(),
         None => relations
             .iter()
             .filter_map(|table| names.view().table(table))
@@ -2600,18 +2613,20 @@ pub(crate) fn probes(
     plan_names: &PlanNames<'_>,
     partitions: &pbps_model::Partitions,
     before: Option<pbps_model::operation::Snapshot<'_>>,
-    immutable: &BTreeSet<ColumnRef>,
+    facts: &ApplyFacts,
 ) -> Preflight {
-    let facts = PlanFacts::of(plan_names);
+    let prefix = PlanFacts::of(plan_names);
+    let immutable = &facts.immutable;
     let mut out = Vec::new();
     let mut unchecked = Vec::new();
+    let mut at_apply = Vec::new();
     // DEFAULT partitions a create earlier in the plan moves rows out of, in
     // the plan's names (#1547).
     let mut moved_out: Vec<&TableName> = Vec::new();
     let physical = before.map(|before| membership::Physical::of(plan_names, before));
     for (step, p) in plan_names.changes().iter().enumerate() {
         let names = LazyCell::new(|| {
-            let mut names = AsStored::of(facts.before(step), partitions, immutable);
+            let mut names = AsStored::of(prefix.before(step), partitions, immutable);
             names.reach_partitions(partitions);
             // Names and column facts belong to the preceding prefix. The
             // current DELETE also removes its own reference and cannot leave
@@ -2638,6 +2653,7 @@ pub(crate) fn probes(
             .as_ref()
             .and_then(|result| result.as_ref().ok())
             .map(Vec::as_slice);
+        let mut deferred = Deferred::default();
         let built = match sources.as_ref() {
             // A check added `NOT VALID` under `revalidate: skip` reads no
             // stored row, so its rows are not counted either (#3383 review):
@@ -2671,10 +2687,14 @@ pub(crate) fn probes(
                     plan: plan_names,
                     step,
                     physical: physical.as_ref(),
-                    immutable,
+                    facts,
                 },
+                &mut deferred,
             ),
         };
+        let selected: Option<Vec<TableName>> = selected
+            .map(|columns| columns.iter().map(|c| c.table.clone()).collect())
+            .or(deferred.read);
         match built {
             // A probe of a DEFAULT partition's own rows, after a move out of
             // it, counts rows that are gone by then: a check the moved rows
@@ -2684,7 +2704,7 @@ pub(crate) fn probes(
             // unchecked, and its constraint is the engine's to enforce inside
             // the apply's transaction (SPEC 7.5; #1763 review).
             Ok(probes)
-                if !probes.is_empty()
+                if !(probes.is_empty() && deferred.at_apply.is_empty())
                     && p.change.table().is_some_and(|t| moved_out.contains(&t)) =>
             {
                 unchecked.push(Unchecked::for_change(
@@ -2694,6 +2714,7 @@ pub(crate) fn probes(
                 ));
             }
             Ok(probes) => {
+                at_apply.append(&mut deferred.at_apply);
                 for (ordinal, mut probe) in probes.into_iter().enumerate() {
                     // A pour asks row security itself, before it copies
                     // anything (`pour::batches`).
@@ -2701,7 +2722,8 @@ pub(crate) fn probes(
                         out.push(probe);
                         continue;
                     }
-                    match without_filtered_rows(&probe.sql, &p.change, &names, selected) {
+                    match without_filtered_rows(&probe.sql, &p.change, &names, selected.as_deref())
+                    {
                         Ok(sql) => {
                             probe.sql = sql;
                             out.push(probe);
@@ -2774,7 +2796,7 @@ pub(crate) fn probes(
             // Inline keys see the columns defined by their own CREATE. Row
             // probes still use only the statements preceding this one.
             let created_names = matches!(&p.change, Change::Table(TableChange::CreateTable { .. }))
-                .then(|| AsStored::of(facts.before(step + 1), partitions, immutable));
+                .then(|| AsStored::of(prefix.before(step + 1), partitions, immutable));
             let key_names = created_names.as_ref().unwrap_or(&names);
             for (table, name, constraint) in keys {
                 match key_collation_probe(key_names, table, name, constraint) {
@@ -2841,7 +2863,7 @@ pub(crate) fn probes(
     }
     partition_probes(
         plan_names,
-        &facts,
+        &prefix,
         physical.as_ref(),
         partitions,
         &mut out,
@@ -2851,6 +2873,7 @@ pub(crate) fn probes(
     Preflight {
         probes: out,
         unchecked,
+        at_apply,
     }
 }
 
@@ -4303,11 +4326,14 @@ mod tests {
     fn preflight_with_immutable(changes: &ChangeSet, immutable: &BTreeSet<ColumnRef>) -> Preflight {
         let ids = plan_fixture::ids(changes);
         let names = PlanNames::of(&changes.changes, &ids).unwrap();
-        crate::Postgres::new().preflight_with_conversions(
+        crate::Postgres::new().preflight_with_facts(
             &names,
             &Default::default(),
             None,
-            immutable,
+            &pbps_dialect::ApplyFacts {
+                immutable: immutable.clone(),
+                ..Default::default()
+            },
         )
     }
 
@@ -4819,7 +4845,12 @@ mod tests {
                 },
             }),
         ]));
-        assert_eq!(report.unchecked.len(), 2, "{:?}", report.unchecked);
+        assert_eq!(report.unchecked.len(), 1, "{:?}", report.unchecked);
+        // What the check reads is asked of the engine at apply.
+        assert_eq!(
+            report.at_apply,
+            ["rows that violate the new check ck_recorded"]
+        );
         assert!(
             report
                 .probes
@@ -6679,10 +6710,9 @@ mod tests {
             told.probes.iter().all(|p| !p.sql.contains("v = round(v)")),
             "the parent's conversion runs first: {told:#?}"
         );
-        assert!(
-            told.unchecked
-                .iter()
-                .any(|u| format!("{u:?}").contains("retyped")),
+        assert_eq!(
+            told.at_apply,
+            ["rows that violate the new check p_1_rounded"],
             "{told:#?}"
         );
         // Negative: without the relation the probe judges the stored values,

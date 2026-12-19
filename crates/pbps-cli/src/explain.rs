@@ -443,8 +443,10 @@ fn explain(
     let mut preflight = dialect.preflight(&names);
     // A conversion the engine judges on a copy carries the counts asked of
     // that copy, and each can refuse the apply on its own: they are listed
-    // after it, as checks of their own (ADR-0021).
-    let mut poured = preflight.probes.iter().any(|p| p.pour.is_some());
+    // after it, as checks of their own (ADR-0021). A question only apply can
+    // ask may be answered on a copy too, so it is explained with them.
+    let mut poured =
+        preflight.probes.iter().any(|p| p.pour.is_some()) || !preflight.at_apply.is_empty();
     let mut probes: Vec<String> = preflight
         .probes
         .drain(..)
@@ -457,6 +459,7 @@ fn explain(
             });
             std::iter::once(p.description).chain(counts)
         })
+        .chain(preflight.at_apply.drain(..))
         .collect();
     if !plan.type_routines.is_empty() {
         poured = false;
@@ -1118,6 +1121,67 @@ mod tests {
 
     /// A `NOT NULL` counted on a copy is both the probe and its only count
     /// (ADR-0021), and is one check to a reader.
+    /// A check whose read set only apply can ask for is one check to a reader,
+    /// and may be answered on a copy.
+    #[test]
+    fn a_check_left_to_apply_is_listed_once() {
+        use pbps_model::{Change, ColumnChange, ConstraintChange, PlannedChange, Uid, UidKind};
+        let table: pbps_model::TableName = "app.t".parse().unwrap();
+        let uid = Uid::derived(UidKind::Column, "v", 0);
+        let ty = |t: &str| t.parse::<pbps_model::ColumnType>().unwrap();
+        let changes = [
+            Change::Column(ColumnChange::AlterColumnType {
+                uid: uid.clone(),
+                column: table.column("v"),
+                from: ty("bigint"),
+                to: ty("integer"),
+                from_nullable: true,
+                to_nullable: true,
+                from_collation: None,
+                to_collation: None,
+                through_external_partitions: false,
+                using: None,
+            }),
+            Change::Constraint(ConstraintChange::AddCheck {
+                table: table.clone(),
+                name: "t_v_check".into(),
+                constraint: pbps_model::CheckConstraint {
+                    expression: "v > 0".into(),
+                },
+            }),
+        ];
+        let mut ids = pbps_model::IdsFile::default();
+        ids.tables
+            .insert(Uid::derived(UidKind::Table, "t", 0), table.clone());
+        ids.columns.insert(uid, table.column("v"));
+        let plan = SavedPlan::new(
+            pbps_model::PlanOrigin::Database,
+            "postgres",
+            "fixture",
+            pbps_model::PlanBaseline {
+                time_zone: None,
+                description: "fixture".into(),
+                checksum: "00".repeat(32),
+                database_collation: None,
+            },
+            pbps_model::ChangeSet {
+                changes: changes.into_iter().map(PlannedChange::new).collect(),
+            },
+            ids,
+        );
+        let selected = crate::emission::SelectedDialect::Postgres(pbps_pg::Postgres::new());
+        let path = std::path::Path::new("plan.json");
+        let e = explain(&plan, &selected, path, &Resolved::None, None).unwrap();
+        assert!(e.poured);
+        let listed = |start: &str| e.probes.iter().filter(|p| p.starts_with(start)).count();
+        assert_eq!(
+            listed("rows that violate the new check t_v_check"),
+            1,
+            "{:?}",
+            e.probes
+        );
+    }
+
     #[test]
     fn a_question_asked_of_a_copy_is_listed_once() {
         use pbps_model::{Change, ColumnChange, PlannedChange, Uid, UidKind};
