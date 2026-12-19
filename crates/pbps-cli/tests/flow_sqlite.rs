@@ -7979,3 +7979,122 @@ fn text_that_spells_the_old_name_of_a_renamed_table_is_as_in_two_plans() {
     committed(&p);
     refused_against_the_database(&p, words);
 }
+
+fn keyed_parent(pk: &str) -> String {
+    format!(
+        "table: main.p\ncolumns:\n  {pk}: {{type: integer, nullable: false}}\n  x: {{type: integer}}\n\
+         primary_key: [{pk}]\n"
+    )
+}
+
+/// A parent's referenced column renamed beside a rebuilt child is made as the
+/// two plans make it: the engine's rename carries the child's key, and the
+/// child's rebuild writes the key under the new name. Also where the parent is
+/// renamed too (DEC-3544.4).
+#[test]
+fn a_renamed_parent_column_beside_a_rebuilt_child_is_made_as_two_plans_do() {
+    let child = |a: &str, parent: &str, pk: &str| {
+        format!(
+            "table: main.c\ncolumns:\n  id: {{type: integer, nullable: false}}\n  a: {{type: {a}}}\n  \
+             pid: {{type: integer}}\nprimary_key: [id]\nforeign_keys:\n  fk_p:\n    columns: [pid]\n    \
+             references: main.{parent}({pk})\n"
+        )
+    };
+    let parent = |name: &str, pk: &str| keyed_parent(pk).replace("main.p", &format!("main.{name}"));
+    let rows = "INSERT INTO p(rowid, id, x) VALUES (3, 1, 5); \
+                INSERT INTO c(rowid, id, a, pid) VALUES (7, 1, 10, 1)";
+    let made = renamed_one_against_two(
+        "rn-pcol",
+        (
+            &[],
+            &[
+                ("main.p.yml", parent("p", "id")),
+                ("main.c.yml", child("integer", "p", "id")),
+            ],
+            &[
+                ("main.p.yml", parent("p", "pk")),
+                ("main.c.yml", child("integer", "p", "pk")),
+            ],
+            &[
+                ("main.p.yml", parent("p", "pk")),
+                ("main.c.yml", child("text", "p", "pk")),
+            ],
+        ),
+        &["--rename", "main.p.id", "pk"],
+        rows,
+        &["SELECT rowid || ':' || quote(a) || quote(pid) FROM c"],
+    );
+    assert_eq!(made[3], ["1:'10'1"]);
+    // The parent renamed too.
+    let made = renamed_one_against_two(
+        "rn-pcol-table",
+        (
+            &["main.p.yml"],
+            &[
+                ("main.p.yml", parent("p", "id")),
+                ("main.c.yml", child("integer", "p", "id")),
+            ],
+            &[
+                ("main.q.yml", parent("q", "pk")),
+                ("main.c.yml", child("integer", "q", "pk")),
+            ],
+            &[
+                ("main.q.yml", parent("q", "pk")),
+                ("main.c.yml", child("text", "q", "pk")),
+            ],
+        ),
+        &[
+            "--rename-table",
+            "main.p",
+            "main.q",
+            "--rename",
+            "main.q.id",
+            "pk",
+        ],
+        rows,
+        &["SELECT rowid || ':' || quote(a) || quote(pid) FROM c"],
+    );
+    assert_eq!(made[3], ["1:'10'1"]);
+}
+
+/// The order of the children is read under the names the database holds, the
+/// parent's column included: a plan that renames the parent's key column and
+/// rebuilds its older child is refused while it is made, with or without the
+/// rehearsal, and no plan file is saved for `apply` to refuse (DEC-3544.4).
+#[test]
+fn the_order_of_children_is_read_under_the_parent_columns_the_database_holds() {
+    let t = |b: &str, pk: &str| {
+        format!(
+            "table: main.t\ncolumns:\n  a: {{type: integer, nullable: false}}\n  b: {{type: {b}}}\n\
+             primary_key: [a]\nforeign_keys:\n  t_p:\n    columns: [a]\n    references: main.p({pk})\n    \
+             on_delete: cascade\n"
+        )
+    };
+    let y = |pk: &str| Y.1.replace("main.p(id)", &format!("main.p({pk})"));
+    let p = SqliteProject::new("rn-order-col");
+    p.write_schema("main.p.yml", &keyed_parent("id"));
+    p.write_schema("main.t.yml", &t("text", "id"));
+    p.write_schema("main.y.yml", &y("id"));
+    identities(&p);
+    let boot = p.pbps(&["bootstrap", "--db", p.db_str(), "--create"]);
+    assert_eq!(code(&boot), 0, "{}", stderr(&boot));
+    committed(&p);
+    p.write_schema("main.p.yml", &keyed_parent("pk"));
+    p.write_schema("main.t.yml", &t("integer", "pk"));
+    p.write_schema("main.y.yml", &y("pk"));
+    let out = p.pbps(&["intent", "--rename", "main.p.id", "pk"]);
+    assert_eq!(code(&out), 0, "{}", stderr(&out));
+    p.pbps(&["plan"]);
+    for (tag, extra) in [("rehearsed", None), ("no-rehearse", Some("--no-rehearse"))] {
+        let file = p.dir.join(format!("{tag}.plan.json"));
+        let mut args = vec!["plan", "--db", p.db_str(), "--out", file.to_str().unwrap()];
+        args.extend(extra);
+        let out = p.pbps(&args);
+        let said = format!("{}{}", stdout(&out), stderr(&out));
+        assert_ne!(code(&out), 0, "{tag}: {said}");
+        for words in ["`y` was made after `t`", "nothing was planned"] {
+            assert!(said.contains(words), "{tag}: {words}: {said}");
+        }
+        assert!(!file.exists(), "{tag}: a refused plan is not saved");
+    }
+}

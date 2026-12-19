@@ -676,27 +676,48 @@ pub fn changes_the_key(before: &Table, after: &Table) -> bool {
         != crate::emit::table_rebuild::key_columns(after)
 }
 
-/// The name the database holds each table the plan renames under, by the name
-/// the plan gives it: a rebuild is written under the new name, after the rename,
-/// while the plan's checks of the database read it as it stands (DEC-3544.4).
-pub fn held_names(
-    changes: &[pbps_model::PlannedChange],
-) -> HashMap<&pbps_model::TableName, &pbps_model::TableName> {
-    changes
-        .iter()
-        .filter_map(|planned| {
-            if let pbps_model::Change::Table(pbps_model::TableChange::RenameTable {
-                from,
-                to,
-                ..
+/// The names the database holds for what the plan renames, by the names the plan
+/// gives them: a rebuild is written under the new names, after the renames,
+/// while every check of the database the plan makes reads it as it stands
+/// (DEC-3544.4). Built once from the plan's `RenameTable` and `RenameColumn`.
+#[derive(Debug, Default)]
+pub struct Held<'a> {
+    tables: HashMap<&'a pbps_model::TableName, &'a pbps_model::TableName>,
+    /// By the plan's table name and the column's new name.
+    columns: HashMap<(&'a pbps_model::TableName, &'a ColumnName), &'a ColumnName>,
+}
+
+impl<'a> Held<'a> {
+    pub fn of(changes: &'a [pbps_model::PlannedChange]) -> Self {
+        use pbps_model::{Change, ColumnChange, TableChange};
+        let mut held = Self::default();
+        for planned in changes {
+            if let Change::Table(TableChange::RenameTable { from, to, .. }) = &planned.change {
+                held.tables.insert(to, from);
+            } else if let Change::Column(ColumnChange::RenameColumn {
+                table, from, to, ..
             }) = &planned.change
             {
-                Some((to, from))
-            } else {
-                None
+                held.columns.insert((table, to), from);
             }
-        })
-        .collect()
+        }
+        held
+    }
+
+    /// The name the database holds the table the plan calls `name` under.
+    pub fn table<'b>(&'b self, name: &'b pbps_model::TableName) -> &'b pbps_model::TableName {
+        self.tables.get(name).copied().unwrap_or(name)
+    }
+
+    /// The name the database holds the column the plan calls `name`, of the
+    /// table the plan calls `table`, under.
+    pub fn column<'b>(
+        &'b self,
+        table: &'b pbps_model::TableName,
+        name: &'b ColumnName,
+    ) -> &'b ColumnName {
+        self.columns.get(&(table, name)).copied().unwrap_or(name)
+    }
 }
 
 /// Why the plan's rebuilds, taken together, would change which of two child
@@ -706,7 +727,7 @@ pub fn held_names(
 pub fn reordered_by_the_plan(
     c: &Connection,
     changes: &[pbps_model::PlannedChange],
-    held: &HashMap<&pbps_model::TableName, &pbps_model::TableName>,
+    held: &Held,
 ) -> Result<Option<String>, DbError> {
     let mut sequence = crate::emit::table_rebuild::sequence(changes);
     if sequence.rebuilds.is_empty() {
@@ -716,16 +737,19 @@ pub fn reordered_by_the_plan(
     // plan's names are the new ones: a rename moves nothing in the order of the
     // tables or the keys between them, so the sequence is read under the old
     // ones (DEC-3544.4).
-    let back = |name: &mut pbps_model::TableName| {
-        if let Some(from) = held.get(&*name) {
-            *name = (*from).clone();
-        }
-    };
+    let back = |name: &mut pbps_model::TableName| *name = held.table(name).clone();
     for written in sequence.rebuilds.iter_mut().chain(&mut sequence.creates) {
-        back(&mut written.table);
         for (_, key) in &mut written.foreign_keys {
+            // The columns first, under the names the plan gives the tables.
+            for column in &mut key.columns {
+                *column = held.column(&written.table, column).clone();
+            }
+            for column in &mut key.references_columns {
+                *column = held.column(&key.references_table, column).clone();
+            }
             back(&mut key.references_table);
         }
+        back(&mut written.table);
     }
     sequence.trigger_tables.iter_mut().for_each(back);
     let triggers = triggers(c)?;

@@ -4036,7 +4036,12 @@ nothing, and then the trait drops the defaults.
   of two child tables is newer, reads the plan's names back through its renames
   (`reordered_by_the_plan`): a rename moves nothing in that order, so the
   refusal is made, and worded, with the database's names. The map from the
-  plan's name to the held one is built once (`held_names`) for both. A message
+  plan's name to the held one, tables and columns (`Held`, from the plan's
+  `RenameTable` and `RenameColumn`), is built once and read by every check of
+  the database: the refusal at plan time and the order of the children. A parent's
+  referenced column renamed beside a rebuilt child is made as two plans make it,
+  and an order the rebuild would change is refused in `plan`, never saved for
+  `apply` to refuse. A message
   about the stored database (which child was made after which) names the stored
   tables; every other message of the plan names what the plan declares. At the run the
   rename has been made and the rebuild's own check is asked of the new name, as
