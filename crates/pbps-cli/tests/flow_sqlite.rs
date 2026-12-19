@@ -8034,45 +8034,138 @@ fn every_column_dropped_with_one_replaced_waits_on_a_column_that_is_not() {
     assert_eq!(made[4], ["ok"]);
 }
 
-const ROWS_LENGTH: &str =
-    "INSERT INTO t(rowid, a, b, length) VALUES (7, 1, 'x', 'p'), (40, 2, 'y', 'q')";
-const CHECK_LENGTH: &str = "checks:\n  ck: {expression: \"length(b) > 0\"}\n";
 const CHECK_ON_C: &str = "checks:\n  ck: {expression: \"c > 0\"}\n";
 
-/// A check that spells the replaced column is read by the plan's own check of
-/// what a drop leaves standing (DEC-3272.1), before any emitter: it holds the
-/// name in a call as it does in a real read, and refuses the one plan and the
-/// first of two plans alike, in the same words. The emitter's route for a
-/// text-held column is therefore only reached where the plan drops the check,
-/// and it is never stricter than two plans for the scanner's false positives
-/// (DEC-3544.3).
+/// A check that READS the replaced column is read by the plan's own check of
+/// what a drop leaves standing (DEC-3272.1), before any emitter: it refuses the
+/// one plan and the first of two plans alike, in the same words. The emitter's
+/// route for a held column is therefore only reached where the plan drops the
+/// check too (DEC-3544.3). One that only spells the name (a call, as in
+/// `length(b)`) is no hold: the engine says which columns a text reads
+/// (DEC-3536.2), and the plan goes through (`a_name_the_engine_does_not_read..`).
 #[test]
-fn a_check_that_spells_the_replaced_column_refuses_one_plan_and_two_alike() {
+fn a_check_that_reads_the_replaced_column_refuses_one_plan_and_two_alike() {
     let words = "is dropped while the check holds it";
-    for (tag, name, rows, check) in [
-        ("fn", "length", ROWS_LENGTH, CHECK_LENGTH),
+    let (tag, name) = ("read", "c");
+    let rows = "INSERT INTO t(rowid, a, b, c) VALUES (7, 1, 'x', 1), (40, 2, 'y', 2)";
+    let col = Some((name, C_TEXT));
+    let p = SqliteProject::new(&format!("rp-spell-{tag}"));
+    p.write_schema("main.t.yml", &replaced_text("integer", col, CHECK_ON_C));
+    let p = deployed(p, rows, &[]);
+    // The first of two plans: the column goes, the check stays.
+    p.write_schema("main.t.yml", &replaced_text("integer", None, CHECK_ON_C));
+    dropped(&p, &format!("main.t.{name}"));
+    p.pbps(&["plan"]);
+    committed(&p);
+    refused_against_the_database(&p, words);
+    // One plan: the column is declared again.
+    p.write_schema("main.t.yml", &replaced_text("text", col, CHECK_ON_C));
+    p.pbps(&["plan"]);
+    committed(&p);
+    refused_against_the_database(&p, words);
+}
+
+/// The declarations of `main.t(a, b, <dropped>)` with `rest` after the columns.
+fn spelled(a: &str, dropped: Option<&str>, rest: &str) -> String {
+    let dropped = dropped.map_or(String::new(), |name| format!("  {name}: {C_TEXT}\n"));
+    format!("table: main.t\ncolumns:\n  a: {{type: {a}}}\n  b: {B_TEXT}\n{dropped}{rest}")
+}
+
+/// A column that a check, an index predicate or an index key only SPELLS (a call
+/// named like it, a type, a collation) is not read by it: the engine says which
+/// columns a text reads, so the drop is planned and applied, in place and beside
+/// a rebuild, and offline for the in-place plan, and the object stands as
+/// declared. Negative: where the text reads the column, the plan is refused by
+/// name, offline and connected (DEC-3272.1, DEC-3536.2).
+#[test]
+fn a_column_a_text_only_spells_is_dropped_and_what_reads_the_other_columns_stands() {
+    let cases = [
         (
-            "read",
+            "fn",
+            "length",
+            "ck: {expression: \"length(b) <> ''\"}",
+            "length(b) <> ''",
+            true,
+        ),
+        (
+            "type",
             "c",
-            "INSERT INTO t(rowid, a, b, c) VALUES (7, 1, 'x', 1), (40, 2, 'y', 2)",
-            CHECK_ON_C,
+            "ck: {expression: \"CAST(b AS c) <> ''\"}",
+            "CAST(b AS c) <> ''",
+            true,
+        ),
+        (
+            "collation",
+            "nocase",
+            "ck: {expression: \"b COLLATE nocase <> ''\"}",
+            "b COLLATE nocase <> ''",
+            true,
+        ),
+        ("predicate", "c", "", "CAST(b AS c) <> ''", false),
+    ];
+    for (tag, name, check, text, in_table) in cases {
+        let rest = if in_table {
+            format!("checks:\n  {check}\n")
+        } else {
+            format!("indexes:\n  ip: {{columns: [b], where: \"{text}\"}}\n")
+        };
+        let rows = format!(
+            "INSERT INTO t(rowid, a, b, \"{name}\") VALUES (7, 1, 'x', 'p'), (40, 2, 'y', 'q')"
+        );
+        for (variant, a, allow) in [
+            ("place", "integer", "destructive"),
+            ("rebuild", "text", REBUILD),
+        ] {
+            let p = SqliteProject::new(&format!("spells-{tag}-{variant}"));
+            p.write_schema("main.t.yml", &spelled("integer", Some(name), &rest));
+            let p = deployed(p, &rows, &[]);
+            p.write_schema("main.t.yml", &spelled(a, None, &rest));
+            dropped(&p, &format!("main.t.{name}"));
+            if variant == "place" {
+                // Offline the engine's answer is asked too: no database is read.
+                let offline = p.pbps(&["plan"]);
+                let said = format!("{}{}", stdout(&offline), stderr(&offline));
+                assert_eq!(code(&offline), 0, "{tag}: {said}");
+                assert!(!said.contains("is dropped while"), "{tag}: {said}");
+            }
+            one_plan(&p, "spells.plan.json", allow);
+            let held = names(
+                &p.db,
+                "SELECT sql FROM sqlite_schema WHERE name IN ('t', 'ip') ORDER BY name",
+            )
+            .join("\n");
+            assert!(held.contains(text), "{tag}/{variant}: {held}");
+            assert_eq!(
+                names(&p.db, "SELECT name FROM pragma_table_xinfo('t')"),
+                ["a", "b"],
+                "{tag}/{variant}"
+            );
+            assert_eq!(
+                names(&p.db, "SELECT b FROM t ORDER BY rowid"),
+                ["x", "y"],
+                "{tag}/{variant}"
+            );
+        }
+    }
+    // Negative: the text reads the column, so it holds it, offline and connected.
+    for (tag, rest, words) in [
+        (
+            "check",
+            "checks:\n  ck: {expression: \"c <> b\"}\n",
+            "column `c` is dropped while the check holds it",
+        ),
+        (
+            "predicate",
+            "indexes:\n  ip: {columns: [b], where: \"CAST(c AS text) > 'a'\"}\n",
+            "column `c` is dropped while the index holds it",
         ),
     ] {
-        let col = Some((name, C_TEXT));
-        let p = SqliteProject::new(&format!("rp-spell-{tag}"));
-        p.write_schema("main.t.yml", &replaced_text("integer", col, check));
-        let p = deployed(p, rows, &[]);
-        // The first of two plans: the column goes, the check stays.
-        p.write_schema("main.t.yml", &replaced_text("integer", None, check));
-        dropped(&p, &format!("main.t.{name}"));
-        p.pbps(&["plan"]);
-        committed(&p);
-        refused_against_the_database(&p, words);
-        // One plan: the column is declared again.
-        p.write_schema("main.t.yml", &replaced_text("text", col, check));
-        p.pbps(&["plan"]);
-        committed(&p);
-        refused_against_the_database(&p, words);
+        let p = SqliteProject::new(&format!("spells-read-{tag}"));
+        p.write_schema("main.t.yml", &spelled("integer", Some("c"), rest));
+        let p = deployed(p, ROWS, &[]);
+        p.write_schema("main.t.yml", &spelled("integer", None, rest));
+        dropped(&p, "main.t.c");
+        refused_beside(&p, words);
     }
 }
 

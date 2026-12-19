@@ -11971,3 +11971,51 @@ Pinned by `a_bare_key_on_a_packages_default_class_is_named_once`,
 `a_connected_plan_binds_no_expression_key_to_discover_its_class`, whose target holds a trap of each of rounds
 3 to 5 (a non-strict input type, a domain whose CHECK calls a function, `app.g(NULL)`, an operator on
 the path) and in which none runs.
+
+<a id="dec-3536-2"></a>
+
+**DEC-3536.2. On SQLite, whether a check, an index predicate or an index key holds a column is the engine's answer, and the text scan stays only where the engine cannot say (#3536).**
+
+DEC-3272.1 refused a column drop by name under any check, predicate or key whose text a scan reads as naming the
+column, and DEC-3544.3 already held that a text only chooses a route. The scan holds a name for a call
+(`length(b)` beside a column `length`), a type (`CAST(b AS c)`) and a collation (`b COLLATE nocase`), none of which the
+engine reads as a column, and refused valid plans, offline and connected. This entry narrows DEC-3272.1 for SQLite;
+PostgreSQL and SQL Server are unchanged (their engines drop what a column holds without a word, which a fact must
+refuse; their facts are the catalog's, not asked here).
+
+- **The question.** `reads::columns_read` prepares, and never runs, `SELECT 1 FROM probe WHERE (<text>)` on a private,
+  empty, in-memory database of the bundled engine (DEC-3171.1; `docs/ARCHITECTURE.md`: a dialect may ask one how a
+  declared text resolves, and it reaches no target, file or network). The table's columns are the words of the
+  text, since the text alone is given and the column asked about is a column of the table it belongs to; the
+  authorizer reports each column the compile reads. A word that is none (a call, a type, a collation, a string) is
+  never reported. The connection is its own: nothing runs on a user connection.
+- **Three answers, never two.** The columns it reads; none (a constant, `1 > 0`, `random() > 0`: measured); and
+  "cannot say" where the engine will not prepare the text (an unknown function, a name qualified by a table
+  (`t.b`, `main.t.b`, `t.'b'`), a subquery, a second statement, an unclosed quote) or the text cannot be
+  tokenized. On "cannot say" the scan decides as before, the stricter way: an error never reads as "reads nothing".
+- **Where it is asked.** `Dialect::generation_may_read_column` (the differ's `refuse_holders_of_dropped_column`, a
+  generated column's inputs) and `Dialect::may_name` (the ordering effects of `engine_effects`, a computed
+  column's text, a module's scan) answer `scan && engine`, so the scan keeps the first word, and the engine is asked only of a
+  text that may name the column: a view's or a trigger's text does not prepare as an expression and keeps the scan.
+  `may_name` is asked about a column; `generation_may_call` asked a call, a table or a type by the same method, so
+  SQLite now answers that by the scan alone. No change in `pbps-dialect`, `pbps-pg` or `pbps-mssql`.
+- **Measured** on the bundled SQLite 3.54.1: `length(b) > 0`, `"length"(b) > 0`, `b <> 'c'`, `CAST(b AS c) > 0`,
+  `(b COLLATE nocase) > 0`, `json_extract(b,'$.c') > 0` and `date('now') > b` read `b` alone; `length > 0` reads
+  `length`; a quoted name, in `"…"`, `` `…` `` or `[…]`, is read as a column; `rowid` is read as `rowid`. One
+  prepare takes about 45 µs with its connection (800 calls 37 ms, 3,200 calls 130 ms), and it is asked only of a
+  text the scan says may name the column, for a plan that drops, renames or retypes one. The dropped column, in
+  place, is judged by the engine's own `DROP COLUMN` (bundled, measured): with a check `length(b) > 0` over a
+  column `length`, or an index predicate `CAST(b AS c) > 0` over a column `c`, the drop runs and the object stands;
+  with a check or a predicate over `b`, an index over `(b + 1)` or a generated column over `b`, it is refused
+  with `error in table t after drop column: no such column: b` and nothing changes. So with the name refusal out
+  nothing is lost silently, and beside a rebuild the declaration still holds the object and the create judges it.
+- **Offline.** The question needs no database, so the offline plan answers as the connected one: a drop that only
+  spells the name is planned, one that reads it is refused by name (pinned by `a_column_a_text_only_spells_is_dropped_and_what_reads_the_other_columns_stands`).
+- **Not changed.** The ordering effects' requirement that a dependent be dropped first stays; for a check or an
+  index the plan replaces it is redundant on SQLite (the replacement is a drop and a create) and the plan's order is the same
+  as before.
+
+Pinned by `the_engine_says_which_columns_a_text_reads` and `a_column_is_read_only_where_the_engine_says_so`
+(`reads.rs`), `a_name_the_engine_does_not_read_as_a_column_is_no_hold` (`dialect.rs`) and, through the tool,
+`a_column_a_text_only_spells_is_dropped_and_what_reads_the_other_columns_stands` and
+`a_check_that_reads_the_replaced_column_refuses_one_plan_and_two_alike` (`flow_sqlite.rs`).

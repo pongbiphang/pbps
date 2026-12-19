@@ -55,6 +55,7 @@ pub mod names;
 pub mod ordering;
 mod pragma;
 pub mod preflight;
+mod reads;
 pub mod rebuild;
 pub mod rehearsal;
 mod retype;

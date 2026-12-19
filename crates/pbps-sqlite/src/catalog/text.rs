@@ -512,6 +512,22 @@ pub(crate) fn names(
     })
 }
 
+/// Every bare word and quoted name of `text`, unquoted, as SQLite's tokenizer
+/// reads them: the names the text may call a column. `None` for text the
+/// tokenizer cannot read (an unclosed quote or comment, a `;`).
+pub(crate) fn words(text: &str) -> Option<Vec<String>> {
+    let toks = lex(text, false).ok()?;
+    Some(
+        toks.iter()
+            .filter_map(|tok| match tok.class {
+                Class::Word if !tok.text.starts_with('$') => Some(tok.text.to_owned()),
+                Class::Name => lexis::unquote(tok.text),
+                Class::Word | Class::Number | Class::Str | Class::Punct => None,
+            })
+            .collect(),
+    )
+}
+
 struct Parser<'a> {
     object: &'a str,
     sql: &'a str,
