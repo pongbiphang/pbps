@@ -442,15 +442,8 @@ fn places<'a>(tables: impl Iterator<Item = &'a str>) -> HashMap<String, Vec<usiz
     places
 }
 
-/// The table's name as stored, and the order of the parts the reader holds.
-fn stored_layout(c: &Connection, table: &str) -> Result<Option<(String, StoredLayout)>, DbError> {
-    let raw = read_raw(c)?;
-    let assembled = assemble_with_left_out(&raw);
-    let stored = raw.tables.iter().find(|t| ident::same(&t.name, table));
-    layout_in(c, &raw, &assembled, stored, table)
-}
-
-/// [`stored_layout`] from a catalog that is already read.
+/// The table's name as stored, and the order of the parts the reader holds, from
+/// a catalog that is already read.
 fn layout_in(
     c: &Connection,
     raw: &RawCatalog,
@@ -781,7 +774,22 @@ pub fn precheck(c: &Connection, check: &RebuildCheck) -> Result<(), DbError> {
             "its statements run with foreign keys off, and this transaction does not".to_owned(),
         );
     }
-    let Some(lost) = unrestatable(c, table)? else {
+    // One reading for both answers: taken here, in the rebuild's transaction
+    // and before its first statement, for this rebuild alone, so that it sees
+    // what the plan's earlier steps wrote. A reading for each answer costs the
+    // tables of the database twice per rebuild (#3311, DEC-3311.1).
+    let raw = read_raw(c)?;
+    let assembled = assemble_with_left_out(&raw);
+    let stored = raw.tables.iter().find(|t| ident::same(&t.name, table));
+    let Some(lost) = unrestatable_in(
+        c,
+        &raw,
+        &assembled,
+        assembled.left_out.iter(),
+        stored,
+        table,
+    )?
+    else {
         return refuse("the database has no such table".to_owned());
     };
     if let Some(why) = lost_in_text(&lost) {
@@ -828,7 +836,7 @@ pub fn precheck(c: &Connection, check: &RebuildCheck) -> Result<(), DbError> {
 
     // The statements write the order the plan carries. The drift checksum does
     // not see an order, so this is what sees one that moved.
-    let Some((name, held)) = stored_layout(c, table)? else {
+    let Some((name, held)) = layout_in(c, &raw, &assembled, stored, table)? else {
         return refuse("the database has no such table".to_owned());
     };
     if let Some(why) = moved(&check.layout, &held) {

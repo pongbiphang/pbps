@@ -134,6 +134,8 @@ fn about(c: &Connection, pragma: &str, name: &str) -> Result<Vec<Record>, DbErro
 thread_local! {
     /// How often this thread asked `table_list`, named or not.
     pub(crate) static TABLE_LISTS: std::cell::Cell<usize> = const { std::cell::Cell::new(0) };
+    /// How often this thread asked `table_list` for one name.
+    pub(crate) static NAMED_TABLE_LISTS: std::cell::Cell<usize> = const { std::cell::Cell::new(0) };
 }
 
 /// Counts, in a test build, one walk of the whole schema: what `table_list`
@@ -164,6 +166,8 @@ pub(crate) fn databases(c: &Connection) -> Result<Vec<Record>, DbError> {
 /// The [`table_list`] row of one table or view of `main`.
 pub(crate) fn table(c: &Connection, name: &str) -> Result<Vec<Record>, DbError> {
     walked();
+    #[cfg(test)]
+    NAMED_TABLE_LISTS.with(|count| count.set(count.get() + 1));
     about(c, "table_list", name)
 }
 

@@ -1867,3 +1867,71 @@ fn a_plan_that_inverts_no_pair_works_out_no_followers() {
         }
     }
 }
+
+/// What one precheck asks the engine, counted: the catalog is read once and no
+/// table is asked of `table_list` by name, so the cost of a precheck does not
+/// grow with the number of tables it reads by a reading each (#3311, DEC-3311.1).
+/// The one named question left is `sqlite_stat1`'s, asked once.
+#[test]
+fn a_precheck_reads_the_catalog_once_and_asks_no_table_by_name() {
+    use crate::catalog::CATALOG_READS;
+    use crate::pragma::{NAMED_TABLE_LISTS, TABLE_LISTS};
+    let counted = |others: u32| {
+        let sql: String = (0..others)
+            .map(|i| format!("CREATE TABLE u{i}(x integer, y text); "))
+            .collect();
+        let mut db = database(&["PRAGMA foreign_keys = OFF; ", PLAIN, "; ", &sql].concat());
+        let (reads, walks, named) = (
+            CATALOG_READS.with(std::cell::Cell::get),
+            TABLE_LISTS.with(std::cell::Cell::get),
+            NAMED_TABLE_LISTS.with(std::cell::Cell::get),
+        );
+        precheck(db.connection(), &mark()).expect("passes");
+        (
+            CATALOG_READS.with(std::cell::Cell::get) - reads,
+            TABLE_LISTS.with(std::cell::Cell::get) - walks,
+            NAMED_TABLE_LISTS.with(std::cell::Cell::get) - named,
+        )
+    };
+    let (small, large) = (counted(3), counted(40));
+    assert_eq!(small.0, 1, "readings of the catalog");
+    assert_eq!(small, large, "the questions do not grow with the tables");
+    assert_eq!(small.2, 1, "only `sqlite_stat1` is asked by name");
+}
+
+/// A listed table that is gone when its pragmas are read is not a table with no
+/// columns: it is `None`, which the reading of the catalog refuses.
+#[test]
+fn a_table_gone_between_its_listing_and_its_reading_is_not_read() {
+    use crate::catalog::facts::{read, read_listed};
+    let mut db = database("CREATE TABLE t(a integer, b text); CREATE TABLE u(x)");
+    let listed = crate::pragma::tables(db.connection()).expect("lists");
+    let row = listed
+        .iter()
+        .find(|row| {
+            row.text(crate::pragma::table_list::NAME)
+                .is_ok_and(|n| n == "u")
+        })
+        .expect("listed");
+    db.connection()
+        .execute_batch("DROP TABLE u")
+        .expect("drops");
+    assert!(
+        read_listed(db.connection(), "u", row)
+            .expect("reads")
+            .is_none()
+    );
+    assert!(read(db.connection(), "u").expect("reads").is_none());
+    // Negative: a table that is still there is read from the same row.
+    let row = listed
+        .iter()
+        .find(|row| {
+            row.text(crate::pragma::table_list::NAME)
+                .is_ok_and(|n| n == "t")
+        })
+        .expect("listed");
+    let facts = read_listed(db.connection(), "t", row)
+        .expect("reads")
+        .expect("there");
+    assert_eq!(facts.columns.len(), 2);
+}

@@ -94,17 +94,35 @@ fn nullable(row: &Record, i: usize) -> Result<Option<String>, DbError> {
 /// The orders are the ones the comparison with the text relies on: columns by
 /// `cid`, indexes by name, an index's keys by `seqno`, and foreign keys by `id`
 /// descending and then `seq`.
+#[cfg(test)]
 pub(crate) fn read(c: &Connection, table: &str) -> Result<Option<Facts>, DbError> {
     let flags = pragma::table(c, table)?;
     let Some(row) = flags.first() else {
         return Ok(None);
     };
+    read_listed(c, table, row)
+}
+
+/// [`read`] for a table whose `table_list` row the caller holds, as
+/// `PRAGMA main.table_list` listed it: the two flags come from that row and
+/// `PRAGMA table_list('<table>')`, which walks the whole schema for one name,
+/// is not asked again (#3311). A table gone since the listing has no column,
+/// which no table has, so it is `None` as the named question would have said.
+pub(crate) fn read_listed(
+    c: &Connection,
+    table: &str,
+    row: &Record,
+) -> Result<Option<Facts>, DbError> {
     let (without_rowid, strict) = (
         int(row, table_list::WITHOUT_ROWID)? == 1,
         int(row, table_list::STRICT)? == 1,
     );
+    let listed = pragma::columns(c, table)?;
+    if listed.is_empty() {
+        return Ok(None);
+    }
     let mut columns = Vec::new();
-    for r in pragma::sorted(pragma::columns(c, table)?, |r| int(r, table_xinfo::CID))? {
+    for r in pragma::sorted(listed, |r| int(r, table_xinfo::CID))? {
         columns.push(Col {
             name: text(&r, table_xinfo::NAME)?,
             ty: text(&r, table_xinfo::TYPE)?,
