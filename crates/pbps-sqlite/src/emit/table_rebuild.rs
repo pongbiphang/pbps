@@ -9,7 +9,9 @@
 
 use std::collections::{BTreeMap, BTreeSet};
 
-use pbps_dialect::{Created, DialectError, NewKey, RebuildCheck, RebuildSequence, WrittenTable};
+use pbps_dialect::{
+    AddedByRebuild, Created, DialectError, NewKey, RebuildCheck, RebuildSequence, WrittenTable,
+};
 use pbps_model::{
     Change, ColumnChange, ColumnName, ConstraintChange, DropGuard, IndexChange, IndexKey,
     ModuleChange, ModuleKind, PlannedChange, RowidColumns, Table, TableChange, TableName,
@@ -423,9 +425,9 @@ pub(crate) fn emit(changes: &[PlannedChange], head: usize) -> Sql {
     // `1.00` and `1.0`, DEC-3544.1).
     let mut added: BTreeSet<&ColumnName> = BTreeSet::new();
     let mut in_place: BTreeSet<&ColumnName> = BTreeSet::new();
-    // Added columns that need the rebuild only for what they hold or their
-    // default, not a name of the rowid (DEC-3544.6).
-    let mut by_default: BTreeSet<&ColumnName> = BTreeSet::new();
+    // What the copy does with each added column the rebuild itself writes: the
+    // one answer the differ and the plan's note read too (DEC-3544.8).
+    let mut written_as: BTreeMap<&ColumnName, AddedByRebuild> = BTreeMap::new();
     // `DROP COLUMN` takes the columns it can, from the table that stands, and
     // the rebuild does not write them. Where the table holds such a column in
     // a key, a check or an index the rebuild itself takes away, the engine
@@ -440,8 +442,8 @@ pub(crate) fn emit(changes: &[PlannedChange], head: usize) -> Sql {
             if need::reason(&planned.change).is_none() {
                 in_place.insert(name);
             }
-            if need::written_by_the_rebuild(&planned.change) {
-                by_default.insert(name);
+            if let Some(how) = need::written_by_the_rebuild(&planned.change, Some(after)) {
+                written_as.insert(name, how);
             }
         }
         if let Change::Column(ColumnChange::DropColumn { column, .. }) = &planned.change
@@ -588,7 +590,7 @@ pub(crate) fn emit(changes: &[PlannedChange], head: usize) -> Sql {
     let nulled_defaults: Vec<(ColumnName, String)> = written
         .columns
         .iter()
-        .filter(|(column, def)| by_default.contains(column) && def.nullable)
+        .filter(|(column, _)| written_as.get(column) == Some(&AddedByRebuild::Null))
         .filter_map(|(column, def)| {
             let ValueSource::Default(text) = &def.value_source else {
                 return None;

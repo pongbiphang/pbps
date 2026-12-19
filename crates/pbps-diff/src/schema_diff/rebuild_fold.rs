@@ -326,7 +326,7 @@ fn moved<'a>(change: &'a Change, dialect: &(impl Dialect + ?Sized)) -> Option<&'
         // (DEC-3544.5, DEC-3544.6). A name of the rowid still counts. The
         // dialect answers, the one place the emitter and the notes ask too.
         return (dialect.needs_table_rebuild(change)
-            && !dialect.rebuild_writes_added_column(change))
+            && dialect.rebuild_writes_added_column(change, None).is_none())
         .then_some(table);
     }
     if let Change::Column(ColumnChange::RenameColumn { table, .. }) = change {

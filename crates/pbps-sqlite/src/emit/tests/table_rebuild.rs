@@ -3,7 +3,7 @@
 //! planned ones.
 
 use pbps_dialect::lower::lower_all;
-use pbps_dialect::{Dialect as _, NewKey, PlanDialect as _, RebuildSequence};
+use pbps_dialect::{AddedByRebuild, Dialect as _, NewKey, PlanDialect as _, RebuildSequence};
 use pbps_model::{
     ChangeSet, CheckConstraint, ColumnChange, ColumnName, ConstraintChange, DropGuard,
     DropRequirement, ForeignKey, IdsFile, Index, IndexChange, IndexColumn, IndexKey,
@@ -433,7 +433,8 @@ fn only_a_default_add_column_refuses_makes_the_rebuild_write_the_column() {
         for nullable in [true, false] {
             let change = add_column("n", with(default, nullable));
             assert!(
-                !d.rebuild_writes_added_column(&change.change)
+                d.rebuild_writes_added_column(&change.change, None)
+                    .is_none()
                     || (!nullable && default.contains("NULL")),
                 "{default} {nullable}"
             );
@@ -447,14 +448,45 @@ fn only_a_default_add_column_refuses_makes_the_rebuild_write_the_column() {
     for default in ["CURRENT_TIMESTAMP", "(1+1)", "(random())"] {
         for nullable in [true, false] {
             let change = add_column("n", with(default, nullable));
-            assert!(d.rebuild_writes_added_column(&change.change), "{default}");
+            let how = d.rebuild_writes_added_column(&change.change, None);
+            assert_eq!(
+                how,
+                Some(if nullable {
+                    AddedByRebuild::Null
+                } else {
+                    AddedByRebuild::Default
+                }),
+                "{default} {nullable}"
+            );
         }
     }
+    // `NOT NULL` that nothing fills: no default, or the default NULL.
+    let mut none = col("text");
+    none.nullable = false;
+    assert_eq!(
+        d.rebuild_writes_added_column(&add_column("n", none).change, None),
+        Some(AddedByRebuild::Nothing)
+    );
+    assert_eq!(
+        d.rebuild_writes_added_column(&add_column("n", with("NULL", false)).change, None),
+        Some(AddedByRebuild::Nothing)
+    );
+    // The column that is the table's rowid alias has no value for the rows,
+    // whatever its default says.
+    let mut keyed = table(&[("a", col("integer")), ("n", with("(40+2)", false))]);
+    keyed.columns["n"].ty = "integer".parse().unwrap();
+    keyed.primary_key = Some(key("n"));
+    let mut serial = with("(40+2)", false);
+    serial.ty = "integer".parse().unwrap();
+    assert_eq!(
+        d.rebuild_writes_added_column(&add_column("n", serial).change, Some(&keyed)),
+        Some(AddedByRebuild::Key)
+    );
     // A name of the rowid is refused by the engine whatever it holds: the
     // rebuild does not write it, and a constant default is never turned to NULL.
     let rowid = add_column("rowid", with("'k'", true));
     assert!(d.needs_table_rebuild(&rowid.change));
-    assert!(!d.rebuild_writes_added_column(&rowid.change));
+    assert_eq!(d.rebuild_writes_added_column(&rowid.change, None), None);
     let before = table(&[("a", col("integer"))]);
     let after = table(&[("a", col("integer")), ("rowid", with("'k'", true))]);
     if let Ok(out) = emitted(&[rebuild(&before, &after), rowid]) {
@@ -464,7 +496,10 @@ fn only_a_default_add_column_refuses_makes_the_rebuild_write_the_column() {
         );
     }
     // Not an added column at all.
-    assert!(!d.rebuild_writes_added_column(&retype("a", "integer", "text").change));
+    assert_eq!(
+        d.rebuild_writes_added_column(&retype("a", "integer", "text").change, None),
+        None
+    );
 }
 
 fn drop_unique(name: &str) -> PlannedChange {

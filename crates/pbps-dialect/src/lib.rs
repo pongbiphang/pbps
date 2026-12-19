@@ -484,6 +484,23 @@ pub struct Statement {
     pub schema_edit: Option<Box<SchemaEditCheck>>,
 }
 
+/// What a rebuild's copy does with an added column it writes (SQLite,
+/// DEC-3544.6, DEC-3544.8).
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum AddedByRebuild {
+    /// The copy names the column and gives the rows that exist NULL.
+    Null,
+    /// The copy leaves the column out, and its default gives each row a value.
+    Default,
+    /// The copy leaves the column out and nothing fills it: a table that has
+    /// rows is refused (a `NOT NULL` column with no default, or the default
+    /// `NULL`).
+    Nothing,
+    /// The column becomes the table's rowid: the rows have no value for it, and
+    /// the rebuild refuses a table that has them.
+    Key,
+}
+
 /// What a table rebuild assumes of the database, which its statements cannot
 /// find out for themselves: each of these they would pass over in silence.
 ///
@@ -3887,14 +3904,20 @@ pub trait Dialect {
     /// foreign key on a table the same plan creates, which needs no rebuild.
     fn needs_table_rebuild(&self, change: &Change) -> bool;
 
-    /// Whether `change` is an added column that needs the rebuild only because
-    /// of what it holds or its default, so that the rebuild writes it beside
-    /// the rest: asking again with the column nullable and with no default says
-    /// no (SQLite, DEC-3544.5, DEC-3544.6). One answer for the differ, the
-    /// emitter and the plan's notes, so that the three cannot disagree. `false`
-    /// where no engine's add needs a rebuild.
-    fn rebuild_writes_added_column(&self, _change: &Change) -> bool {
-        false
+    /// What the rebuild's copy does with `change`, an added column that needs
+    /// the rebuild only because of what it holds or its default, so that the
+    /// rebuild writes it beside the rest: asking again with the column nullable
+    /// and with no default says no (SQLite, DEC-3544.5, DEC-3544.6). `None` for
+    /// any other change. `after` is the table as the rebuild writes it, where
+    /// the asker has it (the emitter, the plan's notes); the differ, which is
+    /// making the rebuild, passes `None` and asks only whether there is an
+    /// answer. One function for the three, so that they cannot disagree.
+    fn rebuild_writes_added_column(
+        &self,
+        _change: &Change,
+        _after: Option<&pbps_model::Table>,
+    ) -> Option<AddedByRebuild> {
+        None
     }
 
     /// The stored definition `stored` of a table with each column of `retypes`

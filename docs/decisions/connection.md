@@ -4232,7 +4232,9 @@ nothing, and then the trait drops the defaults.
 - **The rule is the maintainer's** (#3544, 2026-12-19): a nullable column keeps
   NULL in the rows that exist; a `NOT NULL` column takes the declared default in
   them, since it cannot be built otherwise; rows written later take the default
-  in both cases, as the engine does.
+  in both cases, as the engine does. The last is the engine's ordinary
+  behaviour and no act of the plan, so the plan's line does not say it
+  (DEC-3544.8).
 - **What the engine does (measured, SQLite 3.53.1).** `ADD COLUMN` with
   `CURRENT_TIMESTAMP`, `CURRENT_DATE`, `CURRENT_TIME`, `(1+1)`, `(random())`,
   `(datetime('now'))` or `(abs(-1))`, nullable or `NOT NULL`, fails on a table
@@ -4338,3 +4340,37 @@ nothing, and then the trait drops the defaults.
   refusal counts them. No other place counts the copy: the peak while the adds
   run holds the in-place adds only, and the written table's width already holds
   the column.
+
+<a id="dec-3544-8"></a>
+
+**DEC-3544.8. The plan's line for a column the rebuild writes is the emitter's own decision, and says only what the plan does to the rows that exist (#3544, PR #3584 review).**
+
+- **One function.** `Dialect::rebuild_writes_added_column(change, after)` answers
+  what the copy does with an added column the rebuild writes: `Null` (the copy
+  names it and gives NULL: a nullable column with a default `ADD COLUMN`
+  refuses), `Default` (left out; its default gives each row a value: the same
+  `NOT NULL`), `Nothing` (left out and nothing fills it: `NOT NULL` with no
+  default or with the default `NULL`; a table that has a row is refused by the
+  copy), `Key` (the column is the table's new rowid alias, which the rows have no
+  value for: the rebuild refuses a table that has rows, and the engine numbers
+  them whatever the default is). Its answer is `None` for any other change. The
+  differ asks it without the table and reads "is there an answer"; the emitter
+  builds the copy from it; the plan's line reads it. A rowid name, a column in
+  place and a generated column (refused before any plan) get none.
+- **The sentence per case**, measured through the tool on the branch: `Null`:
+  "the rows that exist hold NULL in it"; `Default`: "the rows that exist take
+  the default"; `Nothing`: "nothing gives the rows that exist a value, and the
+  copy fails on a table that has a row" (a table that has one is refused by the
+  plan against the database, so the line shows on an empty table); `Key`: none,
+  the head's line says the rows have no value for the key.
+- **No promise about rows written later.** It is the engine's behaviour, not the
+  plan's, and was false for the two shapes above: a rowid alias (`NOT NULL
+  DEFAULT (40+2)` numbers rows, never 42) and `NOT NULL DEFAULT NULL` (an insert
+  that leaves the column out is refused).
+- **An offline plan prints no such line** (measured): a rebuild is planned only
+  against a database, so offline it exits "needs `--db`" with the add line alone.
+  The connected plan has run the rehearsal and its precheck, including DEC-3544.7's
+  probe, before it prints, so a line it prints for a nullable column is one the
+  probe has accepted. A plan made with `--no-rehearse` prints it before the
+  probe and is refused by it at apply, with the fact: the line says what the plan
+  does, and apply says what the engine does instead.

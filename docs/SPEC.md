@@ -3688,8 +3688,8 @@ The plan is refused by name, and no plan file is written:
   itself, and the copy refuses a table that has rows (DEC-3544.5). So is a
   column with a default `ADD COLUMN` refuses (`CURRENT_TIMESTAMP`, `CURRENT_DATE`,
   `CURRENT_TIME`, or an expression such as `(1+1)`): the rows that exist hold NULL
-  in it where it may hold NULL, and the default where it may not, and a row
-  written later takes the default (DEC-3544.6);
+  in it where it may hold NULL, and the default where it may not; the plan's
+  line says which, as the emitter decides it (DEC-3544.6, DEC-3544.8);
 - for a column dropped and added again under its own name beside a rebuild,
   where no order of the engine's statements makes it: what the rebuild takes
   away holds the old column, or the new one needs the rebuild to be written. (A

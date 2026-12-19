@@ -7089,9 +7089,9 @@ fn a_default_add_column_refuses_is_written_by_the_rebuild_and_the_rows_hold_what
             let (plan, said) = planned(&p, "one.plan.json", &[]);
             assert!(said.contains("~ rebuild table main.t"), "{tag}: {said}");
             let note = if nullable {
-                "the rows that exist hold NULL in it, and a row written later takes the default"
+                "the rows that exist hold NULL in it"
             } else {
-                "the rows that exist take the default, and so does a row written later"
+                "the rows that exist take the default"
             };
             assert!(
                 said.contains(&format!("(done by the rebuild above; {note})")),
@@ -7223,6 +7223,97 @@ fn a_default_the_engine_adds_in_place_is_never_written_as_null_by_the_rebuild() 
     assert_eq!(
         names(&p.db, "SELECT coalesce(c, 'NULL') FROM t"),
         ["NULL", "NULL"]
+    );
+}
+
+/// The plan's line for an added column the rebuild writes says what the plan
+/// does to the rows that exist, as the emitter decides it, and nothing of rows
+/// written later (DEC-3544.8). Each shape through the tool: a nullable
+/// non-constant default holds NULL; a `NOT NULL` one takes the default; `NOT
+/// NULL` with the default `NULL` or none is filled by nothing, which the line
+/// says (on an empty table, where the plan is made at all); the new rowid alias
+/// takes no sentence about its default, whose value the engine never uses; the
+/// offline plan prints no such line, as it plans no rebuild.
+#[test]
+fn the_line_of_a_column_the_rebuild_writes_says_what_the_copy_does_and_no_more() {
+    let both = "  a: {type: integer}\n  b: {type: text}\n";
+    let line = |said: &str| {
+        said.lines()
+            .filter(|l| l.contains("add column") && l.contains("done by the rebuild"))
+            .collect::<Vec<_>>()
+            .join("|")
+    };
+    for (tag, column, words) in [
+        (
+            "nullable",
+            "  c: {type: text, default: CURRENT_TIMESTAMP}\n",
+            "(done by the rebuild above; the rows that exist hold NULL in it)",
+        ),
+        (
+            "required",
+            "  c: {type: text, nullable: false, default: CURRENT_TIMESTAMP}\n",
+            "(done by the rebuild above; the rows that exist take the default)",
+        ),
+        (
+            "default-null",
+            "  c: {type: text, nullable: false, default: \"NULL\"}\n",
+            "nothing gives the rows that exist a value, and the copy fails on a table that has a row",
+        ),
+        (
+            "none",
+            "  c: {type: text, nullable: false}\n",
+            "nothing gives the rows that exist a value, and the copy fails on a table that has a row",
+        ),
+    ] {
+        // On an empty table, where the plan is made.
+        let p = built_from(&format!("note-{tag}"), &[("t", both, "")]);
+        committed(&p);
+        declare(&p, &[("t", &format!("{both}{column}"), "")], &[]);
+        let off = p.pbps(&["plan"]);
+        let said = format!("{}{}", stdout(&off), stderr(&off));
+        assert!(line(&said).is_empty(), "{tag}: {said}");
+        let (_, said) = planned(&p, "note.plan.json", &[]);
+        assert!(line(&said).contains(words), "{tag}: {said}");
+        assert!(!said.contains("written later"), "{tag}: {said}");
+    }
+    // Rows: the two a copy cannot fill are refused by the plan against the
+    // database and print no line; the others are planned with theirs.
+    for tag in ["default-null", "none"] {
+        let column = if tag == "none" {
+            "  c: {type: text, nullable: false}\n"
+        } else {
+            "  c: {type: text, nullable: false, default: \"NULL\"}\n"
+        };
+        let p = a_and_b(&format!("note-rows-{tag}"), "");
+        declare(&p, &[("t", &format!("{both}{column}"), "")], &[]);
+        p.pbps(&["plan"]);
+        refused_against_the_database(&p, "the rehearsal scratch rejected statement");
+    }
+    // The new rowid alias, `NOT NULL DEFAULT (40+2)`: the rebuild refuses a
+    // table that has rows (the engine numbers them, never 42), and on an empty
+    // one the line says nothing of the default.
+    let key = |p: &SqliteProject| {
+        p.write_schema(
+            "main.t.yml",
+            "table: main.t\ncolumns:\n  id: {type: integer, nullable: false}\n  a: {type: integer}\n  b: {type: text}\n  k: {type: integer, nullable: false, default: \"(40+2)\"}\nprimary_key: [k]\n",
+        );
+    };
+    let p = a_and_b("note-key-rows", "");
+    key(&p);
+    p.pbps(&["plan"]);
+    refused_against_the_database(&p, "the rows have no value for it");
+    let p = built_from("note-key-empty", &[("t", both, "")]);
+    committed(&p);
+    key(&p);
+    p.pbps(&["plan"]);
+    let (_, said) = planned(&p, "key.plan.json", &[]);
+    let added = said
+        .lines()
+        .find(|l| l.contains("+ add column k"))
+        .expect("the line");
+    assert!(
+        !added.contains("take the default") && !added.contains("hold NULL"),
+        "{said}"
     );
 }
 

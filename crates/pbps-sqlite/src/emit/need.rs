@@ -12,6 +12,7 @@
 //! 2026-12-03 experiments E4, E6, E7, E13, E15, E17 and the probes of #2950
 //! item 8's third pull request); the facts sit beside the arm.
 
+use pbps_dialect::AddedByRebuild;
 use pbps_model::escape::Escaped;
 use pbps_model::{
     Change, Column, ColumnChange, ColumnName, ConstraintChange, PlannedChange, TableChange,
@@ -184,20 +185,43 @@ fn add_column(table: &TableName, name: &ColumnName, column: &Column) -> Option<S
     })
 }
 
-/// Whether `change` adds a column that needs the rebuild only because it is
-/// `NOT NULL` with nothing to fill the rows, or because of its default: asked
-/// again nullable and with no default, it needs none. A name of the rowid
-/// needs one either way, so it is not this (DEC-3544.5, DEC-3544.6).
-pub(crate) fn written_by_the_rebuild(change: &Change) -> bool {
-    if !matches!(change, Change::Column(ColumnChange::AddColumn { .. })) {
-        return false;
-    }
+/// What the rebuild's copy does with `change`, an added column that needs the
+/// rebuild only because it is `NOT NULL` with nothing to fill the rows, or
+/// because of its default: asked again nullable and with no default, it needs
+/// none. A name of the rowid needs one either way, so it is none of these
+/// (DEC-3544.5, DEC-3544.6, DEC-3544.8). The one answer of the differ, the copy
+/// and the plan's note. `after` is the table as written: the column that is its
+/// rowid alias is the table's key, which the rows have no value for.
+pub(crate) fn written_by_the_rebuild(
+    change: &Change,
+    after: Option<&pbps_model::Table>,
+) -> Option<AddedByRebuild> {
+    let Change::Column(ColumnChange::AddColumn { name, column, .. }) = change else {
+        return None;
+    };
     let mut bare = change.clone();
     if let Change::Column(ColumnChange::AddColumn { column, .. }) = &mut bare {
         column.nullable = true;
         column.value_source = ValueSource::None;
     }
-    reason(change).is_some() && reason(&bare).is_none()
+    if reason(change).is_none() || reason(&bare).is_some() {
+        return None;
+    }
+    if after.and_then(super::table_rebuild::alias) == Some(name) {
+        return Some(AddedByRebuild::Key);
+    }
+    let ValueSource::Default(text) = &column.value_source else {
+        return Some(AddedByRebuild::Nothing);
+    };
+    // A default `ADD COLUMN` refuses (the only other reason than a `NOT NULL`
+    // nothing fills) is what the copy uses, or gives NULL where it may.
+    Some(if validate::default_constant(&closed(text)).is_some() {
+        AddedByRebuild::Nothing
+    } else if column.nullable {
+        AddedByRebuild::Null
+    } else {
+        AddedByRebuild::Default
+    })
 }
 
 /// Whether `ADD COLUMN` gives the rows that stand a value: the column has a
