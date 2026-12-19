@@ -12,6 +12,7 @@ type Edit = fn(&mut Schema);
 
 struct Outcome {
     plan: Vec<PlannedChange>,
+    sql: Vec<String>,
     db: Fresh,
     declared: Schema,
 }
@@ -63,6 +64,7 @@ fn applied(ddl: &str, seeds: &[(&str, &str)], edit: impl FnOnce(&mut Schema)) ->
                 layout: facts.layout,
                 statistics: facts.statistics,
                 age: facts.age,
+                restated: facts.restated,
             },
         );
     }
@@ -75,7 +77,13 @@ fn applied(ddl: &str, seeds: &[(&str, &str)], edit: impl FnOnce(&mut Schema)) ->
     )
     .expect("plans");
     run(c, &statements).expect("runs");
-    Outcome { plan, db, declared }
+    let sql = statements.iter().map(|s| s.sql.clone()).collect();
+    Outcome {
+        plan,
+        sql,
+        db,
+        declared,
+    }
 }
 
 fn t(schema: &mut Schema) -> &mut Table {
@@ -441,4 +449,83 @@ fn a_change_a_statement_does_plans_no_rebuild() {
         assert_eq!(out.rebuilt(), Vec::<String>::new(), "{what}");
         out.assert_declared();
     }
+}
+
+/// A table of triggers, beside indexes the rebuild writes from the model, with
+/// the spellings the engine stores as written.
+const OWNED: &str = "CREATE TABLE t(id integer PRIMARY KEY, a integer, b text, c integer, CONSTRAINT uq_a UNIQUE (a));
+    CREATE TABLE log(n integer PRIMARY KEY, v text);
+    CREATE INDEX i_plain ON t(c);
+    CREATE UNIQUE INDEX i_uniq ON t(c, b);
+    CREATE INDEX i_part ON t(b) WHERE b IS NOT NULL;
+    CREATE INDEX main.i_q ON \"T\"(c DESC, b) /* trailing */;
+    CREATE TRIGGER tr1 AFTER INSERT ON t BEGIN INSERT INTO log(v) VALUES ('tr1'); END;
+    CREATE TRIGGER tr2 BEFORE UPDATE OF a ON t BEGIN SELECT 2; END;
+    CREATE TRIGGER tr4 AFTER DELETE ON t BEGIN INSERT INTO log(v) VALUES (old.ID); END;
+    CREATE TRIGGER main.tr3 AFTER INSERT ON \"T\" WHEN new.c > 0 /* when */ BEGIN
+        INSERT INTO log(v) VALUES ('tr3'); -- body
+    END";
+
+const STORED: &str = "SELECT type, name, sql FROM sqlite_schema \
+    WHERE tbl_name = 't' COLLATE NOCASE AND type IN ('index', 'trigger') AND sql IS NOT NULL ORDER BY name";
+const ORDER_OF_INDEXES: &str = "SELECT name FROM pragma_index_list('t') ORDER BY seq";
+const FIRED: &str = "INSERT INTO t(id, a, b, c) VALUES (100, 100, 'z', 1); \
+    UPDATE t SET a = 101 WHERE id = 100";
+
+/// What a rebuild leaves of the table's own triggers and indexes, against what
+/// SQLite itself leaves of a table nobody rebuilt: the stored text of each
+/// trigger byte for byte, the order `index_list` reads in, the order triggers
+/// fire in (newest first), the rows, and a database that is whole. Negative: a
+/// table with nothing to write again writes no trigger (DEC-2950.44).
+#[test]
+fn a_rebuild_writes_the_triggers_of_the_table_as_they_were() {
+    let mut was = built(OWNED);
+    let c = was.connection();
+    let (stored, order) = (rows(c, STORED, &[]), rows(c, ORDER_OF_INDEXES, &[]));
+    c.execute_batch(FIRED).expect("fires");
+    let fired = rows(c, "SELECT v FROM log ORDER BY n", &[]);
+    assert_eq!(fired, [["tr3"], ["tr1"]], "newest first");
+
+    let mut out = applied(OWNED, &[], |s| column(s, "c").ty = ty("text"));
+    assert_eq!(out.rebuilt(), ["t"]);
+    // Every restated trigger has its text byte for byte; the held indexes are
+    // the model's, so only the names of those are alike.
+    let now = out.rows(STORED);
+    let Change::Table(TableChange::RebuildTable { restated, .. }) = &out.plan[0].change else {
+        panic!("a rebuild first");
+    };
+    let listed: Vec<&str> = restated.iter().map(|o| o.name.as_str()).collect();
+    for name in ["tr1", "tr2", "tr3", "tr4"] {
+        assert!(listed.contains(&name), "{name}: {listed:?}");
+    }
+    for name in &listed {
+        let before = stored.iter().find(|row| row[1] == *name).expect("was");
+        let after = now.iter().find(|row| row[1] == *name).expect("is");
+        assert_eq!(before, after, "{name}");
+    }
+    let names = |rows: &[Vec<String>]| rows.iter().map(|r| r[1].clone()).collect::<Vec<_>>();
+    assert_eq!(names(&now), names(&stored));
+    assert_eq!(out.rows(ORDER_OF_INDEXES), order);
+    let c = out.db.connection();
+    c.execute_batch(FIRED).expect("fires");
+    assert_eq!(rows(c, "SELECT v FROM log ORDER BY n", &[]), fired);
+    assert_eq!(rows(c, "PRAGMA integrity_check", &[]), [["ok"]]);
+    assert!(rows(c, "PRAGMA foreign_key_check", &[]).is_empty());
+    // The triggers are written again from their stored text and nothing asks
+    // the engine's schema test beside the check at the end of the plan: no
+    // statement renames a column or opens a savepoint (DEC-2950.44).
+    assert!(
+        out.sql
+            .iter()
+            .all(|s| !s.contains("RENAME COLUMN") && !s.contains("SAVEPOINT")),
+        "{:?}",
+        out.sql
+    );
+
+    // Negative: a table with nothing to write again pays nothing for it.
+    let plain = applied(PLAIN, &[], |s| column(s, "a").ty = ty("text"));
+    assert!(matches!(
+        &plain.plan[0].change,
+        Change::Table(TableChange::RebuildTable { restated, .. }) if restated.is_empty()
+    ));
 }

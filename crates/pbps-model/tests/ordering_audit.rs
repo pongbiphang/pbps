@@ -692,6 +692,7 @@ mod effects_of_each_kind {
             (
                 "RebuildTable",
                 Change::Table(TableChange::RebuildTable {
+                    restated: Vec::new(),
                     rowid: Default::default(),
                     uid: t.clone(),
                     name: tn("t"),

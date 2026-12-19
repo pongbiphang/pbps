@@ -1684,10 +1684,10 @@ fn an_edit_whose_scan_fails_is_rolled_back() {
 
 /// A key no longer holds a table from a rebuild (DEC-2950.43): where another
 /// table of the plan needs one, the keyed table's retype is rebuilt with it, and
-/// what refuses it is what the table holds, here its trigger. Negative: the
-/// words of the old refusal are gone.
+/// the trigger it holds is written again with it (DEC-2950.44). Negative: the
+/// words of the old refusals are gone.
 #[test]
-fn a_keyed_table_retyped_beside_a_rebuild_is_refused_only_for_what_it_holds() {
+fn a_keyed_table_retyped_beside_a_rebuild_is_rebuilt_with_its_trigger() {
     let p = parts_with_a_child("edit-beside");
     declare(&p, &parts("text"), &[]);
     let other = [("other", "  v: {type: text}\n", "")];
@@ -1700,11 +1700,13 @@ fn a_keyed_table_retyped_beside_a_rebuild_is_refused_only_for_what_it_holds() {
     declare(&p, &parts("varchar(10)"), &[]);
     declare(&p, &[("other", "  v: {type: integer}\n", "")], &[]);
     let (rc, said, wrote) = plan_db(&p, "both.plan.json");
-    assert_ne!(rc, 0, "{said}");
-    assert!(!wrote, "{said}");
-    assert!(said.contains("the trigger `parts_audit`"), "{said}");
+    assert_eq!(rc, 0, "{said}");
+    assert!(wrote, "{said}");
+    assert!(said.contains("trigger `parts_audit`"), "{said}");
     assert!(
-        !said.contains("not built yet") && !said.contains("need no rebuild"),
+        !said.contains("not built yet")
+            && !said.contains("need no rebuild")
+            && !said.contains("does not restore yet"),
         "{said}"
     );
 }
@@ -1793,11 +1795,13 @@ fn an_offline_plan_refuses_a_change_that_needs_a_rebuild() {
     assert!(wrote && said.contains("rebuild table main.items"), "{said}");
 }
 
-/// The rebuild drops the table and its triggers with it. A trigger the plan
-/// leaves standing refuses it; one the plan drops first does not; and a change
-/// in place of the same table does not ask.
+/// The rebuild drops the table and its triggers with it, and writes again each
+/// one the plan leaves standing from the text the database stores, so the
+/// trigger is there afterwards, byte for byte (DEC-2950.44). One the
+/// plan drops first is dropped and not written again; a change in place of the
+/// same table does not ask.
 #[test]
-fn a_trigger_refuses_a_rebuild_and_no_change_in_place() {
+fn a_trigger_is_written_again_by_a_rebuild_and_not_when_the_plan_drops_it() {
     let p = SqliteProject::new("rebuild-trigger");
     p.write_schema("main.items_audit.yml", ITEMS_TRIGGER);
     p.bootstrap_starter();
@@ -1813,27 +1817,191 @@ fn a_trigger_refuses_a_rebuild_and_no_change_in_place() {
     assert!(!said.contains("rebuild table"), "{said}");
     applies_and_settles(&p, &plan, "");
 
+    let trigger = "SELECT sql FROM sqlite_schema WHERE type = 'trigger' AND name = 'items_audit'";
+    let held = names(&p.db, trigger);
+    assert_eq!(held.len(), 1);
     let retyped = ITEMS_RETYPED.replace("primary_key:", "  note:\n    type: text\nprimary_key:");
     p.write_schema("main.items.yml", &retyped);
     let (rc, said, wrote) = plan_db(&p, "kept.plan.json");
-    assert_ne!(rc, 0, "{said}");
-    assert!(
-        said.contains("the rebuild of `main.items`") && said.contains("items_audit"),
-        "{said}"
-    );
-    assert!(!wrote, "a refused plan must not be written");
-
-    p.remove_schema("main.items_audit.yml");
-    let (rc, said, wrote) = plan_db(&p, "dropped.plan.json");
     assert_eq!(rc, 0, "{said}");
     assert!(wrote && said.contains("rebuild table main.items"), "{said}");
-    // The trigger goes with the table it is on, so its own drop has to run
-    // before the rebuild replaces that table.
+    assert!(
+        said.contains("written again from their stored text: trigger `items_audit`"),
+        "{said}"
+    );
     applies_and_settles(
         &p,
-        &p.dir.join("dropped.plan.json"),
+        &p.dir.join("kept.plan.json"),
         "destructive,narrowing,table-rebuild",
     );
+    assert_eq!(names(&p.db, trigger), held, "the stored text is the same");
+
+    // Negative: the plan that drops the trigger writes it again no more.
+    p.remove_schema("main.items_audit.yml");
+    let dropped = ITEMS_TABLE.replace("primary_key:", "  note:\n    type: text\nprimary_key:");
+    p.write_schema("main.items.yml", &dropped);
+    let (rc, said, _) = plan_db(&p, "dropped.plan.json");
+    assert_eq!(rc, 0, "{said}");
+    assert!(
+        !said.contains("written again from their stored text"),
+        "{said}"
+    );
+}
+
+/// Tripwire for #2950 item D, index half: an index the reader leaves out (an
+/// expression as a key, a collation on a key) makes the whole file a partial
+/// schema, and `plan --db` refuses it before any plan is made, so no command
+/// reaches a rebuild of a table that holds one. When this refusal is lifted, the
+/// rebuild must restate such an index from its stored text (DEC-2950.44), and
+/// this test is where that shows. Negative: an index the reader holds is planned.
+#[test]
+fn an_index_the_reader_leaves_out_refuses_the_plan_before_any_rebuild() {
+    for (what, index, reason) in [
+        (
+            "expression",
+            "CREATE INDEX items_lower ON items(lower(name))",
+            "index `items_lower` is left out: it has an expression as a key, which is not read",
+        ),
+        (
+            "collation",
+            "CREATE INDEX items_nocase ON items(name COLLATE NOCASE)",
+            "index `items_nocase` is left out: its key `name` has the collation `NOCASE`",
+        ),
+    ] {
+        let p = starter_with_rows(&format!("rebuild-left-out-{what}"));
+        exec_sqlite(&p.db, index);
+        p.write_schema("main.items.yml", ITEMS_RETYPED);
+        let (rc, said, wrote) = plan_db(&p, "leftout.plan.json");
+        assert_ne!(rc, 0, "{what}: {said}");
+        assert!(!wrote, "{what}: {said}");
+        assert!(
+            said.contains("cannot be represented")
+                && said.contains("Refusing to compare, plan from, or record a partial schema")
+                && said.contains(reason),
+            "{what}: {said}"
+        );
+    }
+    let p = starter_with_rows("rebuild-left-out-none");
+    exec_sqlite(&p.db, "CREATE INDEX items_name ON items(name)");
+    p.write_schema("main.items.yml", ITEMS_RETYPED);
+    let (_, said, _) = plan_db(&p, "held.plan.json");
+    assert!(!said.contains("partial schema"), "{said}");
+}
+
+/// A trigger no declaration holds, on a rebuilt table, is written again from the
+/// text the database stores: the plan lists it, the database holds it as it was,
+/// and it still fires (DEC-2950.44). An index the reader leaves out never gets
+/// here: a file that has one is refused before any plan is made, so those are
+/// pinned where the plan is read, in `pbps-sqlite`. Negative: a plan that
+/// rebuilds nothing says nothing of the kind.
+#[test]
+fn indexes_and_triggers_nothing_declares_survive_a_rebuild_and_the_plan_lists_them() {
+    let p = starter_with_rows("rebuild-restated");
+    exec_sqlite(
+        &p.db,
+        "CREATE TABLE audit(v text); \
+         CREATE TRIGGER items_t AFTER INSERT ON items BEGIN INSERT INTO audit VALUES (new.name); END",
+    );
+    let own = "SELECT name || ': ' || sql FROM sqlite_schema WHERE name = 'items_t'";
+    let held = names(&p.db, own);
+    assert_eq!(held.len(), 1);
+    p.write_schema("main.items.yml", ITEMS_RETYPED);
+    let (rc, said, wrote) = plan_db(&p, "restated.plan.json");
+    assert_eq!(rc, 0, "{said}");
+    assert!(wrote, "{said}");
+    assert!(
+        said.contains(
+            "written again from their stored text: trigger `items_t`; before the commit every \
+             insert, update and delete of every table is compiled again, and a plan that leaves \
+             one failing that compiled before is refused"
+        ),
+        "{said}"
+    );
+    let applied = apply_saved(
+        &p,
+        &p.dir.join("restated.plan.json"),
+        "destructive,narrowing,table-rebuild",
+    );
+    assert_eq!(
+        code(&applied),
+        0,
+        "{}{}",
+        stdout(&applied),
+        stderr(&applied)
+    );
+    assert_eq!(names(&p.db, own), held, "each is stored as it was");
+    exec_sqlite(&p.db, "INSERT INTO items VALUES (3, 4)");
+    assert_eq!(names(&p.db, "SELECT v FROM audit"), ["4"]);
+
+    // Negative: nothing is rebuilt, so nothing is written again.
+    let q = starter_with_rows("rebuild-restated-none");
+    exec_sqlite(
+        &q.db,
+        "CREATE TRIGGER items_t AFTER INSERT ON items BEGIN SELECT 1; END",
+    );
+    let (_, said) = {
+        assert_eq!(code(&q.pbps(&["plan"])), 0);
+        planned(&q, "none.plan.json", &[])
+    };
+    assert!(!said.contains("written again"), "{said}");
+}
+
+/// A column an index the model does not hold names, dropped in the plan, is
+/// refused in the engine's words, which name the index; the database is as it was.
+#[test]
+fn a_plan_that_drops_the_column_an_undeclared_index_names_is_refused_by_the_index() {
+    let p = starter_with_rows("rebuild-restated-drop");
+    exec_sqlite(
+        &p.db,
+        "ALTER TABLE items ADD COLUMN note text; \
+         CREATE INDEX items_note ON items(lower(note))",
+    );
+    p.write_schema("main.items.yml", ITEMS_RETYPED);
+    let (rc, said, wrote) = plan_db(&p, "dropcol.plan.json");
+    assert_ne!(rc, 0, "{said}");
+    assert!(!wrote, "{said}");
+    assert!(said.contains("items_note"), "{said}");
+    assert_eq!(
+        names(&p.db, "SELECT name FROM pragma_table_info('items')"),
+        ["id", "name", "note"]
+    );
+}
+
+/// A table renamed in the plan that holds a trigger the rebuild would write
+/// again is refused: the engine rewrites the stored text at the rename, in a
+/// quoting that cannot be predicted. Two plans do it. Negative: the same
+/// table with no such object is rebuilt under its new name.
+#[test]
+fn a_renamed_table_that_holds_a_restated_object_is_refused_and_one_without_is_not() {
+    let rename = |p: &SqliteProject| {
+        committed(p);
+        p.remove_schema("main.items.yml");
+        p.write_schema(
+            "main.things.yml",
+            &ITEMS_RETYPED.replace("main.items", "main.things"),
+        );
+        let out = p.pbps(&["intent", "--rename-table", "main.items", "main.things"]);
+        assert_eq!(code(&out), 0, "{}", stderr(&out));
+        p.pbps(&["plan"]);
+        let file = p.dir.join("renamed.plan.json");
+        p.pbps(&["plan", "--db", p.db_str(), "--out", file.to_str().unwrap()])
+    };
+    let p = starter_with_rows("rebuild-restated-rename");
+    exec_sqlite(
+        &p.db,
+        "CREATE TRIGGER items_t AFTER INSERT ON items BEGIN SELECT 1; END",
+    );
+    let out = rename(&p);
+    let said = format!("{}{}", stdout(&out), stderr(&out));
+    assert_ne!(code(&out), 0, "{said}");
+    assert!(
+        said.contains("the plan renames the table and it holds trigger `items_t`")
+            && said.contains("rename it in one plan and rebuild it in the next"),
+        "{said}"
+    );
+    let q = starter_with_rows("rebuild-restated-rename-none");
+    let out = rename(&q);
+    assert_eq!(code(&out), 0, "{}{}", stdout(&out), stderr(&out));
 }
 
 /// A key to the table, one the model holds and one it does not, refuses nothing
@@ -2992,12 +3160,11 @@ fn a_column_added_beside_a_retype_in_place_follows_the_edit() {
         let columns = format!("  name: {{type: text}}\n  note: {note}\n");
         declare(&p, &[("parts", &columns, PARTS_INDEXED)], &[]);
     };
-    // A required column is the rebuild's to write (DEC-3544.5), so this table,
-    // which holds a trigger the rebuild does not restore yet, is refused by that
-    // fact and no longer for the add.
+    // A required column is the rebuild's to write (DEC-3544.5), and the copy of
+    // a table that holds rows refuses it in the engine's words.
     declared("{type: text, nullable: false}");
     assert_eq!(code(&p.pbps(&["plan"])), 0);
-    refused_against_the_database(&p, "which a rebuild does not restore yet");
+    refused_against_the_database(&p, "NOT NULL constraint failed");
 
     declared("{type: text}");
     let (plan, said) = planned(&p, "edit.plan.json", &[]);
@@ -3672,6 +3839,7 @@ impl HandRebuild {
         let held = read_table(&self.p.db, table);
         let baseline = read_baseline(&self.p.db, table);
         pbps_model::Change::Table(pbps_model::TableChange::RebuildTable {
+            restated: Vec::new(),
             rowid: rowid_of(&held, &held),
             uid: uid_of(&self.plan, &name),
             name,
@@ -3727,6 +3895,7 @@ impl HandRebuild {
     fn saved(&self) -> PathBuf {
         let mut plan = self.plan.clone();
         let rebuild = pbps_model::Change::Table(pbps_model::TableChange::RebuildTable {
+            restated: Vec::new(),
             rowid: rowid_of(&self.before, &self.after),
             uid: self.uid.clone(),
             name: self.name.clone(),
@@ -3941,7 +4110,7 @@ fn a_rebuild_that_would_lose_a_trigger_is_refused_before_it_starts() {
         &r.p.db,
         "CREATE TRIGGER kept AFTER INSERT ON items BEGIN SELECT 1; END",
     );
-    r.refused(&["kept"]);
+    r.refused(&["the trigger `kept` is on the table and the plan does not list it"]);
 }
 
 /// Without the rebuild's mark a plan is staged or exported as any other, so
@@ -3953,6 +4122,7 @@ fn a_staged_rebuild_is_refused_before_anything_runs() {
     staged.mode = pbps_model::PlanMode::Staged;
     staged.changes.changes = vec![pbps_model::PlannedChange::new(pbps_model::Change::Table(
         pbps_model::TableChange::RebuildTable {
+            restated: Vec::new(),
             rowid: rowid_of(&r.before, &r.before),
             uid: r.uid.clone(),
             name: r.name.clone(),
@@ -8773,4 +8943,422 @@ fn a_required_column_is_still_refused_where_something_else_asks_the_rebuild() {
     p.pbps(&["plan"]);
     let (_, said) = planned(&p, "constant.plan.json", &[]);
     assert!(!said.contains("rebuild table"), "{said}");
+}
+
+const RESTATED_FILE: &str = "\
+CREATE TABLE t (id integer NOT NULL PRIMARY KEY, c integer, d text);
+CREATE TABLE o (id integer NOT NULL, x integer);
+CREATE TRIGGER tt AFTER INSERT ON t FOR EACH ROW
+BEGIN
+  INSERT INTO o(id, x) VALUES (new.id, new.c);
+END;
+INSERT INTO t VALUES (1, 10, 'a'), (2, 20, 'b');
+";
+
+/// What `plan --db` says and whether it wrote a plan, for a project whose `t`
+/// is retyped beside another change.
+fn restated_plan(p: &SqliteProject, name: &str) -> (i32, String, PathBuf) {
+    // Once: a second plan of the same project keeps the retype it has.
+    let declared = std::fs::read_to_string(p.root.join("schema/main.t.yml")).unwrap();
+    if declared.contains("    type: integer\n  d:") {
+        edit_schema(
+            p,
+            "main.t.yml",
+            "    type: integer\n  d:",
+            "    type: text\n  d:",
+        );
+    }
+    let file = p.dir.join(name);
+    let out = p.pbps(&["plan", "--db", p.db_str(), "--out", file.to_str().unwrap()]);
+    (
+        code(&out),
+        format!("{}\n{}", stdout(&out), stderr(&out)),
+        file,
+    )
+}
+
+const RESTATED_ALLOW: &str = "narrowing,table-rebuild,rename";
+
+/// An engine's rename rewrites the stored text of a trigger that names the
+/// renamed table or column, and a rename runs before a rebuild (class 1 and 3
+/// against 5, docs/ORDERING.md). The plan never reaches the rebuild with a
+/// stale text: a trigger that would still name the renamed object is refused by
+/// name before any plan (DEC-3093.6), and one the declarations edit is dropped
+/// and made again by the plan, so the rebuild does not write it from stored
+/// text. Measured, through the tool (DEC-2950.44). Negatives: an added column
+/// beside the rebuild leaves a trigger's text byte for byte, and the same
+/// trigger is restated where nothing renames.
+#[test]
+fn a_rename_beside_a_rebuild_never_restates_a_trigger_from_a_stale_text() {
+    let trigger = "main.t%2Ett.trigger.yml";
+    let stored = |p: &SqliteProject| {
+        names(
+            &p.db,
+            "SELECT sql FROM sqlite_schema WHERE type = 'trigger'",
+        )
+    };
+    // A table the trigger names is renamed.
+    let p = adopted("restated-rename-table", RESTATED_FILE);
+    edit_schema(&p, "main.o.yml", "main.o", "main.o2");
+    assert_eq!(code(&p.pbps(&["rename-table", "main.o", "main.o2"])), 0);
+    let (rc, said, _) = restated_plan(&p, "a.plan.json");
+    assert_eq!(rc, 1, "{said}");
+    assert!(
+        said.contains(
+            "the trigger `main.t.tt` would still name `o`, and this plan renames the table `main.o`"
+        ),
+        "{said}"
+    );
+    edit_schema(&p, trigger, "INTO o(", "INTO o2(");
+    let (rc, said, file) = restated_plan(&p, "b.plan.json");
+    assert_eq!(rc, 0, "{said}");
+    assert!(
+        said.contains("rebuild table main.t") && !said.contains("written again"),
+        "{said}"
+    );
+    let out = apply_saved(&p, &file, RESTATED_ALLOW);
+    assert_eq!(code(&out), 0, "{}{}", stdout(&out), stderr(&out));
+    assert!(stored(&p)[0].contains("INTO o2(id, x)"), "{:?}", stored(&p));
+
+    // A column the trigger names is renamed.
+    let p = adopted("restated-rename-column", RESTATED_FILE);
+    edit_schema(&p, "main.o.yml", "  x:", "  xx:");
+    assert_eq!(code(&p.pbps(&["rename", "main.o.x", "xx"])), 0);
+    let (rc, said, _) = restated_plan(&p, "c.plan.json");
+    assert_eq!(rc, 1, "{said}");
+    assert!(
+        said.contains("the trigger `main.t.tt` would still name `x`"),
+        "{said}"
+    );
+    edit_schema(&p, trigger, "o(id, x)", "o(id, xx)");
+    let (rc, said, file) = restated_plan(&p, "d.plan.json");
+    assert_eq!(rc, 0, "{said}");
+    let out = apply_saved(&p, &file, RESTATED_ALLOW);
+    assert_eq!(code(&out), 0, "{}{}", stdout(&out), stderr(&out));
+    assert!(stored(&p)[0].contains("o(id, xx)"), "{:?}", stored(&p));
+
+    // Negative: a name only in a comment or a string is not rewritten by the
+    // engine, so the trigger is restated from its stored text.
+    let file = RESTATED_FILE.replace(
+        "INSERT INTO o(id, x) VALUES (new.id, new.c);",
+        "SELECT 1 /* x */, 'x';",
+    );
+    let p = adopted("restated-rename-comment", &file);
+    edit_schema(&p, "main.o.yml", "  x:", "  xx:");
+    assert_eq!(code(&p.pbps(&["rename", "main.o.x", "xx"])), 0);
+    let before = stored(&p);
+    let (rc, said, file) = restated_plan(&p, "e.plan.json");
+    assert_eq!(rc, 0, "{said}");
+    assert!(
+        said.contains("written again from their stored text: trigger `tt`"),
+        "{said}"
+    );
+    let out = apply_saved(&p, &file, RESTATED_ALLOW);
+    assert_eq!(code(&out), 0, "{}{}", stdout(&out), stderr(&out));
+    assert_eq!(stored(&p), before);
+
+    // Negative: an added column beside the rebuild leaves the text as it was.
+    let p = adopted("restated-add-column", RESTATED_FILE);
+    let before = stored(&p);
+    edit_schema(
+        &p,
+        "main.t.yml",
+        "    type: text\n\nprimary_key",
+        "    type: text\n  e: {type: integer}\n\nprimary_key",
+    );
+    p.pbps(&["plan"]);
+    let (rc, said, file) = restated_plan(&p, "f.plan.json");
+    assert_eq!(rc, 0, "{said}");
+    assert!(said.contains("add column e"), "{said}");
+    let out = apply_saved(&p, &file, RESTATED_ALLOW);
+    assert_eq!(code(&out), 0, "{}{}", stdout(&out), stderr(&out));
+    assert_eq!(stored(&p), before);
+}
+
+/// What a rebuild's restated triggers are judged by is the check every rebuild's
+/// transaction already takes at the end of the plan: every insert, update and
+/// delete of every table is compiled again, and a plan that leaves one failing
+/// that compiled before is refused (DEC-2950.25, DEC-3347.1). A trigger that
+/// writes a table by position, beside an added column, fails to compile.
+/// Through the tool: the rehearsal refuses it with the engine's words; with the
+/// rehearsal off the apply refuses at its end, rolls back, and the file is byte
+/// for byte as it was and the trigger still works. Negative: the same trigger
+/// that names its columns is planned and applied.
+#[test]
+fn a_restated_trigger_that_no_longer_compiles_is_refused_by_the_end_of_the_plan() {
+    let add_c = |p: &SqliteProject| {
+        edit_schema(
+            p,
+            "main.t.yml",
+            "  b:\n    type: text",
+            "  b:\n    type: integer\n  c:\n    type: integer",
+        );
+    };
+    for (what, trigger, words) in [
+        (
+            "positional insert",
+            "CREATE TRIGGER g AFTER UPDATE ON t BEGIN INSERT INTO t VALUES (new.a + 1, new.b); END;",
+            "table t has 3 columns but 2 values were supplied",
+        ),
+        (
+            "a star over the added column",
+            "CREATE TRIGGER g AFTER UPDATE ON t BEGIN INSERT INTO u SELECT * FROM t; END;",
+            "table u has 2 columns but 3 values were supplied",
+        ),
+    ] {
+        let file = format!(
+            "CREATE TABLE t (a integer, b text); CREATE TABLE u (x integer, y text); \
+             INSERT INTO t VALUES (1, 'x'); {trigger}"
+        );
+        let p = adopted("restated-verdict", &file);
+        add_c(&p);
+        let (rc, said, wrote) = plan_db(&p, "default.plan.json");
+        assert_ne!(rc, 0, "{what}: {said}");
+        assert!(!wrote, "{what}: {said}");
+        assert!(
+            said.contains("does not compile after the plan, though it did not fail before it")
+                && said.contains(words),
+            "{what}: {said}"
+        );
+
+        let before = names(
+            &p.db,
+            "SELECT type || name || sql FROM sqlite_schema ORDER BY name",
+        );
+        let plan = p.dir.join("off.plan.json");
+        let out = p.pbps(&[
+            "plan",
+            "--no-rehearse",
+            "--db",
+            p.db_str(),
+            "--out",
+            plan.to_str().unwrap(),
+        ]);
+        assert_eq!(code(&out), 0, "{what}: {}{}", stdout(&out), stderr(&out));
+        let out = apply_saved(&p, &plan, "narrowing,table-rebuild");
+        let said = format!("{}{}", stdout(&out), stderr(&out));
+        assert_ne!(code(&out), 0, "{what}: {said}");
+        assert!(
+            said.contains("the plan leaves objects that no longer resolve")
+                && said.contains("the transaction was rolled back")
+                && said.contains(words),
+            "{what}: {said}"
+        );
+        assert_eq!(
+            names(
+                &p.db,
+                "SELECT type || name || sql FROM sqlite_schema ORDER BY name"
+            ),
+            before,
+            "{what}: rolled back"
+        );
+        exec_sqlite(&p.db, "UPDATE t SET a = a");
+    }
+
+    // Negative: a trigger that names its columns is planned and applied.
+    let file = "CREATE TABLE t (a integer, b text); INSERT INTO t VALUES (1, 'x'); \
+                CREATE TRIGGER g AFTER UPDATE ON t BEGIN INSERT INTO t(a, b) VALUES (new.a + 1, new.b); END;";
+    let p = adopted("restated-verdict-named", file);
+    add_c(&p);
+    let (rc, said, wrote) = plan_db(&p, "named.plan.json");
+    assert_eq!(rc, 0, "{said}");
+    assert!(wrote, "{said}");
+    let out = apply_saved(
+        &p,
+        &p.dir.join("named.plan.json"),
+        "narrowing,table-rebuild",
+    );
+    assert_eq!(code(&out), 0, "{}{}", stdout(&out), stderr(&out));
+    exec_sqlite(&p.db, "UPDATE t SET a = a");
+}
+
+/// A column the rebuild drops that a restated trigger names, in a body's `UPDATE
+/// .. SET` or in a `WHEN`, is refused when the plan is made by the name check
+/// of DEC-3093.6, whatever the engine's own schema test would have seen. An
+/// unknown function cannot be made by a plan, so it has no case. Negative: the
+/// same table dropping a column no trigger names is planned.
+#[test]
+fn a_restated_trigger_that_names_a_dropped_column_is_refused_when_the_plan_is_made() {
+    let drop_c = |p: &SqliteProject| {
+        edit_schema(
+            p,
+            "main.t.yml",
+            "  b:\n    type: text\n  c:\n    type: text",
+            "  b:\n    type: integer",
+        );
+        p.pbps(&["plan"]);
+        let out = p.pbps(&["drop", "main.t.c", "--reason", "probe"]);
+        assert_eq!(code(&out), 0, "{}", stderr(&out));
+    };
+    for (what, trigger) in [
+        (
+            "UPDATE .. SET",
+            "AFTER INSERT ON t BEGIN UPDATE t SET c = 'z'; END",
+        ),
+        (
+            "WHEN",
+            "AFTER INSERT ON t WHEN new.c IS NULL BEGIN SELECT 1; END",
+        ),
+    ] {
+        let file = format!(
+            "CREATE TABLE t (a integer, b text, c text); INSERT INTO t VALUES (1, 'x', 'y'); \
+             CREATE TRIGGER g {trigger};"
+        );
+        let p = adopted("restated-names-c", &file);
+        drop_c(&p);
+        let (rc, said, wrote) = plan_db(&p, "dropped.plan.json");
+        assert_ne!(rc, 0, "{what}: {said}");
+        assert!(!wrote, "{what}: {said}");
+        assert!(
+            said.contains("the trigger `main.t.g` would still name `c`, and this plan drops the column `main.t.c`"),
+            "{what}: {said}"
+        );
+    }
+    let file = "CREATE TABLE t (a integer, b text, c text); INSERT INTO t VALUES (1, 'x', 'y'); \
+                CREATE TRIGGER g AFTER INSERT ON t BEGIN SELECT new.a; END;";
+    let p = adopted("restated-names-none", file);
+    drop_c(&p);
+    let (rc, said, wrote) = plan_db(&p, "dropped.plan.json");
+    assert_eq!(rc, 0, "{said}");
+    assert!(wrote, "{said}");
+}
+
+/// A plan that drops a view, edits a trigger to stop reading it and rebuilds the
+/// table is judged where every edit, drop and rebuild of it has run: it is
+/// planned and applied, and the trigger stands in its edited form. Negative: a
+/// plan that drops the view and leaves the trigger reading it is refused when it
+/// is made, by name (DEC-3093.6).
+#[test]
+fn a_plan_that_drops_a_view_edits_its_trigger_and_rebuilds_is_planned_and_applied() {
+    let file = "CREATE TABLE t (a integer, b text); CREATE VIEW v AS SELECT a FROM t; \
+                INSERT INTO t VALUES (1, 'x'); \
+                CREATE TRIGGER g AFTER INSERT ON t BEGIN SELECT * FROM v; END;";
+    let retype = |p: &SqliteProject| edit_schema(p, "main.t.yml", "type: text", "type: integer");
+    let p = adopted("restated-view-gone", file);
+    retype(&p);
+    p.remove_schema("main.v.view.yml");
+    edit_schema(
+        &p,
+        "main.t%2Eg.trigger.yml",
+        "SELECT * FROM v;",
+        "SELECT 1;",
+    );
+    let (rc, said, wrote) = plan_db(&p, "edited.plan.json");
+    assert_eq!(rc, 0, "{said}");
+    assert!(wrote, "{said}");
+    let out = apply_saved(
+        &p,
+        &p.dir.join("edited.plan.json"),
+        "destructive,narrowing,table-rebuild",
+    );
+    assert_eq!(code(&out), 0, "{}{}", stdout(&out), stderr(&out));
+    let held = names(
+        &p.db,
+        "SELECT sql FROM sqlite_schema WHERE type = 'trigger'",
+    );
+    assert!(
+        held.len() == 1 && held[0].contains("SELECT 1; END") && !held[0].contains("FROM v"),
+        "{held:?}"
+    );
+    assert!(names(&p.db, "SELECT name FROM sqlite_schema WHERE name = 'v'").is_empty());
+
+    // Negative: the view goes and the trigger still reads it.
+    let q = adopted("restated-view-gone-still", file);
+    retype(&q);
+    q.remove_schema("main.v.view.yml");
+    let (rc, said, wrote) = plan_db(&q, "still.plan.json");
+    assert_ne!(rc, 0, "{said}");
+    assert!(!wrote, "{said}");
+    assert!(
+        said.contains(
+            "the trigger `main.t.g` would still name `v`, and this plan drops the view `main.v`"
+        ),
+        "{said}"
+    );
+}
+
+/// What the plan did not break is not the plan's: a trigger broken on another
+/// table before the plan, a restated trigger broken before it, and a trigger that
+/// lists `UPDATE OF` a column the table has not. Each is planned and applied, and
+/// each stands byte for byte as it did (what a plan breaks is refused by the
+/// test above).
+#[test]
+fn what_was_broken_before_the_plan_is_neither_the_plans_nor_changed_by_it() {
+    let retype = |p: &SqliteProject| edit_schema(p, "main.t.yml", "type: text", "type: integer");
+    let triggers = |p: &SqliteProject| {
+        names(
+            &p.db,
+            "SELECT name || sql FROM sqlite_schema WHERE type = 'trigger' ORDER BY name",
+        )
+    };
+    for (what, extra) in [
+        (
+            "broken on another table",
+            "CREATE TABLE u (x integer); \
+             CREATE TRIGGER bad AFTER INSERT ON u BEGIN SELECT new.zz; END; \
+             CREATE TRIGGER g AFTER INSERT ON t BEGIN SELECT 1; END;",
+        ),
+        (
+            "restated and broken",
+            "CREATE TRIGGER g AFTER INSERT ON t BEGIN SELECT new.zz; END;",
+        ),
+        (
+            "restated and dormant",
+            "CREATE TRIGGER g AFTER UPDATE OF zz ON t BEGIN SELECT new.zz; END;",
+        ),
+    ] {
+        let file =
+            format!("CREATE TABLE t (a integer, b text); INSERT INTO t VALUES (1, 'x'); {extra}");
+        let p = adopted("restated-before", &file);
+        let held = triggers(&p);
+        retype(&p);
+        let (rc, said, wrote) = plan_db(&p, "before.plan.json");
+        assert_eq!(rc, 0, "{what}: {said}");
+        assert!(wrote, "{what}: {said}");
+        let out = apply_saved(
+            &p,
+            &p.dir.join("before.plan.json"),
+            "narrowing,table-rebuild",
+        );
+        assert_eq!(code(&out), 0, "{what}: {}{}", stdout(&out), stderr(&out));
+        assert_eq!(triggers(&p), held, "{what}");
+    }
+}
+
+/// A table whose first column is named as the row's number, and a table beside
+/// a restating one whose every column is, are rebuilt with no special case: no
+/// statement renames a column to itself. Negative: the trigger is there after.
+#[test]
+fn a_table_of_row_number_names_is_rebuilt_beside_a_restating_one() {
+    let file = "CREATE TABLE a (oid integer, b text); CREATE TABLE z (oid integer, rowid text); \
+                INSERT INTO a VALUES (1, 'q'); INSERT INTO z VALUES (1, 'q'); \
+                CREATE TRIGGER tg AFTER INSERT ON a BEGIN SELECT 1; END;";
+    let p = adopted("restated-oid", file);
+    let held = names(
+        &p.db,
+        "SELECT sql FROM sqlite_schema WHERE type = 'trigger'",
+    );
+    edit_schema(&p, "main.a.yml", "type: text", "type: integer");
+    edit_schema(&p, "main.z.yml", "type: text", "type: integer");
+    let (rc, said, wrote) = plan_db(&p, "oid.plan.json");
+    assert_eq!(rc, 0, "{said}");
+    assert!(wrote, "{said}");
+    assert_eq!(
+        said.matches("written again from their stored text").count(),
+        1,
+        "{said}"
+    );
+    let out = apply_saved(&p, &p.dir.join("oid.plan.json"), "narrowing,table-rebuild");
+    assert_eq!(code(&out), 0, "{}{}", stdout(&out), stderr(&out));
+    assert_eq!(
+        names(
+            &p.db,
+            "SELECT sql FROM sqlite_schema WHERE type = 'trigger'"
+        ),
+        held
+    );
+    assert!(
+        !names(&p.db, "SELECT sql FROM sqlite_schema WHERE name = 'z'")[0].contains("text"),
+        "z was rebuilt"
+    );
 }

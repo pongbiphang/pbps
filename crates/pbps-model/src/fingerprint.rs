@@ -1141,6 +1141,23 @@ mod tests {
         assert_eq!(state_snapshot(), format_fingerprint::<StateSnapshot>());
     }
 
+    /// The plan's format fingerprint is made of the schema of what the plan
+    /// holds, so the objects a rebuild writes again from stored text are in it
+    /// (DEC-2950.44): a build that lacks them is another build, and no number
+    /// has to move for that (DEC-2412.2). Negative: a type the plan does not
+    /// hold is not.
+    #[test]
+    fn the_plan_fingerprint_is_made_of_the_restated_triggers_too() {
+        let [read, write] = contract_schemas::<SavedPlan>();
+        for schema in [&read, &write] {
+            let text = schema.to_string();
+            assert!(text.contains("\"restated\""), "the field");
+            assert!(text.contains("\"restated\"") && text.contains("\"text\""));
+        }
+        let [other, _] = contract_schemas::<StateSnapshot>();
+        assert!(!other.to_string().contains("\"restated\""));
+    }
+
     #[test]
     fn the_real_schemas_reach_the_deepest_types_of_both_formats() {
         // A derive missing somewhere would not compile, but a field hidden

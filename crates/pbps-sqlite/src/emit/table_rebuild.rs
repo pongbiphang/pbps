@@ -18,7 +18,7 @@ use pbps_model::{
     ValueSource,
 };
 
-use super::{Sql, column, index, local, need, qualified, statement, table};
+use super::{Sql, closed, column, index, local, need, qualified, statement, table};
 use crate::catalog::text;
 use crate::validate::{self, invalid};
 use crate::{ident, layout, types};
@@ -395,6 +395,7 @@ pub(crate) fn emit(changes: &[PlannedChange], head: usize) -> Sql {
         statistics,
         max_rows,
         rowid,
+        restated,
     }) = &changes[head].change
     else {
         return Err(invalid("this change is not a table rebuild".to_owned()));
@@ -613,6 +614,7 @@ pub(crate) fn emit(changes: &[PlannedChange], head: usize) -> Sql {
     let check = RebuildCheck {
         table: name.clone(),
         written_for_default: for_default,
+        restated: restated.clone(),
         columns: before.columns.keys().cloned().collect(),
         layout: (**stored).clone(),
         statistics: *statistics,
@@ -747,6 +749,11 @@ pub(crate) fn emit(changes: &[PlannedChange], head: usize) -> Sql {
             index_name,
             &written.indexes[index_name],
         )?);
+    }
+    // The triggers are written again from the text the database stores, in the
+    // order it holds them (DEC-2950.44).
+    for object in restated {
+        out.push(statement(closed(&object.text)));
     }
     for column in &late {
         out.extend(column::drop_column(name, column)?);

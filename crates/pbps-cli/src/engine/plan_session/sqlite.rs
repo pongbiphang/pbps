@@ -52,7 +52,7 @@ pub(in crate::engine) fn sqlite_conn(
 /// the plan really rebuilds, after the diff, and of one reading of the catalog
 /// (#2950, DEC-2950.34, DEC-2950.43). A foreign key in or out is no reason.
 fn refuse_rebuilds(c: &pbps_db::sqlite::Connection, changes: &ChangeSet) -> anyhow::Result<()> {
-    use pbps_model::{Change, ModuleChange, TableChange};
+    use pbps_model::{Change, TableChange};
     let held = pbps_sqlite::rebuild::Held::of(&changes.changes);
     // Each under the name the database holds: a plan that renames a table
     // rebuilds it under its new name, after the rename (DEC-3544.4).
@@ -66,6 +66,7 @@ fn refuse_rebuilds(c: &pbps_db::sqlite::Connection, changes: &ChangeSet) -> anyh
                 after,
                 layout,
                 max_rows,
+                restated,
                 ..
             }) = &planned.change
             {
@@ -75,6 +76,7 @@ fn refuse_rebuilds(c: &pbps_db::sqlite::Connection, changes: &ChangeSet) -> anyh
                     name,
                     held,
                     layout,
+                    restated,
                     *max_rows,
                     pbps_sqlite::rebuild::changes_the_key(before, after),
                     called,
@@ -86,22 +88,24 @@ fn refuse_rebuilds(c: &pbps_db::sqlite::Connection, changes: &ChangeSet) -> anyh
     if rebuilds.is_empty() {
         return Ok(());
     }
-    let dropped_triggers: Vec<_> = changes
-        .changes
-        .iter()
-        .filter_map(|planned| {
-            if let Change::Module(ModuleChange::DropModule {
-                id: pbps_model::ModuleId::Trigger { name, .. },
-                ..
-            }) = &planned.change
-            {
-                return Some(name.as_str());
-            }
-            None
-        })
-        .collect();
-    let snapshot = pbps_sqlite::rebuild::Snapshot::read(c)?.without_triggers(&dropped_triggers);
-    for (name, held, layout, max_rows, key_changes, called) in rebuilds {
+    let snapshot = pbps_sqlite::rebuild::Snapshot::read(c)?;
+    for (name, held, layout, restated, max_rows, key_changes, called) in rebuilds {
+        // The stored text names the table the database holds, which the plan's
+        // rename rewrites in a quoting that cannot be predicted: what the
+        // rebuild writes again would be another text (DEC-2950.44).
+        if !restated.is_empty() && held != name {
+            let objects: Vec<String> = restated
+                .iter()
+                .map(|object| format!("trigger `{}`", pbps_model::escape::Escaped(&object.name)))
+                .collect();
+            anyhow::bail!(
+                "the rebuild of `{}`: the plan renames the table and it holds {}, which the \
+                 rebuild writes again from their stored text; rename it in one plan and rebuild \
+                 it in the next; nothing was planned",
+                name.shown(),
+                objects.join(", ")
+            );
+        }
         let why = match snapshot.refusal_to_plan(c, held, layout, max_rows)? {
             Some(why) => Some(why),
             // One scan for the names a key can bind to the table (#3536).
@@ -482,6 +486,7 @@ impl PlanSession for Sqlite {
                     statistics: found.statistics,
                     age: found.age,
                     text: found.text,
+                    restated: found.restated,
                 };
                 hints.rebuilds.insert(uid.clone(), facts);
             }
@@ -1175,6 +1180,7 @@ mod tests {
         let changes = ChangeSet {
             changes: vec![
                 PlannedChange::new(pbps_model::Change::Table(TableChange::RebuildTable {
+                    restated: Vec::new(),
                     rowid: Default::default(),
                     uid: uid(UidKind::Table, 0),
                     name: name.clone(),
@@ -5259,6 +5265,69 @@ mod tests {
         now(conn.execute("DROP TABLE c")).expect("drop");
         let hints = rebuild_facts(&mut conn, &base, &declared, &ids).expect("reads");
         assert_eq!(hints.rebuilds.keys().collect::<Vec<_>>(), [&table_uid("a")]);
+    }
+
+    /// One `plan --db` sends one query for the triggers of the database, whatever
+    /// the number of tables: the facts read before the differ ask it, and the
+    /// refusal after the order, which builds a snapshot of its own, does not
+    /// (DEC-2950.44). Negative: the facts of a plan with no differing table ask
+    /// none.
+    #[test]
+    fn a_plan_asks_for_the_triggers_of_the_database_once_whatever_its_tables() {
+        use pbps_model::{ChangeSet, PlannedChange, TableChange};
+        let queries = || pbps_sqlite::rebuild::TRIGGER_QUERIES.with(std::cell::Cell::get);
+        let asked = |tables: usize| {
+            let (_tmp, mut conn) = TempDb::create();
+            for i in 0..tables {
+                now(conn.execute(&format!(
+                    "CREATE TABLE t{i} (x integer, y text); \
+                     CREATE TRIGGER g{i} AFTER INSERT ON t{i} BEGIN SELECT 1; END"
+                )))
+                .expect("table");
+            }
+            let base = pbps_sqlite::catalog::introspect(sqlite_conn(&mut conn).expect("SQLite"))
+                .expect("read")
+                .schema;
+            let mut ids = IdsFile::default();
+            for name in base.tables.keys() {
+                ids.tables.insert(table_uid(&name.name), name.clone());
+            }
+            let name = TableName::new("main", "t0");
+            let before = base.tables[&name].clone();
+            let mut after = before.clone();
+            after.columns.values_mut().next().expect("a column").ty = "text".parse().expect("type");
+            let mut declared = base.clone();
+            declared.tables.insert(name.clone(), after.clone());
+
+            let start = queries();
+            let hints = rebuild_facts(&mut conn, &base, &declared, &ids).expect("reads");
+            let facts = &hints.rebuilds[&table_uid("t0")];
+            assert_eq!(facts.restated.len(), 1);
+            let changes = ChangeSet {
+                changes: vec![PlannedChange::new(pbps_model::Change::Table(
+                    TableChange::RebuildTable {
+                        restated: facts.restated.clone(),
+                        rowid: Default::default(),
+                        uid: table_uid("t0"),
+                        name,
+                        before: Box::new(before),
+                        after: Box::new(after),
+                        layout: Box::new(facts.layout.clone()),
+                        statistics: false,
+                        max_rows: pbps_model::DEFAULT_REBUILD_MAX_ROWS,
+                    },
+                ))],
+            };
+            refuse_rebuilds(sqlite_conn(&mut conn).expect("SQLite"), &changes).expect("passes");
+            queries() - start
+        };
+        assert_eq!(asked(4), 1);
+        assert_eq!(asked(41), 1);
+
+        let (_tmp, mut conn, base, ids) = three_tables();
+        let start = queries();
+        rebuild_facts(&mut conn, &base, &base, &ids).expect("reads");
+        assert_eq!(queries(), start);
     }
 
     /// A database that cannot be read fails the plan; it is not a database

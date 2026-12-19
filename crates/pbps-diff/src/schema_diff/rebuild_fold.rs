@@ -68,6 +68,21 @@ pub(super) fn add_heads(
         return false;
     }
     let before = changes.len();
+    // The triggers the plan drops are gone before a rebuild runs, so a rebuild
+    // writes again only the rest (DEC-2950.44).
+    let dropped: BTreeSet<String> = changes
+        .iter()
+        .filter_map(|change| {
+            let Change::Module(ModuleChange::DropModule {
+                id: ModuleId::Trigger { name, .. },
+                ..
+            }) = change
+            else {
+                return None;
+            };
+            Some(name.to_ascii_lowercase())
+        })
+        .collect();
     // A table the plan creates takes what is asked of it inside its `CREATE`,
     // and has no stored text to edit.
     let stored: BTreeSet<&TableName> = asked
@@ -129,6 +144,12 @@ pub(super) fn add_heads(
             statistics: facts.statistics,
             max_rows: DEFAULT_REBUILD_MAX_ROWS,
             rowid,
+            restated: facts
+                .restated
+                .iter()
+                .filter(|object| !dropped.contains(&object.name.to_ascii_lowercase()))
+                .cloned()
+                .collect(),
         }));
     }
     changes.len() > before

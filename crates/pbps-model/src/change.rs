@@ -1440,6 +1440,14 @@ pub enum TableChange {
         /// rows is read from here by the risk gate, the plan rules and the
         /// plan's lines, so that none of them judges it from a column's types.
         rowid: RowidColumns,
+        /// What the table has that the rebuild cannot write from the model and
+        /// that `DROP TABLE` takes with it: its triggers, each with the text the
+        /// database stores, which the rebuild runs again as it is (SQLite,
+        /// DEC-2950.44). Read when
+        /// the plan is made and under its checksum; the precheck compares each
+        /// stored text with this byte for byte. No default: a plan with none is
+        /// not one that keeps them.
+        restated: Vec<Restated>,
     },
     /// Columns' declared types written into the table's stored `CREATE TABLE`
     /// text, where no stored value moves (SQLite, #3485). One per table, in
@@ -1453,6 +1461,17 @@ pub enum TableChange {
         stored: String,
         columns: Vec<StoredRetype>,
     },
+}
+
+/// A trigger of a rebuilt table, written again from the text the database
+/// stores. Listed in `sqlite_schema` order, oldest first: a newer trigger fires
+/// first, so the order is kept. Only triggers: an index the reader leaves out
+/// refuses the plan before any rebuild (DEC-2950.44).
+#[derive(Debug, Clone, PartialEq, Eq, serde::Serialize, serde::Deserialize, JsonSchema)]
+#[serde(deny_unknown_fields)]
+pub struct Restated {
+    pub name: String,
+    pub text: String,
 }
 
 /// One column of a [`TableChange::EditStoredTypes`].
@@ -5149,6 +5168,7 @@ mod tests {
     fn a_table_rebuild_is_gated_and_leaves_its_parts_their_own_classes() {
         let table = TableName::new("main", "t");
         let rebuild = Change::Table(TableChange::RebuildTable {
+            restated: Vec::new(),
             rowid: Default::default(),
             uid: "t_aaaaaa".parse().unwrap(),
             name: table.clone(),

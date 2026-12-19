@@ -189,6 +189,7 @@
       },
       "statistics": false,
       "max_rows": 1000000,
+      "restated": [],
       "rowid": {
         "taken": null,
         "given_up": null

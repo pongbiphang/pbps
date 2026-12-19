@@ -4,7 +4,7 @@ use super::{DefaultProbe, PROBES_OPENED, judged};
 use pbps_db::sqlite::{Connection, OpenMode};
 use pbps_dialect::{NewKey, RebuildCheck, RebuildSequence, WrittenTable};
 use pbps_model::{
-    ForeignKey, ObjectLocalName, ReferentialAction, StoredKey, StoredLayout, TableName,
+    ForeignKey, ObjectLocalName, ReferentialAction, Restated, StoredKey, StoredLayout, TableName,
 };
 
 use super::{
@@ -403,6 +403,7 @@ fn mark() -> RebuildCheck {
         sequence: None,
         new_key: None,
         written_for_default: Vec::new(),
+        restated: Vec::new(),
     }
 }
 
@@ -1844,33 +1845,34 @@ fn a_table_with_a_foreign_key_in_or_out_is_planned_like_one_without() {
             "{table}"
         );
     }
-    // Negative: a trigger on a keyed table is still the table's own reason.
+    // Negative: a trigger on a keyed table is no reason either: the rebuild
+    // writes it again from its stored text (DEC-2950.44).
     c.execute_batch("CREATE TRIGGER t1 AFTER INSERT ON c BEGIN SELECT 1; END")
         .expect("made");
-    let why = refusal_to_plan(c, &name("c"), &StoredLayout::default(), 10)
+    assert_eq!(
+        refusal_to_plan(c, &name("c"), &StoredLayout::default(), 10).expect("reads"),
+        None
+    );
+    let kept = baseline(c, "c", "c")
         .expect("reads")
-        .expect("a trigger");
-    assert!(why.contains("`t1`"), "{why}");
+        .expect("there")
+        .restated;
+    assert!(matches!(&kept[..], [Restated { name, .. }] if name == "t1"));
 }
 
 /// Planning refuses for what the precheck refuses for, in its words; a table
-/// with none of it is let through.
+/// with none of it is let through. A trigger is no reason: it is written again
+/// (DEC-2950.44); an index no declaration holds still is.
 #[test]
 fn planning_refuses_what_the_precheck_refuses_in_the_same_words() {
     let plain = "CREATE TABLE t(a integer, b text)";
     for (sql, words) in [
         (
-            &[
-                "CREATE TABLE t(a integer, b text); CREATE TRIGGER x AFTER INSERT ON t BEGIN SELECT 1; END",
-            ][0],
-            "the trigger `x`",
-        ),
-        (
-            &["CREATE TABLE t(a integer, b text); CREATE INDEX i ON t(a)"][0],
+            "CREATE TABLE t(a integer, b text); CREATE INDEX i ON t(a)",
             "the index `i`",
         ),
         (
-            &["CREATE TABLE t(a integer, b text COLLATE NOCASE UNIQUE)"][0],
+            "CREATE TABLE t(a integer, b text COLLATE NOCASE UNIQUE)",
             "cannot write back",
         ),
     ] {
@@ -1891,6 +1893,15 @@ fn planning_refuses_what_the_precheck_refuses_in_the_same_words() {
         .to_string();
         assert!(run.contains(&why), "{sql}: {run}");
     }
+    // Negative: a trigger is no reason.
+    let mut db = database(
+        "PRAGMA foreign_keys = OFF; CREATE TABLE t(a integer, b text); \
+         CREATE TRIGGER x AFTER INSERT ON t BEGIN SELECT 1; END",
+    );
+    assert_eq!(
+        refusal_to_plan(db.connection(), &name("t"), &StoredLayout::default(), 10).expect("reads"),
+        None
+    );
     // Negative: a table with an index the layout holds, and rows under the cap.
     let mut db = database(
         &[
@@ -2023,8 +2034,8 @@ fn a_catalog_that_cannot_be_read_is_an_error_when_planning() {
 }
 
 /// One reading answers each table with what is its own, found under its name in
-/// any case: its statistics, a trigger unless the plan drops it, and a key that
-/// names it. Negative: nothing of a neighbour's is answered for a free table.
+/// any case: its statistics, the triggers it writes again, and a key that names
+/// it. Negative: nothing of a neighbour's is answered for a free table.
 #[test]
 fn one_reading_answers_each_table_with_what_is_its_own() {
     let mut db = database(
@@ -2036,36 +2047,37 @@ fn one_reading_answers_each_table_with_what_is_its_own() {
     );
     let c = db.connection();
     let tables = ["triggered", "named", "counted", "free"];
-    let why = |snapshot: &Snapshot, c: &Connection, table: &str| {
-        let layout = snapshot
-            .baseline(c, table, table)
-            .expect("reads")
-            .expect("there")
-            .layout;
-        snapshot
-            .refusal_to_plan(c, &name(table), &layout, 10)
-            .expect("reads")
-    };
     let snapshot = Snapshot::read(c).expect("reads");
-    let statistics = tables.map(|table| {
+    let read = tables.map(|table| {
         snapshot
             .baseline(c, table, table)
             .expect("reads")
             .expect("there")
-            .statistics
     });
-    assert_eq!(statistics, [false, false, true, false]);
-    let held = tables.map(|table| why(&snapshot, c, table));
-    assert!(
-        held[0].as_ref().is_some_and(|w| w.contains("`Kept`")),
-        "{held:?}"
+    assert_eq!(
+        read.each_ref().map(|found| found.statistics),
+        [false, false, true, false]
     );
-    assert_eq!(held[1], None, "a key to it is no reason: {held:?}");
-    assert_eq!(held[3], None, "{held:?}");
-
-    let dropped = snapshot.without_triggers(&["KEPT"]);
-    assert_eq!(why(&dropped, c, "triggered"), None);
-    assert_eq!(why(&dropped, c, "named"), None);
+    let restated = read.each_ref().map(|found| found.restated.len());
+    assert_eq!(
+        restated,
+        [1, 0, 0, 0],
+        "the index is the model's, not restated"
+    );
+    assert!(
+        matches!(&read[0].restated[..], [Restated { name, .. }] if name == "Kept"),
+        "{:?}",
+        read[0].restated
+    );
+    for (table, found) in tables.iter().zip(&read) {
+        assert_eq!(
+            snapshot
+                .refusal_to_plan(c, &name(table), &found.layout, 10)
+                .expect("reads"),
+            None,
+            "{table}: a trigger and a key to it are no reason"
+        );
+    }
 }
 
 /// Every question a plan asks of its candidates is answered from the one
@@ -2099,7 +2111,8 @@ fn several_tables_are_answered_from_one_reading_of_the_catalog() {
     assert_eq!(together[0].0.as_ref().expect("a").age, 0);
     assert_eq!(together[2].0.as_ref().expect("c").age, 2);
     assert!(
-        together[1].1.as_ref().expect("b").contains("`on_b`"),
+        matches!(&together[1].0.as_ref().expect("b").restated[..],
+            [Restated { name, .. }] if name == "on_b"),
         "{together:?}"
     );
     assert!(together[3].0.is_none());
@@ -2562,13 +2575,13 @@ fn a_precheck_asks_the_engine_the_same_questions_whatever_the_number_of_tables()
     let counted = |others: u32| {
         let sql: String = (0..others)
             .map(|i| {
-                format!("CREATE TABLE u{i}(x integer PRIMARY KEY, y text REFERENCES u0(x)); CREATE INDEX i{i} ON u{i}(y); ")
+                format!("CREATE TABLE u{i}(x integer PRIMARY KEY, y text REFERENCES u0(x)); CREATE INDEX i{i} ON u{i}(y); CREATE INDEX x{i} ON u{i}(lower(y)); CREATE TRIGGER g{i} AFTER INSERT ON u{i} BEGIN SELECT 1; END; ")
             })
             .collect();
         let mut db = database(
             &[
                 "PRAGMA foreign_keys = OFF; ",
-                PLAIN,
+                OWN,
                 "; CREATE TABLE own(id integer PRIMARY KEY, up int REFERENCES own); \
                  CREATE TABLE lost(a int REFERENCES nowhere); ",
                 &sql,
@@ -2583,8 +2596,10 @@ fn a_precheck_asks_the_engine_the_same_questions_whatever_the_number_of_tables()
                 ABOUT_ASKS.get(),
             )
         };
+        // The table's own objects are restated, which reads no other table's.
+        let check = restating(OWN);
         let before = now();
-        precheck(db.connection(), &mark()).expect("passes");
+        precheck(db.connection(), &check).expect("passes");
         let after = now();
         (
             after.0 - before.0,
@@ -2622,4 +2637,224 @@ fn a_precheck_of_a_table_the_database_does_not_have_says_so() {
         error.to_string().contains("the database has no such table"),
         "{error}"
     );
+}
+
+/// The mark a plan made from the database `sql` builds carries, restated
+/// objects included.
+fn restating(sql: &str) -> RebuildCheck {
+    let mut db = database(&["PRAGMA foreign_keys = OFF; ", sql].concat());
+    let found = baseline(db.connection(), "t", "t")
+        .expect(sql)
+        .expect("the table is there");
+    RebuildCheck {
+        layout: found.layout,
+        statistics: found.statistics,
+        restated: found.restated,
+        ..mark()
+    }
+}
+
+const OWN: &str = "CREATE TABLE t(a integer, b text); \
+    CREATE INDEX i_held ON t(a); CREATE INDEX i_plain ON t(b); \
+    CREATE TRIGGER tr1 AFTER INSERT ON t BEGIN SELECT 1; END; \
+    CREATE TRIGGER tr2 BEFORE UPDATE OF a ON t BEGIN SELECT 2; END";
+
+/// What a plan restates is read from the catalog by the table's own name: every
+/// trigger, in the order the database made them (DEC-2950.44). Negative: the
+/// indexes the model holds and another table's trigger are not in it.
+#[test]
+fn a_table_restates_its_triggers_in_stored_order_and_nothing_else() {
+    let other = "; CREATE TABLE o(x); CREATE TRIGGER on_o AFTER INSERT ON o BEGIN SELECT 3; END";
+    let mut db = database(&["PRAGMA foreign_keys = OFF; ", OWN, other].concat());
+    let found = baseline(db.connection(), "t", "t")
+        .expect("reads")
+        .expect("there");
+    let listed: Vec<&str> = found.restated.iter().map(|o| o.name.as_str()).collect();
+    assert_eq!(listed, ["tr1", "tr2"]);
+    assert!(found.restated[0].text.starts_with("CREATE TRIGGER tr1 "));
+    // The mark that carries them is accepted by the database it was read from.
+    assert_eq!(
+        checked(
+            &["PRAGMA foreign_keys = OFF; ", OWN].concat(),
+            &restating(OWN)
+        ),
+        Ok(())
+    );
+}
+
+/// The precheck compares the table's own triggers with the plan's, text
+/// included, and refuses by name what differs: a changed text, one the plan does
+/// not list, a listed one that is gone, triggers that stand in another order;
+/// an index no declaration holds is refused as before. Negative: the unchanged
+/// database passes.
+#[test]
+fn a_restated_object_that_is_not_what_the_plan_was_made_from_refuses_by_name() {
+    let check = restating(OWN);
+    for (change, words) in [
+        (
+            "DROP TRIGGER tr2; CREATE TRIGGER tr2 BEFORE UPDATE OF a ON t BEGIN SELECT 22; END",
+            "the stored text of the trigger `tr2` is not the text the plan holds",
+        ),
+        (
+            "CREATE TRIGGER tr3 AFTER DELETE ON t BEGIN SELECT 1; END",
+            "the trigger `tr3` is on the table and the plan does not list it",
+        ),
+        (
+            "CREATE INDEX i_new ON t(lower(a))",
+            "the index `i_new` is not one the declarations hold, and would be gone",
+        ),
+        (
+            "DROP TRIGGER tr1",
+            "the plan lists the trigger `tr1` and the table does not have it",
+        ),
+        (
+            "DROP TRIGGER tr1; CREATE TRIGGER tr1 AFTER INSERT ON t BEGIN SELECT 1; END",
+            "the table's triggers are not in the order the plan holds them",
+        ),
+    ] {
+        let made = [OWN, "; ", change].concat();
+        lost(&made, &check, words);
+    }
+}
+
+/// A plan file edited by hand carries another text than the database stores:
+/// the comparison is made before anything runs, so the text never does.
+/// Negative: the text as stored passes.
+#[test]
+fn a_hand_edited_restated_text_refuses_and_nothing_of_it_runs() {
+    let mut check = restating(OWN);
+    let Some(Restated { text, .. }) = check.restated.last_mut() else {
+        panic!("a trigger last");
+    };
+    text.push_str("; DROP TABLE t");
+    let mut db = database(
+        &[
+            "PRAGMA foreign_keys = OFF; ",
+            OWN,
+            "; INSERT INTO t VALUES (1, 'x')",
+        ]
+        .concat(),
+    );
+    let c = db.connection();
+    let version = c.query("PRAGMA schema_version", &[]).unwrap()[0]
+        .integer(0)
+        .unwrap();
+    let said = precheck(c, &check).expect_err("refused").to_string();
+    assert!(
+        said.contains("the stored text of the trigger `tr2` is not the text the plan holds"),
+        "{said}"
+    );
+    let rows = c.query("SELECT count(*) FROM t", &[]).unwrap()[0]
+        .integer(0)
+        .unwrap();
+    assert_eq!(rows, 1);
+    assert_eq!(
+        c.query("PRAGMA schema_version", &[]).unwrap()[0]
+            .integer(0)
+            .unwrap(),
+        version
+    );
+    assert_eq!(
+        precheck(c, &restating(OWN)).map_err(|e| e.to_string()),
+        Ok(())
+    );
+}
+
+/// A trigger row of `sqlite_schema` whose text is NULL or a blob (a hand-made
+/// row; a number is stored as text by the column's affinity, measured) is refused by the trigger's name where the plan reads the
+/// catalog (a blob in the row-shape words of the reader, which do not name it),
+/// and the precheck refuses it too; it is never read as a trigger with no text.
+/// Negative: the same table with the text as it was is read.
+#[test]
+fn a_trigger_whose_stored_text_is_not_text_is_refused_by_name() {
+    for (what, value) in [("NULL", "NULL"), ("a blob", "x'4142'")] {
+        let mut db = database(
+            "PRAGMA foreign_keys = OFF; CREATE TABLE t(a integer, b text); \
+             CREATE TRIGGER tr1 AFTER INSERT ON t BEGIN SELECT 1; END",
+        );
+        let c = db.connection();
+        assert_eq!(
+            baseline(c, "t", "t")
+                .expect(what)
+                .expect("there")
+                .restated
+                .len(),
+            1
+        );
+        c.execute_batch(&format!(
+            "PRAGMA writable_schema = ON; UPDATE sqlite_schema SET sql = {value} \
+             WHERE name = 'tr1'; PRAGMA writable_schema = OFF"
+        ))
+        .expect("made");
+        // Planning reads the catalog, which refuses the row: by the trigger's
+        // name for NULL, and with its own row-shape words for a blob.
+        let said = baseline(c, "t", "t").expect_err(what).to_string();
+        assert!(
+            said.contains("`tr1`") || said.contains("is a blob, expected text"),
+            "{what}: {said}"
+        );
+        // The precheck refuses it: by the trigger's name for NULL, and for a blob
+        // in the row-shape words of the catalog reader, which meets it first.
+        let said = precheck(c, &mark()).expect_err(what).to_string();
+        assert!(
+            said.contains("the trigger `tr1` has no stored text a rebuild could write again")
+                || (value != "NULL" && said.contains("is a blob, expected text")),
+            "{what}: {said}"
+        );
+    }
+}
+
+/// The triggers of every table are read once for a plan, in `sqlite_schema` order
+/// and as stored, and each table's baseline takes its own from that reading: the
+/// statements sent for N tables do not grow with N, and a snapshot nobody asks a
+/// baseline of sends none. Negative: a table with none
+/// gets none, a table's name in another case finds its own, and the precheck's
+/// question of the present state is still asked of one table.
+#[test]
+fn the_triggers_of_all_tables_are_read_once_for_a_plan() {
+    let counted = |tables: u32| {
+        let ddl: String = (0..tables)
+            .map(|i| {
+                format!(
+                    "CREATE TABLE T{i}(a integer, b text); \
+                     CREATE TRIGGER z{i} AFTER INSERT ON t{i} BEGIN SELECT  {i}; END; \
+                     CREATE TRIGGER a{i} AFTER DELETE ON T{i} BEGIN SELECT {i}; END; "
+                )
+            })
+            .collect();
+        let mut db =
+            database(&["PRAGMA foreign_keys = OFF; ", &ddl, "CREATE TABLE bare(x)"].concat());
+        let c = db.connection();
+        let before = super::TRIGGER_QUERIES.with(std::cell::Cell::get);
+        let snapshot = Snapshot::read(c).expect("reads");
+        // A snapshot that is only asked to refuse asks no one for a trigger.
+        assert_eq!(super::TRIGGER_QUERIES.with(std::cell::Cell::get), before);
+        let mut found = Vec::new();
+        for i in 0..tables {
+            let name = format!("t{i}");
+            found.push(
+                snapshot
+                    .baseline(c, &name, &name)
+                    .expect("reads")
+                    .expect("a table")
+                    .restated,
+            );
+        }
+        let bare = snapshot
+            .baseline(c, "bare", "bare")
+            .expect("reads")
+            .expect("a table");
+        assert!(bare.restated.is_empty());
+        // Oldest first, and the text as stored, two spaces and all.
+        let names: Vec<&str> = found[0].iter().map(|r| r.name.as_str()).collect();
+        assert_eq!(names, ["z0", "a0"]);
+        assert!(
+            found[0][0].text.contains("SELECT  0;"),
+            "{:?}",
+            found[0][0].text
+        );
+        super::TRIGGER_QUERIES.with(std::cell::Cell::get) - before
+    };
+    assert_eq!(counted(4), 1);
+    assert_eq!(counted(41), 1);
 }

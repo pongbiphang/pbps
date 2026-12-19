@@ -300,6 +300,7 @@ fn every_change_kind_has_its_complete_shape_and_row_write_classification_pinned(
     );
     pin(
         Change::Table(TableChange::RebuildTable {
+            restated: Vec::new(),
             rowid: Default::default(),
             uid: uid.clone(),
             name: table.clone(),

@@ -527,6 +527,7 @@ mod tests {
     #[test]
     fn sqlite_refuses_a_table_rebuild_staged_and_takes_it_transactional() {
         let rebuilt = change_set([Change::Table(pbps_model::TableChange::RebuildTable {
+            restated: Vec::new(),
             rowid: Default::default(),
             uid: "t_000001".parse().expect("a uid"),
             name: pbps_model::TableName::new("main", "t"),

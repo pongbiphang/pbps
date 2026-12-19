@@ -984,6 +984,7 @@ indexes:
     let order = pbps_model::StoredLayout::by_name(&before);
     let dialect = pbps_sqlite::dialect::Sqlite::default();
     let rebuild = pbps_model::Change::Table(pbps_model::TableChange::RebuildTable {
+        restated: Vec::new(),
         rowid: pbps_model::RowidColumns::between(
             pbps_dialect::Dialect::rowid_column(&dialect, &before),
             pbps_dialect::Dialect::rowid_column(&dialect, &after),

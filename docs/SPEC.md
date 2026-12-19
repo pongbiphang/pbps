@@ -3668,9 +3668,11 @@ The plan is refused by name, and no plan file is written:
   SQLite finds a key by the parent's column names when it is used, so a table
   with keys is rebuilt as any other, and the check before the commit says whether
   every key still finds its parent;
-- for a table with a trigger the plan does not drop, an index no declaration
-  holds, or anything else in its stored text that a rebuild would not write
-  back;
+- for an index no declaration holds, or anything else in a table's stored text
+  that a rebuild would not write back. A trigger of the table is written again
+  from the text the database stores, listed in the plan's line and judged, as
+  every object is, by the check before the commit, and a table renamed in the
+  same plan that holds one is refused (DEC-2950.44);
 - for a table with more rows than the cap on the step, 1,000,000;
 - where the plan also renames a column of the table, or adds or drops a column
   SQLite has no statement for: a rebuild is planned only where the table keeps
