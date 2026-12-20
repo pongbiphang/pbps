@@ -19,7 +19,7 @@ use pbps_model::operation::{
     Effects, Incarnation, Operation, OwnerError, Owners, Requirement, Snapshot, column_key,
 };
 use pbps_model::{
-    Change, Column, ColumnChange, ColumnName, IdsIndex, Schema, TableName, Uid, ValueSource,
+    Change, Column, ColumnChange, ColumnName, IdsFile, Schema, TableName, Uid, ValueSource,
 };
 
 use crate::Dialect;
@@ -75,15 +75,15 @@ fn identity(column: &Column) -> bool {
 /// name is an add and a drop.
 pub fn replacement(
     dialect: &(impl Dialect + ?Sized),
-    (base, base_ids, was): (&Schema, &IdsIndex<'_>, &TableName),
-    (declared, declared_ids, now): (&Schema, &IdsIndex<'_>, &TableName),
+    (base, base_ids, was): (&Schema, &IdsFile, &TableName),
+    (declared, declared_ids, now): (&Schema, &IdsFile, &TableName),
 ) -> Option<Replacement> {
     if !dialect.refuses_dropping_last_column() {
         return None;
     }
     let (old, new) = (base.tables.get(was)?, declared.tables.get(now)?);
     let held: Vec<(&Uid, &ColumnName)> = base_ids
-        .columns_of(was)
+        .columns_of_table(was)
         .filter(|(_, r)| old.columns.contains_key(&r.name))
         .map(|(uid, r)| (uid, &r.name))
         .collect();
@@ -94,7 +94,7 @@ pub fn replacement(
         .filter(|(_, name)| old.columns.get(*name).is_some_and(ordinary))
         .collect();
     drops.sort_by_key(|(_, name)| old.columns.get_index_of(*name));
-    let stays = declared_ids.columns_of(now).any(|(uid, r)| {
+    let stays = declared_ids.columns_of_table(now).any(|(uid, r)| {
         new.columns.contains_key(&r.name) && drops.iter().any(|(held, _)| *held == uid)
     });
     if drops.is_empty() || stays {
@@ -102,7 +102,7 @@ pub fn replacement(
     }
     // In the declared order, which is the column order a pull reads (#2080).
     let mut adds: Vec<(&Uid, &ColumnName)> = declared_ids
-        .columns_of(now)
+        .columns_of_table(now)
         .filter(|(uid, r)| {
             !held.iter().any(|(was, _)| was == uid)
                 && new.columns.get(&r.name).is_some_and(ordinary)
@@ -218,15 +218,14 @@ pub fn requirements(
     else {
         return Ok(fx);
     };
-    let (base_ids, declared_ids) = (before.ids.index(), after.ids.index());
     if let Some(Replacement::Order {
         drop,
         after: add,
         follows,
     }) = replacement(
         dialect,
-        (before.schema, &base_ids, was),
-        (after.schema, &declared_ids, now),
+        (before.schema, before.ids, was),
+        (after.schema, after.ids, now),
     ) {
         if !follower && drop == *uid {
             fx.requires
@@ -396,8 +395,8 @@ mod tests {
         let table: TableName = "app.t".parse().unwrap();
         replacement(
             dialect,
-            (&base, &base_ids.index(), &table),
-            (&declared, &declared_ids.index(), &table),
+            (&base, &base_ids, &table),
+            (&declared, &declared_ids, &table),
         )
     }
 
@@ -519,8 +518,8 @@ mod tests {
         });
         let chosen = replacement(
             &Refuses,
-            (&base, &base_ids.index(), &table),
-            (&declared, &declared_ids.index(), &table),
+            (&base, &base_ids, &table),
+            (&declared, &declared_ids, &table),
         );
         assert_eq!(chosen, order(1, 3, &[]));
     }
@@ -550,8 +549,8 @@ mod tests {
         let table: TableName = "app.t".parse().unwrap();
         replacement(
             &Refuses,
-            (&base, &base_ids.index(), &table),
-            (&declared, &declared_ids.index(), &table),
+            (&base, &base_ids, &table),
+            (&declared, &declared_ids, &table),
         )
     }
 

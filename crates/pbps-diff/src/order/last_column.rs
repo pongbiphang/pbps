@@ -65,13 +65,12 @@ pub(crate) fn order(
     if tables.is_empty() {
         return Vec::new();
     }
-    let (base_ids, declared_ids) = (base.ids.index(), declared.ids.index());
     let mut refused = Vec::new();
     for (was, now) in tables {
         match replacement(
             dialect,
-            (base.schema, &base_ids, &was),
-            (declared.schema, &declared_ids, &now),
+            (base.schema, base.ids, &was),
+            (declared.schema, declared.ids, &now),
         ) {
             None => {}
             Some(Replacement::Unorderable { column, block }) => refused.push((now, column, block)),

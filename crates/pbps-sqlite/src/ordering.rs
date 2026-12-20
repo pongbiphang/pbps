@@ -680,6 +680,54 @@ mod tests {
         assert_eq!(scan, scan_says, "{body}");
     }
 
+    /// The identity indexes a plan builds, and the plan, for `tables` tables
+    /// that each add one column (and, with `drop`, drop their other one: the
+    /// replacement the last-column rule orders).
+    fn builds_for(tables: usize, drop: bool) -> (usize, Vec<String>) {
+        use crate::dialect::Sqlite;
+        use crate::emit::tests::{col, ids, plan, table, tn};
+        let (mut base, mut declared) = (Schema::default(), Schema::default());
+        for n in 0..tables {
+            let name = format!("t{n}");
+            base.tables
+                .insert(tn(&name), table(&[("a", col("integer"))]));
+            let kept: &[(&str, _)] = if drop { &[] } else { &[("a", col("integer"))] };
+            let mut now = kept.to_vec();
+            now.push(("x", col("integer")));
+            declared.tables.insert(tn(&name), table(&now));
+        }
+        let (base_ids, declared_ids) = (ids(&base, &[]), ids(&declared, &[]));
+        let before = pbps_model::ids::index_builds();
+        let statements = plan(
+            (&base, &base_ids),
+            (&declared, &declared_ids),
+            &Sqlite::default(),
+        )
+        .expect("plans");
+        let built = pbps_model::ids::index_builds() - before;
+        (built, statements.iter().map(|s| s.sql.clone()).collect())
+    }
+
+    /// The last-column rule asks of the identities once per step; the number of
+    /// identity indexes a plan builds must not follow the number of steps (#3557).
+    #[test]
+    fn the_identity_indexes_a_plan_builds_do_not_grow_with_its_tables() {
+        for drop in [false, true] {
+            let (few, _) = builds_for(4, drop);
+            let (many, statements) = builds_for(40, drop);
+            assert_eq!(few, many, "drop {drop}");
+            // Negative: the plan has a step for each table, so a build for each
+            // step would show; and the last-column rule really fired.
+            assert!(statements.len() >= 40, "{}", statements.len());
+            if drop {
+                assert!(
+                    statements.iter().any(|sql| sql.contains("DROP COLUMN")),
+                    "{statements:?}"
+                );
+            }
+        }
+    }
+
     #[test]
     fn the_scan_reads_names_as_sqlite_folds_them() {
         // ASCII case folds; non-ASCII does not; a longer name is another name.

@@ -587,6 +587,23 @@ impl IdsFile {
             .collect()
     }
 
+    /// The columns recorded under one table name, by uid: what
+    /// [`IdsIndex::columns_of`] answers, with nothing built.
+    ///
+    /// The file is ordered by uid, and a uid says nothing of its table, so the
+    /// columns of one table are not a range of it: this reads every entry once
+    /// and keeps those of the table. For a caller that asks once per step of a
+    /// plan, which an index built per call made cost the whole file again and
+    /// the six maps of it on top (#3557); a caller that asks of many tables in
+    /// one pass builds an [`IdsIndex`] once instead. Nothing is kept, so there
+    /// is nothing to go stale.
+    pub fn columns_of_table<'a>(
+        &'a self,
+        table: &'a TableName,
+    ) -> impl Iterator<Item = (&'a Uid, &'a ColumnRef)> {
+        self.columns.iter().filter(move |(_, c)| &c.table == table)
+    }
+
     /// Reverse lookups over this file, built once in one pass (#1870).
     pub fn index(&self) -> IdsIndex<'_> {
         IdsIndex::of(self)
@@ -900,8 +917,22 @@ pub struct IdsIndex<'a> {
     columns_by_table: BTreeMap<&'a TableName, BTreeMap<&'a Uid, &'a ColumnRef>>,
 }
 
+#[cfg(any(test, feature = "count-index-builds"))]
+thread_local! {
+    static INDEX_BUILDS: std::cell::Cell<usize> = const { std::cell::Cell::new(0) };
+}
+
+/// How many [`IdsIndex`]es this thread has built, for a test that holds a pass
+/// to a number of them that does not grow with the project (#3557).
+#[cfg(any(test, feature = "count-index-builds"))]
+pub fn index_builds() -> usize {
+    INDEX_BUILDS.with(std::cell::Cell::get)
+}
+
 impl<'a> IdsIndex<'a> {
     fn of(ids: &'a IdsFile) -> Self {
+        #[cfg(any(test, feature = "count-index-builds"))]
+        INDEX_BUILDS.with(|count| count.set(count.get() + 1));
         // In uid order, keeping the first: the scans' `find` answer.
         let mut tables = BTreeMap::new();
         for (uid, name) in &ids.tables {
@@ -1045,6 +1076,70 @@ mod tests {
             f.roles.insert(uid(u), (*name).into());
         }
         f
+    }
+
+    /// Tables whose names are prefixes of one another, and a cased pair.
+    fn tables_of_a_kind() -> IdsFile {
+        let mut f = IdsFile::default();
+        for (u, c) in [
+            ("c_000001", "main.t.a"),
+            ("c_000002", "main.t2.a"),
+            ("c_000003", "main.tx.a"),
+            ("c_000004", "main.t.b"),
+            ("c_000005", "main.T.a"),
+            ("c_000006", "other.t.a"),
+        ] {
+            f.columns.insert(uid(u), col(c));
+        }
+        f
+    }
+
+    fn named(ids: &IdsFile, table: &str) -> Vec<String> {
+        let table: TableName = table.parse().unwrap();
+        ids.columns_of_table(&table)
+            .map(|(u, c)| [u.as_str(), "=", c.name.raw()].concat())
+            .collect()
+    }
+
+    #[test]
+    fn the_columns_of_a_table_are_those_of_its_exact_name_in_uid_order() {
+        let ids = tables_of_a_kind();
+        // `t` is a prefix of `t2` and `tx`, and the model compares a name as
+        // it is spelt, so `T` is another table, and so is `other.t`.
+        assert_eq!(named(&ids, "main.t"), ["c_000001=a", "c_000004=b"]);
+        assert_eq!(named(&ids, "main.t2"), ["c_000002=a"]);
+        assert_eq!(named(&ids, "main.tx"), ["c_000003=a"]);
+        assert_eq!(named(&ids, "main.T"), ["c_000005=a"]);
+        assert_eq!(named(&ids, "other.t"), ["c_000006=a"]);
+    }
+
+    #[test]
+    fn a_table_with_no_column_and_a_table_the_file_lacks_both_have_none() {
+        let mut ids = tables_of_a_kind();
+        ids.tables
+            .insert(uid("t_000001"), "main.empty".parse().unwrap());
+        assert!(named(&ids, "main.empty").is_empty());
+        assert!(named(&ids, "main.absent").is_empty());
+        assert!(named(&IdsFile::default(), "main.t").is_empty());
+    }
+
+    #[test]
+    fn the_scan_answers_what_the_index_answers_for_every_table() {
+        let ids = tables_of_a_kind();
+        let index = ids.index();
+        for name in [
+            "main.t",
+            "main.t2",
+            "main.tx",
+            "main.T",
+            "other.t",
+            "main.absent",
+        ] {
+            let table: TableName = name.parse().unwrap();
+            let scanned: Vec<_> = ids.columns_of_table(&table).collect();
+            let indexed: Vec<_> = index.columns_of(&table).collect();
+            assert_eq!(scanned, indexed, "{name}");
+        }
     }
 
     #[test]

@@ -24,6 +24,8 @@ pbps-diff.workspace = true
 serde_json.workspace = true
 
 [dev-dependencies]
+# The count of identity-index builds a plan makes (#3557).
+pbps-model = { workspace = true, features = ["count-index-builds"] }
 # A one-operation plan and the differ's own route, for the emitter's tests.
 pbps-diff = { workspace = true, features = ["test-fixtures"] }
 # The harness names each test's directory with a random suffix, as the CLI's

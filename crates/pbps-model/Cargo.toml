@@ -16,6 +16,12 @@ thiserror.workspace = true
 indexmap.workspace = true
 unicode-normalization.workspace = true
 
+[features]
+# Counts `IdsIndex` builds on the calling thread, for a test of another crate
+# that holds a plan to a number of them (#3557). A counter only: it changes
+# nothing a plan does.
+count-index-builds = []
+
 [dev-dependencies]
 # Parse source for the persisted-struct guard; never linked into the binary.
 syn = { version = "2", features = ["full"] }
