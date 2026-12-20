@@ -10356,3 +10356,33 @@ fn an_offline_plan_of_a_rename_beside_a_rebuild_says_it_needs_a_database() {
     assert!(!said.contains("DEC-2950.42"), "{said}");
     assert!(!preview.exists());
 }
+
+/// A rename to or from a name SQLite uses for the rowid is refused by the
+/// emitter before any statement, in the same words alone and beside a rebuild
+/// (DEC-3544.9). Negative: a rename to an ordinary name beside the same retype
+/// is planned.
+#[test]
+fn a_rename_to_or_from_a_rowid_name_is_refused_alike_beside_a_rebuild() {
+    let words = "renaming a column to or from rowid, _rowid_ or oid, which SQLite refuses yet";
+    for name in ["rowid", "oid"] {
+        for retype in [false, true] {
+            let declare = |p: &SqliteProject, stage: Stage| {
+                let a = if stage == Stage::Base { "a" } else { name };
+                let c = if stage == Stage::Final && retype {
+                    "integer"
+                } else {
+                    "text"
+                };
+                write_renamable(p, a, "integer", c, "", "");
+            };
+            let p = deployed_in_stages(&format!("rename-rowid-{name}-{retype}"), "", &declare);
+            declare(&p, Stage::Renamed);
+            assert_eq!(code(&p.pbps(&["rename", "main.t.a", name])), 0);
+            declare(&p, Stage::Final);
+            let (rc, said, wrote) = said_against_the_database(&p, "rowid.plan.json");
+            assert_ne!(rc, 0, "{name} {retype}: {said}");
+            assert!(said.contains(words), "{name} {retype}: {said}");
+            assert!(!wrote, "{name} {retype}");
+        }
+    }
+}

@@ -4595,5 +4595,13 @@ Only triggers, in this decision: see the last bullet for the indexes.
   plan: the model has no field for them); an expression index (refused to
   read or declare), which is why the question of DEC-3540.1 for an expression key
   is asked by no SQLite input. A rename to or from `rowid`, `_rowid_` or `oid` is
-  the engine's refusal at the rehearsal, as for the rename alone, and no list of
-  names decides it.
+  refused by the tool, before any statement, in the emitter
+  (`is_rowid_name`, `pbps-sqlite/src/emit/column.rs`), with the same words alone
+  and beside a rebuild: ``renaming a column to or from rowid, _rowid_ or oid,
+  which SQLite refuses yet``. That list of names is the emitter's, older than this
+  entry and not decided here. Measured on the bundled library (3.54.1), the engine
+  too refuses it for a table with a rowid, a plain one or one with an
+  `INTEGER PRIMARY KEY`, in both directions and in any case of the letters
+  (`cannot rename to rowid alias: rowid`, `cannot rename from rowid alias: oid`;
+  `ADD COLUMN` of such a name likewise); for a WITHOUT ROWID table it accepts,
+  and such a table never reaches a plan. An older library may differ.
