@@ -3674,17 +3674,19 @@ The plan is refused by name, and no plan file is written:
   every object is, by the check before the commit, and a table renamed in the
   same plan that holds one is refused (DEC-2950.44);
 - for a table with more rows than the cap on the step, 1,000,000;
-- where the plan also renames a column of the table, or adds or drops a column
-  SQLite has no statement for: a rebuild is planned only where the table keeps
-  every column under its name (DEC-2950.42). A column `ADD COLUMN` takes is added
+- where the plan also adds or drops a column SQLite has no statement for: a
+  rebuild is planned only where the table keeps every standing column
+  (DEC-2950.42). A renamed column is no such change: the engine's own rename runs
+  first and the rebuild writes the table under the new name, as for a renamed
+  table; a table that holds a trigger the rebuild writes again is refused by the
+  facts where one of its columns is renamed (DEC-3544.9). A column `ADD COLUMN` takes is added
   by the same plan, and a column `DROP COLUMN` takes is dropped by it, each as a
   part of the rebuild (DEC-3544.1, DEC-3544.2); so is one dropped and added again
   under its own name (DEC-3544.3). A table renamed beside the rebuild is renamed
   by the engine's own statement first, and rebuilt under its new name
-  (DEC-3544.4). Offline too. The refusal asks
-  for the column or name change and the other changes in separate plans, and
-  promises nothing about them: each is checked when it is made, and may itself
-  be refused (#3544). Where the add or drop can itself be made only by a
+  (DEC-3544.4). Offline too. The refusal of an add or a drop names what the
+  plan would do beside what needs the rebuild, and promises no other plan: each is
+  checked when it is made, and may itself be refused (#3544). Where the add or drop can itself be made only by a
   rebuild, as one named `rowid`, `_rowid_` or `oid`, it says that rebuild is not
   built yet. A `NOT NULL` column with no default is written by the rebuild
   itself, and the copy refuses a table that has rows (DEC-3544.5). So is a
