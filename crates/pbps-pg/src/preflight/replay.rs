@@ -10,9 +10,10 @@
 //! Which columns a `CHECK` or a generated column reads is the engine's to say,
 //! so apply asks it first ([`ask_reads`]).
 //!
-//! Rows written by `data:` are not replayed yet: a question after them keeps
-//! the answer it had, and nothing here is asked for it.
+//! Rows written by `data:` before a question are run on its copy, and deleted
+//! ones are left out of the stored read ([`writes`]).
 
+use super::writes::{self, Written};
 use super::*;
 use crate::admission::Admission;
 use crate::input_path::{Part, Use, is_builtin, judge_trees};
@@ -180,8 +181,8 @@ fn effect<'p>(
             | PartitionChange::SetPartitionDefault { .. }
             | PartitionChange::SetPartitionNotNull { .. } => Effect::Nothing,
         },
-        // None of these writes a row or changes what one holds. `data:` rows
-        // do, and a question after them is not replayed (see above). A type
+        // None of these changes a column of the stored rows. `data:` writes
+        // whole rows, which are not a column's fate ([`writes`]). A type
         // created or renamed is not there under that name for the copy, which
         // then fails and leaves the question unchecked.
         Change::Row(_)
@@ -437,6 +438,87 @@ impl<'a, 'p> Replay<'a, 'p> {
             .collect()
     }
 
+    /// The rows of `table` the earlier steps write. A table the plan creates
+    /// is not replayed: it has no stored rows to pour.
+    fn written(&self, names: &AsStored<'_, '_>, table: &TableName) -> Written<'a> {
+        match names.view().table(table) {
+            Some(_) => Written::of(self.earlier(), table),
+            None => Written::default(),
+        }
+    }
+
+    /// Whether a referential action of the earlier row updates may change
+    /// `table`'s rows. The pre-flight apply runs has the schema; without one
+    /// nothing is counted over the database.
+    fn cascaded(&self, names: &AsStored<'_, '_>, table: &TableName) -> bool {
+        self.physical.is_some_and(|physical| {
+            writes::cascaded(self.earlier(), physical.before().schema, names, table)
+        })
+    }
+
+    /// Whether `table` is keyed by an enum whose labels an earlier step
+    /// renames. A written or deleted row is found by its key's text, which
+    /// then names another row, or none.
+    fn keyed_by_relabelled(
+        &self,
+        names: &AsStored<'_, '_>,
+        table: &TableName,
+        key: &ColumnName,
+    ) -> bool {
+        let Some(physical) = self.physical else {
+            return false;
+        };
+        let stored = names.view().table(table);
+        let held = names.column(&table.column(key.clone()));
+        stored
+            .zip(held)
+            .and_then(|(of, column)| {
+                physical
+                    .before()
+                    .schema
+                    .tables
+                    .get(&of)?
+                    .columns
+                    .get(&column.name)
+            })
+            .and_then(|c| c.ty.type_ref())
+            .is_some_and(|ty| self.relabelled().contains(&(ty.schema(), ty.name())))
+    }
+
+    /// The `WHERE` that leaves the deleted rows of one stored relation out,
+    /// or `None` where none is deleted. `Err` where their key does not find
+    /// them.
+    fn excluded(
+        &self,
+        names: &AsStored<'_, '_>,
+        table: &TableName,
+        written: &Written<'_>,
+    ) -> Result<Option<Result<String, String>>, DialectError> {
+        let deleted = written.deleted();
+        if deleted.is_empty() {
+            return Ok(None);
+        }
+        if let Some(key) = written.key_column()
+            && self.keyed_by_relabelled(names, table, key)
+        {
+            return Ok(Some(Err(RELABELLED_KEY.to_owned())));
+        }
+        let Some(stored) = written
+            .key_column()
+            .and_then(|key| names.column(&table.column(key)))
+        else {
+            return Ok(Some(Err(
+                "the deleted row key does not exist before apply".to_owned()
+            )));
+        };
+        let literals: Vec<&str> = deleted.iter().map(String::as_str).collect();
+        Ok(Some(Ok(format!(
+            "{} NOT IN ({})",
+            quote(stored.name.raw())?,
+            literals.join(", ")
+        ))))
+    }
+
     /// Why a copy, or the stored rows, cannot answer for an expression reading
     /// `reads` as the table will once the earlier steps have run.
     fn unanswerable(&self, reads: &ReadSet, touched: &Touched<'_>) -> Option<&'static str> {
@@ -469,7 +551,9 @@ impl<'a, 'p> Replay<'a, 'p> {
     /// answered. Where none does, what it reads is not asked. A rebuilt type
     /// is one an expression can name on a table that holds no column of it.
     fn reached(&self, names: &AsStored<'_, '_>, table: &TableName) -> bool {
-        self.touches(names, table) || !self.rebuilt().is_empty()
+        self.touches(names, table)
+            || self.written(names, table).has_writes()
+            || !self.rebuilt().is_empty()
     }
 
     /// Whether an earlier step changes `table`, its columns or a label.
@@ -496,10 +580,15 @@ impl<'a, 'p> Replay<'a, 'p> {
             || self.moves(table)
             || !self.relabelled().is_empty()
             || !self.rebuilt().is_empty()
+            || self.written(names, table).has_writes()
     }
 
     /// What the count of a new expression on `table` has to go by.
     pub(super) fn reads(&self, names: &AsStored<'_, '_>, table: &TableName) -> Reads<'a> {
+        // Nothing the engine could say the expression reads would answer it.
+        if self.cascaded(names, table) {
+            return Reads::Unchecked(CASCADED);
+        }
         match self.facts.reads.get(&self.step) {
             Some(Ok(reads)) => Reads::Known(reads),
             Some(Err(why))
@@ -610,10 +699,19 @@ impl<'a, 'p> Replay<'a, 'p> {
         reads: &ReadSet,
         columns: &BTreeSet<ColumnName>,
     ) -> Result<Asked, DialectError> {
-        if reads.beyond && self.touches(names, table) {
+        let written = self.written(names, table);
+        // Any insert or update, whatever it sets: an impure function may read
+        // the table itself.
+        let wrote = written.has_writes();
+        if reads.beyond && (wrote || self.touches(names, table)) {
             return Ok(Asked::Unknown(
                 "it reads the whole row or a system column, which no copy holds".to_owned(),
             ));
+        }
+        // The stored table as it is, whose count leaves the deleted keys out
+        // itself: a subquery would hide the system column it reads.
+        if reads.beyond && !written.deleted().is_empty() {
+            return Ok(Asked::Stored);
         }
         if let Some(why) = self.unanswerable(reads, &self.touched(names, table)) {
             return Ok(Asked::Unknown(why.to_owned()));
@@ -621,11 +719,32 @@ impl<'a, 'p> Replay<'a, 'p> {
         // No replay answers an impure check. The stored rows still do, except
         // past a retype or a reused name (DEC-3442.10).
         if reads.impure {
-            return Ok(if names.retypes_in(table) || names.passes_a_name(table) {
-                Asked::Unknown(IMPURE.to_owned())
-            } else {
-                Asked::Stored
-            });
+            if names.retypes_in(table) || names.passes_a_name(table) {
+                return Ok(Asked::Unknown(IMPURE.to_owned()));
+            }
+            if wrote {
+                return Ok(Asked::Unknown(
+                    "its answer may depend on more than the row, and the plan writes rows first"
+                        .to_owned(),
+                ));
+            }
+            let Some(excluded) = self.excluded(names, table, &written)? else {
+                return Ok(Asked::Stored);
+            };
+            let excluded = match excluded {
+                Ok(excluded) => excluded,
+                Err(why) => return Ok(Asked::Unknown(why)),
+            };
+            let Some(stored) = names.view().table(table) else {
+                return Ok(Asked::Stored);
+            };
+            return Ok(Asked::Read(Relation {
+                tables: vec![stored],
+                alias: quote(&table.name)?,
+                only: false,
+                selects: None,
+                excluded: Some(excluded),
+            }));
         }
         self.asked(names, table, columns, Question::Check)
     }
@@ -692,7 +811,48 @@ impl<'a, 'p> Replay<'a, 'p> {
         if let Some(why) = touched.unknown {
             return Ok(Asked::Unknown(why.to_owned()));
         }
-        let changed = reads.iter().any(|c| touched.columns.contains_key(c));
+        if self.cascaded(names, table) {
+            return Ok(Asked::Unknown(CASCADED.to_owned()));
+        }
+        let written = self.written(names, table);
+        if let Some(key) = written.key_column()
+            && self.keyed_by_relabelled(names, table, key)
+        {
+            return Ok(unknown(key, RELABELLED_KEY));
+        }
+        if written.has_writes()
+            && let Some(physical) = self.physical
+            && let Some(column) = writes::generated(physical.before().schema, names, table, reads)
+        {
+            return Ok(unknown(
+                &column,
+                "it is a generated column, which the planned rows do not compute again",
+            ));
+        }
+        // The copy is converted as it is poured and written afterwards, so a
+        // value changed after a write would be converted too early.
+        if let Some(first) = written.first_write()
+            && (first + 1..self.step).any(|step| {
+                matches!(
+                    effect(step, self.earlier(), &self.facts.immutable),
+                    Effect::Values(of, column, _)
+                        if reaches(&names.partitions, of, table) && reads.contains(column)
+                )
+            })
+        {
+            return Ok(Asked::Unknown(
+                "an earlier step changes what it reads after the plan writes rows".to_owned(),
+            ));
+        }
+        let writes_reach = written.reaches(reads);
+        let deletes = !written.deleted().is_empty();
+        // The copy's writes and the exclusion both find their rows by the key.
+        let mut with_key = reads.clone();
+        if writes_reach || deletes {
+            with_key.extend(written.key_column().cloned());
+        }
+        let reads = &with_key;
+        let changed = writes_reach || reads.iter().any(|c| touched.columns.contains_key(c));
         let members = match self.members(table) {
             Some(members) => Some(members?),
             None => None,
@@ -733,7 +893,7 @@ impl<'a, 'p> Replay<'a, 'p> {
                 !renamed && !every && members.is_none()
             }
         };
-        if !changed && unchanged {
+        if !changed && unchanged && !deletes {
             return Ok(Asked::Stored);
         }
 
@@ -800,6 +960,9 @@ impl<'a, 'p> Replay<'a, 'p> {
                 }
                 Some(fate @ Fate::Added { step, column }) => {
                     let (value, default) = match &column.value_source {
+                        ValueSource::Generated(_) if written.has_writes() => {
+                            return Ok(unknown(name, "it is computed from values the plan writes"));
+                        }
                         ValueSource::Identity(_) | ValueSource::Sequence(_) => {
                             return Ok(unknown(name, "the plan numbers it"));
                         }
@@ -915,26 +1078,53 @@ impl<'a, 'p> Replay<'a, 'p> {
             tables.push(stored);
             selects.push(items);
         }
-        let source = Relation {
+        let mut source = Relation {
             tables,
             alias: quote(&table.name)?,
             only: members.is_some(),
             selects: (members.is_some() || elsewhere || every).then_some(selects),
+            excluded: None,
         };
-        Ok(if changed {
-            Asked::Copy(Box::new(pour::Shape {
-                source,
-                columns,
-                setup: types.setup,
-                tags: types.tags,
-                width: pour::Width {
-                    columns: measured.into_iter().collect(),
-                    extra,
-                },
-            }))
-        } else {
-            Asked::Read(source)
-        })
+        if !changed {
+            if let Some(excluded) = self.excluded(names, table, &written)? {
+                match excluded {
+                    Ok(excluded) => source.excluded = Some(excluded),
+                    Err(why) => return Ok(Asked::Unknown(why)),
+                }
+            }
+            return Ok(Asked::Read(source));
+        }
+        let held: Vec<ColumnName> = reads.iter().cloned().collect();
+        let then = match written.statements(&held, &self.relabelled())? {
+            Ok(statements) if statements.is_empty() => statements,
+            // On the path the plan's own row statements run on, so the key's
+            // `=` and a domain's check bind as there, and back to the empty
+            // one before the counts (DEC-3442.9).
+            Ok(statements) => {
+                let scoped = crate::emit::scoped(
+                    &crate::Postgres::new(),
+                    &table.schema,
+                    &statements.join("\n"),
+                )?;
+                match scoped.execution {
+                    Some(run) => run.commands.into_iter().chain(run.cleanup).collect(),
+                    None => vec![scoped.sql],
+                }
+            }
+            Err((column, why)) => return Ok(unknown(&column, why)),
+        };
+        Ok(Asked::Copy(Box::new(pour::Shape {
+            source,
+            columns,
+            setup: types.setup,
+            tags: types.tags,
+            width: pour::Width {
+                columns: measured.into_iter().collect(),
+                extra,
+            },
+            then,
+            whole_mb: writes_reach.then(|| self.copy_bound_mb()),
+        })))
     }
 }
 
@@ -964,6 +1154,8 @@ pub(super) struct Relation {
     /// Per relation, its stored columns under the question's names. `None`
     /// reads one table as it is.
     selects: Option<Vec<Vec<String>>>,
+    /// The `WHERE` leaving out the rows the plan deletes first.
+    excluded: Option<String>,
 }
 
 impl Relation {
@@ -974,14 +1166,26 @@ impl Relation {
             tables: vec![table],
             only: false,
             selects: None,
+            excluded: None,
         }
     }
 
     /// The `FROM` item, with each relation narrowed by `window`.
     pub(super) fn sql(&self, window: Option<&str>) -> Result<String, DialectError> {
-        let narrowed = window.map_or_else(String::new, |w| format!("\nWHERE {w}"));
+        let kept: Vec<&str> = window.into_iter().chain(self.excluded.as_deref()).collect();
+        let narrowed = if kept.is_empty() {
+            String::new()
+        } else {
+            format!("\nWHERE {}", kept.join(" AND "))
+        };
         let Some(selects) = &self.selects else {
-            return Ok(format!("{}{narrowed}", qualified(&self.tables[0])?));
+            let table = qualified(&self.tables[0])?;
+            // A count adds its own `WHERE`, so the exclusion closes first.
+            return Ok(if self.excluded.is_some() {
+                format!("(SELECT * FROM {table}{narrowed}) AS {}", self.alias)
+            } else {
+                format!("{table}{narrowed}")
+            });
         };
         let branches = self
             .tables
@@ -1017,6 +1221,12 @@ pub(super) const OTHER_BINDING: &str =
 /// over the stored rows.
 pub(super) const NOT_ADMITTED: &str =
     "its binding over what the earlier steps leave is not admitted";
+
+/// Why a question is unchecked whose rows an `ON UPDATE` action of the plan's
+/// writes may change, which neither the stored rows nor a copy holds.
+const CASCADED: &str = "a referential action of the planned updates may change its rows";
+
+const RELABELLED_KEY: &str = "an earlier step renames labels of the enum its rows are keyed by";
 
 /// Why an impure question has no count: nothing but a replay could answer it.
 const IMPURE: &str = "its answer may depend on more than the row, which a copy cannot reproduce";
@@ -1142,9 +1352,9 @@ pub(super) fn asks(
             physical: physical.as_ref(),
             facts: &facts,
         };
-        // Written rows are not replayed. A generated column is asked about at
-        // the step that adds it, which nothing need have reached.
-        if names.moved.contains_key(table) || !(added || replay.reached(&names, table)) {
+        // A generated column is asked about at the step that adds it, which
+        // nothing need have reached.
+        if !(added || replay.reached(&names, table)) {
             continue;
         }
         if let Some(stored) = names.view().table(table) {

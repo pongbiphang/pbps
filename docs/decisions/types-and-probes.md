@@ -7072,7 +7072,7 @@ would have to convert each relation's own columns, and a projection of the
 stored values can answer wrongly. A filtered index's predicate is a check, and
 is held to DEC-3442.7 to .10; an impure one keeps the count it had. A unique
 index over an expression stays unchecked (DEC-1169.2). Rows the plan writes are
-not replayed yet.
+replayed as DEC-3442.12 says.
 
 Two things are taken on another rule's word. A recorded conversion is certified
 by the catalog's volatility, a user routine's `IMMUTABLE` label included, so a
@@ -7106,3 +7106,46 @@ Pinned by `a_key_no_earlier_step_changes_is_counted_as_before`, `only_a_whole_co
 `a_partitioned_tables_leaves_are_summed_against_the_copy_bound`,
 `a_key_copy_under_row_security_or_an_event_trigger_is_unchecked` (`pbps-pg`) and
 `a_key_after_a_conversion_is_refused_before_apply_runs_anything_on_both_servers` (`flow_pg`).
+
+<a id="dec-3442-12"></a>
+
+**DEC-3442.12. A question asked after the plan writes rows is counted over what the writes leave (#3442).**
+The rows a `data:` step inserts, updates and deletes before a check, a `NOT
+NULL` or a key are written to the copy (ADR-0021), in the plan's order, with
+each value as the emitter spells it and on the path the plan writes on. A
+literal default goes inline, so the engine stores what the plan's statement
+would. Deletes alone make no copy: the deleted keys are left out of the stored
+read. An insert, or an update of a column the question reads, pours the copy
+whole, under the bound of DEC-3442.11.
+
+The question is unchecked, by name, where the copy cannot hold what the plan
+will: a value the engine assigns or a default that is no constant literal, a
+generated column (the writes compute none, and the stored table holds the old
+value), a renamed enum label the plan writes or keys its rows by, a step that changes a read
+column's values after the first write, a write the copy refuses, and a check
+whose answer may depend on more than the row (DEC-3442.10). A table the plan
+creates is not covered.
+
+Pinned by `a_written_table_is_asked_what_its_check_reads`,
+`an_update_of_an_unread_column_leaves_the_stored_rows_to_count`,
+`deletes_alone_are_excluded_from_the_stored_read`,
+`a_unique_index_after_an_insert_is_counted_on_the_copy`,
+`a_value_changed_after_a_write_is_unchecked`,
+`rows_keyed_by_a_relabelled_enum_are_not_found_by_their_key` (`pbps-pg`),
+`a_generated_column_held_for_its_function_is_added_behind_a_row_write`
+(`pbps-diff`), and live by the tests of `writes3442`.
+
+<a id="dec-3442-13"></a>
+
+**DEC-3442.13. A question a referential action of the planned updates reaches is unchecked (#3442).**
+An update of a referenced column changes the rows of the tables whose keys say
+`ON UPDATE CASCADE`, `SET NULL` or `SET DEFAULT`, and the rows of tables that
+reference those, in turn. The plan writes none of them, so neither the stored
+table nor a copy written by the plan's rows holds what they will. Every question
+on a table so reached is unchecked by name, whichever column it reads. The keys
+are the snapshot's, less the ones the plan drops, plus the ones it adds. Delete
+actions are not read: pbps's own delete refuses while any row references the
+parent, so a declared delete does not cascade.
+
+Pinned by `a_referential_action_of_written_rows_leaves_the_question_unchecked`
+(`pbps-pg`) and live by `a_question_a_referential_action_reaches_is_unchecked`.

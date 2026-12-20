@@ -60,6 +60,9 @@ mod annotations2469;
 #[path = "support/replay3442.rs"]
 mod replay3442;
 
+#[path = "support/writes3442.rs"]
+mod writes3442;
+
 #[path = "support/commutation.rs"]
 mod commutation;
 
@@ -23439,14 +23442,28 @@ async fn narrowing_projection_keeps_inserted_and_updated_rows_in_composite_keys(
                 clustered: false,
             }),
         ]);
-        let counts = measure(&mut db, &Postgres::new().fixture_preflight(&cs).probes).await;
+        let mut probes = Postgres::new().fixture_preflight(&cs).probes;
+        // The key is counted on the copy the rows are written to. Where the
+        // conversion is refused there are no converted rows, and the
+        // conversion's own question is what refuses the plan.
+        if overflow {
+            let at = probes
+                .iter()
+                .position(|p| p.description.ends_with(" compares"))
+                .expect("the key's copy");
+            let pour = probes.remove(at).pour.expect("poured");
+            let answer = db.pour(&pour).await.unwrap();
+            assert!(
+                matches!(&answer, pbps_db::ProbeAnswer::Unchecked { reason } if reason.contains("22003")),
+                "{answer:?}"
+            );
+        }
+        let counts = measure(&mut db, &probes).await;
         let actual = narrowing_projection_verdict(&mut db, &cs).await;
         db.drop().await;
-        assert_eq!(
-            one(&counts, "rows that would collide"),
-            if overflow { 2 } else { 3 },
-            "{counts:#?}"
-        );
+        if !overflow {
+            assert_eq!(one(&counts, "rows that would collide"), 3, "{counts:#?}");
+        }
         assert_eq!(one(&counts, "the conversion of"), i64::from(overflow));
         assert_eq!(
             actual.as_deref(),

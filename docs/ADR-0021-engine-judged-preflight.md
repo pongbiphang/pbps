@@ -139,7 +139,7 @@ A step counts only if it reaches a copied column or the rows that hold it.
 | Column added | A shape that has it. The pour leaves it out, so the engine fills in its default; a generated column is computed in the pour. A column the plan numbers is left out of the copy (below) |
 | Column dropped | Not poured |
 | Column or table renamed, table moved | The name map |
-| Default changed | The default in force for a later write (below) |
+| Default changed | Nothing: a later write carries the default it uses (below) |
 | Nullability changed | Nothing: the rows are the same |
 | Rows written by `data:` | A plain `INSERT`, `UPDATE` or `DELETE` by key on the copy, under `READ ONLY` (below) |
 | Table created | A shape with its columns, then the plan's rows |
@@ -152,18 +152,30 @@ The list is an exhaustive `match` on `Change`, so that a new kind has to choose.
 
 **Declared rows.** The emitter's own row statement is not run on the copy. It is a
 block that holds the whole row to what the plan recorded, and the copy holds only
-the key and the columns a question reads. The copy gets a plain statement over
-those columns, with each value written by the emitter's `cell_sql`. The recorded
-state is still checked by the plan's own statement.
+the key and the columns a question reads. The copy gets a plain `INSERT`,
+`UPDATE` or `DELETE` by key over those columns, with each value written by the
+emitter's `cell_sql`, on the plan's write path, which is left before the counts
+(DEC-3442.12). The recorded state is still checked by the plan's own statement.
 
-Such a write can leave a column to its default, or set it to `DEFAULT`. `CREATE
-TABLE AS` keeps no defaults, so before a write each copied column is given the
-default in force at that step, by `SET DEFAULT`. Measured on a plan that inserts
-a row without `n`, whose default is 7, and then makes `n` unique: without the
-default the copy showed no duplicate, with it the one that the plan meets.
+- A column the row leaves to its default, or sets to `DEFAULT`, gets the
+  constant literal inline, in the statement. `CREATE TABLE AS` keeps no
+  defaults, and only a literal can be repeated (DEC-3442.5), so nothing is set
+  on the shape. Measured on a plan that inserts a row without `n`, whose default
+  is 7, and then makes `n` unique: without the value the copy showed no
+  duplicate, with it the one that the plan meets.
+- Deletes alone copy nothing. The keys they remove are left out of the stored
+  read.
+- A copy that is written is poured whole, in one batch, under the bound below.
+- A write the copy refuses leaves the question unchecked. The plan's own
+  statement is what refuses it.
 
 Triggers of the stored table do not fire on the copy. They are not modelled
 today either.
+
+A referential action is not run on the copy either, and it can change rows the
+plan writes none of. Where the plan updates a column that a key with `ON UPDATE
+CASCADE`, `SET NULL` or `SET DEFAULT` references, followed through further keys,
+every question on a table it reaches is unchecked (DEC-3442.13).
 
 ### What the copy cannot know
 
@@ -181,7 +193,8 @@ of them is unchecked. Today's pre-flight does not answer these either:
   conversion that calls such a function. It gives another value when the plan
   runs. Whether a conversion fails is still asked.
 - **A generated column, after the plan wrote rows to the table.** It is plain on
-  the copy, and the write does not compute it again.
+  the copy, and the write does not compute it again. The stored table holds the
+  old value too, so this is so whether or not a copy is made.
 - **The whole row or a system column,** read by a check after an earlier step.
   The copy holds a few columns under its own `tableoid`. The engine names both in
   `conkey`: 0 for the whole row, a negative number for a system column.

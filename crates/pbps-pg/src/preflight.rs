@@ -146,6 +146,7 @@ mod row;
 mod table;
 mod table_property;
 mod type_value;
+mod writes;
 
 pub use replay::ask_reads;
 

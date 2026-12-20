@@ -24,73 +24,11 @@ pub(super) fn preflight<'v, 'p: 'v>(
                     unchecked,
                 ));
             };
-            let moved = names.moved.get(table);
-            // What the steps before it leave is asked of the engine. Written
-            // rows are not replayed yet and keep the arms below.
-            if moved.is_none() {
-                match replay.reads(names, table) {
-                    replay::Reads::Known(reads) => {
-                        return after_steps(
-                            change, table, name, constraint, reads, names, unchecked, replay,
-                            deferred,
-                        );
-                    }
-                    replay::Reads::Unchecked(why) => return Ok(skip(change, why, unchecked)),
-                    replay::Reads::AtApply => {
-                        deferred
-                            .at_apply
-                            .push(check_count(name, "", &constraint.expression, None).description);
-                        return Ok(Vec::new());
-                    }
-                    replay::Reads::Unneeded => {}
-                }
-            }
-            // Without a written or deleted row, what reaches here has no read
-            // set and nothing earlier changes its answer.
-            //
-            // A row this plan writes cannot be spelled against an arbitrary
-            // predicate: evaluating one needs every column of the row, and the
-            // plan carries only the cells it sets. Unlike a foreign key, whose
-            // columns *are* the constraint, so [`rows_after`] can build them.
-            //
-            // And a column this plan **retypes** takes the probe with it. The
-            // conversion precedes this check in the projected prefix, so
-            // the engine tests the converted value and a probe over the stored
-            // one tests a different value. **Measured on 18.6**: a
-            // `numeric(10,2)` holding `1.50` and `2.25`, converted to
-            // `numeric(10,0)` and then given `CHECK (v = round(v))` — the
-            // engine stores `2` and `2` and accepts the constraint, while
-            // `WHERE NOT (v = round(v))` over the stored values counts **both
-            // rows** and refuses the plan.
-            //
-            // A skip and not a projection: the predicate is arbitrary SQL that
-            // names its columns itself, and supplying converted values would
-            // mean rewriting that text by substitution — the thing this module
-            // refuses to do. A skip and not a failing probe, which is how the
-            // rename and added-column cases are handled two comments down:
-            // those make the probe *fail to run*, and the runner says so by
-            // name. A retype leaves the probe able to run and quietly wrong,
-            // which is the one outcome no report can catch (DECISIONS 410).
-            if moved.is_some_and(|m| m.has_writes()) || names.retypes_in(table) {
-                return Ok(skip(
-                    change,
-                    "the check predicate cannot be evaluated over planned row writes or retyped columns",
-                    unchecked,
-                ));
-            }
-            if names.passes_a_name(table) {
-                return Ok(skip(
-                    change,
-                    "the check predicate may spell a name this plan gives another column",
-                    unchecked,
-                ));
-            }
-            let from = qualified(&stored)?;
-            // Minus the rows it deletes: they will not be there to violate
+            // The rows the plan deletes will not be there to violate
             // anything, and counting them refuses a plan that cleans up after
             // itself before tightening.
             let mut gone = None;
-            if let Some(m) = moved
+            if let Some(m) = names.moved.get(table)
                 && !m.deleted.is_empty()
             {
                 let Some(key_column) = names.column(&table.column(&m.key_column)) else {
@@ -107,6 +45,28 @@ pub(super) fn preflight<'v, 'p: 'v>(
                     .collect();
                 gone = Some((quote(key_column.name.raw())?, literals));
             }
+            let gone = gone.as_ref().map(|(key, literals)| Gone { key, literals });
+            // What the steps before it leave, written rows included, is asked
+            // of the engine.
+            match replay.reads(names, table) {
+                replay::Reads::Known(reads) => {
+                    return after_steps(
+                        change, table, name, constraint, reads, gone, names, unchecked, replay,
+                        deferred,
+                    );
+                }
+                replay::Reads::Unchecked(why) => return Ok(skip(change, why, unchecked)),
+                replay::Reads::AtApply => {
+                    deferred
+                        .at_apply
+                        .push(check_count(name, "", &constraint.expression, None).description);
+                    return Ok(Vec::new());
+                }
+                // Nothing earlier writes a row, retypes a column or gives one
+                // of its names to another, so the stored rows answer.
+                replay::Reads::Unneeded => {}
+            }
+            let from = qualified(&stored)?;
             // Only FALSE is counted — measured, a row holding NULL is accepted
             // by `CHECK (v > 0)` and `WHERE NOT (v > 0)` counts none of them.
             //
@@ -116,12 +76,7 @@ pub(super) fn preflight<'v, 'p: 'v>(
             // one. A column reference needs no path and is the common case; an
             // unqualified *function* or table makes the probe unchecked, and
             // the runner says so.
-            Ok(vec![check_count(
-                name,
-                &from,
-                &constraint.expression,
-                gone.as_ref().map(|(key, literals)| Gone { key, literals }),
-            )])
+            Ok(vec![check_count(name, &from, &constraint.expression, gone)])
         }
         // The engine's own build checks every pair of rows under the table's
         // lock, and the rehearsal runs that build. A pairwise probe here would
@@ -299,7 +254,7 @@ impl Key<'_> {
     }
 
     /// Its probes where the stored rows as they are do not answer it, and
-    /// `None` where they do. Written rows are not replayed yet.
+    /// `None` where they do.
     fn after_steps<'v, 'p: 'v>(
         &self,
         change: &Change,
@@ -308,9 +263,6 @@ impl Key<'_> {
         replay: replay::Replay<'_, '_>,
         deferred: &mut Deferred,
     ) -> Result<Option<Vec<Probe>>, DialectError> {
-        if names.moved.contains_key(self.table) {
-            return Ok(None);
-        }
         let asked = replay.key(names, self.table, self.columns)?;
         self.replayed(change, asked, unchecked, replay, deferred)
     }
@@ -372,6 +324,7 @@ fn after_steps<'v, 'p: 'v>(
     name: &pbps_model::ObjectLocalName,
     constraint: &pbps_model::CheckConstraint,
     reads: &pbps_dialect::ReadSet,
+    gone: Option<Gone<'_>>,
     names: &impl Deref<Target = AsStored<'v, 'p>>,
     unchecked: &mut Vec<Unchecked>,
     replay: replay::Replay<'_, '_>,
@@ -387,7 +340,14 @@ fn after_steps<'v, 'p: 'v>(
                     unchecked,
                 ));
             };
-            vec![count(&qualified(&stored)?)]
+            // A check of a system column is counted on the table itself, the
+            // deleted keys left out here.
+            vec![check_count(
+                name,
+                &qualified(&stored)?,
+                &constraint.expression,
+                gone,
+            )]
         }
         replay::Asked::Read(source) => {
             let probe = count(&source.sql(None)?);

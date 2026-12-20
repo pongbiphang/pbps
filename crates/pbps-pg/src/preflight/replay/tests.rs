@@ -19,6 +19,8 @@ use pbps_model::{
 };
 use std::collections::BTreeSet;
 
+mod writes;
+
 fn t() -> TableName {
     "app.items".parse().unwrap()
 }
@@ -413,7 +415,7 @@ fn a_not_null_after_an_enum_rebuild_is_counted_over_a_copy_of_the_replacement() 
 }
 
 #[test]
-fn a_question_after_written_rows_keeps_the_answer_it_had() {
+fn a_not_null_after_deleted_rows_is_counted_without_them() {
     let out = report(vec![delete(), tighten("qty")]);
     let probe = counted(&out, "qty");
     assert!(
@@ -1220,25 +1222,6 @@ fn an_impure_check_is_answered_as_without_a_replay() {
     assert!(checked(&computed(reading(&["qty"]))).pour.is_some());
 }
 
-#[test]
-fn a_check_after_written_rows_keeps_the_answer_it_had() {
-    let out = asked(vec![delete(), check("qty > 0")], reading(&["qty"]));
-    let probe = checked(&out);
-    assert!(
-        probe.pour.is_none() && probe.sql.contains("\"id\" NOT IN ("),
-        "{out:#?}"
-    );
-    let out = asked(
-        vec![
-            retype("qty", "bigint", "integer", None),
-            delete(),
-            check("qty > 0"),
-        ],
-        reading(&["qty"]),
-    );
-    assert!(left(&out).contains("retyped columns"), "{out:#?}");
-}
-
 const UNIQUE: &str = "rows that would collide under the new unique constraint uq";
 const INDEX: &str = "rows that would collide under the new unique index ix";
 
@@ -1325,7 +1308,7 @@ fn a_key_no_earlier_step_changes_is_counted_as_before() {
             .find(|p| p.description == UNIQUE)
             .unwrap_or_else(|| panic!("{out:#?}"));
         assert!(probe.pour.is_none(), "{out:#?}");
-        // Written rows keep their own projection of the same key.
+        // Deleted keys leave the stored read.
         if !matches!(earlier, Change::Row(_)) {
             assert_eq!(probe.sql, before);
         }

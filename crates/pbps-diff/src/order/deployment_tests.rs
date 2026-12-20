@@ -1221,3 +1221,78 @@ fn a_raw_qualified_row_type_matches_its_new_table_name() {
     table.columns["value"].ty = pbps_model::ColumnType::simple(r"app.a\nb\c\u{200b}");
     assert!(!super::names_new_table(&table, &name, &dialect));
 }
+
+/// A row write keeps its place ahead of the functions, and a generated column
+/// is never one a row names, so a column held for its function ends up behind
+/// the write. A question about that column asked after it reads a value changed
+/// after the plan's rows, which the PostgreSQL pre-flight leaves unchecked
+/// (DEC-3442.12).
+#[test]
+fn a_generated_column_held_for_its_function_is_added_behind_a_row_write() {
+    let table: TableName = "app.items".parse().unwrap();
+    let add = |expression: &str| {
+        PlannedChange::new(Change::Column(ColumnChange::AddColumn {
+            uid: "c_aaaaaa".parse().unwrap(),
+            table: table.clone(),
+            name: "g".into(),
+            column: Box::new(pbps_model::Column {
+                value_source: ValueSource::Generated(pbps_model::Generated {
+                    expression: expression.into(),
+                    stored: true,
+                }),
+                ..pbps_model::Column::new("integer".parse().unwrap())
+            }),
+        }))
+    };
+    let row = || {
+        PlannedChange::new(Change::Row(pbps_model::RowChange::InsertRow {
+            table: table.clone(),
+            key_column: "id".into(),
+            identity_key: false,
+            key: "1".into(),
+            row: Default::default(),
+            defaults: Default::default(),
+            types: [("n".into(), "integer".parse().unwrap())].into(),
+        }))
+    };
+    let function = || {
+        PlannedChange::new(Change::Module(ModuleChange::CreateModule {
+            id: "app.twice(integer)".parse().unwrap(),
+            module: Box::new(pbps_model::Module {
+                kind: pbps_model::ModuleKind::Function,
+                definition: "(integer) RETURNS integer LANGUAGE sql IMMUTABLE RETURN $1 * 2".into(),
+                description: None,
+                options: Default::default(),
+            }),
+        }))
+    };
+    let order = |expression: &str| {
+        let mut plan = crate::order::propose(ChangeSet {
+            changes: vec![add(expression), row(), function()],
+        });
+        after_their_functions(
+            &mut plan,
+            &ModuleDeps::new(),
+            &Partitions::of(&Schema::default()),
+            &pbps_dialect::MinimalDialect,
+        )
+        .unwrap();
+        plan.changes()
+            .changes
+            .iter()
+            .map(|p| {
+                if matches!(p.change, Change::Column(_)) {
+                    "column"
+                } else if matches!(p.change, Change::Row(_)) {
+                    "row"
+                } else {
+                    assert!(matches!(p.change, Change::Module(_)), "{:?}", p.change);
+                    "function"
+                }
+            })
+            .collect::<Vec<_>>()
+    };
+    assert_eq!(order("app.twice(n)"), ["row", "function", "column"]);
+    // Negative: one that calls no function the plan creates stays first.
+    assert_eq!(order("n * 2"), ["column", "row", "function"]);
+}

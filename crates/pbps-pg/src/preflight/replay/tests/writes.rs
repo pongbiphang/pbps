@@ -1,0 +1,655 @@
+//! A question asked after `data:` writes rows: the writes run on its copy, the
+//! deleted keys leave its stored read, and what no copy can hold is unchecked
+//! (DEC-3442.12, DEC-3442.13).
+
+use super::*;
+use pbps_model::operation::Snapshot;
+use pbps_model::{Cell, ForeignKey, ReferentialAction, Row, Schema, Table, Value};
+
+fn text(value: &str) -> Value {
+    Value::Text(value.to_owned())
+}
+
+fn typed(types: &[(&str, &str)]) -> std::collections::BTreeMap<pbps_model::ColumnName, ColumnType> {
+    types.iter().map(|(c, t)| ((*c).into(), ty(t))).collect()
+}
+
+fn insert_into(
+    table: &TableName,
+    key: &str,
+    values: &[(&str, Value)],
+    defaults: &[(&str, &str)],
+    types: &[(&str, &str)],
+) -> Change {
+    Change::Row(RowChange::InsertRow {
+        table: table.clone(),
+        key_column: "id".into(),
+        identity_key: false,
+        key: key.into(),
+        row: Row(values
+            .iter()
+            .map(|(c, v)| ((*c).into(), v.clone()))
+            .collect()),
+        defaults: defaults
+            .iter()
+            .map(|(c, d)| ((*c).into(), (*d).to_owned()))
+            .collect(),
+        types: typed(types),
+    })
+}
+
+fn insert(values: &[(&str, Value)], types: &[(&str, &str)]) -> Change {
+    insert_into(&t(), "7", values, &[], types)
+}
+
+/// One row whose `qty` is 3.
+fn inserted() -> Change {
+    insert(&[("qty", Value::Int(3))], &[("qty", "integer")])
+}
+
+fn update_of(table: &TableName, column: &str, after: Cell) -> Change {
+    Change::Row(RowChange::UpdateRow {
+        table: table.clone(),
+        key_column: "id".into(),
+        key: "2".into(),
+        columns: [(column.into(), (Cell::Value(Value::Null), after))].into(),
+        unchanged: Default::default(),
+        types: Default::default(),
+        after_types: typed(&[(column, "integer")]),
+        key_type: Some(ty("integer")),
+    })
+}
+
+fn update(column: &str) -> Change {
+    update_of(&t(), column, Cell::Value(Value::Int(5)))
+}
+
+fn delete_of(table: &TableName, key: &str) -> Change {
+    Change::Row(RowChange::DeleteRow {
+        table: table.clone(),
+        key_column: "id".into(),
+        key: key.into(),
+        row: Default::default(),
+        key_type: Some(ty("integer")),
+        cause: pbps_model::change::DeleteCause::Undeclared,
+        dropped: Default::default(),
+        types: Default::default(),
+        after_types: Default::default(),
+    })
+}
+
+/// A stored count's statement, out of the row-security guard that quotes it.
+fn unwrapped(sql: &str) -> String {
+    sql.replace("''", "'")
+}
+
+/// The pour of the new check.
+fn copy(report: &Preflight) -> &pbps_dialect::Pour {
+    checked(report)
+        .pour
+        .as_deref()
+        .unwrap_or_else(|| panic!("{report:#?}"))
+}
+
+fn paged(pour: &pbps_dialect::Pour) -> bool {
+    pour.batches.contains("cuts") && !pour.batches.contains("max_preflight_copy_mb")
+}
+
+fn whole_and_bounded(pour: &pbps_dialect::Pour) -> bool {
+    !pour.batches.contains("cuts") && pour.batches.contains("max_preflight_copy_mb")
+}
+
+#[test]
+fn a_written_table_is_asked_what_its_check_reads() {
+    // Only apply can ask what the check reads, so nothing is counted over the
+    // stored rows before it: not even for an update of another column.
+    for written in [inserted(), update("qty"), update("note")] {
+        let out = report(vec![written, check("qty > 0")]);
+        assert_eq!(
+            out.at_apply,
+            ["rows that violate the new check items_check"],
+            "{out:#?}"
+        );
+        assert!(
+            !out.probes.iter().any(|p| p.description.contains(CHECK)),
+            "{out:#?}"
+        );
+    }
+    let asked_at = |changes: Vec<Change>| -> Vec<usize> {
+        let set = planned(changes);
+        let ids = plan_fixture::ids(&set);
+        let names = PlanNames::of(&set.changes, &ids).unwrap();
+        super::super::asks(&names, &Default::default(), None)
+            .into_iter()
+            .map(|(step, _)| step)
+            .collect()
+    };
+    assert_eq!(asked_at(vec![inserted(), check("qty > 0")]), [1]);
+    // Negative: with no write the stored rows answer and nothing is asked.
+    assert!(asked_at(vec![check("qty > 0")]).is_empty());
+    stored(&report(vec![check("qty > 0")]));
+}
+
+#[test]
+fn an_update_of_an_unread_column_leaves_the_stored_rows_to_count() {
+    stored(&asked(
+        vec![update("note"), check("qty > 0")],
+        reading(&["qty"]),
+    ));
+    // Negative: an update of the column it reads is run on a copy.
+    let out = asked(vec![update("qty"), check("qty > 0")], reading(&["qty"]));
+    assert_eq!(copy(&out).then.len(), 3, "{out:#?}");
+}
+
+#[test]
+fn an_insert_or_a_read_update_pours_the_copy_whole() {
+    // An insert run once a batch of pages would be counted once a batch.
+    for written in [inserted(), update("qty")] {
+        let out = asked(vec![written, check("qty > 0")], reading(&["qty"]));
+        assert!(whole_and_bounded(copy(&out)), "{}", copy(&out).batches);
+    }
+    let out = report(vec![inserted(), tighten("qty")]);
+    let not_null = counted(&out, "qty").pour.as_ref().expect("poured");
+    assert!(whole_and_bounded(not_null), "{}", not_null.batches);
+    // Negative: a delete by key matches in the one batch that holds the row.
+    let out = asked(
+        vec![
+            retype("qty", "bigint", "integer", None),
+            delete_of(&t(), "1"),
+            check("qty > 0"),
+        ],
+        reading(&["qty"]),
+    );
+    assert!(paged(copy(&out)), "{}", copy(&out).batches);
+    assert_eq!(
+        copy(&out).then[1],
+        "DELETE FROM pg_temp.pbps_pour WHERE \"id\" OPERATOR(pg_catalog.=) E'1';",
+        "{out:#?}"
+    );
+    assert!(!copy(&out).rows.contains("NOT IN"), "{out:#?}");
+}
+
+#[test]
+fn deletes_alone_are_excluded_from_the_stored_read() {
+    let out = asked(
+        vec![delete_of(&t(), "1"), delete_of(&t(), "4"), check("qty > 0")],
+        reading(&["qty"]),
+    );
+    let probe = checked(&out);
+    assert!(probe.pour.is_none(), "{out:#?}");
+    assert!(
+        unwrapped(&probe.sql).contains(
+            "FROM (SELECT * FROM \"app\".\"items\"\nWHERE \"id\" NOT IN (E'1', E'4')) AS \"items\" WHERE NOT (qty > 0)"
+        ),
+        "{}",
+        probe.sql
+    );
+    let out = report(vec![delete_of(&t(), "1"), unique(&["qty"])]);
+    assert!(
+        unwrapped(plain(&out, UNIQUE)).contains("WHERE \"id\" NOT IN (E'1')"),
+        "{out:#?}"
+    );
+    // A check of a system column is counted on the table itself, which a
+    // subquery would hide it behind.
+    let beyond = ReadSet {
+        beyond: true,
+        ..reading(&["qty"])
+    };
+    let out = asked(vec![delete_of(&t(), "1"), check("qty > 0")], beyond);
+    assert!(
+        unwrapped(&checked(&out).sql)
+            .contains("FROM \"app\".\"items\" WHERE NOT (qty > 0) AND \"id\" NOT IN (E'1')"),
+        "{out:#?}"
+    );
+}
+
+#[test]
+fn an_impure_check_after_a_write_is_not_counted_over_stored_rows() {
+    let impure = ReadSet {
+        impure: true,
+        ..reading(&["qty"])
+    };
+    // Any write: the routine may read the table itself.
+    for written in [inserted(), update("note")] {
+        let out = asked(vec![written, check("qty > 0")], impure.clone());
+        assert!(
+            left(&out).contains("the plan writes rows first"),
+            "{out:#?}"
+        );
+    }
+    // Negative: with deletes alone the rows that stay answer, as before.
+    let out = asked(vec![delete_of(&t(), "1"), check("qty > 0")], impure);
+    assert!(
+        unwrapped(&checked(&out).sql).contains("\"id\" NOT IN (E'1')"),
+        "{out:#?}"
+    );
+}
+
+#[test]
+fn a_written_cell_is_spelled_as_the_emitter_spells_it() {
+    let columns = ["blob", "empty", "filled", "note", "qty"];
+    let types = [
+        ("blob", "bytea"),
+        ("empty", "text"),
+        ("filled", "text"),
+        ("note", "text"),
+        ("qty", "integer"),
+    ];
+    let row = insert_into(
+        &t(),
+        "7",
+        &[
+            ("blob", text("\\x0102")),
+            ("note", Value::Null),
+            ("qty", Value::Int(3)),
+        ],
+        &[("filled", "'new'::text")],
+        &types,
+    );
+    let out = asked(vec![row, check("qty > 0")], reading(&columns));
+    let written = &copy(&out).then[1];
+    assert_eq!(
+        written,
+        "INSERT INTO pg_temp.pbps_pour (\"id\", \"blob\", \"empty\", \"filled\", \"note\", \
+         \"qty\") VALUES (E'7', pg_catalog.decode(E'0102', 'hex'), NULL, ('new'::text\n), NULL, E'3');",
+        "{written}"
+    );
+    let unknown = |defaults: &[(&str, &str)], types: &[(&str, &str)]| {
+        let row = insert_into(&t(), "7", &[("qty", Value::Int(3))], defaults, types);
+        asked(vec![row, check("qty > 0")], reading(&["qty", "seen"]))
+    };
+    let out = unknown(&[("seen", "now()")], &[("seen", "timestamptz")]);
+    assert!(
+        left(&out).contains("not known to give the same value again"),
+        "{out:#?}"
+    );
+    let out = unknown(&[], &[]);
+    assert!(left(&out).contains("the engine assigns it"), "{out:#?}");
+    // Negative: a column the question does not read is not written on the
+    // copy, so what fills it does not matter.
+    let row = insert_into(
+        &t(),
+        "7",
+        &[("qty", Value::Int(3))],
+        &[("seen", "now()")],
+        &[("seen", "timestamptz")],
+    );
+    let out = asked(vec![row, check("qty > 0")], reading(&["qty"]));
+    assert!(!copy(&out).then[1].contains("seen"), "{out:#?}");
+}
+
+#[test]
+fn copy_writes_run_on_the_row_path_and_leave_it_before_the_counts() {
+    let out = asked(
+        vec![
+            inserted(),
+            update_of(&t(), "qty", Cell::Default("5".into())),
+            delete_of(&t(), "1"),
+            delete_of(&t(), "4"),
+            check("qty > 0"),
+        ],
+        reading(&["qty"]),
+    );
+    let pour = copy(&out);
+    assert_eq!(
+        pour.then,
+        [
+            "SET search_path = \"app\", \"pg_temp\";",
+            "INSERT INTO pg_temp.pbps_pour (\"id\", \"qty\") VALUES (E'7', E'3');\n\
+             UPDATE pg_temp.pbps_pour SET \"qty\" = (5\n) WHERE \"id\" \
+             OPERATOR(pg_catalog.=) E'2';\n\
+             DELETE FROM pg_temp.pbps_pour WHERE \"id\" OPERATOR(pg_catalog.=) E'1' OR \"id\" \
+             OPERATOR(pg_catalog.=) E'4';",
+            "SET search_path = '';",
+        ],
+        "{pour:#?}"
+    );
+    let shown = &checked(&out).sql;
+    let at = |part: &str| {
+        shown
+            .find(part)
+            .unwrap_or_else(|| panic!("{part}: {shown}"))
+    };
+    assert!(
+        at("INSERT INTO pg_temp.pbps_pour (\"id\", \"qty\") SELECT")
+            < at("SET search_path = \"app\"")
+            && at("SET search_path = '';") < at("WHERE NOT (qty > 0)"),
+        "{shown}"
+    );
+}
+
+#[test]
+fn a_value_changed_after_a_write_is_unchecked() {
+    const AFTER: &str = "after the plan writes rows";
+    let generated = || {
+        add(
+            "twice",
+            valued(
+                "integer",
+                ValueSource::Generated(Generated {
+                    expression: "qty * 2".into(),
+                    stored: true,
+                }),
+            ),
+        )
+    };
+    // The order the differ gives a generated column whose routine the plan
+    // makes: the row, then the column (pbps-diff states it).
+    let out = report_holding(
+        &["qty"],
+        vec![inserted(), generated(), check("twice > 0")],
+        &answers(vec![(2, reading(&["twice"]))]),
+    );
+    assert!(left(&out).contains(AFTER), "{out:#?}");
+    let out = asked(
+        vec![
+            inserted(),
+            retype("qty", "integer", "bigint", None),
+            check("qty > 0"),
+        ],
+        reading(&["qty"]),
+    );
+    assert!(left(&out).contains(AFTER), "{out:#?}");
+    // Before the write the copy would compute it over values not yet written.
+    let out = report_holding(
+        &["qty"],
+        vec![generated(), inserted(), check("twice > 0")],
+        &answers(vec![(2, reading(&["twice"]))]),
+    );
+    assert!(
+        left(&out).contains("computed from values the plan writes"),
+        "{out:#?}"
+    );
+    // Negative: converted first and written second, as the copy does it; and a
+    // change after the write of a column the check does not read.
+    for changes in [
+        vec![
+            retype("qty", "integer", "bigint", None),
+            inserted(),
+            check("qty > 0"),
+        ],
+        vec![
+            inserted(),
+            retype("price", "numeric(10,2)", "numeric(10,0)", None),
+            check("qty > 0"),
+        ],
+    ] {
+        let out = asked(changes, reading(&["qty"]));
+        assert!(!copy(&out).then.is_empty(), "{out:#?}");
+    }
+}
+
+/// A table of `columns`, each an integer, and its foreign keys as
+/// `(name, column, parent, parent column, on delete, on update)`.
+type Keys<'a> = &'a [(
+    &'a str,
+    &'a str,
+    &'a str,
+    &'a str,
+    ReferentialAction,
+    ReferentialAction,
+)];
+
+fn table(columns: &[&str], keys: Keys<'_>) -> Table {
+    let mut table = Table::default();
+    for column in columns {
+        table
+            .columns
+            .insert((*column).into(), Column::new(ty("integer")));
+    }
+    for (name, column, parent, referenced, on_delete, on_update) in keys {
+        table.foreign_keys.insert(
+            (*name).into(),
+            ForeignKey {
+                columns: vec![(*column).into()],
+                references_table: parent.parse().unwrap(),
+                references_columns: vec![(*referenced).into()],
+                on_delete: *on_delete,
+                on_update: *on_update,
+            },
+        );
+    }
+    table
+}
+
+fn schema(tables: Vec<(&str, Table)>) -> Schema {
+    let mut schema = Schema::default();
+    for (name, table) in tables {
+        schema.tables.insert(name.parse().unwrap(), table);
+    }
+    schema
+}
+
+/// The pre-flight over `stored`, as apply runs it, the last step's expression
+/// reading `reads`.
+fn over(stored: &Schema, changes: Vec<Change>, reads: &[&str]) -> Preflight {
+    over_reading(stored, changes, reading(reads))
+}
+
+fn over_reading(stored: &Schema, changes: Vec<Change>, reads: ReadSet) -> Preflight {
+    let step = changes.len() - 1;
+    let set = planned(changes);
+    let ids = plan_fixture::ids(&set);
+    let names = PlanNames::of(&set.changes, &ids).unwrap();
+    crate::Postgres::new().preflight_with_facts(
+        &names,
+        &Default::default(),
+        Some(Snapshot {
+            schema: stored,
+            ids: &ids,
+        }),
+        &answers(vec![(step, reads)]),
+    )
+}
+
+#[test]
+fn a_generated_column_read_after_writes_is_unchecked() {
+    let mut items = table(&["id", "n", "g"], &[]);
+    items.columns.get_mut("g").unwrap().value_source = ValueSource::Generated(Generated {
+        expression: "n * 10".into(),
+        stored: true,
+    });
+    let stored = schema(vec![("app.items", items)]);
+    const WHY: &str = "generated column";
+    // An update of its input changes it, whether or not the check reads that.
+    for written in [update("n"), inserted()] {
+        let out = over(&stored, vec![written, check("g > 0")], &["g"]);
+        assert!(left(&out).contains(WHY), "{out:#?}");
+    }
+    let out = over(&stored, vec![update("n"), unique(&["g"])], &[]);
+    assert!(
+        out.unchecked.iter().any(|u| u.reason.contains(WHY)),
+        "{out:#?}"
+    );
+    // Negative: a delete computes nothing, and a check of other columns does
+    // not meet it.
+    for (changes, reads) in [
+        (vec![delete_of(&t(), "1"), check("g > 0")], "g"),
+        (vec![update("n"), check("n > 0")], "n"),
+    ] {
+        let out = over(&stored, changes, &[reads]);
+        checked(&out);
+    }
+}
+
+#[test]
+fn a_referential_action_of_written_rows_leaves_the_question_unchecked() {
+    use ReferentialAction::{Cascade, NoAction, Restrict, SetDefault, SetNull};
+    const WHY: &str = "a referential action of the planned updates";
+    let q: TableName = "app.q".parse().unwrap();
+    let parent = || ("app.q", table(&["id", "code", "name"], &[]));
+    let child = |on_delete, on_update| {
+        (
+            "app.items",
+            table(
+                &["id", "qty"],
+                &[("fk", "qty", "app.q", "code", on_delete, on_update)],
+            ),
+        )
+    };
+    let code = || update_of(&q, "code", Cell::Value(Value::Int(9)));
+    let left_alone = |stored: &Schema, changes: Vec<Change>| {
+        for question in [check("qty > 0"), unique(&["qty"]), tighten("qty")] {
+            let all = changes.iter().cloned().chain([question]).collect();
+            let out = over(stored, all, &["qty"]);
+            let asked = |description: &str| {
+                description.contains(CHECK)
+                    || description == UNIQUE
+                    || description.starts_with("existing NULLs")
+            };
+            assert!(
+                out.unchecked.iter().any(|u| u.reason.contains(WHY))
+                    && !out.probes.iter().any(|p| asked(&p.description)),
+                "{:?} {:#?}",
+                out.probes
+                    .iter()
+                    .map(|p| &p.description)
+                    .collect::<Vec<_>>(),
+                out.unchecked
+            );
+        }
+    };
+    let counted_as_stored = |stored: &Schema, changes: Vec<Change>| {
+        let all = changes.into_iter().chain([check("qty > 0")]).collect();
+        let out = over(stored, all, &["qty"]);
+        self::stored(&out);
+    };
+
+    // The plan writes no row of the child.
+    for action in [Cascade, SetNull, SetDefault] {
+        left_alone(
+            &schema(vec![parent(), child(NoAction, action)]),
+            vec![code()],
+        );
+    }
+    for action in [NoAction, Restrict] {
+        counted_as_stored(
+            &schema(vec![parent(), child(NoAction, action)]),
+            vec![code()],
+        );
+    }
+    let cascading = schema(vec![parent(), child(Cascade, Cascade)]);
+    // A column no key references, a row arriving, and a delete, which the
+    // plan's own statement refuses while anything references the row.
+    for changes in [
+        vec![update_of(&q, "name", Cell::Value(Value::Int(9)))],
+        vec![insert_into(&q, "9", &[], &[], &[])],
+        vec![delete_of(&q, "1")],
+    ] {
+        counted_as_stored(&cascading, changes);
+    }
+    // The key is dropped before the rows are written, or added before.
+    let dropped = Change::Constraint(ConstraintChange::DropForeignKey {
+        table: t(),
+        name: "fk".into(),
+    });
+    counted_as_stored(&cascading, vec![dropped, code()]);
+    let added = Change::Constraint(ConstraintChange::AddForeignKey {
+        table: t(),
+        name: "fk".into(),
+        constraint: Box::new(ForeignKey {
+            columns: vec!["qty".into()],
+            references_table: q.clone(),
+            references_columns: vec!["code".into()],
+            on_delete: NoAction,
+            on_update: Cascade,
+        }),
+    });
+    let unkeyed = schema(vec![parent(), ("app.items", table(&["id", "qty"], &[]))]);
+    left_alone(&unkeyed, vec![added, code()]);
+
+    // Through a second key, from a table the plan does not write.
+    let through = |referenced| {
+        schema(vec![
+            parent(),
+            (
+                "app.r",
+                table(
+                    &["id", "qcode"],
+                    &[("fk_r", "qcode", "app.q", "code", NoAction, Cascade)],
+                ),
+            ),
+            (
+                "app.items",
+                table(
+                    &["id", "qty"],
+                    &[("fk", "qty", "app.r", referenced, NoAction, Cascade)],
+                ),
+            ),
+        ])
+    };
+    left_alone(&through("qcode"), vec![code()]);
+    // Negative: a key on a column the first action leaves alone.
+    counted_as_stored(&through("id"), vec![code()]);
+
+    // A table that references itself: its own update rewrites its other rows.
+    let tree = schema(vec![(
+        "app.items",
+        table(
+            &["id", "code", "qty"],
+            &[("fk", "qty", "app.items", "code", NoAction, Cascade)],
+        ),
+    )]);
+    let out = over(&tree, vec![update("code"), check("qty > 0")], &["qty"]);
+    assert!(left(&out).contains(WHY), "{out:#?}");
+}
+
+#[test]
+fn rows_keyed_by_a_relabelled_enum_are_not_found_by_their_key() {
+    let keyed = |of: &str| {
+        let mut items = table(&["id", "qty"], &[]);
+        items.columns.get_mut("id").unwrap().ty = ty(of);
+        schema(vec![("app.items", items)])
+    };
+    // The key's text names another row, or none, under the labels stored.
+    for written in [inserted(), update("qty"), delete_of(&t(), "1")] {
+        let changes = vec![relabelled(), written, check("qty > 0")];
+        let out = over(&keyed("app.state"), changes, &["qty"]);
+        assert!(left(&out).contains("keyed by"), "{out:#?}");
+    }
+    // An impure check leaves its deleted rows out of the stored read by key too.
+    let impure = ReadSet {
+        impure: true,
+        ..reading(&["qty"])
+    };
+    let changes = vec![relabelled(), delete_of(&t(), "1"), check("qty > 0")];
+    let out = over_reading(&keyed("app.state"), changes, impure);
+    assert!(left(&out).contains("keyed by"), "{out:#?}");
+    // Negative: the same rename leaves rows keyed by another type alone.
+    let changes = vec![relabelled(), inserted(), check("qty > 0")];
+    let out = over(&keyed("integer"), changes, &["qty"]);
+    assert!(!copy(&out).then.is_empty(), "{out:#?}");
+}
+
+#[test]
+fn a_whole_row_check_after_a_write_is_unchecked() {
+    let beyond = ReadSet {
+        beyond: true,
+        ..reading(&["qty"])
+    };
+    // An update of a column the check does not name changes the row it reads.
+    // Deletes alone leave the rest to count (`deletes_alone_are_excluded_...`).
+    for written in [inserted(), update("note")] {
+        let out = asked(vec![written, check("qty > 0")], beyond.clone());
+        assert!(left(&out).contains("the whole row"), "{out:#?}");
+    }
+}
+
+#[test]
+fn a_unique_index_after_an_insert_is_counted_on_the_copy() {
+    // The engine stores what is written, which the written text laid beside
+    // the stored values does not say.
+    for filter in [None, Some("qty > 0")] {
+        let out = asked(
+            vec![inserted(), index("qty", true, filter)],
+            reading(&["qty"]),
+        );
+        let probe = out
+            .probes
+            .iter()
+            .find(|p| p.description.contains("unique index"))
+            .unwrap_or_else(|| panic!("{out:#?}"));
+        let pour = probe.pour.as_ref().expect("poured");
+        assert!(whole_and_bounded(pour), "{}", pour.batches);
+    }
+}

@@ -1063,6 +1063,13 @@ impl Conn {
                     _ => stopped_after(&totals, &e),
                 };
             }
+            // A write the copy refuses is left unchecked: judging planned
+            // rows is not this question (DEC-3442.12).
+            for statement in &pour.then {
+                if let Err(e) = self.execute(statement).await {
+                    return stopped_after(&totals, &e);
+                }
+            }
             for (count, total) in pour.counts.iter().zip(totals.iter_mut()) {
                 // An unreadable count is nobody having looked, never zero.
                 let read = self.query(&count.sql).await.ok().and_then(|rows| {

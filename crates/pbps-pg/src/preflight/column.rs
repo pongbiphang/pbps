@@ -92,14 +92,12 @@ pub(super) fn preflight<'v, 'p: 'v>(
                 let (from, reads) = scalar_read(sources)?;
                 return Ok(vec![count_probes::nulls(&COUNTS, column, &from, &reads)]);
             }
-            // A value an earlier step changes is counted where the engine
-            // left it. Written rows keep the projection below.
-            if !names.moved.contains_key(&column.table) {
-                match replay.not_null(names, column)? {
-                    replay::NotNull::Copy(probe) => return Ok(vec![probe]),
-                    replay::NotNull::Unknown(why) => return Ok(skip(change, &why, unchecked)),
-                    replay::NotNull::Stored => {}
-                }
+            // A value an earlier step changes or writes is counted where the
+            // engine left it.
+            match replay.not_null(names, column)? {
+                replay::NotNull::Copy(probe) => return Ok(vec![probe]),
+                replay::NotNull::Unknown(why) => return Ok(skip(change, &why, unchecked)),
+                replay::NotNull::Stored => {}
             }
             let Some(rows) = rows_after(
                 names,

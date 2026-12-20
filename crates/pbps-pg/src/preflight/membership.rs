@@ -41,6 +41,11 @@ impl<'a, 'p> Physical<'a, 'p> {
         }
     }
 
+    /// The schema and identities the plan was made against.
+    pub(super) fn before(&self) -> Snapshot<'a> {
+        self.before
+    }
+
     /// Whether the plan attaches, detaches or drops a partition of `table`,
     /// as `step` names it. It reads the plan and the snapshot alone, so
     /// asking builds no projection.

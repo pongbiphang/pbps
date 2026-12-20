@@ -258,6 +258,12 @@ pub(super) struct Shape {
     pub(super) setup: Vec<String>,
     pub(super) tags: Vec<&'static str>,
     pub(super) width: Width,
+    /// The plan's own row writes, run on the copy once it is poured.
+    pub(super) then: Vec<String>,
+    /// Set where those writes add or change rows of the copy, which then has
+    /// to be poured whole: an insert run for each batch of pages would be
+    /// counted once per batch.
+    pub(super) whole_mb: Option<u32>,
 }
 
 /// How wide one row of a copy is, for the estimate its bound is held to.
@@ -286,6 +292,8 @@ pub(super) fn pour(
         setup,
         tags,
         width,
+        then,
+        whole_mb: written_mb,
     } = shape;
     let mut commands: Vec<&str> = std::iter::once("CREATE TABLE AS")
         .chain(tags.iter().copied())
@@ -349,6 +357,7 @@ pub(super) fn pour(
             &tables,
             &commands,
             whole_mb
+                .or(written_mb)
                 .map(|bound_mb| Whole {
                     bound_mb,
                     width: &width,
@@ -360,6 +369,7 @@ pub(super) fn pour(
             "INSERT INTO {COPY}{names} SELECT{values} FROM {};",
             source.sql(Some(window))?
         ),
+        then,
         counts,
         // Left open, the savepoints nest, and past 64 the session's list of
         // subtransactions overflows; released, 200 batches left none (DEC-3442.1).
@@ -394,6 +404,8 @@ pub(super) fn conversion(
         setup,
         tags: setup_tags,
         width: Width::default(),
+        then: Vec::new(),
+        whole_mb: None,
     };
     pour(shape, counts, REFUSING, None)
 }
