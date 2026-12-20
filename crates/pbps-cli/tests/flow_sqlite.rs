@@ -10849,3 +10849,58 @@ fn a_second_broken_trigger_of_a_write_that_already_failed_is_told_by_the_rehears
         &["an insert into `t` does not compile after the plan, though it did not fail before it"],
     );
 }
+
+/// A default that fails on some evaluations and not on others must not make an
+/// unrelated plan refused at random: the apply's check compiles and evaluates
+/// nothing (DEC-3587.1, round 3 of #3597). Measured before the fix: 14 of 40
+/// applies refused, `master` none.
+#[test]
+fn a_default_that_sometimes_fails_does_not_make_an_unrelated_in_place_plan_refused() {
+    let d = (
+        "main.d.yml",
+        "table: main.d\ncolumns:\n  a: {type: integer, default: \"(abs(CASE WHEN random() > 0 \
+         THEN -9223372036854775808 ELSE 1 END))\"}\n"
+            .to_owned(),
+    );
+    let p = verdict_project(
+        "verdict-volatile",
+        &[("main.t.yml", table_yaml("t", &NARROW_T)), d.clone()],
+        "",
+        &[("main.t.yml", table_yaml("t", &WIDE_T)), d],
+    );
+    let (plan, _) = planned(&p, "volatile.plan.json", &["--no-rehearse"]);
+    let kept = p.dir.join("volatile.db.keep");
+    std::fs::copy(&p.db, &kept).expect("a copy of the file");
+    for round in 0..20 {
+        std::fs::copy(&kept, &p.db).expect("the file as it was");
+        let out = apply_saved(&p, &plan, "");
+        assert_eq!(
+            code(&out),
+            0,
+            "round {round}: {}{}",
+            stdout(&out),
+            stderr(&out)
+        );
+    }
+    // Negative: what does not compile is still refused at apply (a trigger
+    // over a missing table: no in-place change can make a default not compile,
+    // which names no object).
+    let q = verdict_project(
+        "verdict-volatile-negative",
+        &[("main.t.yml", table_yaml("t", &NARROW_T))],
+        "",
+        &[
+            ("main.t.yml", table_yaml("t", &NARROW_T)),
+            (
+                "main.g.yml",
+                trigger_yaml(
+                    "g",
+                    "t",
+                    "AFTER INSERT ON t BEGIN INSERT INTO nothere VALUES (1); END",
+                ),
+            ),
+        ],
+    );
+    let done = applied_without_rehearsal(&q, "");
+    assert_ne!(done.code, 0, "{}", done.said);
+}

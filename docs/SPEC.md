@@ -3785,7 +3785,8 @@ it: where a write already failed before the plan, a second broken trigger of the
 same write is told by the rehearsal and not at apply (DEC-3347.1's read-only
 limit).
 
-The check at apply asks what compiles and reads no row of any table: an orphan
+The check at apply asks what compiles and evaluates nothing (no row of any
+table, no default, no view): an orphan
 row is the engine's to refuse at the statement or the commit while foreign keys
 are enforced, and only a table rebuild, which runs with them off, is asked for
 orphans. A rehearsal's refusal of what the plan does on the copy therefore

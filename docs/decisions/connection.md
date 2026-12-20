@@ -4707,7 +4707,7 @@ Only triggers, in this decision: see the last bullet for the indexes.
   10,000,000 row case without the index is a signal): at 10,000,000 child rows
   `origin/master` 0.40 s, the first form 1.22 s, this form 0.45 s; at 1,000,000
   0.16, 0.20 and 0.17 s; at 10,000 rows no difference. The in-place check now
-  asks only what compiles (below), so it reads no row of any table: the call count
+  asks only what compiles (below, and the bullet on evaluation), so it reads no row of any table: the call count
   of `foreign_key_check` is 0 for an apply of an in-place plan, down from two for
   each table with a key
   (`asking_only_what_compiles_reads_no_row_of_a_table_with_a_key`). The scan stays
@@ -4734,7 +4734,7 @@ Only triggers, in this decision: see the last bullet for the indexes.
   would move an affinity is a rebuild. Dropping the unique index a key to a
   parent column needs leaves the key unusable (`foreign key mismatch`), which is a
   write that no longer compiles and is asked. So the in-place verdict asks
-  `Asks::Compiles` (every write compiled, no row read) and the rebuild asks
+  `Asks::Compiles` (everything compiled, nothing evaluated: no row read, no default run, no view stepped) and the rebuild asks
   `Asks::CompilesAndOrphans`, as before; `compare` asks what its `before` asked.
   The parameter is a typed value of `resolution_asking`, not a boolean, and the
   transaction names it where it takes the check (`resolved_before`), never by
@@ -4772,3 +4772,42 @@ Only triggers, in this decision: see the last bullet for the indexes.
   present behaviour, by name, in
   `a_second_broken_trigger_of_a_write_that_already_failed_is_told_by_the_rehearsal_and_not_at_apply`;
   a change that closes the limit changes that test and this bullet.
+- **Compiled, never evaluated (round 3 of #3597).** The first form of the in-place
+  check was said to "only compile" and did not: `resolution` stepped
+  `SELECT (<default>)` for every stored default and `SELECT * FROM <view> LIMIT 0`
+  for every view. What the engine does for each question, `Asks::Compiles` after
+  this decision: prepared, and nothing else is stepped but the catalog (pragmas and
+  `sqlite_schema`, deterministic reads that run no user expression). Views,
+  tables' writes, triggers' `UPDATE OF` lists and the key's insert: prepared (the
+  trigger isolation is DDL). Defaults: **were stepped, now prepared.** A default
+  that fails on some evaluations (`abs(CASE WHEN random() > 0 THEN
+  -9223372036854775808 ELSE 1 END)`, integer overflow; `json(CASE WHEN random() > 0
+  THEN '{' ELSE '1' END)`, malformed JSON) answers differently on two askings of
+  an unchanged schema: 115 of 200 and 99 of 200 evaluations failed in a loop on the
+  bundled library, while a `SELECT * FROM v LIMIT 0` over the same expression
+  (plain, ordered, grouped, distinct, compound, materialized, windowed, over rows)
+  failed in none of 200 (`LIMIT 0` evaluates nothing, measured; a view is
+  prepared all the same, so that no question of this verdict steps anything).
+  Through the tool, a table with the first default and an unrelated `ADD COLUMN`
+  on another, `plan --no-rehearse` then `apply`, 40 applies on copies of one file:
+  `origin/master` refused 0, the first form refused 14 and, on a second run, 6
+  (words: ``the default of `d.a` cannot be evaluated after the plan: integer
+  overflow``), and this form refused 0. No in-place change can make a default not
+  compile (it names no object), so nothing is lost by not stepping it; what does
+  not compile after a plan is still refused
+  (`a_default_that_sometimes_fails_does_not_make_an_unrelated_in_place_plan_refused`,
+  its negative; `what_compiles_is_the_same_on_every_asking_of_an_unchanged_schema`,
+  with the whole resolution as the negative, which disagrees with itself;
+  `compiles_runs_no_default_and_still_reports_one_that_does_not_compile`, which
+  shows a prepare gives a missing function the evaluation's own words). A question
+  that can differ run to run does not belong in a before and after comparison.
+  **Not changed here, and stated:** the whole resolution (`CompilesAndOrphans`) of
+  a rebuild and the plan-time rehearsal still evaluates defaults, as on
+  `origin/master`, and has the same false refusal there: a rebuild beside such a
+  default, 10 of 40 refused on `master` and 11 of 40 on this branch; the
+  rehearsed `plan --db` of an in-place plan, 5 of 40 on `master` and 9 of 40 here.
+  Not stepping it there would stop the rebuild from refusing a default that fails
+  every time: a rebuild that restates a column's default as `json('{')` is
+  refused on `master` with ``the default of `t.y` cannot be evaluated after the
+  plan: malformed JSON``, which a prepare does not say. That is a change of what
+  the rebuild verdict catches and is left to the maintainer.

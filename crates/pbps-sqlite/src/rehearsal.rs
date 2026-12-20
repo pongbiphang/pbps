@@ -328,6 +328,24 @@ pub struct Resolution {
     asks: Asks,
 }
 
+/// One question of a resolution: what [`Asks`] says it may do with `sql`.
+///
+/// `Compiles` only prepares it. A default is an expression, and one that fails
+/// on some evaluations and not on others (`random()` in a `CASE`) answers
+/// differently on two askings of an unchanged schema: a question like that must
+/// not be in a before and after comparison, or a plan that touches nothing of it
+/// is refused at random (measured, DEC-3587.1). What a prepare tells of a default
+/// or a view is what the engine can compile of it, which no plan of in-place
+/// changes alters for a default (it names no object) and which is the same words
+/// as the evaluation's for every compile error. The whole resolution evaluates, as
+/// a rebuild's always has.
+fn answered(scratch: &Connection, asks: Asks, sql: &str) -> Result<(), DbError> {
+    match asks {
+        Asks::CompilesAndOrphans => scratch.query(sql, &[]).map(drop),
+        Asks::Compiles => scratch.prepares(sql),
+    }
+}
+
 /// What a resolution asks of the foreign keys of the database (#3587).
 ///
 /// Orphan rows cost a read of every child row of every table that holds a key,
@@ -338,11 +356,12 @@ pub struct Resolution {
 /// (measured, DEC-3587.1), and asks only what compiles.
 #[derive(Debug, Clone, Copy, Default, PartialEq, Eq)]
 pub enum Asks {
-    /// Every write compiled, with enforcement on, and each key's orphan rows
-    /// counted: [`resolution`].
+    /// Every view selected from and every default evaluated, every write
+    /// compiled, and each key's orphan rows counted: [`resolution`].
     #[default]
     CompilesAndOrphans,
-    /// Every write compiled and nothing that reads the rows of a table.
+    /// Everything compiled and nothing evaluated: no row of a table is read, no
+    /// default is run, no view is stepped.
     Compiles,
 }
 
@@ -377,7 +396,7 @@ pub fn resolution_asking(scratch: &Connection, asks: Asks) -> Result<Resolution,
     let tables = pragma::by_name(pragma::tables(scratch)?, table_list::NAME)?;
     for name in &listed(&tables, "view")? {
         let sql = format!("SELECT * FROM main.{} LIMIT 0", quote(name));
-        if let Err(error) = scratch.query(&sql, &[]) {
+        if let Err(error) = answered(scratch, asks, &sql) {
             found.push(failed(
                 "view",
                 name.to_owned(),
@@ -397,7 +416,7 @@ pub fn resolution_asking(scratch: &Connection, asks: Asks) -> Result<Resolution,
             };
             // A line feed before the closing parenthesis, so a default that ends
             // in a `--` comment does not swallow it.
-            if let Err(error) = scratch.query(&format!("SELECT ({default}\n)"), &[]) {
+            if let Err(error) = answered(scratch, asks, &format!("SELECT ({default}\n)")) {
                 found.push(failed(
                     "default",
                     format!("{table}.{name}"),

@@ -6925,3 +6925,71 @@ fn a_write_that_stops_compiling_is_found_without_the_orphan_check() {
         "{compared:?}"
     );
 }
+
+/// A default that fails on some evaluations and not on others (#3587, round 3).
+const VOLATILE_DEFAULT: &str = "(abs(CASE WHEN random() > 0 THEN -9223372036854775808 ELSE 1 END))";
+
+#[test]
+fn what_compiles_is_the_same_on_every_asking_of_an_unchanged_schema() {
+    let mut db = file(&format!(
+        "CREATE TABLE d(a integer DEFAULT {VOLATILE_DEFAULT}); \
+         CREATE VIEW v AS SELECT a FROM d"
+    ));
+    let copy = scratch(db.connection(), SCRATCH_LIMIT).expect("copied");
+    let first = resolution_asking(&copy, Asks::Compiles).expect("asked");
+    assert!(first.is_empty(), "{first:?}");
+    for _ in 0..200 {
+        let again = resolution_asking(&copy, Asks::Compiles).expect("asked");
+        assert_eq!(again, first);
+    }
+    // Negative: the whole resolution evaluates the default, and answers
+    // differently from one asking to the next (one in two fail; two hundred
+    // askings that all agree would be a chance of 2^-199).
+    let answers: Vec<bool> = (0..200)
+        .map(|_| resolution(&copy).expect("asked").is_empty())
+        .collect();
+    assert!(answers.contains(&true) && answers.contains(&false));
+}
+
+#[test]
+fn compiles_runs_no_default_and_still_reports_one_that_does_not_compile() {
+    let mut db = file(
+        "CREATE TABLE fails(a DEFAULT (json('{'))); CREATE TABLE gone(a DEFAULT (nosuchfn()))",
+    );
+    let copy = scratch(db.connection(), SCRATCH_LIMIT).expect("copied");
+    let compiled = resolution_asking(&copy, Asks::Compiles).expect("asked");
+    let whole = resolution(&copy).expect("asked");
+    // A default that compiles and fails when it is run is not asked of.
+    let said_compiled = compiled.failing();
+    let gone = said_compiled
+        .iter()
+        .find(|line| line.contains("gone.a") && line.contains("nosuchfn"))
+        .expect("the default that does not compile");
+    assert!(
+        said_compiled.iter().all(|line| !line.contains("fails.a")),
+        "{said_compiled:?}"
+    );
+    // Negative: the whole resolution runs it, and says so.
+    let said = whole.failing();
+    assert!(said.iter().any(|line| line.contains("fails.a")), "{said:?}");
+    // What does not compile has the same words either way.
+    assert!(said.contains(gone), "{said:?}");
+}
+
+#[test]
+fn compiles_reports_a_view_that_does_not_resolve_in_the_words_of_the_whole_resolution() {
+    let mut db = file("CREATE TABLE t(a); CREATE VIEW v AS SELECT a FROM t");
+    let copy = scratch(db.connection(), SCRATCH_LIMIT).expect("copied");
+    assert!(
+        resolution_asking(&copy, Asks::Compiles)
+            .expect("asked")
+            .is_empty()
+    );
+    copy.execute_batch("DROP TABLE t").expect("dropped");
+    let compiled = resolution_asking(&copy, Asks::Compiles).expect("asked");
+    assert!(!compiled.is_empty());
+    assert_eq!(
+        compiled.failing(),
+        resolution(&copy).expect("asked").failing()
+    );
+}
