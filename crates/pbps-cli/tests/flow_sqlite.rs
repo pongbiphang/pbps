@@ -9693,3 +9693,25 @@ fn a_dangling_quoted_word_beside_a_call_is_no_reason_to_refuse_the_plan() {
          plan and as a column among the columns after it (DEC-3540.1)",
     );
 }
+
+/// A rename that only changes the case of a column's name moves no name
+/// (DEC-3540.1): the engine reads `a` and `A` as one, leaves the kept check as
+/// written, and the plan is planned and applied (the differ's test pins the
+/// case where a column is added under the old spelling too: the engine refuses
+/// that declaration as a duplicate name).
+#[test]
+fn a_rename_to_another_case_of_the_name_moves_no_kept_text() {
+    let kept = "checks:\n  ck: {expression: \"\\\"A\\\" > 0\"}\n";
+    let p = built_from(
+        "rebound-case",
+        &[("t", "  a: {type: integer}\n  b: {type: text}\n", kept)],
+    );
+    exec_sqlite(&p.db, "INSERT INTO t VALUES (1, 2, 'x')");
+    committed(&p);
+    declare(
+        &p,
+        &[("t", "  A: {type: integer}\n  b: {type: text}\n", kept)],
+        &[("main.t.a", "A")],
+    );
+    one_plan(&p, "case.plan.json", "rename");
+}

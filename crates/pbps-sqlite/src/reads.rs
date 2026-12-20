@@ -173,14 +173,7 @@ fn hold_in(text: &str, state: Option<&[&str]>, column: &str) -> Hold {
     let answers: Vec<Hold> = holders
         .iter()
         .filter_map(|holder| {
-            let answer = renamed(
-                &db,
-                holder,
-                &list,
-                (&spare, &control),
-                (&asked, &fresh),
-                &text,
-            );
+            let answer = renamed(&db, holder, &list, (&spare, &control), (&asked, &fresh));
             let _ = db.execute_batch("DROP TABLE IF EXISTS p");
             answer
         })
@@ -250,9 +243,7 @@ fn renamed(
     list: &str,
     (spare, control): (&str, &str),
     (asked, fresh): (&str, &str),
-    text: &str,
 ) -> Option<Hold> {
-    let _ = text;
     let (table, index) = match holder {
         Holder::Check { create, .. } => (create.clone(), None),
         Holder::Index(create) => (format!("CREATE TABLE p ({list})"), Some(create)),

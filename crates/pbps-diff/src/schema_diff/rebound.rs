@@ -14,6 +14,10 @@
 //! those are asked, and only of a text the plan keeps; the engine says what a
 //! text binds to, and an engine that cannot say refuses (DEC-3540.1).
 //!
+//! A name is moved when the column that answers to it, as the engine folds
+//! names, is not the same column before and after the plan: an added name, and
+//! both names of a rename between names the engine reads as different ones.
+//!
 //! A name the plan drops is not asked: the engine refuses to drop a column a
 //! kept text holds, and the plan is refused for it by name (DEC-3272.1).
 
@@ -48,7 +52,11 @@ pub(super) fn refuse_rebound_texts(
         } = change
             && t == table
         {
-            moved.extend([from.raw(), to.raw()]);
+            // A rename to a name the engine reads as the same one (`a` to `A`)
+            // leaves the same column under the same name: nothing moved.
+            if dialect.fold_ident(from.raw()) != dialect.fold_ident(to.raw()) {
+                moved.extend([from.raw(), to.raw()]);
+            }
         } else if let ColumnChange::DropColumn { column, .. } = change
             && &column.table == table
         {
@@ -57,9 +65,13 @@ pub(super) fn refuse_rebound_texts(
     }
     // A column dropped and added again under one name (a replaced column,
     // DEC-3544.3) is refused by the drop where a kept text reads it, once.
-    // SQLite folds the case of ASCII letters in a name, as `add_heads` does for
-    // the triggers it drops (DEC-2950.44); a `Change` holds a name as written.
-    moved.retain(|name| !dropped.iter().any(|gone| gone.eq_ignore_ascii_case(name)));
+    // A `Change` holds a name as written; the engine's own folding says whether
+    // two spellings are one name (`fold_ident`, as for a rename above).
+    moved.retain(|name| {
+        !dropped
+            .iter()
+            .any(|gone| dialect.fold_ident(gone) == dialect.fold_ident(name))
+    });
     if moved.is_empty() {
         return;
     }

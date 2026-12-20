@@ -133,14 +133,7 @@ fn the_three_holders_agree_over_the_texts_they_take() {
                     }
                     Holder::Index(sql) => Holder::Index(sql.clone()),
                 };
-                renamed(
-                    &db,
-                    &before,
-                    list,
-                    ("spare", "control"),
-                    (column, "fresh"),
-                    text,
-                )
+                renamed(&db, &before, list, ("spare", "control"), (column, "fresh"))
             })
             .collect();
         assert!(
@@ -152,14 +145,7 @@ fn the_three_holders_agree_over_the_texts_they_take() {
         .iter()
         .map(|holder| {
             let db = Connection::open_in_memory().expect("opens");
-            renamed(
-                &db,
-                holder,
-                list,
-                ("spare", "control"),
-                ("length", "fresh"),
-                "random() > 0",
-            )
+            renamed(&db, holder, list, ("spare", "control"), ("length", "fresh"))
         })
         .collect();
     assert_eq!(answers[1], None);

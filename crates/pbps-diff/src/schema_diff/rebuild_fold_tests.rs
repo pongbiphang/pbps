@@ -1679,3 +1679,60 @@ fn names_moved_by_the_plan_are_compared_by_ascii_case() {
         )]
     );
 }
+
+/// A name is moved when the column that answers to it, as the engine folds
+/// names, is not the same column before and after the plan (DEC-3540.1): a
+/// rename to another case of its own name moves nothing, so the kept text that
+/// spells it is not asked; a name a new column takes is moved even where a
+/// rename of another column to its case came with it. Negative: a rename to a
+/// different name moves both names.
+#[test]
+fn a_rename_to_another_case_of_its_own_name_moves_nothing() {
+    let text = r#""A" > 0"#;
+    let base = keeping(&[("a", "int", "a"), ("status", "text", "s")], "check", text);
+    let cased = keeping(&[("A", "int", "a"), ("status", "text", "s")], "check", text);
+    assert_eq!(rebound(&base, &cased), []);
+    // The same plan with a column added under the old spelling too: `a` is a new
+    // column's name now, and the kept text spells it.
+    let lower = r#""a" > 0"#;
+    let base = keeping(
+        &[("a", "int", "a"), ("status", "text", "s")],
+        "check",
+        lower,
+    );
+    let both = keeping(
+        &[
+            ("A", "int", "a"),
+            ("status", "text", "s"),
+            ("a", "int", "n"),
+        ],
+        "check",
+        lower,
+    );
+    assert_eq!(
+        rebound(&base, &both),
+        [kept("check", "ck", lower, "a", "a column", "a column")]
+    );
+    // Negative: a rename to another name moves both of its names.
+    let base = keeping(
+        &[("a", "int", "a"), ("status", "text", "s")],
+        "check",
+        r#""z" > 0"#,
+    );
+    let renamed = keeping(
+        &[("z", "int", "a"), ("status", "text", "s")],
+        "check",
+        r#""z" > 0"#,
+    );
+    assert_eq!(
+        rebound(&base, &renamed),
+        [kept(
+            "check",
+            "ck",
+            r#""z" > 0"#,
+            "z",
+            "not a column",
+            "a column"
+        )]
+    );
+}
