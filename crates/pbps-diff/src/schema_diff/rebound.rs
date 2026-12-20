@@ -1,0 +1,104 @@
+//! A text the plan keeps must bind the same names after it (DEC-3540.1).
+//!
+//! A check, an index predicate or an expression key that the plan changes
+//! nothing of is written down once and read twice, under the columns the table
+//! has before the plan and under the ones it has after. SQLite spells a name of
+//! a column and a name of nothing alike, so a text can keep its bytes and lose
+//! its meaning: a column the plan adds takes a word the text spelt as a string
+//! (`"blocked"`), and a column it renames away leaves one that the engine
+//! read as that column. What is true of both is said of the declared text in the
+//! two column sets: what the engine reads a word as among the columns before the
+//! plan, and among the columns after it. (An in-place rename itself writes a
+//! double-quoted word no column binds in single quotes, so the apply rolls such
+//! a plan back; this refuses it first.) Only the names the plan moves can change what a text binds, so only
+//! those are asked, and only of a text the plan keeps; the engine says what a
+//! text binds to, and an engine that cannot say refuses (DEC-3540.1).
+//!
+//! A name the plan drops is not asked: the engine refuses to drop a column a
+//! kept text holds, and the plan is refused for it by name (DEC-3272.1).
+
+use super::*;
+use pbps_dialect::Binds;
+
+/// Refuses each kept text of `declared_table` that binds a name `changes` adds
+/// or renames, in the columns of `base_table` or of `declared_table`.
+/// `kept_base` is `base_table` with the plan's renames applied, the one the
+/// constraints are compared against: a text equal there is kept.
+pub(super) fn refuse_rebound_texts(
+    table: &TableName,
+    base_table: &Table,
+    kept_base: &Table,
+    declared_table: &Table,
+    changes: &[Change],
+    dialect: &(impl Dialect + ?Sized),
+    errs: &mut Vec<DiffError>,
+) {
+    let mut moved: Vec<&str> = Vec::new();
+    let mut dropped: Vec<&str> = Vec::new();
+    for change in changes {
+        let Change::Column(change) = change else {
+            continue;
+        };
+        if let ColumnChange::AddColumn { table: t, name, .. } = change
+            && t == table
+        {
+            moved.push(name.raw());
+        } else if let ColumnChange::RenameColumn {
+            table: t, from, to, ..
+        } = change
+            && t == table
+        {
+            moved.extend([from.raw(), to.raw()]);
+        } else if let ColumnChange::DropColumn { column, .. } = change
+            && &column.table == table
+        {
+            dropped.push(column.name.raw());
+        }
+    }
+    // A column dropped and added again under one name (a replaced column,
+    // DEC-3544.3) is refused by the drop where a kept text reads it, once.
+    // SQLite folds the case of ASCII letters in a name, as `add_heads` does for
+    // the triggers it drops (DEC-2950.44); a `Change` holds a name as written.
+    moved.retain(|name| !dropped.iter().any(|gone| gone.eq_ignore_ascii_case(name)));
+    if moved.is_empty() {
+        return;
+    }
+    let before: Vec<&str> = base_table.columns.keys().map(|c| c.raw()).collect();
+    let after: Vec<&str> = declared_table.columns.keys().map(|c| c.raw()).collect();
+    let mut ask = |kind: &'static str, name: &pbps_model::ObjectLocalName, text: &str| {
+        if let Some(found) = dialect.rebound_by_moved_names(text, &before, &after, &moved) {
+            let says = |binds: Binds| match binds {
+                Binds::Column => "a column",
+                Binds::NotColumn => "not a column",
+                Binds::CannotSay => "something the engine cannot say",
+            };
+            errs.push(DiffError::KeptTextRebound {
+                table: table.clone(),
+                kind,
+                name: name.clone(),
+                text: text.to_owned(),
+                word: found.word,
+                before: says(found.before),
+                after: says(found.after),
+            });
+        }
+    };
+    for (key, check) in &declared_table.checks {
+        if kept_base.checks.get(key) == Some(check) {
+            ask("check", key, &check.expression);
+        }
+    }
+    for (key, index) in &declared_table.indexes {
+        if kept_base.indexes.get(key) != Some(index) {
+            continue;
+        }
+        if let Some(filter) = &index.filter {
+            ask("index predicate", key, filter);
+        }
+        for column in &index.columns {
+            if let pbps_model::IndexKey::Expression(text) = &column.key {
+                ask("index key", key, text);
+            }
+        }
+    }
+}

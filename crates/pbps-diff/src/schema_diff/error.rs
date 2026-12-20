@@ -71,6 +71,27 @@ pub enum DiffError {
         name: pbps_model::ObjectLocalName,
         reason: String,
     },
+    /// A check, an index predicate or an expression key the plan keeps would
+    /// bind a name the plan moves to another thing than it does now
+    /// (DEC-3540.1).
+    #[error(
+        "{kind} `{}` on `{}` is kept by the plan, and its text `{}` spells `{}`, which the \
+         engine reads as {before} among the columns before the plan and as {after} among the \
+         columns after it (DEC-3540.1)",
+        .name.shown(),
+        .table.shown(),
+        pbps_model::escape::Escaped(.text),
+        pbps_model::escape::Escaped(.word)
+    )]
+    KeptTextRebound {
+        table: TableName,
+        kind: &'static str,
+        name: pbps_model::ObjectLocalName,
+        text: String,
+        word: String,
+        before: &'static str,
+        after: &'static str,
+    },
     #[error("{}: {reason} (DEC-2728.1)", .name.shown())]
     SearchRefused {
         name: pbps_model::SearchRef,

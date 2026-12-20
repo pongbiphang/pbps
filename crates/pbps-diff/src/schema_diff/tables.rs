@@ -750,11 +750,21 @@ fn diff_surviving_table<D: Dialect + ?Sized>(
         standing.insert(declared_name.clone(), base_name.clone());
     }
     diff_filegroups(declared_name, base_table, declared_table, &mut errs);
+    let kept_base = renames.apply(base_table, base_name);
     diff_constraints(
         declared_name,
-        &renames.apply(base_table, base_name),
+        &kept_base,
         declared_table,
         &mut changes,
+        &mut errs,
+    );
+    super::rebound::refuse_rebound_texts(
+        declared_name,
+        base_table,
+        &kept_base,
+        declared_table,
+        &changes,
+        dialect,
         &mut errs,
     );
     // A retirement holds the definition as the baseline wrote it, and the

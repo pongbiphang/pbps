@@ -52,6 +52,20 @@ pub(crate) fn holds_column(text: &str, column: &str) -> Option<bool> {
 /// The three ways a text can be held, each of which the engine renames a column
 /// beside: they must agree, over those that take the text at all.
 pub(crate) fn hold(text: &str, column: &str) -> Hold {
+    hold_in(text, None, column)
+}
+
+/// What the engine binds of `column` in `text` over the columns `state` (names
+/// only: binding does not depend on a type or a constraint, measured), where
+/// `hold` makes every word a column. A word that is no column of the state is
+/// bound to something else or to nothing: [`Hold::NotHeld`] where the engine
+/// takes the text so, and [`Hold::CannotSay`] where it does not (a bare name
+/// of no column is an error, DEC-3540.1).
+pub(crate) fn binds(text: &str, state: &[&str], column: &str) -> Hold {
+    hold_in(text, Some(state), column)
+}
+
+fn hold_in(text: &str, state: Option<&[&str]>, column: &str) -> Hold {
     let text = closed(text);
     if !lexis::has_token(&text) || !lexis::is_one_expression(&text) {
         return Hold::CannotSay;
@@ -60,19 +74,28 @@ pub(crate) fn hold(text: &str, column: &str) -> Hold {
         return Hold::CannotSay;
     };
     let mut seen = BTreeSet::new();
-    let columns: Vec<String> = words
+    let words: Vec<String> = words
         .into_iter()
         .filter(|word| seen.insert(word.to_ascii_lowercase()))
         .collect();
+    // The columns of the probe: every word, or the words the state has.
+    let columns: Vec<String> = words
+        .iter()
+        .filter(|word| {
+            state.is_none_or(|state| state.iter().any(|name| name.eq_ignore_ascii_case(word)))
+        })
+        .cloned()
+        .collect();
     // The asked column must be one the text spells, as the scan reads it: any
     // other spelling (a string, a qualifier) is no question of this probe.
-    let Some(asked) = columns
+    let Some(asked) = words
         .iter()
         .find(|word| word.eq_ignore_ascii_case(column))
         .cloned()
     else {
         return Hold::CannotSay;
     };
+    let standing = columns.contains(&asked);
     if columns.len() > 1000 {
         return Hold::CannotSay;
     }
@@ -120,6 +143,26 @@ pub(crate) fn hold(text: &str, column: &str) -> Hold {
     let Ok(db) = Connection::open_in_memory() else {
         return Hold::CannotSay;
     };
+    if !standing {
+        // The word is no column of the state: nothing is renamed, and the text
+        // binds it to a column of no table. That is the answer where the engine
+        // takes the text over this table in all three holders.
+        let taken = holders.iter().all(|holder| {
+            let (table, index) = match holder {
+                Holder::Check { create, .. } => (create.clone(), None),
+                Holder::Index(create) => (format!("CREATE TABLE p ({list})"), Some(create)),
+            };
+            let made = db.execute_batch(&table).is_ok()
+                && index.is_none_or(|index| db.execute_batch(index).is_ok());
+            let _ = db.execute_batch("DROP TABLE IF EXISTS p");
+            made
+        });
+        return if taken {
+            Hold::NotHeld
+        } else {
+            Hold::CannotSay
+        };
+    }
     let answers: Vec<Hold> = holders
         .iter()
         .filter_map(|holder| {
@@ -132,6 +175,38 @@ pub(crate) fn hold(text: &str, column: &str) -> Hold {
         Some((first, rest)) if rest.iter().all(|other| other == first) => *first,
         _ => Hold::CannotSay,
     }
+}
+
+/// The first of `moved` that `text` spells and the engine binds to a column
+/// before the plan or after it, or cannot say what it binds (DEC-3540.1). A name
+/// the text does not spell is not asked, and a string in single quotes is not
+/// spelt: nothing the plan does to that name can change what the text means.
+pub(crate) fn rebound(
+    text: &str,
+    before: &[&str],
+    after: &[&str],
+    moved: &[&str],
+) -> Option<pbps_dialect::Rebound> {
+    use pbps_dialect::Binds;
+    let binds = |hold: Hold| match hold {
+        Hold::Held => Binds::Column,
+        Hold::NotHeld => Binds::NotColumn,
+        Hold::CannotSay => Binds::CannotSay,
+    };
+    moved
+        .iter()
+        .filter(|word| crate::ordering::may_read_column(text, word))
+        .find_map(|word| {
+            let (was, now) = (
+                binds(self::binds(text, before, word)),
+                binds(self::binds(text, after, word)),
+            );
+            (was != Binds::NotColumn || now != Binds::NotColumn).then(|| pbps_dialect::Rebound {
+                word: (*word).to_owned(),
+                before: was,
+                after: now,
+            })
+        })
 }
 
 /// How a text is held on the probe.
