@@ -1039,16 +1039,10 @@ impl Held {
         }
     }
 
-    fn of(indexed: bool, taken: Vec<(SlotKey, Occupier)>) -> Self {
-        let mut held = Held::new(indexed);
-        for (slot, who) in taken {
-            held.push(slot, who);
-        }
-        held
-    }
-
     fn push(&mut self, slot: SlotKey, who: Occupier) {
         if let Some(by_slot) = &mut self.by_slot {
+            #[cfg(test)]
+            comparisons::wrote();
             by_slot
                 .entry(slot.clone())
                 .or_default()
@@ -1088,6 +1082,8 @@ impl Held {
                     .as_ref()
                     .is_some_and(|(_, holder)| holder == who);
                 if gone {
+                    #[cfg(test)]
+                    comparisons::wrote();
                     self.items[*position] = None;
                 }
                 !gone
@@ -1095,32 +1091,46 @@ impl Held {
         }
     }
 
+    /// Take the holder at `position` out, and its position from its slot's
+    /// list: one lookup, and nothing else is touched.
+    fn remove(&mut self, position: usize) -> Option<(SlotKey, Occupier)> {
+        let taken = self.items[position].take()?;
+        if let Some(by_slot) = &mut self.by_slot
+            && let Some(at) = by_slot.get_mut(&taken.0)
+            && let Ok(found) = at.binary_search(&position)
+        {
+            #[cfg(test)]
+            comparisons::wrote();
+            at.remove(found);
+        }
+        Some(taken)
+    }
+
     /// Keep the holders `keep` answers for, in their order.
     fn retain(&mut self, mut keep: impl FnMut(&SlotKey, &Occupier) -> bool) {
-        for item in &mut self.items {
-            if item.as_ref().is_some_and(|(slot, who)| !keep(slot, who)) {
-                *item = None;
-            }
-        }
-        if let Some(by_slot) = &mut self.by_slot {
-            by_slot.clear();
-            for (position, item) in self.items.iter().enumerate() {
-                if let Some((slot, _)) = item {
-                    by_slot.entry(slot.clone()).or_default().push(position);
-                }
+        for position in 0..self.items.len() {
+            if self.items[position]
+                .as_ref()
+                .is_some_and(|(slot, who)| !keep(slot, who))
+            {
+                self.remove(position);
             }
         }
     }
 
-    /// Every holder, in the order taken, leaving none.
-    fn take(&mut self) -> Vec<(SlotKey, Occupier)> {
-        if let Some(by_slot) = &mut self.by_slot {
-            by_slot.clear();
+    /// Take out the holders `pick` answers for, in the order they were taken.
+    /// The others keep their places, which is the order a claim names them in.
+    fn take_where(&mut self, mut pick: impl FnMut(&Occupier) -> bool) -> Vec<(SlotKey, Occupier)> {
+        let mut taken = Vec::new();
+        for position in 0..self.items.len() {
+            if self.items[position]
+                .as_ref()
+                .is_some_and(|(_, who)| pick(who))
+            {
+                taken.extend(self.remove(position));
+            }
         }
-        std::mem::take(&mut self.items)
-            .into_iter()
-            .flatten()
-            .collect()
+        taken
     }
 }
 
@@ -1142,6 +1152,32 @@ pub(super) mod comparisons {
 
     thread_local! {
         static COUNT: Cell<usize> = const { Cell::new(0) };
+    }
+
+    thread_local! {
+        static WRITES: Cell<usize> = const { Cell::new(0) };
+    }
+
+    thread_local! {
+        static MOVES: Cell<usize> = const { Cell::new(0) };
+    }
+
+    pub(super) fn moved() {
+        MOVES.with(|moves| moves.set(moves.get() + 1));
+    }
+
+    /// The steps that moved a table to another schema, on this thread.
+    pub(crate) fn moves() -> usize {
+        MOVES.with(Cell::get)
+    }
+
+    pub(super) fn wrote() {
+        WRITES.with(|writes| writes.set(writes.get() + 1));
+    }
+
+    /// The positions written into, or taken out of, the slot index on this thread.
+    pub(crate) fn writes() -> usize {
+        WRITES.with(Cell::get)
     }
 
     pub(super) fn count() {
@@ -1358,11 +1394,9 @@ pub fn verify(
             held.retain(|slot, who| !frees(action, slot, who, facts));
         }
         if let Some(action @ CatalogAction::RenameTable(_, Some(to_schema), _)) = action {
-            let (moving, staying): (Vec<_>, Vec<_>) = held
-                .take()
-                .into_iter()
-                .partition(|(_, who)| moves(action, who).is_some());
-            held = Held::of(indexed, staying);
+            #[cfg(test)]
+            comparisons::moved();
+            let moving = held.take_where(|who| moves(action, who).is_some());
             for (mut s, who) in moving {
                 if let pbps_dialect::slots::Namespace::Relations(schema) = &mut s.namespace {
                     str::clone_into(to_schema, schema);

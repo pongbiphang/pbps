@@ -29,12 +29,13 @@ fn key(kind: UidKind, seed: &str) -> ObjectKey {
         .unwrap()
 }
 
-/// Steps of three kinds: one with no catalog action, a table drop and a
-/// column drop, so that the replay's removal of what a step frees runs too.
+/// Steps of four kinds: one with no catalog action, a table drop, a table
+/// moved to another schema and a column drop, so that the replay's removal of
+/// what a step frees, and its move of what a step carries, run too.
 fn steps(n: usize) -> Operations {
     Operations::of_plan(
         &(0..n)
-            .map(|i| match i % 3 {
+            .map(|i| match i % 4 {
                 0 => PlannedChange::new(Change::Module(ModuleChange::DropModule {
                     id: ModuleId::Named(TableName::new("app", format!("dummy{i}"))),
                     kind: ModuleKind::View,
@@ -43,6 +44,12 @@ fn steps(n: usize) -> Operations {
                     uid: Uid::derived(UidKind::Table, "dropped", i as u32),
                     name: TableName::new("app", format!("t{i}")),
                     detach_from: None,
+                })),
+                3 => PlannedChange::new(Change::Table(TableChange::RenameTable {
+                    uid: Uid::derived(UidKind::Table, "moved", i as u32),
+                    from: TableName::new("app", format!("r{i}")),
+                    to: TableName::new("other", format!("r{i}")),
+                    defaults: Vec::new(),
                 })),
                 _ => PlannedChange::new(Change::Column(ColumnChange::DropColumn {
                     uid: Uid::derived(UidKind::Column, "dropped", i as u32),
@@ -160,6 +167,7 @@ fn finding_holders_by_slot_gives_the_verdicts_of_asking_every_holder() {
         ids: &ids,
     };
     let (mut cells, mut refused, mut listed) = (0, 0, 0);
+    let moves_before = slots::comparisons::moves();
     for seed in 0..120u64 {
         let mut rng = Lcg(seed);
         for n in [0, 1, 2, 3, 7] {
@@ -215,6 +223,9 @@ fn finding_holders_by_slot_gives_the_verdicts_of_asking_every_holder() {
     // The family reaches refusals and unanswered comparisons, so agreement
     // is not agreement about nothing.
     assert_eq!(cells, 120 * 5 * 2 * 2 * 2);
+    // The indexed replay reached the branch that moves held names, on steps
+    // that move a table to another schema.
+    assert_eq!(slots::comparisons::moves() - moves_before, 120 * 2 * 2 * 2);
     assert!(refused > 400, "only {refused} cells refuse something");
     assert!(listed > 100, "only {listed} cells list a comparison");
 }
@@ -270,9 +281,11 @@ fn a_claim_on_a_name_a_catalog_row_holds_is_refused_at_the_first_holder() {
     assert!(violations.is_empty(), "{violations:?}");
 }
 
-/// What a plan over `n` tables costs the replay: each table has twelve
-/// columns held at the start, and a step adds one more.
-fn comparisons_over(n: usize) -> usize {
+/// What a plan over `n` tables costs the replay, as the comparisons it makes
+/// and the positions it writes into or takes out of its slot index: each
+/// table has twelve columns held at the start, and a step adds one more. The
+/// steps are table drops when `drops`, each a catalog action.
+fn cost_over(n: usize, drops: bool) -> (usize, usize) {
     let ids = IdsFile::default();
     let schema = Schema::default();
     let owners = PlanOwners::new(PlanNames::of(&[], &ids).unwrap(), &ids, &ids);
@@ -283,10 +296,18 @@ fn comparisons_over(n: usize) -> usize {
     let ops = Operations::of_plan(
         &(0..n)
             .map(|i| {
-                PlannedChange::new(Change::Module(ModuleChange::DropModule {
-                    id: ModuleId::Named(TableName::new("app", format!("dummy{i}"))),
-                    kind: ModuleKind::View,
-                }))
+                PlannedChange::new(if drops {
+                    Change::Table(TableChange::DropTable {
+                        uid: Uid::derived(UidKind::Table, "dropped", i as u32),
+                        name: TableName::new("app", format!("t{i}")),
+                        detach_from: None,
+                    })
+                } else {
+                    Change::Module(ModuleChange::DropModule {
+                        id: ModuleId::Named(TableName::new("app", format!("dummy{i}"))),
+                        kind: ModuleKind::View,
+                    })
+                })
             })
             .collect::<Vec<_>>(),
     );
@@ -308,7 +329,7 @@ fn comparisons_over(n: usize) -> usize {
     }
     let slots = slots.with_effects(fx);
     let dialect = Slotted { exact: false };
-    let from = slots::comparisons::made();
+    let (from, written) = (slots::comparisons::made(), slots::comparisons::writes());
     let (violations, _) = slots::verify(
         ops.as_slice(),
         &slots,
@@ -320,14 +341,25 @@ fn comparisons_over(n: usize) -> usize {
     )
     .unwrap();
     assert!(violations.is_empty(), "{violations:?}");
-    slots::comparisons::made() - from
+    (
+        slots::comparisons::made() - from,
+        slots::comparisons::writes() - written,
+    )
 }
 
 #[test]
 fn the_replay_of_a_plan_over_forty_tables_compares_ten_times_what_four_tables_do() {
-    let (four, forty) = (comparisons_over(4), comparisons_over(40));
-    assert_eq!((four, forty), (EXPECT_FOUR, EXPECT_FORTY));
+    let (four, forty) = (cost_over(4, false), cost_over(40, false));
+    assert_eq!((four.0, forty.0), (EXPECT_FOUR, EXPECT_FORTY));
+}
+
+#[test]
+fn a_plan_dropping_forty_tables_writes_the_index_ten_times_what_four_do() {
+    let (four, forty) = (cost_over(4, true).1, cost_over(40, true).1);
+    assert_eq!((four, forty), (WRITES_FOUR, WRITES_FORTY));
 }
 
 const EXPECT_FOUR: usize = 48;
 const EXPECT_FORTY: usize = 480;
+const WRITES_FOUR: usize = 52;
+const WRITES_FORTY: usize = 520;
