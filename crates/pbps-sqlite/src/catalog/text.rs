@@ -1442,10 +1442,14 @@ pub(crate) fn trigger_head(definition: &str) -> Option<TriggerHead> {
 /// What [`trigger`] and then [`trigger_head`] of its definition give, from one
 /// tokenizing of the statement as `sqlite_schema` stores it: the pair reads the
 /// statement, copies what follows the name and reads that again. `None` where
-/// the pair gives `None`.
+/// the pair gives `None`, except for the `IF NOT EXISTS` the engine loads from
+/// a catalog edited by hand and never stores itself (DEC-3427.1): the head names
+/// the writes a trigger serves, and the engine serves them whatever its text
+/// begins with. The model reader keeps its subset ([`trigger`]), so such a
+/// trigger is still reported as unread there.
 pub(crate) fn stored_trigger_head(object: &str, sql: &str) -> Option<TriggerHead> {
     let mut p = Parser::lexed(object, sql, true).ok()?;
-    trigger_name(&mut p).ok()?;
+    trigger_name(&mut p, true).ok()?;
     let head = head(&mut p)?;
     // A statement with no table after its `ON` is no trigger, as for `trigger`.
     on_target(&mut p)?;
@@ -1522,13 +1526,28 @@ fn on_target(p: &mut Parser<'_>) -> Option<TriggerOn> {
     })
 }
 
-/// `CREATE TRIGGER name` of a stored statement, and the name.
-fn trigger_name(p: &mut Parser<'_>) -> Result<String, Unread> {
+/// `CREATE TRIGGER name` of a stored statement, and the name. With `lenient`
+/// an `IF NOT EXISTS` after `TRIGGER` is skipped, the three words in a row. The
+/// bundled engine, given each text with the row's name set to the name it reads
+/// (measured): `IF NOT EXISTS if`, `IF NOT EXISTS "if"` and `"if"` load, and a
+/// bare `if` is refused when the file is opened, so a run of those three words is
+/// never a name the engine loads (`IF NOT EXISTS AFTER ...` loads as a trigger
+/// named `AFTER`). `TEMP` is not skipped: the rehearsal replays a stored text,
+/// which would make such a trigger a temporary one that its own
+/// `DROP TRIGGER main.` cannot reach (DEC-3427.1).
+fn trigger_name(p: &mut Parser<'_>, lenient: bool) -> Result<String, Unread> {
     p.expect_word("create")?;
     if p.at_word("temp") || p.at_word("temporary") {
         return Err(p.fail("a temporary trigger, which is not in the file"));
     }
     p.expect_word("trigger")?;
+    let if_not_exists = ["if", "not", "exists"]
+        .iter()
+        .enumerate()
+        .all(|(at, word)| Parser::word_is(p.peek_at(at), word));
+    if lenient && if_not_exists {
+        p.at += 3;
+    }
     let name = p.name("the trigger's name")?;
     if p.at_punct('.') {
         return Err(p.fail("a schema-qualified name"));
@@ -1539,7 +1558,7 @@ fn trigger_name(p: &mut Parser<'_>) -> Result<String, Unread> {
 /// The tokenizer's result for the text of a trigger.
 pub(crate) fn trigger(object: &str, sql: &str) -> Result<TriggerText, Unread> {
     let mut p = Parser::lexed(object, sql, true)?;
-    let name = trigger_name(&mut p)?;
+    let name = trigger_name(&mut p, false)?;
     // Everything the engine stored after the name, comments included
     // (measured), with only the white space at the two ends removed.
     let from = p.token(p.at - 1).map_or(0, |t| t.end);
