@@ -268,8 +268,9 @@ pub(super) struct Reach {
     triggered: Option<usize>,
     /// The first step an action changes rows of each tree, by its root.
     acted: BTreeMap<TableName, usize>,
-    /// The first step each relation is written.
-    written: BTreeMap<TableName, usize>,
+    /// The earliest writes of each tree, in step order: two relations at most,
+    /// enough to tell whether any but the one asked about was written.
+    writers: BTreeMap<TableName, Vec<(usize, TableName)>>,
     /// By referenced tree, the first step after which the rows referencing it
     /// have no count, and why.
     released: BTreeMap<TableName, (usize, &'static str)>,
@@ -295,25 +296,24 @@ fn row_write(change: &Change) -> Option<(&TableName, Option<&Set>)> {
 /// One foreign key, by the names the database has.
 struct Key {
     child: TableName,
-    name: pbps_model::ObjectLocalName,
     columns: Vec<ColumnName>,
-    parent: TableName,
     referenced: Vec<ColumnName>,
     on_update: ReferentialAction,
 }
 
 impl Key {
-    fn of(child: TableName, name: &pbps_model::ObjectLocalName, of: &ForeignKey) -> Self {
+    fn of(child: TableName, of: &ForeignKey) -> Self {
         Self {
             child,
-            name: name.clone(),
             columns: of.columns.clone(),
-            parent: of.references_table.clone(),
             referenced: of.references_columns.clone(),
             on_update: of.on_update,
         }
     }
 }
+
+/// A foreign key's table and name.
+type Named = (TableName, pbps_model::ObjectLocalName);
 
 impl Reach {
     /// `stored` is the schema the plan was made against.
@@ -353,17 +353,21 @@ impl Reach {
             }
         }
 
-        // By the tree referenced, so an update reads only the keys into its own.
-        let mut keys: BTreeMap<TableName, Vec<Key>> = BTreeMap::new();
+        // By the tree referenced, so an update reads only the keys into its
+        // own, and back from a key to that tree, so a drop reads none.
+        let mut keys: BTreeMap<TableName, BTreeMap<Named, Key>> = BTreeMap::new();
+        let mut into: BTreeMap<Named, TableName> = BTreeMap::new();
         // The tables whose stored keys reference each tree.
         let mut referencing: BTreeMap<TableName, BTreeSet<&TableName>> = BTreeMap::new();
         for (child, table) in &stored.tables {
             for (name, of) in &table.foreign_keys {
                 let tree = reach.root(&of.references_table);
                 referencing.entry(tree.clone()).or_default().insert(child);
+                let named = (child.clone(), name.clone());
+                into.insert(named.clone(), tree.clone());
                 keys.entry(tree)
                     .or_default()
-                    .push(Key::of(child.clone(), name, of));
+                    .insert(named, Key::of(child.clone(), of));
             }
         }
         // A stored generated column changes with the columns its expression
@@ -391,6 +395,10 @@ impl Reach {
         }
         // What each tree had changed by an action.
         let mut changed: BTreeMap<TableName, BTreeSet<ColumnName>> = BTreeMap::new();
+        // The columns of each tree already followed from an update of it.
+        let mut followed: BTreeMap<TableName, BTreeSet<ColumnName>> = BTreeMap::new();
+        // The first step each relation is written.
+        let mut written: BTreeMap<TableName, usize> = BTreeMap::new();
         for (step, planned) in changes.iter().enumerate() {
             if let Change::Module(ModuleChange::DropModule { id, .. }) = &planned.change
                 && triggers.remove(id)
@@ -407,9 +415,11 @@ impl Reach {
             if let Change::Constraint(ConstraintChange::DropForeignKey { table, name }) =
                 &planned.change
             {
-                let child = at(step, table);
-                for into in keys.values_mut() {
-                    into.retain(|k| k.child != child || k.name != *name);
+                let named = (at(step, table), name.clone());
+                if let Some(tree) = into.remove(&named)
+                    && let Some(of_tree) = keys.get_mut(&tree)
+                {
+                    of_tree.remove(&named);
                 }
             }
             if let Change::Constraint(ConstraintChange::AddForeignKey {
@@ -418,17 +428,20 @@ impl Reach {
                 constraint,
             }) = &planned.change
             {
-                let mut added = Key::of(at(step, table), name, constraint);
+                let child = at(step, table);
+                let mut added = Key::of(child.clone(), constraint);
                 added.columns = added.columns.iter().map(|c| held(step, table, c)).collect();
                 added.referenced = added
                     .referenced
                     .iter()
                     .map(|c| held(step, &constraint.references_table, c))
                     .collect();
-                added.parent = at(step, &constraint.references_table);
-                keys.entry(reach.root(&added.parent))
-                    .or_default()
-                    .push(added);
+                let tree = reach.root(&at(step, &constraint.references_table));
+                let named = (child, name.clone());
+                into.insert(named.clone(), tree.clone());
+                keys.entry(tree).or_default().insert(named, added);
+                // What was followed did not have this key to follow.
+                followed.clear();
             }
             if let Change::Column(ColumnChange::AddColumn {
                 table,
@@ -446,32 +459,43 @@ impl Reach {
             };
             let node = at(step, table);
             let root = reach.root(&node);
-            reach.written.entry(node).or_insert(step);
+            written.entry(node).or_insert(step);
             let mut trees = vec![root.clone()];
             if let Some(columns) = updated {
-                let set = columns.keys().map(|c| held(step, table, c)).collect();
-                for tree in reach.follow(&keys, &computed, (root, set), &mut changed) {
-                    reach.acted.entry(tree.clone()).or_insert(step);
-                    trees.push(tree);
+                let done = followed.entry(root.clone()).or_default();
+                let set: BTreeSet<ColumnName> = columns
+                    .keys()
+                    .map(|c| held(step, table, c))
+                    .filter(|c| done.insert(c.clone()))
+                    .collect();
+                // The same columns again reach nothing an earlier write did not.
+                if !set.is_empty() {
+                    for tree in reach.follow(&keys, &computed, (root, set), &mut changed) {
+                        reach.acted.entry(tree.clone()).or_insert(step);
+                        trees.push(tree);
+                    }
                 }
             }
             if trees.iter().any(|tree| firing.contains_key(tree)) {
                 reach.triggered.get_or_insert(step);
             }
         }
-        reach.release(referencing);
+        reach.release(written, referencing);
         reach
     }
 
-    /// Settles each referenced tree once, not at every delete: a table many
-    /// keys reference may lose many rows.
-    fn release(&mut self, referencing: BTreeMap<TableName, BTreeSet<&TableName>>) {
-        let mut written: BTreeMap<TableName, Vec<(usize, &TableName)>> = BTreeMap::new();
-        for (of, at) in &self.written {
-            written.entry(self.root(of)).or_default().push((*at, of));
-        }
-        for writes in written.values_mut() {
-            writes.sort_unstable();
+    /// Settles each tree once, not at every delete: a plan may delete many
+    /// rows, of a table many keys reference.
+    fn release(
+        &mut self,
+        written: BTreeMap<TableName, usize>,
+        referencing: BTreeMap<TableName, BTreeSet<&TableName>>,
+    ) {
+        for (of, at) in written {
+            let writers = self.writers.entry(self.root(&of)).or_default();
+            writers.push((at, of));
+            writers.sort_unstable();
+            writers.truncate(2);
         }
         for (tree, children) in referencing {
             let first = children
@@ -479,11 +503,7 @@ impl Reach {
                 .flat_map(|child| {
                     let root = self.root(child);
                     let acted = self.acted.get(&root).map(|at| (*at, CASCADED));
-                    // A table's own writes are on its copy.
-                    let routed = written
-                        .get(&root)
-                        .and_then(|writes| writes.iter().find(|(_, of)| *of != child))
-                        .map(|(at, _)| (*at, ROUTED));
+                    let routed = self.other_write(&root, child).map(|at| (at, ROUTED));
                     acted.into_iter().chain(routed)
                 })
                 .min_by_key(|(at, _)| *at);
@@ -505,12 +525,20 @@ impl Reach {
             if self.acted.get(&root).is_some_and(before) {
                 return Some(CASCADED);
             }
-            // The table's own writes are on its copy.
-            self.written
-                .iter()
-                .any(|(of, at)| of != table && before(at) && self.root(of) == root)
-                .then_some(ROUTED)
+            self.other_write(&root, table)
+                .filter(before)
+                .map(|_| ROUTED)
         })
+    }
+
+    /// The first step another relation of `table`'s tree, at `root`, is
+    /// written. A table's own writes are on its copy.
+    fn other_write(&self, root: &TableName, table: &TableName) -> Option<usize> {
+        self.writers
+            .get(root)?
+            .iter()
+            .find(|(_, of)| of != table)
+            .map(|(at, _)| *at)
     }
 
     /// Why no count speaks at `step` for the rows that reference `table`.
@@ -542,7 +570,7 @@ impl Reach {
     /// do, each tree's `computed` ones with them.
     fn follow(
         &self,
-        keys: &BTreeMap<TableName, Vec<Key>>,
+        keys: &BTreeMap<TableName, BTreeMap<Named, Key>>,
         computed: &BTreeMap<TableName, BTreeSet<ColumnName>>,
         updated: (TableName, BTreeSet<ColumnName>),
         changed: &mut BTreeMap<TableName, BTreeSet<ColumnName>>,
@@ -551,7 +579,7 @@ impl Reach {
         let mut queue = vec![updated];
         while let Some((tree, mut columns)) = queue.pop() {
             columns.extend(computed.get(&tree).into_iter().flatten().cloned());
-            for key in keys.get(&tree).into_iter().flatten() {
+            for key in keys.get(&tree).into_iter().flat_map(BTreeMap::values) {
                 let moved: Vec<&ColumnName> = key
                     .referenced
                     .iter()

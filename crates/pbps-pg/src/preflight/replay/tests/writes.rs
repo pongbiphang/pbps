@@ -557,7 +557,12 @@ fn a_referential_action_of_written_rows_leaves_the_question_unchecked() {
         }),
     });
     let unkeyed = schema(vec![parent(), ("app.items", table(&["id", "qty"], &[]))]);
-    left_alone(&unkeyed, vec![added, code()]);
+    left_alone(&unkeyed, vec![added.clone(), code()]);
+    // An update is followed once for each column it sets, and again once a key
+    // is added that it was not followed through.
+    left_alone(&unkeyed, vec![code(), added, code()]);
+    let renamed = update_of(&q, "name", Cell::Value(Value::Int(9)));
+    left_alone(&cascading, vec![renamed, code()]);
 
     // Through a second key, from a table the plan does not write.
     let through = |referenced| {
@@ -911,6 +916,36 @@ fn a_row_of_another_relation_of_a_partition_tree_leaves_the_question_unchecked()
     ]);
     let out = over(&parent, vec![inserted(), check("qty > 0")], &["qty"]);
     assert!(!copy(&out).then.is_empty(), "{out:#?}");
+    // Its own write, made first, does not hide the one that follows.
+    let leaf = || insert_into(&named("app.leaf"), "9", &[], &[], &[]);
+    let out = over(
+        &parent,
+        vec![inserted(), leaf(), check("qty > 0")],
+        &["qty"],
+    );
+    assert!(left(&out).contains(WHY), "{out:#?}");
+    // The earliest write counts, whatever the relations are called.
+    let two = schema(vec![
+        ("app.items", bare()),
+        ("app.a", under(bare(), "app.items")),
+        ("app.z", under(bare(), "app.items")),
+    ]);
+    let into = |of: &str| insert_into(&named(of), "9", &[], &[], &[]);
+    let out = over(
+        &two,
+        vec![into("app.z"), unique(&["qty"]), into("app.a")],
+        &[],
+    );
+    assert!(
+        out.unchecked.iter().any(|u| u.reason.contains(WHY)),
+        "{out:#?}"
+    );
+    // Negative: a question asked before the other relation is written.
+    let out = over(&two, vec![unique(&["qty"]), into("app.a")], &[]);
+    assert!(
+        out.unchecked.iter().all(|u| !u.reason.contains(WHY)),
+        "{out:#?}"
+    );
 }
 
 /// `stored`, with an enabled trigger on `on`, whatever it does.
