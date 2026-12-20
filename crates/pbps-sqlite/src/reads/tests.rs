@@ -666,3 +666,21 @@ fn a_rowid_name_that_a_plan_moves_is_refused_whatever_the_state_it_is_no_column_
         }
     }
 }
+
+/// A kept text is read once for the names it spells, whatever the number of
+/// names a plan moves (DEC-3540.1): counted, not timed, as the engine's own
+/// probes are counted elsewhere. Negative: a moved name the text does not spell
+/// is still not asked, and the one it spells is.
+#[test]
+fn a_kept_text_is_read_once_however_many_names_a_plan_moves() {
+    use crate::catalog::text::SPELLED;
+    let names: Vec<String> = (0..50).map(|i| format!("n{i}")).collect();
+    let mut moved: Vec<&str> = names.iter().map(String::as_str).collect();
+    let text = "length(b) > 0 AND b <> \"blocked\"";
+    let before = SPELLED.with(std::cell::Cell::get);
+    assert_eq!(rebound(KeptText::Check, text, &["b"], &["b"], &moved), None);
+    assert_eq!(SPELLED.with(std::cell::Cell::get) - before, 1);
+    moved.push("blocked");
+    let found = rebound(KeptText::Check, text, &["b"], &["b", "blocked"], &moved);
+    assert_eq!(found.map(|r| r.word), Some("blocked".to_owned()));
+}

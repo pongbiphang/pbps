@@ -232,16 +232,16 @@ pub(crate) fn rebound(
         Hold::NotHeld => Binds::NotColumn,
         Hold::CannotSay => Binds::CannotSay,
     };
-    moved
-        .iter()
-        .filter(|word| crate::ordering::may_read_column(text, word))
+    // The text is read once, whatever the number of moved names.
+    crate::ordering::may_read_columns(text, moved)
+        .into_iter()
         .find_map(|word| {
             let (was, now) = (
                 binds(self::binds(kind, text, before, word)),
                 binds(self::binds(kind, text, after, word)),
             );
             (was != Binds::NotColumn || now != Binds::NotColumn).then(|| pbps_dialect::Rebound {
-                word: (*word).to_owned(),
+                word: word.to_owned(),
                 before: was,
                 after: now,
             })
