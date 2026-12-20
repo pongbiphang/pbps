@@ -372,6 +372,18 @@ fn a_trigger_whose_text_disagrees_with_the_catalog_is_left_out_with_the_reason()
         (
             "g",
             "v",
+            "CREATE TEMPORARY TRIGGER g INSTEAD OF INSERT ON v BEGIN SELECT 1; END",
+            "a temporary trigger",
+        ),
+        (
+            "g",
+            "v",
+            "CREATE TRIGGER IF NOT EXISTS g INSTEAD OF INSERT ON v BEGIN SELECT 1; END",
+            "its text creates `IF`",
+        ),
+        (
+            "g",
+            "v",
             "CREATE TRIGGER main.g INSTEAD OF INSERT ON v BEGIN SELECT 1; END",
             "a schema-qualified name",
         ),

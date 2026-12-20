@@ -824,17 +824,7 @@ fn a_view_trigger_whose_head_is_not_read_asks_no_write_on_a_guess() {
         "CREATE TABLE t(a); CREATE VIEW v AS SELECT a FROM t; \
          CREATE TRIGGER g INSTEAD OF UPDATE ON v BEGIN INSERT INTO t VALUES (1); END",
     );
-    // A text the engine loads and the reader does not: `IF NOT EXISTS`, which
-    // the engine never stores itself.
-    db.connection()
-        .execute_batch(
-            "PRAGMA writable_schema = ON; \
-             UPDATE sqlite_schema SET sql = replace(sql, 'TRIGGER g', 'TRIGGER IF NOT EXISTS g') \
-             WHERE name = 'g'; \
-             PRAGMA writable_schema = RESET",
-        )
-        .expect("rewritten");
-    db.reopen();
+    unread_heads(&mut db, &["g"]);
     let c = db.connection();
     c.execute_batch("EXPLAIN UPDATE v SET a = 1")
         .expect("the engine still has the trigger");
@@ -4953,16 +4943,24 @@ fn state(
     )
 }
 
-/// A text the engine loads and the reader does not: `IF NOT EXISTS`, which the
-/// engine never stores itself.
+/// Leaves the heads of the triggers `names` unread, by the one text the engine
+/// loads in the main catalog and the head does not read: `CREATE TEMP TRIGGER`
+/// (DEC-3427.1; `IF NOT EXISTS` is read).
 fn unread_heads(db: &mut Fresh, names: &[&str]) {
+    edit_heads(db, names, UNREAD_EDIT);
+}
+
+/// Writes `edit` in place of `CREATE TRIGGER` in the stored text of each of
+/// `names`, as an edit of the catalog by hand does, and opens the file again.
+fn edit_heads(db: &mut Fresh, names: &[&str], edit: &str) {
     for name in names {
         db.connection()
             .execute_batch(&format!(
                 "PRAGMA writable_schema = ON; \
-                 UPDATE sqlite_schema SET sql = replace(sql, 'TRIGGER {name}', \
-                 'TRIGGER IF NOT EXISTS {name}') WHERE name = '{name}'; \
-                 PRAGMA writable_schema = RESET"
+                 UPDATE sqlite_schema SET sql = replace(sql, 'CREATE TRIGGER {name}', \
+                 '{mark} {name}') WHERE name = '{name}'; \
+                 PRAGMA writable_schema = RESET",
+                mark = edit
             ))
             .expect("rewritten");
     }
@@ -5203,8 +5201,20 @@ fn before_and_after(
     plan: &str,
     read_only: bool,
 ) -> (Resolution, Resolution) {
+    edited_before_and_after(setup, UNREAD_EDIT, unread, plan, read_only)
+}
+
+/// [`before_and_after`] of a database whose triggers `names` were edited by hand
+/// to begin with `edit` (what is written in place of `CREATE TRIGGER`).
+fn edited_before_and_after(
+    setup: &str,
+    edit: &str,
+    names: &[&str],
+    plan: &str,
+    read_only: bool,
+) -> (Resolution, Resolution) {
     let mut db = file(setup);
-    unread_heads(&mut db, unread);
+    edit_heads(&mut db, names, edit);
     let c = db.connection();
     let set = |only: bool| {
         let pragma = if only { "ON" } else { "OFF" };
@@ -5230,7 +5240,18 @@ fn told(
     renamed: &Renamed,
     read_only: bool,
 ) -> (Vec<String>, Vec<String>) {
-    let (before, after) = before_and_after(setup, unread, plan, read_only);
+    edited_told(setup, UNREAD_EDIT, unread, plan, renamed, read_only)
+}
+
+fn edited_told(
+    setup: &str,
+    edit: &str,
+    names: &[&str],
+    plan: &str,
+    renamed: &Renamed,
+    read_only: bool,
+) -> (Vec<String>, Vec<String>) {
+    let (before, after) = edited_before_and_after(setup, edit, names, plan, read_only);
     (
         after.new_since(&before, renamed),
         after.not_compared(&before, renamed),
@@ -6647,4 +6668,208 @@ fn a_view_trigger_made_again_in_another_case_or_respelled_is_no_change() {
         "{lines:?}"
     );
     assert!(looked > 0);
+}
+
+// ---- #3427: the head of every trigger the engine loads is read (DEC-3427.1) ----
+
+/// The edits of the catalog by hand that the engine loads and fires and never
+/// stores itself and the head reads, each written in place of `CREATE TRIGGER`.
+const HAND_EDITS: [&str; 3] = [
+    "CREATE TRIGGER IF NOT EXISTS",
+    "create trigger if not exists",
+    "CREATE TRIGGER If Not Exists",
+];
+
+/// The edit that leaves a head unread, the input a file can hold: a `TEMP` text.
+const UNREAD_EDIT: &str = "CREATE TEMP TRIGGER";
+
+/// The edits the engine loads and the head does not read: `TEMP` makes the stored
+/// text a temporary trigger when the rehearsal replays it.
+const UNREAD_EDITS: [&str; 3] = [
+    "CREATE TEMP TRIGGER",
+    "CREATE TEMPORARY TRIGGER",
+    "CREATE TEMP TRIGGER IF NOT EXISTS",
+];
+
+/// The issue's first case, on a catalog edited by hand: an old break behind a
+/// trigger that serves every update, a plan that adds a column and the insert
+/// trigger its body needs. With the head read the trigger fires, the update
+/// failed before the plan, and the new name is a note beside a kind that failed:
+/// not the plan's, on a connection that may write and one that may not, as with
+/// every head read. Negative: the same catalog edited to be unread (the answers
+/// DEC-3379.1 keeps for one, N12) still refuses the new name.
+#[test]
+fn the_issues_first_case_is_not_the_plans_beside_a_head_the_catalog_was_edited_to_hide() {
+    let setup = "CREATE TABLE t(a); CREATE VIEW v AS SELECT * FROM t; \
+                 CREATE TRIGGER u INSTEAD OF UPDATE ON v BEGIN \
+                 INSERT INTO v(a) VALUES (1); UPDATE gone2 SET x = 1; END";
+    let plan = "ALTER TABLE t ADD COLUMN c; CREATE TRIGGER i INSTEAD OF INSERT ON v \
+                BEGIN INSERT INTO t(a) VALUES (new.a); END";
+    let none = Renamed::default();
+    for edit in HAND_EDITS {
+        for only in [false, true] {
+            let (new, notes) = edited_told(setup, edit, &["u"], plan, &none, only);
+            assert!(new.is_empty(), "{edit}/{only}: {new:?}");
+            assert_eq!(notes.len(), 1, "{edit}/{only}: {notes:?}");
+            assert!(
+                notes[0].starts_with("an update of `v` (setting `c`)")
+                    && notes[0].ends_with("does not compile: no such table: main.gone2"),
+                "{edit}/{only}: {notes:?}"
+            );
+            // The edit changes nothing of what the plan is told as: it is the
+            // catalog the engine wrote.
+            assert_eq!(
+                (new, notes),
+                told(setup, &[], plan, &none, only),
+                "{edit}/{only}"
+            );
+        }
+    }
+    for only in [false, true] {
+        let (new, _) = told(setup, &["u"], plan, &none, only);
+        assert_eq!(new.len(), 1, "{only}: {new:?}");
+    }
+}
+
+/// The issue's second case: the plan's own new trigger is the route into the old
+/// break, and the plan is refused, with the heads edited or not. Negative: the
+/// refusal is told once, for the write of the new name.
+#[test]
+fn the_issues_second_case_is_still_the_plans_beside_a_head_the_catalog_was_edited_to_hide() {
+    let setup = "CREATE TABLE t(a); CREATE VIEW v AS SELECT * FROM t; \
+                 CREATE TRIGGER dg INSTEAD OF DELETE ON v BEGIN DELETE FROM t; END; \
+                 CREATE TRIGGER ig INSTEAD OF INSERT ON v BEGIN INSERT INTO gone VALUES (1); END";
+    let plan = "ALTER TABLE t ADD COLUMN b; CREATE TRIGGER ub INSTEAD OF UPDATE OF b ON v \
+                BEGIN INSERT INTO v(a) VALUES (1); END";
+    let none = Renamed::default();
+    for edit in HAND_EDITS {
+        for only in [false, true] {
+            let (new, notes) = edited_told(setup, edit, &["dg", "ig"], plan, &none, only);
+            assert_eq!(new.len(), 1, "{edit}/{only}: {new:?}");
+            assert!(
+                new[0].starts_with("an update of `v` (setting `b`)")
+                    && new[0].contains("after the plan, though it did not fail before it")
+                    && new[0].ends_with("no such table: main.gone"),
+                "{edit}/{only}: {new:?}"
+            );
+            assert_eq!(
+                (new, notes),
+                told(setup, &[], plan, &none, only),
+                "{edit}/{only}"
+            );
+        }
+    }
+}
+
+/// What a read head changes against an unread one, each on a catalog edited by
+/// hand and compared with the same catalog the engine wrote (DEC-3427.1): a
+/// healthy trigger beside a write nothing else serves is the view's own refusal,
+/// so a plan that breaks that write is refused (it was a note); a write that the
+/// trigger served is told when the plan cuts the trigger so that it no longer
+/// serves it (it was silent). Negative: a plan that changes nothing of the view,
+/// and one that adds a healthy trigger, say nothing.
+#[test]
+fn a_head_read_from_an_edited_catalog_answers_as_one_the_engine_wrote() {
+    let none = Renamed::default();
+    let broken = format!("CREATE TRIGGER g INSTEAD OF UPDATE ON v {BROKEN_BODY}");
+    let base = "CREATE TABLE t(a, b); CREATE VIEW v AS SELECT a, b FROM t; ";
+    let r = "CREATE TRIGGER r INSTEAD OF UPDATE OF a, b ON v BEGIN UPDATE t SET a = new.a; END";
+    let cut = "DROP TRIGGER r; CREATE TRIGGER r INSTEAD OF UPDATE OF a ON v \
+               BEGIN UPDATE t SET a = new.a; END";
+    for edit in HAND_EDITS {
+        for only in [false, true] {
+            let said = edited_told(UNREAD_VIEW, edit, &["dg"], &broken, &none, only);
+            assert_eq!(
+                said,
+                told(UNREAD_VIEW, &[], &broken, &none, only),
+                "{edit}/{only}"
+            );
+            assert_eq!(said.0.len() + said.1.len(), 1, "{edit}/{only}: {said:?}");
+            if only {
+                // Where a trigger cannot be asked alone, the write is told.
+                assert_eq!(said.0.len(), 1, "{edit}/{only}: {said:?}");
+            }
+            for quiet in [
+                "CREATE TABLE z(x)",
+                "CREATE TRIGGER g INSTEAD OF UPDATE ON v BEGIN DELETE FROM t; END",
+            ] {
+                assert_eq!(
+                    edited_told(UNREAD_VIEW, edit, &["dg"], quiet, &none, only),
+                    (vec![], vec![]),
+                    "{edit}/{only}: {quiet}"
+                );
+            }
+            let setup = format!("{base}{r}");
+            let served = |edit: &str, names: &[&str]| {
+                let (before, after) = edited_before_and_after(&setup, edit, names, cut, only);
+                after.unserved(&before, &Renamed::default())
+            };
+            let told_cut = served(edit, &["r"]);
+            assert_eq!(told_cut.len(), 1, "{edit}/{only}: {told_cut:?}");
+            assert!(
+                told_cut[0].contains("the plan changed the trigger `r`"),
+                "{told_cut:?}"
+            );
+            assert_eq!(told_cut, served("CREATE TRIGGER", &[]), "{edit}/{only}");
+        }
+    }
+}
+
+/// The break through a trigger the plan makes again is told once beside an edited
+/// head, as beside a head the engine wrote (D2 of DEC-3379.2 was told twice).
+/// Negative: the same break through the unread head still is told twice.
+#[test]
+fn one_break_beside_an_edited_head_is_told_once() {
+    let setup = format!("CREATE TABLE t(a); CREATE TRIGGER g AFTER UPDATE OF c ON t {BROKEN_BODY}");
+    let plan = format!(
+        "ALTER TABLE t ADD COLUMN c; DROP TRIGGER g; \
+         CREATE TRIGGER g AFTER UPDATE OF c ON t {BROKEN_BODY}"
+    );
+    let none = Renamed::default();
+    for edit in HAND_EDITS {
+        let said = edited_told(&setup, edit, &["g"], &plan, &none, false);
+        assert_eq!(said, told(&setup, &[], &plan, &none, false), "{edit}");
+        names_one(&said.0, "g", "t", NO_TABLE);
+        assert!(said.1.is_empty(), "{edit}: {said:?}");
+    }
+    let (new, notes) = told(&setup, &["g"], &plan, &none, false);
+    assert_eq!((new.len(), notes.len()), (1, 1), "{new:?} {notes:?}");
+}
+
+/// What the head does not read stays what DEC-3379.1 and .2 say of an unread
+/// one: a `TEMP` text in the main catalog is loaded and fired by the engine, but
+/// the rehearsal replays stored text, which would make it a temporary trigger
+/// that `DROP TRIGGER main.` cannot reach (measured: `no such trigger`), so it is
+/// not read and asked as before. The issue's first case, with the heads edited so,
+/// is told as with the mark of the unread tests above.
+#[test]
+fn a_temp_text_in_the_main_catalog_stays_unread_and_the_rehearsal_does_not_fail() {
+    let setup = "CREATE TABLE t(a); CREATE VIEW v AS SELECT * FROM t; \
+                 CREATE TRIGGER u INSTEAD OF UPDATE ON v BEGIN \
+                 INSERT INTO v(a) VALUES (1); UPDATE gone2 SET x = 1; END";
+    let plan = "ALTER TABLE t ADD COLUMN c; CREATE TRIGGER i INSTEAD OF INSERT ON v \
+                BEGIN INSERT INTO t(a) VALUES (new.a); END";
+    let none = Renamed::default();
+    for edit in UNREAD_EDITS {
+        for only in [false, true] {
+            assert_eq!(
+                edited_told(setup, edit, &["u"], plan, &none, only),
+                told(setup, &["u"], plan, &none, only),
+                "{edit}/{only}"
+            );
+        }
+    }
+    // Negative: two triggers of one view, both `TEMP`, are asked without an error.
+    let two = "CREATE TABLE t(a); CREATE VIEW v AS SELECT * FROM t; \
+               CREATE TRIGGER dg INSTEAD OF DELETE ON v BEGIN DELETE FROM t; END; \
+               CREATE TRIGGER ig INSTEAD OF INSERT ON v BEGIN INSERT INTO gone VALUES (1); END";
+    for edit in UNREAD_EDITS {
+        let (before, _) =
+            edited_before_and_after(two, edit, &["dg", "ig"], "CREATE TABLE z(x)", false);
+        assert!(
+            before.failing().len() <= 1,
+            "{edit}: {:?}",
+            before.failing()
+        );
+    }
 }

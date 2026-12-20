@@ -821,7 +821,6 @@ fn a_stored_triggers_head_is_what_precedes_its_on_whatever_follows_it() {
     assert_eq!(fired.len(), 1);
     // Negative: a statement that is not a trigger's, or whose head is not one.
     for sql in [
-        "CREATE TEMP TRIGGER g AFTER INSERT ON t BEGIN SELECT 1; END",
         "CREATE TRIGGER main.g AFTER INSERT ON t BEGIN SELECT 1; END",
         "CREATE TABLE g(a)",
         "CREATE TRIGGER g AFTER TRUNCATE ON t BEGIN SELECT 1; END",
@@ -865,7 +864,6 @@ fn a_stored_triggers_head_is_what_the_statement_then_its_definition_gave() {
         "CREATE TRIGGER g AFTER INSERT ON main. BEGIN SELECT 1; END",
         "CREATE TRIGGER g",
         "CREATE TRIGGER",
-        "CREATE TEMP TRIGGER g AFTER INSERT ON t BEGIN SELECT 1; END",
         "CREATE TRIGGER main.g AFTER INSERT ON t BEGIN SELECT 1; END",
         "CREATE TRIGGER g AFTER TRUNCATE ON t BEGIN SELECT 1; END",
         "CREATE TRIGGER g AFTER UPDATE OF a, ON t BEGIN SELECT 1; END",
@@ -873,6 +871,121 @@ fn a_stored_triggers_head_is_what_the_statement_then_its_definition_gave() {
         "",
     ] {
         assert_eq!(stored_trigger_head("g", sql), pair("g", sql), "{sql}");
+    }
+}
+
+/// The `IF NOT EXISTS` the engine loads from a catalog edited by hand and never
+/// stores itself is skipped by the head and by nothing else (DEC-3427.1): the
+/// model reader still refuses it, and `TEMP` stays unread by both. Every
+/// positive row was loaded and fired by the bundled engine when it was measured,
+/// the bare `if` one excepted: the engine refuses that file when it opens it.
+#[test]
+fn a_hand_edited_triggers_head_is_read_with_its_if_not_exists() {
+    for (sql, event, columns) in [
+        (
+            "CREATE TRIGGER g AFTER INSERT ON t BEGIN SELECT 1; END",
+            "insert",
+            &[][..],
+        ),
+        (
+            "CREATE TRIGGER IF NOT EXISTS g AFTER INSERT ON t BEGIN SELECT 1; END",
+            "insert",
+            &[],
+        ),
+        (
+            "create trigger if not exists g after insert on t begin select 1; end",
+            "insert",
+            &[],
+        ),
+        (
+            "CREATE TRIGGER If Not Exists g AFTER DELETE ON t BEGIN SELECT 1; END",
+            "delete",
+            &[],
+        ),
+        (
+            "CREATE TRIGGER IF NOT EXISTS g INSTEAD OF UPDATE OF a, \"b\" ON v BEGIN SELECT 1; END",
+            "update",
+            &["a", "b"],
+        ),
+        (
+            "CREATE/*1*/TRIGGER/*2*/IF/*3*/NOT --4\n EXISTS/*5*/g/*6*/AFTER INSERT ON t BEGIN SELECT 1; END",
+            "insert",
+            &[],
+        ),
+        // A name that spells a prefix is a name where the engine takes it for one.
+        (
+            "CREATE TRIGGER IF NOT EXISTS if AFTER INSERT ON t BEGIN SELECT 1; END",
+            "insert",
+            &[],
+        ),
+        (
+            "CREATE TRIGGER IF NOT EXISTS \"if\" AFTER INSERT ON t BEGIN SELECT 1; END",
+            "insert",
+            &[],
+        ),
+        (
+            "CREATE TRIGGER \"if\" AFTER INSERT ON t BEGIN SELECT 1; END",
+            "insert",
+            &[],
+        ),
+        (
+            "CREATE TRIGGER temp AFTER INSERT ON t BEGIN SELECT 1; END",
+            "insert",
+            &[],
+        ),
+        (
+            "CREATE TRIGGER \"temporary\" AFTER INSERT ON t BEGIN SELECT 1; END",
+            "insert",
+            &[],
+        ),
+        (
+            "CREATE TRIGGER IF NOT EXISTS temp AFTER INSERT ON t BEGIN SELECT 1; END",
+            "insert",
+            &[],
+        ),
+        // The engine loads this as a trigger named `AFTER` (measured).
+        (
+            "CREATE TRIGGER IF NOT EXISTS AFTER INSERT ON t BEGIN SELECT 1; END",
+            "insert",
+            &[],
+        ),
+        // The engine refuses a file with a bare `if` trigger when it opens it
+        // (measured), so this row is read and never reached by a loaded file.
+        (
+            "CREATE TRIGGER if AFTER INSERT ON t BEGIN SELECT 1; END",
+            "insert",
+            &[],
+        ),
+    ] {
+        let head = stored_trigger_head("g", sql).unwrap_or_else(|| panic!("{sql}"));
+        assert_eq!(
+            (head.event, head.update_of),
+            (event, names(columns)),
+            "{sql}"
+        );
+    }
+    // Negative, the model reader's: it keeps its subset, so a prefixed text is no
+    // trigger named `g` to it (the catalog test pins the warning).
+    let prefixed = "CREATE TRIGGER IF NOT EXISTS g AFTER INSERT ON t BEGIN SELECT 1; END";
+    let read = trigger("g", prefixed).map(|text| text.name);
+    assert_ne!(read.as_deref().ok(), Some("g"), "{prefixed}");
+    // Negative: what is no `IF NOT EXISTS`, or not in the order the engine takes,
+    // stays unread, and so does `TEMP`, which the rehearsal could not replay: the
+    // stored text would make the trigger a temporary one that `DROP TRIGGER main.`
+    // does not reach (measured on the bundled library).
+    for sql in [
+        "CREATE TEMP TRIGGER g AFTER INSERT ON t BEGIN SELECT 1; END",
+        "CREATE TEMPORARY TRIGGER g AFTER INSERT ON t BEGIN SELECT 1; END",
+        "CREATE TEMP TRIGGER IF NOT EXISTS g AFTER INSERT ON t BEGIN SELECT 1; END",
+        "CREATE TRIGGER main.g AFTER INSERT ON t BEGIN SELECT 1; END",
+        "CREATE TRIGGER IF NOT EXISTS main.g AFTER INSERT ON t BEGIN SELECT 1; END",
+        "CREATE TRIGGER IF NOT g AFTER INSERT ON t BEGIN SELECT 1; END",
+        "CREATE TRIGGER IF EXISTS g AFTER INSERT ON t BEGIN SELECT 1; END",
+        "CREATE TRIGGER NOT EXISTS g AFTER INSERT ON t BEGIN SELECT 1; END",
+        "CREATE TRIGGER IF NOT EXISTS",
+        "CREATE IF NOT EXISTS TRIGGER g AFTER INSERT ON t BEGIN SELECT 1; END",
+    ] {
+        assert_eq!(stored_trigger_head("g", sql), None, "{sql}");
     }
 }
 
