@@ -280,6 +280,30 @@ pub enum Binds {
     CannotSay,
 }
 
+/// What a kept text is: where the engine holds it, which decides what it takes
+/// (DEC-3540.1). A check takes a call an index refuses (`random()`).
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum KeptText {
+    /// The expression of a check constraint.
+    Check,
+    /// The predicate of a partial index.
+    IndexPredicate,
+    /// An expression key of an index.
+    IndexKey,
+}
+
+impl KeptText {
+    /// The words a refusal calls it by.
+    #[must_use]
+    pub const fn label(self) -> &'static str {
+        match self {
+            Self::Check => "check",
+            Self::IndexPredicate => "index predicate",
+            Self::IndexKey => "index key",
+        }
+    }
+}
+
 /// A name a plan moves that a kept text binds before or after it, with what it
 /// binds in each state (DEC-3540.1).
 #[derive(Debug, Clone, PartialEq, Eq)]
@@ -3349,6 +3373,7 @@ pub trait Dialect {
     /// nothing: an engine that has not measured the question says `None`.
     fn rebound_by_moved_names(
         &self,
+        _kind: KeptText,
         _text: &str,
         _before: &[&str],
         _after: &[&str],

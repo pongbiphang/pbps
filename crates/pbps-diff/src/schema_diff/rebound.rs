@@ -22,7 +22,7 @@
 //! kept text holds, and the plan is refused for it by name (DEC-3272.1).
 
 use super::*;
-use pbps_dialect::Binds;
+use pbps_dialect::{Binds, KeptText};
 
 #[cfg(test)]
 thread_local! {
@@ -84,8 +84,8 @@ pub(super) fn refuse_rebound_texts(
     }
     let before: Vec<&str> = base_table.columns.keys().map(|c| c.raw()).collect();
     let after: Vec<&str> = declared_table.columns.keys().map(|c| c.raw()).collect();
-    let mut ask = |kind: &'static str, name: &pbps_model::ObjectLocalName, text: &str| {
-        if let Some(found) = dialect.rebound_by_moved_names(text, &before, &after, &moved) {
+    let mut ask = |kind: KeptText, name: &pbps_model::ObjectLocalName, text: &str| {
+        if let Some(found) = dialect.rebound_by_moved_names(kind, text, &before, &after, &moved) {
             let says = |binds: Binds| match binds {
                 Binds::Column => "a column",
                 Binds::NotColumn => "not a column",
@@ -93,7 +93,7 @@ pub(super) fn refuse_rebound_texts(
             };
             errs.push(DiffError::KeptTextRebound {
                 table: table.clone(),
-                kind,
+                kind: kind.label(),
                 name: name.clone(),
                 text: text.to_owned(),
                 word: found.word,
@@ -104,7 +104,7 @@ pub(super) fn refuse_rebound_texts(
     };
     for (key, check) in &declared_table.checks {
         if kept_base.checks.get(key) == Some(check) {
-            ask("check", key, &check.expression);
+            ask(KeptText::Check, key, &check.expression);
         }
     }
     for (key, index) in &declared_table.indexes {
@@ -112,11 +112,11 @@ pub(super) fn refuse_rebound_texts(
             continue;
         }
         if let Some(filter) = &index.filter {
-            ask("index predicate", key, filter);
+            ask(KeptText::IndexPredicate, key, filter);
         }
         for column in &index.columns {
             if let pbps_model::IndexKey::Expression(text) = &column.key {
-                ask("index key", key, text);
+                ask(KeptText::IndexKey, key, text);
             }
         }
     }

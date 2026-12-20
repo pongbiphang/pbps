@@ -1,6 +1,7 @@
 use super::*;
 
 use Hold::{CannotSay, Held, NotHeld};
+use pbps_dialect::KeptText;
 
 /// What the bundled engine (SQLite 3.54.1) says of a text and a column, by the
 /// drop itself. Rows: a name a call, a type or a collation spells is not held;
@@ -289,9 +290,9 @@ fn the_engine_says_what_a_word_binds_over_the_columns_of_a_state() {
         ),
         // A name of the rowid.
         ("oid > 0", &["oid"], "oid", CannotSay),
-        ("oid > 0", &["a"], "oid", CannotSay),
+        ("oid > 0", &["a"], "oid", NotHeld),
         ("rowid > 0", &["rowid"], "rowid", CannotSay),
-        ("_rowid_ > 0", &["a"], "_rowid_", CannotSay),
+        ("_rowid_ > 0", &["a"], "_rowid_", NotHeld),
         // The shapes the engine folds: the name is bound where it is a column,
         // and the folding leaves a text over no such column standing.
         ("0 AND c", &["c"], "c", Held),
@@ -362,11 +363,23 @@ fn the_engine_says_what_a_word_binds_over_the_columns_of_a_state() {
         ("B > 0", &["b"], "b", Held),
         ("b > 0", &["B"], "b", Held),
     ] {
-        assert_eq!(
-            binds(text, state, word),
-            expected,
-            "{text} over {state:?}: {word}"
-        );
+        for kind in [
+            KeptText::Check,
+            KeptText::IndexPredicate,
+            KeptText::IndexKey,
+        ] {
+            let got = binds(kind, text, state, word);
+            // A key refuses a text a check or a predicate takes (a bare rowid
+            // name is no key), and then the engine cannot say; it never says
+            // something else.
+            assert!(
+                got == expected || (kind == KeptText::IndexKey && got == CannotSay),
+                "{kind:?} {text} over {state:?}: {word}: {got:?}, not {expected:?}"
+            );
+            if kind != KeptText::IndexKey {
+                assert_eq!(got, expected, "{kind:?} {text} over {state:?}: {word}");
+            }
+        }
     }
 }
 
@@ -377,7 +390,7 @@ fn the_engine_says_what_a_word_binds_over_the_columns_of_a_state() {
 fn a_kept_text_is_rebound_only_by_a_moved_name_it_spells() {
     use pbps_dialect::Binds::{CannotSay as Cannot, Column, NotColumn};
     let found = |text: &str, before: &[&str], after: &[&str], moved: &[&str]| {
-        rebound(text, before, after, moved).map(|r| (r.word, r.before, r.after))
+        rebound(KeptText::Check, text, before, after, moved).map(|r| (r.word, r.before, r.after))
     };
     let some = |word: &str, before, after| Some((word.to_owned(), before, after));
     let capture = r#"status <> "blocked""#;
@@ -543,6 +556,113 @@ fn a_rename_of_a_column_no_text_reads_is_the_whole_unrelated_rewrite() {
             db.execute_batch("ALTER TABLE p RENAME COLUMN c1 TO c2")
                 .expect("second");
             assert_eq!(once.replace("c1", "c2"), stored(), "{create}");
+        }
+    }
+}
+
+/// A text is held as what it is (DEC-3540.1): a check takes a call an index
+/// refuses (`random()`, a clock), and the answer for it is the check's alone.
+/// Negatives: the index kinds refuse that text, so the engine cannot say there
+/// (a kept index cannot hold it, so no plan meets that row); a double-quoted
+/// word that is the column's own name is still a binding in a check.
+#[test]
+fn a_text_is_asked_of_the_holder_of_its_kind() {
+    use KeptText::{Check, IndexKey, IndexPredicate};
+    for (kind, text, state, word, expected) in [
+        (
+            Check,
+            "length(b) > 0 AND random() IS NOT NULL",
+            &["b", "length"][..],
+            "length",
+            NotHeld,
+        ),
+        (
+            Check,
+            "length(b) > 0 AND random() IS NOT NULL",
+            &["b"],
+            "length",
+            NotHeld,
+        ),
+        (
+            Check,
+            "\"length\" > 0 AND random() IS NOT NULL",
+            &["b", "length"],
+            "length",
+            Held,
+        ),
+        (
+            Check,
+            "length(b) > 0 AND b < current_timestamp",
+            &["b"],
+            "length",
+            NotHeld,
+        ),
+        (
+            Check,
+            "length(b) > 0 AND b <> \"zz\" AND random() IS NOT NULL",
+            &["b", "length"],
+            "length",
+            NotHeld,
+        ),
+        (
+            IndexPredicate,
+            "length(b) > 0 AND random() IS NOT NULL",
+            &["b"],
+            "length",
+            CannotSay,
+        ),
+        (
+            IndexKey,
+            "length(b) > 0 AND random() IS NOT NULL",
+            &["b"],
+            "length",
+            CannotSay,
+        ),
+        (IndexPredicate, "length(b) > 0", &["b"], "length", NotHeld),
+        (
+            IndexKey,
+            "length(b) + 1",
+            &["b", "length"],
+            "length",
+            NotHeld,
+        ),
+    ] {
+        assert_eq!(
+            binds(kind, text, state, word),
+            expected,
+            "{kind:?} {text} over {state:?}: {word}"
+        );
+    }
+    // The merged probe keeps its three holders; the one that takes the text
+    // answers, and `length` is only a call in it.
+    assert_eq!(
+        holds_column("length(b) > 0 AND random() IS NOT NULL", "length"),
+        Some(false)
+    );
+}
+
+/// A rowid name that is no column of a state is "not a column" there, as the
+/// engine reads it for the state; no verdict needs more (DEC-3540.1). A moved
+/// name is a column in at least one of the two states, so every shape of a plan
+/// that moves `oid`, `rowid` or `_rowid_` beside a kept text that spells it is
+/// refused, for a check and a predicate. Negative: a plan that moves another
+/// name is not.
+#[test]
+fn a_rowid_name_that_a_plan_moves_is_refused_whatever_the_state_it_is_no_column_in() {
+    use KeptText::{Check, IndexPredicate};
+    for name in ["oid", "rowid", "_rowid_"] {
+        let text = format!("{name} > 0");
+        for kind in [Check, IndexPredicate] {
+            for (shape, before, after, moved) in [
+                ("add", &["a"][..], &["a", name][..], &[name][..]),
+                ("rename from", &[name, "a"], &["x", "a"], &[name, "x"]),
+                ("rename to", &["x", "a"], &[name, "a"], &["x", name]),
+                ("swap", &[name, "x"], &["x", name], &[name, "x"]),
+            ] {
+                let found = rebound(kind, &text, before, after, moved);
+                assert!(found.is_some(), "{kind:?} {text} {shape}");
+            }
+            assert_eq!(rebound(kind, &text, &["a"], &["a", "z"], &["z"]), None);
         }
     }
 }

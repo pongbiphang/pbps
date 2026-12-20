@@ -18,6 +18,9 @@ thread_local! {
     /// How often this thread has asked [`Rebuilds`] to write a retype into a
     /// stored text.
     static WRITTEN: std::cell::Cell<usize> = const { std::cell::Cell::new(0) };
+    /// The kinds of kept text this thread has asked [`Rebuilds`] about.
+    static ASKED: std::cell::RefCell<Vec<pbps_dialect::KeptText>> =
+        const { std::cell::RefCell::new(Vec::new()) };
 }
 
 impl Dialect for Rebuilds {
@@ -117,12 +120,14 @@ impl Dialect for Rebuilds {
     /// is pinned in `pbps-sqlite`. Any other spelling of a word binds nothing.
     fn rebound_by_moved_names(
         &self,
+        kind: pbps_dialect::KeptText,
         text: &str,
         before: &[&str],
         after: &[&str],
         moved: &[&str],
     ) -> Option<pbps_dialect::Rebound> {
         use pbps_dialect::Binds;
+        ASKED.with(|asked| asked.borrow_mut().push(kind));
         let binds = |columns: &[&str], word: &str| {
             if columns.iter().any(|name| name.eq_ignore_ascii_case(word)) {
                 Binds::Column
@@ -1817,4 +1822,48 @@ fn the_pass_inspects_only_the_column_changes_of_tables_that_keep_a_text() {
         .collect();
     assert_eq!(tables_refused.len(), 1, "{said:?}");
     assert_eq!(tables_refused[0], name("u"));
+}
+
+/// The pass says what a kept text is when it asks the engine (DEC-3540.1): a
+/// check is asked as a check, an index predicate as a predicate and an
+/// expression key as a key, and no other way. Negative: a plan that moves no
+/// name asks nothing.
+#[test]
+fn the_kind_of_a_kept_text_reaches_the_dialect() {
+    use pbps_dialect::KeptText;
+    let text = r#"status <> "blocked""#;
+    for (label, kind) in [
+        ("check", KeptText::Check),
+        ("index predicate", KeptText::IndexPredicate),
+        ("index key", KeptText::IndexKey),
+    ] {
+        let base = keeping(STATUS, label, text);
+        let added = keeping(
+            &[
+                ("a", "int", "a"),
+                ("status", "text", "s"),
+                ("blocked", "text", "b"),
+            ],
+            label,
+            text,
+        );
+        ASKED.with(|asked| asked.borrow_mut().clear());
+        let said = rebound(&base, &added);
+        assert_eq!(said.len(), 1, "{label}: {said:?}");
+        ASKED.with(|asked| {
+            let asked = asked.borrow();
+            assert!(
+                !asked.is_empty() && asked.iter().all(|asked| *asked == kind),
+                "{label}: {asked:?}"
+            );
+        });
+        let DiffError::KeptTextRebound { kind: said_as, .. } = &said[0] else {
+            panic!("{said:?}");
+        };
+        assert_eq!(*said_as, kind.label());
+    }
+    ASKED.with(|asked| asked.borrow_mut().clear());
+    let base = keeping(STATUS, "check", text);
+    assert_eq!(rebound(&base, &base), []);
+    ASKED.with(|asked| assert!(asked.borrow().is_empty()));
 }

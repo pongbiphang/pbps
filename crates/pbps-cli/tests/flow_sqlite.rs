@@ -9715,3 +9715,34 @@ fn a_rename_to_another_case_of_the_name_moves_no_kept_text() {
     );
     one_plan(&p, "case.plan.json", "rename");
 }
+
+/// A kept check is asked as a check (DEC-3540.1): a call an index would refuse
+/// (`random()`) does not make the engine unable to say what the text binds, so
+/// the plan that adds `length` beside it is planned and applied. Negative: the
+/// same text with the double-quoted word that IS the new column's name is
+/// refused.
+#[test]
+fn a_check_with_a_call_an_index_refuses_is_asked_as_a_check() {
+    let columns = "  a: {type: integer}\n  b: {type: text}\n";
+    let kept = "checks:\n  ck: {expression: \"length(b) > 0 AND random() IS NOT NULL\"}\n";
+    let p = a_and_b("rebound-random-add", kept);
+    declare(
+        &p,
+        &[(
+            "t",
+            &format!("{columns}  length: {{type: integer}}\n"),
+            kept,
+        )],
+        &[],
+    );
+    one_plan(&p, "random.plan.json", "");
+    let named = "checks:\n  ck: {expression: \"\\\"length\\\" > 0 AND random() IS NOT NULL\"}\n";
+    let p = a_and_b("rebound-random-named", named);
+    refused_added(
+        &p,
+        &format!("{columns}  length: {{type: integer}}\n"),
+        named,
+        "spells `length`, which the engine reads as not a column among the columns before the \
+         plan and as a column among the columns after it (DEC-3540.1)",
+    );
+}

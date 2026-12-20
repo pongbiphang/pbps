@@ -99,12 +99,13 @@ impl Dialect for Sqlite {
 
     fn rebound_by_moved_names(
         &self,
+        kind: pbps_dialect::KeptText,
         text: &str,
         before: &[&str],
         after: &[&str],
         moved: &[&str],
     ) -> Option<pbps_dialect::Rebound> {
-        reads::rebound(text, before, after, moved)
+        reads::rebound(kind, text, before, after, moved)
     }
 
     /// SQLite has the one schema, `main`: a name qualified with it is the name.

@@ -52,7 +52,7 @@ pub(crate) fn holds_column(text: &str, column: &str) -> Option<bool> {
 /// The three ways a text can be held, each of which the engine renames a column
 /// beside: they must agree, over those that take the text at all.
 pub(crate) fn hold(text: &str, column: &str) -> Hold {
-    hold_in(text, None, column)
+    hold_in(text, None, None, column)
 }
 
 /// What the engine binds of `column` in `text` over the columns `state` (names
@@ -61,11 +61,28 @@ pub(crate) fn hold(text: &str, column: &str) -> Hold {
 /// bound to something else or to nothing: [`Hold::NotHeld`] where the engine
 /// takes the text so, and [`Hold::CannotSay`] where it does not (a bare name
 /// of no column is an error, DEC-3540.1).
-pub(crate) fn binds(text: &str, state: &[&str], column: &str) -> Hold {
-    hold_in(text, Some(state), column)
+///
+/// The text is held as what it is (`kind`): the engine takes a call in a check
+/// that an index refuses, so a check is asked of a `CHECK` alone, a predicate
+/// of a `WHERE` and a key as a key.
+pub(crate) fn binds(
+    kind: pbps_dialect::KeptText,
+    text: &str,
+    state: &[&str],
+    column: &str,
+) -> Hold {
+    hold_in(text, Some(state), Some(kind), column)
 }
 
-fn hold_in(text: &str, state: Option<&[&str]>, column: &str) -> Hold {
+/// `kind` is `None` where the text's kind is not known (`holds_column`): the
+/// three holders then answer together.
+fn hold_in(
+    text: &str,
+    state: Option<&[&str]>,
+    kind: Option<pbps_dialect::KeptText>,
+    column: &str,
+) -> Hold {
+    use pbps_dialect::KeptText;
     let text = closed(text);
     if !lexis::has_token(&text) || !lexis::is_one_expression(&text) {
         return Hold::CannotSay;
@@ -133,19 +150,33 @@ fn hold_in(text: &str, state: Option<&[&str]>, column: &str) -> Hold {
     let holders = [
         // A check holds the text as the table's own: what stands between the
         // column list and the closing is the text.
-        Holder::Check {
-            create: format!("CREATE TABLE p ({list}, CHECK ({text}\n))"),
-            controlled: format!("CREATE TABLE p ({controlled_list}, CHECK ("),
-            before: format!("CREATE TABLE p ({renamed_list}, CHECK ("),
-            after: "\n))".to_owned(),
-        },
+        (
+            KeptText::Check,
+            Holder::Check {
+                create: format!("CREATE TABLE p ({list}, CHECK ({text}\n))"),
+                controlled: format!("CREATE TABLE p ({controlled_list}, CHECK ("),
+                before: format!("CREATE TABLE p ({renamed_list}, CHECK ("),
+                after: "\n))".to_owned(),
+            },
+        ),
         // A predicate and a key are the index's, over the table's spare column.
-        Holder::Index(format!(
-            "CREATE INDEX i ON p ({}) WHERE ({text}\n)",
-            quoted(&spare)
-        )),
-        Holder::Index(format!("CREATE INDEX i ON p ((({text}\n)))")),
+        (
+            KeptText::IndexPredicate,
+            Holder::Index(format!(
+                "CREATE INDEX i ON p ({}) WHERE ({text}\n)",
+                quoted(&spare)
+            )),
+        ),
+        (
+            KeptText::IndexKey,
+            Holder::Index(format!("CREATE INDEX i ON p ((({text}\n)))")),
+        ),
     ];
+    let holders: Vec<&Holder> = holders
+        .iter()
+        .filter(|(of, _)| kind.is_none_or(|kind| kind == *of))
+        .map(|(_, holder)| holder)
+        .collect();
     // One connection for the three, the table made and dropped again for each.
     let Ok(db) = Connection::open_in_memory() else {
         return Hold::CannotSay;
@@ -153,7 +184,7 @@ fn hold_in(text: &str, state: Option<&[&str]>, column: &str) -> Hold {
     if !standing {
         // The word is no column of the state: nothing is renamed, and the text
         // binds it to a column of no table. That is the answer where the engine
-        // takes the text over this table in all three holders.
+        // takes the text in the holder (all three, where its kind is unknown).
         let taken = holders.iter().all(|holder| {
             let (table, index) = match holder {
                 Holder::Check { create, .. } => (create.clone(), None),
@@ -189,6 +220,7 @@ fn hold_in(text: &str, state: Option<&[&str]>, column: &str) -> Hold {
 /// the text does not spell is not asked, and a string in single quotes is not
 /// spelt: nothing the plan does to that name can change what the text means.
 pub(crate) fn rebound(
+    kind: pbps_dialect::KeptText,
     text: &str,
     before: &[&str],
     after: &[&str],
@@ -205,8 +237,8 @@ pub(crate) fn rebound(
         .filter(|word| crate::ordering::may_read_column(text, word))
         .find_map(|word| {
             let (was, now) = (
-                binds(self::binds(text, before, word)),
-                binds(self::binds(text, after, word)),
+                binds(self::binds(kind, text, before, word)),
+                binds(self::binds(kind, text, after, word)),
             );
             (was != Binds::NotColumn || now != Binds::NotColumn).then(|| pbps_dialect::Rebound {
                 word: (*word).to_owned(),
