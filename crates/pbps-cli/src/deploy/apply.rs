@@ -6,7 +6,7 @@ use crate::engine::features::{
     cluster_roles, data_triggers, database_principals, declared_types, grant_safety,
     retained_expressions,
 };
-use crate::plan_transaction::PlanTransaction;
+use crate::plan_transaction::{PlanTransaction, Verdict};
 
 /// What the operator asked `apply` to do, as typed.
 pub struct ApplyRequest<'a> {
@@ -507,7 +507,10 @@ pub(super) async fn apply_under_lock<D: crate::engine::ApplySession>(
     let framing = dialect.transaction_framing(&pin_zone(conn));
     #[cfg(test)]
     super::sqlite_commands_tests::before_the_plan_transaction();
-    let mut transaction = PlanTransaction::open(conn, framing, statements.statements()).await?;
+    // Apply says it takes the verdict: a plan's end is judged here whether or
+    // not it was rehearsed (#3587).
+    let mut transaction =
+        PlanTransaction::open(conn, framing, statements.statements(), Verdict::Take).await?;
     let rebuilds = transaction.rebuilds();
     let result = async {
         let conn = transaction.conn();

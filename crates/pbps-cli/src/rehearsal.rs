@@ -15,7 +15,7 @@ pub mod connected;
 
 use crate::engine::ApplySession as _;
 use crate::engine::features::extensions;
-use crate::plan_transaction::PlanTransaction;
+use crate::plan_transaction::{PlanTransaction, Verdict};
 use anyhow::Context as _;
 
 use pbps_db::Conn;
@@ -697,7 +697,7 @@ async fn run_statements(
     let (mut transaction, changes) = match framing {
         Some((framing, changes)) => (
             Opened::In(
-                PlanTransaction::open(conn, framing, statements)
+                PlanTransaction::open(conn, framing, statements, Verdict::CallerTakes)
                     .await
                     .context("cannot open the rehearsal's transaction")?,
             ),

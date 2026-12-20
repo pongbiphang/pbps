@@ -5738,8 +5738,9 @@ fn a_connected_plan_that_turns_a_triggers_quoted_name_into_a_string_is_refused()
 
 /// A rename the declaration did not follow, which the differ cannot judge: the
 /// trigger is made again as declared, so the rehearsal refuses the plan and the
-/// ledger takes no entry. Without the rehearsal it applies with the stale text,
-/// and the next write fails.
+/// ledger takes no entry. Without the rehearsal the apply judges the end of the
+/// plan itself (DEC-3587.1): it refuses the stale text before the commit, with
+/// the schema as it was, and the failure is the ledger's one new entry.
 #[test]
 fn a_rename_a_kept_trigger_did_not_follow_is_refused_by_the_rehearsal() {
     let p = adopted_behind("trigger-left-rename");
@@ -5763,32 +5764,30 @@ fn a_rename_a_kept_trigger_did_not_follow_is_refused_by_the_rehearsal() {
         "{said}"
     );
     assert!(!plan.exists(), "{said}");
-    assert_eq!((schema_text(&p.db), ledger()), (before, entries));
+    assert_eq!(
+        (schema_text(&p.db), ledger()),
+        (before.clone(), entries.clone())
+    );
 
     let (plan, said) = planned(&p, "unrehearsed.plan.json", &["--no-rehearse"]);
     assert!(
         said.contains("drop trigger") && said.contains("create trigger"),
         "{said}"
     );
-    applies_and_settles(&p, &plan, "rename");
+    let applied = apply_saved(&p, &plan, "rename");
+    let said = format!("{}{}", stdout(&applied), stderr(&applied));
+    assert_ne!(code(&applied), 0, "{said}");
     assert!(
-        names(&p.db, "SELECT sql FROM sqlite_schema WHERE name = 'reads'")[0]
-            .contains("orders.kept")
+        said.contains(
+            "an insert into `audit` does not compile after the plan, though it did not fail \
+             before it: no such column: orders.kept"
+        ) && said.contains(NOTHING_APPLIED),
+        "{said}"
     );
-    let rt = tokio::runtime::Builder::new_current_thread()
-        .enable_all()
-        .build()
-        .unwrap();
-    let failed = rt.block_on(async {
-        let mut conn = pbps_db::Conn::connect(pbps_db::Driver::Sqlite, p.db_str())
-            .await
-            .unwrap();
-        conn.execute("INSERT INTO audit VALUES (1, 1)").await
-    });
-    let said = failed
-        .expect_err("the stale trigger fails the write")
-        .to_string();
-    assert!(said.contains("no such column: orders.kept"), "{said}");
+    assert_eq!(schema_text(&p.db), before);
+    assert_eq!(ledger().len(), entries.len() + 1, "the failure is recorded");
+    // The write the stale trigger would have failed works.
+    exec_sqlite(&p.db, "INSERT INTO audit VALUES (1, 1)");
 }
 
 /// A column drop rewrites a double-quoted string, so a trigger holding one is
@@ -10385,4 +10384,523 @@ fn a_rename_to_or_from_a_rowid_name_is_refused_alike_beside_a_rebuild() {
             assert!(!wrote, "{name} {retype}");
         }
     }
+}
+
+// ---- the end-of-plan check at apply, for a plan with no rebuild (#3587, DEC-3587.1)
+
+fn table_yaml(name: &str, columns: &[(&str, &str)]) -> String {
+    let mut yaml = format!("table: main.{name}\ncolumns:\n");
+    for (column, ty) in columns {
+        yaml.push_str(&format!("  {column}: {{type: {ty}}}\n"));
+    }
+    yaml
+}
+
+fn trigger_yaml(name: &str, on: &str, definition: &str) -> String {
+    format!("trigger: main.{name}\non: main.{on}\ndefinition: {definition}\n")
+}
+
+/// A database made from `base` (declaration files), then `sql` run on it, then
+/// the declarations replaced by `declared`, planned offline and committed: ready
+/// for `plan --db`.
+fn verdict_project(
+    tag: &str,
+    base: &[(&str, String)],
+    sql: &str,
+    declared: &[(&str, String)],
+) -> SqliteProject {
+    let p = SqliteProject::new(tag);
+    for (file, yaml) in base {
+        p.write_schema(file, yaml);
+    }
+    assert_eq!(code(&p.pbps(&["plan"])), 0);
+    let boot = p.pbps(&["bootstrap", "--db", p.db_str(), "--create"]);
+    assert_eq!(code(&boot), 0, "{}", stderr(&boot));
+    if !sql.is_empty() {
+        exec_sqlite(&p.db, sql);
+    }
+    committed(&p);
+    for (file, _) in base {
+        p.remove_schema(file);
+    }
+    for (file, yaml) in declared {
+        p.write_schema(file, yaml);
+    }
+    // Refreshes the identity file. An offline plan may say a change needs a
+    // database (a stored-type edit does), which is not what is asked here.
+    p.pbps(&["plan"]);
+    committed(&p);
+    p
+}
+
+/// What `apply` of a plan made with the rehearsal off said, whether it applied,
+/// and the stored schema (type, name, text) before and after.
+struct Applied {
+    code: i32,
+    said: String,
+    before: Vec<String>,
+    after: Vec<String>,
+}
+
+fn stored_schema(db: &Path) -> Vec<String> {
+    names(
+        db,
+        "SELECT type || ' ' || name || ' ' || ifnull(sql, '') FROM sqlite_schema \
+         WHERE name NOT LIKE '\\_\\_pbps%' ESCAPE '\\' ORDER BY type, name",
+    )
+}
+
+fn applied_without_rehearsal(p: &SqliteProject, allow: &str) -> Applied {
+    let (plan, _) = planned(p, "norehearse.plan.json", &["--no-rehearse"]);
+    let before = stored_schema(&p.db);
+    let out = apply_saved(p, &plan, allow);
+    Applied {
+        code: code(&out),
+        said: format!("{}{}", stdout(&out), stderr(&out)),
+        before,
+        after: stored_schema(&p.db),
+    }
+}
+
+const NOTHING_APPLIED: &str = "Nothing has been applied — the transaction was rolled back.";
+
+fn refused_at_apply(done: &Applied, words: &[&str]) {
+    assert_ne!(done.code, 0, "{}", done.said);
+    assert!(
+        done.said
+            .contains("the plan leaves objects that no longer resolve:"),
+        "{}",
+        done.said
+    );
+    for word in words {
+        assert!(done.said.contains(word), "{word}: {}", done.said);
+    }
+    assert!(done.said.contains(NOTHING_APPLIED), "{}", done.said);
+    // Facts only: no route is named.
+    assert!(!done.said.contains("run `pbps"), "{}", done.said);
+    assert_eq!(done.before, done.after, "the stored schema moved");
+}
+
+const WIDE_T: [(&str, &str); 3] = [("a", "integer"), ("b", "integer"), ("c", "integer")];
+const NARROW_T: [(&str, &str); 2] = [("a", "integer"), ("b", "integer")];
+
+/// The issue's reproduction: an in-place plan with the rehearsal off was applied
+/// and left a trigger that failed on its next write.
+#[test]
+fn an_in_place_plan_with_the_rehearsal_off_that_breaks_a_trigger_is_refused_at_apply() {
+    let p = verdict_project(
+        "verdict-issue",
+        &[("main.t.yml", table_yaml("t", &NARROW_T))],
+        "CREATE TRIGGER g AFTER UPDATE ON t BEGIN INSERT INTO t VALUES (new.a + 1, new.b); END; \
+         INSERT INTO t VALUES (1, 2)",
+        &[("main.t.yml", table_yaml("t", &WIDE_T))],
+    );
+    // With the rehearsal on, the plan is refused as before, naming the trigger.
+    let rehearsed = p.pbps(&["plan", "--db", p.db_str()]);
+    assert_ne!(code(&rehearsed), 0);
+    assert!(
+        stderr(&rehearsed).contains(
+            "the trigger `g` on `t` does not compile after the plan: table t has 3 columns but 2 \
+             values were supplied"
+        ),
+        "{}",
+        stderr(&rehearsed)
+    );
+    // The refusal states the facts and offers no way out through the rehearsal
+    // switch, which only moves it to apply (DEC-3587.1).
+    let said = format!("{}{}", stdout(&rehearsed), stderr(&rehearsed));
+    assert!(
+        said.contains("apply takes its own check of the end of the plan, whether or not the plan was rehearsed"),
+        "{said}"
+    );
+    assert!(
+        !said.contains("--no-rehearse") && !said.contains("rehearse: false"),
+        "{said}"
+    );
+    let done = applied_without_rehearsal(&p, "");
+    refused_at_apply(
+        &done,
+        &[
+            "an update of `t` (setting `a`, `b`, `c`, `rowid`, `_rowid_`, `oid`) does not compile \
+             after the plan, though it did not fail before it: table t has 3 columns but 2 values \
+             were supplied",
+        ],
+    );
+    // The database as it was: the trigger's next write works.
+    exec_sqlite(&p.db, "UPDATE t SET a = a");
+    assert_eq!(
+        names(
+            &p.db,
+            "SELECT CAST(count(*) AS text) FROM pragma_table_info('t')"
+        ),
+        ["2"]
+    );
+}
+
+/// Negatives of the same plan: the trigger names its columns, the trigger was
+/// broken before the plan, the plan mends it, the plan drops it.
+#[test]
+fn only_what_an_in_place_plan_breaks_is_refused_at_apply() {
+    let u = || {
+        (
+            "main.u.yml",
+            table_yaml("u", &[("x", "integer"), ("y", "integer")]),
+        )
+    };
+    let t = |columns: &[(&str, &str)]| ("main.t.yml", table_yaml("t", columns));
+    let names_columns = "CREATE TRIGGER g AFTER INSERT ON u BEGIN INSERT INTO t(a, b) VALUES \
+                         (new.x, new.y); END";
+    let positional = "CREATE TRIGGER g AFTER INSERT ON u BEGIN INSERT INTO t VALUES (new.x, new.y); \
+                      END";
+    let too_wide = "CREATE TRIGGER g AFTER INSERT ON u BEGIN INSERT INTO t VALUES (new.x, new.y, 0); \
+                    END";
+
+    // The trigger names its columns: applied.
+    let p = verdict_project(
+        "verdict-names",
+        &[t(&NARROW_T), u()],
+        names_columns,
+        &[t(&WIDE_T), u()],
+    );
+    let done = applied_without_rehearsal(&p, "");
+    assert_eq!(done.code, 0, "{}", done.said);
+    assert_eq!(
+        names(
+            &p.db,
+            "SELECT CAST(count(*) AS text) FROM pragma_table_info('t')"
+        ),
+        ["3"]
+    );
+
+    // Broken before the plan, and the plan changes something else: applied.
+    let z = |columns: &[(&str, &str)]| ("main.z.yml", table_yaml("z", columns));
+    let p = verdict_project(
+        "verdict-old",
+        &[t(&NARROW_T), u(), z(&[("k", "integer")])],
+        too_wide,
+        &[t(&NARROW_T), u(), z(&[("k", "integer"), ("m", "integer")])],
+    );
+    let done = applied_without_rehearsal(&p, "");
+    assert_eq!(done.code, 0, "{}", done.said);
+
+    // The plan mends it: applied.
+    let p = verdict_project(
+        "verdict-mends",
+        &[t(&NARROW_T), u()],
+        too_wide,
+        &[t(&WIDE_T), u()],
+    );
+    let done = applied_without_rehearsal(&p, "");
+    assert_eq!(done.code, 0, "{}", done.said);
+
+    // The plan drops the declared trigger that would break: applied.
+    let g = (
+        "main.g.yml",
+        trigger_yaml(
+            "g",
+            "u",
+            "AFTER INSERT ON u BEGIN INSERT INTO t VALUES (new.x, new.y); END",
+        ),
+    );
+    let p = verdict_project(
+        "verdict-drops",
+        &[t(&NARROW_T), u(), g],
+        "",
+        &[t(&WIDE_T), u()],
+    );
+    let done = applied_without_rehearsal(&p, "destructive");
+    assert_eq!(done.code, 0, "{}", done.said);
+
+    // An old break and a new one: refused, and only the new one is told.
+    let p = verdict_project(
+        "verdict-both",
+        &[t(&NARROW_T), u(), z(&[("k", "integer")])],
+        &format!(
+            "CREATE TRIGGER g1 AFTER INSERT ON u BEGIN INSERT INTO z VALUES (1, 2); END; {}",
+            positional.replace("TRIGGER g AFTER INSERT", "TRIGGER g2 AFTER UPDATE")
+        ),
+        &[t(&WIDE_T), u(), z(&[("k", "integer")])],
+    );
+    let done = applied_without_rehearsal(&p, "");
+    refused_at_apply(
+        &done,
+        &["an update of `u` (setting `x`, `y`, `rowid`, `_rowid_`, `oid`) does not compile"],
+    );
+    assert!(!done.said.contains("an insert into `u`"), "{}", done.said);
+}
+
+/// The kinds of in-place change beyond a column that leave a write failing: each
+/// is refused at apply with nothing changed (measured, DEC-3587.1).
+#[test]
+fn an_in_place_change_that_is_not_a_column_is_judged_at_apply_too() {
+    let t =
+        |columns: &[(&str, &str)], extra: &str| ("main.t.yml", table_yaml("t", columns) + extra);
+    let u = || {
+        (
+            "main.u.yml",
+            table_yaml("u", &[("x", "integer"), ("y", "integer")]),
+        )
+    };
+    let one = [("a", "integer")];
+
+    // A trigger made over a table that does not exist.
+    let p = verdict_project(
+        "verdict-new-trigger",
+        &[t(&one, ""), u()],
+        "",
+        &[
+            t(&one, ""),
+            u(),
+            (
+                "main.g.yml",
+                trigger_yaml(
+                    "g",
+                    "u",
+                    "AFTER INSERT ON u BEGIN INSERT INTO nothere VALUES (1); END",
+                ),
+            ),
+        ],
+    );
+    let done = applied_without_rehearsal(&p, "");
+    refused_at_apply(
+        &done,
+        &[
+            "an insert into `u` does not compile after the plan, though it did not fail before it: no such table: main.nothere",
+        ],
+    );
+
+    // The trigger that served a write into a view is dropped.
+    let view = (
+        "main.v.yml",
+        "view: main.v\ndefinition: |-\n  SELECT a FROM main.t\n".to_owned(),
+    );
+    let vi = (
+        "main.vi.yml",
+        trigger_yaml(
+            "vi",
+            "v",
+            "INSTEAD OF INSERT ON v BEGIN INSERT INTO t(a) VALUES (new.a); END",
+        ),
+    );
+    let writes_v = (
+        "main.g.yml",
+        trigger_yaml(
+            "g",
+            "u",
+            "AFTER INSERT ON u BEGIN INSERT INTO v VALUES (1); END",
+        ),
+    );
+    let p = verdict_project(
+        "verdict-drop-trigger",
+        &[t(&one, ""), u(), view.clone(), vi, writes_v.clone()],
+        "",
+        &[t(&one, ""), u(), view.clone(), writes_v],
+    );
+    let done = applied_without_rehearsal(&p, "destructive");
+    refused_at_apply(
+        &done,
+        &[
+            "an insert into `u` does not compile after the plan, though it did not fail before it: cannot modify v because it is a view",
+        ],
+    );
+
+    // An index a view names is dropped.
+    let p = verdict_project(
+        "verdict-drop-index",
+        &[t(&one, "indexes:\n  ix: {columns: [a]}\n"), u()],
+        "CREATE VIEW v AS SELECT a FROM t INDEXED BY ix",
+        &[t(&one, ""), u()],
+    );
+    let done = applied_without_rehearsal(&p, "destructive");
+    assert_ne!(done.code, 0, "{}", done.said);
+    assert!(done.said.contains("no such index: ix"), "{}", done.said);
+    assert_eq!(done.before, done.after, "the stored schema moved");
+}
+
+/// An edit of a stored type takes the check too (`Editing`), and what it edits
+/// cannot break a trigger that casts or compares the column, or a view that reads
+/// it (measured on the bundled library, DEC-3587.1).
+#[test]
+fn a_stored_type_edit_is_judged_and_breaks_neither_a_trigger_nor_a_view() {
+    let t = |ty: &str| ("main.t.yml", table_yaml("t", &[("a", ty)]));
+    let u = || {
+        (
+            "main.u.yml",
+            table_yaml("u", &[("x", "integer"), ("y", "integer")]),
+        )
+    };
+    let p = verdict_project(
+        "verdict-edit",
+        &[t("varchar(10)"), u()],
+        "INSERT INTO t VALUES ('hello'); CREATE VIEW v AS SELECT a, upper(a) AS ua FROM t; \
+         CREATE TRIGGER g AFTER INSERT ON u WHEN (SELECT count(*) FROM t WHERE a = 'hello' AND \
+         CAST(a AS text) = 'hello') > 0 BEGIN UPDATE t SET a = CAST(a AS varchar(5)) || '!'; END",
+        &[t("varchar(20)"), u()],
+    );
+    let done = applied_without_rehearsal(&p, "schema-text");
+    assert_eq!(done.code, 0, "{}", done.said);
+    assert!(
+        done.after.iter().any(|l| l.contains("\"a\" varchar(20)")),
+        "{:?}",
+        done.after
+    );
+    exec_sqlite(&p.db, "INSERT INTO u VALUES (1, 2)");
+    assert_eq!(names(&p.db, "SELECT a FROM t"), ["hello!"]);
+    assert_eq!(names(&p.db, "SELECT ua FROM v"), ["HELLO!"]);
+}
+
+/// A statement of the plan that the engine refuses on the data is refused on the
+/// copy and again at apply, so the rehearsal's refusal offers no switch either;
+/// the copy that cannot be made is the case that keeps one
+/// (`pbps_sqlite::rehearsal`'s way out).
+#[test]
+fn a_statement_the_data_refuses_is_refused_on_the_copy_and_at_apply_without_a_switch() {
+    let p = verdict_project(
+        "verdict-statement",
+        &[("main.t.yml", table_yaml("t", &NARROW_T))],
+        "INSERT INTO t VALUES (1, 1), (1, 2)",
+        &[(
+            "main.t.yml",
+            format!(
+                "{}indexes:\n  by_a:\n    columns: [a]\n    unique: true\n",
+                table_yaml("t", &NARROW_T)
+            ),
+        )],
+    );
+    let rehearsed = p.pbps(&["plan", "--db", p.db_str()]);
+    let said = format!("{}{}", stdout(&rehearsed), stderr(&rehearsed));
+    assert_ne!(code(&rehearsed), 0, "{said}");
+    assert!(said.contains("UNIQUE constraint failed"), "{said}");
+    assert!(said.contains("apply runs the plan's statements"), "{said}");
+    assert!(
+        !said.contains("--no-rehearse") && !said.contains("rehearse: false"),
+        "{said}"
+    );
+    // What the data refuses on the copy it refuses at apply: nothing moves.
+    let done = applied_without_rehearsal(&p, "constraint");
+    assert_ne!(done.code, 0, "{}", done.said);
+    assert!(
+        done.said.contains("UNIQUE constraint failed"),
+        "{}",
+        done.said
+    );
+    assert_eq!(done.before, done.after, "the stored schema moved");
+    // Negative: without the duplicate rows the same declaration is applied.
+    exec_sqlite(&p.db, "DELETE FROM t WHERE b = 2");
+    let ok = applied_without_rehearsal(&p, "constraint");
+    assert_eq!(ok.code, 0, "{}", ok.said);
+}
+
+/// The stated limit of the apply-time check (DEC-3587.1, DEC-3347.1): it asks
+/// with `query_only`, which sees a write and not each trigger of it. Where a
+/// write already failed before the plan, a second broken trigger of the same
+/// write is told by the rehearsal and not at apply. Pinned as it is, so that
+/// a change that closes the limit is seen here and in the DEC.
+#[test]
+fn a_second_broken_trigger_of_a_write_that_already_failed_is_told_by_the_rehearsal_and_not_at_apply()
+ {
+    let t = || ("main.t.yml", table_yaml("t", &[("a", "integer")]));
+    let p = verdict_project(
+        "verdict-limit",
+        &[t()],
+        "CREATE TRIGGER old AFTER INSERT ON t BEGIN INSERT INTO gone VALUES (1); END",
+        &[
+            t(),
+            (
+                "main.fresh.yml",
+                trigger_yaml(
+                    "fresh",
+                    "t",
+                    "AFTER INSERT ON t BEGIN INSERT INTO missing VALUES (1); END",
+                ),
+            ),
+        ],
+    );
+    let rehearsed = p.pbps(&["plan", "--db", p.db_str()]);
+    let said = format!("{}{}", stdout(&rehearsed), stderr(&rehearsed));
+    assert_ne!(code(&rehearsed), 0, "{said}");
+    assert!(
+        said.contains("the trigger `fresh` on `t` does not compile after the plan"),
+        "{said}"
+    );
+    let done = applied_without_rehearsal(&p, "");
+    assert_eq!(done.code, 0, "{}", done.said);
+    assert!(done.after.iter().any(|line| line.contains("fresh")));
+    // Negative: where the write did not fail before, apply refuses the same trigger.
+    let q = verdict_project(
+        "verdict-limit-negative",
+        &[t()],
+        "",
+        &[
+            t(),
+            (
+                "main.fresh.yml",
+                trigger_yaml(
+                    "fresh",
+                    "t",
+                    "AFTER INSERT ON t BEGIN INSERT INTO missing VALUES (1); END",
+                ),
+            ),
+        ],
+    );
+    let refused = applied_without_rehearsal(&q, "");
+    refused_at_apply(
+        &refused,
+        &["an insert into `t` does not compile after the plan, though it did not fail before it"],
+    );
+}
+
+/// A default that fails on some evaluations and not on others must not make an
+/// unrelated plan refused at random: the apply's check compiles and evaluates
+/// nothing (DEC-3587.1, round 3 of #3597). Measured before the fix: 14 of 40
+/// applies refused, `master` none.
+#[test]
+fn a_default_that_sometimes_fails_does_not_make_an_unrelated_in_place_plan_refused() {
+    let d = (
+        "main.d.yml",
+        "table: main.d\ncolumns:\n  a: {type: integer, default: \"(abs(CASE WHEN random() > 0 \
+         THEN -9223372036854775808 ELSE 1 END))\"}\n"
+            .to_owned(),
+    );
+    let p = verdict_project(
+        "verdict-volatile",
+        &[("main.t.yml", table_yaml("t", &NARROW_T)), d.clone()],
+        "",
+        &[("main.t.yml", table_yaml("t", &WIDE_T)), d],
+    );
+    let (plan, _) = planned(&p, "volatile.plan.json", &["--no-rehearse"]);
+    let kept = p.dir.join("volatile.db.keep");
+    std::fs::copy(&p.db, &kept).expect("a copy of the file");
+    for round in 0..20 {
+        std::fs::copy(&kept, &p.db).expect("the file as it was");
+        let out = apply_saved(&p, &plan, "");
+        assert_eq!(
+            code(&out),
+            0,
+            "round {round}: {}{}",
+            stdout(&out),
+            stderr(&out)
+        );
+    }
+    // Negative: what does not compile is still refused at apply (a trigger
+    // over a missing table: no in-place change can make a default not compile,
+    // which names no object).
+    let q = verdict_project(
+        "verdict-volatile-negative",
+        &[("main.t.yml", table_yaml("t", &NARROW_T))],
+        "",
+        &[
+            ("main.t.yml", table_yaml("t", &NARROW_T)),
+            (
+                "main.g.yml",
+                trigger_yaml(
+                    "g",
+                    "t",
+                    "AFTER INSERT ON t BEGIN INSERT INTO nothere VALUES (1); END",
+                ),
+            ),
+        ],
+    );
+    let done = applied_without_rehearsal(&q, "");
+    assert_ne!(done.code, 0, "{}", done.said);
 }

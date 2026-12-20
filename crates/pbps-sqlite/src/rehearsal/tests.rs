@@ -18,8 +18,8 @@ use super::answer::{
     verdict_of_trigger,
 };
 use super::{
-    About, Compared, Detail, Renamed, Resolution, SCRATCH_LIMIT, Unresolved, compare, explain_copy,
-    resolution, scratch, scratch_within,
+    About, Asks, Compared, Detail, FOREIGN_KEY_CHECKS, Renamed, Resolution, SCRATCH_LIMIT,
+    Unresolved, compare, explain_copy, resolution, resolution_asking, scratch, scratch_within,
 };
 use crate::TRANSACTION;
 use crate::catalog::introspect;
@@ -6872,4 +6872,124 @@ fn a_temp_text_in_the_main_catalog_stays_unread_and_the_rehearsal_does_not_fail(
             before.failing()
         );
     }
+}
+
+#[test]
+fn asking_only_what_compiles_reads_no_row_of_a_table_with_a_key() {
+    let mut db = file(
+        "CREATE TABLE p(x PRIMARY KEY); CREATE TABLE c(y REFERENCES p(x)); \
+         CREATE TABLE d(a REFERENCES p(x))",
+    );
+    db.connection()
+        .execute_batch("PRAGMA foreign_keys = OFF; INSERT INTO c VALUES (7)")
+        .expect("an orphan");
+    let copy = scratch(db.connection(), SCRATCH_LIMIT).expect("copied");
+    FOREIGN_KEY_CHECKS.with(|count| count.set(0));
+    let compiled = resolution_asking(&copy, Asks::Compiles).expect("asked");
+    assert_eq!(FOREIGN_KEY_CHECKS.with(|count| count.get()), 0);
+    assert_eq!(compiled.asked(), Asks::Compiles);
+    assert!(compiled.is_empty(), "no orphan is asked of: {compiled:?}");
+    // Negative: the whole resolution checks each table with a key, and finds
+    // the orphan row.
+    let whole = resolution(&copy).expect("asked");
+    assert_eq!(FOREIGN_KEY_CHECKS.with(|count| count.get()), 2);
+    assert_eq!(whole.asked(), Asks::CompilesAndOrphans);
+    assert!(!whole.is_empty());
+}
+
+#[test]
+fn a_write_that_stops_compiling_is_found_without_the_orphan_check() {
+    // The key's parent column loses its unique index: the engine cannot
+    // compile a write to the child (measured, DEC-3587.1), and that is still
+    // asked when orphans are not.
+    let mut db = file(
+        "CREATE TABLE p(id INTEGER PRIMARY KEY, k); CREATE UNIQUE INDEX pk ON p(k); \
+         CREATE TABLE c(y REFERENCES p(k))",
+    );
+    let copy = scratch(db.connection(), SCRATCH_LIMIT).expect("copied");
+    let before = resolution_asking(&copy, Asks::Compiles).expect("asked");
+    assert!(before.is_empty());
+    copy.execute_batch("DROP INDEX pk").expect("dropped");
+    let after = resolution_asking(&copy, Asks::Compiles).expect("asked");
+    assert!(!after.new_since(&before, &Renamed::default()).is_empty());
+    // Negative: the comparison asks what the first resolution asked, so it
+    // reads no row either.
+    FOREIGN_KEY_CHECKS.with(|count| count.set(0));
+    let compared = compare(&copy, &before, &ChangeSet::default()).expect("compared");
+    assert_eq!(FOREIGN_KEY_CHECKS.with(|count| count.get()), 0);
+    assert!(
+        compared
+            .broken
+            .iter()
+            .any(|line| line.contains("an insert into `c` does not compile")),
+        "{compared:?}"
+    );
+}
+
+/// A default that fails on some evaluations and not on others (#3587, round 3).
+const VOLATILE_DEFAULT: &str = "(abs(CASE WHEN random() > 0 THEN -9223372036854775808 ELSE 1 END))";
+
+#[test]
+fn what_compiles_is_the_same_on_every_asking_of_an_unchanged_schema() {
+    let mut db = file(&format!(
+        "CREATE TABLE d(a integer DEFAULT {VOLATILE_DEFAULT}); \
+         CREATE VIEW v AS SELECT a FROM d"
+    ));
+    let copy = scratch(db.connection(), SCRATCH_LIMIT).expect("copied");
+    let first = resolution_asking(&copy, Asks::Compiles).expect("asked");
+    assert!(first.is_empty(), "{first:?}");
+    for _ in 0..200 {
+        let again = resolution_asking(&copy, Asks::Compiles).expect("asked");
+        assert_eq!(again, first);
+    }
+    // Negative: the whole resolution evaluates the default, and answers
+    // differently from one asking to the next (one in two fail; two hundred
+    // askings that all agree would be a chance of 2^-199).
+    let answers: Vec<bool> = (0..200)
+        .map(|_| resolution(&copy).expect("asked").is_empty())
+        .collect();
+    assert!(answers.contains(&true) && answers.contains(&false));
+}
+
+#[test]
+fn compiles_runs_no_default_and_still_reports_one_that_does_not_compile() {
+    let mut db = file(
+        "CREATE TABLE fails(a DEFAULT (json('{'))); CREATE TABLE gone(a DEFAULT (nosuchfn()))",
+    );
+    let copy = scratch(db.connection(), SCRATCH_LIMIT).expect("copied");
+    let compiled = resolution_asking(&copy, Asks::Compiles).expect("asked");
+    let whole = resolution(&copy).expect("asked");
+    // A default that compiles and fails when it is run is not asked of.
+    let said_compiled = compiled.failing();
+    let gone = said_compiled
+        .iter()
+        .find(|line| line.contains("gone.a") && line.contains("nosuchfn"))
+        .expect("the default that does not compile");
+    assert!(
+        said_compiled.iter().all(|line| !line.contains("fails.a")),
+        "{said_compiled:?}"
+    );
+    // Negative: the whole resolution runs it, and says so.
+    let said = whole.failing();
+    assert!(said.iter().any(|line| line.contains("fails.a")), "{said:?}");
+    // What does not compile has the same words either way.
+    assert!(said.contains(gone), "{said:?}");
+}
+
+#[test]
+fn compiles_reports_a_view_that_does_not_resolve_in_the_words_of_the_whole_resolution() {
+    let mut db = file("CREATE TABLE t(a); CREATE VIEW v AS SELECT a FROM t");
+    let copy = scratch(db.connection(), SCRATCH_LIMIT).expect("copied");
+    assert!(
+        resolution_asking(&copy, Asks::Compiles)
+            .expect("asked")
+            .is_empty()
+    );
+    copy.execute_batch("DROP TABLE t").expect("dropped");
+    let compiled = resolution_asking(&copy, Asks::Compiles).expect("asked");
+    assert!(!compiled.is_empty());
+    assert_eq!(
+        compiled.failing(),
+        resolution(&copy).expect("asked").failing()
+    );
 }

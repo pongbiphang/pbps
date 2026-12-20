@@ -275,7 +275,8 @@ pub(in crate::engine) fn check_drop_blockers(
 /// comparison found it or a rebuild's transaction did.
 fn unresolved_on_copy(broken: &[String]) -> String {
     format!(
-        "the plan leaves objects that no longer resolve on the scratch copy:\n  {}",
+        "the plan leaves objects that no longer resolve on the scratch copy:\n  {}\n\napply takes \
+         its own check of the end of the plan, whether or not the plan was rehearsed",
         broken.join("\n  ")
     )
 }
@@ -905,7 +906,13 @@ impl PlanSession for Sqlite {
             },
             roles: None,
         };
-        let opt_out = "fix the declarations or the plan, or turn the rehearsal off with `rehearse: false` or `--no-rehearse`";
+        // No way out through the rehearsal switch is offered for what the plan
+        // itself does on the copy: the plan's statements run at apply, and
+        // apply takes its own check of the end of the plan (DEC-3587.1). It
+        // does not see everything the rehearsal sees (the limit DEC-3587.1
+        // states), so the words state that fact and promise no outcome.
+        // The switch is offered where the rehearsal cannot run for a reason of
+        // its own (a copy that cannot be made, `rehearsal::WAY_OUT`).
         let findings = match crate::rehearsal::rehearse_in::<Sqlite>(
             &mut scratch,
             None,
@@ -922,14 +929,19 @@ impl PlanSession for Sqlite {
             Err(error) => {
                 // A rebuild's transaction takes the verdict as it commits.
                 let finding = if let Some(r) = error.downcast_ref::<Rejected>() {
-                    Finding::error("rehearsal.statement", r.to_string())
+                    Finding::error(
+                        "rehearsal.statement",
+                        format!("{r}\n\napply runs the plan's statements"),
+                    )
                 } else if let Some(u) = error.downcast_ref::<crate::plan_transaction::Unresolved>()
                 {
                     Finding::error("rehearsal.resolution", unresolved_on_copy(&u.0))
                 } else {
                     return Err(error.context("the rehearsal could not be completed"));
                 };
-                return Ok(Some(Verdict::Refused(finding.remedy(opt_out))));
+                return Ok(Some(Verdict::Refused(
+                    finding.remedy("fix the declarations or the plan; nothing was written"),
+                )));
             }
         };
         if !findings.converged() {
@@ -958,9 +970,10 @@ impl PlanSession for Sqlite {
         }
         if !compared.broken.is_empty() {
             let msg = unresolved_on_copy(&compared.broken);
-            return Ok(Some(Verdict::Refused(
-                Finding::error("rehearsal.resolution", msg).remedy(opt_out),
-            )));
+            return Ok(Some(Verdict::Refused(Finding::error(
+                "rehearsal.resolution",
+                msg,
+            ))));
         }
         // What apply will hold them to is its own read of the target before the
         // statements, so the counterpart here is the read this plan made of it,
@@ -968,7 +981,7 @@ impl PlanSession for Sqlite {
         let kept = left_unwritten(plan.stored, plan.ordered.changes());
         let rewritten = rewritten_unwritten(&kept, plan.stored, &findings.modules);
         if !rewritten.is_empty() {
-            // No `opt_out` here: apply refuses the plan without the rehearsal.
+            // No switch offered here either: apply refuses the plan without the rehearsal.
             return Ok(Some(Verdict::Refused(
                 Finding::error("rehearsal.structural", rewritten_on_copy(&rewritten)).remedy(
                     "write each declaration as it should read after the plan (after a rename, \

@@ -4605,3 +4605,209 @@ Only triggers, in this decision: see the last bullet for the indexes.
   (`cannot rename to rowid alias: rowid`, `cannot rename from rowid alias: oid`;
   `ADD COLUMN` of such a name likewise); for a WITHOUT ROWID table it accepts,
   and such a table never reaches a plan. An older library may differ.
+
+<a id="dec-3587-1"></a>
+
+**DEC-3587.1. Every SQLite plan transaction takes the end-of-plan check before its commit, asked with `query_only`; the rehearsal's scratch run does not take it twice (#3587).**
+
+- **What was missing.** DEC-2950.25's verdict (`rehearsal::resolution` before the
+  first statement, `compare` before the commit) was taken only by a transaction
+  that holds a rebuild, so a plan of in-place changes had it only in the
+  rehearsal, and `--no-rehearse` left nothing to judge what it leaves. This
+  amends, by reference, the sentence at the end of DEC-2950.44's check bullet
+  ("A plan with no rebuild has no verdict at apply") and the two sentences of
+  DEC-3093.6 that say a plan made without the rehearsal "applies with" a stale
+  trigger text ("without it the plan applies with the stale text, and the next
+  write that fires it fails"): the apply now refuses it, and
+  `a_rename_a_kept_trigger_did_not_follow_is_refused_by_the_rehearsal`, which
+  DEC-3093.6 cites, pins both. Those entries are not edited.
+  Measured through the tool on a build of `origin/master` (release): a table
+  `t(a, b)` with `CREATE TRIGGER g AFTER UPDATE ON t BEGIN INSERT INTO t
+  VALUES(new.a+1, new.b); END`, a third column declared: `plan --db` refused, `plan
+  --no-rehearse` then `apply --plan` applied, and the next `UPDATE t SET a = a`
+  failed with `table t has 3 columns but 2 values were supplied`.
+- **The gate is one condition in one place**: `apply` opens its plan transaction
+  with `Verdict::Take`, and a SQLite connection then takes `resolution` right
+  after the transaction begins, under its lock, and `compare` before the commit.
+  There is no list of kinds. A transaction that holds a rebuild takes its own
+  verdict whatever the caller says (DEC-2950.25). The parameter has no default,
+  so a caller cannot skip the check without writing `Verdict::CallerTakes`, which
+  only the rehearsal's scratch run does: it takes its own verdict on a connection
+  that may write, and a second one there answered first, with less (measured on a
+  prototype: the plan-time sentence changed from "the trigger `g` on `u` does not
+  compile" to "an insert into `u` does not compile", and one more before and
+  after pair was paid). Another engine's connection has no such check
+  (`Conn::sqlite()` is `None`).
+- **Why no narrower gate.** Measured on the bundled library (3.54.1), the
+  in-place statements the emitter writes, each with the write or the `SELECT` that
+  fires a trigger or reads a view, before and after: `ADD COLUMN` breaks a
+  trigger of another table that inserts by position or `INSERT .. SELECT *` into
+  a fixed-width table; `DROP COLUMN` breaks a positional insert (a trigger or view
+  that names the column is refused by the engine itself); `DROP TABLE` leaves a
+  view or a trigger of another table that reads or writes it; `DROP INDEX` leaves
+  a view that names it `INDEXED BY` and a trigger's `ON CONFLICT(a)` that needed a
+  unique index; dropping or re-creating a view leaves what reads it; creating or
+  replacing a trigger is accepted whatever its body names, and it fails when it
+  fires; dropping the `INSTEAD OF` trigger of a view leaves the write that reaches
+  the view (`cannot modify v because it is a view`). Renaming a column or a table
+  (the engine rewrites triggers and views), adding an index, adding or dropping a
+  check or a foreign key, `SET`/`DROP NOT NULL` and creating a table (which can
+  only mend a trigger that named it) break nothing. A gate on "the plan changes a
+  table's columns" would leave the trigger, the dropped `INSTEAD OF` trigger and
+  the dropped index unjudged: through the tool, with the rehearsal off, those
+  three applied and left a write failing, and are now refused. A drop of a column,
+  a table or a view that a trigger reads is also stopped at plan time by
+  `drop_blockers` and `module_dependents`, which this does not touch.
+- **A stored-type edit takes it, and cannot break what it was measured against.**
+  An edit of a column's stored type (`varchar(10)` to `varchar(20)`, no value
+  moves) under a trigger whose `WHEN` compares the column and whose body
+  `CAST`s it, and under a view that reads and `upper()`s it, applied with the
+  check, the trigger fired afterwards (`hello` became `hello!`) and the view
+  answered (`HELLO!`): `a_stored_type_edit_is_judged_and_breaks_neither_a_trigger_nor_a_view`.
+- **Asked with `query_only`, as a rebuild's is.** The isolation that names a
+  trigger changes the schema inside a savepoint (DEC-3347.1), and the target's own
+  connection is not made to do that for a check. So the words are the rebuild's:
+  they name the write, not the trigger (`an insert into `u` does not compile
+  after the plan, though it did not fail before it: table t has 3 columns but 2
+  values were supplied`), and the line under `Unresolved` is the one the rebuild
+  path gives, with `Nothing has been applied — the transaction was rolled back.`
+  No route is named. `Connection::asking` in `pbps-db` and
+  `ForeignKeysOff::enforcing` are one guard (`ask_with`) with one difference,
+  whether enforcement is turned on while the question runs; `query_only` is read,
+  set, and read back on every exit, unwinding included, and a connection on which
+  it cannot be confirmed restored is closed, as before.
+- **What it does not blame.** The comparison is of what resolved before the plan
+  with what resolves after it, each by its own key (DEC-3347.1): a trigger broken
+  before the plan, with an unrelated in-place change, is applied; a plan that
+  mends it, or drops it, is applied; an old break and a new one: only the new one
+  is told. Measured through the tool with the rehearsal off. Temp triggers and
+  attached databases are not read (DEC-3347.1's table): the apply's connection
+  opens one file and attaches nothing.
+- **What it leaves.** Nothing but the ledger. A refused apply records its failure
+  entry in the ledger, as the rebuild's refusal does, so the file is not byte for
+  byte as it was; the stored schema and the rows are
+  (`an_in_place_plan_with_the_rehearsal_off_that_breaks_a_trigger_is_refused_at_apply`).
+  After an applied plan the stored text equals what the same statement leaves
+  without the check, and `query_only` and foreign keys read as they were
+  (`the_check_leaves_no_residue_in_the_stored_schema`).
+- **Cost, in tables and in rows.** Tables: measured with timers around the two
+  calls in a prototype of this design (release build, one added column, N tables
+  each with one trigger, a call count of 1 each): one `resolution` and one
+  `compare` take 1.1 and 1.1 ms at 100 tables, 4.0 and 4.0 ms at 400, 15.8 and
+  15.7 ms at 1,600, against whole applies of about 0.13, 0.22 and 0.3 s, so about
+  2 %, 4 % and 10 %; linear in the tables. Rows: the first form of the check also
+  ran `PRAGMA foreign_key_check` once for each table with a key, in each of the two
+  calls, which reads every row of the child. Measured on a database with one
+  parent of 1,000 rows and one child with a key to it (release build, bundled
+  library; the same pragma timed on a copy through the system library 3.46.1): 23
+  ms for 1,000,000 child rows and 0.23 s for 10,000,000, with or without an index
+  on the child's key, so the pair cost about 0.05 s and 0.45 s of every apply of
+  an unrelated `ADD COLUMN`. Whole applies, minimum of five runs on the same
+  file (the runs themselves vary by more than the small figures, so only the
+  10,000,000 row case without the index is a signal): at 10,000,000 child rows
+  `origin/master` 0.40 s, the first form 1.22 s, this form 0.45 s; at 1,000,000
+  0.16, 0.20 and 0.17 s; at 10,000 rows no difference. The in-place check now
+  asks only what compiles (below, and the bullet on evaluation), so it reads no row of any table: the call count
+  of `foreign_key_check` is 0 for an apply of an in-place plan, down from two for
+  each table with a key
+  (`asking_only_what_compiles_reads_no_row_of_a_table_with_a_key`). The scan stays
+  the rebuild's. The plan-time rehearsal's own `resolution` and `compare` on the
+  scratch copy do run the scan, once each, as they did before this change: that
+  cost is in the plan, on a copy in memory, and is not changed here. The whole apply of the built
+  form at 1,600 tables took 0.32 to 0.56 s in three runs against 0.25 to 0.40 s without
+  the check, which is inside the noise of a run.
+- **What is asked of the keys: a transaction with enforcement on is not asked for
+  orphans.** The orphan scan was built for a rebuild, which runs with enforcement
+  off and can leave an orphan (DEC-2950.25). A plain or an editing transaction
+  runs with enforcement on, and the engine answers an orphan at the statement, or
+  at the commit where a key is deferred. Measured on the bundled library
+  (`PRAGMA foreign_key_check` after each plan; a refused statement or commit
+  leaves the data as it was): `DROP TABLE` of a parent with rows in the child:
+  `FOREIGN KEY constraint failed` (with the key deferred, at the `COMMIT`); of a
+  parent whose child is empty: applied, no orphan; renaming a table or a column on
+  either side, `ADD COLUMN` (a `REFERENCES` column with a default other than null
+  is refused by the engine), `DROP COLUMN` of a column of the key or of an
+  unrelated one, creating an index, adding a check, `SET NOT NULL`, dropping a
+  foreign key, creating a table: no orphan afterwards. A stored-type edit of the
+  child's or the parent's key column (`integer` to `bigint`, `text` to
+  `varchar(5)`) writes the schema text and no row, and left no orphan; one that
+  would move an affinity is a rebuild. Dropping the unique index a key to a
+  parent column needs leaves the key unusable (`foreign key mismatch`), which is a
+  write that no longer compiles and is asked. So the in-place verdict asks
+  `Asks::Compiles` (everything compiled, nothing evaluated: no row read, no default run, no view stepped) and the rebuild asks
+  `Asks::CompilesAndOrphans`, as before; `compare` asks what its `before` asked.
+  The parameter is a typed value of `resolution_asking`, not a boolean, and the
+  transaction names it where it takes the check (`resolved_before`), never by
+  reading SQL text.
+- **No switch is offered for what the plan does on the copy.** The rehearsal's
+  refusal of a statement that the data refuses, or of a plan that leaves a write
+  that no longer compiles, used to end by offering `rehearse: false` or
+  `--no-rehearse`; with this decision following it moved the refusals measured
+  to apply and added a failure entry (but see the limit, below). The sites on SQLite: `rehearsal.statement`
+  (a statement the data refuses on the copy runs at apply as it did there:
+  `a_statement_the_data_refuses_is_refused_on_the_copy_and_at_apply_without_a_switch`),
+  and `rehearsal.resolution` from the compare or from a rebuild's transaction
+  (the refusal at apply is `refused_at_apply`): both now state the facts and
+  say, as a fact, that apply takes its own check of the end of the plan whether or
+  not the plan was rehearsed (not that it refuses the same plan, which the limit
+  below shows is not so), or, for a statement, that apply runs the plan's
+  statements (not that the data refuses them there too: rows written between the
+  plan and a later apply can lift a refusal), and name no route. The switch
+  stays where the rehearsal cannot run for a reason of its own: a copy over the
+  size limit, one that grew while it was copied, a database busy for the whole
+  wait (`rehearsal::WAY_OUT`, unchanged). The PostgreSQL and SQL Server sites
+  (`rehearsal/connected.rs`) are untouched: those engines take no check at apply.
+- **A stated limit: the apply-time check does not see everything the rehearsal
+  sees.** The rehearsal asks on a copy that may write and asks each trigger
+  alone; apply asks with `query_only`, which sees a write and not each trigger of
+  it (DEC-3347.1's read-only limit, `a_read_only_connection_cannot_tell_a_second_broken_trigger_of_one_write`).
+  Where a write already failed before the plan, a second broken trigger of the
+  same write is not told at apply. Measured through the tool (release build,
+  bundled 3.54.1): `old` (`AFTER INSERT ON t BEGIN INSERT INTO gone VALUES (1); END`,
+  already broken in the database) and a declared `fresh` (`AFTER INSERT ON t BEGIN
+  INSERT INTO missing VALUES (1); END`): `plan --db` is refused with
+  ``the trigger `fresh` on `t` does not compile after the plan: no such table: main.missing``;
+  `plan --no-rehearse` then `apply` applied it (exit 0, `fresh` stored). Where the
+  write did not fail before, the same trigger is refused at apply. Pinned as
+  present behaviour, by name, in
+  `a_second_broken_trigger_of_a_write_that_already_failed_is_told_by_the_rehearsal_and_not_at_apply`;
+  a change that closes the limit changes that test and this bullet.
+- **Compiled, never evaluated (round 3 of #3597).** The first form of the in-place
+  check was said to "only compile" and did not: `resolution` stepped
+  `SELECT (<default>)` for every stored default and `SELECT * FROM <view> LIMIT 0`
+  for every view. What the engine does for each question, `Asks::Compiles` after
+  this decision: prepared, and nothing else is stepped but the catalog (pragmas and
+  `sqlite_schema`, deterministic reads that run no user expression). Views,
+  tables' writes, triggers' `UPDATE OF` lists and the key's insert: prepared (the
+  trigger isolation is DDL). Defaults: **were stepped, now prepared.** A default
+  that fails on some evaluations (`abs(CASE WHEN random() > 0 THEN
+  -9223372036854775808 ELSE 1 END)`, integer overflow; `json(CASE WHEN random() > 0
+  THEN '{' ELSE '1' END)`, malformed JSON) answers differently on two askings of
+  an unchanged schema: 115 of 200 and 99 of 200 evaluations failed in a loop on the
+  bundled library, while a `SELECT * FROM v LIMIT 0` over the same expression
+  (plain, ordered, grouped, distinct, compound, materialized, windowed, over rows)
+  failed in none of 200 (`LIMIT 0` evaluates nothing, measured; a view is
+  prepared all the same, so that no question of this verdict steps anything).
+  Through the tool, a table with the first default and an unrelated `ADD COLUMN`
+  on another, `plan --no-rehearse` then `apply`, 40 applies on copies of one file:
+  `origin/master` refused 0, the first form refused 14 and, on a second run, 6
+  (words: ``the default of `d.a` cannot be evaluated after the plan: integer
+  overflow``), and this form refused 0. No in-place change can make a default not
+  compile (it names no object), so nothing is lost by not stepping it; what does
+  not compile after a plan is still refused
+  (`a_default_that_sometimes_fails_does_not_make_an_unrelated_in_place_plan_refused`,
+  its negative; `what_compiles_is_the_same_on_every_asking_of_an_unchanged_schema`,
+  with the whole resolution as the negative, which disagrees with itself;
+  `compiles_runs_no_default_and_still_reports_one_that_does_not_compile`, which
+  shows a prepare gives a missing function the evaluation's own words). A question
+  that can differ run to run does not belong in a before and after comparison.
+  **Not changed here, and stated:** the whole resolution (`CompilesAndOrphans`) of
+  a rebuild and the plan-time rehearsal still evaluates defaults, as on
+  `origin/master`, and has the same false refusal there: a rebuild beside such a
+  default, 10 of 40 refused on `master` and 11 of 40 on this branch; the
+  rehearsed `plan --db` of an in-place plan, 5 of 40 on `master` and 9 of 40 here.
+  Not stepping it there would stop the rebuild from refusing a default that fails
+  every time: a rebuild that restates a column's default as `json('{')` is
+  refused on `master` with ``the default of `t.y` cannot be evaluated after the
+  plan: malformed JSON``, which a prepare does not say. That is a change of what
+  the rebuild verdict catches and is left to the maintainer.
