@@ -1767,80 +1767,8 @@ pub fn creation_order_with(
         .iter()
         .map(|(name, module)| (name, (lexis.code_only)(&module.definition)))
         .collect();
-    let quoted = lexis.quoted_identifiers;
-    let continues = lexis.continues_ident;
-    let reserved = lexis.reserved;
-    let bare_rank = lexis.bare_rank;
-
-    // The edges for one comparison. Only the scanned ones move with it:
-    // `depends_on:` and a trigger's target are identities, not text.
-    let needs_among = |pending: &[ModuleId], case: Case| {
-        let mut needs: BTreeMap<ModuleId, BTreeSet<ModuleId>> = BTreeMap::new();
-        for name in pending {
-            let code = &lexed[name];
-            // A bare word resolves in the *first* schema of the lookup path
-            // that holds the name, so among the candidates sharing one only
-            // the best-placed is what the word can mean; an edge to another
-            // is invented, and one such edge closed a cycle that emitted a
-            // view before the one it selects from (DECISIONS 317).
-            let mut nearest: BTreeMap<String, usize> = BTreeMap::new();
-            for other in pending {
-                if other == name {
-                    continue;
-                }
-                if let Some(referenced) = other.referenced_name()
-                    && let Some(rank) = bare_rank(name.schema(), other.schema())
-                {
-                    nearest
-                        .entry(cased(&referenced.name, case))
-                        .and_modify(|best| *best = (*best).min(rank))
-                        .or_insert(rank);
-                }
-            }
-            let mut set: BTreeSet<ModuleId> = BTreeSet::new();
-            for other in pending {
-                if other == name {
-                    continue;
-                }
-                let declared = deps.get(name).is_some_and(|d| d.contains(other));
-                // A trigger's target is not named in its definition — the
-                // emitter writes it into the `ON` clause — so the identity's
-                // own table has to be read directly. It matters only when the
-                // target is itself a module: a trigger on a view has to be
-                // created after that view.
-                let attached = name
-                    .attached_to()
-                    .is_some_and(|t| other.referenced_name().as_ref() == Some(t));
-                // The scan matches a *name*, and where a kind overloads a name
-                // is not an identity (ADR-0009 §1). So `app.f` in a routine's
-                // body matches every `app.f(...)`: between the overloads of one
-                // name an automatic edge would order each against all its
-                // siblings, and a body that mentions its own name — a recursive
-                // overload, or two that call each other one way — would make a
-                // cycle out of them. `depends_on:` could not repair that,
-                // because it adds an edge and cannot remove one. Among the
-                // modules that share a routine's name, therefore, only
-                // `depends_on:` orders (DECISIONS 212).
-                //
-                // A trigger is named by nothing, so nothing can reference it.
-                let sibling = matches!(name, ModuleId::Routine(_))
-                    && other.referenced_name() == name.referenced_name();
-                let referenced = !sibling
-                    && other.referenced_name().is_some_and(|n| {
-                        let bare = bare_rank(name.schema(), other.schema())
-                            .is_some_and(|rank| nearest.get(&cased(&n.name, case)) == Some(&rank));
-                        references_in(code, &n, case, quoted, continues, reserved, bare)
-                    });
-                if declared || attached || referenced {
-                    set.insert(other.clone());
-                }
-            }
-            // A trigger on a *table* plays no part here: tables are created by
-            // an earlier ordering class in any case.
-            needs.insert(name.clone(), set);
-        }
-        needs
-    };
+    let needs_among =
+        |pending: &[ModuleId], case: Case| needs_among(&lexed, deps, lexis, pending, case);
 
     // Kahn's algorithm, emitting every ready module each round in name order so
     // that two runs over the same declarations produce the same plan.
@@ -1868,21 +1796,37 @@ pub fn creation_order_with(
             break;
         }
         let needs = needs_among(&pending, case);
+        // Each round emits every module whose needs were all placed in an
+        // earlier round, in name order. The count of needs still unplaced is
+        // kept per module, so a round looks at the modules a placement
+        // released and not at every pending one (a chain of N modules is N
+        // rounds, #3557).
+        let position: BTreeMap<&ModuleId, usize> =
+            pending.iter().enumerate().map(|(at, n)| (n, at)).collect();
+        let mut waiting: Vec<usize> = pending.iter().map(|n| needs[n].len()).collect();
+        let mut needed_by: Vec<Vec<usize>> = vec![Vec::new(); pending.len()];
+        for (at, n) in pending.iter().enumerate() {
+            for d in &needs[n] {
+                needed_by[position[d]].push(at);
+            }
+        }
+        let mut ready: Vec<usize> = (0..pending.len()).filter(|&at| waiting[at] == 0).collect();
         let mut done: BTreeSet<ModuleId> = BTreeSet::new();
-        loop {
-            let ready: Vec<ModuleId> = pending
-                .iter()
-                .filter(|n| !done.contains(*n))
-                .filter(|n| needs[*n].iter().all(|d| done.contains(d)))
-                .cloned()
-                .collect();
-            if ready.is_empty() {
-                break;
+        while !ready.is_empty() {
+            // `pending` is in name order and so are the indexes.
+            ready.sort_unstable();
+            let mut released = Vec::new();
+            for &at in &ready {
+                out.push(pending[at].clone());
+                done.insert(pending[at].clone());
+                for &user in &needed_by[at] {
+                    waiting[user] -= 1;
+                    if waiting[user] == 0 {
+                        released.push(user);
+                    }
+                }
             }
-            for n in ready {
-                out.push(n.clone());
-                done.insert(n);
-            }
+            ready = released;
         }
         pending.retain(|n| !done.contains(n));
     }
@@ -1891,6 +1835,205 @@ pub fn creation_order_with(
     // word inside the plan's transaction.
     out.extend(pending);
     out
+}
+
+/// What one definition's code mentions, read once under one [`Case`]: the
+/// answers [`references_in`] gives for every name, as sets to ask.
+///
+/// [`references_in`] reads the whole definition for each name it is asked
+/// about, so asking it of N modules about N names read every definition N
+/// times (#3557). The two forms it accepts are decided by the tokens alone,
+/// so they are collected here once, by the same rules (a dot beside a name
+/// makes it part of a longer path, DECISIONS 239; whole names, #2436), and a
+/// name is then looked up in them.
+struct Mentions {
+    /// `schema.leaf`, as written, where no dot comes before the schema or after
+    /// the leaf.
+    qualified: BTreeSet<(String, String)>,
+    /// Each bare name (no dot beside it), and whether any of its spellings was
+    /// delimited, which is the only way a reserved word counts (DECISIONS 316).
+    bare: BTreeMap<String, bool>,
+    /// Every name the code holds, anywhere: a name outside this set is
+    /// mentioned in no form, which is what bounds the candidates to look up.
+    words: BTreeSet<String>,
+}
+
+impl Mentions {
+    fn of(
+        code: &str,
+        case: Case,
+        quoted: &[(char, char)],
+        continues: fn(char) -> bool,
+    ) -> Mentions {
+        #[cfg(any(test, feature = "count-index-builds"))]
+        DEFINITION_LEXES.with(|count| count.set(count.get() + 1));
+        let mut tokens = code_tokens(code, quoted, continues);
+        for token in &mut tokens {
+            if let CodeToken::Name(word, _) = token {
+                *word = cased(word, case);
+            }
+        }
+        let dot_before = |i: usize| i > 0 && matches!(tokens[i - 1], CodeToken::Dot);
+        let dot_after = |i: usize| matches!(tokens.get(i + 1), Some(CodeToken::Dot));
+        let mut found = Mentions {
+            qualified: BTreeSet::new(),
+            bare: BTreeMap::new(),
+            words: BTreeSet::new(),
+        };
+        for i in 0..tokens.len().saturating_sub(2) {
+            if let [CodeToken::Name(a, _), CodeToken::Dot, CodeToken::Name(b, _)] =
+                &tokens[i..i + 3]
+                && !dot_before(i)
+                && !dot_after(i + 2)
+            {
+                found.qualified.insert((a.clone(), b.clone()));
+            }
+        }
+        for (i, token) in tokens.iter().enumerate() {
+            if let CodeToken::Name(word, delimited) = token {
+                found.words.insert(word.clone());
+                if !dot_before(i) && !dot_after(i) {
+                    *found.bare.entry(word.clone()).or_insert(false) |= *delimited;
+                }
+            }
+        }
+        found
+    }
+
+    /// [`references_in`]'s answer for `name`: the qualified form, then (where
+    /// `bare` says the engine would look) the bare one.
+    fn names(&self, name: &ObjectName, case: Case, reserved: fn(&str) -> bool, bare: bool) -> bool {
+        let leaf = cased(&name.name, case);
+        if self
+            .qualified
+            .contains(&(cased(&name.schema, case), leaf.clone()))
+        {
+            return true;
+        }
+        bare && self
+            .bare
+            .get(&leaf)
+            .is_some_and(|delimited| *delimited || !reserved(&name.name.to_ascii_lowercase()))
+    }
+}
+
+#[cfg(any(test, feature = "count-index-builds"))]
+thread_local! {
+    static DEFINITION_LEXES: std::cell::Cell<usize> = const { std::cell::Cell::new(0) };
+}
+
+/// How many times this thread has read a definition's tokens for the modules
+/// a definition names ([`creation_order_with`]): the cost the order pass pays
+/// per module and no longer per pair of modules (#3557).
+#[cfg(any(test, feature = "count-index-builds"))]
+pub fn definition_lexes() -> usize {
+    DEFINITION_LEXES.with(std::cell::Cell::get)
+}
+
+/// The edges of one comparison among `pending`, by the rules of
+/// [`creation_order_with`]. Only the scanned ones move with `case`:
+/// `depends_on:` and a trigger's target are identities, not text.
+///
+/// Each definition is read once, and the modules it can name are found by the
+/// names it holds, not by asking it about every other module.
+fn needs_among(
+    lexed: &BTreeMap<&ModuleId, String>,
+    deps: &ModuleDeps,
+    lexis: &Lexis<'_>,
+    pending: &[ModuleId],
+    case: Case,
+) -> BTreeMap<ModuleId, BTreeSet<ModuleId>> {
+    let (quoted, continues, reserved, bare_rank) = (
+        lexis.quoted_identifiers,
+        lexis.continues_ident,
+        lexis.reserved,
+        lexis.bare_rank,
+    );
+    // The modules a name can mean, by their name under this fold.
+    let mut named: BTreeMap<String, Vec<usize>> = BTreeMap::new();
+    let mut by_target: BTreeMap<ObjectName, Vec<usize>> = BTreeMap::new();
+    for (at, other) in pending.iter().enumerate() {
+        if let Some(referenced) = other.referenced_name() {
+            named
+                .entry(cased(&referenced.name, case))
+                .or_default()
+                .push(at);
+            by_target.entry(referenced).or_default().push(at);
+        }
+    }
+    let position: BTreeMap<&ModuleId, usize> =
+        pending.iter().enumerate().map(|(at, m)| (m, at)).collect();
+
+    let mut needs: BTreeMap<ModuleId, BTreeSet<ModuleId>> = BTreeMap::new();
+    for (me, name) in pending.iter().enumerate() {
+        let mut wanted: BTreeSet<usize> = BTreeSet::new();
+        // `depends_on:` is an identity, not text.
+        if let Some(declared) = deps.get(name) {
+            wanted.extend(declared.iter().filter_map(|d| position.get(d).copied()));
+        }
+        // A trigger's target is not named in its definition — the emitter
+        // writes it into the `ON` clause — so the identity's own table has to
+        // be read directly. It matters only when the target is itself a
+        // module: a trigger on a view has to be created after that view.
+        if let Some(target) = name.attached_to() {
+            wanted.extend(by_target.get(target).into_iter().flatten().copied());
+        }
+        // The scan: what the definition holds, looked up among the modules
+        // that bear such a name.
+        let mentions = Mentions::of(&lexed[name], case, quoted, continues);
+        // A bare word resolves in the *first* schema of the lookup path that
+        // holds the name, so among the candidates sharing one only the
+        // best-placed is what the word can mean; an edge to another is
+        // invented, and one such edge closed a cycle that emitted a view
+        // before the one it selects from (DECISIONS 317).
+        let mut nearest: BTreeMap<&str, Option<usize>> = BTreeMap::new();
+        for word in &mentions.words {
+            let Some(candidates) = named.get(word) else {
+                continue;
+            };
+            let best = *nearest.entry(word).or_insert_with(|| {
+                candidates
+                    .iter()
+                    .filter(|&&at| at != me)
+                    .filter_map(|&at| bare_rank(name.schema(), pending[at].schema()))
+                    .min()
+            });
+            for &at in candidates {
+                let other = &pending[at];
+                // The scan matches a *name*, and where a kind overloads a name
+                // is not an identity (ADR-0009 §1). So `app.f` in a routine's
+                // body matches every `app.f(...)`: between the overloads of one
+                // name an automatic edge would order each against all its
+                // siblings, and a body that mentions its own name — a
+                // recursive overload, or two that call each other one way —
+                // would make a cycle out of them. `depends_on:` could not
+                // repair that, because it adds an edge and cannot remove one.
+                // Among the modules that share a routine's name, therefore,
+                // only `depends_on:` orders (DECISIONS 212).
+                //
+                // A trigger is named by nothing, so nothing can reference it.
+                let sibling = matches!(name, ModuleId::Routine(_))
+                    && other.referenced_name() == name.referenced_name();
+                if at == me || sibling {
+                    continue;
+                }
+                let Some(n) = other.referenced_name() else {
+                    continue;
+                };
+                let bare =
+                    bare_rank(name.schema(), other.schema()).is_some_and(|rank| best == Some(rank));
+                if mentions.names(&n, case, reserved, bare) {
+                    wanted.insert(at);
+                }
+            }
+        }
+        wanted.remove(&me);
+        needs.insert(
+            name.clone(),
+            wanted.into_iter().map(|at| pending[at].clone()).collect(),
+        );
+    }
+    needs
 }
 
 /// Problems that need the whole schema to see, and no dialect.
@@ -3731,3 +3874,6 @@ mod tests {
         assert!(check_names(&schema)[0].contains("empty definition"));
     }
 }
+
+#[cfg(test)]
+mod needs_oracle;
