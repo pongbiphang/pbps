@@ -2625,3 +2625,42 @@ a discriminator over the edges, and it replaces them.
   a fixture object that has no row. The two table tests then drop what the plan refuses and
   apply. `a_stored_tree_names_a_relation_by_its_oid_and_a_space` pins the delimiter on the
   text each server prints and on made-up text for the prefix case.
+
+<a id="dec-3557-1"></a>
+
+**DEC-3557.1. The last-column rule reads one table's columns from the identity file by a scan, and builds no index per step (#3557).**
+
+- **What it was.** `last_column::requirements` built two `IdsIndex`es per added or dropped
+  column of a plan on an engine that refuses a table's last column (SQLite, SQL Server), so a
+  plan of N tables built `4N + 12` indexes and took 11 to 16 s at 1,600 tables (about 250 s at
+  6,400), twice over: in the schedule and in the final check. The rule asks of the table's
+  columns and of nothing else (`replacement` read only `columns_of`).
+- **What it is now.** One rule, `last_column::replacement`, asks the identities one question,
+  `ColumnsOfTable::columns_of_table` (the columns recorded under a table, by uid), and two
+  callers answer it differently on purpose. **The per-step `requirements` scans:**
+  `IdsFile::columns_of_table` reads the file's columns once and keeps the table's, in uid
+  order, which is `IdsIndex::columns_of`'s answer; a step asks about one table, and a build
+  per step was the whole cost. **The differ's pass (`order::last_column::order`) indexes:** it
+  asks of every table a plan drops from, so it builds its two `IdsIndex`es once and asks
+  them per table; a scan per table there is quadratic in those tables (measured: the pass
+  alone 4.2 ms / 64 ms / 1.26 s at 400 / 1,600 / 6,400 tables dropping a column each, 1.0 /
+  4.5 / 29 ms with the indexes, the same calls). The first form of this change gave the pass
+  the scan and was wrong. Nothing is cached across calls. The columns of one table are
+  **not** a range of `IdsFile.columns`: it is ordered by uid, and a uid says nothing of its
+  table. Pinned by `the_identity_indexes_a_plan_builds_do_not_grow_with_its_tables` (builds
+  constant, and the per-step scans proportional to the steps) and
+  `the_differs_pass_builds_two_indexes_and_scans_for_no_table` (two builds, no scan, for 4 and
+  for 40 tables); the counters are `index_builds()` and `table_scans()` in `pbps-model::ids`
+  behind the `count-index-builds` feature.
+- **Why no cache.** A cache of the index in the `IdsFile` or beside it would go stale: the
+  file's fields are public and written directly at about 180 places, so no cache of it can
+  be kept right. An index held by `Snapshot` would be safe (a `&IdsFile` cannot change under
+  it) and was not done: `Snapshot` is built by struct literal at about 80 production and 300
+  test sites. Do not add a cache to `IdsFile`; if the scan itself must go (it is still one
+  pass over the file per step), the design is a `ColumnRef`-ordered map that `IdsFile` keeps
+  behind its writers, which is a change of the type and is its own issue.
+- **Measured** (release build, offline SQLite plan, one added column per table, three
+  runs): 400 tables 1.1 to 1.3 s before, 0.32 to 0.40 s after; 1,600 tables 14.0 to 16.1 s
+  before, 2.2 to 2.7 s after; 6,400 tables 33 to 47 s after (241 to 290 s before, measured on
+  the earlier build of #3557). The plans are byte for byte the same apart from `created_at`
+  (the same checksum).

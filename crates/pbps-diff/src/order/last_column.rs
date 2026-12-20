@@ -65,6 +65,8 @@ pub(crate) fn order(
     if tables.is_empty() {
         return Vec::new();
     }
+    // One index of each side for all the tables of the pass: a scan of the file
+    // for each table is quadratic in the tables a plan drops from (#3557).
     let (base_ids, declared_ids) = (base.ids.index(), declared.ids.index());
     let mut refused = Vec::new();
     for (was, now) in tables {
@@ -290,6 +292,86 @@ mod tests {
                 }
             })
             .collect()
+    }
+
+    /// `tables` tables `main.t0..` of two columns, each dropping its second, as
+    /// the differ's pass is asked of them: the identity indexes it builds and
+    /// the scans of the file it makes (#3557).
+    fn pass_over(tables: usize) -> (usize, usize) {
+        let (mut base, mut declared) = (Schema::default(), Schema::default());
+        let mut intents = Vec::new();
+        for n in 0..tables {
+            let name: TableName = format!("main.t{n}").parse().unwrap();
+            for (schema, columns) in [(&mut base, &["a", "b"][..]), (&mut declared, &["a"][..])] {
+                let mut table = Table::default();
+                for column in columns {
+                    table
+                        .columns
+                        .insert((*column).into(), Column::new("integer".parse().unwrap()));
+                }
+                schema.tables.insert(name.clone(), table);
+            }
+            intents.push(Intent::DropColumn {
+                column: format!("main.t{n}.b").parse().unwrap(),
+                reason: "gone".parse().unwrap(),
+            });
+        }
+        let base_ids = resolve(&base, &IdsFile::default(), &[], &ctx())
+            .unwrap()
+            .ids;
+        let declared_ids = resolve(&declared, &base_ids, &intents, &ctx())
+            .unwrap_or_else(|blocked| panic!("{blocked:?}"))
+            .ids;
+        let mut planned = diffed(
+            &REFUSES,
+            &(
+                base.clone(),
+                base_ids.clone(),
+                declared.clone(),
+                declared_ids.clone(),
+            ),
+        )
+        .unwrap();
+        assert_eq!(
+            planned
+                .iter()
+                .filter(|p| matches!(&p.change, Change::Column(ColumnChange::DropColumn { .. })))
+                .count(),
+            tables
+        );
+        let (builds, scans) = (
+            pbps_model::ids::index_builds(),
+            pbps_model::ids::table_scans(),
+        );
+        let refused = order(
+            &mut planned,
+            crate::Side {
+                schema: &base,
+                ids: &base_ids,
+            },
+            crate::Side {
+                schema: &declared,
+                ids: &declared_ids,
+            },
+            &REFUSES,
+        );
+        assert!(refused.is_empty());
+        (
+            pbps_model::ids::index_builds() - builds,
+            pbps_model::ids::table_scans() - scans,
+        )
+    }
+
+    /// The pass asks of many tables, so it builds its two indexes once and
+    /// scans the file for none of them: a scan for each table is quadratic in
+    /// the tables a plan drops from (#3557). A build count alone cannot see a
+    /// scan, so both are held: two builds (one for each side) and no scan, for
+    /// 4 tables and for 40.
+    #[test]
+    fn the_differs_pass_builds_two_indexes_and_scans_for_no_table() {
+        for tables in [4, 40] {
+            assert_eq!(pass_over(tables), (2, 0), "{tables} tables");
+        }
     }
 
     fn plan(dialect: &Engine, was: &[&str], now: &[&str]) -> Vec<String> {
