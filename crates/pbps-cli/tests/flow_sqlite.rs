@@ -10510,7 +10510,7 @@ fn an_in_place_plan_with_the_rehearsal_off_that_breaks_a_trigger_is_refused_at_a
     // switch, which only moves it to apply (DEC-3587.1).
     let said = format!("{}{}", stdout(&rehearsed), stderr(&rehearsed));
     assert!(
-        said.contains("apply takes the same check of the end of the plan, rehearsed or not"),
+        said.contains("apply takes its own check of the end of the plan, whether or not the plan was rehearsed"),
         "{said}"
     );
     assert!(
@@ -10771,10 +10771,7 @@ fn a_statement_the_data_refuses_is_refused_on_the_copy_and_at_apply_without_a_sw
     let said = format!("{}{}", stdout(&rehearsed), stderr(&rehearsed));
     assert_ne!(code(&rehearsed), 0, "{said}");
     assert!(said.contains("UNIQUE constraint failed"), "{said}");
-    assert!(
-        said.contains("the statements run at apply as they did on the copy"),
-        "{said}"
-    );
+    assert!(said.contains("apply runs the plan's statements"), "{said}");
     assert!(
         !said.contains("--no-rehearse") && !said.contains("rehearse: false"),
         "{said}"
@@ -10792,4 +10789,63 @@ fn a_statement_the_data_refuses_is_refused_on_the_copy_and_at_apply_without_a_sw
     exec_sqlite(&p.db, "DELETE FROM t WHERE b = 2");
     let ok = applied_without_rehearsal(&p, "constraint");
     assert_eq!(ok.code, 0, "{}", ok.said);
+}
+
+/// The stated limit of the apply-time check (DEC-3587.1, DEC-3347.1): it asks
+/// with `query_only`, which sees a write and not each trigger of it. Where a
+/// write already failed before the plan, a second broken trigger of the same
+/// write is told by the rehearsal and not at apply. Pinned as it is, so that
+/// a change that closes the limit is seen here and in the DEC.
+#[test]
+fn a_second_broken_trigger_of_a_write_that_already_failed_is_told_by_the_rehearsal_and_not_at_apply()
+ {
+    let t = || ("main.t.yml", table_yaml("t", &[("a", "integer")]));
+    let p = verdict_project(
+        "verdict-limit",
+        &[t()],
+        "CREATE TRIGGER old AFTER INSERT ON t BEGIN INSERT INTO gone VALUES (1); END",
+        &[
+            t(),
+            (
+                "main.fresh.yml",
+                trigger_yaml(
+                    "fresh",
+                    "t",
+                    "AFTER INSERT ON t BEGIN INSERT INTO missing VALUES (1); END",
+                ),
+            ),
+        ],
+    );
+    let rehearsed = p.pbps(&["plan", "--db", p.db_str()]);
+    let said = format!("{}{}", stdout(&rehearsed), stderr(&rehearsed));
+    assert_ne!(code(&rehearsed), 0, "{said}");
+    assert!(
+        said.contains("the trigger `fresh` on `t` does not compile after the plan"),
+        "{said}"
+    );
+    let done = applied_without_rehearsal(&p, "");
+    assert_eq!(done.code, 0, "{}", done.said);
+    assert!(done.after.iter().any(|line| line.contains("fresh")));
+    // Negative: where the write did not fail before, apply refuses the same trigger.
+    let q = verdict_project(
+        "verdict-limit-negative",
+        &[t()],
+        "",
+        &[
+            t(),
+            (
+                "main.fresh.yml",
+                trigger_yaml(
+                    "fresh",
+                    "t",
+                    "AFTER INSERT ON t BEGIN INSERT INTO missing VALUES (1); END",
+                ),
+            ),
+        ],
+    );
+    let refused = applied_without_rehearsal(&q, "");
+    refused_at_apply(
+        &refused,
+        &["an insert into `t` does not compile after the plan, though it did not fail before it"],
+    );
 }

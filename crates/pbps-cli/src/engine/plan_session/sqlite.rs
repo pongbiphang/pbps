@@ -276,7 +276,7 @@ pub(in crate::engine) fn check_drop_blockers(
 fn unresolved_on_copy(broken: &[String]) -> String {
     format!(
         "the plan leaves objects that no longer resolve on the scratch copy:\n  {}\n\napply takes \
-         the same check of the end of the plan, rehearsed or not, and refuses it there too",
+         its own check of the end of the plan, whether or not the plan was rehearsed",
         broken.join("\n  ")
     )
 }
@@ -907,11 +907,12 @@ impl PlanSession for Sqlite {
             roles: None,
         };
         // No way out through the rehearsal switch is offered for what the plan
-        // itself does on the copy: the same statements, and the same check of
-        // the end of the plan, run at apply (DEC-3587.1), so turning the
-        // rehearsal off only moves the refusal there (measured). The switch is
-        // offered where the rehearsal cannot run for a reason of its own (a copy
-        // that cannot be made, `rehearsal::WAY_OUT`).
+        // itself does on the copy: the plan's statements run at apply, and
+        // apply takes its own check of the end of the plan (DEC-3587.1). It
+        // does not see everything the rehearsal sees (the limit DEC-3587.1
+        // states), so the words state that fact and promise no outcome.
+        // The switch is offered where the rehearsal cannot run for a reason of
+        // its own (a copy that cannot be made, `rehearsal::WAY_OUT`).
         let findings = match crate::rehearsal::rehearse_in::<Sqlite>(
             &mut scratch,
             None,
@@ -930,7 +931,7 @@ impl PlanSession for Sqlite {
                 let finding = if let Some(r) = error.downcast_ref::<Rejected>() {
                     Finding::error(
                         "rehearsal.statement",
-                        format!("{r}\n\nthe statements run at apply as they did on the copy"),
+                        format!("{r}\n\napply runs the plan's statements"),
                     )
                 } else if let Some(u) = error.downcast_ref::<crate::plan_transaction::Unresolved>()
                 {

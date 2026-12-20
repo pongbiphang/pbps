@@ -3775,11 +3775,15 @@ in-process rehearsal record carrying the SQLite library version (shown by
 and seal `off`. Server-only planning options (`--resolve-with`, `resolve_with:`,
 `--dev`, `--assert`) are refused by name on SQLite.
 
-`apply` takes the same check whatever the plan holds, rehearsed or not
+`apply` takes its own check whatever the plan holds, rehearsed or not
 (DEC-3587.1): the objects that resolved before the plan are compared with those
 that resolve after its last statement, inside its transaction, and a plan that
 leaves a write that no longer compiles is refused and rolled back with the
 engine's words. `plan --no-rehearse` therefore leaves the plan checked at apply.
+That check asks with `query_only`, which sees a write and not each trigger of
+it: where a write already failed before the plan, a second broken trigger of the
+same write is told by the rehearsal and not at apply (DEC-3347.1's read-only
+limit).
 
 The check at apply asks what compiles and reads no row of any table: an orphan
 row is the engine's to refuse at the statement or the commit while foreign keys

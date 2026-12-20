@@ -4742,14 +4742,33 @@ Only triggers, in this decision: see the last bullet for the indexes.
 - **No switch is offered for what the plan does on the copy.** The rehearsal's
   refusal of a statement that the data refuses, or of a plan that leaves a write
   that no longer compiles, used to end by offering `rehearse: false` or
-  `--no-rehearse`; with this decision following it only moves the refusal to
-  apply and adds a failure entry. The sites on SQLite: `rehearsal.statement`
+  `--no-rehearse`; with this decision following it moved the refusals measured
+  to apply and added a failure entry (but see the limit, below). The sites on SQLite: `rehearsal.statement`
   (a statement the data refuses on the copy runs at apply as it did there:
   `a_statement_the_data_refuses_is_refused_on_the_copy_and_at_apply_without_a_switch`),
   and `rehearsal.resolution` from the compare or from a rebuild's transaction
   (the refusal at apply is `refused_at_apply`): both now state the facts and
-  say, as a fact, that apply takes the same check, and name no route. The switch
+  say, as a fact, that apply takes its own check of the end of the plan whether or
+  not the plan was rehearsed (not that it refuses the same plan, which the limit
+  below shows is not so), or, for a statement, that apply runs the plan's
+  statements (not that the data refuses them there too: rows written between the
+  plan and a later apply can lift a refusal), and name no route. The switch
   stays where the rehearsal cannot run for a reason of its own: a copy over the
   size limit, one that grew while it was copied, a database busy for the whole
   wait (`rehearsal::WAY_OUT`, unchanged). The PostgreSQL and SQL Server sites
   (`rehearsal/connected.rs`) are untouched: those engines take no check at apply.
+- **A stated limit: the apply-time check does not see everything the rehearsal
+  sees.** The rehearsal asks on a copy that may write and asks each trigger
+  alone; apply asks with `query_only`, which sees a write and not each trigger of
+  it (DEC-3347.1's read-only limit, `a_read_only_connection_cannot_tell_a_second_broken_trigger_of_one_write`).
+  Where a write already failed before the plan, a second broken trigger of the
+  same write is not told at apply. Measured through the tool (release build,
+  bundled 3.54.1): `old` (`AFTER INSERT ON t BEGIN INSERT INTO gone VALUES (1); END`,
+  already broken in the database) and a declared `fresh` (`AFTER INSERT ON t BEGIN
+  INSERT INTO missing VALUES (1); END`): `plan --db` is refused with
+  ``the trigger `fresh` on `t` does not compile after the plan: no such table: main.missing``;
+  `plan --no-rehearse` then `apply` applied it (exit 0, `fresh` stored). Where the
+  write did not fail before, the same trigger is refused at apply. Pinned as
+  present behaviour, by name, in
+  `a_second_broken_trigger_of_a_write_that_already_failed_is_told_by_the_rehearsal_and_not_at_apply`;
+  a change that closes the limit changes that test and this bullet.
