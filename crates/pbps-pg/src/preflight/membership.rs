@@ -68,7 +68,12 @@ impl<'a, 'p> Physical<'a, 'p> {
                     .unwrap_or_else(|| name.clone())
             })
             .collect();
-        reach.beyond(step, &tables)
+        let why = reach.beyond(step, &tables);
+        // A delete also asks the rows that reference the one it removes.
+        if matches!(change, Change::Row(RowChange::DeleteRow { .. })) {
+            return why.or_else(|| reach.released(step, tables.first()?));
+        }
+        why
     }
 
     /// The schema and identities the plan was made against.

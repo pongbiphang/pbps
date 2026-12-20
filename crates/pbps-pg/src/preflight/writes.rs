@@ -270,6 +270,9 @@ pub(super) struct Reach {
     acted: BTreeMap<TableName, usize>,
     /// The first step each relation is written.
     written: BTreeMap<TableName, usize>,
+    /// By referenced tree, the first step after which the rows referencing it
+    /// have no count, and why.
+    released: BTreeMap<TableName, (usize, &'static str)>,
 }
 
 /// The cells an update sets.
@@ -350,16 +353,19 @@ impl Reach {
             }
         }
 
-        let mut keys: Vec<Key> = stored
-            .tables
-            .iter()
-            .flat_map(|(child, table)| {
-                table
-                    .foreign_keys
-                    .iter()
-                    .map(move |(name, of)| Key::of(child.clone(), name, of))
-            })
-            .collect();
+        // By the tree referenced, so an update reads only the keys into its own.
+        let mut keys: BTreeMap<TableName, Vec<Key>> = BTreeMap::new();
+        // The tables whose stored keys reference each tree.
+        let mut referencing: BTreeMap<TableName, BTreeSet<&TableName>> = BTreeMap::new();
+        for (child, table) in &stored.tables {
+            for (name, of) in &table.foreign_keys {
+                let tree = reach.root(&of.references_table);
+                referencing.entry(tree.clone()).or_default().insert(child);
+                keys.entry(tree)
+                    .or_default()
+                    .push(Key::of(child.clone(), name, of));
+            }
+        }
         // A stored generated column changes with the columns its expression
         // reads. pbps parses none, so any change to a row is one of each.
         let mut computed: BTreeMap<TableName, BTreeSet<ColumnName>> = BTreeMap::new();
@@ -374,22 +380,37 @@ impl Reach {
         }
         // Whatever its timing, level or event: a trigger's function writes what
         // it likes, and pbps parses neither.
-        let mut triggers: BTreeSet<&ModuleId> = stored
-            .modules
-            .keys()
-            .filter(|id| matches!(id, ModuleId::Trigger { .. }))
-            .collect();
+        let mut triggers: BTreeSet<&ModuleId> = BTreeSet::new();
+        // How many stand on each tree.
+        let mut firing: BTreeMap<TableName, usize> = BTreeMap::new();
+        for id in stored.modules.keys() {
+            if let ModuleId::Trigger { on, .. } = id {
+                triggers.insert(id);
+                *firing.entry(reach.root(on)).or_default() += 1;
+            }
+        }
         // What each tree had changed by an action.
         let mut changed: BTreeMap<TableName, BTreeSet<ColumnName>> = BTreeMap::new();
         for (step, planned) in changes.iter().enumerate() {
-            if let Change::Module(ModuleChange::DropModule { id, .. }) = &planned.change {
-                triggers.remove(id);
+            if let Change::Module(ModuleChange::DropModule { id, .. }) = &planned.change
+                && triggers.remove(id)
+                && let ModuleId::Trigger { on, .. } = id
+            {
+                let tree = reach.root(on);
+                if let Some(standing) = firing.get_mut(&tree) {
+                    *standing -= 1;
+                    if *standing == 0 {
+                        firing.remove(&tree);
+                    }
+                }
             }
             if let Change::Constraint(ConstraintChange::DropForeignKey { table, name }) =
                 &planned.change
             {
                 let child = at(step, table);
-                keys.retain(|k| k.child != child || k.name != *name);
+                for into in keys.values_mut() {
+                    into.retain(|k| k.child != child || k.name != *name);
+                }
             }
             if let Change::Constraint(ConstraintChange::AddForeignKey {
                 table,
@@ -405,7 +426,9 @@ impl Reach {
                     .map(|c| held(step, &constraint.references_table, c))
                     .collect();
                 added.parent = at(step, &constraint.references_table);
-                keys.push(added);
+                keys.entry(reach.root(&added.parent))
+                    .or_default()
+                    .push(added);
             }
             if let Change::Column(ColumnChange::AddColumn {
                 table,
@@ -432,14 +455,42 @@ impl Reach {
                     trees.push(tree);
                 }
             }
-            let fires = triggers.iter().any(
-                |id| matches!(id, ModuleId::Trigger { on, .. } if trees.contains(&reach.root(on))),
-            );
-            if fires {
+            if trees.iter().any(|tree| firing.contains_key(tree)) {
                 reach.triggered.get_or_insert(step);
             }
         }
+        reach.release(referencing);
         reach
+    }
+
+    /// Settles each referenced tree once, not at every delete: a table many
+    /// keys reference may lose many rows.
+    fn release(&mut self, referencing: BTreeMap<TableName, BTreeSet<&TableName>>) {
+        let mut written: BTreeMap<TableName, Vec<(usize, &TableName)>> = BTreeMap::new();
+        for (of, at) in &self.written {
+            written.entry(self.root(of)).or_default().push((*at, of));
+        }
+        for writes in written.values_mut() {
+            writes.sort_unstable();
+        }
+        for (tree, children) in referencing {
+            let first = children
+                .into_iter()
+                .flat_map(|child| {
+                    let root = self.root(child);
+                    let acted = self.acted.get(&root).map(|at| (*at, CASCADED));
+                    // A table's own writes are on its copy.
+                    let routed = written
+                        .get(&root)
+                        .and_then(|writes| writes.iter().find(|(_, of)| *of != child))
+                        .map(|(at, _)| (*at, ROUTED));
+                    acted.into_iter().chain(routed)
+                })
+                .min_by_key(|(at, _)| *at);
+            if let Some(first) = first {
+                self.released.insert(tree, first);
+            }
+        }
     }
 
     /// Why no count speaks for a question at `step` reading `tables`, named as
@@ -460,6 +511,14 @@ impl Reach {
                 .any(|(of, at)| of != table && before(at) && self.root(of) == root)
                 .then_some(ROUTED)
         })
+    }
+
+    /// Why no count speaks at `step` for the rows that reference `table`.
+    pub(super) fn released(&self, step: usize, table: &TableName) -> Option<&'static str> {
+        self.released
+            .get(&self.root(table))
+            .filter(|(at, _)| *at < step)
+            .map(|(_, why)| *why)
     }
 
     fn root(&self, table: &TableName) -> TableName {
@@ -483,7 +542,7 @@ impl Reach {
     /// do, each tree's `computed` ones with them.
     fn follow(
         &self,
-        keys: &[Key],
+        keys: &BTreeMap<TableName, Vec<Key>>,
         computed: &BTreeMap<TableName, BTreeSet<ColumnName>>,
         updated: (TableName, BTreeSet<ColumnName>),
         changed: &mut BTreeMap<TableName, BTreeSet<ColumnName>>,
@@ -492,7 +551,7 @@ impl Reach {
         let mut queue = vec![updated];
         while let Some((tree, mut columns)) = queue.pop() {
             columns.extend(computed.get(&tree).into_iter().flatten().cloned());
-            for key in keys.iter().filter(|k| self.root(&k.parent) == tree) {
+            for key in keys.get(&tree).into_iter().flatten() {
                 let moved: Vec<&ColumnName> = key
                     .referenced
                     .iter()

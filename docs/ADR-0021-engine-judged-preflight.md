@@ -186,7 +186,9 @@ question is unchecked, however it is counted:
   table included;
 - on a relation of a partition tree of which the plan writes another.
 
-A partition tree is one node throughout.
+A partition tree is one node throughout. The count of what still references a
+deleted row is such a question, over the tables that reference it; the delete's
+own guard still refuses a referenced row.
 
 ### What the copy cannot know
 

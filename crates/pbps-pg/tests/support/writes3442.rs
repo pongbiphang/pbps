@@ -1094,3 +1094,103 @@ async fn a_question_after_a_write_that_fires_a_trigger_is_unchecked() {
         db.drop().await;
     }
 }
+
+#[tokio::test]
+#[ignore = "needs live PostgreSQL 16 and 18; run scripts/live-tests-pg.sh"]
+async fn a_delete_whose_reference_a_trigger_removes_is_left_to_apply() {
+    const REFERENCES: &str = "still reference";
+    for server in servers() {
+        let mut db = Db::create(&server, "writes3442_release").await;
+        db.run(
+            "CREATE SCHEMA app;
+             CREATE TABLE app.parent (id integer PRIMARY KEY);
+             CREATE TABLE app.q (id integer PRIMARY KEY, code integer UNIQUE);
+             CREATE TABLE app.child (id integer PRIMARY KEY,
+                 ref integer REFERENCES app.parent
+                             REFERENCES app.q (code) ON UPDATE SET NULL);
+             CREATE TABLE app.items (id integer PRIMARY KEY, qty integer);
+             INSERT INTO app.parent VALUES (1);
+             INSERT INTO app.q VALUES (1, 1);
+             INSERT INTO app.child VALUES (1, 1);
+             INSERT INTO app.items VALUES (1, 1);
+             CREATE FUNCTION app.release() RETURNS trigger LANGUAGE plpgsql
+                 AS 'BEGIN UPDATE app.child SET ref = NULL; RETURN NEW; END';
+             CREATE TRIGGER tg AFTER UPDATE ON app.items
+                 FOR EACH ROW EXECUTE FUNCTION app.release();",
+        )
+        .await;
+        // A trigger removes the reference, or another key's action does.
+        let released = [
+            (
+                update(&items(), "1", "qty", "integer", "2"),
+                "a trigger of a table",
+            ),
+            (
+                update(&TableName::new("app", "q"), "1", "code", "integer", "2"),
+                "a referential action",
+            ),
+        ];
+        let deleted = delete(&TableName::new("app", "parent"), "1");
+        // Apply's own statements, the delete's guard among them.
+        let emitted = |changes: &[&Change]| -> Vec<String> {
+            changes
+                .iter()
+                .flat_map(|change| {
+                    pbps_pg::Postgres::new()
+                        .fixture_emit(change, Default::default())
+                        .expect("emit")
+                })
+                .map(|statement| statement.sql)
+                .collect()
+        };
+
+        for (released, why) in &released {
+            let report = asked(&mut db.conn, &set(vec![released.clone(), deleted.clone()])).await;
+            assert!(
+                report
+                    .probes
+                    .iter()
+                    .all(|p| !p.description.contains(REFERENCES)),
+                "{report:#?}"
+            );
+            assert!(
+                report.unchecked.iter().any(|u| u.reason.contains(why)),
+                "{why}: {report:#?}"
+            );
+            // The refusal of a child the session cannot see is still asked,
+            // and nothing is hidden here.
+            let hidden: Vec<_> = report
+                .probes
+                .iter()
+                .filter(|p| p.description.contains("this session cannot count"))
+                .cloned()
+                .collect();
+            assert_eq!(measure(&mut db.conn, &hidden).await[0].1, 0, "{report:#?}");
+            db.run("BEGIN").await;
+            for statement in emitted(&[released, &deleted]) {
+                db.conn.execute(&statement).await.expect("the plan applies");
+            }
+            db.run("ROLLBACK").await;
+        }
+
+        // Negative: with nothing before it the reference is counted, and the
+        // delete's guard refuses the row.
+        let report = asked(&mut db.conn, &set(vec![deleted.clone()])).await;
+        let counted: Vec<_> = report
+            .probes
+            .iter()
+            .filter(|p| p.description.contains(REFERENCES))
+            .cloned()
+            .collect();
+        assert_eq!(measure(&mut db.conn, &counted).await[0].1, 1, "{report:#?}");
+        db.run("BEGIN").await;
+        for statement in emitted(&[&deleted]) {
+            db.conn
+                .execute(&statement)
+                .await
+                .expect_err("the row is referenced");
+        }
+        db.run("ROLLBACK").await;
+        db.drop().await;
+    }
+}

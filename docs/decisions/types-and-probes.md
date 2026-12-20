@@ -7171,6 +7171,19 @@ for all three: a partition's own key, a key referencing its parent or one of its
 partitions, and a partition's or a parent's trigger all count. A question on a
 sibling partition is unchecked too, though nothing may have reached it.
 
+The count of the rows that still reference a deleted row (ADR-0004) is one of
+these questions, and reads the tables whose keys reference the deleted one: a
+trigger or an action may move a reference away before the delete runs, and a
+stored count would then refuse a delete the engine takes. Leaving it to apply
+gives up no protection. The delete's own block locks the parent row and refuses
+while any row still references it.
+
+Only the count is left. The two refusals asked beside it stay: one of a delete
+whose referencing tables the session cannot count in full, where an `ON DELETE
+CASCADE` would remove rows unseen (DECISIONS 333, 335), and one of a value the
+plan writes that cannot be evaluated. Neither reads a row an earlier write
+moves, and a refusal is the conservative answer.
+
 The keys and triggers are the snapshot's, less the ones the plan drops, plus the
 keys it adds; the triggers it creates come after its rows. No second read of the
 catalog is needed: apply refuses a write that reaches a trigger other than the
@@ -7184,8 +7197,11 @@ Pinned by `a_referential_action_of_written_rows_leaves_the_question_unchecked`,
 `a_row_of_another_relation_of_a_partition_tree_leaves_the_question_unchecked`,
 `a_write_that_reaches_a_trigger_leaves_every_later_question_unchecked`,
 `a_partition_the_plan_adds_is_part_of_its_tree`,
-`a_foreign_key_is_unchecked_where_the_rows_it_references_are` (`pbps-pg`), and
+`a_foreign_key_is_unchecked_where_the_rows_it_references_are`,
+`a_delete_is_unchecked_where_an_earlier_write_may_move_its_references`
+(`pbps-pg`), and
 live by `a_question_a_referential_action_reaches_is_unchecked`,
 `a_question_a_generated_columns_action_reaches_is_unchecked`,
-`a_question_a_partition_tree_reaches_is_unchecked` and
-`a_question_after_a_write_that_fires_a_trigger_is_unchecked`.
+`a_question_a_partition_tree_reaches_is_unchecked`,
+`a_question_after_a_write_that_fires_a_trigger_is_unchecked` and
+`a_delete_whose_reference_a_trigger_removes_is_left_to_apply`.

@@ -2708,15 +2708,10 @@ pub(crate) fn probes(
         // Asked of every question this step built, however it is counted.
         let built = built.map(|probes| {
             let asks = !(probes.is_empty() && deferred.at_apply.is_empty());
-            let beyond = physical
-                .as_ref()
-                .filter(|_| asks)
-                .and_then(|physical| physical.beyond(step, &p.change));
-            let Some(why) = beyond else {
+            if !(asks && left_beyond(physical.as_ref(), step, &p.change, &mut unchecked)) {
                 return probes;
-            };
+            }
             deferred.at_apply.clear();
-            unchecked.push(Unchecked::for_change(&p.change, why));
             Vec::new()
         });
         let selected: Option<Vec<TableName>> = selected
@@ -2871,11 +2866,16 @@ pub(crate) fn probes(
                 );
                 continue;
             }
-            match delete_probe(table, key, &stored, &names) {
-                Ok(probe) => out.push(probe),
-                Err(error) => {
-                    unchecked.push(Unchecked::for_change(&p.change, error.to_string()));
-                    continue;
+            // Only the count: it takes the references as stored, and the
+            // delete's own guard still refuses a referenced row when it runs.
+            // The two refusals below read no row an earlier write moves.
+            if !left_beyond(physical.as_ref(), step, &p.change, &mut unchecked) {
+                match delete_probe(table, key, &stored, &names) {
+                    Ok(probe) => out.push(probe),
+                    Err(error) => {
+                        unchecked.push(Unchecked::for_change(&p.change, error.to_string()));
+                        continue;
+                    }
                 }
             }
             // Then whether that count could be complete at all, before the
@@ -2910,6 +2910,22 @@ pub(crate) fn probes(
         at_apply,
         rebuild_asks,
     }
+}
+
+/// Whether the rows the plan writes before `step` leave what `change` asks
+/// there with no count that speaks for it, which this then reports
+/// (DEC-3442.13).
+fn left_beyond(
+    physical: Option<&membership::Physical<'_, '_>>,
+    step: usize,
+    change: &Change,
+    unchecked: &mut Vec<Unchecked>,
+) -> bool {
+    let Some(why) = physical.and_then(|physical| physical.beyond(step, change)) else {
+        return false;
+    };
+    unchecked.push(Unchecked::for_change(change, why));
+    true
 }
 
 /// The two questions a partition change asks of today's rows (#1171,

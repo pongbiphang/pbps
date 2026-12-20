@@ -1111,3 +1111,109 @@ fn a_foreign_key_is_unchecked_where_the_rows_it_references_are() {
         "{out:#?}"
     );
 }
+
+#[test]
+fn a_delete_is_unchecked_where_an_earlier_write_may_move_its_references() {
+    use ReferentialAction::{Cascade, NoAction};
+    let q = named("app.q");
+    // `app.child` references the deleted table by `qty` and follows `q.code`.
+    let stored = || {
+        schema(vec![
+            ("app.items", bare()),
+            ("app.q", bare()),
+            (
+                "app.child",
+                table(
+                    &["id", "qty", "code"],
+                    &[
+                        ("fk", "qty", "app.items", "id", NoAction, NoAction),
+                        ("fk_q", "code", "app.q", "code", NoAction, Cascade),
+                    ],
+                ),
+            ),
+        ])
+    };
+    let deleted = || delete_of(&t(), "1");
+    let into_q = || insert_into(&q, "9", &[], &[], &[]);
+    let set = |column: &str| update_of(&q, column, Cell::Value(Value::Int(9)));
+    let references = |report: &Preflight| {
+        report
+            .probes
+            .iter()
+            .any(|p| p.description.contains("still reference"))
+    };
+    for (stored, written, why) in [
+        (
+            triggered(stored(), "app.q"),
+            into_q(),
+            "a trigger of a table the plan writes",
+        ),
+        // The action moves rows of the referencing table, not of the deleted one.
+        (
+            stored(),
+            set("code"),
+            "a referential action of the planned updates",
+        ),
+    ] {
+        let out = over(&stored, vec![written, deleted()], &[]);
+        assert!(!references(&out), "{out:#?}");
+        assert!(
+            out.unchecked.iter().any(|u| u.reason.contains(why)),
+            "{out:#?}"
+        );
+    }
+    // Only the count is left. What the session cannot see, and a value the plan
+    // writes that cannot be evaluated, are still refused.
+    let child = named("app.child");
+    let moved = update_of(&child, "qty", Cell::Default("app.pick()".into()));
+    let out = over(
+        &triggered(stored(), "app.q"),
+        vec![into_q(), moved, deleted()],
+        &[],
+    );
+    let asked = |about: &str| out.probes.iter().any(|p| p.description.contains(about));
+    assert!(!references(&out), "{out:#?}");
+    assert!(asked("this session cannot count"), "{out:#?}");
+    assert!(asked("cannot evaluate"), "{out:#?}");
+    // A row written on another relation of a referencing table's tree.
+    let leaf = named("app.leaf");
+    let split = || {
+        schema(vec![
+            ("app.items", bare()),
+            ("app.parent", bare()),
+            (
+                "app.leaf",
+                under(
+                    table(
+                        &["id", "qty", "code"],
+                        &[("fk", "qty", "app.items", "id", NoAction, NoAction)],
+                    ),
+                    "app.parent",
+                ),
+            ),
+        ])
+    };
+    let into_parent = || insert_into(&named("app.parent"), "9", &[], &[], &[]);
+    let out = over(&split(), vec![into_parent(), deleted()], &[]);
+    assert!(!references(&out), "{out:#?}");
+    assert!(
+        out.unchecked
+            .iter()
+            .any(|u| u.reason.contains("another relation of its partition tree")),
+        "{out:#?}"
+    );
+    // Negative: no trigger, a column no key references, a write of the
+    // referencing table itself, and a write that comes after the delete.
+    let into_leaf = || insert_into(&leaf, "9", &[], &[], &[]);
+    for (stored, changes) in [
+        (stored(), vec![into_q(), deleted()]),
+        (stored(), vec![set("qty"), deleted()]),
+        (triggered(stored(), "app.q"), vec![deleted(), into_q()]),
+        (stored(), vec![deleted(), set("code")]),
+        (split(), vec![into_leaf(), deleted()]),
+        (split(), vec![deleted(), into_parent()]),
+    ] {
+        let out = over(&stored, changes, &[]);
+        assert!(references(&out), "{out:#?}");
+    }
+}
