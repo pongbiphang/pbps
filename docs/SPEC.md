@@ -3781,6 +3781,12 @@ that resolve after its last statement, inside its transaction, and a plan that
 leaves a write that no longer compiles is refused and rolled back with the
 engine's words. `plan --no-rehearse` therefore leaves the plan checked at apply.
 
+The check at apply asks what compiles and reads no row of any table: an orphan
+row is the engine's to refuse at the statement or the commit while foreign keys
+are enforced, and only a table rebuild, which runs with them off, is asked for
+orphans. A rehearsal's refusal of what the plan does on the copy therefore
+offers no switch; the one for a copy that cannot be made stays.
+
 What it does not reproduce, stated rather than implied:
 
 - **Rows and data-dependent failures.** The scratch holds the managed schema

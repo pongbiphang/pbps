@@ -18,8 +18,8 @@ use super::answer::{
     verdict_of_trigger,
 };
 use super::{
-    About, Compared, Detail, Renamed, Resolution, SCRATCH_LIMIT, Unresolved, compare, explain_copy,
-    resolution, scratch, scratch_within,
+    About, Asks, Compared, Detail, FOREIGN_KEY_CHECKS, Renamed, Resolution, SCRATCH_LIMIT,
+    Unresolved, compare, explain_copy, resolution, resolution_asking, scratch, scratch_within,
 };
 use crate::TRANSACTION;
 use crate::catalog::introspect;
@@ -6872,4 +6872,56 @@ fn a_temp_text_in_the_main_catalog_stays_unread_and_the_rehearsal_does_not_fail(
             before.failing()
         );
     }
+}
+
+#[test]
+fn asking_only_what_compiles_reads_no_row_of_a_table_with_a_key() {
+    let mut db = file(
+        "CREATE TABLE p(x PRIMARY KEY); CREATE TABLE c(y REFERENCES p(x)); \
+         CREATE TABLE d(a REFERENCES p(x))",
+    );
+    db.connection()
+        .execute_batch("PRAGMA foreign_keys = OFF; INSERT INTO c VALUES (7)")
+        .expect("an orphan");
+    let copy = scratch(db.connection(), SCRATCH_LIMIT).expect("copied");
+    FOREIGN_KEY_CHECKS.with(|count| count.set(0));
+    let compiled = resolution_asking(&copy, Asks::Compiles).expect("asked");
+    assert_eq!(FOREIGN_KEY_CHECKS.with(|count| count.get()), 0);
+    assert_eq!(compiled.asked(), Asks::Compiles);
+    assert!(compiled.is_empty(), "no orphan is asked of: {compiled:?}");
+    // Negative: the whole resolution checks each table with a key, and finds
+    // the orphan row.
+    let whole = resolution(&copy).expect("asked");
+    assert_eq!(FOREIGN_KEY_CHECKS.with(|count| count.get()), 2);
+    assert_eq!(whole.asked(), Asks::CompilesAndOrphans);
+    assert!(!whole.is_empty());
+}
+
+#[test]
+fn a_write_that_stops_compiling_is_found_without_the_orphan_check() {
+    // The key's parent column loses its unique index: the engine cannot
+    // compile a write to the child (measured, DEC-3587.1), and that is still
+    // asked when orphans are not.
+    let mut db = file(
+        "CREATE TABLE p(id INTEGER PRIMARY KEY, k); CREATE UNIQUE INDEX pk ON p(k); \
+         CREATE TABLE c(y REFERENCES p(k))",
+    );
+    let copy = scratch(db.connection(), SCRATCH_LIMIT).expect("copied");
+    let before = resolution_asking(&copy, Asks::Compiles).expect("asked");
+    assert!(before.is_empty());
+    copy.execute_batch("DROP INDEX pk").expect("dropped");
+    let after = resolution_asking(&copy, Asks::Compiles).expect("asked");
+    assert!(!after.new_since(&before, &Renamed::default()).is_empty());
+    // Negative: the comparison asks what the first resolution asked, so it
+    // reads no row either.
+    FOREIGN_KEY_CHECKS.with(|count| count.set(0));
+    let compared = compare(&copy, &before, &ChangeSet::default()).expect("compared");
+    assert_eq!(FOREIGN_KEY_CHECKS.with(|count| count.get()), 0);
+    assert!(
+        compared
+            .broken
+            .iter()
+            .any(|line| line.contains("an insert into `c` does not compile")),
+        "{compared:?}"
+    );
 }

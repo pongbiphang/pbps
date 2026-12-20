@@ -10506,6 +10506,17 @@ fn an_in_place_plan_with_the_rehearsal_off_that_breaks_a_trigger_is_refused_at_a
         "{}",
         stderr(&rehearsed)
     );
+    // The refusal states the facts and offers no way out through the rehearsal
+    // switch, which only moves it to apply (DEC-3587.1).
+    let said = format!("{}{}", stdout(&rehearsed), stderr(&rehearsed));
+    assert!(
+        said.contains("apply takes the same check of the end of the plan, rehearsed or not"),
+        "{said}"
+    );
+    assert!(
+        !said.contains("--no-rehearse") && !said.contains("rehearse: false"),
+        "{said}"
+    );
     let done = applied_without_rehearsal(&p, "");
     refused_at_apply(
         &done,
@@ -10736,4 +10747,49 @@ fn a_stored_type_edit_is_judged_and_breaks_neither_a_trigger_nor_a_view() {
     exec_sqlite(&p.db, "INSERT INTO u VALUES (1, 2)");
     assert_eq!(names(&p.db, "SELECT a FROM t"), ["hello!"]);
     assert_eq!(names(&p.db, "SELECT ua FROM v"), ["HELLO!"]);
+}
+
+/// A statement of the plan that the engine refuses on the data is refused on the
+/// copy and again at apply, so the rehearsal's refusal offers no switch either;
+/// the copy that cannot be made is the case that keeps one
+/// (`pbps_sqlite::rehearsal`'s way out).
+#[test]
+fn a_statement_the_data_refuses_is_refused_on_the_copy_and_at_apply_without_a_switch() {
+    let p = verdict_project(
+        "verdict-statement",
+        &[("main.t.yml", table_yaml("t", &NARROW_T))],
+        "INSERT INTO t VALUES (1, 1), (1, 2)",
+        &[(
+            "main.t.yml",
+            format!(
+                "{}indexes:\n  by_a:\n    columns: [a]\n    unique: true\n",
+                table_yaml("t", &NARROW_T)
+            ),
+        )],
+    );
+    let rehearsed = p.pbps(&["plan", "--db", p.db_str()]);
+    let said = format!("{}{}", stdout(&rehearsed), stderr(&rehearsed));
+    assert_ne!(code(&rehearsed), 0, "{said}");
+    assert!(said.contains("UNIQUE constraint failed"), "{said}");
+    assert!(
+        said.contains("the statements run at apply as they did on the copy"),
+        "{said}"
+    );
+    assert!(
+        !said.contains("--no-rehearse") && !said.contains("rehearse: false"),
+        "{said}"
+    );
+    // What the data refuses on the copy it refuses at apply: nothing moves.
+    let done = applied_without_rehearsal(&p, "constraint");
+    assert_ne!(done.code, 0, "{}", done.said);
+    assert!(
+        done.said.contains("UNIQUE constraint failed"),
+        "{}",
+        done.said
+    );
+    assert_eq!(done.before, done.after, "the stored schema moved");
+    // Negative: without the duplicate rows the same declaration is applied.
+    exec_sqlite(&p.db, "DELETE FROM t WHERE b = 2");
+    let ok = applied_without_rehearsal(&p, "constraint");
+    assert_eq!(ok.code, 0, "{}", ok.said);
 }

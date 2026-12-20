@@ -8,7 +8,7 @@ use pbps_db::sqlite::{Committed, ForeignKeysOff};
 use pbps_db::{Conn, DbError};
 use pbps_dialect::{Statement, TransactionFraming};
 use pbps_model::ChangeSet;
-use pbps_sqlite::rehearsal::{self, Resolution};
+use pbps_sqlite::rehearsal::{self, Asks, Resolution};
 
 pub(crate) enum PlanTransaction<'a> {
     Plain {
@@ -230,8 +230,11 @@ async fn resolved_before(conn: &mut Conn) -> anyhow::Result<Option<Resolution>> 
     let Some(sqlite) = conn.sqlite() else {
         return Ok(None);
     };
+    // The transaction runs with enforcement on, which answers an orphan at the
+    // statement or at the commit, so only what compiles is asked, and no row of
+    // any table is read (DEC-3587.1).
     sqlite
-        .asking(rehearsal::resolution)
+        .asking(|c| rehearsal::resolution_asking(c, Asks::Compiles))
         .map(Some)
         .context("cannot ask what resolves before the plan")
 }
@@ -650,6 +653,48 @@ mod tests {
         });
         let objects = number(&mut file.conn, "SELECT count(*) FROM sqlite_schema");
         (broken, objects, file)
+    }
+
+    /// What the verdict asked of the keys before the first statement, by the
+    /// state the statements make (#3587): a rebuild runs with enforcement off
+    /// and is asked for orphans; the two states that run with it on are asked
+    /// what compiles, and read no row. `None` for a plan that takes no verdict.
+    fn asked_before(setup: &[&str], statements: &[Statement], verdict: Verdict) -> Option<Asks> {
+        let mut file = file(setup);
+        run(async {
+            let transaction = PlanTransaction::open(&mut file.conn, framing(), statements, verdict)
+                .await
+                .expect("opens");
+            let asked = match &transaction {
+                PlanTransaction::Plain { before, .. } | PlanTransaction::Editing(_, before) => {
+                    before.as_ref().map(Resolution::asked)
+                }
+                PlanTransaction::Rebuilding { before, .. } => Some(before.asked()),
+            };
+            transaction.rollback().await;
+            asked
+        })
+    }
+
+    #[test]
+    fn only_a_rebuild_is_asked_for_orphans_and_a_plan_that_takes_no_verdict_asks_nothing() {
+        let keyed = [
+            "CREATE TABLE p(x PRIMARY KEY)",
+            "CREATE TABLE t(y REFERENCES p(x))",
+        ];
+        let plain = [Statement::new("CREATE TABLE z(a)")];
+        let (editing, rebuilding) = (edit_of("t"), [marked()]);
+        let take = |statements: &[Statement]| asked_before(&keyed, statements, Verdict::Take);
+        assert_eq!(take(&plain), Some(Asks::Compiles));
+        assert_eq!(take(&editing), Some(Asks::Compiles));
+        assert_eq!(take(&rebuilding), Some(Asks::CompilesAndOrphans));
+        // Negative: the rehearsal's scratch run takes none for an in-place plan,
+        // and a rebuild takes its own whatever is said.
+        let caller =
+            |statements: &[Statement]| asked_before(&keyed, statements, Verdict::CallerTakes);
+        assert_eq!(caller(&plain), None);
+        assert_eq!(caller(&editing), None);
+        assert_eq!(caller(&rebuilding), Some(Asks::CompilesAndOrphans));
     }
 
     const POSITIONAL: [&str; 3] = [

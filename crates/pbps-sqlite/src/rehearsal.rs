@@ -306,6 +306,12 @@ fn unknown(unknowns: &Unknowns, item: &Unresolved) -> bool {
     })
 }
 
+#[cfg(test)]
+thread_local! {
+    /// How often this thread ran `PRAGMA foreign_key_check` for a resolution.
+    pub(crate) static FOREIGN_KEY_CHECKS: std::cell::Cell<usize> = const { std::cell::Cell::new(0) };
+}
+
 /// What does not resolve in a database now. Compare two with [`Resolution::new_since`].
 #[derive(Debug, Clone, Default, PartialEq, Eq)]
 pub struct Resolution {
@@ -318,6 +324,33 @@ pub struct Resolution {
     /// a trigger that fails alone are told at that point of them, which is where
     /// its finding was before it moved to `relations`, so no line changes place.
     at: usize,
+    /// What was asked, so that the comparison afterwards asks the same.
+    asks: Asks,
+}
+
+/// What a resolution asks of the foreign keys of the database (#3587).
+///
+/// Orphan rows cost a read of every child row of every table that holds a key,
+/// whatever the plan is, so they are asked only where the transaction can leave
+/// one: a rebuild runs with enforcement off (DEC-2950.25). A transaction that
+/// runs with enforcement on is answered by the engine at the statement, or at
+/// the commit where a key is deferred, for every kind of in-place change
+/// (measured, DEC-3587.1), and asks only what compiles.
+#[derive(Debug, Clone, Copy, Default, PartialEq, Eq)]
+pub enum Asks {
+    /// Every write compiled, with enforcement on, and each key's orphan rows
+    /// counted: [`resolution`].
+    #[default]
+    CompilesAndOrphans,
+    /// Every write compiled and nothing that reads the rows of a table.
+    Compiles,
+}
+
+impl Resolution {
+    /// What this resolution asked.
+    pub fn asked(&self) -> Asks {
+        self.asks
+    }
 }
 
 /// Selects from every view, evaluates every column default, compiles each write
@@ -331,6 +364,11 @@ pub struct Resolution {
 /// `SELECT` from it in its place, and an empty one would read as "no views, no
 /// tables", so everything resolves.
 pub fn resolution(scratch: &Connection) -> Result<Resolution, DbError> {
+    resolution_asking(scratch, Asks::CompilesAndOrphans)
+}
+
+/// [`resolution`], asking what `asks` says of the foreign keys.
+pub fn resolution_asking(scratch: &Connection, asks: Asks) -> Result<Resolution, DbError> {
     let mut found = Vec::new();
     // Folded once, for every check that asks whether a view resolves.
     let mut broken_views: BTreeSet<String> = BTreeSet::new();
@@ -405,11 +443,22 @@ pub fn resolution(scratch: &Connection) -> Result<Resolution, DbError> {
         // evaluate) reads as new once a plan takes an orphaned or uncheckable
         // key away.
         let written = scratch.prepares(&insert_sql(table)).err();
-        let checked = scratch.query(
-            &format!("PRAGMA main.foreign_key_check({})", quote(table)),
-            &[],
-        );
-        if let Some(error) = checked.as_ref().err().or(written.as_ref()) {
+        let checked = match asks {
+            Asks::CompilesAndOrphans => {
+                #[cfg(test)]
+                FOREIGN_KEY_CHECKS.with(|count| count.set(count.get() + 1));
+                Some(scratch.query(
+                    &format!("PRAGMA main.foreign_key_check({})", quote(table)),
+                    &[],
+                ))
+            }
+            Asks::Compiles => None,
+        };
+        if let Some(error) = checked
+            .as_ref()
+            .and_then(|checked| checked.as_ref().err())
+            .or(written.as_ref())
+        {
             found.push(failed(
                 "foreign keys",
                 table.to_owned(),
@@ -418,14 +467,15 @@ pub fn resolution(scratch: &Connection) -> Result<Resolution, DbError> {
             ));
         }
         match checked {
+            None => {}
             // Not "no orphan row": none could be counted, for any key.
-            Err(_) => found.push(Unresolved {
+            Some(Err(_)) => found.push(Unresolved {
                 what: "foreign key",
                 name: table.to_owned(),
                 about: vec![About::Table(table.to_owned())],
                 detail: Detail::Unknown,
             }),
-            Ok(rows) => {
+            Some(Ok(rows)) => {
                 // Counted for each key and not for each parent: a plan that
                 // replaces one key to a parent by another over other columns
                 // can leave as many orphan rows as there were, and they are
@@ -470,6 +520,7 @@ pub fn resolution(scratch: &Connection) -> Result<Resolution, DbError> {
         found,
         relations,
         at,
+        asks,
     })
 }
 
@@ -1625,7 +1676,7 @@ pub fn compare(
     before: &Resolution,
     plan: &ChangeSet,
 ) -> Result<Compared, DbError> {
-    let after = resolution(database)?;
+    let after = resolution_asking(database, before.asks)?;
     let told = after.classified(before, &Renamed::of(plan));
     Ok(Compared {
         already: before.failing(),

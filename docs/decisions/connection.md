@@ -4690,11 +4690,66 @@ Only triggers, in this decision: see the last bullet for the indexes.
   After an applied plan the stored text equals what the same statement leaves
   without the check, and `query_only` and foreign keys read as they were
   (`the_check_leaves_no_residue_in_the_stored_schema`).
-- **Cost.** Measured with timers around the two calls in a prototype of this
-  design (release build, one added column, N tables each with one trigger, a call
-  count of 1 each): one `resolution` and one `compare` take 1.1 and 1.1 ms at 100
-  tables, 4.0 and 4.0 ms at 400, 15.8 and 15.7 ms at 1,600, against whole applies of
-  about 0.13, 0.22 and 0.3 s, so about 2 %, 4 % and 10 %; linear in the tables.
-  The whole apply of the built branch at 1,600 tables took 0.32 to 0.56 s in three
-  runs against 0.25 to 0.40 s without the check, which is inside the noise of
-  a run.
+- **Cost, in tables and in rows.** Tables: measured with timers around the two
+  calls in a prototype of this design (release build, one added column, N tables
+  each with one trigger, a call count of 1 each): one `resolution` and one
+  `compare` take 1.1 and 1.1 ms at 100 tables, 4.0 and 4.0 ms at 400, 15.8 and
+  15.7 ms at 1,600, against whole applies of about 0.13, 0.22 and 0.3 s, so about
+  2 %, 4 % and 10 %; linear in the tables. Rows: the first form of the check also
+  ran `PRAGMA foreign_key_check` once for each table with a key, in each of the two
+  calls, which reads every row of the child. Measured on a database with one
+  parent of 1,000 rows and one child with a key to it (release build, bundled
+  library; the same pragma timed on a copy through the system library 3.46.1): 23
+  ms for 1,000,000 child rows and 0.23 s for 10,000,000, with or without an index
+  on the child's key, so the pair cost about 0.05 s and 0.45 s of every apply of
+  an unrelated `ADD COLUMN`. Whole applies, minimum of five runs on the same
+  file (the runs themselves vary by more than the small figures, so only the
+  10,000,000 row case without the index is a signal): at 10,000,000 child rows
+  `origin/master` 0.40 s, the first form 1.22 s, this form 0.45 s; at 1,000,000
+  0.16, 0.20 and 0.17 s; at 10,000 rows no difference. The in-place check now
+  asks only what compiles (below), so it reads no row of any table: the call count
+  of `foreign_key_check` is 0 for an apply of an in-place plan, down from two for
+  each table with a key
+  (`asking_only_what_compiles_reads_no_row_of_a_table_with_a_key`). The scan stays
+  the rebuild's. The plan-time rehearsal's own `resolution` and `compare` on the
+  scratch copy do run the scan, once each, as they did before this change: that
+  cost is in the plan, on a copy in memory, and is not changed here. The whole apply of the built
+  form at 1,600 tables took 0.32 to 0.56 s in three runs against 0.25 to 0.40 s without
+  the check, which is inside the noise of a run.
+- **What is asked of the keys: a transaction with enforcement on is not asked for
+  orphans.** The orphan scan was built for a rebuild, which runs with enforcement
+  off and can leave an orphan (DEC-2950.25). A plain or an editing transaction
+  runs with enforcement on, and the engine answers an orphan at the statement, or
+  at the commit where a key is deferred. Measured on the bundled library
+  (`PRAGMA foreign_key_check` after each plan; a refused statement or commit
+  leaves the data as it was): `DROP TABLE` of a parent with rows in the child:
+  `FOREIGN KEY constraint failed` (with the key deferred, at the `COMMIT`); of a
+  parent whose child is empty: applied, no orphan; renaming a table or a column on
+  either side, `ADD COLUMN` (a `REFERENCES` column with a default other than null
+  is refused by the engine), `DROP COLUMN` of a column of the key or of an
+  unrelated one, creating an index, adding a check, `SET NOT NULL`, dropping a
+  foreign key, creating a table: no orphan afterwards. A stored-type edit of the
+  child's or the parent's key column (`integer` to `bigint`, `text` to
+  `varchar(5)`) writes the schema text and no row, and left no orphan; one that
+  would move an affinity is a rebuild. Dropping the unique index a key to a
+  parent column needs leaves the key unusable (`foreign key mismatch`), which is a
+  write that no longer compiles and is asked. So the in-place verdict asks
+  `Asks::Compiles` (every write compiled, no row read) and the rebuild asks
+  `Asks::CompilesAndOrphans`, as before; `compare` asks what its `before` asked.
+  The parameter is a typed value of `resolution_asking`, not a boolean, and the
+  transaction names it where it takes the check (`resolved_before`), never by
+  reading SQL text.
+- **No switch is offered for what the plan does on the copy.** The rehearsal's
+  refusal of a statement that the data refuses, or of a plan that leaves a write
+  that no longer compiles, used to end by offering `rehearse: false` or
+  `--no-rehearse`; with this decision following it only moves the refusal to
+  apply and adds a failure entry. The sites on SQLite: `rehearsal.statement`
+  (a statement the data refuses on the copy runs at apply as it did there:
+  `a_statement_the_data_refuses_is_refused_on_the_copy_and_at_apply_without_a_switch`),
+  and `rehearsal.resolution` from the compare or from a rebuild's transaction
+  (the refusal at apply is `refused_at_apply`): both now state the facts and
+  say, as a fact, that apply takes the same check, and name no route. The switch
+  stays where the rehearsal cannot run for a reason of its own: a copy over the
+  size limit, one that grew while it was copied, a database busy for the whole
+  wait (`rehearsal::WAY_OUT`, unchanged). The PostgreSQL and SQL Server sites
+  (`rehearsal/connected.rs`) are untouched: those engines take no check at apply.
