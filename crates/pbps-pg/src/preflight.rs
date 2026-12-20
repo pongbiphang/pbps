@@ -2263,6 +2263,16 @@ struct Deferred {
     read: Option<Vec<TableName>>,
 }
 
+/// Whether a rebuild's retype changes what its column may hold: a label it
+/// removes, or a base it changes. Planning against the database has always
+/// counted those (DEC-1635.7).
+fn changes_values(change: &pbps_model::ValueChange) -> bool {
+    match change {
+        pbps_model::ValueChange::Cast { from, to, .. } => from != to,
+        pbps_model::ValueChange::Relabel { removed } => !removed.is_empty(),
+    }
+}
+
 /// The probes one change implies, using facts before that statement.
 fn build<'v, 'p: 'v>(
     change: &Change,
@@ -2292,7 +2302,7 @@ fn build<'v, 'p: 'v>(
         Change::Constraint(constraint) => {
             constraint::preflight(change, constraint, names, unchecked, replay, deferred)
         }
-        Change::Index(index) => index::preflight(change, index, names, unchecked),
+        Change::Index(index) => index::preflight(change, index, names, unchecked, replay, deferred),
         Change::Policy(policy) => policy::preflight(policy),
         Change::Row(row) => row::preflight(row),
         Change::Module(module) => module::preflight(module),
@@ -2620,6 +2630,7 @@ pub(crate) fn probes(
     let mut out = Vec::new();
     let mut unchecked = Vec::new();
     let mut at_apply = Vec::new();
+    let mut rebuild_asks = false;
     // DEFAULT partitions a create earlier in the plan moves rows out of, in
     // the plan's names (#1547).
     let mut moved_out: Vec<&TableName> = Vec::new();
@@ -2654,6 +2665,7 @@ pub(crate) fn probes(
             .and_then(|result| result.as_ref().ok())
             .map(Vec::as_slice);
         let mut deferred = Deferred::default();
+        let asked_before = (out.len(), unchecked.len());
         let built = match sources.as_ref() {
             // A check added `NOT VALID` under `revalidate: skip` reads no
             // stored row, so its rows are not counted either (#3383 review):
@@ -2735,6 +2747,13 @@ pub(crate) fn probes(
                 }
             }
             Err(error) => unchecked.push(Unchecked::for_change(&p.change, error.to_string())),
+        }
+        if let Change::TypeValue(TypeValueChange::EnumRebuild {
+            step: pbps_model::EnumRebuildStep::Retype { values, .. },
+            ..
+        }) = &p.change
+        {
+            rebuild_asks |= changes_values(values) || (out.len(), unchecked.len()) != asked_before;
         }
         if let Change::Table(TableChange::CreateTable {
             beside_default: Some(default),
@@ -2874,6 +2893,7 @@ pub(crate) fn probes(
         probes: out,
         unchecked,
         at_apply,
+        rebuild_asks,
     }
 }
 
@@ -4312,6 +4332,25 @@ mod tests {
     fn probes_with(changes: &ChangeSet, partitions: &pbps_model::Partitions) -> Preflight {
         crate::Postgres::new().fixture_preflight_with(changes, partitions)
     }
+    /// The pre-flight as apply asks it, where the engine answered that the
+    /// last step's check reads the column `m` and names no type.
+    fn reading_m(changes: &ChangeSet, partitions: &pbps_model::Partitions) -> Preflight {
+        let ids = plan_fixture::ids(changes);
+        let names = PlanNames::of(&changes.changes, &ids).unwrap();
+        let reads = pbps_dialect::ReadSet {
+            columns: ["m".into()].into(),
+            ..Default::default()
+        };
+        crate::Postgres::new().preflight_with_facts(
+            &names,
+            partitions,
+            None,
+            &pbps_dialect::ApplyFacts {
+                reads: [(changes.changes.len() - 1, Ok(reads))].into(),
+                ..Default::default()
+            },
+        )
+    }
     use pbps_model::ColumnChange;
     use pbps_model::ConstraintChange;
     use pbps_model::IndexChange;
@@ -4940,12 +4979,19 @@ mod tests {
         for constraint in constraints {
             let report = preflight(&set(vec![retype.clone(), constraint]));
             assert!(report.unchecked.is_empty(), "{report:#?}");
+            // A key is counted over the copy, so its counts hang on the pour.
             assert!(
                 report
                     .probes
                     .iter()
-                    .any(|p| p.description.contains("would collide")
-                        || p.description.contains("no matching parent")),
+                    .flat_map(|p| {
+                        std::iter::once(&p.description).chain(
+                            p.pour
+                                .iter()
+                                .flat_map(|pour| pour.counts.iter().map(|c| &c.description)),
+                        )
+                    })
+                    .any(|d| d.contains("would collide") || d.contains("no matching parent")),
                 "{report:#?}"
             );
             assert!(
@@ -4960,6 +5006,120 @@ mod tests {
 
     fn planned(change: Change) -> PlannedChange {
         PlannedChange::new(change)
+    }
+
+    /// The create and retype of one rebuild of the domain of `app.t.v`, its
+    /// base going `from` one type `to` another.
+    fn domain_rebuild(from: &str, to: &str, not_null: bool, check: Option<&str>) -> Vec<Change> {
+        let ty = |text: &str| crate::types::normalize(&text.parse().unwrap()).unwrap();
+        let step = |step| {
+            Change::TypeValue(TypeValueChange::EnumRebuild {
+                uid: "y_000001".parse().unwrap(),
+                name: "app.name".parse().unwrap(),
+                tmp: "app.tmp".parse().unwrap(),
+                step,
+            })
+        };
+        vec![
+            step(pbps_model::EnumRebuildStep::Create {
+                definition: Box::new(pbps_model::ManagedType::Domain {
+                    base: ty(to),
+                    collation: None,
+                    default: None,
+                    not_null,
+                    checks: check
+                        .into_iter()
+                        .map(|expression| ("positive".into(), expression.to_owned()))
+                        .collect(),
+                }),
+                removed: Vec::new(),
+                ordinal: 0,
+                over: None,
+                why: None,
+            }),
+            step(pbps_model::EnumRebuildStep::Retype {
+                column_uid: "c_aaaaaa".parse().unwrap(),
+                column: "app.t.v".parse().unwrap(),
+                to: pbps_model::ColumnType::reference("app.name".parse().unwrap()),
+                array: false,
+                values: Box::new(pbps_model::ValueChange::Cast {
+                    from: ty(from),
+                    to: ty(to),
+                    arrays: 0,
+                    using: None,
+                }),
+            }),
+        ]
+    }
+
+    /// The retype of `app.t.v` onto a replacement enum without `removed`.
+    fn enum_retype(removed: &[&str]) -> Change {
+        Change::TypeValue(TypeValueChange::EnumRebuild {
+            uid: "y_000001".parse().unwrap(),
+            name: "app.mood".parse().unwrap(),
+            tmp: "app.tmp".parse().unwrap(),
+            step: pbps_model::EnumRebuildStep::Retype {
+                column_uid: "c_aaaaaa".parse().unwrap(),
+                column: "app.t.v".parse().unwrap(),
+                to: pbps_model::ColumnType::reference("app.mood".parse().unwrap()),
+                array: false,
+                values: Box::new(pbps_model::ValueChange::Relabel {
+                    removed: removed.iter().map(|l| (*l).to_owned()).collect(),
+                }),
+            },
+        })
+    }
+
+    #[test]
+    fn a_same_base_domain_rebuild_with_a_check_or_not_null_asks_something() {
+        let asks = |not_null, check| {
+            preflight(&set(domain_rebuild("text", "text", not_null, check))).rebuild_asks
+        };
+        assert!(asks(true, None));
+        assert!(asks(false, Some("VALUE <> ''")));
+        // Nothing of the replacement can refuse a stored value.
+        assert!(!asks(false, None));
+    }
+
+    #[test]
+    fn a_rebuild_that_changes_labels_or_the_base_asks_as_before() {
+        let asks = |changes| preflight(&set(changes)).rebuild_asks;
+        assert!(asks(domain_rebuild(
+            "varchar(9)",
+            "varchar(5)",
+            false,
+            None
+        )));
+        // A widening has no probe and counted as a changed base before.
+        let widening = preflight(&set(domain_rebuild("varchar(5)", "text", false, None)));
+        assert!(
+            widening.rebuild_asks && widening.probes.is_empty(),
+            "{widening:#?}"
+        );
+        assert!(asks(vec![enum_retype(&["meh"])]));
+        // A reorder removes nothing, and a plan that retypes no column has
+        // no rows to ask about.
+        assert!(!asks(vec![enum_retype(&[])]));
+        let mut created = domain_rebuild("varchar(9)", "varchar(5)", true, None);
+        created.truncate(1);
+        assert!(!asks(created));
+    }
+
+    #[test]
+    fn what_a_rebuild_asks_does_not_depend_on_what_only_apply_knows() {
+        let certified = [("app.t.v".parse().unwrap())].into();
+        for changes in [
+            domain_rebuild("text", "text", true, None),
+            domain_rebuild("text", "text", false, None),
+            vec![enum_retype(&[])],
+        ] {
+            let changes = set(changes);
+            assert_eq!(
+                preflight(&changes).rebuild_asks,
+                preflight_with_immutable(&changes, &certified).rebuild_asks,
+                "{changes:?}"
+            );
+        }
     }
 
     /// A domain's base narrowed under its rebuild: the rows the replacement's
@@ -6574,12 +6734,24 @@ mod tests {
             "the removed-label count still runs: {beside:#?}"
         );
 
-        // Only the table whose column moves is exempt.
+        // Only the table whose column moves is exempt. Another table's check
+        // may name the rebuilt type, so it waits for its read set; one that
+        // reads only its own column is then counted as stored (#3581).
         let elsewhere: TableName = "app.other".parse().unwrap();
-        let split = probes(&set(vec![rebuild(&elsewhere, "m"), check(&table)]));
+        let split = set(vec![rebuild(&elsewhere, "m"), check(&table)]);
+        let waiting = preflight(&split);
         assert!(
-            split.iter().any(|p| p.sql.contains("m <= ''ok''")),
-            "{split:#?}"
+            waiting
+                .probes
+                .iter()
+                .all(|p| !p.sql.contains("m <= ''ok''"))
+                && waiting.at_apply.iter().any(|d| d.contains("t_mood")),
+            "{waiting:#?}"
+        );
+        let known = reading_m(&split, &pbps_model::Partitions::default());
+        assert!(
+            known.probes.iter().any(|p| p.sql.contains("m <= ''ok''")),
+            "{known:#?}"
         );
     }
 
@@ -6648,7 +6820,7 @@ mod tests {
         );
         // Negative: the relation is what carries it; without it the old
         // reading stands, which is the gap this closes.
-        assert!(probed(&probes_with(
+        assert!(probed(&reading_m(
             &beside,
             &pbps_model::Partitions::default()
         )));
@@ -6657,7 +6829,7 @@ mod tests {
         // Negative: a partition of another parent is not carried.
         let other: TableName = "app.q".parse().unwrap();
         let moved = rebuild(&other);
-        assert!(probed(&probes_with(&set(vec![moved, check]), &partitions)));
+        assert!(probed(&reading_m(&set(vec![moved, check]), &partitions)));
     }
 
     /// A partition's own check or unique index is probed over the

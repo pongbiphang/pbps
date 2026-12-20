@@ -175,8 +175,9 @@ of them is unchecked. Today's pre-flight does not answer these either:
   calls `nextval`. Each batch would start again: 2,000 rows in two batches ended
   at 904 and 1,096. Nor is the order of the numbers promised. Such a column is
   left out of the copy.
-- **A column filled by an expression that the catalog does not certify
-  `IMMUTABLE`,** such as a default of `now()` or `random()`, or a recorded
+- **A column filled by a default that is not a constant literal** (DEC-3442.5),
+  such as `now()` or `random()`, **or by a recorded conversion that the catalog
+  does not certify `IMMUTABLE`,** or a recorded
   conversion that calls such a function. It gives another value when the plan
   runs. Whether a conversion fails is still asked.
 - **A generated column, after the plan wrote rows to the table.** It is plain on
@@ -335,8 +336,9 @@ The bound:
 - Row security: the pour would silently copy only the visible rows. Today's rule
   stays: where `row_security_active` says the session is filtered, the question
   is unchecked.
-- **`plan --db` makes no copy.** It stays read-only. Its one data probe, labels a
-  removed enum value would strand, stays a count.
+- **`plan --db` makes no copy.** It stays read-only. It runs apply's data probes
+  only for a type rebuild that asks something of its rows (DEC-3442.6), and what
+  needs a copy is named there as left to apply.
 - **Staged plans and `CONCURRENTLY`:** the copy runs once, before the first
   stage, and answers for every stage. A row written between two stages is the
   engine's to refuse, as today.

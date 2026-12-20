@@ -133,6 +133,7 @@ pub(crate) async fn run_probes_observed(
         ..Default::default()
     };
     if let Some(approved) = approved {
+        facts.copy_bound_mb = approved.project.config.max_preflight_copy_mb;
         facts.reads = pbps_cli::with_plan_dialect!(&selected, |session| {
             conversions::reads(session, conn, admission, names, partitions, sources).await?
         });

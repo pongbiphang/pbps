@@ -199,6 +199,7 @@ impl<'a> Session<'a> {
             resolvers: Default::default(),
             resolve_with: None,
             max_data_rows: source.max_data_rows,
+            max_preflight_copy_mb: source.max_preflight_copy_mb,
             partition_runway: source.partition_runway.clone(),
             policies: source.policies.clone(),
             consumers: source.consumers.clone(),

@@ -6840,11 +6840,10 @@ change can refuse a value.
 
 A pour runs the deployer's casts and a domain's checks, so it runs only once the
 plan is approved, as a recorded conversion's expression does (DEC-2563.2).
-`plan --db` makes no copy. It runs apply's probes only for a rebuild that removes enum
-labels or changes a domain's base (DEC-1635.7), and there it says how many
-questions apply will ask. An ordinary retype was never probed by the plan, and
-neither is a domain rebuilt over the same base: apply pours either without a
-word from the plan, and `explain` lists each conversion it will ask. In JSON
+`plan --db` makes no copy. It runs apply's probes only for a type rebuild that
+asks something of its rows (DEC-3442.6), and there it says how many questions
+apply will ask. An ordinary retype was never probed by the plan: apply pours it
+without a word from the plan, and `explain` lists each conversion it will ask. In JSON
 that notice, like the probes' other notices, is a finding in the envelope, not a
 line before it. A narrowed domain whose stored rows do not fit is refused by
 apply's pre-flight, before anything runs, instead of by the plan (DEC-1635.9
@@ -6909,9 +6908,11 @@ lines for defaults that call an immutable function, which are rare. So the
 replay reuses the constant-literal rule the other probes already use: a
 literal, with its cast, is certain; every other expression is unchecked.
 
-This holds until PR 3 of #3442 adds the declared-row writes and keys, which
-also certifies default expressions by the mechanism recorded conversions use.
-It widens what is certain without changing what an unchecked question means.
+No later step of #3442 certifies default expressions. The certification of a
+recorded conversion binds a conversion, not a default, and trusts a user
+routine's `IMMUTABLE` label, which DEC-3442.10 does not; done by DEC-3442.10's
+rules it would certify only calls of built-in routines on literals, which are
+rarer still.
 
 <a id="dec-3442-4"></a>
 
@@ -6919,14 +6920,15 @@ It widens what is certain without changing what an unchecked question means.
 The columns a check reads are the engine's answer on an empty shape
 (ADR-0021), and making a shape is DDL. So only an approved plan asks, in a
 transaction of its own that is rolled back before any pour. `explain`, and
-`plan --db` where it runs probes (DEC-1635.7), name a check that waits for the
+`plan --db` where it runs probes (DEC-3442.6), name a check that waits for the
 answer beside the other questions left to apply (`Preflight::at_apply`).
 
 The answer may not come: `plan --db` does not ask, and the ask can fail on an
 event trigger on the shape's DDL (DEC-3442.3), a missing right, or an
 expression that does not bind on the shape. The count over the stored table is
 still right unless the plan retypes a column of the table, hands one of its
-names on, moves a partition of it, or renames a label of an enum. In those
+names on, moves a partition of it, renames a label of an enum, or rebuilds a
+type. In those
 cases the check waits for apply, or is unchecked with the engine's reason
 where the ask failed; in every other it is counted as written. Giving that
 count up would refuse nothing less and report less.
@@ -6938,6 +6940,29 @@ refuse a check the engine takes, and pass one it refuses.
 
 Rows the plan writes are not replayed: a check beside them keeps the answer it
 had before.
+
+<a id="dec-3442-6"></a>
+
+**DEC-3442.6. `plan --db` runs the probes where the dialect says a type rebuild asks something (#3442).**
+It ran apply's probes for a rebuild that removes enum labels or changes a
+domain's base (DEC-1635.7). A domain rebuilt over the same base, for a new
+collation say, also asks its rows about the replacement's check and `NOT
+NULL`, and apply asked them with no word from the plan. The gate is now
+`Preflight::rebuild_asks`: a removed label or a changed base as before, or
+any probe or unchecked question of a rebuild's retype. So what is poured stays
+one rule, in the dialect.
+
+Such a plan now runs all of apply's probes at `plan --db`, so stored data or a
+recorded conversion that apply would refuse before its first statement is
+refused there, with no plan written. A retype that rebuilds nothing, and a
+rebuild that asks nothing, are planned as before.
+
+Pinned by `a_same_base_domain_rebuild_with_a_check_or_not_null_asks_something`,
+`a_rebuild_that_changes_labels_or_the_base_asks_as_before`,
+`what_a_rebuild_asks_does_not_depend_on_what_only_apply_knows` (`pbps-pg`),
+`postgres_probes_only_where_the_dialect_says_a_rebuild_asks` (`pbps-cli`) and
+`plan_against_the_database_counts_the_stored_data_beside_a_same_base_domain_rebuild`
+(`flow_pg`).
 
 <a id="dec-3442-7"></a>
 
@@ -6970,7 +6995,9 @@ the tree holds only as a value, and the tree has the type of an array
 constructor, which `pg_depend` does not record. The types are followed through
 arrays, domains, ranges and composite fields. A check is unchecked by name where
 it names a type an earlier step rebuilds, or where an enum it reaches has a label
-renamed. What it runs is DEC-3442.10's. A generated column is computed in a copy
+renamed. A check can name a rebuilt type on a table that holds no column of it,
+so after any rebuild every check's read set is asked, and a check without one
+waits (DEC-3442.4, #3581). What it runs is DEC-3442.10's. A generated column is computed in a copy
 under the same rules.
 
 Left: `pg_typeof(column)::text` compared with a string names no type, so after a
@@ -7030,3 +7057,52 @@ immutable only by that routine's label.
 This replaces the guess from what a check runs: a user routine or a domain was
 left only while an enum changed, and nothing else was. An extension's operator,
 such as `citext`'s, is a routine that is not built in.
+
+<a id="dec-3442-11"></a>
+
+**DEC-3442.11. A key is counted over a copy only where its values change, and that copy is bounded (#3442).**
+A unique key, a primary key and a unique index over columns compare stored
+values and bind nothing. Where no earlier step changes what the key reads, the
+count stays the one it was. Where a step retypes or rebuilds one of its
+columns, or adds it, the values are poured into a copy as the step leaves them
+(ADR-0021) and counted there, so no SQL predicts a conversion. Where a
+partition moves and the values do not change, the relations the tree holds at
+that step are read. Where both happen, the key is unchecked by name: one copy
+would have to convert each relation's own columns, and a projection of the
+stored values can answer wrongly. A filtered index's predicate is a check, and
+is held to DEC-3442.7 to .10; an impure one keeps the count it had. A unique
+index over an expression stays unchecked (DEC-1169.2). Rows the plan writes are
+not replayed yet.
+
+Two things are taken on another rule's word. A recorded conversion is certified
+by the catalog's volatility, a user routine's `IMMUTABLE` label included, so a
+false label can give a wrong key count; DEC-3442.10 governs expressions bound
+on a copy, not this. And the count groups by the column's collation and its
+type's equality, not by an index's `COLLATE` or operator class, as it did
+before there was a copy.
+
+A check and a `NOT NULL` answer row by row and go in batches. A key has to see
+every row at once, so its copy is poured whole and bounded by
+`max_preflight_copy_mb`, 1,024 by default: the size on disk of the poured
+tables first, then, over it, their rows times the width of the stored columns
+copied, from the statistics the deployer may read, plus a literal default's
+length. A generated column's value is taken to be no wider than what it reads.
+Over the bound, or with no statistics, the key is unchecked and the message
+names the setting. It bounds an estimate, not the disk.
+
+A value the step itself cannot convert or compute stops the copy, and the key
+is unchecked: the engine's `ALTER` leaves no converted rows to compare. The
+step's own question, or its statement, is what refuses the plan
+(`narrowing_projection_counts_rounding_collisions_without_losing_nulls`).
+
+Pinned by `a_key_no_earlier_step_changes_is_counted_as_before`, `only_a_whole_copy_is_bounded`,
+`a_primary_key_over_a_copy_counts_its_nulls_beside_its_duplicates`,
+`a_key_after_a_recorded_conversion_is_poured_only_when_certified`,
+`a_generated_column_a_key_reads_is_asked`,
+`a_filtered_unique_index_is_asked_and_held_to_the_check_rules`,
+`a_key_over_a_moving_tree_reads_the_tables_the_tree_holds_at_its_step` (`pbps-pg`), and live by
+`a_key_after_a_conversion_is_counted_on_the_converted_values`,
+`a_unique_key_over_the_copy_bound_is_unchecked_while_the_conversion_is_judged`,
+`a_partitioned_tables_leaves_are_summed_against_the_copy_bound`,
+`a_key_copy_under_row_security_or_an_event_trigger_is_unchecked` (`pbps-pg`) and
+`a_key_after_a_conversion_is_refused_before_apply_runs_anything_on_both_servers` (`flow_pg`).

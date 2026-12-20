@@ -1200,11 +1200,11 @@ fn a_key_added_beside_a_conversion_on_a_partitioned_table_is_not_counted_over_th
 
 #[test]
 #[ignore = "needs live PostgreSQL 16 and 18; set PBPS_TEST_PG_DB and PBPS_TEST_PG_OLD_DB"]
-fn a_key_a_conversion_collides_on_a_partitioned_table_is_refused_by_the_engine_and_changes_nothing()
+fn a_key_a_conversion_collides_on_a_partitioned_table_is_refused_in_preflight_and_changes_nothing()
 {
     // The negative of the test above: `length` makes `'ab'` and `'cd'` both 2
-    // in the partition, so its key cannot hold. The probe leaves the key to the
-    // engine, which refuses it at the rewrite and rolls the whole plan back.
+    // in the partition, so its key cannot hold. The pre-flight counts the key on
+    // a copy of the converted values and refuses before anything runs.
     let after = partition_with_own_key();
     for (version, url) in servers() {
         let slug = format!("convert2331-partclash{version}");
@@ -1217,14 +1217,12 @@ fn a_key_a_conversion_collides_on_a_partitioned_table_is_refused_by_the_engine_a
         let artifact = connected_artifact(&d, connection, false);
         on_server(connection, WITNESS);
         let refused = approved_apply(&d, connection, &artifact, GATE_ALL);
-        let text = stderr(&refused);
-        assert_eq!(code(&refused), 1, "PG{version}: {text}");
-        assert!(
-            text.contains("the whole plan was rolled back")
-                && text.contains("could not create unique index"),
-            "PG{version}: {text}"
+        refused_in_preflight(
+            version,
+            &refused,
+            "2 rows that would collide under the new unique index p1_amount",
+            connection,
         );
-        assert!(still_text(connection), "PG{version}: nothing converted");
     }
 }
 

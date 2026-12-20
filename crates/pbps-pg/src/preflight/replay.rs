@@ -1,6 +1,6 @@
 //! What the steps before a data question did to what it reads (ADR-0021).
 //!
-//! A `NOT NULL`, a conversion or a `CHECK` asked after such a step reads what
+//! A `NOT NULL`, a conversion, a `CHECK` or a key asked after such a step reads what
 //! that step will leave, not what the database holds now. Where only names or the set of
 //! relations move, the stored values are read under the names the question
 //! uses, and nothing is copied. Where values change, they are poured into a
@@ -277,7 +277,7 @@ pub(super) enum NotNull {
 pub(super) fn copied(shape: pour::Shape, count: Probe) -> Result<Probe, DialectError> {
     Ok(Probe::poured(
         count.description.clone(),
-        pour::pour(shape, vec![count], &[])?,
+        pour::pour(shape, vec![count], &[], None)?,
     ))
 }
 
@@ -342,6 +342,23 @@ enum Question {
     Conversion { using: bool },
     /// The stored values a check reads.
     Check,
+    /// The stored values a key compares. Unchanged ones keep the count they
+    /// had, which reads them through the same names, except where the tree
+    /// moves: that count reads the parent as it is, detached rows included.
+    Key,
+}
+
+/// Where the count of a new expression stands on what it reads.
+pub(super) enum Reads<'a> {
+    /// Apply asked the engine.
+    Known(&'a ReadSet),
+    /// No count: the engine did not admit the expression, or could not be
+    /// asked where an earlier step can change the answer (DEC-3442.4).
+    Unchecked(&'a str),
+    /// Only apply can ask, and an earlier step can change the answer.
+    AtApply,
+    /// Nothing the plan does changes the count made without a read set.
+    Unneeded,
 }
 
 /// The plan around one question.
@@ -449,8 +466,14 @@ impl<'a, 'p> Replay<'a, 'p> {
     }
 
     /// Whether any earlier step could change how a question about `table` is
-    /// answered. Where none does, what it reads is not asked.
+    /// answered. Where none does, what it reads is not asked. A rebuilt type
+    /// is one an expression can name on a table that holds no column of it.
     fn reached(&self, names: &AsStored<'_, '_>, table: &TableName) -> bool {
+        self.touches(names, table) || !self.rebuilt().is_empty()
+    }
+
+    /// Whether an earlier step changes `table`, its columns or a label.
+    fn touches(&self, names: &AsStored<'_, '_>, table: &TableName) -> bool {
         self.moves(table)
             || !self.relabelled().is_empty()
             || (0..self.step).any(|step| {
@@ -472,6 +495,26 @@ impl<'a, 'p> Replay<'a, 'p> {
             || names.passes_a_name(table)
             || self.moves(table)
             || !self.relabelled().is_empty()
+            || !self.rebuilt().is_empty()
+    }
+
+    /// What the count of a new expression on `table` has to go by.
+    pub(super) fn reads(&self, names: &AsStored<'_, '_>, table: &TableName) -> Reads<'a> {
+        match self.facts.reads.get(&self.step) {
+            Some(Ok(reads)) => Reads::Known(reads),
+            Some(Err(why))
+                if why == NOT_ADMITTED || why == OTHER_BINDING || self.stale(names, table) =>
+            {
+                Reads::Unchecked(why)
+            }
+            None if self.stale(names, table) => Reads::AtApply,
+            Some(Err(_)) | None => Reads::Unneeded,
+        }
+    }
+
+    /// The most a copy poured whole may take, in MB.
+    pub(super) fn copy_bound_mb(&self) -> u32 {
+        self.facts.copy_bound_mb.unwrap_or(pour::COPY_BOUND_MB)
     }
 
     /// Each column `table` has at this step: the plan's name for it, and the
@@ -522,7 +565,52 @@ impl<'a, 'p> Replay<'a, 'p> {
         table: &TableName,
         reads: &ReadSet,
     ) -> Result<Asked, DialectError> {
-        if reads.beyond && self.reached(names, table) {
+        self.expression(names, table, reads, &reads.columns)
+    }
+
+    /// How the rows of `table` are read for a unique index over `keys` that
+    /// keeps the rows its predicate, reading `reads`, selects. The predicate
+    /// is held to a check's rules, and the copy holds the keys beside what it
+    /// reads.
+    pub(super) fn filtered(
+        &self,
+        names: &AsStored<'_, '_>,
+        table: &TableName,
+        reads: &ReadSet,
+        keys: &[ColumnName],
+    ) -> Result<Asked, DialectError> {
+        let mut columns = reads.columns.clone();
+        columns.extend(keys.iter().cloned());
+        self.expression(names, table, reads, &columns)
+    }
+
+    /// How the rows of `table` are read for a unique key or index over `keys`.
+    /// Nothing is bound, so only what the key's values are made of can leave
+    /// it unchecked.
+    pub(super) fn key(
+        &self,
+        names: &AsStored<'_, '_>,
+        table: &TableName,
+        keys: &[ColumnName],
+    ) -> Result<Asked, DialectError> {
+        // A table nothing holds yet has no rows to replay, and the count made
+        // before there was a replay knows what a created one will hold.
+        if names.view().table(table).is_none() {
+            return Ok(Asked::Stored);
+        }
+        let reads = keys.iter().cloned().collect();
+        self.asked(names, table, &reads, Question::Key)
+    }
+
+    /// An expression reading `reads`, and the `columns` its count reads.
+    fn expression(
+        &self,
+        names: &AsStored<'_, '_>,
+        table: &TableName,
+        reads: &ReadSet,
+        columns: &BTreeSet<ColumnName>,
+    ) -> Result<Asked, DialectError> {
+        if reads.beyond && self.touches(names, table) {
             return Ok(Asked::Unknown(
                 "it reads the whole row or a system column, which no copy holds".to_owned(),
             ));
@@ -539,7 +627,7 @@ impl<'a, 'p> Replay<'a, 'p> {
                 Asked::Stored
             });
         }
-        self.asked(names, table, &reads.columns, Question::Check)
+        self.asked(names, table, columns, Question::Check)
     }
 
     /// A `NOT NULL` asked of `column` after the steps before it.
@@ -638,9 +726,14 @@ impl<'a, 'p> Replay<'a, 'p> {
                 )
             });
         let every = expression && (names.renames_in(table) || names.passes_a_name(table));
-        if !changed
-            && (matches!(question, Question::NotNull) || (!renamed && !every && members.is_none()))
-        {
+        let unchanged = match question {
+            Question::NotNull => true,
+            Question::Key => members.is_none(),
+            Question::Conversion { .. } | Question::Check => {
+                !renamed && !every && members.is_none()
+            }
+        };
+        if !changed && unchanged {
             return Ok(Asked::Stored);
         }
 
@@ -648,11 +741,16 @@ impl<'a, 'p> Replay<'a, 'p> {
         let mut stored_columns: BTreeSet<ColumnName> = BTreeSet::new();
         let mut columns = Vec::new();
         let mut types = Types::default();
+        // The columns whose stored values size the copy, and what the others
+        // add to a row of it.
+        let mut wide: BTreeSet<ColumnName> = BTreeSet::new();
+        let mut extra = 0;
         for name in reads {
             let quoted = quote(name.raw())?;
             let copied = match touched.columns.get(name) {
                 None => {
                     stored_columns.insert(name.clone());
+                    wide.insert(name.clone());
                     pour::CopyColumn {
                         name: quoted.clone(),
                         shape: quoted.clone(),
@@ -669,6 +767,7 @@ impl<'a, 'p> Replay<'a, 'p> {
                 }
                 Some(fate @ Fate::Retyped { using, .. }) => {
                     stored_columns.insert(name.clone());
+                    wide.insert(name.clone());
                     pour::CopyColumn {
                         name: quoted.clone(),
                         shape: shaped(&mut types, name, *fate, &quoted)?,
@@ -678,6 +777,7 @@ impl<'a, 'p> Replay<'a, 'p> {
                 }
                 Some(fate @ Fate::Rebuilt { array, values, .. }) => {
                     stored_columns.insert(name.clone());
+                    wide.insert(name.clone());
                     let shape = shaped(&mut types, name, *fate, &quoted)?;
                     // As the emitted retype converts it: a relabel goes
                     // through the label's text, a new base by assignment.
@@ -705,7 +805,10 @@ impl<'a, 'p> Replay<'a, 'p> {
                         }
                         // Only a literal is known to repeat (DEC-3442.5).
                         ValueSource::Default(default) => match constant_default(default) {
-                            Some(literal) => (None, Some(literal.to_owned())),
+                            Some(literal) => {
+                                extra += literal.len();
+                                (None, Some(literal.to_owned()))
+                            }
                             None => {
                                 return Ok(unknown(
                                     name,
@@ -744,6 +847,7 @@ impl<'a, 'p> Replay<'a, 'p> {
                                 ));
                             }
                             stored_columns.extend(inputs.columns.iter().cloned());
+                            wide.extend(inputs.columns.iter().cloned());
                             (Some(format!("({}\n)", generated.expression)), None)
                         }
                         // A scalar domain's own default fills the rows, and
@@ -781,6 +885,7 @@ impl<'a, 'p> Replay<'a, 'p> {
         let mut tables = Vec::new();
         let mut selects = Vec::new();
         let mut elsewhere = false;
+        let mut measured = BTreeSet::new();
         for relation in &relations {
             let Some(stored) = names.view().table(relation) else {
                 return Ok(Asked::Unknown(
@@ -802,6 +907,9 @@ impl<'a, 'p> Replay<'a, 'p> {
                     quote(at.name.raw())?,
                     quote(name.raw())?
                 ));
+                if wide.contains(name) {
+                    measured.insert(at.name.raw().to_owned());
+                }
                 elsewhere |= at.name != *name;
             }
             tables.push(stored);
@@ -819,6 +927,10 @@ impl<'a, 'p> Replay<'a, 'p> {
                 columns,
                 setup: types.setup,
                 tags: types.tags,
+                width: pour::Width {
+                    columns: measured.into_iter().collect(),
+                    extra,
+                },
             }))
         } else {
             Asked::Read(source)
@@ -910,8 +1022,8 @@ pub(super) const NOT_ADMITTED: &str =
 const IMPURE: &str = "its answer may depend on more than the row, which a copy cannot reproduce";
 
 /// Asks the engine what each expression a later question replays reads: every
-/// check the pre-flight counts after an earlier step reaches its table, and
-/// every generated column such a question may read. Each is bound `NOT VALID`
+/// check and filtered unique index the pre-flight counts after an earlier step
+/// reaches its table, and every generated column such a question may read. Each is bound `NOT VALID`
 /// on an empty shape of the table at that step, which evaluates nothing, and
 /// `conkey` is read back; the transaction is rolled back (ADR-0021).
 ///
@@ -978,37 +1090,50 @@ pub(super) fn asks(
             planned.change,
             Change::Column(ColumnChange::AddColumn { .. })
         );
-        let (table, check, checked) =
-            if let Change::Constraint(ConstraintChange::AddCheck {
-                table, constraint, ..
-            }) = &planned.change
-                && !adds_check_unvalidated(planned)
-                && !planned.judged_by_rebuilt_routines()
-            {
-                (table, format!("{}\n", constraint.expression), true)
-            } else if let Change::Column(ColumnChange::AddColumn { table, column, .. }) =
-                &planned.change
-                && let ValueSource::Generated(generated) = &column.value_source
-                && changes[step + 1..].iter().any(|later| {
-                    matches!(
-                        later.change,
-                        Change::Constraint(ConstraintChange::AddCheck { .. })
-                            | Change::Column(ColumnChange::AlterColumnNullability { .. })
-                    ) && later
-                        .change
-                        .table()
-                        .is_some_and(|t| reaches(partitions, table, t))
-                })
-            {
-                // Wrapped so that what it computes need not be a boolean.
-                (
-                    table,
-                    format!("(({}\n) IS NULL) OR true", generated.expression),
-                    false,
-                )
-            } else {
-                continue;
-            };
+        let (table, check, checked) = if let Change::Constraint(ConstraintChange::AddCheck {
+            table,
+            constraint,
+            ..
+        }) = &planned.change
+            && !adds_check_unvalidated(planned)
+            && !planned.judged_by_rebuilt_routines()
+        {
+            (table, format!("{}\n", constraint.expression), true)
+        } else if let Change::Index(IndexChange::AddIndex { table, index, .. }) = &planned.change
+            && index.unique
+            && index.column_keys().is_some()
+            && let Some(predicate) = &index.filter
+            && !planned.judged_by_rebuilt_routines()
+        {
+            (table, format!("{predicate}\n"), true)
+        } else if let Change::Column(ColumnChange::AddColumn { table, column, .. }) =
+            &planned.change
+            && let ValueSource::Generated(generated) = &column.value_source
+            && changes[step + 1..].iter().any(|later| {
+                (matches!(
+                    later.change,
+                    Change::Constraint(
+                        ConstraintChange::AddCheck { .. }
+                            | ConstraintChange::AddUnique { .. }
+                            | ConstraintChange::SetPrimaryKey { to: Some(_), .. }
+                    ) | Change::Column(ColumnChange::AlterColumnNullability { .. })
+                ) || matches!(&later.change,
+                    Change::Index(IndexChange::AddIndex { index, .. }) if index.unique
+                )) && later
+                    .change
+                    .table()
+                    .is_some_and(|t| reaches(partitions, table, t))
+            })
+        {
+            // Wrapped so that what it computes need not be a boolean.
+            (
+                table,
+                format!("(({}\n) IS NULL) OR true", generated.expression),
+                false,
+            )
+        } else {
+            continue;
+        };
         let mut names = AsStored::of(prefix.before(step), partitions, &facts.immutable);
         names.reach_partitions(partitions);
         let replay = Replay {

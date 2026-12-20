@@ -451,13 +451,16 @@ fn explain(
         .probes
         .drain(..)
         .flat_map(|p| {
+            // A copy that refuses nothing asks nothing of its own: its counts
+            // are the questions, so a key is not listed beside its own copy.
+            let own = p.pour.as_ref().is_none_or(|pour| !pour.refusing.is_empty());
             let counts = p.pour.map(|pour| pour.counts).unwrap_or_default();
             // A count asked of a copy describes itself: it is not listed twice.
             let counts = counts.into_iter().map(|c| c.description).filter({
                 let first = p.description.clone();
-                move |d| *d != first
+                move |d| !own || *d != first
             });
-            std::iter::once(p.description).chain(counts)
+            own.then_some(p.description).into_iter().chain(counts)
         })
         .chain(preflight.at_apply.drain(..))
         .collect();
@@ -825,9 +828,9 @@ fn render(plan: &SavedPlan, e: &Explanation, dialect: &dyn pbps_dialect::Dialect
         // Only a plan that has one is told so; SQL Server's probes count.
         out.push_str(if e.poured {
             "  Each counts the rows that would break, or, for a conversion, converts the stored\n  \
-             values on a copy that is rolled back. A question that follows such a change is\n  \
-             asked of a copy the same way. A non-zero count, or a value the engine refuses,\n  \
-             stops the apply before the first statement runs.\n"
+             values on a copy that is rolled back. A question about values an earlier step\n  \
+             changes is counted on such a copy. A non-zero count, or a value the engine\n  \
+             refuses, stops the apply before the first statement runs.\n"
         } else {
             "  Each counts the rows that would break. A non-zero count stops the apply before\n  \
              the first statement runs.\n"
@@ -1239,5 +1242,69 @@ mod tests {
         let listed = |start: &str| e.probes.iter().filter(|p| p.starts_with(start)).count();
         assert_eq!(listed("existing NULLs in app.t.v,"), 1, "{:?}", e.probes);
         assert_eq!(listed("the conversion"), 1, "{:?}", e.probes);
+    }
+
+    #[test]
+    fn a_key_on_a_copy_is_listed_once_and_not_called_a_conversion() {
+        use pbps_model::{Change, ColumnChange, ConstraintChange, PlannedChange, Uid, UidKind};
+        let table: pbps_model::TableName = "app.t".parse().unwrap();
+        let uid = Uid::derived(UidKind::Column, "v", 0);
+        let ty = |t: &str| t.parse::<pbps_model::ColumnType>().unwrap();
+        let retype = Change::Column(ColumnChange::AlterColumnType {
+            uid: uid.clone(),
+            column: table.column("v"),
+            from: ty("bigint"),
+            to: ty("integer"),
+            from_nullable: true,
+            to_nullable: true,
+            from_collation: None,
+            to_collation: None,
+            through_external_partitions: false,
+            using: None,
+        });
+        let unique = Change::Constraint(ConstraintChange::AddUnique {
+            table: table.clone(),
+            name: "uq".into(),
+            constraint: pbps_model::UniqueConstraint {
+                columns: vec!["v".into()],
+                storage_parameters: Default::default(),
+                filegroup: None,
+            },
+            clustered: false,
+        });
+        let mut ids = pbps_model::IdsFile::default();
+        ids.tables
+            .insert(Uid::derived(UidKind::Table, "t", 0), table.clone());
+        ids.columns.insert(uid, table.column("v"));
+        let explained = |changes: Vec<Change>| {
+            let plan = SavedPlan::new(
+                pbps_model::PlanOrigin::Database,
+                "postgres",
+                "fixture",
+                pbps_model::PlanBaseline {
+                    time_zone: None,
+                    description: "fixture".into(),
+                    checksum: "00".repeat(32),
+                    database_collation: None,
+                },
+                pbps_model::ChangeSet {
+                    changes: changes.into_iter().map(PlannedChange::new).collect(),
+                },
+                ids.clone(),
+            );
+            let selected = crate::emission::SelectedDialect::Postgres(pbps_pg::Postgres::new());
+            let path = std::path::Path::new("plan.json");
+            explain(&plan, &selected, path, &Resolved::None, None).unwrap()
+        };
+        const KEY: &str = "rows that would collide under the new unique constraint uq";
+        let e = explained(vec![retype, unique.clone()]);
+        assert!(e.poured);
+        let about: Vec<&String> = e.probes.iter().filter(|p| p.contains("uq")).collect();
+        assert_eq!(about, [KEY], "{:?}", e.probes);
+        // Negative: the same key with nothing converted before it copies
+        // nothing.
+        let alone = explained(vec![unique]);
+        assert!(!alone.poured);
+        assert_eq!(alone.probes, [KEY]);
     }
 }

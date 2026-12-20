@@ -23,6 +23,10 @@ const TYPE: &str = "pbps_pour_type";
 /// the copy stays a few hundred MB at most whatever the table's size.
 const PAGES: i64 = 65_536;
 
+/// The most a copy poured whole may take, in MB, where `pbps.yml` sets no
+/// `max_preflight_copy_mb` (ADR-0021).
+pub(super) const COPY_BOUND_MB: u32 = 1024;
+
 /// A value the change refuses: a data exception (class 22), an integrity
 /// violation (class 23, a domain's check or a `NOT NULL`), a conversion the
 /// engine does not have (0A000, `NaN` into an integer) or a result of the
@@ -46,7 +50,10 @@ const REFUSING: &[&str] = &["22", "23", "0A000", "42804"];
 /// runs: it runs as the copy is made, before the batch turns read-only, and a
 /// rollback does not undo all it does (DEC-3442.3). A trigger on other commands
 /// fires on nothing the pour runs, so it leaves the question asked.
-fn batches(tables: &[String], tags: &[&str]) -> String {
+///
+/// With `whole` the rows are compared with each other, so there is one batch
+/// and every page is in it, and the copy is bounded ([`Whole`]).
+fn batches(tables: &[String], tags: &[&str], whole: Option<&Whole<'_>>) -> String {
     let relations: Vec<String> = tables
         .iter()
         .map(|table| format!("{}::pg_catalog.regclass", value_literal(table)))
@@ -68,11 +75,23 @@ fn batches(tables: &[String], tags: &[&str]) -> String {
         .collect::<Vec<_>>()
         .join(" OR ");
     let triggered = triggered(tags);
-    format!(
+    let tree = format!(
         "WITH RECURSIVE tree(oid) AS (\n\
          \x20 {roots}\n\
          \x20 {union} SELECT i.inhrelid FROM pg_catalog.pg_inherits AS i JOIN tree AS t ON i.inhparent = t.oid\n\
-         ), sizes(p) AS (\n\
+         )"
+    );
+    let unasked = format!(
+        "WHEN {filtered} THEN\n\
+         \x20   'row security would hide rows from the copy'\n\
+         \x20 WHEN {triggered}\n\
+         \x20 THEN 'an event trigger would run as the copy is made'"
+    );
+    if let Some(whole) = whole {
+        return whole.batch(&tree, &unasked, &relations.join(", "));
+    }
+    format!(
+        "{tree}, sizes(p) AS (\n\
          \x20 SELECT pg_catalog.pg_relation_size(t.oid)\n\
          \x20   / pg_catalog.current_setting('block_size')::pg_catalog.int8 FROM tree AS t\n\
          ), knots(x, f, slope) AS (\n\
@@ -90,12 +109,67 @@ fn batches(tables: &[String], tags: &[&str]) -> String {
          )\n\
          SELECT b AS first,\n\
          \x20 COALESCE(pg_catalog.lead(b) OVER (ORDER BY b), 4294967295)::pg_catalog.int8 AS last,\n\
-         \x20 CASE WHEN {filtered} THEN\n\
-         \x20   'row security would hide rows from the copy'\n\
-         \x20 WHEN {triggered}\n\
-         \x20 THEN 'an event trigger would run as the copy is made' END AS unasked\n\
+         \x20 CASE {unasked} END AS unasked\n\
          FROM cuts ORDER BY b;"
     )
+}
+
+/// What a copy poured whole is measured by.
+struct Whole<'a> {
+    bound_mb: u32,
+    width: &'a Width,
+}
+
+impl Whole<'_> {
+    /// The one batch, or the reason the copy is not made. The size on disk
+    /// comes first: it needs no statistics, and tables under the bound are
+    /// always asked. Over it, the copy is estimated as the rows the tables are
+    /// said to hold times the width of what is copied. A partitioned parent has
+    /// no storage and no rows of its own, so its partitions are summed, as the
+    /// tree stands at this step. Widths are the poured relations' own: a role
+    /// that may read a parent sees the parent's inherited statistics and not
+    /// its partitions'.
+    fn batch(&self, tree: &str, unasked: &str, relations: &str) -> String {
+        let mb = self.bound_mb;
+        let bytes = i64::from(mb) * 1024 * 1024;
+        let Width { columns, extra } = self.width;
+        let wanted = columns.len();
+        let names = columns
+            .iter()
+            .map(|name| value_literal(name))
+            .collect::<Vec<_>>()
+            .join(", ");
+        format!(
+            "{tree}, held(bytes, rows, unread) AS (\n\
+             \x20 SELECT COALESCE(pg_catalog.sum(pg_catalog.pg_table_size(t.oid)), 0),\n\
+             \x20   COALESCE(pg_catalog.sum(c.reltuples::pg_catalog.float8) FILTER (WHERE c.relkind <> 'p'), 0),\n\
+             \x20   COALESCE(pg_catalog.bool_or(c.reltuples < 0) FILTER (WHERE c.relkind <> 'p'), false)\n\
+             \x20 FROM tree AS t JOIN pg_catalog.pg_class AS c ON c.oid = t.oid\n\
+             ), wide(width, unread) AS (\n\
+             \x20 SELECT 28 + {extra} + COALESCE(pg_catalog.max(w.width), 0),\n\
+             \x20   COALESCE(pg_catalog.bool_or(w.found < {wanted}), false)\n\
+             \x20 FROM pg_catalog.unnest(ARRAY[{relations}]::pg_catalog.oid[]) AS r(oid)\n\
+             \x20 CROSS JOIN LATERAL (\n\
+             \x20   SELECT pg_catalog.sum(s.avg_width) AS width, pg_catalog.count(*) AS found\n\
+             \x20   FROM pg_catalog.pg_class AS c\n\
+             \x20   JOIN pg_catalog.pg_namespace AS n ON n.oid = c.relnamespace\n\
+             \x20   JOIN pg_catalog.pg_stats AS s ON s.schemaname = n.nspname AND s.tablename = c.relname\n\
+             \x20   WHERE c.oid = r.oid AND s.attname = ANY(ARRAY[{names}]::pg_catalog.name[])\n\
+             \x20     AND s.inherited = EXISTS (SELECT FROM pg_catalog.pg_inherits AS i WHERE i.inhparent = c.oid)\n\
+             \x20 ) AS w\n\
+             )\n\
+             SELECT 0::pg_catalog.int8 AS first, 4294967295::pg_catalog.int8 AS last,\n\
+             \x20 CASE {unasked}\n\
+             \x20 WHEN h.bytes <= {bytes} THEN NULL\n\
+             \x20 WHEN h.unread OR w.unread THEN\n\
+             \x20   'its tables are larger than max_preflight_copy_mb ({mb} MB) and have no statistics to estimate a copy from'\n\
+             \x20 WHEN h.rows * w.width > {bytes} THEN pg_catalog.format(\n\
+             \x20   'its copy is estimated at %s MB, over max_preflight_copy_mb ({mb} MB)',\n\
+             \x20   pg_catalog.ceil(h.rows * w.width / 1048576))\n\
+             \x20 END AS unasked\n\
+             FROM held AS h, wide AS w;"
+        )
+    }
 }
 
 /// Whether an event trigger would run for any of these commands.
@@ -183,20 +257,35 @@ pub(super) struct Shape {
     /// The types the copy needs, made before it, by the commands `tags` name.
     pub(super) setup: Vec<String>,
     pub(super) tags: Vec<&'static str>,
+    pub(super) width: Width,
+}
+
+/// How wide one row of a copy is, for the estimate its bound is held to.
+#[derive(Default)]
+pub(super) struct Width {
+    /// The stored columns whose statistics give the width.
+    pub(super) columns: Vec<String>,
+    /// Bytes for the values no statistic covers: a literal default.
+    pub(super) extra: usize,
 }
 
 /// Pours `shape` and asks `counts` of the copy. `refusing` names the states of
-/// the pour that are the data's refusal of the question itself.
+/// the pour that are the data's refusal of the question itself. `whole_mb` is
+/// the bound of a copy whose rows are compared with each other: it is poured in
+/// one batch, or not at all. A question each row answers for itself takes
+/// none and goes in batches.
 pub(super) fn pour(
     shape: Shape,
     counts: Vec<Probe>,
     refusing: &'static [&'static str],
+    whole_mb: Option<u32>,
 ) -> Result<pbps_dialect::Pour, DialectError> {
     let Shape {
         source,
         columns,
         setup,
         tags,
+        width,
     } = shape;
     let mut commands: Vec<&str> = std::iter::once("CREATE TABLE AS")
         .chain(tags.iter().copied())
@@ -256,7 +345,16 @@ pub(super) fn pour(
             commit: "COMMIT;".into(),
             rollback: "ROLLBACK;".into(),
         },
-        batches: batches(&tables, &commands),
+        batches: batches(
+            &tables,
+            &commands,
+            whole_mb
+                .map(|bound_mb| Whole {
+                    bound_mb,
+                    width: &width,
+                })
+                .as_ref(),
+        ),
         before,
         rows: format!(
             "INSERT INTO {COPY}{names} SELECT{values} FROM {};",
@@ -295,8 +393,9 @@ pub(super) fn conversion(
         }],
         setup,
         tags: setup_tags,
+        width: Width::default(),
     };
-    pour(shape, counts, REFUSING)
+    pour(shape, counts, REFUSING, None)
 }
 
 /// A domain rebuild's retype poured into its replacement, made in `pg_temp`

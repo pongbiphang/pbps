@@ -23184,28 +23184,15 @@ async fn narrowing_projection_counts_rounding_collisions_without_losing_nulls() 
     use pbps_model::ConstraintChange;
     use pbps_model::IndexChange;
     // Duplicate probes count affected rows, not collision groups (375).
-    for (to, extra, kind, duplicates, nulls, conversion, verdict) in [
-        ("numeric(5,1)", "", "unique", 2, 0, 0, Some("23505")),
-        (
-            "numeric(4,1)",
-            ",(999.99)",
-            "unique",
-            2,
-            0,
-            1,
-            Some("22003"),
-        ),
-        ("numeric(5,1)", "", "index", 2, 0, 0, Some("23505")),
-        (
-            "numeric(4,1)",
-            ",(999.99)",
-            "primary",
-            2,
-            1,
-            1,
-            Some("22003"),
-        ),
-        ("numeric(6,2)", "", "unique", 0, 0, 0, None),
+    // `keyed` is what the key's copy counts, duplicates and NULLs. A value the
+    // `ALTER` refuses leaves no converted rows to compare: there the copy
+    // stops, and the conversion's own question is what refuses the plan.
+    for (to, extra, kind, keyed, verdict) in [
+        ("numeric(5,1)", "", "unique", Some((2, 0)), Some("23505")),
+        ("numeric(4,1)", ",(999.99)", "unique", None, Some("22003")),
+        ("numeric(5,1)", "", "index", Some((2, 0)), Some("23505")),
+        ("numeric(4,1)", ",(999.99)", "primary", None, Some("22003")),
+        ("numeric(6,2)", "", "unique", Some((0, 0)), None),
     ] {
         let mut db = TestDb::create("projection281_keys").await;
         db.execute(&format!("CREATE TABLE public.t (v numeric(5,2)); INSERT INTO public.t VALUES (1.04),(1.00),(NULL){extra}")).await.unwrap();
@@ -23258,31 +23245,46 @@ async fn narrowing_projection_counts_rounding_collisions_without_losing_nulls() 
             narrowing_projection_change("public.t.v", "numeric(5,2)", to),
             constraint,
         ]);
-        let counts = measure(&mut db, &Postgres::new().fixture_preflight(&cs).probes).await;
+        let mut probes = Postgres::new().fixture_preflight(&cs).probes;
+        if keyed.is_none() {
+            let at = probes
+                .iter()
+                .position(|p| p.description.ends_with(" compares"))
+                .expect("the key's copy");
+            let pour = probes.remove(at).pour.expect("poured");
+            let answer = db.pour(&pour).await.unwrap();
+            assert!(
+                matches!(&answer, pbps_db::ProbeAnswer::Unchecked { reason } if reason.contains("22003")),
+                "{to}/{kind}: {answer:?}"
+            );
+        }
+        let counts = measure(&mut db, &probes).await;
         let actual = narrowing_projection_verdict(&mut db, &cs).await;
         db.drop().await;
         assert_eq!(actual.as_deref(), verdict, "{to}/{kind}");
-        assert_eq!(
-            one(&counts, "rows that would collide"),
-            duplicates,
-            "{counts:#?}"
-        );
-        assert_eq!(
-            counts
-                .iter()
-                .filter(|(d, _)| d.contains("existing NULLs"))
-                .map(|(_, n)| n)
-                .sum::<i64>(),
-            nulls,
-            "{counts:#?}"
-        );
+        if let Some((duplicates, nulls)) = keyed {
+            assert_eq!(
+                one(&counts, "rows that would collide"),
+                duplicates,
+                "{counts:#?}"
+            );
+            assert_eq!(
+                counts
+                    .iter()
+                    .filter(|(d, _)| d.contains("existing NULLs"))
+                    .map(|(_, n)| n)
+                    .sum::<i64>(),
+                nulls,
+                "{counts:#?}"
+            );
+        }
         assert_eq!(
             counts
                 .iter()
                 .filter(|(d, _)| d.contains("the conversion of"))
                 .map(|(_, n)| n)
                 .sum::<i64>(),
-            conversion,
+            i64::from(keyed.is_none()),
             "{counts:#?}"
         );
     }
