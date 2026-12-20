@@ -567,6 +567,39 @@ pub fn slots(dialect: &(impl Dialect + ?Sized), address: &Address) -> Vec<SlotKe
         .collect()
 }
 
+/// What decides, apart from the spelling, whether two slots may be one name:
+/// the kind of namespace, and for a table's own namespaces, which table and
+/// which of its kinds of name. Two schemas' relations are one class, as the
+/// engine's comparison may call their names alike; two tables' columns are not
+/// one class, whatever their names. [`same`] is written in terms of it, so a
+/// caller that groups slots by class (#3557) asks the question `same` asks.
+#[derive(Debug, Clone, Copy, PartialEq, Eq, PartialOrd, Ord)]
+pub enum NamespaceClass<'a> {
+    Relations,
+    Types,
+    Routines,
+    Triggers,
+    Table(&'a pbps_model::operation::ObjectKey, TableSpace),
+    Roles,
+    Extensions,
+    Search,
+}
+
+impl<'a> NamespaceClass<'a> {
+    pub fn of(namespace: &'a Namespace) -> Self {
+        match namespace {
+            Namespace::Relations(_) => NamespaceClass::Relations,
+            Namespace::Types(_) => NamespaceClass::Types,
+            Namespace::Routines(_) => NamespaceClass::Routines,
+            Namespace::Triggers(_) => NamespaceClass::Triggers,
+            Namespace::Table(table, space) => NamespaceClass::Table(table, *space),
+            Namespace::Roles => NamespaceClass::Roles,
+            Namespace::Extensions => NamespaceClass::Extensions,
+            Namespace::Search(..) => NamespaceClass::Search,
+        }
+    }
+}
+
 /// Whether `a` and `b` are one name: equal slots are; otherwise the engine's
 /// rule, or the catalog's answer where the rule is a collation.
 pub fn same(
@@ -578,10 +611,7 @@ pub fn same(
     if a == b {
         return Same::Yes;
     }
-    // Two tables' own namespaces are two namespaces, whatever their names.
-    if matches!((&a.namespace, &b.namespace), (Namespace::Table(x, p), Namespace::Table(y, q)) if (x, p) != (y, q))
-        || std::mem::discriminant(&a.namespace) != std::mem::discriminant(&b.namespace)
-    {
+    if NamespaceClass::of(&a.namespace) != NamespaceClass::of(&b.namespace) {
         return Same::No;
     }
     if dialect.compares_names_exactly() {

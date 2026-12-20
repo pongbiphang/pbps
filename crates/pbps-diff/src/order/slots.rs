@@ -28,7 +28,7 @@ use std::collections::{BTreeMap, BTreeSet};
 
 use pbps_dialect::Dialect;
 use pbps_dialect::slots::{
-    CatalogFacts, Same, SlotKey, baseline_names, names, same, slots as slots_of,
+    CatalogFacts, NamespaceClass, Same, SlotKey, baseline_names, names, same, slots as slots_of,
 };
 use pbps_model::ColumnChange;
 use pbps_model::PartitionChange;
@@ -995,6 +995,165 @@ impl Occupier {
     }
 }
 
+/// The names held during the replay, in the order they were taken.
+///
+/// A claim asks which holders are the name it takes. Where the only way two
+/// slots are one name is that they are equal (no catalog facts, and a verdict
+/// that drops the comparisons it cannot make), `by_slot` finds them by slot
+/// and in the same order a scan of `items` would meet them. Otherwise it is
+/// `None` and every question scans, as before: the facts' `alike` pairs are
+/// not an equivalence a key could carry (#3557).
+struct Held {
+    /// A removed holder leaves `None`, so that positions stay valid.
+    items: Vec<Option<(SlotKey, Occupier)>>,
+    by_slot: Option<BTreeMap<SlotKey, Vec<usize>>>,
+}
+
+/// The holders a claim on one slot has to compare with, in the order taken.
+enum Candidates<'a> {
+    All(std::iter::Flatten<std::slice::Iter<'a, Option<(SlotKey, Occupier)>>>),
+    At(
+        &'a [Option<(SlotKey, Occupier)>],
+        std::slice::Iter<'a, usize>,
+    ),
+}
+
+impl<'a> Iterator for Candidates<'a> {
+    type Item = &'a (SlotKey, Occupier);
+
+    fn next(&mut self) -> Option<Self::Item> {
+        match self {
+            Candidates::All(all) => all.next(),
+            Candidates::At(items, positions) => positions
+                .by_ref()
+                .find_map(|position| items[*position].as_ref()),
+        }
+    }
+}
+
+impl Held {
+    fn new(indexed: bool) -> Self {
+        Held {
+            items: Vec::new(),
+            by_slot: indexed.then(BTreeMap::new),
+        }
+    }
+
+    fn of(indexed: bool, taken: Vec<(SlotKey, Occupier)>) -> Self {
+        let mut held = Held::new(indexed);
+        for (slot, who) in taken {
+            held.push(slot, who);
+        }
+        held
+    }
+
+    fn push(&mut self, slot: SlotKey, who: Occupier) {
+        if let Some(by_slot) = &mut self.by_slot {
+            by_slot
+                .entry(slot.clone())
+                .or_default()
+                .push(self.items.len());
+        }
+        self.items.push(Some((slot, who)));
+    }
+
+    /// The holders to compare with `slot`: all of them, or where equality is
+    /// the only way to be one name, those at that slot.
+    fn candidates(&self, slot: &SlotKey) -> Candidates<'_> {
+        match &self.by_slot {
+            None => Candidates::All(self.items.iter().flatten()),
+            Some(by_slot) => Candidates::At(
+                &self.items,
+                by_slot.get(slot).map_or([].iter(), |at| at.iter()),
+            ),
+        }
+    }
+
+    /// Remove `who` where it holds a name that is `slot`.
+    fn release(&mut self, slot: &SlotKey, who: &Occupier, is_slot: impl Fn(&SlotKey) -> bool) {
+        let Some(by_slot) = &mut self.by_slot else {
+            for item in &mut self.items {
+                if item
+                    .as_ref()
+                    .is_some_and(|(held, holder)| is_slot(held) && holder == who)
+                {
+                    *item = None;
+                }
+            }
+            return;
+        };
+        if let Some(at) = by_slot.get_mut(slot) {
+            at.retain(|position| {
+                let gone = self.items[*position]
+                    .as_ref()
+                    .is_some_and(|(_, holder)| holder == who);
+                if gone {
+                    self.items[*position] = None;
+                }
+                !gone
+            });
+        }
+    }
+
+    /// Keep the holders `keep` answers for, in their order.
+    fn retain(&mut self, mut keep: impl FnMut(&SlotKey, &Occupier) -> bool) {
+        for item in &mut self.items {
+            if item.as_ref().is_some_and(|(slot, who)| !keep(slot, who)) {
+                *item = None;
+            }
+        }
+        if let Some(by_slot) = &mut self.by_slot {
+            by_slot.clear();
+            for (position, item) in self.items.iter().enumerate() {
+                if let Some((slot, _)) = item {
+                    by_slot.entry(slot.clone()).or_default().push(position);
+                }
+            }
+        }
+    }
+
+    /// Every holder, in the order taken, leaving none.
+    fn take(&mut self) -> Vec<(SlotKey, Occupier)> {
+        if let Some(by_slot) = &mut self.by_slot {
+            by_slot.clear();
+        }
+        std::mem::take(&mut self.items)
+            .into_iter()
+            .flatten()
+            .collect()
+    }
+}
+
+/// [`same`], counted in tests: the replay's cost is the comparisons it makes.
+fn compare(
+    dialect: &(impl Dialect + ?Sized),
+    facts: Option<&CatalogFacts>,
+    a: &SlotKey,
+    b: &SlotKey,
+) -> Same {
+    #[cfg(test)]
+    comparisons::count();
+    same(dialect, facts, a, b)
+}
+
+#[cfg(test)]
+pub(super) mod comparisons {
+    use std::cell::Cell;
+
+    thread_local! {
+        static COUNT: Cell<usize> = const { Cell::new(0) };
+    }
+
+    pub(super) fn count() {
+        COUNT.with(|count| count.set(count.get() + 1));
+    }
+
+    /// The comparisons `verify` has made on this thread.
+    pub(crate) fn made() -> usize {
+        COUNT.with(Cell::get)
+    }
+}
+
 /// Replays the order given and refuses a claim on a name still held.
 ///
 /// The names held at the start are those a step gives up before taking them,
@@ -1014,22 +1173,34 @@ pub fn verify(
     let (rows, _unread) = slots.effects_with_unread();
     let mut violations = Vec::new();
     let mut skipped = Vec::new();
-    let mut held: Vec<(SlotKey, Occupier)> = Vec::new();
+    // Equality is the only way two slots are one name when no fact says
+    // otherwise, and an `Unknown` answer is dropped.
+    let indexed = facts.is_none() && unknowns == Unknowns::Dropped;
+    let mut held = Held::new(indexed);
+    // The slots each holder reads, to ask a release only of its own holder's.
+    let mut readers: BTreeMap<&ObjectKey, Vec<&SlotKey>> = BTreeMap::new();
+    for fx in rows {
+        for (rs, rh) in &fx.reads {
+            readers.entry(rh).or_default().push(rs);
+        }
+    }
+    // The managed holders already held, to seed a name once.
+    let mut managed: BTreeSet<(&SlotKey, &ObjectKey)> = BTreeSet::new();
     // First holders: a step that gives a name up before it takes it held the
     // name at the start.
     let mut seen: BTreeSet<(&SlotKey, &ObjectKey)> = BTreeSet::new();
     for fx in rows {
         for (s, h) in &fx.releases {
             if seen.insert((s, h))
-                && !rows.iter().any(|fx| {
-                    fx.reads
-                        .iter()
-                        .any(|(rs, rh)| rh == h && same(dialect, facts, rs, s) != Same::No)
+                && !readers.get(h).is_some_and(|read| {
+                    read.iter()
+                        .any(|rs| compare(dialect, facts, rs, s) != Same::No)
                 })
             {
                 // Qualified inputs start from actual baseline holders, never
                 // from a release encountered first in a misordered fragment.
-                held.push((s.clone(), Occupier::Managed(h.clone())));
+                managed.insert((s, h));
+                held.push(s.clone(), Occupier::Managed(h.clone()));
             }
         }
         for (s, h) in &fx.claims {
@@ -1068,14 +1239,30 @@ pub fn verify(
     // and not by its spelling, so the comparison selects it: a name it may
     // be is seeded too, and the claim then records what it cannot tell
     // (review of #2052).
+    //
+    // Without facts the answer for two different slots depends only on their
+    // namespace classes and the engine's rule (`same` is written in terms of
+    // the class), so a baseline slot no step names is asked of one wanted slot
+    // of its class, through the same comparison.
+    let mut wanted_in: BTreeMap<NamespaceClass<'_>, &SlotKey> = BTreeMap::new();
+    for w in &wanted {
+        wanted_in
+            .entry(NamespaceClass::of(&w.namespace))
+            .or_insert(w);
+    }
     for (s, h) in &baseline {
-        let holder = Occupier::Managed(h.clone());
-        if wanted
-            .iter()
-            .any(|w| same(dialect, facts, w, s) != Same::No)
-            && !held.iter().any(|(hs, who)| hs == s && *who == holder)
-        {
-            held.push((s.clone(), holder));
+        let maybe_wanted = if facts.is_none() {
+            wanted.contains(s)
+                || wanted_in
+                    .get(&NamespaceClass::of(&s.namespace))
+                    .is_some_and(|w| compare(dialect, facts, w, s) != Same::No)
+        } else {
+            wanted
+                .iter()
+                .any(|w| compare(dialect, facts, w, s) != Same::No)
+        };
+        if maybe_wanted && managed.insert((s, h)) {
+            held.push(s.clone(), Occupier::Managed(h.clone()));
         }
     }
     // The catalog's rows for names the baseline's own objects hold are those
@@ -1096,31 +1283,31 @@ pub fn verify(
                 (Some(t), Some(c)) => t.column(owners, c.raw())?.map(|k| (k, c.clone())),
                 _ => None,
             };
-            held.push((
+            held.push(
                 o.slot.clone(),
                 Occupier::Catalog {
                     kind: o.kind.clone(),
                     owner: table.map(|t| t.table_key()),
                     column,
                 },
-            ));
+            );
         }
     }
     let actions = operations
         .iter()
         .map(|op| catalog_action(op, owners))
         .collect::<Result<Vec<_>, _>>()?;
-    let claim = |held: &[(SlotKey, Occupier)],
+    let claim = |held: &Held,
                  operation: OperationId,
                  s: &SlotKey,
                  holder: Option<&ObjectKey>,
                  skipped: &mut Vec<Skipped>|
      -> Option<(String, bool)> {
-        for (h, who) in held {
+        for (h, who) in held.candidates(s) {
             if matches!(who, Occupier::Managed(k) if Some(k) == holder) {
                 continue;
             }
-            match same(dialect, facts, s, h) {
+            match compare(dialect, facts, s, h) {
                 Same::Yes => {
                     let gives_up = match who {
                         Occupier::Managed(k) => rows
@@ -1148,8 +1335,9 @@ pub fn verify(
     };
     for ((op, fx), action) in operations.iter().zip(rows).zip(&actions) {
         for (s, h) in &fx.reads {
-            if !held.iter().any(|(slot, who)| {
-                same(dialect, facts, slot, s) == Same::Yes && who == &Occupier::Managed(h.clone())
+            if !held.candidates(s).any(|(slot, who)| {
+                compare(dialect, facts, slot, s) == Same::Yes
+                    && who == &Occupier::Managed(h.clone())
             }) {
                 violations.push(SlotViolation::MissingInput {
                     operation: op.id(),
@@ -1159,21 +1347,22 @@ pub fn verify(
             }
         }
         for (s, h) in &fx.releases {
-            held.retain(|(hs, who)| {
-                !(same(dialect, facts, hs, s) == Same::Yes && *who == Occupier::Managed(h.clone()))
+            held.release(s, &Occupier::Managed(h.clone()), |hs| {
+                compare(dialect, facts, hs, s) == Same::Yes
             });
         }
         // A catalog occupant goes with its table: out with a drop, and into
         // the new schema with a move, where it claims its name again.
         let mut landed = Vec::new();
         if let Some(action) = action {
-            held.retain(|(slot, who)| !frees(action, slot, who, facts));
+            held.retain(|slot, who| !frees(action, slot, who, facts));
         }
         if let Some(action @ CatalogAction::RenameTable(_, Some(to_schema), _)) = action {
-            let (moving, staying): (Vec<_>, Vec<_>) = std::mem::take(&mut held)
+            let (moving, staying): (Vec<_>, Vec<_>) = held
+                .take()
                 .into_iter()
                 .partition(|(_, who)| moves(action, who).is_some());
-            held = staying;
+            held = Held::of(indexed, staying);
             for (mut s, who) in moving {
                 if let pbps_dialect::slots::Namespace::Relations(schema) = &mut s.namespace {
                     str::clone_into(to_schema, schema);
@@ -1210,13 +1399,13 @@ pub fn verify(
             if let Some(found) = claim(&held, op.id(), &s, None, &mut skipped) {
                 violations.push(refused(op.id(), &s, found));
             }
-            held.push((s, who));
+            held.push(s, who);
         }
         for (s, h) in &fx.claims {
             if let Some(found) = claim(&held, op.id(), s, Some(h), &mut skipped) {
                 violations.push(refused(op.id(), s, found));
             }
-            held.push((s.clone(), Occupier::Managed(h.clone())));
+            held.push(s.clone(), Occupier::Managed(h.clone()));
         }
     }
     // The occupants and the names steps pass through are the replay's above,
@@ -1233,6 +1422,9 @@ pub fn verify(
     }
     Ok((violations, skipped))
 }
+
+#[cfg(test)]
+pub(super) mod scan_oracle;
 
 /// A step that can take a catalog occupant away, with the key it acts on.
 /// [`catalog_action`] is the only place that says which kinds these are, so
