@@ -1,5 +1,5 @@
 use super::{Consumers, Side};
-use pbps_model::{Change, ColumnRef, ModuleId, TableName, Uid};
+use pbps_model::{Change, ColumnRef, IdsIndex, ModuleId, TableName, Uid};
 use std::collections::BTreeSet;
 
 #[derive(Debug, Clone, PartialEq, Eq, PartialOrd, Ord)]
@@ -71,16 +71,17 @@ impl Entry {
         if let Target::NamedColumn { table, name } = &self.target {
             entry.target = sides
                 .iter()
-                .find_map(|side| {
+                .enumerate()
+                .find_map(|(at, side)| {
                     let table = side.ids.tables.get(table)?;
                     side.schema.tables.get(table)?;
                     let object = Object::Column(table.column(name.clone()));
                     // Computed columns also have named targets. Start from a
                     // side with this bound key, not an ordinary replacement.
-                    if object.key(*side, &[*side])? != self.target {
+                    if object.key(0, &[*side])? != self.target {
                         return None;
                     }
-                    object.key(*side, sides)
+                    object.key(at, sides)
                 })
                 .unwrap_or_else(|| self.target.clone());
         }
@@ -172,10 +173,12 @@ impl Object {
             Self::Module(m) => format!("module {}", m.shown()),
         }
     }
-    fn key(&self, side: Side<'_>, sides: &[Side<'_>]) -> Option<Target> {
+    /// The target on `sides[at]`. Asked once per declared reference, so the
+    /// identities are scanned (DEC-3557.1).
+    fn key(&self, at: usize, sides: &[Side<'_>]) -> Option<Target> {
         match self {
-            Self::Table(t) => side.ids.table_uid(t).cloned().map(Target::Table),
-            Self::Column(c) => column_target(c, side, sides),
+            Self::Table(t) => sides[at].ids.table_uid(t).cloned().map(Target::Table),
+            Self::Column(c) => column_target(c, at, sides, None),
             Self::Module(m) => Some(Target::Module(m.clone())),
         }
     }
@@ -190,17 +193,35 @@ impl Object {
 
 // Binding and effective-interface pairing must share the partition UID bridge.
 // An ordinary column's own UID always wins over another column's spelling.
-pub(super) fn column_target(c: &ColumnRef, side: Side<'_>, sides: &[Side<'_>]) -> Option<Target> {
-    let table = side.ids.table_uid(&c.table)?.clone();
-    let uid = side.ids.column_uid(c).or_else(|| {
+///
+/// `indexes`, where given, are the identity indexes of `sides`, in the same
+/// order: a pass that asks for every column of a side builds them once and the
+/// lookups are by name; without them each lookup scans the file (#3557).
+pub(super) fn column_target(
+    c: &ColumnRef,
+    at: usize,
+    sides: &[Side<'_>],
+    indexes: Option<&[IdsIndex<'_>]>,
+) -> Option<Target> {
+    let side = sides[at];
+    let table_uid = |of: usize, name: &TableName| match indexes {
+        Some(indexes) => indexes[of].table_uid(name),
+        None => sides[of].ids.table_uid(name),
+    };
+    let column_uid = |of: usize, r: &ColumnRef| match indexes {
+        Some(indexes) => indexes[of].column_uid(r),
+        None => sides[of].ids.column_uid(r),
+    };
+    let table = table_uid(at, &c.table)?.clone();
+    let uid = column_uid(at, c).or_else(|| {
         // Attaching retires the leaf's column UID; detaching assigns
         // one. Its table UID and effective column join the two sides.
         side.schema.tables[&c.table].partition_of.as_ref()?;
         side.column(c)?;
-        sides.iter().find_map(|s| {
-            s.ids
-                .column_uid(&s.ids.tables.get(&table)?.column(c.name.clone()))
-        })
+        sides
+            .iter()
+            .enumerate()
+            .find_map(|(of, s)| column_uid(of, &s.ids.tables.get(&table)?.column(c.name.clone())))
     });
     Some(match uid {
         Some(uid) => Target::Column {
@@ -288,7 +309,7 @@ pub(super) fn entries(
                         .iter()
                         .map(|(o, i)| {
                             if bind {
-                                o.key(sides[*i], sides).map(Key::Bound).ok_or_else(|| {
+                                o.key(*i, sides).map(Key::Bound).ok_or_else(|| {
                                     format!("{} has no resolved identity", o.label())
                                 })
                             } else {

@@ -2085,3 +2085,5 @@ mod effective_columns;
 mod sibling_defaults;
 
 mod partition_pairing;
+
+mod identity_lookups;

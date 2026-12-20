@@ -6,8 +6,8 @@ use super::{
 use pbps_model::ColumnChange;
 use pbps_model::TableChange;
 use pbps_model::{
-    Change, ChangeSet, Column, ColumnRef, DomainDelta, ManagedType, ObjectLocalName, TypeRef, Uid,
-    ValueSource,
+    Change, ChangeSet, Column, ColumnRef, DomainDelta, IdsIndex, ManagedType, ObjectLocalName,
+    TypeRef, Uid, ValueSource,
 };
 use std::collections::{BTreeMap, BTreeSet};
 
@@ -98,14 +98,16 @@ impl EffectiveColumn {
     }
 }
 impl EffectiveSide {
-    fn of(side: Side<'_>) -> Self {
+    /// One entry per column of the side: the identities are asked once per
+    /// column, so `ids` is the side's index, built once by the caller.
+    fn of(side: Side<'_>, ids: &IdsIndex<'_>) -> Self {
         let mut columns = BTreeMap::new();
         for owner in side.schema.tables.keys() {
-            let Some(table) = side.ids.table_uid(owner) else {
+            let Some(table) = ids.table_uid(owner) else {
                 continue;
             };
             for (at, source, column) in side.columns(owner) {
-                if let Some(uid) = side.ids.column_uid(&source) {
+                if let Some(uid) = ids.column_uid(&source) {
                     columns.insert(
                         (table.clone(), uid.clone()),
                         EffectiveColumn::of(at, column, side),
@@ -145,13 +147,20 @@ impl Interfaces {
                 created.insert(uid.clone());
             }
         }
-        let effective = sides.map(EffectiveSide::of);
+        // Built once for the pass and dropped with it: nothing writes the
+        // identity files between here and the last ask (`sides` are shared
+        // borrows for the whole call), so the indexes cannot go stale.
+        let indexes = sides.map(|side| side.ids.index());
+        let effective = [
+            EffectiveSide::of(sides[0], &indexes[0]),
+            EffectiveSide::of(sides[1], &indexes[1]),
+        ];
         let [before, after] = &effective;
         let targets: BTreeMap<_, _> = after
             .0
             .iter()
             .filter_map(|(key, column)| {
-                let target = column_target(&column.at, sides[1], sides)?;
+                let target = column_target(&column.at, 1, sides, Some(&indexes))?;
                 // Only a UID-bearing bridge proves membership continuity: an
                 // inherited spelling can also name a replacement column.
                 matches!(target, Target::Column { .. }).then_some((target, key))
@@ -163,7 +172,7 @@ impl Interfaces {
             // Exact source UIDs also follow inherited column renames. Only the
             // ordinary binder may bridge a membership transition's new UID.
             let next = after.0.get_key_value(key).map(|(key, _)| key).or_else(|| {
-                column_target(&column.at, sides[0], sides)
+                column_target(&column.at, 0, sides, Some(&indexes))
                     .and_then(|target| targets.get(&target).copied())
                     // Reserve every exact match, even one visited later.
                     .filter(|key| !before.0.contains_key(*key))

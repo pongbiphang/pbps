@@ -534,10 +534,14 @@ impl IdsFile {
     /// Looks a UID up by name, scanning the file. A caller that looks up per
     /// table or per column builds an [`IdsIndex`] once instead (#1870).
     pub fn table_uid(&self, name: &TableName) -> Option<&Uid> {
+        #[cfg(any(test, feature = "count-index-builds"))]
+        LINEAR_LOOKUPS.with(|count| count.set(count.get() + 1));
         self.tables.iter().find(|(_, n)| *n == name).map(|(u, _)| u)
     }
 
     pub fn column_uid(&self, r: &ColumnRef) -> Option<&Uid> {
+        #[cfg(any(test, feature = "count-index-builds"))]
+        LINEAR_LOOKUPS.with(|count| count.set(count.get() + 1));
         self.columns.iter().find(|(_, n)| *n == r).map(|(u, _)| u)
     }
 
@@ -944,6 +948,20 @@ thread_local! {
 #[cfg(any(test, feature = "count-index-builds"))]
 pub fn table_scans() -> usize {
     TABLE_SCANS.with(std::cell::Cell::get)
+}
+
+#[cfg(any(test, feature = "count-index-builds"))]
+thread_local! {
+    static LINEAR_LOOKUPS: std::cell::Cell<usize> = const { std::cell::Cell::new(0) };
+}
+
+/// How many times this thread has scanned the whole file for a table's or a
+/// column's uid ([`IdsFile::table_uid`], [`IdsFile::column_uid`]): what an
+/// [`IdsIndex`] answers by lookup for a pass that asks per table or column
+/// (#3557).
+#[cfg(any(test, feature = "count-index-builds"))]
+pub fn linear_lookups() -> usize {
+    LINEAR_LOOKUPS.with(std::cell::Cell::get)
 }
 
 /// The one question the last-column rule asks of the identities: the columns
