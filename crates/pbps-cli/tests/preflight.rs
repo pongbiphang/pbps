@@ -59,10 +59,23 @@ fn managed_data_dialects() -> [Box<dyn Dialect>; 2] {
 
 #[test]
 fn deliberately_unbuilt_checks_keep_their_name_and_reason_on_both_engines() {
-    for dialect in managed_data_dialects() {
-        let dialect = dialect.as_ref();
+    for (dialect, asks_at_apply) in [
+        (&pbps_mssql::Mssql as &dyn Dialect, false),
+        (&pbps_pg::Postgres::new(), true),
+    ] {
         let report = dialect.fixture_preflight(&plan(vec![inserted(), index(true, true)]));
         assert!(report.probes.is_empty(), "{report:?}");
+        // PostgreSQL writes the rows to a copy at apply, and asks the engine
+        // there (DEC-3442.12).
+        if asks_at_apply {
+            assert!(report.unchecked.is_empty(), "{report:?}");
+            assert_eq!(
+                report.at_apply,
+                ["rows that would collide under the new unique index ix_items"],
+                "{report:?}"
+            );
+            continue;
+        }
         assert_eq!(report.unchecked.len(), 1, "{report:?}");
         assert!(
             report.unchecked[0].description.contains("ix_items"),
@@ -165,6 +178,18 @@ fn unspellable_constraint_values_and_check_predicates_are_reported() {
                     .all(|p| p.description.contains("incompatible collations")),
                 "{report:?}"
             );
+            // What the check reads is asked of PostgreSQL at apply, so offline
+            // it is listed and not yet judged (DEC-3442.12).
+            if checks_collations
+                && matches!(
+                    constraint,
+                    Change::Constraint(ConstraintChange::AddCheck { .. })
+                )
+            {
+                assert!(report.unchecked.is_empty(), "{report:?}");
+                assert_eq!(report.at_apply, ["rows that violate the new check ck"]);
+                continue;
+            }
             assert_eq!(report.unchecked.len(), 1, "{constraint:?}: {report:?}");
             assert!(!report.unchecked[0].reason.is_empty());
         }

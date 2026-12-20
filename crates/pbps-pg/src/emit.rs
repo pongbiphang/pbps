@@ -5448,7 +5448,7 @@ fn row_key(key: &RowKey) -> String {
 ///   `5` for an integer or `true` for a boolean: this engine has no implicit
 ///   cast from `integer` to `text`, so a bare `5` into a `text` column is
 ///   refused outright, where `E'5'` is `unknown` and lands in either.
-fn cell_sql(v: &Value, ty: Option<&ColumnType>) -> Result<String, DialectError> {
+pub(crate) fn cell_sql(v: &Value, ty: Option<&ColumnType>) -> Result<String, DialectError> {
     let bytea = ty.is_some_and(|t| normalized(t).base == "bytea");
     Ok(match v {
         Value::Null => "NULL".to_owned(),
@@ -5800,7 +5800,7 @@ fn wrote_the_row(
 /// operator at all, so naming it would change which row is meant or refuse
 /// the plan. A plan made before the key's type was carried keeps it too
 /// (DEC-1564.2).
-fn key_equals(
+pub(crate) fn key_equals(
     key_column: &str,
     key: &RowKey,
     key_type: Option<&ColumnType>,

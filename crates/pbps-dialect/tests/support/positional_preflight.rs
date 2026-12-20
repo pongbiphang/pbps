@@ -1,3 +1,25 @@
+/// What one probe counts, run as apply runs it: over the stored rows, or
+/// over a copy the engine fills with what earlier steps leave.
+async fn probed(conn: &mut pbps_db::Conn, probe: &pbps_dialect::Probe) -> i64 {
+    match &probe.pour {
+        Some(pour) => match conn.pour(pour).await.unwrap() {
+            pbps_db::ProbeAnswer::Counted {
+                totals,
+                complete: true,
+            } => totals[0],
+            other @ (pbps_db::ProbeAnswer::Counted { .. }
+            | pbps_db::ProbeAnswer::Refused { .. }
+            | pbps_db::ProbeAnswer::Unchecked { .. }
+            | pbps_db::ProbeAnswer::AtApply) => panic!("{}: {other:?}", probe.description),
+        },
+        None => {
+            let rows = conn.query(&probe.sql).await.unwrap();
+            let count: i32 = rows[0].try_get_at(0).unwrap().unwrap();
+            count.into()
+        }
+    }
+}
+
 /// Every probe describes the rows at its statement, including a plan whose
 /// later write would have hidden a failure if projected backwards.
 #[tokio::test]
@@ -44,8 +66,7 @@ async fn tightening_reads_prior_writes_and_never_future_writes() {
         let report = dialect.preflight(&names);
         assert!(report.unchecked.is_empty(), "{label}: {report:?}");
         let probe = report.probes.iter().find(|p| p.description.contains("NULL")).unwrap();
-        let rows = db.conn.query(&probe.sql).await.unwrap();
-        let count: i32 = rows[0].try_get_at(0).unwrap().unwrap();
+        let count = probed(&mut db.conn, probe).await;
         let frame = dialect.transaction_framing(&pbps_model::SessionZone::utc());
         db.conn.begin(&frame).await.unwrap();
         let mut accepted = true;

@@ -14,31 +14,37 @@ use pbps_model::{
 use std::collections::BTreeSet;
 
 /// PostgreSQL 18 and 16: the answers are the engine's, so both are asked.
-fn servers() -> [String; 2] {
+pub(super) fn servers() -> [String; 2] {
     [
         conn_str(),
         std::env::var("PBPS_TEST_PG_OLD_DB").expect("the PostgreSQL 16 fixture"),
     ]
 }
 
-async fn on(server: &str) -> Conn {
+pub(super) async fn on(server: &str) -> Conn {
     Conn::connect(Driver::Postgres, server)
         .await
         .expect("connect to the live server")
 }
 
-fn set(changes: Vec<Change>) -> ChangeSet {
+pub(super) fn set(changes: Vec<Change>) -> ChangeSet {
     ChangeSet {
         changes: changes.into_iter().map(PlannedChange::new).collect(),
     }
 }
 
 /// One identity per spelling, so that two steps naming a column mean one.
-fn uid(column: &str) -> Uid {
+pub(super) fn uid(column: &str) -> Uid {
     Uid::derived(UidKind::Column, column, 0)
 }
 
-fn retype(table: &TableName, column: &str, from: &str, to: &str, using: Option<&str>) -> Change {
+pub(super) fn retype(
+    table: &TableName,
+    column: &str,
+    from: &str,
+    to: &str,
+    using: Option<&str>,
+) -> Change {
     Change::Column(ColumnChange::AlterColumnType {
         uid: uid(column),
         column: table.column(column),
@@ -53,7 +59,7 @@ fn retype(table: &TableName, column: &str, from: &str, to: &str, using: Option<&
     })
 }
 
-fn add(table: &TableName, name: &str, of: &str, source: ValueSource) -> Change {
+pub(super) fn add(table: &TableName, name: &str, of: &str, source: ValueSource) -> Change {
     Change::Column(ColumnChange::AddColumn {
         uid: uid(name),
         table: table.clone(),
@@ -80,7 +86,7 @@ fn renamed(table: &TableName, of: &str, from: &str, to: &str) -> Change {
     })
 }
 
-fn tighten(table: &TableName, column: &str, of: &str) -> Change {
+pub(super) fn tighten(table: &TableName, column: &str, of: &str) -> Change {
     Change::Column(ColumnChange::AlterColumnNullability {
         uid: uid(column),
         column: table.column(column),
@@ -131,7 +137,7 @@ fn plain(changes: &ChangeSet) -> Preflight {
     preflight(changes, &Default::default(), &Default::default())
 }
 
-fn nulls_in<'a>(report: &'a Preflight, column: &ColumnRef) -> &'a Probe {
+pub(super) fn nulls_in<'a>(report: &'a Preflight, column: &ColumnRef) -> &'a Probe {
     let about = format!("existing NULLs in {},", column.shown());
     report
         .probes
@@ -141,7 +147,7 @@ fn nulls_in<'a>(report: &'a Preflight, column: &ColumnRef) -> &'a Probe {
 }
 
 /// The rows the engine counts as `NULL` for the new `NOT NULL` on `column`.
-async fn nulls(conn: &mut Conn, report: &Preflight, column: &ColumnRef) -> i64 {
+pub(super) async fn nulls(conn: &mut Conn, report: &Preflight, column: &ColumnRef) -> i64 {
     let probe = nulls_in(report, column).clone();
     let described = probe.description.clone();
     measure(conn, std::slice::from_ref(&probe))
@@ -154,7 +160,7 @@ async fn nulls(conn: &mut Conn, report: &Preflight, column: &ColumnRef) -> i64 {
 }
 
 /// Whether the engine takes `statements`, rolled back either way.
-async fn engine_takes(conn: &mut Conn, statements: &str) -> Result<(), String> {
+pub(super) async fn engine_takes(conn: &mut Conn, statements: &str) -> Result<(), String> {
     conn.execute("BEGIN").await.unwrap();
     let ran = conn.execute(statements).await;
     conn.execute("ROLLBACK").await.unwrap();
@@ -174,7 +180,7 @@ async fn nulls_after(conn: &mut Conn, statements: &str, table: &str, column: &st
     counted
 }
 
-async fn temporary_objects(conn: &mut Conn) -> String {
+pub(super) async fn temporary_objects(conn: &mut Conn) -> String {
     text(
         conn,
         "SELECT ((SELECT count(*) FROM pg_catalog.pg_class WHERE relpersistence = 't') \
@@ -767,7 +773,7 @@ async fn a_replay_reads_beside_writers_locks_moves_no_sequence_and_leaves_no_cop
     }
 }
 
-fn check(table: &TableName, name: &str, expression: &str) -> Change {
+pub(super) fn check(table: &TableName, name: &str, expression: &str) -> Change {
     Change::Constraint(ConstraintChange::AddCheck {
         table: table.clone(),
         name: name.into(),
@@ -798,7 +804,7 @@ async fn asking(conn: &mut Conn, changes: &ChangeSet, columns: &[ColumnRef]) -> 
     Postgres::new().preflight_with_facts(&names, &Default::default(), None, &facts)
 }
 
-fn of_check<'a>(report: &'a Preflight, name: &str) -> &'a Probe {
+pub(super) fn of_check<'a>(report: &'a Preflight, name: &str) -> &'a Probe {
     let about = format!("new check {name}");
     report
         .probes
@@ -808,7 +814,7 @@ fn of_check<'a>(report: &'a Preflight, name: &str) -> &'a Probe {
 }
 
 /// The rows the check `name` is told break it.
-async fn broken(conn: &mut Conn, report: &Preflight, name: &str) -> i64 {
+pub(super) async fn broken(conn: &mut Conn, report: &Preflight, name: &str) -> i64 {
     let probe = of_check(report, name).clone();
     let described = probe.description.clone();
     measure(conn, std::slice::from_ref(&probe))
@@ -821,7 +827,7 @@ async fn broken(conn: &mut Conn, report: &Preflight, name: &str) -> i64 {
 }
 
 /// The check `name` is asked of no row, and says `why`.
-fn left(report: &Preflight, name: &str, why: &str) {
+pub(super) fn left(report: &Preflight, name: &str, why: &str) {
     let about = format!("new check {name} ");
     assert!(
         report
@@ -1947,7 +1953,7 @@ async fn a_check_the_copy_would_bind_differently_is_unchecked_by_name() {
     }
 }
 
-fn unique(table: &TableName, columns: &[&str]) -> Change {
+pub(super) fn unique(table: &TableName, columns: &[&str]) -> Change {
     Change::Constraint(ConstraintChange::AddUnique {
         table: table.clone(),
         name: "uq".into(),
@@ -1999,13 +2005,13 @@ fn filtered(table: &TableName, column: &str, predicate: &str) -> Change {
 }
 
 /// The rows the report's one key is told would collide.
-async fn collisions(conn: &mut Conn, report: &Preflight) -> i64 {
+pub(super) async fn collisions(conn: &mut Conn, report: &Preflight) -> i64 {
     let counts = measure(conn, &report.probes).await;
     one(&counts, "rows that would collide")
 }
 
 /// No count of the report's key is asked, and one reason says `why`.
-fn unasked(report: &Preflight, why: &str) {
+pub(super) fn unasked(report: &Preflight, why: &str) {
     assert!(
         report.probes.iter().all(|p| !p.description.contains(" uq")),
         "{report:#?}"
@@ -2017,7 +2023,7 @@ fn unasked(report: &Preflight, why: &str) {
 }
 
 /// The copy the report's key is counted over.
-fn key_copy(report: &Preflight) -> pbps_dialect::Pour {
+pub(super) fn key_copy(report: &Preflight) -> pbps_dialect::Pour {
     let probe = report
         .probes
         .iter()

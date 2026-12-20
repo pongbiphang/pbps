@@ -46,34 +46,29 @@ pub(super) fn preflight<'v, 'p: 'v>(
             // Whether the engine says the stored rows answer the predicate,
             // although a step changes what it does not read.
             let mut stored_answers = false;
-            // Rows the plan writes are not replayed yet and keep the arm below.
-            if !names.moved.contains_key(table) {
-                let asked = if index.filter.is_none() {
-                    Some(replay.key(names, table, &columns)?)
-                } else {
-                    match replay.reads(names, table) {
-                        replay::Reads::Known(reads) => {
-                            let asked = replay.filtered(names, table, reads, &columns)?;
-                            stored_answers =
-                                !reads.impure && matches!(asked, replay::Asked::Stored);
-                            Some(asked)
-                        }
-                        replay::Reads::Unchecked(why) => {
-                            return Ok(skip(change, why, unchecked));
-                        }
-                        replay::Reads::AtApply => {
-                            deferred.at_apply.push(key.collisions());
-                            return Ok(Vec::new());
-                        }
-                        replay::Reads::Unneeded => None,
+            let asked = if index.filter.is_none() {
+                Some(replay.key(names, table, &columns)?)
+            } else {
+                match replay.reads(names, table) {
+                    replay::Reads::Known(reads) => {
+                        let asked = replay.filtered(names, table, reads, &columns)?;
+                        stored_answers = !reads.impure && matches!(asked, replay::Asked::Stored);
+                        Some(asked)
                     }
-                };
-                if let Some(asked) = asked
-                    && let Some(probes) =
-                        key.replayed(change, asked, unchecked, replay, deferred)?
-                {
-                    return Ok(probes);
+                    replay::Reads::Unchecked(why) => {
+                        return Ok(skip(change, why, unchecked));
+                    }
+                    replay::Reads::AtApply => {
+                        deferred.at_apply.push(key.collisions());
+                        return Ok(Vec::new());
+                    }
+                    replay::Reads::Unneeded => None,
                 }
+            };
+            if let Some(asked) = asked
+                && let Some(probes) = key.replayed(change, asked, unchecked, replay, deferred)?
+            {
+                return Ok(probes);
             }
             let applies = match &index.filter {
                 Some(predicate) => Applies::Where(predicate),

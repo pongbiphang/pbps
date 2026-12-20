@@ -958,6 +958,9 @@ pub struct Pour {
     pub before: Vec<String>,
     /// Pours one batch: two parameters, the bounds a row of `batches` gave.
     pub rows: String,
+    /// Run on the poured copy after `rows` and before `counts`: the rows the
+    /// plan itself writes first. A failure is never the data's refusal.
+    pub then: Vec<String>,
     /// Asked of the poured copy, each returning one integer; summed over the
     /// batches.
     pub counts: Vec<Probe>,
@@ -976,6 +979,7 @@ impl Pour {
         let mut lines = vec![self.batches.clone()];
         lines.extend(self.before.iter().cloned());
         lines.push(self.rows.clone());
+        lines.extend(self.then.iter().cloned());
         lines.extend(self.counts.iter().map(|c| c.sql.clone()));
         lines.extend(self.after.iter().cloned());
         lines.join("\n")

@@ -112,7 +112,6 @@ include!(concat!(
 async fn tightening_sees_an_attached_child_only_after_the_attach() {
     use pbps_model::ColumnChange;
     use pbps_model::PartitionChange;
-    use pbps_model::RowChange;
     use pbps_model::{
         Change, ChangeSet, Column, IdsFile, PlannedChange, Uid, UidKind, plan_names::PlanNames,
     };
@@ -138,23 +137,6 @@ async fn tightening_sees_an_attached_child_only_after_the_attach() {
         to_nullable: false,
         through_external_partitions: false,
         collation: None,
-    });
-    let update = Change::Row(RowChange::UpdateRow {
-        table: parent.clone(),
-        key_column: "id".into(),
-        key: "20".into(),
-        columns: [(
-            "value".into(),
-            (
-                pbps_model::Cell::Value(pbps_model::Value::Int(1)),
-                pbps_model::Cell::Value(pbps_model::Value::Int(2)),
-            ),
-        )]
-        .into(),
-        unchanged: Default::default(),
-        types: [("value".into(), ty("int"))].into(),
-        after_types: Default::default(),
-        key_type: None,
     });
     let shape = pbps_model::Table {
         columns: [
@@ -188,12 +170,8 @@ async fn tightening_sees_an_attached_child_only_after_the_attach() {
     let dialect = Postgres::new();
     let mut observations = Vec::new();
     for (label, changes, expected) in [
-        (
-            "late attach",
-            vec![update.clone(), tighten.clone(), attach.clone()],
-            0,
-        ),
-        ("prior attach", vec![attach, update, tighten], 1),
+        ("late attach", vec![tighten.clone(), attach.clone()], 0),
+        ("prior attach", vec![attach, tighten], 1),
     ] {
         let plan = ChangeSet {
             changes: changes.into_iter().map(PlannedChange::new).collect(),
@@ -206,7 +184,7 @@ async fn tightening_sees_an_attached_child_only_after_the_attach() {
             .iter()
             .find(|p| p.description.contains("existing NULLs"))
             .unwrap();
-        let count = counted(&mut db.conn, &probe.sql).await;
+        let count = probed(&mut db.conn, probe).await;
         let frame = dialect.transaction_framing(&pbps_model::SessionZone::utc());
         db.conn.begin(&frame).await.unwrap();
         let mut target_accepted = true;

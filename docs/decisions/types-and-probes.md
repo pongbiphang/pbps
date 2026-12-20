@@ -6861,8 +6861,9 @@ trigger on that DDL runs as the deployer, and the rollback does not undo all it
 can do: a sequence it advances stays advanced, and a write through another
 connection stays written. Pre-flight changes nothing, so a pour is not asked
 where an enabled trigger on `ddl_command_start` or `ddl_command_end` would fire
-on a command it runs: `CREATE TABLE AS` for every copy, and `CREATE DOMAIN` as
-well for a rebuilt domain's. The batches query says so in place of the bounds, before any of
+on a command it runs: `CREATE TABLE AS` for every copy, `CREATE DOMAIN` as
+well for a rebuilt domain's, `ALTER TABLE` for a copy given a default, and
+`CREATE INDEX` for one indexed on its key (DEC-3442.12). The batches query says so in place of the bounds, before any of
 that DDL runs, as it does for row security (DEC-1172.3), and the question is
 unchecked: the engine decides it at apply. The test is conservative: a trigger
 enabled only for replicas counts too. A disabled trigger, or one on commands
@@ -7072,7 +7073,7 @@ would have to convert each relation's own columns, and a projection of the
 stored values can answer wrongly. A filtered index's predicate is a check, and
 is held to DEC-3442.7 to .10; an impure one keeps the count it had. A unique
 index over an expression stays unchecked (DEC-1169.2). Rows the plan writes are
-not replayed yet.
+replayed as DEC-3442.12 says.
 
 Two things are taken on another rule's word. A recorded conversion is certified
 by the catalog's volatility, a user routine's `IMMUTABLE` label included, so a
@@ -7106,3 +7107,101 @@ Pinned by `a_key_no_earlier_step_changes_is_counted_as_before`, `only_a_whole_co
 `a_partitioned_tables_leaves_are_summed_against_the_copy_bound`,
 `a_key_copy_under_row_security_or_an_event_trigger_is_unchecked` (`pbps-pg`) and
 `a_key_after_a_conversion_is_refused_before_apply_runs_anything_on_both_servers` (`flow_pg`).
+
+<a id="dec-3442-12"></a>
+
+**DEC-3442.12. A question asked after the plan writes rows is counted over what the writes leave (#3442).**
+The rows a `data:` step inserts, updates and deletes before a check, a `NOT
+NULL` or a key are written to the copy (ADR-0021), in the plan's order, with
+each value as the emitter spells it and on the path the plan writes on. A
+literal default goes inline, so the engine stores what the plan's statement
+would. Deletes alone make no copy: the deleted keys are left out of the stored
+read. An insert, or an update of a column the question reads, pours the copy
+whole, under the bound of DEC-3442.11.
+
+The question is unchecked, by name, where the copy cannot hold what the plan
+will: a value the engine assigns or a default that is no constant literal, a
+generated column (the writes compute none, and the stored table holds the old
+value), a renamed enum label the plan writes or keys its rows by, a step that changes a read
+column's values after the first write, a write the copy refuses, and a check
+whose answer may depend on more than the row (DEC-3442.10). A table the plan
+creates is not covered.
+
+Where a write finds its row by key, the copy is indexed on the key column, made
+before the pour turns read-only. Without it each write reads the whole copy:
+1,000 updates of 100,000 rows took 7.3 s for each question, and 52 ms with it.
+It is one more command an event trigger may see (DEC-3442.3).
+
+Pinned by `a_written_table_is_asked_what_its_check_reads`,
+`a_copy_whose_writes_find_rows_by_key_is_indexed_on_it`,
+`an_update_of_an_unread_column_leaves_the_stored_rows_to_count`,
+`deletes_alone_are_excluded_from_the_stored_read`,
+`a_unique_index_after_an_insert_is_counted_on_the_copy`,
+`a_value_changed_after_a_write_is_unchecked`,
+`rows_keyed_by_a_relabelled_enum_are_not_found_by_their_key` (`pbps-pg`),
+`a_generated_column_held_for_its_function_is_added_behind_a_row_write`
+(`pbps-diff`), and live by the tests of `writes3442`, the index's by
+`a_keyed_copy_an_event_trigger_would_see_is_unchecked`.
+
+<a id="dec-3442-13"></a>
+
+**DEC-3442.13. A question the plan's row writes reach beyond its copy is unchecked (#3442).**
+A copy runs one table's own row statements. Apply's writes change more, and a
+question that reads what they changed is unchecked by name, however it is
+counted: a check, a key, `NOT NULL`, a foreign key on either side. It is so in
+three cases, each asked of the steps before the question:
+
+- **A trigger.** A write, or an action it sets off, reaches a table with a
+  trigger, whatever its timing, level or event. Every later question is then
+  unchecked, on any table: a trigger's function writes what it likes, and pbps
+  parses neither the function nor the trigger. A `BEFORE` row trigger is no
+  exception, since its function writes other tables as an `AFTER` one does.
+- **A referential action.** An update of a referenced column changes the rows of
+  the tables whose keys say `ON UPDATE CASCADE`, `SET NULL` or `SET DEFAULT`,
+  and of the tables that reference those, in turn. A stored generated column is
+  assigned by no statement and may be referenced, so any change to a row counts
+  as a change of each of its generated columns. Delete actions are not read:
+  pbps's own delete refuses while any row references the parent.
+- **Another relation of the same partition tree.** A row written to a
+  partitioned parent lands in a partition, or moves between two, and no copy of
+  the partition holds it.
+
+A partition tree, with what the plan attaches or creates under it, is one node
+for all three: a partition's own key, a key referencing its parent or one of its
+partitions, and a partition's or a parent's trigger all count. A question on a
+sibling partition is unchecked too, though nothing may have reached it.
+
+The count of the rows that still reference a deleted row (ADR-0004) is one of
+these questions, and reads the tables whose keys reference the deleted one: a
+trigger or an action may move a reference away before the delete runs, and a
+stored count would then refuse a delete the engine takes. Leaving it to apply
+gives up no protection. The delete's own block locks the parent row and refuses
+while any row still references it.
+
+Only the count is left. The two refusals asked beside it stay: one of a delete
+whose referencing tables the session cannot count in full, where an `ON DELETE
+CASCADE` would remove rows unseen (DECISIONS 333, 335), and one of a value the
+plan writes that cannot be evaluated. Neither reads a row an earlier write
+moves, and a refusal is the conservative answer.
+
+The keys and triggers are the snapshot's, less the ones the plan drops, plus the
+keys it adds; the triggers it creates come after its rows. No second read of the
+catalog is needed: apply refuses a write that reaches a trigger other than the
+recorded one, and any rewrite rule. A table the pull leaves out, and a key
+through it, are not seen. All of it is worked out once for a pre-flight, and
+only where the plan writes rows.
+
+Pinned by `a_referential_action_of_written_rows_leaves_the_question_unchecked`,
+`a_referential_action_of_a_generated_column_leaves_the_question_unchecked`,
+`a_referential_action_through_a_partition_tree_leaves_the_question_unchecked`,
+`a_row_of_another_relation_of_a_partition_tree_leaves_the_question_unchecked`,
+`a_write_that_reaches_a_trigger_leaves_every_later_question_unchecked`,
+`a_partition_the_plan_adds_is_part_of_its_tree`,
+`a_foreign_key_is_unchecked_where_the_rows_it_references_are`,
+`a_delete_is_unchecked_where_an_earlier_write_may_move_its_references`
+(`pbps-pg`), and
+live by `a_question_a_referential_action_reaches_is_unchecked`,
+`a_question_a_generated_columns_action_reaches_is_unchecked`,
+`a_question_a_partition_tree_reaches_is_unchecked`,
+`a_question_after_a_write_that_fires_a_trigger_is_unchecked` and
+`a_delete_whose_reference_a_trigger_removes_is_left_to_apply`.
