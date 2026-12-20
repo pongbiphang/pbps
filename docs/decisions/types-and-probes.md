@@ -6861,8 +6861,9 @@ trigger on that DDL runs as the deployer, and the rollback does not undo all it
 can do: a sequence it advances stays advanced, and a write through another
 connection stays written. Pre-flight changes nothing, so a pour is not asked
 where an enabled trigger on `ddl_command_start` or `ddl_command_end` would fire
-on a command it runs: `CREATE TABLE AS` for every copy, and `CREATE DOMAIN` as
-well for a rebuilt domain's. The batches query says so in place of the bounds, before any of
+on a command it runs: `CREATE TABLE AS` for every copy, `CREATE DOMAIN` as
+well for a rebuilt domain's, `ALTER TABLE` for a copy given a default, and
+`CREATE INDEX` for one indexed on its key (DEC-3442.12). The batches query says so in place of the bounds, before any of
 that DDL runs, as it does for row security (DEC-1172.3), and the question is
 unchecked: the engine decides it at apply. The test is conservative: a trigger
 enabled only for replicas counts too. A disabled trigger, or one on commands
@@ -7126,14 +7127,21 @@ column's values after the first write, a write the copy refuses, and a check
 whose answer may depend on more than the row (DEC-3442.10). A table the plan
 creates is not covered.
 
+Where a write finds its row by key, the copy is indexed on the key column, made
+before the pour turns read-only. Without it each write reads the whole copy:
+1,000 updates of 100,000 rows took 7.3 s for each question, and 52 ms with it.
+It is one more command an event trigger may see (DEC-3442.3).
+
 Pinned by `a_written_table_is_asked_what_its_check_reads`,
+`a_copy_whose_writes_find_rows_by_key_is_indexed_on_it`,
 `an_update_of_an_unread_column_leaves_the_stored_rows_to_count`,
 `deletes_alone_are_excluded_from_the_stored_read`,
 `a_unique_index_after_an_insert_is_counted_on_the_copy`,
 `a_value_changed_after_a_write_is_unchecked`,
 `rows_keyed_by_a_relabelled_enum_are_not_found_by_their_key` (`pbps-pg`),
 `a_generated_column_held_for_its_function_is_added_behind_a_row_write`
-(`pbps-diff`), and live by the tests of `writes3442`.
+(`pbps-diff`), and live by the tests of `writes3442`, the index's by
+`a_keyed_copy_an_event_trigger_would_see_is_unchecked`.
 
 <a id="dec-3442-13"></a>
 
@@ -7143,9 +7151,14 @@ An update of a referenced column changes the rows of the tables whose keys say
 reference those, in turn. The plan writes none of them, so neither the stored
 table nor a copy written by the plan's rows holds what they will. Every question
 on a table so reached is unchecked by name, whichever column it reads. The keys
-are the snapshot's, less the ones the plan drops, plus the ones it adds. Delete
+are the snapshot's, less the ones the plan drops, plus the ones it adds. A stored
+generated column is assigned by no statement and may be referenced, so any
+change to a table's row counts as a change of each of its generated columns, at
+every step of the walk; no expression is parsed. Delete
 actions are not read: pbps's own delete refuses while any row references the
 parent, so a declared delete does not cascade.
 
-Pinned by `a_referential_action_of_written_rows_leaves_the_question_unchecked`
-(`pbps-pg`) and live by `a_question_a_referential_action_reaches_is_unchecked`.
+Pinned by `a_referential_action_of_written_rows_leaves_the_question_unchecked`,
+`a_referential_action_of_a_generated_column_leaves_the_question_unchecked`
+(`pbps-pg`) and live by `a_question_a_referential_action_reaches_is_unchecked` and
+`a_question_a_generated_columns_action_reaches_is_unchecked`.

@@ -166,6 +166,10 @@ emitter's `cell_sql`, on the plan's write path, which is left before the counts
 - Deletes alone copy nothing. The keys they remove are left out of the stored
   read.
 - A copy that is written is poured whole, in one batch, under the bound below.
+- Where an `UPDATE` or a `DELETE` finds its row by key, the copy is indexed on
+  the key column before the rows arrive, or each would read the whole copy. The
+  index is DDL on the shape, and an event trigger on `CREATE INDEX` leaves the
+  question unchecked. It is not in the size estimate below.
 - A write the copy refuses leaves the question unchecked. The plan's own
   statement is what refuses it.
 
@@ -175,7 +179,8 @@ today either.
 A referential action is not run on the copy either, and it can change rows the
 plan writes none of. Where the plan updates a column that a key with `ON UPDATE
 CASCADE`, `SET NULL` or `SET DEFAULT` references, followed through further keys,
-every question on a table it reaches is unchecked (DEC-3442.13).
+every question on a table it reaches is unchecked (DEC-3442.13). A stored
+generated column of an updated table counts as updated.
 
 ### What the copy cannot know
 

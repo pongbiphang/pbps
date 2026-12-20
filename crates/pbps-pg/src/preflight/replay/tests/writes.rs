@@ -653,3 +653,134 @@ fn a_unique_index_after_an_insert_is_counted_on_the_copy() {
         assert!(whole_and_bounded(pour), "{}", pour.batches);
     }
 }
+
+#[test]
+fn a_referential_action_of_a_generated_column_leaves_the_question_unchecked() {
+    use ReferentialAction::{Cascade, NoAction};
+    const WHY: &str = "a referential action of the planned updates";
+    let q: TableName = "app.q".parse().unwrap();
+    let computed = |table: &mut Table, column: &str| {
+        table.columns.get_mut(column).unwrap().value_source = ValueSource::Generated(Generated {
+            expression: "qty * 10".into(),
+            stored: true,
+        });
+    };
+    // `app.items.qty` references `app.q.code`, which `app.q.qty` computes.
+    let keyed = |parent: &str, referenced: &str| {
+        (
+            "app.items",
+            table(
+                &["id", "qty"],
+                &[("fk", "qty", parent, referenced, NoAction, Cascade)],
+            ),
+        )
+    };
+    let arriving = || {
+        let mut parent = table(&["id", "qty", "code"], &[]);
+        computed(&mut parent, "code");
+        ("app.q", parent)
+    };
+    let qty = || update_of(&q, "qty", Cell::Value(Value::Int(3)));
+    let one_hop = schema(vec![arriving(), keyed("app.q", "code")]);
+    // The second key references a column computed from the one the first sets.
+    let mut mid = table(
+        &["id", "qcode", "g"],
+        &[("fk_r", "qcode", "app.q", "code", NoAction, Cascade)],
+    );
+    computed(&mut mid, "g");
+    let two_hops = schema(vec![arriving(), ("app.r", mid), keyed("app.r", "g")]);
+    for stored in [&one_hop, &two_hops] {
+        let out = over(stored, vec![qty(), check("qty > 0")], &["qty"]);
+        assert!(left(&out).contains(WHY), "{out:#?}");
+    }
+    // One the plan adds before the update counts too.
+    let unadded = schema(vec![
+        ("app.q", table(&["id", "qty"], &[])),
+        keyed("app.q", "code"),
+    ]);
+    let added = Change::Column(ColumnChange::AddColumn {
+        uid: Uid::derived(UidKind::Column, "app.q.code", 0),
+        table: q.clone(),
+        name: "code".into(),
+        column: Box::new(valued(
+            "integer",
+            ValueSource::Generated(Generated {
+                expression: "qty * 10".into(),
+                stored: true,
+            }),
+        )),
+    });
+    let out = over(&unadded, vec![added, qty(), check("qty > 0")], &["qty"]);
+    assert!(left(&out).contains(WHY), "{out:#?}");
+    // A partition holds its parent's generated columns, and a key may name
+    // one there.
+    let mut tree = table(&["id", "qcode", "g"], &[]);
+    computed(&mut tree, "g");
+    let mut leaf = table(
+        &[],
+        &[("fk_leaf", "qcode", "app.q", "code", NoAction, Cascade)],
+    );
+    leaf.partition_of = Some(pbps_model::PartitionOf {
+        parent: "app.tree".parse().unwrap(),
+        bound: pbps_model::PartitionBound::Default,
+        columns: Default::default(),
+    });
+    let partitioned = schema(vec![
+        arriving(),
+        ("app.tree", tree),
+        ("app.leaf", leaf),
+        keyed("app.leaf", "g"),
+    ]);
+    let out = over(&partitioned, vec![qty(), check("qty > 0")], &["qty"]);
+    assert!(left(&out).contains(WHY), "{out:#?}");
+    // Negative: a referenced column that is neither computed nor assigned.
+    let plain = schema(vec![
+        ("app.q", table(&["id", "qty", "code"], &[])),
+        keyed("app.q", "code"),
+    ]);
+    stored(&over(&plain, vec![qty(), check("qty > 0")], &["qty"]));
+}
+
+/// Whether the copy is indexed on its key, and the guard told so. The two go
+/// together, and the index is made before the batch turns read-only.
+fn indexed(pour: &pbps_dialect::Pour) -> bool {
+    let made = pour
+        .before
+        .iter()
+        .position(|s| s == "CREATE INDEX ON pg_temp.pbps_pour (\"id\");");
+    let guarded = pour.batches.contains("'CREATE INDEX'");
+    assert_eq!(made.is_some(), guarded, "{pour:#?}");
+    let read_only = pour
+        .before
+        .iter()
+        .position(|s| s == "SET TRANSACTION READ ONLY;")
+        .expect("a read-only batch");
+    made.is_some_and(|at| {
+        assert!(at < read_only, "{:#?}", pour.before);
+        true
+    })
+}
+
+#[test]
+fn a_copy_whose_writes_find_rows_by_key_is_indexed_on_it() {
+    let converted = || retype("qty", "bigint", "integer", None);
+    for changes in [
+        vec![update("qty"), check("qty > 0")],
+        vec![inserted(), update("qty"), check("qty > 0")],
+        // A delete from a copy a conversion makes, in batches of pages.
+        vec![converted(), delete_of(&t(), "1"), check("qty > 0")],
+    ] {
+        let out = asked(changes, reading(&["qty"]));
+        assert!(indexed(copy(&out)), "{out:#?}");
+    }
+    // Negative: nothing looks a row up. The update here sets no column the
+    // copy holds, so only the insert is written.
+    for changes in [
+        vec![inserted(), check("qty > 0")],
+        vec![inserted(), update("note"), check("qty > 0")],
+        vec![converted(), check("qty > 0")],
+    ] {
+        let out = asked(changes, reading(&["qty"]));
+        assert!(!indexed(copy(&out)), "{out:#?}");
+    }
+}

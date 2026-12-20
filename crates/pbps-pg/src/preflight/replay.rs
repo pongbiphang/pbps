@@ -1095,23 +1095,28 @@ impl<'a, 'p> Replay<'a, 'p> {
             return Ok(Asked::Read(source));
         }
         let held: Vec<ColumnName> = reads.iter().cloned().collect();
-        let then = match written.statements(&held, &self.relabelled())? {
-            Ok(statements) if statements.is_empty() => statements,
+        let (then, keyed) = match written.statements(&held, &self.relabelled())? {
+            Ok(rows) if rows.statements.is_empty() => (rows.statements, rows.keyed),
             // On the path the plan's own row statements run on, so the key's
             // `=` and a domain's check bind as there, and back to the empty
             // one before the counts (DEC-3442.9).
-            Ok(statements) => {
+            Ok(writes::RowSql { statements, keyed }) => {
                 let scoped = crate::emit::scoped(
                     &crate::Postgres::new(),
                     &table.schema,
                     &statements.join("\n"),
                 )?;
-                match scoped.execution {
+                let then = match scoped.execution {
                     Some(run) => run.commands.into_iter().chain(run.cleanup).collect(),
                     None => vec![scoped.sql],
-                }
+                };
+                (then, keyed)
             }
             Err((column, why)) => return Ok(unknown(&column, why)),
+        };
+        let key = match written.key_column() {
+            Some(key) if keyed => Some(quote(key.raw())?),
+            Some(_) | None => None,
         };
         Ok(Asked::Copy(Box::new(pour::Shape {
             source,
@@ -1124,6 +1129,7 @@ impl<'a, 'p> Replay<'a, 'p> {
             },
             then,
             whole_mb: writes_reach.then(|| self.copy_bound_mb()),
+            key,
         })))
     }
 }

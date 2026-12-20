@@ -80,7 +80,7 @@ async fn asked_bounded(conn: &mut Conn, changes: &ChangeSet, bound_mb: Option<u3
         for column in held.columns.keys() {
             let column = table.column(column);
             if !ids.columns.values().any(|c| *c == column) {
-                let spelled = format!("{}.{}", table.shown(), column.name.raw());
+                let spelled = format!("{}.{}", table.shown(), column.name.shown());
                 ids.columns
                     .insert(Uid::derived(UidKind::Column, &spelled, 0), column);
             }
@@ -811,6 +811,118 @@ async fn a_question_a_referential_action_reaches_is_unchecked() {
                 "{report:#?}"
             );
         }
+        db.drop().await;
+    }
+}
+
+#[tokio::test]
+#[ignore = "needs live PostgreSQL 16 and 18; run scripts/live-tests-pg.sh"]
+async fn a_question_a_generated_columns_action_reaches_is_unchecked() {
+    for server in servers() {
+        let mut db = Db::create(&server, "writes3442_computed").await;
+        // `q.code` and `mid.g` are referenced and no statement assigns them.
+        db.run(
+            "CREATE SCHEMA app;
+             CREATE TABLE app.q (id integer PRIMARY KEY, qty integer,
+                 code integer GENERATED ALWAYS AS (qty * 10) STORED UNIQUE);
+             CREATE TABLE app.items (id integer PRIMARY KEY,
+                 ref integer REFERENCES app.q (code) ON UPDATE CASCADE,
+                 g integer GENERATED ALWAYS AS (ref + 1) STORED UNIQUE);
+             CREATE TABLE app.far (id integer PRIMARY KEY,
+                 ref integer REFERENCES app.items (g) ON UPDATE CASCADE);
+             CREATE TABLE app.p (id integer PRIMARY KEY, qty integer, code integer UNIQUE);
+             CREATE TABLE app.kept (id integer PRIMARY KEY,
+                 ref integer REFERENCES app.p (code) ON UPDATE CASCADE);
+             INSERT INTO app.q (id, qty) VALUES (1, 1);
+             INSERT INTO app.items (id, ref) VALUES (1, 10);
+             INSERT INTO app.far VALUES (1, 11);
+             INSERT INTO app.p VALUES (1, 1, 10);
+             INSERT INTO app.kept VALUES (1, 10);",
+        )
+        .await;
+        let quantity =
+            |table: &str| update(&TableName::new("app", table), "1", "qty", "integer", "3");
+        for table in ["items", "far"] {
+            let t = TableName::new("app", table);
+            let changes = set(vec![quantity("q"), check(&t, "ck_ref", "ref < 25")]);
+            let report = asked(&mut db.conn, &changes).await;
+            left(
+                &report,
+                "ck_ref",
+                "a referential action of the planned updates",
+            );
+            let ran = engine_takes(
+                &mut db.conn,
+                &format!(
+                    "UPDATE app.q SET qty = 3 WHERE id = 1;
+                     ALTER TABLE app.{table} ADD CONSTRAINT ck_ref CHECK (ref < 25);"
+                ),
+            )
+            .await;
+            assert_eq!(ran, Err("23514".to_owned()), "{table}");
+        }
+        // Negative: a referenced column that is neither computed nor assigned.
+        let kept = TableName::new("app", "kept");
+        let changes = set(vec![quantity("p"), check(&kept, "ck_ref", "ref < 25")]);
+        let report = asked(&mut db.conn, &changes).await;
+        assert_eq!(
+            broken(&mut db.conn, &report, "ck_ref").await,
+            0,
+            "{report:#?}"
+        );
+        let ran = engine_takes(
+            &mut db.conn,
+            "UPDATE app.p SET qty = 3 WHERE id = 1;
+             ALTER TABLE app.kept ADD CONSTRAINT ck_ref CHECK (ref < 25);",
+        )
+        .await;
+        assert_eq!(ran, Ok(()));
+        db.drop().await;
+    }
+}
+
+#[tokio::test]
+#[ignore = "needs live PostgreSQL 16 and 18; run scripts/live-tests-pg.sh"]
+async fn a_keyed_copy_an_event_trigger_would_see_is_unchecked() {
+    for server in servers() {
+        let mut db = Db::create(&server, "writes3442_index").await;
+        db.run(
+            "CREATE SCHEMA app; CREATE TABLE app.items (id integer PRIMARY KEY, qty integer);
+             INSERT INTO app.items VALUES (1, 5), (2, -1);
+             CREATE FUNCTION app.seen() RETURNS event_trigger LANGUAGE plpgsql
+                 AS 'BEGIN END';",
+        )
+        .await;
+        let t = items();
+        // The update finds its row by key; the insert finds none.
+        let updated = set(vec![
+            update(&t, "2", "qty", "integer", "3"),
+            check(&t, "ck_qty", "qty > 0"),
+        ]);
+        let inserted = set(vec![
+            insert(&t, "3", &[("qty", Some("-7"))], &[], &[("qty", "integer")]),
+            check(&t, "ck_qty", "qty > 0"),
+        ]);
+        let report = asked(&mut db.conn, &updated).await;
+        assert_eq!(broken(&mut db.conn, &report, "ck_qty").await, 0);
+        db.run(
+            "CREATE EVENT TRIGGER indexes ON ddl_command_end
+                 WHEN TAG IN ('CREATE INDEX') EXECUTE FUNCTION app.seen();",
+        )
+        .await;
+        let pour = of_check(&report, "ck_qty").pour.clone().expect("poured");
+        match db.conn.pour(&pour).await.expect("the transaction closes") {
+            ProbeAnswer::Unchecked { reason } => {
+                assert!(reason.contains("event trigger"), "{reason}")
+            }
+            other @ (ProbeAnswer::Refused { .. }
+            | ProbeAnswer::Counted { .. }
+            | ProbeAnswer::AtApply) => panic!("{other:?}: the trigger would run"),
+        }
+        // Negative: a copy nothing looks a row up in makes no index.
+        let report = asked(&mut db.conn, &inserted).await;
+        assert_eq!(broken(&mut db.conn, &report, "ck_qty").await, 2);
+        assert_eq!(temporary_objects(&mut db.conn).await, "0");
         db.drop().await;
     }
 }

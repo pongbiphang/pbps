@@ -11,6 +11,13 @@ pub(super) struct Written<'p> {
     writes: Vec<(usize, &'p RowChange)>,
 }
 
+/// The statements a copy is written by.
+pub(super) struct RowSql {
+    pub(super) statements: Vec<String>,
+    /// Whether any of them finds its row by key.
+    pub(super) keyed: bool,
+}
+
 impl<'p> Written<'p> {
     pub(super) fn of(changes: &'p [PlannedChange], table: &TableName) -> Self {
         let writes = changes
@@ -85,14 +92,14 @@ impl<'p> Written<'p> {
     }
 
     /// One statement per write, in plan order, over a copy holding `columns`,
-    /// with consecutive deletes in one. `relabelled` are the enums whose labels
+    /// with consecutive deletes in one, and whether any finds its row by key. `relabelled` are the enums whose labels
     /// an earlier step renames. The inner `Err` names the column whose value
     /// the copy cannot be given, and why.
     pub(super) fn statements(
         &self,
         columns: &[ColumnName],
         relabelled: &BTreeSet<(&str, &str)>,
-    ) -> Result<Result<Vec<String>, (ColumnName, &'static str)>, DialectError> {
+    ) -> Result<Result<RowSql, (ColumnName, &'static str)>, DialectError> {
         const RENAMED: &str = "an earlier step renames labels of an enum the plan writes";
         let renamed = |ty: Option<&ColumnType>| {
             ty.and_then(ColumnType::type_ref)
@@ -100,6 +107,7 @@ impl<'p> Written<'p> {
         };
         let copy = pour::COPY;
         let mut out = Vec::new();
+        let mut keyed = false;
         let mut gone: Vec<String> = Vec::new();
         let flush = |out: &mut Vec<String>, gone: &mut Vec<String>| {
             if !gone.is_empty() {
@@ -176,6 +184,7 @@ impl<'p> Written<'p> {
                         assigned.push(format!("{} = {value}", quote(column.raw())?));
                     }
                     if !assigned.is_empty() {
+                        keyed = true;
                         out.push(format!(
                             "UPDATE {copy} SET {} WHERE {};",
                             assigned.join(", "),
@@ -188,16 +197,22 @@ impl<'p> Written<'p> {
                     key,
                     key_type,
                     ..
-                } => gone.push(crate::emit::key_equals(
-                    key_column.raw(),
-                    key,
-                    key_type.as_ref(),
-                )?),
+                } => {
+                    keyed = true;
+                    gone.push(crate::emit::key_equals(
+                        key_column.raw(),
+                        key,
+                        key_type.as_ref(),
+                    )?);
+                }
                 RowChange::SetDataMode { .. } | RowChange::SetEnsureKeys { .. } => {}
             }
         }
         flush(&mut out, &mut gone);
-        Ok(Ok(out))
+        Ok(Ok(RowSql {
+            statements: out,
+            keyed,
+        }))
     }
 }
 
@@ -270,6 +285,21 @@ pub(super) fn cascaded(
                 .map(move |(name, of)| key(child.clone(), name, of))
         })
         .collect();
+    // A stored generated column changes with the columns its expression reads.
+    // pbps parses none, so any change to a row counts as a change of each.
+    let mut computed: BTreeMap<TableName, BTreeSet<ColumnName>> = stored
+        .tables
+        .iter()
+        .map(|(name, table)| {
+            let generated = table
+                .columns
+                .iter()
+                .filter(|(_, c)| matches!(c.value_source, ValueSource::Generated(_)))
+                .map(|(column, _)| column.clone())
+                .collect();
+            (name.clone(), generated)
+        })
+        .collect();
     // What each table's rows had changed by an action.
     let mut reached: BTreeMap<TableName, BTreeSet<ColumnName>> = BTreeMap::new();
     let held = |of: &TableName, column: &ColumnName| {
@@ -302,11 +332,22 @@ pub(super) fn cascaded(
             added.parent = parent;
             keys.push(added);
         }
+        if let Change::Column(ColumnChange::AddColumn {
+            table,
+            name,
+            column,
+            ..
+        }) = &planned.change
+            && matches!(column.value_source, ValueSource::Generated(_))
+            && let Some(of) = names.view().table(table)
+        {
+            computed.entry(of).or_default().insert(name.clone());
+        }
         if let Change::Row(RowChange::UpdateRow { table, columns, .. }) = &planned.change
             && let Some(updated) = names.view().table(table)
         {
             let set: BTreeSet<ColumnName> = columns.keys().map(|c| held(table, c)).collect();
-            follow(&keys, updated, set, &mut reached);
+            follow(&keys, stored, &computed, (updated, set), &mut reached);
         }
     }
     let mut at = Some(table);
@@ -323,16 +364,27 @@ pub(super) fn cascaded(
     false
 }
 
-/// Adds to `reached` what the actions of `keys` change when `changed` of
-/// `table` are.
+/// Adds to `reached` what the actions of `keys` change when the columns of
+/// `updated` do, its table's `computed` ones with them.
 fn follow(
     keys: &[Key],
-    table: TableName,
-    changed: BTreeSet<ColumnName>,
+    stored: &Schema,
+    computed: &BTreeMap<TableName, BTreeSet<ColumnName>>,
+    updated: (TableName, BTreeSet<ColumnName>),
     reached: &mut BTreeMap<TableName, BTreeSet<ColumnName>>,
 ) {
-    let mut queue = vec![(table, changed)];
-    while let Some((parent, changed)) = queue.pop() {
+    let mut queue = vec![updated];
+    while let Some((parent, mut changed)) = queue.pop() {
+        // A partition holds its parents' generated columns.
+        let mut at = Some(&parent);
+        while let Some(name) = at {
+            changed.extend(computed.get(name).into_iter().flatten().cloned());
+            at = stored
+                .tables
+                .get(name)
+                .and_then(|t| t.partition_of.as_ref())
+                .map(|of| &of.parent);
+        }
         for key in keys.iter().filter(|k| k.parent == parent) {
             let moved: Vec<&ColumnName> = key
                 .referenced

@@ -264,6 +264,10 @@ pub(super) struct Shape {
     /// to be poured whole: an insert run for each batch of pages would be
     /// counted once per batch.
     pub(super) whole_mb: Option<u32>,
+    /// The copy's column those writes find a row by, quoted. Set only where
+    /// one of them does: the copy is indexed on it, or each would read all of
+    /// the copy.
+    pub(super) key: Option<String>,
 }
 
 /// How wide one row of a copy is, for the estimate its bound is held to.
@@ -294,6 +298,7 @@ pub(super) fn pour(
         width,
         then,
         whole_mb: written_mb,
+        key,
     } = shape;
     let mut commands: Vec<&str> = std::iter::once("CREATE TABLE AS")
         .chain(tags.iter().copied())
@@ -323,6 +328,10 @@ pub(super) fn pour(
             ));
             commands.push("ALTER TABLE");
         }
+    }
+    if let Some(key) = key {
+        before.push(format!("CREATE INDEX ON {COPY} ({key});"));
+        commands.push("CREATE INDEX");
     }
     before.push("SET TRANSACTION READ ONLY;".to_owned());
     let (names, values): (Vec<&str>, Vec<&str>) = columns
@@ -406,6 +415,7 @@ pub(super) fn conversion(
         width: Width::default(),
         then: Vec::new(),
         whole_mb: None,
+        key: None,
     };
     pour(shape, counts, REFUSING, None)
 }
