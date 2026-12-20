@@ -24,8 +24,17 @@
 use super::*;
 use pbps_dialect::Binds;
 
+#[cfg(test)]
+thread_local! {
+    /// How many column changes this thread's passes have inspected, for the
+    /// test that pins the cost by count and not by time.
+    pub(super) static INSPECTED: std::cell::Cell<usize> = const { std::cell::Cell::new(0) };
+}
+
 /// Refuses each kept text of `declared_table` that binds a name `changes` adds
-/// or renames, in the columns of `base_table` or of `declared_table`.
+/// or renames. `changes` are the column changes of this table alone, as
+/// `diff_columns` appended them: the caller slices, so no table scans another's.
+/// in the columns of `base_table` or of `declared_table`.
 /// `kept_base` is `base_table` with the plan's renames applied, the one the
 /// constraints are compared against: a text equal there is kept.
 pub(super) fn refuse_rebound_texts(
@@ -37,29 +46,27 @@ pub(super) fn refuse_rebound_texts(
     dialect: &(impl Dialect + ?Sized),
     errs: &mut Vec<DiffError>,
 ) {
+    // A table that keeps no text asks nothing: nothing is built for it.
+    if declared_table.checks.is_empty() && declared_table.indexes.is_empty() {
+        return;
+    }
+    #[cfg(test)]
+    INSPECTED.with(|n| n.set(n.get() + changes.len()));
     let mut moved: Vec<&str> = Vec::new();
     let mut dropped: Vec<&str> = Vec::new();
     for change in changes {
         let Change::Column(change) = change else {
             continue;
         };
-        if let ColumnChange::AddColumn { table: t, name, .. } = change
-            && t == table
-        {
+        if let ColumnChange::AddColumn { name, .. } = change {
             moved.push(name.raw());
-        } else if let ColumnChange::RenameColumn {
-            table: t, from, to, ..
-        } = change
-            && t == table
-        {
+        } else if let ColumnChange::RenameColumn { from, to, .. } = change {
             // A rename to a name the engine reads as the same one (`a` to `A`)
             // leaves the same column under the same name: nothing moved.
             if dialect.fold_ident(from.raw()) != dialect.fold_ident(to.raw()) {
                 moved.extend([from.raw(), to.raw()]);
             }
-        } else if let ColumnChange::DropColumn { column, .. } = change
-            && &column.table == table
-        {
+        } else if let ColumnChange::DropColumn { column, .. } = change {
             dropped.push(column.name.raw());
         }
     }

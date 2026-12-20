@@ -1736,3 +1736,85 @@ fn a_rename_to_another_case_of_its_own_name_moves_nothing() {
         )]
     );
 }
+
+/// The pass looks at the column changes of the table it is asked about and at
+/// no other's, and at none where the table keeps no text (DEC-3540.1): a name
+/// one table adds does not move a text of another that spells it, and the count
+/// of changes inspected is that of the tables that keep a text. Counted, not
+/// timed, in the pattern of `WRITTEN`. Negative: the other table's own add of
+/// that name is refused, and a table with no kept text is not counted.
+#[test]
+fn the_pass_inspects_only_the_column_changes_of_tables_that_keep_a_text() {
+    let spells = r#"status <> "blocked""#;
+    let with_text = |mut s: (Schema, IdsFile), table: &str, text: &str| {
+        s.0.tables.get_mut(&name(table)).unwrap().checks.insert(
+            "ck".into(),
+            CheckConstraint {
+                expression: text.into(),
+            },
+        );
+        s
+    };
+    let build = |t_cols: Declared<'_>, u_cols: Declared<'_>, v_cols: Declared<'_>| {
+        let mut s = side(&[("t", t_cols), ("u", u_cols), ("v", v_cols)]);
+        // `t` keeps a text that does not spell what `u` adds; `u` keeps one that
+        // spells what `t` adds; `v` keeps none.
+        s = with_text(s, "t", r#"status <> "other""#);
+        s = with_text(s, "u", spells);
+        s
+    };
+    let base = build(
+        &[("a", "int", "ta"), ("status", "text", "ts")],
+        &[("a", "int", "ua"), ("status", "text", "us")],
+        &[("a", "int", "va")],
+    );
+    let t_adds: Declared<'_> = &[
+        ("a", "int", "ta"),
+        ("status", "text", "ts"),
+        ("blocked", "text", "tb"),
+        ("extra", "text", "te"),
+    ];
+    let v_adds: Declared<'_> = &[
+        ("a", "int", "va"),
+        ("b1", "int", "v1"),
+        ("b2", "int", "v2"),
+        ("b3", "int", "v3"),
+    ];
+    let u_adds_z: Declared<'_> = &[
+        ("a", "int", "ua"),
+        ("status", "text", "us"),
+        ("z", "text", "uz"),
+    ];
+    let mut declared = build(t_adds, u_adds_z, v_adds);
+    // `v` keeps no text; its three adds are not inspected.
+    let before = super::rebound::INSPECTED.with(std::cell::Cell::get);
+    let said = plan(&base, &declared, &Hints::default()).errors;
+    let inspected = super::rebound::INSPECTED.with(std::cell::Cell::get) - before;
+    assert!(
+        said.iter()
+            .all(|e| !matches!(e, DiffError::KeptTextRebound { .. })),
+        "t's added `blocked` does not move u's text: {said:?}"
+    );
+    // `t`'s two adds and `u`'s one: `v` keeps no text.
+    assert_eq!(inspected, 3);
+    // Negative: `u` adds `blocked` itself.
+    let u_blocked: Declared<'_> = &[
+        ("a", "int", "ua"),
+        ("status", "text", "us"),
+        ("blocked", "text", "ub"),
+    ];
+    declared = build(t_adds, u_blocked, v_adds);
+    let said = plan(&base, &declared, &Hints::default()).errors;
+    let tables_refused: Vec<pbps_model::TableName> = said
+        .iter()
+        .filter_map(|e| {
+            if let DiffError::KeptTextRebound { table, .. } = e {
+                Some(table.clone())
+            } else {
+                None
+            }
+        })
+        .collect();
+    assert_eq!(tables_refused.len(), 1, "{said:?}");
+    assert_eq!(tables_refused[0], name("u"));
+}
