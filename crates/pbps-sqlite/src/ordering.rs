@@ -683,7 +683,7 @@ mod tests {
     /// The identity indexes a plan builds, and the plan, for `tables` tables
     /// that each add one column (and, with `drop`, drop their other one: the
     /// replacement the last-column rule orders).
-    fn builds_for(tables: usize, drop: bool) -> (usize, Vec<String>) {
+    fn builds_for(tables: usize, drop: bool) -> (usize, usize, Vec<String>) {
         use crate::dialect::Sqlite;
         use crate::emit::tests::{col, ids, plan, table, tn};
         let (mut base, mut declared) = (Schema::default(), Schema::default());
@@ -697,7 +697,10 @@ mod tests {
             declared.tables.insert(tn(&name), table(&now));
         }
         let (base_ids, declared_ids) = (ids(&base, &[]), ids(&declared, &[]));
-        let before = pbps_model::ids::index_builds();
+        let (before, scanned) = (
+            pbps_model::ids::index_builds(),
+            pbps_model::ids::table_scans(),
+        );
         let statements = plan(
             (&base, &base_ids),
             (&declared, &declared_ids),
@@ -705,7 +708,12 @@ mod tests {
         )
         .expect("plans");
         let built = pbps_model::ids::index_builds() - before;
-        (built, statements.iter().map(|s| s.sql.clone()).collect())
+        let scans = pbps_model::ids::table_scans() - scanned;
+        (
+            built,
+            scans,
+            statements.iter().map(|s| s.sql.clone()).collect(),
+        )
     }
 
     /// The last-column rule asks of the identities once per step; the number of
@@ -713,9 +721,17 @@ mod tests {
     #[test]
     fn the_identity_indexes_a_plan_builds_do_not_grow_with_its_tables() {
         for drop in [false, true] {
-            let (few, _) = builds_for(4, drop);
-            let (many, statements) = builds_for(40, drop);
+            let (few, few_scans, _) = builds_for(4, drop);
+            let (many, many_scans, statements) = builds_for(40, drop);
             assert_eq!(few, many, "drop {drop}");
+            // The per-step rule keeps the scan, which is what it is for: a
+            // step asks of one table, so the scans follow the steps. Here the
+            // plan has one add (and with `drop`, one drop) per table, and each
+            // step is asked on both sides by each analysis of the plan: ten
+            // times the tables, ten times the scans, and at least a scan for
+            // each side of each step.
+            assert_eq!(many_scans, few_scans * 10, "drop {drop}");
+            assert!(few_scans >= 4 * 2, "drop {drop}: {few_scans}");
             // Negative: the plan has a step for each table, so a build for each
             // step would show; and the last-column rule really fired.
             assert!(statements.len() >= 40, "{}", statements.len());

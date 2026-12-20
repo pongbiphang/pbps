@@ -17,6 +17,8 @@ pbps-dialect.workspace = true
 thiserror.workspace = true
 
 [dev-dependencies]
+# The builds and scans of the identity file a pass makes (#3557).
+pbps-model = { workspace = true, features = ["count-index-builds"] }
 indexmap.workspace = true
 serde_json.workspace = true
 

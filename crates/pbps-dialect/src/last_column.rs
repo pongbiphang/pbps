@@ -19,7 +19,7 @@ use pbps_model::operation::{
     Effects, Incarnation, Operation, OwnerError, Owners, Requirement, Snapshot, column_key,
 };
 use pbps_model::{
-    Change, Column, ColumnChange, ColumnName, IdsFile, Schema, TableName, Uid, ValueSource,
+    Change, Column, ColumnChange, ColumnName, ColumnsOfTable, Schema, TableName, Uid, ValueSource,
 };
 
 use crate::Dialect;
@@ -75,8 +75,8 @@ fn identity(column: &Column) -> bool {
 /// name is an add and a drop.
 pub fn replacement(
     dialect: &(impl Dialect + ?Sized),
-    (base, base_ids, was): (&Schema, &IdsFile, &TableName),
-    (declared, declared_ids, now): (&Schema, &IdsFile, &TableName),
+    (base, base_ids, was): (&Schema, &impl ColumnsOfTable, &TableName),
+    (declared, declared_ids, now): (&Schema, &impl ColumnsOfTable, &TableName),
 ) -> Option<Replacement> {
     if !dialect.refuses_dropping_last_column() {
         return None;

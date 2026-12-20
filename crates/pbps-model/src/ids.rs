@@ -592,15 +592,19 @@ impl IdsFile {
     ///
     /// The file is ordered by uid, and a uid says nothing of its table, so the
     /// columns of one table are not a range of it: this reads every entry once
-    /// and keeps those of the table. For a caller that asks once per step of a
-    /// plan, which an index built per call made cost the whole file again and
-    /// the six maps of it on top (#3557); a caller that asks of many tables in
-    /// one pass builds an [`IdsIndex`] once instead. Nothing is kept, so there
-    /// is nothing to go stale.
+    /// and keeps those of the table. It is for a caller that asks about one
+    /// table per step of a plan, which an index built per call made cost the
+    /// whole file again and the six maps of it on top (#3557). **A caller that
+    /// asks of many tables in one pass builds an [`IdsIndex`] once instead**, as
+    /// this is a pass over the file for each table asked: through
+    /// [`ColumnsOfTable`], so that one rule serves both. Nothing is kept, so
+    /// there is nothing to go stale.
     pub fn columns_of_table<'a>(
         &'a self,
         table: &'a TableName,
     ) -> impl Iterator<Item = (&'a Uid, &'a ColumnRef)> {
+        #[cfg(any(test, feature = "count-index-builds"))]
+        TABLE_SCANS.with(|count| count.set(count.get() + 1));
         self.columns.iter().filter(move |(_, c)| &c.table == table)
     }
 
@@ -927,6 +931,48 @@ thread_local! {
 #[cfg(any(test, feature = "count-index-builds"))]
 pub fn index_builds() -> usize {
     INDEX_BUILDS.with(std::cell::Cell::get)
+}
+
+#[cfg(any(test, feature = "count-index-builds"))]
+thread_local! {
+    static TABLE_SCANS: std::cell::Cell<usize> = const { std::cell::Cell::new(0) };
+}
+
+/// How many times this thread has read the whole file for the columns of one
+/// table ([`IdsFile::columns_of_table`]): what an [`IdsIndex`] exists to avoid
+/// for a pass that asks of many tables.
+#[cfg(any(test, feature = "count-index-builds"))]
+pub fn table_scans() -> usize {
+    TABLE_SCANS.with(std::cell::Cell::get)
+}
+
+/// The one question the last-column rule asks of the identities: the columns
+/// recorded under a table, by uid. An [`IdsIndex`] answers it by lookup, built
+/// once for a pass over many tables; an [`IdsFile`] answers it by a scan, for a
+/// caller that asks about one table (#3557).
+pub trait ColumnsOfTable {
+    fn columns_of_table<'s>(
+        &'s self,
+        table: &'s TableName,
+    ) -> impl Iterator<Item = (&'s Uid, &'s ColumnRef)>;
+}
+
+impl ColumnsOfTable for IdsFile {
+    fn columns_of_table<'s>(
+        &'s self,
+        table: &'s TableName,
+    ) -> impl Iterator<Item = (&'s Uid, &'s ColumnRef)> {
+        IdsFile::columns_of_table(self, table)
+    }
+}
+
+impl ColumnsOfTable for IdsIndex<'_> {
+    fn columns_of_table<'s>(
+        &'s self,
+        table: &'s TableName,
+    ) -> impl Iterator<Item = (&'s Uid, &'s ColumnRef)> {
+        self.columns_of(table)
+    }
 }
 
 impl<'a> IdsIndex<'a> {

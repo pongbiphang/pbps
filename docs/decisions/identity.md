@@ -2635,12 +2635,23 @@ a discriminator over the edges, and it replaces them.
   plan of N tables built `4N + 12` indexes and took 11 to 16 s at 1,600 tables (about 250 s at
   6,400), twice over: in the schedule and in the final check. The rule asks of the table's
   columns and of nothing else (`replacement` read only `columns_of`).
-- **What it is now.** `IdsFile::columns_of_table(&TableName)` reads the file's columns once
-  and keeps the table's, in uid order, which is the answer `IdsIndex::columns_of` gives;
-  `replacement` takes the two `IdsFile`s. Nothing is built or kept. The columns of one table
-  are **not** a range of `IdsFile.columns`: it is ordered by uid, and a uid says nothing of
-  its table. A plan over N tables builds a constant number of indexes (12), pinned by
-  `the_identity_indexes_a_plan_builds_do_not_grow_with_its_tables`.
+- **What it is now.** One rule, `last_column::replacement`, asks the identities one question,
+  `ColumnsOfTable::columns_of_table` (the columns recorded under a table, by uid), and two
+  callers answer it differently on purpose. **The per-step `requirements` scans:**
+  `IdsFile::columns_of_table` reads the file's columns once and keeps the table's, in uid
+  order, which is `IdsIndex::columns_of`'s answer; a step asks about one table, and a build
+  per step was the whole cost. **The differ's pass (`order::last_column::order`) indexes:** it
+  asks of every table a plan drops from, so it builds its two `IdsIndex`es once and asks
+  them per table; a scan per table there is quadratic in those tables (measured: the pass
+  alone 4.2 ms / 64 ms / 1.26 s at 400 / 1,600 / 6,400 tables dropping a column each, 1.0 /
+  4.5 / 29 ms with the indexes, the same calls). The first form of this change gave the pass
+  the scan and was wrong. Nothing is cached across calls. The columns of one table are
+  **not** a range of `IdsFile.columns`: it is ordered by uid, and a uid says nothing of its
+  table. Pinned by `the_identity_indexes_a_plan_builds_do_not_grow_with_its_tables` (builds
+  constant, and the per-step scans proportional to the steps) and
+  `the_differs_pass_builds_two_indexes_and_scans_for_no_table` (two builds, no scan, for 4 and
+  for 40 tables); the counters are `index_builds()` and `table_scans()` in `pbps-model::ids`
+  behind the `count-index-builds` feature.
 - **Why no cache.** A cache of the index in the `IdsFile` or beside it would go stale: the
   file's fields are public and written directly at about 180 places, so no cache of it can
   be kept right. An index held by `Snapshot` would be safe (a `&IdsFile` cannot change under
