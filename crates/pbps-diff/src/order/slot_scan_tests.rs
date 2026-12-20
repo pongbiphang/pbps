@@ -363,3 +363,259 @@ const EXPECT_FOUR: usize = 48;
 const EXPECT_FORTY: usize = 480;
 const WRITES_FOUR: usize = 52;
 const WRITES_FORTY: usize = 520;
+
+/// A baseline of three tables, one with a column, and a plan of steps that
+/// drop, move to another schema or change them, with catalog rows that
+/// belong to them: the family that makes the replay free and transfer
+/// holders, which the first family cannot (its rows have no owner).
+struct Owned {
+    ops: Operations,
+    neutral: Operations,
+    before: Schema,
+    before_ids: IdsFile,
+    after_ids: IdsFile,
+    facts: CatalogFacts,
+}
+
+fn app(table: &str) -> TableName {
+    TableName::new("app", table)
+}
+
+fn relation(schema: &str, name: &str) -> SlotKey {
+    SlotKey {
+        namespace: Namespace::Relations(schema.into()),
+        name: name.into(),
+    }
+}
+
+fn owned_cell(rng: &mut Lcg) -> Owned {
+    let tables = ["a", "b", "c"];
+    let uid = |t: &str| Uid::derived(UidKind::Table, t, 0);
+    let column_uid = Uid::derived(UidKind::Column, "c.k", 0);
+    let mut before = Schema::default();
+    let (mut before_ids, mut after_ids) = (IdsFile::default(), IdsFile::default());
+    for t in tables {
+        before.tables.insert(app(t), Table::default());
+        before_ids.tables.insert(uid(t), app(t));
+    }
+    before
+        .tables
+        .get_mut(&app("c"))
+        .unwrap()
+        .columns
+        .insert("k".into(), Column::new("int".parse().unwrap()));
+    before_ids
+        .columns
+        .insert(column_uid.clone(), app("c").column("k"));
+    // What each table does: nothing, is dropped or moves to another schema.
+    let mut steps: Vec<(Change, Change)> = Vec::new();
+    let neutral = |i: usize| {
+        Change::Module(ModuleChange::DropModule {
+            id: ModuleId::Named(TableName::new("app", format!("dummy{i}"))),
+            kind: ModuleKind::View,
+        })
+    };
+    let mut column_stays = true;
+    for t in tables {
+        let at = |schema: &str| TableName::new(schema, t);
+        match rng.below(3) {
+            0 => {
+                after_ids.tables.insert(uid(t), app(t));
+                if t == "c" {
+                    after_ids
+                        .columns
+                        .insert(column_uid.clone(), app("c").column("k"));
+                }
+            }
+            1 => {
+                column_stays &= t != "c";
+                steps.push((
+                    Change::Table(TableChange::DropTable {
+                        uid: uid(t),
+                        name: app(t),
+                        detach_from: None,
+                    }),
+                    neutral(steps.len()),
+                ));
+            }
+            _ => {
+                column_stays &= t != "c";
+                after_ids.tables.insert(uid(t), at("other"));
+                if t == "c" {
+                    after_ids
+                        .columns
+                        .insert(column_uid.clone(), at("other").column("k"));
+                }
+                steps.push((
+                    Change::Table(TableChange::RenameTable {
+                        uid: uid(t),
+                        from: app(t),
+                        to: at("other"),
+                        defaults: Vec::new(),
+                    }),
+                    neutral(steps.len()),
+                ));
+            }
+        }
+    }
+    if column_stays && rng.below(2) == 0 {
+        after_ids.columns.remove(&column_uid);
+        steps.push((
+            Change::Column(ColumnChange::DropColumn {
+                uid: column_uid,
+                column: app("c").column("k"),
+            }),
+            neutral(steps.len()),
+        ));
+    }
+    for i in (1..steps.len()).rev() {
+        steps.swap(i, rng.below(i + 1));
+    }
+    let plan = |pick: fn(&(Change, Change)) -> &Change| {
+        Operations::of_plan(
+            &steps
+                .iter()
+                .map(|step| PlannedChange::new(pick(step).clone()))
+                .collect::<Vec<_>>(),
+        )
+    };
+    let mut facts = CatalogFacts::default();
+    for _ in 0..1 + rng.below(4) {
+        let owner = tables[rng.below(3)];
+        facts.occupants.push(Occupant {
+            slot: relation("app", ["s", "t"][rng.below(2)]),
+            kind: "sequence".into(),
+            owner: Some(app(owner)),
+            column: (owner == "c" && rng.below(2) == 0).then(|| "k".into()),
+        });
+    }
+    Owned {
+        ops: plan(|step| &step.0),
+        neutral: plan(|step| &step.1),
+        before,
+        before_ids,
+        after_ids,
+        facts,
+    }
+}
+
+#[test]
+fn finding_holders_by_slot_gives_the_verdicts_of_asking_every_holder_when_owners_move_and_drop() {
+    let holders: Vec<ObjectKey> = (0..3)
+        .map(|i| key(UidKind::Table, &format!("claimant{i}")))
+        .collect();
+    let slots: Vec<SlotKey> = ["app", "other"]
+        .iter()
+        .flat_map(|schema| ["s", "t"].map(|name| relation(schema, name)))
+        .collect();
+    let (mut cells, mut transferred, mut refused_moved, mut freed) = (0, 0, 0, 0);
+    for seed in 0..400u64 {
+        let mut rng = Lcg(seed);
+        let cell = owned_cell(&mut rng);
+        let n = cell.ops.as_slice().len();
+        let rows: Vec<SlotEffects> = (0..n)
+            .map(|_| {
+                let mut each = |most: usize| -> Vec<(SlotKey, ObjectKey)> {
+                    (0..rng.below(most + 1))
+                        .map(|_| {
+                            (
+                                pick(&mut rng, &slots).clone(),
+                                pick(&mut rng, &holders).clone(),
+                            )
+                        })
+                        .collect()
+                };
+                SlotEffects {
+                    reads: Vec::new(),
+                    claims: each(2),
+                    releases: Vec::new(),
+                    inherited: Vec::new(),
+                    intermediate: Vec::new(),
+                }
+            })
+            .collect();
+        let slots_of = slots::Slots::default().with_effects(rows);
+        let changes: Vec<PlannedChange> = cell
+            .ops
+            .as_slice()
+            .iter()
+            .map(|op| PlannedChange::new(op.change().clone()))
+            .collect();
+        let names = PlanNames::of(&changes, &cell.after_ids).unwrap();
+        let owners = PlanOwners::new(names, &cell.before_ids, &cell.after_ids);
+        let before = Snapshot {
+            schema: &cell.before,
+            ids: &cell.before_ids,
+        };
+        for exact in [true, false] {
+            let dialect = Slotted { exact };
+            for unknowns in [Unknowns::Dropped, Unknowns::Listed] {
+                let run = |ops: &Operations, oracle: bool| {
+                    let args = (
+                        ops.as_slice(),
+                        &slots_of,
+                        &dialect,
+                        Some(&cell.facts),
+                        &owners,
+                        before,
+                        unknowns,
+                    );
+                    if oracle {
+                        scan_oracle::verify_by_scan(
+                            args.0, args.1, args.2, args.3, args.4, args.5, args.6,
+                        )
+                    } else {
+                        slots::verify(args.0, args.1, args.2, args.3, args.4, args.5, args.6)
+                    }
+                    .map_err(|e| e.to_string())
+                };
+                let by_slot = run(&cell.ops, false);
+                let by_scan = run(&cell.ops, true);
+                assert_eq!(
+                    by_slot, by_scan,
+                    "seed {seed}, exact {exact}, {unknowns:?}, {:?}",
+                    cell.facts.occupants
+                );
+                cells += 1;
+                let Ok((violations, _)) = &by_slot else {
+                    continue;
+                };
+                // A moved occupant holds its name at the destination: a claim
+                // there names it.
+                let names_moved = |v: &slots::SlotViolation| match v {
+                    slots::SlotViolation::Held { slot, holder, .. }
+                    | slots::SlotViolation::Contested { slot, holder, .. } => {
+                        slot.namespace == Namespace::Relations("other".into())
+                            && holder.starts_with("an unmanaged")
+                    }
+                    slots::SlotViolation::MissingInput { .. }
+                    | slots::SlotViolation::IntermediateHeld { .. }
+                    | slots::SlotViolation::Edge { .. } => false,
+                };
+                transferred += usize::from(violations.iter().any(names_moved));
+                refused_moved +=
+                    usize::from(violations.iter().any(|v| {
+                        names_moved(v) && !matches!(v, slots::SlotViolation::Edge { .. })
+                    }));
+                // The drops mattered: the same plan with its steps made
+                // neutral is judged differently.
+                if run(&cell.neutral, true) != by_scan {
+                    freed += 1;
+                }
+            }
+        }
+    }
+    assert_eq!(cells, 400 * 2 * 2);
+    assert!(
+        transferred > 100,
+        "only {transferred} cells transfer a holder"
+    );
+    assert!(
+        refused_moved > 100,
+        "only {refused_moved} refuse a moved holder"
+    );
+    assert!(
+        freed > 100,
+        "only {freed} cells are decided by a drop or a move"
+    );
+}
