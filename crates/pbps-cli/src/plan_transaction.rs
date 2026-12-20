@@ -14,6 +14,9 @@ pub(crate) enum PlanTransaction<'a> {
     Plain {
         conn: &'a mut Conn,
         framing: TransactionFraming,
+        /// What did not resolve before the first statement, where this
+        /// transaction takes the verdict (SQLite, [`Verdict::Take`]).
+        before: Option<Resolution>,
     },
     Rebuilding {
         guard: ForeignKeysOff<'a>,
@@ -22,7 +25,26 @@ pub(crate) enum PlanTransaction<'a> {
     },
     /// An edit of a table's stored text (#3485): the dialect's transaction,
     /// whose statements turn a switch of the connection on.
-    Editing(Switched<'a>),
+    Editing(Switched<'a>, Option<Resolution>),
+}
+
+/// Who judges what a plan leaves, said by whoever opens the transaction: there
+/// is no default, so a caller cannot skip the check without writing that it
+/// does (#3587).
+///
+/// A transaction that holds a table rebuild takes its own verdict whatever is
+/// said here (DEC-2950.25): the rebuild commits with foreign keys off, and
+/// nothing else would catch an orphan.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub(crate) enum Verdict {
+    /// This transaction judges before its commit, on SQLite: every object that
+    /// resolved before the plan and does not after it refuses the plan, and
+    /// the transaction is rolled back. What `apply` says.
+    Take,
+    /// The caller judges. The rehearsal's scratch run does, on a connection
+    /// that may write, which names the trigger; a second verdict there would
+    /// answer first, with less.
+    CallerTakes,
 }
 
 /// The connection of a transaction that edits a stored text. Where this is
@@ -71,6 +93,7 @@ impl<'a> PlanTransaction<'a> {
         conn: &'a mut Conn,
         framing: TransactionFraming,
         statements: &[Statement],
+        verdict: Verdict,
     ) -> anyhow::Result<Self> {
         if statements
             .iter()
@@ -82,15 +105,32 @@ impl<'a> PlanTransaction<'a> {
                 let _ = conn.rollback(&framing).await;
                 return Err(error.into());
             }
+            // Asked of the connection after the transaction has begun, under
+            // its lock, as a rebuild's is: what the plan leaves is compared
+            // with what was there when its first statement ran.
+            let before = match verdict {
+                Verdict::Take => match resolved_before(conn).await {
+                    Ok(before) => before,
+                    Err(error) => {
+                        let _ = conn.rollback(&framing).await;
+                        return Err(error);
+                    }
+                },
+                Verdict::CallerTakes => None,
+            };
             // Asked of the statements, so no caller chooses it: one look at
             // each, and nothing held for the plan that edits none.
             if statements
                 .iter()
                 .any(|statement| statement.schema_edit.is_some())
             {
-                return Ok(Self::Editing(Switched(conn, framing)));
+                return Ok(Self::Editing(Switched(conn, framing), before));
             }
-            return Ok(Self::Plain { conn, framing });
+            return Ok(Self::Plain {
+                conn,
+                framing,
+                before,
+            });
         }
         let mut guard = conn.begin_without_foreign_keys(&framing)?;
         let before = guard
@@ -107,7 +147,7 @@ impl<'a> PlanTransaction<'a> {
     pub(crate) fn conn(&mut self) -> &mut Conn {
         match self {
             Self::Plain { conn, .. } => conn,
-            Self::Editing(conn) => conn.0,
+            Self::Editing(conn, _) => conn.0,
             Self::Rebuilding { guard, .. } => guard.conn(),
         }
     }
@@ -118,8 +158,23 @@ impl<'a> PlanTransaction<'a> {
     /// says which names the plan moved. Every `Err` has rolled back.
     pub(crate) async fn commit(self, changes: &ChangeSet) -> anyhow::Result<Closed> {
         match self {
-            Self::Plain { conn, framing } => commit_plain(conn, &framing).await,
-            Self::Editing(conn) => commit_plain(conn.0, &conn.1).await,
+            Self::Plain {
+                conn,
+                framing,
+                before,
+            } => {
+                let not_compared = judge(conn, &framing, before, changes).await?;
+                let mut closed = commit_plain(conn, &framing).await?;
+                closed.not_compared = not_compared;
+                Ok(closed)
+            }
+            Self::Editing(sw, before) => {
+                // Dropping `sw` rolls back, so every early return does.
+                let not_compared = judge(sw.0, &sw.1, before, changes).await?;
+                let mut closed = commit_plain(sw.0, &sw.1).await?;
+                closed.not_compared = not_compared;
+                Ok(closed)
+            }
             // Dropping the guard rolls back, so every early return does.
             Self::Rebuilding { mut guard, before } => {
                 let compared = guard
@@ -128,9 +183,7 @@ impl<'a> PlanTransaction<'a> {
                         "cannot ask what resolves after the rebuild. Nothing has been applied — \
                          the transaction was rolled back.",
                     )?;
-                if !compared.broken.is_empty() {
-                    return Err(Unresolved(compared.broken).into());
-                }
+                let not_compared = refused_if_broken(compared)?;
                 let connection = match guard
                     .commit()
                     .context("the transaction could not be committed")?
@@ -140,7 +193,7 @@ impl<'a> PlanTransaction<'a> {
                 };
                 Ok(Closed {
                     connection,
-                    not_compared: compared.not_compared,
+                    not_compared,
                 })
             }
         }
@@ -149,15 +202,65 @@ impl<'a> PlanTransaction<'a> {
     /// Its own failure must not replace the one that asked for it.
     pub(crate) async fn rollback(self) {
         match self {
-            Self::Plain { conn, framing } => {
+            Self::Plain { conn, framing, .. } => {
                 let _ = conn.rollback(&framing).await;
             }
-            Self::Editing(_) => {}
+            Self::Editing(..) => {}
             Self::Rebuilding { guard, .. } => {
                 let _ = guard.rollback();
             }
         }
     }
+}
+
+/// The one reading of a verdict, whichever transaction took it: what the plan
+/// broke refuses it, and what could not be asked before the plan is told.
+fn refused_if_broken(compared: rehearsal::Compared) -> Result<Vec<String>, Unresolved> {
+    if compared.broken.is_empty() {
+        Ok(compared.not_compared)
+    } else {
+        Err(Unresolved(compared.broken))
+    }
+}
+
+/// What resolves on a SQLite connection that is inside the plan's transaction,
+/// asked with `query_only` on and the connection's own enforcement (DEC-3587.1).
+/// `None` for any other engine, which has no such check.
+async fn resolved_before(conn: &mut Conn) -> anyhow::Result<Option<Resolution>> {
+    let Some(sqlite) = conn.sqlite() else {
+        return Ok(None);
+    };
+    sqlite
+        .asking(rehearsal::resolution)
+        .map(Some)
+        .context("cannot ask what resolves before the plan")
+}
+
+/// The verdict of a transaction that holds no rebuild, taken before its commit.
+/// Every `Err` has rolled back.
+async fn judge(
+    conn: &mut Conn,
+    framing: &TransactionFraming,
+    before: Option<Resolution>,
+    changes: &ChangeSet,
+) -> anyhow::Result<Vec<String>> {
+    let Some(before) = before else {
+        return Ok(Vec::new());
+    };
+    let judged = match conn.sqlite() {
+        Some(sqlite) => sqlite
+            .asking(|c| rehearsal::compare(c, &before, changes))
+            .context(
+                "cannot ask what resolves after the plan. Nothing has been applied — the \
+                 transaction was rolled back.",
+            )
+            .and_then(|compared| refused_if_broken(compared).map_err(anyhow::Error::from)),
+        None => Ok(Vec::new()),
+    };
+    if judged.is_err() {
+        let _ = conn.rollback(framing).await;
+    }
+    judged
 }
 
 async fn commit_plain(conn: &mut Conn, framing: &TransactionFraming) -> anyhow::Result<Closed> {
@@ -276,9 +379,10 @@ mod tests {
             // Up to and including the write: the switch is on here.
             let statements = edit_of("t");
             run(async {
-                let mut transaction = PlanTransaction::open(&mut file.conn, framing(), &statements)
-                    .await
-                    .expect("opens");
+                let mut transaction =
+                    PlanTransaction::open(&mut file.conn, framing(), &statements, Verdict::Take)
+                        .await
+                        .expect("opens");
                 for statement in &statements[..2] {
                     transaction
                         .conn()
@@ -330,9 +434,10 @@ mod tests {
             };
             expected[0].types[0].1 = "integer".parse().expect("a type");
             run(async {
-                let mut transaction = PlanTransaction::open(&mut file.conn, framing(), &statements)
-                    .await
-                    .expect("opens");
+                let mut transaction =
+                    PlanTransaction::open(&mut file.conn, framing(), &statements, Verdict::Take)
+                        .await
+                        .expect("opens");
                 let mut refused = None;
                 for statement in &statements {
                     if let Some(check) = &statement.schema_edit {
@@ -370,9 +475,10 @@ mod tests {
             ..framing()
         };
         run(async {
-            let mut transaction = PlanTransaction::open(&mut file.conn, failing, &statements)
-                .await
-                .expect("opens");
+            let mut transaction =
+                PlanTransaction::open(&mut file.conn, failing, &statements, Verdict::Take)
+                    .await
+                    .expect("opens");
             for statement in &statements[..2] {
                 transaction
                     .conn()
@@ -410,9 +516,10 @@ mod tests {
         let mut file = file(setup);
         let tables = "SELECT count(*) FROM sqlite_schema";
         let broken = run(async {
-            let mut transaction = PlanTransaction::open(&mut file.conn, framing(), &[marked()])
-                .await
-                .expect("opens");
+            let mut transaction =
+                PlanTransaction::open(&mut file.conn, framing(), &[marked()], Verdict::Take)
+                    .await
+                    .expect("opens");
             transaction.conn().execute(plan).await.expect(plan);
             let changes = ChangeSet {
                 changes: Vec::new(),
@@ -508,7 +615,7 @@ mod tests {
         for (statement, held) in [(marked(), 0), (Statement::new("SELECT 1"), 1)] {
             run(async {
                 let mut transaction =
-                    PlanTransaction::open(&mut file.conn, framing(), &[statement])
+                    PlanTransaction::open(&mut file.conn, framing(), &[statement], Verdict::Take)
                         .await
                         .expect("opens");
                 assert_eq!(number(transaction.conn(), "PRAGMA foreign_keys"), held);
@@ -516,5 +623,174 @@ mod tests {
             });
             assert_eq!(number(&mut file.conn, "PRAGMA foreign_keys"), 1);
         }
+    }
+
+    /// A transaction that holds no rebuild, opened as `apply` opens it (#3587).
+    /// Answers what the verdict found, the number of schema objects after, and
+    /// the file.
+    fn in_place(setup: &[&str], plan: &str, verdict: Verdict) -> (Vec<String>, i64, File) {
+        let mut file = file(setup);
+        let broken = run(async {
+            let mut transaction =
+                PlanTransaction::open(&mut file.conn, framing(), &[Statement::new(plan)], verdict)
+                    .await
+                    .expect("opens");
+            transaction.conn().execute(plan).await.expect(plan);
+            let changes = ChangeSet {
+                changes: Vec::new(),
+            };
+            match transaction.commit(&changes).await {
+                Ok(_) => Vec::new(),
+                Err(error) => error
+                    .downcast_ref::<Unresolved>()
+                    .unwrap_or_else(|| panic!("{error:#}"))
+                    .0
+                    .clone(),
+            }
+        });
+        let objects = number(&mut file.conn, "SELECT count(*) FROM sqlite_schema");
+        (broken, objects, file)
+    }
+
+    const POSITIONAL: [&str; 3] = [
+        "CREATE TABLE t(a, b)",
+        "CREATE TABLE u(x)",
+        "CREATE TRIGGER g AFTER INSERT ON u BEGIN INSERT INTO t VALUES (new.x, 1); END",
+    ];
+
+    /// The issue's reproduction: nothing judged what an in-place plan left.
+    #[test]
+    fn an_in_place_plan_that_breaks_a_trigger_is_refused_and_rolled_back() {
+        let (broken, objects, mut file) =
+            in_place(&POSITIONAL, "ALTER TABLE t ADD COLUMN c", Verdict::Take);
+        assert_eq!(broken.len(), 1, "{broken:?}");
+        assert!(
+            broken[0].starts_with("an insert into `u` does not compile after the plan"),
+            "{broken:?}"
+        );
+        assert!(
+            broken[0].contains("table t has 3 columns but 2 values were supplied"),
+            "{broken:?}"
+        );
+        assert_eq!(objects, 3, "rolled back");
+        assert_eq!(
+            number(
+                &mut file.conn,
+                "SELECT count(*) FROM pragma_table_info('t')"
+            ),
+            2
+        );
+
+        // Negative: where the caller judges, as the rehearsal's scratch run
+        // does with its own verdict, this transaction takes none.
+        let (broken, _, mut file) = in_place(
+            &POSITIONAL,
+            "ALTER TABLE t ADD COLUMN c",
+            Verdict::CallerTakes,
+        );
+        assert_eq!(broken, Vec::<String>::new());
+        assert_eq!(
+            number(
+                &mut file.conn,
+                "SELECT count(*) FROM pragma_table_info('t')"
+            ),
+            3
+        );
+
+        // Negative: a plan that breaks nothing, and one whose trigger names its
+        // columns, is committed.
+        let (broken, objects, _) = in_place(&POSITIONAL, "CREATE TABLE z(k)", Verdict::Take);
+        assert_eq!(broken, Vec::<String>::new());
+        assert_eq!(objects, 4);
+        let named = [
+            POSITIONAL[0],
+            POSITIONAL[1],
+            "CREATE TRIGGER g AFTER INSERT ON u BEGIN INSERT INTO t(a, b) VALUES (new.x, 1); END",
+        ];
+        let (broken, _, _) = in_place(&named, "ALTER TABLE t ADD COLUMN c", Verdict::Take);
+        assert_eq!(broken, Vec::<String>::new());
+    }
+
+    /// What was broken before the plan is not the plan's, a plan that mends it
+    /// or drops the trigger is applied, and a new break is told beside an old one.
+    #[test]
+    fn only_what_the_plan_broke_is_refused() {
+        let old = [
+            "CREATE TABLE t(a, b)",
+            "CREATE TABLE u(x)",
+            "CREATE TABLE z(k)",
+            "CREATE TRIGGER g AFTER INSERT ON u BEGIN INSERT INTO t VALUES (new.x, 1, 2); END",
+        ];
+        // Broken before, and the plan changes something else.
+        let (broken, _, _) = in_place(&old, "ALTER TABLE z ADD COLUMN m", Verdict::Take);
+        assert_eq!(broken, Vec::<String>::new());
+        // Mended by the plan.
+        let (broken, _, _) = in_place(&old, "ALTER TABLE t ADD COLUMN c", Verdict::Take);
+        assert_eq!(broken, Vec::<String>::new());
+        // Dropped by the plan, and the column added in the same transaction.
+        let (broken, _, _) = in_place(
+            &POSITIONAL,
+            "DROP TRIGGER g; ALTER TABLE t ADD COLUMN c",
+            Verdict::Take,
+        );
+        assert_eq!(broken, Vec::<String>::new());
+        // An old break and a new one: only the new one is told.
+        let both = [
+            "CREATE TABLE t(a, b)",
+            "CREATE TABLE u(x)",
+            "CREATE TABLE z(k)",
+            "CREATE TRIGGER g1 AFTER INSERT ON u BEGIN INSERT INTO z VALUES (1, 2); END",
+            "CREATE TRIGGER g2 AFTER UPDATE ON u BEGIN INSERT INTO t VALUES (new.x, 1); END",
+        ];
+        let (broken, objects, _) = in_place(&both, "ALTER TABLE t ADD COLUMN c", Verdict::Take);
+        assert_eq!(broken.len(), 1, "{broken:?}");
+        assert!(broken[0].starts_with("an update of `u`"), "{broken:?}");
+        assert_eq!(objects, 5, "rolled back");
+    }
+
+    /// The check must not move what it checks: after a plan that is applied,
+    /// the stored text is what the same statements leave without a check, and
+    /// the connection is as it was found.
+    #[test]
+    fn the_check_leaves_no_residue_in_the_stored_schema() {
+        let plan = "ALTER TABLE t ADD COLUMN c integer";
+        let named = [
+            POSITIONAL[0],
+            POSITIONAL[1],
+            "CREATE TRIGGER g AFTER INSERT ON u BEGIN INSERT INTO t(a, b) VALUES (new.x, 1); END",
+        ];
+        let (_, _, mut checked) = in_place(&named, plan, Verdict::Take);
+        let (_, _, mut control) = in_place(&named, plan, Verdict::CallerTakes);
+        let text = |file: &mut File| {
+            let c = file.conn.sqlite().expect("SQLite");
+            c.query(
+                "SELECT type, name, sql FROM sqlite_schema ORDER BY name",
+                &[],
+            )
+            .expect("reads")
+            .iter()
+            .map(|r| {
+                (0..3)
+                    .map(|i| r.text(i).expect("text").to_owned())
+                    .collect::<Vec<_>>()
+            })
+            .collect::<Vec<_>>()
+        };
+        assert_eq!(text(&mut checked), text(&mut control));
+        for file in [&mut checked, &mut control] {
+            assert_eq!(number(&mut file.conn, "PRAGMA query_only"), 0);
+            assert_eq!(number(&mut file.conn, "PRAGMA foreign_keys"), 1);
+        }
+        // And a refused one leaves the connection usable and writable.
+        let (broken, _, mut file) =
+            in_place(&POSITIONAL, "ALTER TABLE t ADD COLUMN c", Verdict::Take);
+        assert_eq!(broken.len(), 1);
+        assert_eq!(number(&mut file.conn, "PRAGMA query_only"), 0);
+        run(async {
+            file.conn
+                .execute("INSERT INTO t VALUES (1, 2)")
+                .await
+                .expect("writes")
+        });
     }
 }

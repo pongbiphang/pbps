@@ -836,6 +836,22 @@ impl Connection {
         Ok(out)
     }
 
+    /// Asks a question of the connection as it is: `query_only` is on while
+    /// `ask` runs, so a write it makes by mistake is refused, and it is
+    /// restored on every exit or the connection is closed. That is a guard
+    /// against a mistake, not a sandbox: a held connection's authorizer is what
+    /// stops SQL from turning `query_only` off (DEC-2950.22), and a plain
+    /// connection has none, so `ask` must be code that only reads. Foreign key
+    /// enforcement is not touched: a
+    /// transaction that runs with it on is asked as it runs. A transaction that
+    /// runs with it off is asked through [`ForeignKeysOff::enforcing`].
+    pub fn asking<T>(
+        &mut self,
+        ask: impl FnOnce(&Connection) -> Result<T, DbError>,
+    ) -> Result<T, DbError> {
+        ask_with(self, Enforcement::Untouched, ask)
+    }
+
     /// Compiles one statement and does not run it: whether the engine accepts
     /// it, and its words where it does not.
     ///
@@ -1148,30 +1164,7 @@ impl<'a> ForeignKeysOff<'a> {
         &mut self,
         ask: impl FnOnce(&Connection) -> Result<T, DbError>,
     ) -> Result<T, DbError> {
-        let sqlite = sqlite_of(self.conn)?;
-        let query_only = sqlite.own(|| {
-            let inner = sqlite.inner()?;
-            inner
-                .query_row("PRAGMA query_only", [], |row| row.get::<_, i64>(0))
-                .map_err(|e| driver_error(e).context("reading SQLite `PRAGMA query_only`"))
-        })?;
-        let mut asking = Asking {
-            sqlite,
-            query_only: query_only != 0,
-            done: false,
-        };
-        asking
-            .sqlite
-            .own(|| set_switch(asking.sqlite.inner()?, "query_only", true))?;
-        set_enforcement(asking.sqlite.inner()?, true)?;
-        let answer = ask(asking.sqlite);
-        match (answer, asking.end()) {
-            (answer, Ok(())) => answer,
-            (Ok(_), Err(why)) => Err(why),
-            (Err(failure), Err(_)) => Err(failure.context(
-                "the connection was closed as well: foreign keys could not be confirmed off again",
-            )),
-        }
+        ask_with(sqlite_of(self.conn)?, Enforcement::OnWhileAsking, ask)
     }
 
     /// Commits as [`Connection::commit`] does, then restores. `Err` means the
@@ -1213,23 +1206,81 @@ impl Drop for ForeignKeysOff<'_> {
     }
 }
 
-/// A [`ForeignKeysOff::enforcing`] under way.
+/// What a question does to foreign key enforcement while it is asked.
+#[derive(Clone, Copy)]
+enum Enforcement {
+    /// Left as it is: the transaction's own setting stands.
+    Untouched,
+    /// On while the question runs and off again after it, as a transaction that
+    /// runs with enforcement off is asked (DEC-2950.25).
+    OnWhileAsking,
+}
+
+/// The one way a connection is asked a question: `query_only` on while `ask`
+/// runs, so that its SQL cannot write, and restored on every exit, unwinding
+/// included, as read back, or the connection is closed. Both
+/// [`ForeignKeysOff::enforcing`] and [`Connection::asking`] come here, so there
+/// is one guard and not two.
+fn ask_with<T>(
+    sqlite: &mut Connection,
+    enforcement: Enforcement,
+    ask: impl FnOnce(&Connection) -> Result<T, DbError>,
+) -> Result<T, DbError> {
+    let query_only = sqlite.own(|| {
+        let inner = sqlite.inner()?;
+        inner
+            .query_row("PRAGMA query_only", [], |row| row.get::<_, i64>(0))
+            .map_err(|e| driver_error(e).context("reading SQLite `PRAGMA query_only`"))
+    })?;
+    let mut asking = Asking {
+        sqlite,
+        query_only: query_only != 0,
+        enforcement,
+        done: false,
+    };
+    asking
+        .sqlite
+        .own(|| set_switch(asking.sqlite.inner()?, "query_only", true))?;
+    if let Enforcement::OnWhileAsking = enforcement {
+        set_enforcement(asking.sqlite.inner()?, true)?;
+    }
+    let answer = ask(asking.sqlite);
+    match (answer, asking.end()) {
+        (answer, Ok(())) => answer,
+        (Ok(_), Err(why)) => Err(why),
+        (Err(failure), Err(_)) => Err(failure.context(match enforcement {
+            Enforcement::OnWhileAsking => {
+                "the connection was closed as well: foreign keys could not be confirmed off again"
+            }
+            Enforcement::Untouched => {
+                "the connection was closed as well: `query_only` could not be confirmed restored"
+            }
+        })),
+    }
+}
+
+/// A question under way, see [`ask_with`].
 struct Asking<'a> {
     sqlite: &'a mut Connection,
     query_only: bool,
+    enforcement: Enforcement,
     done: bool,
 }
 
 impl Asking<'_> {
-    /// Enforcement off again and `query_only` as it was, both read back. A
-    /// connection on which that cannot be confirmed is closed: the statements
-    /// that follow would run under a setting nobody reviewed.
+    /// Enforcement as it was (off, where it was turned on) and `query_only` as
+    /// it was, both read back. A connection on which that cannot be confirmed is
+    /// closed: the statements that follow would run under a setting nobody
+    /// reviewed.
     fn end(&mut self) -> Result<(), DbError> {
         self.done = true;
         let query_only = self.query_only;
+        let enforcement = self.enforcement;
         let restored = self.sqlite.own(|| {
             let inner = self.sqlite.inner()?;
-            set_enforcement(inner, false)?;
+            if let Enforcement::OnWhileAsking = enforcement {
+                set_enforcement(inner, false)?;
+            }
             set_switch(inner, "query_only", query_only)
         });
         if restored.is_err() {

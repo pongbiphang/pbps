@@ -87,7 +87,8 @@ opens (#2151, DEC-2151.1), and 15 is #2152. SQLite (`dialect: sqlite`) manages
 tables in `main` and views, opens existing files only unless `bootstrap --create`
 is passed, resolves relative paths against the current working directory through
 `--db` or `url_env:`, rehearses connected plans in process by default (DEC-2950.16,
-DEC-2950.20), writes what `ALTER TABLE` cannot as a table rebuild (DEC-2950.33),
+DEC-2950.20), judges every plan at apply by the end-of-plan check, rehearsed or
+not (DEC-3587.1), writes what `ALTER TABLE` cannot as a table rebuild (DEC-2950.33),
 and refuses server-only commands, a rebuild of a table with foreign keys and
 unbuilt object kinds by name; its compatibility floor is fixed at `3.35.0` (DEC-2950.4).
 The copy-pastable pipelines SPEC 14.1 lists as P1 are in [CI.md](CI.md).

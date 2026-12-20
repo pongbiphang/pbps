@@ -579,3 +579,94 @@ fn a_question_with_enforcement_on_writes_nothing_and_leaves_it_off() {
         assert_eq!(number(&mut conn, kept), 1, "{kept}");
     }
 }
+
+/// Turning `query_only` OFF, which is how a question is ended; turning it ON,
+/// which is how one is begun, is let through.
+fn ending_query_only(action: &AuthAction<'_>) -> bool {
+    matches!(
+        action,
+        AuthAction::Pragma {
+            pragma_name,
+            pragma_value: Some(value),
+        } if pragma_name.eq_ignore_ascii_case("query_only") && value.eq_ignore_ascii_case("OFF")
+    )
+}
+
+/// A question asked of a connection that runs with enforcement as it is: the
+/// same guard as `enforcing`, without its switch (#3587).
+#[test]
+fn a_plain_question_writes_nothing_and_leaves_enforcement_and_query_only_as_found() {
+    for enforcement in [0, 1] {
+        let (_dir, mut conn) = created(FAMILY);
+        run(&mut conn, &format!("PRAGMA foreign_keys = {enforcement}"));
+        run(&mut conn, "BEGIN IMMEDIATE");
+        let asked = db(&mut conn)
+            .asking(|c| {
+                // Enforcement is the connection's own, not the question's.
+                assert_eq!(
+                    c.query("PRAGMA foreign_keys", &[])?[0].integer(0)?,
+                    enforcement
+                );
+                assert_eq!(c.query("PRAGMA query_only", &[])?[0].integer(0)?, 1);
+                c.query("EXPLAIN DELETE FROM p", &[])?;
+                for write in [
+                    "DELETE FROM p",
+                    "INSERT INTO p VALUES (2)",
+                    "CREATE TABLE u(x)",
+                    "CREATE TEMP TABLE u(x)",
+                ] {
+                    assert!(c.execute_batch(write).is_err(), "{write}");
+                }
+                Ok(7)
+            })
+            .expect("asked");
+        assert_eq!(asked, 7);
+        assert_eq!(number(&mut conn, "PRAGMA foreign_keys"), enforcement);
+        assert_eq!(number(&mut conn, "PRAGMA query_only"), 0);
+        // Still the caller's open transaction, and it can write again.
+        assert!(db(&mut conn).in_transaction());
+        run(&mut conn, "INSERT INTO p VALUES (5)");
+
+        // A question that fails and one that unwinds restore it too.
+        let failed: Result<(), DbError> =
+            db(&mut conn).asking(|c| c.query("SELECT * FROM missing", &[]).map(drop));
+        assert!(failed.is_err());
+        assert_eq!(number(&mut conn, "PRAGMA query_only"), 0);
+        let unwound = catch_unwind(AssertUnwindSafe(|| {
+            let _: Result<(), DbError> = db(&mut conn).asking(|_| panic!("while asking"));
+        }));
+        assert!(unwound.is_err());
+        assert_eq!(number(&mut conn, "PRAGMA query_only"), 0);
+        assert_eq!(number(&mut conn, "PRAGMA foreign_keys"), enforcement);
+        run(&mut conn, "ROLLBACK");
+    }
+
+    // Negative: a connection that was already `query_only` is left so.
+    let (_dir, mut conn) = created(FAMILY);
+    run(&mut conn, "PRAGMA query_only = ON");
+    db(&mut conn).asking(|_| Ok(())).expect("asked");
+    assert_eq!(number(&mut conn, "PRAGMA query_only"), 1);
+}
+
+#[tokio::test]
+async fn a_query_only_that_cannot_be_confirmed_restored_closes_the_connection() {
+    // Negative: with nothing denied, the connection answers afterwards.
+    let (_dir, mut conn) = created(FAMILY);
+    db(&mut conn).asking(|_| Ok(())).expect("asked");
+    assert_eq!(number(&mut conn, "SELECT count(*) FROM p"), 1);
+
+    // The question is asked, and the connection that cannot be put back is
+    // closed, whatever the question answered: the answer is not returned as
+    // clean, and nothing runs on it again.
+    deny(&mut conn, ending_query_only);
+    let answered = db(&mut conn).asking(|_| Ok(1));
+    assert!(answered.is_err());
+    assert_unreachable_after_asking(&mut conn).await;
+}
+
+async fn assert_unreachable_after_asking(conn: &mut Conn) {
+    assert!(conn.execute("SELECT 1").await.is_err());
+    let c = db(conn);
+    assert!(refused(c.query("SELECT 1", &[])).contains("was closed"));
+    assert!(c.execute_batch("SELECT 1").is_err());
+}
