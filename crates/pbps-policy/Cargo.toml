@@ -21,5 +21,9 @@ regex-lite.workspace = true
 # accept any key (DECISIONS 172).
 serde_json.workspace = true
 
+[dev-dependencies]
+# The builds and scans of the identity file a pass makes (#3557).
+pbps-model = { workspace = true, features = ["count-index-builds"] }
+
 [lints]
 workspace = true

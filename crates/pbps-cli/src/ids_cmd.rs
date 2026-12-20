@@ -315,12 +315,14 @@ pub(crate) fn declared_placement(
             .paths
             .insert(uid.clone(), dirs.mirrored(&file.path)?);
         if let Source::Table(name) = source {
-            let order = file.columns.iter().filter_map(|column| {
-                ids.columns
-                    .iter()
-                    .find(|(_, c)| c.table == *name && c.name == *column)
-                    .map(|(u, _)| u.clone())
-            });
+            // By the index built above, once per column: a scan of the whole
+            // file here is quadratic in the columns, and `index` answers as the
+            // scan did (the lowest uid holding the name). Nothing writes `ids`
+            // while this function runs.
+            let order = file
+                .columns
+                .iter()
+                .filter_map(|column| index.column_uid(&name.column(column.clone())).cloned());
             placement.order.insert(uid.clone(), order.collect());
         }
     }
