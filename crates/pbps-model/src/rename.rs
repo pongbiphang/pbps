@@ -77,6 +77,21 @@ impl Renames {
         name_slots::table_slots(name, &mut t, Set::Carried, &mut Carry(self));
         Cow::Owned(t)
     }
+
+    /// [`Renames::apply`], and the table's columns re-keyed by their new names
+    /// too, in the order they stand: the table as the plan leaves it (DEC-3544.9).
+    pub fn leaving<'a>(&self, table: &'a Table, name: &TableName) -> Cow<'a, Table> {
+        let mut t = self.apply(table, name);
+        if !self.columns.keys().any(|c| &c.table == name) {
+            return t;
+        }
+        let columns = std::mem::take(&mut t.to_mut().columns);
+        t.to_mut().columns = columns
+            .into_iter()
+            .map(|(column, definition)| (self.column(name, &column), definition))
+            .collect();
+        t
+    }
 }
 
 /// A plan's renames as answers to the walk: a name moves when the plan moves
@@ -295,6 +310,30 @@ mod tests {
             Some("[tag] IS NOT NULL"),
             "the predicate is opaque text, and a rename it names is refused"
         );
+    }
+
+    /// The table as the plan leaves it holds a renamed column under its new
+    /// name, in the place it stood, and every other column as it was (DEC-3544.9).
+    #[test]
+    fn the_columns_of_the_table_are_rekeyed_in_the_order_they_stand() {
+        let mut table = sample();
+        for name in ["id", "tag", "note"] {
+            table
+                .columns
+                .insert(name.into(), crate::Column::new("int".parse().unwrap()));
+        }
+        let mut r = Renames::default();
+        r.rename_column(ColumnRef::new(t("dbo.t"), "tag"), "label");
+        // A column of another table by the same name is not this table's.
+        r.rename_column(ColumnRef::new(t("dbo.other"), "note"), "remark");
+        let out = r.leaving(&table, &t("dbo.t"));
+        let names: Vec<&str> = out.columns.keys().map(|c| c.raw()).collect();
+        assert_eq!(names, ["id", "label", "note"]);
+        // Negative: the map that renames nothing of this table leaves it alone.
+        let mut elsewhere = Renames::default();
+        elsewhere.rename_column(ColumnRef::new(t("dbo.other"), "tag"), "label");
+        let out = elsewhere.leaving(&table, &t("dbo.t"));
+        assert_eq!(out.columns, table.columns);
     }
 
     /// A column of another table with the same name is not touched: the map is

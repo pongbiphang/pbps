@@ -45,6 +45,29 @@ pub(in crate::engine) fn sqlite_conn(
     })
 }
 
+/// The columns of `table` the plan renames, each as ``the column `a` to `b` ``
+/// (DEC-3544.9). `table` is the name the plan gives it.
+fn renamed_columns(
+    changes: &[pbps_model::PlannedChange],
+    table: &pbps_model::TableName,
+) -> Vec<String> {
+    changes
+        .iter()
+        .filter_map(|planned| {
+            let pbps_model::Change::Column(pbps_model::ColumnChange::RenameColumn {
+                table: of,
+                from,
+                to,
+                ..
+            }) = &planned.change
+            else {
+                return None;
+            };
+            (of == table).then(|| format!("the column `{}` to `{}`", from.shown(), to.shown()))
+        })
+        .collect()
+}
+
 /// Refuses, by name, a rebuild this plan holds that could not be carried out:
 /// something its table holds that the rebuild would lose, the row cap included,
 /// a primary key that moves a foreign key naming no column, or a plan that
@@ -90,21 +113,36 @@ fn refuse_rebuilds(c: &pbps_db::sqlite::Connection, changes: &ChangeSet) -> anyh
     }
     let snapshot = pbps_sqlite::rebuild::Snapshot::read(c)?;
     for (name, held, layout, restated, max_rows, key_changes, called) in rebuilds {
-        // The stored text names the table the database holds, which the plan's
-        // rename rewrites in a quoting that cannot be predicted: what the
-        // rebuild writes again would be another text (DEC-2950.44).
-        if !restated.is_empty() && held != name {
+        // The stored text names what the database holds, which the plan's renames
+        // rewrite in a quoting that cannot be predicted: what the rebuild writes
+        // again would be another text (DEC-2950.44). Which of the triggers read a
+        // renamed column is not asked of their text: a scan is not a fact to
+        // refuse by, so each of them is named (DEC-3544.9).
+        if !restated.is_empty() {
             let objects: Vec<String> = restated
                 .iter()
                 .map(|object| format!("trigger `{}`", pbps_model::escape::Escaped(&object.name)))
                 .collect();
-            anyhow::bail!(
-                "the rebuild of `{}`: the plan renames the table and it holds {}, which the \
-                 rebuild writes again from their stored text; rename it in one plan and rebuild \
-                 it in the next; nothing was planned",
-                name.shown(),
-                objects.join(", ")
-            );
+            // The wording of DEC-3544.4 for a renamed table, as it was merged.
+            if held != name {
+                anyhow::bail!(
+                    "the rebuild of `{}`: the plan renames the table and it holds {}, which the \
+                     rebuild writes again from their stored text; rename it in one plan and rebuild \
+                     it in the next; nothing was planned",
+                    name.shown(),
+                    objects.join(", ")
+                );
+            }
+            let renamed = renamed_columns(&changes.changes, name);
+            if !renamed.is_empty() {
+                anyhow::bail!(
+                    "the rebuild of `{}`: the plan renames {} and the table holds {}, which the \
+                     rebuild writes again from their stored text; nothing was planned",
+                    name.shown(),
+                    renamed.join(", "),
+                    objects.join(", ")
+                );
+            }
         }
         let why = match snapshot.refusal_to_plan(c, held, layout, max_rows)? {
             Some(why) => Some(why),

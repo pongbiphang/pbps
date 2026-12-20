@@ -13,10 +13,11 @@
 //! an offline plan writes no rebuild.
 //!
 //! A rebuild is planned only where the plan keeps every standing column of its
-//! table under its name ([`refuse_beside_columns`], DEC-2950.42). A column
-//! `ADD COLUMN` takes may be added beside it (DEC-3544.1), and the table may be
+//! table (a column added or dropped beside it is refused or planned by what it
+//! is, [`refuse_beside_columns`], DEC-2950.42). A column `ADD COLUMN` takes may
+//! be added beside it (DEC-3544.1), and the table and its columns may be
 //! renamed: the engine's own rename runs first and the rebuild writes the table
-//! under its new name (DEC-3544.4).
+//! under the names the plan leaves (DEC-3544.4, DEC-3544.9).
 //!
 //! Where all a plan would rebuild for is retypes the dialect can write into the
 //! stored definitions ([`Dialect::retype_stored`]), it gets one
@@ -130,7 +131,7 @@ pub(super) fn add_heads(
         // As the plan's renames leave it, so that every name a key spells (its
         // own table's, a parent's) is the one the declarations spell
         // (DEC-3544.4).
-        let before = comparable(renames.apply(stood, base_name).into_owned(), dialect);
+        let before = comparable(renames.leaving(stood, base_name).into_owned(), dialect);
         let mut after = comparable(declares.clone(), dialect);
         keep_key_name(&before, &mut after);
         let rowid =
@@ -331,7 +332,8 @@ pub fn unplanned_rebuilds(
 
 /// The table whose standing columns or column names `change` moves, under the
 /// name the plan declares. A rename of the table moves none: the engine's own
-/// statement runs ahead of the rebuild (DEC-3544.4). A column `ADD COLUMN` takes is appended
+/// statement runs ahead of the rebuild (DEC-3544.4), and a rename of a column
+/// moves none either, for the same reason (DEC-3544.9). A column `ADD COLUMN` takes is appended
 /// and moves none; one that only a rebuild could add counts (DEC-3544.1), except
 /// a `NOT NULL` column with no default (DEC-3544.5) or with a default `ADD
 /// COLUMN` refuses (DEC-3544.6). A
@@ -349,9 +351,6 @@ fn moved<'a>(change: &'a Change, dialect: &(impl Dialect + ?Sized)) -> Option<&'
         return (dialect.needs_table_rebuild(change)
             && dialect.rebuild_writes_added_column(change, None).is_none())
         .then_some(table);
-    }
-    if let Change::Column(ColumnChange::RenameColumn { table, .. }) = change {
-        return Some(table);
     }
     if let Change::Column(ColumnChange::DropColumn { column, .. }) = change {
         return dialect.needs_table_rebuild(change).then_some(&column.table);
@@ -409,12 +408,6 @@ fn why_beside(moves: &[&Change], rest: &[&Change], dialect: &(impl Dialect + ?Si
             said.push(format!("add the column `{}`", name.shown()));
         } else if let Change::Column(ColumnChange::DropColumn { column, .. }) = change {
             said.push(format!("drop the column `{}`", column.name.shown()));
-        } else if let Change::Column(ColumnChange::RenameColumn { from, to, .. }) = change {
-            said.push(format!(
-                "rename the column `{}` to `{}`",
-                from.shown(),
-                to.shown()
-            ));
         }
     }
     let said = said.join(", ");

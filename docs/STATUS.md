@@ -787,8 +787,9 @@ is not read is left out with it.
   (DEC-3544.4). A `NOT NULL` column with no default is written by the rebuild, and
   the copy refuses a table that has rows (DEC-3544.5); so is a column with a
   default `ADD COLUMN` refuses, holding NULL in the rows that exist where it may
-  and the default where it may not (DEC-3544.6). Refused by name beside a
-  column renamed, or added or dropped only by a rebuild (DEC-2950.42). A table with a foreign key
+  and the default where it may not (DEC-3544.6). A column renamed beside a rebuild is made
+  by the engine's own rename first (DEC-3544.9). Refused by name beside a column added or
+  dropped only by a rebuild (DEC-2950.42). A table with a foreign key
   in or out is rebuilt like any other (DEC-2950.43); a plan that would change
   which of two children of one parent is newer, or move a key that names no
   column, is refused while it is made. A retype that moves no value is not one

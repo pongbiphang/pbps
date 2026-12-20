@@ -4534,3 +4534,74 @@ Only triggers, in this decision: see the last bullet for the indexes.
   `index_list` reads as it did (measured: restating in the reverse order reverses
   it); `an_index_the_reader_leaves_out_refuses_the_plan_before_any_rebuild` is the
   test that shows it.
+
+<a id="dec-3544-9"></a>
+
+**DEC-3544.9. A column renamed beside a rebuild is made by the two plans' statements in order (#3544, row 3; the second PR of #3540).**
+
+- **What one plan is.** The engine's own `ALTER TABLE .. RENAME COLUMN`, as the
+  plain rename writes it, and then the rebuild of the table planned over the table
+  as the rename leaves it, as DEC-3544.4 does for a table's name. A rename is no
+  change that moves a column (`rebuild_fold::moved`), so DEC-2950.42 no longer
+  refuses it; an added or dropped column is judged as before. The sort already puts
+  the rename ahead of the rebuild head of its table; no reordering was needed
+  (measured, with the pass that gave it removed).
+- **`Renames::leaving`.** The table as the plan leaves it holds a renamed column
+  under its new name, in the place it stood. `Renames::apply` carries the engine's
+  rewriting of the table's parts and not its columns, and the order engine reads the
+  columns of a rebuild's `before` at the rebuild's own step ("as the baseline
+  holds them"), so a rebuild that kept the old name found it gone: `no order runs
+  this plan's table rebuilds: nothing holds main.t.a before change 1
+  (DEC-2950.37)`, even for a table with no check, index or view. `leaving` is
+  `apply` and that one re-keying, used by the rebuild only. Making `apply` do it
+  for every caller was tried and was wrong: a plan that retypes the renamed
+  column then failed at apply (`main.t column a has a different type from the one
+  the plan was approved over`), so a caller of `apply` reads the old keys
+  (`one_plan_renames_a_column_beside_a_rebuild_as_the_two_plans_do`, its second
+  case, fails with it).
+- **A trigger of the table is refused, by the facts.** The rebuild writes the
+  table's triggers again from the text read when the plan is made, and the engine's
+  rename rewrites that text (`new."b"`), so the text the plan holds is not the text
+  the database then stores: the precheck refuses it at apply, and written anyway it
+  breaks the first insert (`no such column: new.a`, measured by hand). The plan is
+  refused before it is written, naming the table, the column's two names and the
+  triggers: ``the plan renames the column `a` to `z` and the table holds trigger
+  `t_own`, which the rebuild writes again from their stored text; nothing was
+  planned``. **No text decides which trigger reads the column**: a scan is not a
+  fact to refuse by, so a trigger that does not read it is refused too. **No
+  route is named** (the maintainer's decision for #3540). The sentence for a
+  renamed table (DEC-3544.4) is a separate arm and is kept byte for byte, route
+  included; where both a table and a column are renamed it is the one said. A
+  trigger of ANOTHER table is not written again: the engine rewrites it and the
+  plan is made. Reading the stored text after the rename, from the rehearsal, would
+  lift the refusal and is not built.
+- **What was measured**, through the tool, one plan against the two plans, on
+  copies of one database (every stored text, the rows with their rowids, a probe
+  through the view and through the trigger of another table, the order and the
+  classes the plan shows, the plan after it empty, `verify` clean): the same for a
+  retype of a column the rename does not involve and of the renamed column itself,
+  a name that differs by case only, the old name declared again as a new column,
+  another column dropped, a unique key over the column kept and changed, a foreign
+  key to the column with the parent, the child, both and neither rebuilt, and the
+  child's own key column. A view the rename makes ambiguous is refused by the
+  rehearsal with the engine's words, as the rename alone is. A kept check that
+  spells a word the rename gives or takes is asked as DEC-3540.1 asks it, with or
+  without the rebuild. An offline plan says a rebuild is planned only against a
+  database.
+- **No input**, so nothing is planned or refused newly: a swap or a chain of
+  renames (`pbps rename` refuses a name the declarations already hold, and a name
+  that stands in the baseline is read as a retype; a chain is `could not be decided`);
+  a generated column, a STRICT table and a WITHOUT ROWID table (refused before any
+  plan: the model has no field for them); an expression index (refused to
+  read or declare), which is why the question of DEC-3540.1 for an expression key
+  is asked by no SQLite input. A rename to or from `rowid`, `_rowid_` or `oid` is
+  refused by the tool, before any statement, in the emitter
+  (`is_rowid_name`, `pbps-sqlite/src/emit/column.rs`), with the same words alone
+  and beside a rebuild: ``renaming a column to or from rowid, _rowid_ or oid,
+  which SQLite refuses yet``. That list of names is the emitter's, older than this
+  entry and not decided here. Measured on the bundled library (3.54.1), the engine
+  too refuses it for a table with a rowid, a plain one or one with an
+  `INTEGER PRIMARY KEY`, in both directions and in any case of the letters
+  (`cannot rename to rowid alias: rowid`, `cannot rename from rowid alias: oid`;
+  `ADD COLUMN` of such a name likewise); for a WITHOUT ROWID table it accepts,
+  and such a table never reaches a plan. An older library may differ.

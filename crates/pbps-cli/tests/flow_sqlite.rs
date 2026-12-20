@@ -2445,13 +2445,6 @@ fn dropped(p: &SqliteProject, object: &str) {
     assert_eq!(code(&out), 0, "{}", stderr(&out));
 }
 
-/// What every refusal beside a column or name change ends with, but where the
-/// change is itself what only a rebuild makes. It promises no other plan.
-const SEPARATE: &str = "and a rebuild is planned only where the table keeps every column under \
-                        its name; make the column or name change and the other \
-                        changes in separate plans; each plan is checked when it is made, and may \
-                        itself be refused (#3544) (DEC-2950.42)";
-
 fn not_built(said: &str) -> String {
     format!(
         "the plan would {said}, and the table rebuild that would write that is not built yet \
@@ -2459,26 +2452,18 @@ fn not_built(said: &str) -> String {
     )
 }
 
-/// A rebuild is planned only where the table keeps every column under its name
-/// (DEC-2950.42). Here two plans make the same difference, which the refusal
-/// does not promise. A renamed table is no such change (DEC-3544.4).
+/// A renamed column is no change a rebuild is refused beside (DEC-3544.9): one
+/// plan makes what the two plans make, the rename first.
 #[test]
-fn a_column_change_beside_a_rebuild_is_refused_and_two_plans_make_it() {
-    // A renamed column: the rename first, then the retype.
+fn a_renamed_column_beside_a_retype_is_planned_in_one_plan() {
     let renamed = "  a: {type: text}\n  z: {type: text}\n";
-    let p = a_and_b("two-rename", "");
+    let p = a_and_b("one-rename", "");
     declare(&p, &[("t", renamed, "")], &[("main.t.b", "z")]);
-    refused_beside(
+    one_plan(
         &p,
-        "the plan would rename the column `b` to `z`, beside what needs the table rebuilt",
+        "rename-retype.plan.json",
+        "rename,narrowing,table-rebuild",
     );
-    refused_beside(&p, SEPARATE);
-    let p = a_and_b("two-rename-apply", "");
-    let alone = "  a: {type: integer}\n  z: {type: text}\n";
-    declare(&p, &[("t", alone, "")], &[("main.t.b", "z")]);
-    one_plan(&p, "rename.plan.json", "rename");
-    declare(&p, &[("t", renamed, "")], &[]);
-    one_plan(&p, "retype.plan.json", "narrowing,table-rebuild");
     assert_eq!(names(&p.db, "SELECT z || typeof(a) FROM t"), ["xtext"]);
 }
 
@@ -9745,4 +9730,659 @@ fn a_check_with_a_call_an_index_refuses_is_asked_as_a_check() {
         "spells `length`, which the engine reads as not a column among the columns before the \
          plan and as a column among the columns after it (DEC-3540.1)",
     );
+}
+
+// ---- a column renamed beside a table rebuild (#3544, DEC-3544.9) ----
+
+/// Where a declaration stands in the way to the end state: the database as
+/// deployed, the rename alone, and the whole difference.
+#[derive(Clone, Copy, PartialEq)]
+enum Stage {
+    Base,
+    Renamed,
+    Final,
+}
+
+/// The classes the plans of this family may need, all allowed: the order the
+/// plan shows and the end state are what is compared, not the gate.
+const ANY: &str = "rename,destructive,constraint,narrowing,table-rebuild";
+
+/// `main.t` with `a` (a column the plan renames) and `c`, a check and a partial
+/// index that read `a`, and the tables and view around it. `more` adds columns
+/// and `rest` adds to the table's own file.
+fn write_renamable(p: &SqliteProject, a: &str, a_type: &str, c_type: &str, more: &str, rest: &str) {
+    let columns = format!(
+        "  {a}: {{type: {a_type}}}\n  c: {{type: {c_type}}}\n  d: {{type: integer}}\n{more}"
+    );
+    let rest = format!(
+        "checks:\n  ck: {{expression: \"{a} > 0\"}}\nindexes:\n  ixp: {{columns: [d], where: \"{a} > 0\"}}\n{rest}"
+    );
+    p.write_schema("main.t.yml", &renaming_table("t", &columns, &rest));
+    p.write_schema(
+        "main.u.yml",
+        &renaming_table("u", "  x: {type: integer}\n", ""),
+    );
+    p.write_schema(
+        "main.log.yml",
+        &renaming_table("log", "  val: {type: text}\n", ""),
+    );
+    p.write_schema(
+        "main.v.yml",
+        &format!("view: main.v\ndefinition: |-\n  SELECT {a}, c FROM main.t\n"),
+    );
+}
+
+/// Rows, and a trigger of ANOTHER table that reads `a` (undeclared: the plan
+/// writes it again by neither way).
+const RENAMABLE_ROWS: &str = "INSERT INTO t(rowid, id, a, c, d) VALUES (7, 1, 5, '7', 3), (40, 2, 6, '8', 4); \
+     CREATE TRIGGER u_log AFTER INSERT ON u BEGIN INSERT INTO log(val) SELECT a FROM t; END";
+
+/// Two copies of one deployed database: one reaches the declarations of
+/// `Stage::Final` by the plan of the rename and then the plan of the rest, the
+/// other by one plan. `declare` writes the declarations of a stage.
+fn two_ways(
+    tag: &str,
+    sql: &str,
+    renames: &[(&str, &str)],
+    declare: &dyn Fn(&SqliteProject, Stage),
+) -> (SqliteProject, SqliteProject) {
+    two_ways_then(tag, sql, renames, declare, &|_| {})
+}
+
+/// [`two_ways`], and `then` of each project once the last declarations stand
+/// (an intent that needs them: a column dropped).
+fn two_ways_then(
+    tag: &str,
+    sql: &str,
+    renames: &[(&str, &str)],
+    declare: &dyn Fn(&SqliteProject, Stage),
+    then: &dyn Fn(&SqliteProject),
+) -> (SqliteProject, SqliteProject) {
+    let build = |way: &str| {
+        let p = deployed_in_stages(&format!("{tag}-{way}"), sql, declare);
+        declare(&p, Stage::Renamed);
+        for (from, to) in renames {
+            let out = p.pbps(&["rename", from, to]);
+            assert_eq!(code(&out), 0, "{}", stderr(&out));
+        }
+        p
+    };
+    let one = build("one");
+    declare(&one, Stage::Final);
+    then(&one);
+    // Records the identities of what is declared anew; where the plan needs a
+    // rebuild this preview is refused, after it has written them.
+    one.pbps(&["plan"]);
+    let (plan, said) = planned(&one, "one.plan.json", &[]);
+    let steps = plan_steps(&plan);
+    let at = |op: &str| steps.iter().position(|s| s.starts_with(op));
+    assert!(
+        at("rename_column") < at("rebuild_table") && at("rebuild_table").is_some(),
+        "the rename runs ahead of the rebuild: {steps:?}\n{said}"
+    );
+    applies_and_settles(&one, &plan, ANY);
+    let two = build("two");
+    one_plan(&two, "rename.plan.json", ANY);
+    declare(&two, Stage::Final);
+    then(&two);
+    one_plan(&two, "rebuild.plan.json", ANY);
+    (one, two)
+}
+
+/// A deployed database of the declarations of `Stage::Base`, holding `sql`.
+fn deployed_in_stages(
+    tag: &str,
+    sql: &str,
+    declare: &dyn Fn(&SqliteProject, Stage),
+) -> SqliteProject {
+    let p = SqliteProject::new(tag);
+    declare(&p, Stage::Base);
+    assert_eq!(code(&p.pbps(&["plan"])), 0);
+    let boot = p.pbps(&["bootstrap", "--db", p.db_str(), "--create"]);
+    assert_eq!(code(&boot), 0, "{}", stderr(&boot));
+    exec_sqlite(&p.db, sql);
+    committed(&p);
+    p
+}
+
+/// What a database holds and answers: every stored text, and each of `reads`.
+fn held(p: &SqliteProject, reads: &[&str]) -> Vec<Vec<String>> {
+    let mut all = vec![names(
+        &p.db,
+        "SELECT sql FROM sqlite_schema WHERE sql IS NOT NULL \
+         AND substr(name, 1, 7) <> '__pbps_' ORDER BY type, name",
+    )];
+    all.extend(reads.iter().map(|sql| names(&p.db, sql)));
+    all
+}
+
+/// The one plan and the two plans leave the same texts, rows and rowids, and
+/// answer the same through the view and through the trigger of another table.
+fn the_ways_agree(one: &SqliteProject, two: &SqliteProject, reads: &[&str]) -> Vec<Vec<String>> {
+    for p in [one, two] {
+        // Fires the trigger of the other table, where the fixture has one.
+        if names(&p.db, "SELECT name FROM sqlite_schema WHERE name = 'u_log'").len() == 1 {
+            exec_sqlite(&p.db, "INSERT INTO u(id, x) VALUES (9, 1)");
+        }
+    }
+    let made = held(one, reads);
+    assert_eq!(made, held(two, reads));
+    made
+}
+
+/// A column renamed beside what needs the table rebuilt is made by one plan,
+/// and it leaves what the two plans leave: the engine's rename first, then the
+/// rebuild writes the table under the new name (DEC-3544.9). The reason is one
+/// that does not involve the renamed column, and one that does.
+#[test]
+fn one_plan_renames_a_column_beside_a_rebuild_as_the_two_plans_do() {
+    for (tag, a_type, c_type) in [("c", "integer", "integer"), ("a", "text", "text")] {
+        let declare = |p: &SqliteProject, stage: Stage| match stage {
+            Stage::Base => write_renamable(p, "a", "integer", "text", "", ""),
+            Stage::Renamed => write_renamable(p, "z", "integer", "text", "", ""),
+            Stage::Final => write_renamable(p, "z", a_type, c_type, "", ""),
+        };
+        let (one, two) = two_ways(
+            &format!("rename-beside-{tag}"),
+            RENAMABLE_ROWS,
+            &[("main.t.a", "z")],
+            &declare,
+        );
+        let reads = [
+            "SELECT rowid || ':' || quote(z) || quote(c) || quote(d) FROM t ORDER BY rowid",
+            "SELECT group_concat(val) FROM log",
+            "SELECT z || c FROM v ORDER BY z",
+            "SELECT name FROM pragma_table_xinfo('t')",
+        ];
+        let made = the_ways_agree(&one, &two, &reads);
+        // The table is written under the new name, the check and the index
+        // read it, the view and the other table's trigger follow it.
+        assert_eq!(made[2], ["5,6"]);
+        assert_eq!(made[4], ["id", "z", "c", "d"]);
+        let texts = made[0].join("\n");
+        for stored in ["CHECK (z > 0)", "WHERE z > 0"] {
+            assert!(texts.contains(stored), "{stored}: {texts}");
+        }
+        // Negative: nothing reads the old name any more.
+        assert!(!texts.contains("a > 0"), "{texts}");
+    }
+}
+
+/// What the rename-beside-rebuild family reads of `t` once its `a` is `a`.
+fn readings_of(a: &str) -> [String; 4] {
+    [
+        format!(
+            "SELECT rowid || ':' || quote(\"{a}\") || quote(c) || quote(d) FROM t ORDER BY rowid"
+        ),
+        "SELECT group_concat(val) FROM log".to_owned(),
+        format!("SELECT \"{a}\" || c FROM v ORDER BY 1"),
+        "SELECT name FROM pragma_table_xinfo('t')".to_owned(),
+    ]
+}
+
+fn borrowed(reads: &[String]) -> Vec<&str> {
+    reads.iter().map(String::as_str).collect()
+}
+
+/// The shapes a rename can take beside a rebuild, each made by one plan as by
+/// the two: a name that differs by case only, the old name declared again as a
+/// new column, another column dropped, a unique key over the column kept and
+/// one that changes (DEC-3544.9).
+#[test]
+fn one_plan_makes_the_shapes_of_a_rename_beside_a_rebuild_as_the_two_plans_do() {
+    // case-only a -> A
+    let case = |p: &SqliteProject, stage: Stage| {
+        let a = if stage == Stage::Base { "a" } else { "A" };
+        let c = if stage == Stage::Final {
+            "integer"
+        } else {
+            "text"
+        };
+        write_renamable(p, a, "integer", c, "", "");
+    };
+    let (one, two) = two_ways("shape-case", RENAMABLE_ROWS, &[("main.t.a", "A")], &case);
+    let made = the_ways_agree(&one, &two, &borrowed(&readings_of("A")));
+    assert_eq!(made[4], ["id", "A", "c", "d"]);
+    assert!(made[0].join("\n").contains("CHECK (A > 0)"), "{made:?}");
+
+    // the old name declared again, as a new column
+    let again = |p: &SqliteProject, stage: Stage| match stage {
+        Stage::Base => write_renamable(p, "a", "integer", "text", "", ""),
+        Stage::Renamed => write_renamable(p, "z", "integer", "text", "", ""),
+        Stage::Final => write_renamable(p, "z", "integer", "integer", "  a: {type: text}\n", ""),
+    };
+    let (one, two) = two_ways("shape-again", RENAMABLE_ROWS, &[("main.t.a", "z")], &again);
+    let made = the_ways_agree(&one, &two, &borrowed(&readings_of("z")));
+    assert_eq!(made[4], ["id", "z", "c", "d", "a"]);
+
+    // another column dropped
+    let spare = |p: &SqliteProject, stage: Stage| {
+        let a = if stage == Stage::Base { "a" } else { "z" };
+        let c = if stage == Stage::Final {
+            "integer"
+        } else {
+            "text"
+        };
+        let more = if stage == Stage::Final {
+            ""
+        } else {
+            "  e: {type: integer}\n"
+        };
+        write_renamable(p, a, "integer", c, more, "");
+    };
+    let (one, two) = two_ways_then(
+        "shape-drop",
+        RENAMABLE_ROWS,
+        &[("main.t.a", "z")],
+        &spare,
+        &|p| dropped(p, "main.t.e"),
+    );
+    let made = the_ways_agree(&one, &two, &borrowed(&readings_of("z")));
+    assert_eq!(made[4], ["id", "z", "c", "d"]);
+
+    // a unique key over the column: kept, and changed beside the rename
+    for (tag, key) in [("kept", "z"), ("changed", "z, d")] {
+        let keyed = |p: &SqliteProject, stage: Stage| {
+            let a = if stage == Stage::Base { "a" } else { "z" };
+            let c = if stage == Stage::Final {
+                "integer"
+            } else {
+                "text"
+            };
+            let on = if stage == Stage::Base {
+                "a"
+            } else if stage == Stage::Renamed {
+                "z"
+            } else {
+                key
+            };
+            write_renamable(
+                p,
+                a,
+                "integer",
+                c,
+                "",
+                &format!("unique:\n  uq: {{columns: [{on}]}}\n"),
+            );
+        };
+        let (one, two) = two_ways(
+            &format!("shape-key-{tag}"),
+            RENAMABLE_ROWS,
+            &[("main.t.a", "z")],
+            &keyed,
+        );
+        let made = the_ways_agree(&one, &two, &borrowed(&readings_of("z")));
+        let texts = made[0].join("\n");
+        assert!(
+            texts.contains(&format!("UNIQUE (\"{}\"", key.split(',').next().unwrap()))
+                || texts.contains("UNIQUE (z"),
+            "{texts}"
+        );
+    }
+}
+
+/// A parent's column that a child's foreign key names, and the child's own
+/// column of that key: renamed beside the rebuild of the parent, of the child,
+/// of both and of neither.
+#[test]
+fn one_plan_renames_a_column_a_foreign_key_names_beside_a_rebuild_as_the_two_plans_do() {
+    let parent = |a: &str, c: &str| {
+        renaming_table(
+            "p",
+            &format!("  {a}: {{type: integer, nullable: false}}\n  c: {{type: {c}}}\n"),
+            &format!("unique:\n  ua: {{columns: [{a}]}}\n"),
+        )
+    };
+    let child = |r: &str, parent_a: &str, z: &str| {
+        renaming_table(
+            "ch",
+            &format!("  {r}: {{type: integer}}\n  z: {{type: {z}}}\n"),
+            &format!(
+                "foreign_keys:\n  fk_r:\n    columns: [{r}]\n    references: main.p({parent_a})\n"
+            ),
+        )
+    };
+    let rows = "INSERT INTO p(rowid, id, a, c) VALUES (1, 1, 5, '7'), (2, 2, 6, '8'); \
+                INSERT INTO ch(rowid, id, r, z) VALUES (1, 1, 5, 'x'), (2, 2, 6, 'y')";
+    // (tag, the column renamed, parent retyped, child retyped)
+    for (tag, renamed, retype_parent, retype_child) in [
+        ("parent-only", "p", true, false),
+        ("both", "p", true, true),
+        ("child-only", "p", false, true),
+        ("own-column", "ch", false, true),
+    ] {
+        let declare = |p: &SqliteProject, stage: Stage| {
+            let moved = stage != Stage::Base;
+            let last = stage == Stage::Final;
+            let (pa, r) = match (renamed, moved) {
+                ("p", true) => ("pa", "r"),
+                ("ch", true) => ("a", "s"),
+                _ => ("a", "r"),
+            };
+            let c = if last && retype_parent {
+                "integer"
+            } else {
+                "text"
+            };
+            let z = if last && retype_child {
+                "integer"
+            } else {
+                "text"
+            };
+            p.write_schema("main.p.yml", &parent(pa, c));
+            p.write_schema("main.ch.yml", &child(r, pa, z));
+        };
+        let rename = if renamed == "p" {
+            ("main.p.a", "pa")
+        } else {
+            ("main.ch.r", "s")
+        };
+        let (one, two) = two_ways(&format!("fk-{tag}"), rows, &[rename], &declare);
+        let reads = [
+            "SELECT rowid || ':' || quote(id) || quote(c) FROM p ORDER BY rowid",
+            "SELECT rowid || ':' || quote(z) FROM ch ORDER BY rowid",
+        ];
+        let made = the_ways_agree(&one, &two, &reads);
+        let texts = made[0].join("\n");
+        let key = if renamed == "p" {
+            "REFERENCES \"p\" (\"pa\")"
+        } else {
+            "REFERENCES \"p\" (\"a\")"
+        };
+        assert!(texts.contains(key), "{tag}: {texts}");
+    }
+}
+
+/// What `plan --db` says of the declarations as they stand, and whether it
+/// wrote the file.
+fn said_against_the_database(p: &SqliteProject, file: &str) -> (i32, String, bool) {
+    let plan = p.dir.join(file);
+    let out = p.pbps(&["plan", "--db", p.db_str(), "--out", plan.to_str().unwrap()]);
+    let said = format!("{}{}", stdout(&out), stderr(&out));
+    (code(&out), said, plan.exists())
+}
+
+/// A rebuild that writes a trigger of its own table again from the text the
+/// database stores is refused where the plan renames a column of the table,
+/// before any plan, by the facts: the table, the column's two names, the
+/// trigger. It does not say which trigger reads the column (no scan of a text
+/// decides that), and names no route. The trigger of ANOTHER table is the
+/// engine's to rewrite and is planned (DEC-3544.9).
+#[test]
+fn a_rebuilt_table_holding_a_trigger_refuses_a_column_rename_by_the_facts() {
+    let declare = |p: &SqliteProject, stage: Stage| match stage {
+        Stage::Base => write_renamable(p, "a", "integer", "text", "", ""),
+        Stage::Renamed => write_renamable(p, "z", "integer", "text", "", ""),
+        Stage::Final => write_renamable(p, "z", "integer", "integer", "", ""),
+    };
+    for (tag, body) in [("reading", "SELECT new.a"), ("other", "SELECT new.d")] {
+        let sql =
+            format!("{RENAMABLE_ROWS}; CREATE TRIGGER t_own AFTER INSERT ON t BEGIN {body}; END");
+        let p = deployed_in_stages(&format!("rename-trigger-{tag}"), &sql, &declare);
+        declare(&p, Stage::Renamed);
+        let out = p.pbps(&["rename", "main.t.a", "z"]);
+        assert_eq!(code(&out), 0, "{}", stderr(&out));
+        declare(&p, Stage::Final);
+        let (rc, said, wrote) = said_against_the_database(&p, "refused.plan.json");
+        assert_ne!(rc, 0, "{said}");
+        assert!(!wrote, "no plan file: {said}");
+        assert!(
+            said.contains(
+                "the rebuild of `main.t`: the plan renames the column `a` to `z` and the table \
+                 holds trigger `t_own`, which the rebuild writes again from their stored text; \
+                 nothing was planned"
+            ),
+            "{tag}: {said}"
+        );
+        // No route: the message of a renamed table says one, this one does not.
+        assert!(!said.contains("rename it in one plan"), "{said}");
+        // Negative: the trigger of another table (`u_log`) is not named.
+        assert!(!said.contains("u_log"), "{said}");
+    }
+    // Negative: with the trigger of another table alone, it is planned.
+    let p = deployed_in_stages("rename-trigger-none", RENAMABLE_ROWS, &declare);
+    declare(&p, Stage::Renamed);
+    assert_eq!(code(&p.pbps(&["rename", "main.t.a", "z"])), 0);
+    declare(&p, Stage::Final);
+    let (rc, said, wrote) = said_against_the_database(&p, "planned.plan.json");
+    assert_eq!(rc, 0, "{said}");
+    assert!(wrote, "{said}");
+}
+
+/// The table's rename keeps the sentence DEC-3544.4 merged, byte for byte.
+/// (The test of that is `a_renamed_table_that_holds_a_restated_object_is_refused_and_one_without_is_not`.)
+/// A rename of a column the engine refuses at the rehearsal, a view it makes
+/// ambiguous, says the same of the rename alone and of the rename beside a
+/// rebuild.
+#[test]
+fn a_view_the_rename_makes_ambiguous_is_refused_alike_beside_a_rebuild() {
+    let declare = |retype: bool| {
+        move |p: &SqliteProject, stage: Stage| {
+            let a = if stage == Stage::Base { "a" } else { "z" };
+            let c = if stage == Stage::Final && retype {
+                "integer"
+            } else {
+                "text"
+            };
+            write_renamable(p, a, "integer", c, "", "");
+            p.write_schema(
+                "main.u.yml",
+                &renaming_table("u", "  x: {type: integer}\n  z: {type: integer}\n", ""),
+            );
+            p.write_schema(
+                "main.v.yml",
+                "view: main.v\ndefinition: |-\n  SELECT z FROM main.t, main.u\n",
+            );
+        }
+    };
+    let said_of = |retype: bool| {
+        let declare = declare(retype);
+        let p = deployed_in_stages(&format!("rename-ambiguous-{retype}"), "", &declare);
+        declare(&p, Stage::Renamed);
+        assert_eq!(code(&p.pbps(&["rename", "main.t.a", "z"])), 0);
+        declare(&p, Stage::Final);
+        let (rc, said, wrote) = said_against_the_database(&p, "refused.plan.json");
+        assert_ne!(rc, 0, "{said}");
+        assert!(!wrote, "{said}");
+        said
+    };
+    // The statement's number is the plan's own: the check and the index the
+    // rename carries are dropped and made around it.
+    let words = "ALTER TABLE main.\"t\" RENAME COLUMN \"a\" TO \"z\"; error in view v after \
+                 rename: ambiguous column name: z This plan would fail at apply time";
+    let flat = |said: String| said.split_whitespace().collect::<Vec<_>>().join(" ");
+    for retype in [false, true] {
+        let said = flat(said_of(retype));
+        assert!(
+            said.contains("the rehearsal scratch rejected statement"),
+            "{said}"
+        );
+        assert!(said.contains(words), "{said}");
+    }
+}
+
+/// A check the plan keeps whose text spells a word the rename gives the column,
+/// or takes from it, is refused by the question asked of every rename
+/// (DEC-3540.1), and the rebuild beside it changes neither the question nor the
+/// words. Negative: a check that spells neither is planned.
+#[test]
+fn a_kept_check_is_asked_the_same_beside_a_rebuild_as_beside_the_rename_alone() {
+    for (tag, check, words) in [
+        (
+            "capture",
+            "d > 0 AND \\\"z\\\" IS NOT NULL",
+            Some(
+                "spells `z`, which the engine reads as not a column among the columns before the plan and as a column among the columns after it (DEC-3540.1)",
+            ),
+        ),
+        (
+            "release",
+            "\\\"a\\\" IS NOT NULL",
+            Some(
+                "spells `a`, which the engine reads as a column among the columns before the plan and as not a column among the columns after it (DEC-3540.1)",
+            ),
+        ),
+        ("unrelated", "d > 0", None),
+    ] {
+        for rebuild in [false, true] {
+            let declare = |p: &SqliteProject, stage: Stage| {
+                let a = if stage == Stage::Base { "a" } else { "z" };
+                let c = if stage == Stage::Final && rebuild {
+                    "integer"
+                } else {
+                    "text"
+                };
+                let columns = format!(
+                    "  {a}: {{type: integer}}\n  c: {{type: {c}}}\n  d: {{type: integer}}\n"
+                );
+                let rest = format!("checks:\n  k: {{expression: \"{check}\"}}\n");
+                p.write_schema("main.t.yml", &renaming_table("t", &columns, &rest));
+            };
+            let p = deployed_in_stages(
+                &format!("rename-kept-{tag}-{rebuild}"),
+                "INSERT INTO t(id, a, c, d) VALUES (1, 5, '7', 3)",
+                &declare,
+            );
+            declare(&p, Stage::Renamed);
+            assert_eq!(code(&p.pbps(&["rename", "main.t.a", "z"])), 0);
+            declare(&p, Stage::Final);
+            let (rc, said, wrote) = said_against_the_database(&p, "kept.plan.json");
+            match words {
+                Some(words) => {
+                    assert_ne!(rc, 0, "{tag} {rebuild}: {said}");
+                    assert!(said.contains(words), "{tag} {rebuild}: {said}");
+                    assert!(!wrote, "{tag} {rebuild}");
+                }
+                None => {
+                    assert_eq!(rc, 0, "{tag} {rebuild}: {said}");
+                    assert!(wrote, "{tag} {rebuild}");
+                }
+            }
+        }
+    }
+}
+
+/// What a rename is still refused for, with or without a rebuild beside it:
+/// a chain of renames (no input decides it: `a` disappeared, `e` is new), and a
+/// table the model has no field for (generated, STRICT, WITHOUT ROWID).
+#[test]
+fn a_chain_of_renames_and_a_table_the_model_cannot_hold_stay_refused() {
+    let stages = |p: &SqliteProject, stage: Stage| {
+        let (a, c) = match stage {
+            Stage::Base => ("a", "text"),
+            Stage::Renamed => ("z", "text"),
+            Stage::Final => ("z", "integer"),
+        };
+        write_renamable(p, a, "integer", c, "", "");
+    };
+    for (tag, made, field) in [
+        (
+            "generated",
+            "CREATE TABLE t (id integer NOT NULL, a integer, c text, d integer, \
+             g integer GENERATED ALWAYS AS (a * 2) VIRTUAL, PRIMARY KEY (id))",
+            "column `g` is a generated column; the model has no field for it",
+        ),
+        (
+            "strict",
+            "CREATE TABLE t (id integer NOT NULL, a integer, c text, d integer, \
+             PRIMARY KEY (id)) STRICT",
+            "the table is STRICT; the model has no field for it",
+        ),
+        (
+            "without-rowid",
+            "CREATE TABLE t (id integer NOT NULL, a integer, c text, d integer, \
+             PRIMARY KEY (id)) WITHOUT ROWID",
+            "the table is WITHOUT ROWID; the model has no field for it",
+        ),
+    ] {
+        let p = deployed_in_stages(&format!("rename-model-{tag}"), "", &|p, stage| {
+            stages(p, stage)
+        });
+        exec_sqlite(&p.db, &format!("DROP TABLE t; {made}"));
+        stages(&p, Stage::Renamed);
+        assert_eq!(code(&p.pbps(&["rename", "main.t.a", "z"])), 0);
+        let (rc, said, wrote) = said_against_the_database(&p, "refused.plan.json");
+        assert_ne!(rc, 0, "{tag}: {said}");
+        assert!(said.contains(field), "{tag}: {said}");
+        assert!(!wrote, "{tag}");
+    }
+    // A chain: `b` becomes `e` and `a` becomes `b` in one plan.
+    let p = built_from(
+        "rename-chain",
+        &[("t", "  a: {type: integer}\n  b: {type: text}\n", "")],
+    );
+    declare(
+        &p,
+        &[("t", "  b: {type: integer}\n  e: {type: text}\n", "")],
+        &[],
+    );
+    let (rc, said, wrote) = said_against_the_database(&p, "chain.plan.json");
+    assert_ne!(rc, 0, "{said}");
+    assert!(said.contains("main.t: a disappeared, e is new"), "{said}");
+    assert!(!wrote);
+}
+
+/// An offline plan writes no rebuild, whether or not a column of the table is
+/// renamed beside it: it says a rebuild is planned only against a database,
+/// and which change needs one.
+#[test]
+fn an_offline_plan_of_a_rename_beside_a_rebuild_says_it_needs_a_database() {
+    let declare = |p: &SqliteProject, stage: Stage| {
+        let (a, c) = match stage {
+            Stage::Base => ("a", "text"),
+            Stage::Renamed => ("z", "text"),
+            Stage::Final => ("z", "integer"),
+        };
+        write_renamable(p, a, "integer", c, "", "");
+    };
+    let p = deployed_in_stages("rename-offline", "", &declare);
+    declare(&p, Stage::Renamed);
+    assert_eq!(code(&p.pbps(&["rename", "main.t.a", "z"])), 0);
+    // Negative: the rename alone is planned offline.
+    let alone = p.pbps(&["plan"]);
+    assert_eq!(code(&alone), 0, "{}{}", stdout(&alone), stderr(&alone));
+    declare(&p, Stage::Final);
+    let preview = p.dir.join("preview.plan.json");
+    let out = p.pbps(&["plan", "--out", preview.to_str().unwrap()]);
+    let said = format!("{}\n{}", stdout(&out), stderr(&out));
+    assert_ne!(code(&out), 0, "{said}");
+    assert!(
+        said.contains(
+            "a table rebuild is planned only against a database, and this plan needs one of \
+             `main.t` (alter column type): run `pbps plan --db` (or `--env`)"
+        ),
+        "{said}"
+    );
+    assert!(!said.contains("DEC-2950.42"), "{said}");
+    assert!(!preview.exists());
+}
+
+/// A rename to or from a name SQLite uses for the rowid is refused by the
+/// emitter before any statement, in the same words alone and beside a rebuild
+/// (DEC-3544.9). Negative: a rename to an ordinary name beside the same retype
+/// is planned.
+#[test]
+fn a_rename_to_or_from_a_rowid_name_is_refused_alike_beside_a_rebuild() {
+    let words = "renaming a column to or from rowid, _rowid_ or oid, which SQLite refuses yet";
+    for name in ["rowid", "oid"] {
+        for retype in [false, true] {
+            let declare = |p: &SqliteProject, stage: Stage| {
+                let a = if stage == Stage::Base { "a" } else { name };
+                let c = if stage == Stage::Final && retype {
+                    "integer"
+                } else {
+                    "text"
+                };
+                write_renamable(p, a, "integer", c, "", "");
+            };
+            let p = deployed_in_stages(&format!("rename-rowid-{name}-{retype}"), "", &declare);
+            declare(&p, Stage::Renamed);
+            assert_eq!(code(&p.pbps(&["rename", "main.t.a", name])), 0);
+            declare(&p, Stage::Final);
+            let (rc, said, wrote) = said_against_the_database(&p, "rowid.plan.json");
+            assert_ne!(rc, 0, "{name} {retype}: {said}");
+            assert!(said.contains(words), "{name} {retype}: {said}");
+            assert!(!wrote, "{name} {retype}");
+        }
+    }
 }

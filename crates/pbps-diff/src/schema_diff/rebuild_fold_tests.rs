@@ -551,14 +551,6 @@ fn refused(base: &(Schema, IdsFile), declared: &(Schema, IdsFile), table: &str) 
 fn a_change_of_name_or_column_beside_a_rebuild_is_refused_by_name() {
     let plain = edited(AB, |_| {});
     let held = edited(AB, |t| unique(t, "b"));
-    let separate = |said: &str, needing: &str| {
-        format!(
-            "the plan would {said}, beside what needs the table rebuilt ({needing}), and a \
-             rebuild is planned only where the table keeps every column under its \
-             name; make the column or name change and the other changes in separate plans; each \
-             plan is checked when it is made, and may itself be refused (#3544)"
-        )
-    };
     // The add or drop is itself what only a rebuild makes.
     let not_built = |said: &str| {
         format!(
@@ -589,20 +581,30 @@ fn a_change_of_name_or_column_beside_a_rebuild_is_refused_by_name() {
         planned
     }
     beside(&plain, &dropping);
+    // A renamed column is no such change either: the engine's own rename runs
+    // ahead of the rebuild, which writes the table under the names the plan
+    // leaves (DEC-3544.9).
     let renaming = side(&[(
         "t",
         &[("a", "bigint", "a"), ("z", "int", "b"), ("c", "int", "c")],
     )]);
     assert_eq!(
-        refused(&plain, &renaming, "t"),
-        separate("rename the column `b` to `z`", "alter column type")
+        steps(&plan(&plain, &renaming, &facts(&[("t", 1)]))),
+        [
+            "rename column t",
+            "rebuild table t",
+            "add column t",
+            "alter column type t"
+        ]
     );
     let dropped = side(&[("t", &[("a", "bigint", "a")])]);
     beside(&plain, &dropped);
     let renamed = side(&[("t", &[("a", "bigint", "a"), ("z", "int", "b")])]);
-    assert_eq!(
-        refused(&plain, &renamed, "t"),
-        separate("rename the column `b` to `z`", "alter column type")
+    let planned = steps(&plan(&plain, &renamed, &facts(&[("t", 1)])));
+    assert_eq!(planned[0], "rename column t", "{planned:?}");
+    assert!(
+        planned.contains(&"rebuild table t".to_owned()),
+        "{planned:?}"
     );
     let mut moved = side(&[("u", RETYPED)]);
     let t = Uid::derived(UidKind::Table, "t", 0);
@@ -1565,10 +1567,11 @@ fn a_text_the_plan_changes_or_a_name_it_does_not_move_is_not_asked() {
     }
 }
 
-/// A rename beside a rebuild is refused by DEC-2950.42, and a kept text the same
-/// plan would rebind is not refused again (DEC-3540.1).
+/// A rename beside a rebuild is planned (DEC-3544.9), and a kept text the same
+/// plan would rebind is refused once, by the question that is asked of every
+/// rename (DEC-3540.1), whether or not a rebuild stands beside it.
 #[test]
-fn a_rename_beside_a_rebuild_is_refused_once() {
+fn a_rename_beside_a_rebuild_is_asked_the_rebound_question_once() {
     let text = r#"status <> "z""#;
     let base = keeping(
         &[
@@ -1588,9 +1591,9 @@ fn a_rename_beside_a_rebuild_is_refused_once() {
         "check",
         text,
     );
-    // The rebuild's own refusal, and the only one.
-    assert!(refused(&base, &renaming, "t").contains("rename the column `b` to `z`"),);
-    // Negative: without the rebuild the kept text is what refuses.
+    let expected = [kept("check", "ck", text, "z", "not a column", "a column")];
+    assert_eq!(rebound(&base, &renaming), expected);
+    // Negative: the same rename without the rebuild is asked the same, once.
     let without = keeping(
         &[
             ("a", "int", "a"),
@@ -1600,10 +1603,7 @@ fn a_rename_beside_a_rebuild_is_refused_once() {
         "check",
         text,
     );
-    assert_eq!(
-        rebound(&base, &without),
-        [kept("check", "ck", text, "z", "not a column", "a column")]
-    );
+    assert_eq!(rebound(&base, &without), expected);
 }
 
 /// A name is compared as SQLite does, by ASCII case, in what the plan moves and
@@ -1866,4 +1866,30 @@ fn the_kind_of_a_kept_text_reaches_the_dialect() {
     let base = keeping(STATUS, "check", text);
     assert_eq!(rebound(&base, &base), []);
     ASKED.with(|asked| assert!(asked.borrow().is_empty()));
+}
+
+/// A column the plan renames moves no standing column: the engine's own rename
+/// runs ahead of the rebuild (DEC-3544.9). A column that only a rebuild could
+/// drop still does.
+#[test]
+fn a_renamed_column_is_no_move_and_a_column_only_a_rebuild_drops_is() {
+    let t = name("t");
+    let uid = Uid::derived(UidKind::Column, "t.b", 0);
+    let rename = Change::Column(ColumnChange::RenameColumn {
+        uid: uid.clone(),
+        table: t.clone(),
+        from: "b".into(),
+        to: "z".into(),
+        table_was: None,
+    });
+    assert_eq!(moved(&rename, &Rebuilds), None);
+    let drop_of = |column: &str| {
+        Change::Column(ColumnChange::DropColumn {
+            uid: uid.clone(),
+            column: t.column(column),
+        })
+    };
+    assert_eq!(moved(&drop_of("rowid"), &Rebuilds), Some(&t));
+    // Negative: an ordinary drop is the engine's own, and moves nothing.
+    assert_eq!(moved(&drop_of("b"), &Rebuilds), None);
 }
