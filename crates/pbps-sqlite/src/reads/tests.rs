@@ -12,6 +12,8 @@ fn the_engine_says_whether_a_text_holds_a_column() {
     for (text, column, expected) in [
         // Spelt like a name, held by none.
         ("length(b) > 0", "length", NotHeld),
+        // Every word is a column here, so a double-quoted word is never dangling.
+        ("length(b) > 0 AND b <> \"zz\"", "length", NotHeld),
         ("\"length\"(b) > 0", "length", NotHeld),
         ("CAST(b AS c) > 0", "c", NotHeld),
         ("(CAST(b AS c))", "c", NotHeld),
@@ -90,6 +92,7 @@ fn the_three_holders_agree_over_the_texts_they_take() {
         [
             Holder::Check {
                 create: format!("CREATE TABLE p ({list}, CHECK ({text}\n))"),
+                controlled: String::new(),
                 before: String::new(),
                 after: "\n))".to_owned(),
             },
@@ -116,19 +119,28 @@ fn the_three_holders_agree_over_the_texts_they_take() {
                 let before = match holder {
                     Holder::Check { .. } => {
                         // The text sits after the column list as the probe writes it.
-                        let renamed = list.replace(&format!("\"{column}\""), "\"fresh\"");
+                        let controlled = list.replace("\"spare\"", "\"control\"");
+                        let renamed = controlled.replace(&format!("\"{column}\""), "\"fresh\"");
                         Holder::Check {
                             create: match holder {
                                 Holder::Check { create, .. } => create.clone(),
                                 Holder::Index(_) => unreachable!("a check"),
                             },
+                            controlled: format!("CREATE TABLE p ({controlled}, CHECK ("),
                             before: format!("CREATE TABLE p ({renamed}, CHECK ("),
                             after: "\n))".to_owned(),
                         }
                     }
                     Holder::Index(sql) => Holder::Index(sql.clone()),
                 };
-                renamed(&db, &before, list, column, "fresh", text)
+                renamed(
+                    &db,
+                    &before,
+                    list,
+                    ("spare", "control"),
+                    (column, "fresh"),
+                    text,
+                )
             })
             .collect();
         assert!(
@@ -140,7 +152,14 @@ fn the_three_holders_agree_over_the_texts_they_take() {
         .iter()
         .map(|holder| {
             let db = Connection::open_in_memory().expect("opens");
-            renamed(&db, holder, list, "length", "fresh", "random() > 0")
+            renamed(
+                &db,
+                holder,
+                list,
+                ("spare", "control"),
+                ("length", "fresh"),
+                "random() > 0",
+            )
         })
         .collect();
     assert_eq!(answers[1], None);
@@ -302,6 +321,57 @@ fn the_engine_says_what_a_word_binds_over_the_columns_of_a_state() {
             "a",
             CannotSay,
         ),
+        // The rewrite of a dangling double-quoted word is the rename's own, whatever
+        // it binds: a plan that adds `length` beside a call keeps its text, and a
+        // double-quoted word that IS the column's name is still a binding.
+        (
+            "length(status) > 0 AND status <> \"blocked\"",
+            &["status", "length"][..],
+            "length",
+            NotHeld,
+        ),
+        (
+            "length(status) > 0 AND status <> \"blocked\"",
+            &["status"],
+            "length",
+            NotHeld,
+        ),
+        (
+            "\"length\" > 0 AND status <> \"blocked\"",
+            &["status", "length"],
+            "length",
+            Held,
+        ),
+        (
+            "a > 0 AND status <> \"blocked\"",
+            &["a", "status"],
+            "a",
+            Held,
+        ),
+        (
+            "CAST(status AS c) > 0 AND status <> \"blocked\"",
+            &["status", "c"],
+            "c",
+            NotHeld,
+        ),
+        (
+            "status COLLATE nocase <> '' AND status <> \"blocked\"",
+            &["status", "nocase"],
+            "nocase",
+            NotHeld,
+        ),
+        (
+            "v <> TRUE AND status <> \"blocked\"",
+            &["v", "status", "true"],
+            "true",
+            Held,
+        ),
+        (
+            "v <> TRUE AND status <> \"blocked\"",
+            &["v", "status"],
+            "true",
+            NotHeld,
+        ),
         // Names fold their case as the engine does.
         ("B > 0", &["b"], "b", Held),
         ("b > 0", &["B"], "b", Held),
@@ -436,4 +506,57 @@ fn a_rename_keeps_a_dangling_double_quoted_word_a_string_and_an_add_does_not() {
         ),
         "CREATE TABLE t(z integer, CHECK (\"z\" > 0))"
     );
+}
+
+/// Why the probe compares with a control (DEC-3540.1): the unrelated rewrite of a
+/// rename is complete after one rename of a column no text reads, in each of the
+/// three holders, so what a second rename changes is the bytes of the new name
+/// and nothing else.
+#[test]
+fn a_rename_of_a_column_no_text_reads_is_the_whole_unrelated_rewrite() {
+    for text in [
+        "length(status) > 0 AND status <> \"blocked\"",
+        "status <> \"blocked\" AND status <> \"other\" AND CAST(status AS c) > 0",
+        "status <> \"blocked\" AND status COLLATE nocase <> ''",
+        "status <> \"blocked\" AND TRUE",
+    ] {
+        for (create, object) in [
+            (
+                format!("CREATE TABLE p (status, length, spare, CHECK ({text}\n))"),
+                "p",
+            ),
+            (
+                format!(
+                    "CREATE TABLE p (status, length, spare); \
+                     CREATE INDEX i ON p (spare) WHERE ({text}\n)"
+                ),
+                "i",
+            ),
+            (
+                format!(
+                    "CREATE TABLE p (status, length, spare); \
+                     CREATE INDEX i ON p ((({text}\n)))"
+                ),
+                "i",
+            ),
+        ] {
+            let db = Connection::open_in_memory().expect("memory");
+            db.execute_batch(&create).expect("created");
+            let stored = || {
+                let rows = db
+                    .query(
+                        &format!("SELECT sql FROM sqlite_schema WHERE name = '{object}'"),
+                        &[],
+                    )
+                    .expect("read");
+                rows.first().unwrap().text(0).unwrap().to_owned()
+            };
+            db.execute_batch("ALTER TABLE p RENAME COLUMN spare TO c1")
+                .expect("first");
+            let once = stored();
+            db.execute_batch("ALTER TABLE p RENAME COLUMN c1 TO c2")
+                .expect("second");
+            assert_eq!(once.replace("c1", "c2"), stored(), "{create}");
+        }
+    }
 }

@@ -113,22 +113,29 @@ fn hold_in(text: &str, state: Option<&[&str]>, column: &str) -> Hold {
     while seen.contains(&fresh) || fresh == spare {
         fresh.push('_');
     }
-    let renamed_list: Vec<String> = columns
-        .iter()
-        .map(|c| {
-            if *c == asked {
-                quoted(&fresh)
-            } else {
-                quoted(c)
-            }
-        })
-        .collect();
-    let renamed_list = [renamed_list, vec![quoted(&spare)]].concat().join(", ");
+    // The control: the spare column renamed first, to a name no text spells.
+    // Whatever a rename does to the text whatever it binds (a dangling
+    // double-quoted word is written in single quotes) is done by that rename,
+    // and is the baseline the asked column's rename is compared with.
+    let mut control = String::from("control");
+    while seen.contains(&control) || control == spare || control == fresh {
+        control.push('_');
+    }
+    // The column list after the control rename, and after the asked one too.
+    let listed = |asked_as: &str| -> String {
+        let named: Vec<String> = columns
+            .iter()
+            .map(|c| quoted(if *c == asked { asked_as } else { c }))
+            .collect();
+        [named, vec![quoted(&control)]].concat().join(", ")
+    };
+    let (controlled_list, renamed_list) = (listed(&asked), listed(&fresh));
     let holders = [
         // A check holds the text as the table's own: what stands between the
         // column list and the closing is the text.
         Holder::Check {
             create: format!("CREATE TABLE p ({list}, CHECK ({text}\n))"),
+            controlled: format!("CREATE TABLE p ({controlled_list}, CHECK ("),
             before: format!("CREATE TABLE p ({renamed_list}, CHECK ("),
             after: "\n))".to_owned(),
         },
@@ -166,7 +173,14 @@ fn hold_in(text: &str, state: Option<&[&str]>, column: &str) -> Hold {
     let answers: Vec<Hold> = holders
         .iter()
         .filter_map(|holder| {
-            let answer = renamed(&db, holder, &list, &asked, &fresh, &text);
+            let answer = renamed(
+                &db,
+                holder,
+                &list,
+                (&spare, &control),
+                (&asked, &fresh),
+                &text,
+            );
             let _ = db.execute_batch("DROP TABLE IF EXISTS p");
             answer
         })
@@ -215,6 +229,7 @@ enum Holder {
     /// holds before and after the text once the column is renamed.
     Check {
         create: String,
+        controlled: String,
         before: String,
         after: String,
     },
@@ -222,18 +237,22 @@ enum Holder {
     Index(String),
 }
 
-/// What the engine does to the text when `asked` is renamed to `fresh`: it
-/// rewrites exactly the tokens it binds to the column, so a stored text that
-/// changed is held, whatever the word is spelt like, and one that did not is
-/// not. `None` where the holder is refused or the rename is.
+/// What the engine does to the text when `asked` is renamed to `fresh`, beyond
+/// what it does to it for any rename: the spare column is renamed first and the
+/// stored text read (the baseline, the engine's own output for a rename that
+/// binds nothing of the text), then the asked column, and the two are compared.
+/// It rewrites exactly the tokens it binds to the column, so a stored text that
+/// differs from the baseline is held, whatever the word is spelt like, and one
+/// that does not is not. `None` where the holder is refused or a rename is.
 fn renamed(
     db: &Connection,
     holder: &Holder,
     list: &str,
-    asked: &str,
-    fresh: &str,
+    (spare, control): (&str, &str),
+    (asked, fresh): (&str, &str),
     text: &str,
 ) -> Option<Hold> {
+    let _ = text;
     let (table, index) = match holder {
         Holder::Check { create, .. } => (create.clone(), None),
         Holder::Index(create) => (format!("CREATE TABLE p ({list})"), Some(create)),
@@ -242,31 +261,48 @@ fn renamed(
     if let Some(index) = index {
         db.execute_batch(index).ok()?;
     }
-    let rename = format!(
-        "ALTER TABLE p RENAME COLUMN \"{}\" TO \"{fresh}\"",
-        asked.replace('"', "\"\"")
-    );
-    db.execute_batch(&rename).ok()?;
     let object = if index.is_some() { "i" } else { "p" };
-    let rows = db
-        .query(
-            &format!("SELECT sql FROM sqlite_schema WHERE name = '{object}'"),
-            &[],
-        )
-        .ok()?;
-    let stored = rows.first()?.text(0).ok()?;
+    let stored = || -> Option<String> {
+        let rows = db
+            .query(
+                &format!("SELECT sql FROM sqlite_schema WHERE name = '{object}'"),
+                &[],
+            )
+            .ok()?;
+        Some(rows.first()?.text(0).ok()?.to_owned())
+    };
+    let rename = |from: &str, to: &str| {
+        db.execute_batch(&format!(
+            "ALTER TABLE p RENAME COLUMN \"{}\" TO \"{}\"",
+            from.replace('"', "\"\""),
+            to.replace('"', "\"\"")
+        ))
+        .ok()
+    };
+    rename(spare, control)?;
+    let baseline = stored()?;
+    rename(asked, fresh)?;
+    let after = stored()?;
     match holder {
-        Holder::Check { before, after, .. } => {
-            let inner = stored
+        Holder::Check {
+            controlled,
+            before,
+            after: end,
+            ..
+        } => {
+            let was = baseline
+                .strip_prefix(controlled.as_str())?
+                .strip_suffix(end.as_str())?;
+            let now = after
                 .strip_prefix(before.as_str())?
-                .strip_suffix(after.as_str())?;
-            Some(if inner == text {
+                .strip_suffix(end.as_str())?;
+            Some(if now == was {
                 Hold::NotHeld
             } else {
                 Hold::Held
             })
         }
-        Holder::Index(create) => Some(if stored == create.as_str() {
+        Holder::Index(_) => Some(if after == baseline {
             Hold::NotHeld
         } else {
             Hold::Held

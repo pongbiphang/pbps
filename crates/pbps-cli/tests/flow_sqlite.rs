@@ -9644,3 +9644,52 @@ fn a_dropped_column_is_refused_by_the_drop_and_a_word_it_is_not_is_planned() {
     // dangling double-quoted word in single quotes on a rewrite of the table.)
     planned(&p, "drop.plan.json", &[]);
 }
+
+/// The unrelated rewrite of a rename is not a binding (DEC-3540.1): a plan that
+/// adds a column named like a call a kept check only spells is planned and
+/// applied even where the same check has a dangling double-quoted word that the
+/// engine would write in single quotes on any rename. Negative: the same plan
+/// beside a double-quoted word that IS the new column's name is refused. The drop
+/// of `length` is asked of the plan only: applying a drop beside a dangling
+/// double-quoted word is rolled back by the engine's rewrite of that word on
+/// every drop (#3323).
+#[test]
+fn a_dangling_quoted_word_beside_a_call_is_no_reason_to_refuse_the_plan() {
+    let columns = "  a: {type: integer}\n  b: {type: text}\n";
+    let kept = "checks:\n  ck: {expression: \"length(b) > 0 AND b <> \\\"zz\\\"\"}\n";
+    // Added `length`: planned and applied.
+    let p = a_and_b("rebound-call-add", kept);
+    declare(
+        &p,
+        &[(
+            "t",
+            &format!("{columns}  length: {{type: integer}}\n"),
+            kept,
+        )],
+        &[],
+    );
+    one_plan(&p, "length.plan.json", "");
+    // Dropped `length`: planned.
+    let p = built_from(
+        "rebound-call-drop",
+        &[(
+            "t",
+            &format!("{columns}  length: {{type: integer}}\n"),
+            kept,
+        )],
+    );
+    committed(&p);
+    declare(&p, &[("t", columns, kept)], &[]);
+    dropped(&p, "main.t.length");
+    planned(&p, "drop.plan.json", &[]);
+    // Negative: the word is the column's own name.
+    let named = "checks:\n  ck: {expression: \"\\\"length\\\" > 0 AND b <> \\\"zz\\\"\"}\n";
+    let p = a_and_b("rebound-named-add", named);
+    refused_added(
+        &p,
+        &format!("{columns}  length: {{type: integer}}\n"),
+        named,
+        "spells `length`, which the engine reads as not a column among the columns before the \
+         plan and as a column among the columns after it (DEC-3540.1)",
+    );
+}
