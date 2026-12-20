@@ -742,3 +742,21 @@ parser 8%, `pbps-diff`, `pbps-pg` and `pbps-cli` 8% together, `schemars` and
 B is adopted (DEC-3235.1). Not measured: the SQL Server `flow` suite, the
 effect on the `lint`, `test` and Windows jobs, and the 14 sampled tests that
 need fixtures.
+
+## Plan time against project size
+
+`scripts/plan-bench.py` (#3557) builds offline SQLite projects of growing size
+and prints the wall time of `plan` and the growth exponent between sizes, so
+that two builds can be compared and the next quadratic is seen:
+
+```
+python3 scripts/plan-bench.py --pbps target/release/pbps
+python3 scripts/plan-bench.py --pbps target/release/pbps --shapes tables --sizes 1000,3000 --json
+```
+
+It runs a binary that is already built (use `--release`; it never runs cargo),
+in a temporary project outside the repository. The shapes are `views`, `chain`,
+`tables`, `add-column`, `create-tables` and `drop-tables`. An exponent of 1.0 is
+linear and 2.0 quadratic. It is a benchmark and not a gate: it has no threshold,
+and it fails only when a command it runs exits with a code it does not expect.
+`scripts/plan_bench_test.py` tests its pure parts with a stub binary.
