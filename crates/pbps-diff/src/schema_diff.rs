@@ -62,6 +62,7 @@ mod exclusions;
 mod modules;
 mod numbering;
 mod partitions;
+mod rebound;
 mod rebuild_fold;
 mod restoration;
 mod roles;
@@ -378,10 +379,15 @@ pub(crate) fn rebuilding_by(
         base, declared, dialect, hints, also, rebinding, purpose, screen, read_back,
     );
     // Said of a plan and not by `diff_partial`, whose callers compare.
-    d.errors.extend(rebuild_fold::refuse_beside_columns(
-        dialect,
-        &d.changes.changes,
-    ));
+    let beside = rebuild_fold::refuse_beside_columns(dialect, &d.changes.changes);
+    // A table already refused for a rename beside a rebuild is not refused a
+    // second time for the text it keeps: the first refusal stands (DEC-2950.42,
+    // DEC-3540.1).
+    d.errors.retain(|error| {
+        !matches!(error, DiffError::KeptTextRebound { table, .. }
+            if beside.iter().any(|b| matches!(b, DiffError::RebuildBesideColumns { table: t, .. } if t == table)))
+    });
+    d.errors.extend(beside);
     // Only an extended input takes the general route, and only then can an
     // annotation edge discharge a refusal that a module-only plan keeps: a
     // module-only plan never builds the contract, which needs the identity of

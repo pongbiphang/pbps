@@ -1233,6 +1233,15 @@ fn every_refusal() -> Vec<DiffError> {
             table: t(),
             what: vec!["one".into(), "two".into()],
         },
+        DiffError::KeptTextRebound {
+            table: t(),
+            kind: "check",
+            name: "ck".into(),
+            text: r#"status <> "blocked""#.into(),
+            word: "blocked".into(),
+            before: "not a column",
+            after: "a column",
+        },
     ]
 }
 
@@ -1454,6 +1463,10 @@ fn pinned(error: &DiffError) -> (usize, &'static str) {
             54,
             r#"this plan deletes rows of app.t and also changes the schema of what references it: one; two. The rows a delete reaches are counted over the schema as it is stored before the plan runs, so put those changes and the delete in two plans, in whichever order both apply: usually the changes first, then the delete (DEC-3439.1)"#,
         ),
+        DiffError::KeptTextRebound { .. } => (
+            55,
+            r#"check `ck` on `app.t` is kept by the plan, and its text `status <> "blocked"` spells `blocked`, which the engine reads as not a column among the columns before the plan and as a column among the columns after it (DEC-3540.1)"#,
+        ),
         DiffError::OwnBuiltAfterCopies { .. } => (
             50,
             r#"index `ix` on `app.t` is built after partitions' copies of their parents' indexes, keys and exclusion constraints: reason (DEC-3108.1)"#,
@@ -1462,7 +1475,7 @@ fn pinned(error: &DiffError) -> (usize, &'static str) {
 }
 
 /// The count of variants of [`DiffError`]: the arms of [`pinned`] number them from zero.
-const REFUSALS: usize = 55;
+const REFUSALS: usize = 56;
 
 #[test]
 fn every_refusal_says_exactly_what_it_said_and_every_variant_is_built() {

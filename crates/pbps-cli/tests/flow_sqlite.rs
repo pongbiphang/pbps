@@ -8058,9 +8058,13 @@ fn a_check_that_reads_the_replaced_column_refuses_one_plan_and_two_alike() {
     p.pbps(&["plan"]);
     committed(&p);
     refused_against_the_database(&p, words);
-    // One plan: the column is declared again.
-    p.write_schema("main.t.yml", &replaced_text("text", col, CHECK_ON_C));
+    // One plan: the column is declared again. The plan of those declarations is
+    // refused offline (the committed ones have the check over no column `c`,
+    // DEC-3540.1) and a refused plan records no identity, so the new column is
+    // recorded by a plan of the declarations without the check.
+    p.write_schema("main.t.yml", &replaced_text("text", col, ""));
     p.pbps(&["plan"]);
+    p.write_schema("main.t.yml", &replaced_text("text", col, CHECK_ON_C));
     committed(&p);
     refused_against_the_database(&p, words);
 }
@@ -9487,5 +9491,258 @@ fn a_table_of_row_number_names_is_rebuilt_beside_a_restating_one() {
     assert!(
         !names(&p.db, "SELECT sql FROM sqlite_schema WHERE name = 'z'")[0].contains("text"),
         "z was rebuilt"
+    );
+}
+
+const KEPT_BLOCKED: &str = "checks:\n  ck: {expression: \"b <> \\\"blocked\\\"\"}\n";
+
+/// Offline, then connected: a plan is refused in `words` by the declarations
+/// alone, and by the database.
+fn refused_kept(p: &SqliteProject, words: &str) {
+    let out = p.pbps(&["plan"]);
+    let said = format!("{}{}", stdout(&out), stderr(&out));
+    assert_ne!(code(&out), 0, "{said}");
+    assert!(said.contains(words), "{said}");
+    refused_against_the_database(p, words);
+}
+
+/// A plan that adds `columns` beside the kept `rest` is refused in `words`
+/// offline, and by the database once the identity of the new column is recorded
+/// and committed with the declarations, which a refused plan does not record:
+/// the same columns beside another check make a plan that is made.
+fn refused_added(p: &SqliteProject, columns: &str, rest: &str, words: &str) {
+    declare(p, &[("t", columns, rest)], &[]);
+    let out = p.pbps(&["plan"]);
+    let said = format!("{}{}", stdout(&out), stderr(&out));
+    assert_ne!(code(&out), 0, "{said}");
+    assert!(said.contains(words), "{said}");
+    let other = "checks:\n  ck: {expression: \"b <> 'other'\"}\n";
+    declare(p, &[("t", columns, other)], &[]);
+    assert_eq!(code(&p.pbps(&["plan"])), 0);
+    declare(p, &[("t", columns, rest)], &[]);
+    committed(p);
+    refused_against_the_database(p, words);
+}
+
+/// A check the plan keeps, which spells a word the plan makes a column's name
+/// (an `ADD COLUMN`, or a rename), would mean another thing after it: SQLite
+/// reads a double-quoted word as the column of that name where there is one and
+/// as a string where there is not, and `verify` finds the text byte for byte
+/// the same. The plan is refused by its text and its word, offline and
+/// connected alike (DEC-3540.1).
+/// Negatives: a string in single quotes, a word the plan does not move, and a
+/// call the plan only spells are planned and applied.
+#[test]
+fn a_kept_check_that_a_column_the_plan_names_would_capture_is_refused() {
+    let said = |word: &str| {
+        format!(
+            "check `ck` on `main.t` is kept by the plan, and its text `b <> \"blocked\"` spells \
+             `{word}`, which the engine reads as not a column among the columns before the plan and as a \
+             column among the columns after it (DEC-3540.1)"
+        )
+    };
+    let columns = "  a: {type: integer}\n  b: {type: text}\n";
+    // ADD COLUMN.
+    let p = a_and_b("rebound-add", KEPT_BLOCKED);
+    let added = format!("{columns}  blocked: {{type: text}}\n");
+    refused_added(&p, &added, KEPT_BLOCKED, &said("blocked"));
+    // A rename in place, to the word.
+    let p = a_and_b("rebound-rename", KEPT_BLOCKED);
+    declare(
+        &p,
+        &[(
+            "t",
+            "  blocked: {type: integer}\n  b: {type: text}\n",
+            KEPT_BLOCKED,
+        )],
+        &[("main.t.a", "blocked")],
+    );
+    refused_kept(&p, &said("blocked"));
+    // The Boolean literal, captured by a column of its name.
+    let kept = "checks:\n  ck: {expression: \"b <> TRUE\"}\n";
+    let p = a_and_b("rebound-true", kept);
+    let added = format!("{columns}  \"true\": {{type: integer}}\n");
+    refused_added(
+        &p,
+        &added,
+        kept,
+        "its text `b <> TRUE` spells `true`, which the engine reads as not a column among the columns before \
+         the plan and as a column among the columns after it (DEC-3540.1)",
+    );
+
+    // Negative: single quotes are a string, never a column.
+    let quoted = "checks:\n  ck: {expression: \"b <> 'blocked'\"}\n";
+    let p = a_and_b("rebound-quoted", quoted);
+    declare(
+        &p,
+        &[(
+            "t",
+            &format!("{columns}  blocked: {{type: text}}\n"),
+            quoted,
+        )],
+        &[],
+    );
+    one_plan(&p, "quoted.plan.json", "");
+    // Negative: a word the plan does not move.
+    let p = a_and_b("rebound-other", KEPT_BLOCKED);
+    declare(
+        &p,
+        &[(
+            "t",
+            &format!("{columns}  other: {{type: text}}\n"),
+            KEPT_BLOCKED,
+        )],
+        &[],
+    );
+    one_plan(&p, "other.plan.json", "");
+    // Negative: a rename to another name, beside a text in single quotes (a
+    // double-quoted word the engine takes for a string is written back in single
+    // quotes by any rename of the table, so the apply refuses it by itself).
+    let p = a_and_b("rebound-away", quoted);
+    declare(
+        &p,
+        &[("t", "  z: {type: integer}\n  b: {type: text}\n", quoted)],
+        &[("main.t.a", "z")],
+    );
+    one_plan(&p, "away.plan.json", "rename");
+    // Negative: a call is no column in either state (a rename of `length`).
+    let call = "checks:\n  ck: {expression: \"length(b) > 0\"}\n";
+    let p = built_from(
+        "rebound-call",
+        &[("t", "  length: {type: integer}\n  b: {type: text}\n", call)],
+    );
+    declare(
+        &p,
+        &[("t", "  len: {type: integer}\n  b: {type: text}\n", call)],
+        &[("main.t.length", "len")],
+    );
+    one_plan(&p, "call.plan.json", "rename");
+}
+
+/// A name the plan drops is not asked by the rule of a kept text: a kept text
+/// that reads the column is refused by the drop itself (DEC-3272.1, DEC-3536.2),
+/// double-quoted or not, and one that spells another word stands. Negative: the
+/// two plans are told apart by the text alone.
+#[test]
+fn a_dropped_column_is_refused_by_the_drop_and_a_word_it_is_not_is_planned() {
+    let columns = "  a: {type: integer}\n  b: {type: text}\n";
+    let with_c = format!("{columns}  c: {{type: text}}\n");
+    let reads = "checks:\n  ck: {expression: \"b <> \\\"c\\\"\"}\n";
+    let p = a_and_b("rebound-drop-read", "");
+    declare(&p, &[("t", &with_c, reads)], &[]);
+    one_plan(&p, "with-c.plan.json", "constraint");
+    declare(&p, &[("t", columns, reads)], &[]);
+    dropped(&p, "main.t.c");
+    refused_beside(&p, "is dropped while the check holds it");
+    let spells = "checks:\n  ck: {expression: \"b <> \\\"zz\\\"\"}\n";
+    let p = a_and_b("rebound-drop-other", "");
+    declare(&p, &[("t", &with_c, spells)], &[]);
+    one_plan(&p, "with-c.plan.json", "constraint");
+    declare(&p, &[("t", columns, spells)], &[]);
+    dropped(&p, "main.t.c");
+    // Planned. (Applying it is the separate matter of the engine writing a
+    // dangling double-quoted word in single quotes on a rewrite of the table.)
+    planned(&p, "drop.plan.json", &[]);
+}
+
+/// The unrelated rewrite of a rename is not a binding (DEC-3540.1): a plan that
+/// adds a column named like a call a kept check only spells is planned and
+/// applied even where the same check has a dangling double-quoted word that the
+/// engine would write in single quotes on any rename. Negative: the same plan
+/// beside a double-quoted word that IS the new column's name is refused. The drop
+/// of `length` is asked of the plan only: applying a drop beside a dangling
+/// double-quoted word is rolled back by the engine's rewrite of that word on
+/// every drop (#3323).
+#[test]
+fn a_dangling_quoted_word_beside_a_call_is_no_reason_to_refuse_the_plan() {
+    let columns = "  a: {type: integer}\n  b: {type: text}\n";
+    let kept = "checks:\n  ck: {expression: \"length(b) > 0 AND b <> \\\"zz\\\"\"}\n";
+    // Added `length`: planned and applied.
+    let p = a_and_b("rebound-call-add", kept);
+    declare(
+        &p,
+        &[(
+            "t",
+            &format!("{columns}  length: {{type: integer}}\n"),
+            kept,
+        )],
+        &[],
+    );
+    one_plan(&p, "length.plan.json", "");
+    // Dropped `length`: planned.
+    let p = built_from(
+        "rebound-call-drop",
+        &[(
+            "t",
+            &format!("{columns}  length: {{type: integer}}\n"),
+            kept,
+        )],
+    );
+    committed(&p);
+    declare(&p, &[("t", columns, kept)], &[]);
+    dropped(&p, "main.t.length");
+    planned(&p, "drop.plan.json", &[]);
+    // Negative: the word is the column's own name.
+    let named = "checks:\n  ck: {expression: \"\\\"length\\\" > 0 AND b <> \\\"zz\\\"\"}\n";
+    let p = a_and_b("rebound-named-add", named);
+    refused_added(
+        &p,
+        &format!("{columns}  length: {{type: integer}}\n"),
+        named,
+        "spells `length`, which the engine reads as not a column among the columns before the \
+         plan and as a column among the columns after it (DEC-3540.1)",
+    );
+}
+
+/// A rename that only changes the case of a column's name moves no name
+/// (DEC-3540.1): the engine reads `a` and `A` as one, leaves the kept check as
+/// written, and the plan is planned and applied (the differ's test pins the
+/// case where a column is added under the old spelling too: the engine refuses
+/// that declaration as a duplicate name).
+#[test]
+fn a_rename_to_another_case_of_the_name_moves_no_kept_text() {
+    let kept = "checks:\n  ck: {expression: \"\\\"A\\\" > 0\"}\n";
+    let p = built_from(
+        "rebound-case",
+        &[("t", "  a: {type: integer}\n  b: {type: text}\n", kept)],
+    );
+    exec_sqlite(&p.db, "INSERT INTO t VALUES (1, 2, 'x')");
+    committed(&p);
+    declare(
+        &p,
+        &[("t", "  A: {type: integer}\n  b: {type: text}\n", kept)],
+        &[("main.t.a", "A")],
+    );
+    one_plan(&p, "case.plan.json", "rename");
+}
+
+/// A kept check is asked as a check (DEC-3540.1): a call an index would refuse
+/// (`random()`) does not make the engine unable to say what the text binds, so
+/// the plan that adds `length` beside it is planned and applied. Negative: the
+/// same text with the double-quoted word that IS the new column's name is
+/// refused.
+#[test]
+fn a_check_with_a_call_an_index_refuses_is_asked_as_a_check() {
+    let columns = "  a: {type: integer}\n  b: {type: text}\n";
+    let kept = "checks:\n  ck: {expression: \"length(b) > 0 AND random() IS NOT NULL\"}\n";
+    let p = a_and_b("rebound-random-add", kept);
+    declare(
+        &p,
+        &[(
+            "t",
+            &format!("{columns}  length: {{type: integer}}\n"),
+            kept,
+        )],
+        &[],
+    );
+    one_plan(&p, "random.plan.json", "");
+    let named = "checks:\n  ck: {expression: \"\\\"length\\\" > 0 AND random() IS NOT NULL\"}\n";
+    let p = a_and_b("rebound-random-named", named);
+    refused_added(
+        &p,
+        &format!("{columns}  length: {{type: integer}}\n"),
+        named,
+        "spells `length`, which the engine reads as not a column among the columns before the \
+         plan and as a column among the columns after it (DEC-3540.1)",
     );
 }

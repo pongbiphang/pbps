@@ -18,6 +18,9 @@ thread_local! {
     /// How often this thread has asked [`Rebuilds`] to write a retype into a
     /// stored text.
     static WRITTEN: std::cell::Cell<usize> = const { std::cell::Cell::new(0) };
+    /// The kinds of kept text this thread has asked [`Rebuilds`] about.
+    static ASKED: std::cell::RefCell<Vec<pbps_dialect::KeptText>> =
+        const { std::cell::RefCell::new(Vec::new()) };
 }
 
 impl Dialect for Rebuilds {
@@ -109,6 +112,43 @@ impl Dialect for Rebuilds {
                 current.map(|(head, _)| head)
             })
             .collect()
+    }
+
+    /// A stand-in for an engine that reads a double-quoted word as a column where
+    /// the table has one and as a string where it has not (SQLite does): what the
+    /// differ asks, and of which texts, is pinned here, and what the engine binds
+    /// is pinned in `pbps-sqlite`. Any other spelling of a word binds nothing.
+    fn rebound_by_moved_names(
+        &self,
+        kind: pbps_dialect::KeptText,
+        text: &str,
+        before: &[&str],
+        after: &[&str],
+        moved: &[&str],
+    ) -> Option<pbps_dialect::Rebound> {
+        use pbps_dialect::Binds;
+        ASKED.with(|asked| asked.borrow_mut().push(kind));
+        let binds = |columns: &[&str], word: &str| {
+            if columns.iter().any(|name| name.eq_ignore_ascii_case(word)) {
+                Binds::Column
+            } else {
+                Binds::NotColumn
+            }
+        };
+        moved
+            .iter()
+            .filter(|word| {
+                text.to_ascii_lowercase()
+                    .contains(&format!("\"{}\"", word.to_ascii_lowercase()))
+            })
+            .find_map(|word| {
+                let (was, now) = (binds(before, word), binds(after, word));
+                (was == Binds::Column || now == Binds::Column).then(|| pbps_dialect::Rebound {
+                    word: (*word).to_owned(),
+                    before: was,
+                    after: now,
+                })
+            })
     }
 
     pbps_dialect::answers_of!(
@@ -1330,4 +1370,500 @@ fn a_trigger_the_plan_drops_is_not_restated_by_the_rebuild() {
 
 fn name_of_t() -> TableName {
     name("t")
+}
+
+// ---- #3540: a kept text must bind the same names after the plan ----
+
+const STATUS: Declared<'static> = &[("a", "int", "a"), ("status", "text", "s")];
+
+/// A table with the one text a plan keeps: a check, an index predicate or an
+/// index key.
+fn keeping(columns: Declared<'_>, kind: &str, text: &str) -> (Schema, IdsFile) {
+    edited(columns, |table| match kind {
+        "check" => {
+            table.checks.insert(
+                "ck".into(),
+                CheckConstraint {
+                    expression: text.into(),
+                },
+            );
+        }
+        _ => {
+            let mut index = pbps_model::Index {
+                columns: vec![IndexColumn {
+                    // The index is on the first column, under the name it has.
+                    key: IndexKey::Column(columns[0].0.into()),
+                    descending: false,
+                    opclass: None,
+                    collation: None,
+                    opclass_parameters: Default::default(),
+                }],
+                include: Vec::new(),
+                unique: false,
+                filter: None,
+                method: Default::default(),
+                storage_parameters: Default::default(),
+                filegroup: None,
+            };
+            if kind == "index predicate" {
+                index.filter = Some(text.into());
+            } else {
+                index.columns[0].key = IndexKey::Expression(text.into());
+            }
+            table.indexes.insert("ix".into(), index);
+        }
+    })
+}
+
+/// What a plan is refused for beside a kept text, offline and connected alike.
+fn rebound(base: &(Schema, IdsFile), declared: &(Schema, IdsFile)) -> Vec<DiffError> {
+    let said = |hints: &Hints| plan(base, declared, hints).errors;
+    let offline = said(&Hints::default());
+    assert_eq!(said(&facts(&[("t", 1)])), offline, "connected and offline");
+    offline
+}
+
+fn kept(
+    kind: &'static str,
+    name: &str,
+    text: &str,
+    word: &str,
+    before: &'static str,
+    after: &'static str,
+) -> DiffError {
+    DiffError::KeptTextRebound {
+        table: self::name("t"),
+        kind,
+        name: name.into(),
+        text: text.into(),
+        word: word.into(),
+        before,
+        after,
+    }
+}
+
+/// A column the plan adds, or the name a rename gives a column, that a text the
+/// plan keeps spells: the text keeps its bytes and means another thing. Each
+/// kept kind of text is asked, with the table, the text and the word named, and
+/// the plan is refused whether it adds or renames (DEC-3540.1).
+#[test]
+fn a_kept_text_that_a_moved_name_would_capture_is_refused_by_its_text_and_word() {
+    let text = r#"status <> "blocked""#;
+    for (kind, name) in [
+        ("check", "ck"),
+        ("index predicate", "ix"),
+        ("index key", "ix"),
+    ] {
+        let base = keeping(STATUS, kind, text);
+        // An added column.
+        let added = keeping(
+            &[
+                ("a", "int", "a"),
+                ("status", "text", "s"),
+                ("blocked", "text", "b"),
+            ],
+            kind,
+            text,
+        );
+        assert_eq!(
+            rebound(&base, &added),
+            [kept(
+                kind,
+                name,
+                text,
+                "blocked",
+                "not a column",
+                "a column"
+            )],
+            "{kind}"
+        );
+        // A rename to the word.
+        let renamed = keeping(
+            &[("blocked", "int", "a"), ("status", "text", "s")],
+            kind,
+            text,
+        );
+        assert_eq!(
+            rebound(&base, &renamed),
+            [kept(
+                kind,
+                name,
+                text,
+                "blocked",
+                "not a column",
+                "a column"
+            )],
+            "{kind}"
+        );
+        // A rename away from a word the text spells.
+        let away = keeping(
+            &[("a", "int", "a"), ("status", "text", "s")],
+            kind,
+            r#"a <> "q""#,
+        );
+        let gone = keeping(
+            &[("q", "int", "a"), ("status", "text", "s")],
+            kind,
+            r#"a <> "q""#,
+        );
+        assert_eq!(
+            rebound(&away, &gone),
+            [kept(
+                kind,
+                name,
+                r#"a <> "q""#,
+                "q",
+                "not a column",
+                "a column"
+            )],
+            "{kind}"
+        );
+    }
+}
+
+/// Only a text the plan keeps, only a name it moves, and only a word the text
+/// spells is asked: a text the plan changes is made from the declaration, a
+/// name it does not move binds as it did, and a string in single quotes binds
+/// nothing. Negative: each of these plans stands.
+#[test]
+fn a_text_the_plan_changes_or_a_name_it_does_not_move_is_not_asked() {
+    let text = r#"status <> "blocked""#;
+    let added = |kind: &str, now: &str| {
+        keeping(
+            &[
+                ("a", "int", "a"),
+                ("status", "text", "s"),
+                ("blocked", "text", "b"),
+            ],
+            kind,
+            now,
+        )
+    };
+    for kind in ["check", "index predicate", "index key"] {
+        let base = keeping(STATUS, kind, text);
+        // The text is replaced in the same plan.
+        assert_eq!(rebound(&base, &added(kind, r#"status <> "other""#)), []);
+        // The column added is not a word of the text.
+        let other = keeping(
+            &[
+                ("a", "int", "a"),
+                ("status", "text", "s"),
+                ("extra", "text", "e"),
+            ],
+            kind,
+            text,
+        );
+        assert_eq!(rebound(&base, &other), []);
+        // A string in single quotes binds nothing.
+        let quoted = "status <> 'blocked'";
+        assert_eq!(
+            rebound(&keeping(STATUS, kind, quoted), &added(kind, quoted)),
+            []
+        );
+        // A plan that moves no name.
+        assert_eq!(rebound(&base, &base), []);
+    }
+}
+
+/// A rename beside a rebuild is refused by DEC-2950.42, and a kept text the same
+/// plan would rebind is not refused again (DEC-3540.1).
+#[test]
+fn a_rename_beside_a_rebuild_is_refused_once() {
+    let text = r#"status <> "z""#;
+    let base = keeping(
+        &[
+            ("a", "int", "a"),
+            ("b", "int", "b"),
+            ("status", "text", "s"),
+        ],
+        "check",
+        text,
+    );
+    let renaming = keeping(
+        &[
+            ("a", "bigint", "a"),
+            ("z", "int", "b"),
+            ("status", "text", "s"),
+        ],
+        "check",
+        text,
+    );
+    // The rebuild's own refusal, and the only one.
+    assert!(refused(&base, &renaming, "t").contains("rename the column `b` to `z`"),);
+    // Negative: without the rebuild the kept text is what refuses.
+    let without = keeping(
+        &[
+            ("a", "int", "a"),
+            ("z", "int", "b"),
+            ("status", "text", "s"),
+        ],
+        "check",
+        text,
+    );
+    assert_eq!(
+        rebound(&base, &without),
+        [kept("check", "ck", text, "z", "not a column", "a column")]
+    );
+}
+
+/// A name is compared as SQLite does, by ASCII case, in what the plan moves and
+/// in what it drops (DEC-3540.1): a column dropped and one added under another
+/// case of its name is asked once, by the drop only; a column added or renamed
+/// to another case of a word a kept text spells is refused. Negative: the plan
+/// that drops and adds under one spelling is refused once, as it is.
+#[test]
+fn names_moved_by_the_plan_are_compared_by_ascii_case() {
+    let base_columns: Declared<'_> = &[
+        ("a", "int", "a"),
+        ("status", "text", "s"),
+        ("c", "text", "c"),
+    ];
+    // Drop `c`, add `C`: the kept text reads `c`, and the drop refuses it.
+    let reads = r#"status <> "c""#;
+    let base = keeping(base_columns, "check", reads);
+    let replaced = keeping(
+        &[
+            ("a", "int", "a"),
+            ("status", "text", "s"),
+            ("C", "text", "cc"),
+        ],
+        "check",
+        reads,
+    );
+    let said = rebound(&base, &replaced);
+    assert!(
+        said.iter()
+            .all(|e| !matches!(e, DiffError::KeptTextRebound { .. })),
+        "{said:?}"
+    );
+    assert_eq!(
+        said.iter()
+            .filter(|e| matches!(e, DiffError::CheckRefused { .. }))
+            .count(),
+        1,
+        "{said:?}"
+    );
+    // Add `Blocked` beside a kept `"blocked"`.
+    let text = r#"status <> "blocked""#;
+    let base = keeping(STATUS, "check", text);
+    let added = keeping(
+        &[
+            ("a", "int", "a"),
+            ("status", "text", "s"),
+            ("Blocked", "text", "b"),
+        ],
+        "check",
+        text,
+    );
+    assert_eq!(
+        rebound(&base, &added),
+        [kept(
+            "check",
+            "ck",
+            text,
+            "Blocked",
+            "not a column",
+            "a column"
+        )]
+    );
+    // Rename to `BLOCKED`.
+    let renamed = keeping(
+        &[("BLOCKED", "int", "a"), ("status", "text", "s")],
+        "check",
+        text,
+    );
+    assert_eq!(
+        rebound(&base, &renamed),
+        [kept(
+            "check",
+            "ck",
+            text,
+            "BLOCKED",
+            "not a column",
+            "a column"
+        )]
+    );
+}
+
+/// A name is moved when the column that answers to it, as the engine folds
+/// names, is not the same column before and after the plan (DEC-3540.1): a
+/// rename to another case of its own name moves nothing, so the kept text that
+/// spells it is not asked; a name a new column takes is moved even where a
+/// rename of another column to its case came with it. Negative: a rename to a
+/// different name moves both names.
+#[test]
+fn a_rename_to_another_case_of_its_own_name_moves_nothing() {
+    let text = r#""A" > 0"#;
+    let base = keeping(&[("a", "int", "a"), ("status", "text", "s")], "check", text);
+    let cased = keeping(&[("A", "int", "a"), ("status", "text", "s")], "check", text);
+    assert_eq!(rebound(&base, &cased), []);
+    // The same plan with a column added under the old spelling too: `a` is a new
+    // column's name now, and the kept text spells it.
+    let lower = r#""a" > 0"#;
+    let base = keeping(
+        &[("a", "int", "a"), ("status", "text", "s")],
+        "check",
+        lower,
+    );
+    let both = keeping(
+        &[
+            ("A", "int", "a"),
+            ("status", "text", "s"),
+            ("a", "int", "n"),
+        ],
+        "check",
+        lower,
+    );
+    assert_eq!(
+        rebound(&base, &both),
+        [kept("check", "ck", lower, "a", "a column", "a column")]
+    );
+    // Negative: a rename to another name moves both of its names.
+    let base = keeping(
+        &[("a", "int", "a"), ("status", "text", "s")],
+        "check",
+        r#""z" > 0"#,
+    );
+    let renamed = keeping(
+        &[("z", "int", "a"), ("status", "text", "s")],
+        "check",
+        r#""z" > 0"#,
+    );
+    assert_eq!(
+        rebound(&base, &renamed),
+        [kept(
+            "check",
+            "ck",
+            r#""z" > 0"#,
+            "z",
+            "not a column",
+            "a column"
+        )]
+    );
+}
+
+/// The pass looks at the column changes of the table it is asked about and at
+/// no other's, and at none where the table keeps no text (DEC-3540.1): a name
+/// one table adds does not move a text of another that spells it, and the count
+/// of changes inspected is that of the tables that keep a text. Counted, not
+/// timed, in the pattern of `WRITTEN`. Negative: the other table's own add of
+/// that name is refused, and a table with no kept text is not counted.
+#[test]
+fn the_pass_inspects_only_the_column_changes_of_tables_that_keep_a_text() {
+    let spells = r#"status <> "blocked""#;
+    let with_text = |mut s: (Schema, IdsFile), table: &str, text: &str| {
+        s.0.tables.get_mut(&name(table)).unwrap().checks.insert(
+            "ck".into(),
+            CheckConstraint {
+                expression: text.into(),
+            },
+        );
+        s
+    };
+    let build = |t_cols: Declared<'_>, u_cols: Declared<'_>, v_cols: Declared<'_>| {
+        let mut s = side(&[("t", t_cols), ("u", u_cols), ("v", v_cols)]);
+        // `t` keeps a text that does not spell what `u` adds; `u` keeps one that
+        // spells what `t` adds; `v` keeps none.
+        s = with_text(s, "t", r#"status <> "other""#);
+        s = with_text(s, "u", spells);
+        s
+    };
+    let base = build(
+        &[("a", "int", "ta"), ("status", "text", "ts")],
+        &[("a", "int", "ua"), ("status", "text", "us")],
+        &[("a", "int", "va")],
+    );
+    let t_adds: Declared<'_> = &[
+        ("a", "int", "ta"),
+        ("status", "text", "ts"),
+        ("blocked", "text", "tb"),
+        ("extra", "text", "te"),
+    ];
+    let v_adds: Declared<'_> = &[
+        ("a", "int", "va"),
+        ("b1", "int", "v1"),
+        ("b2", "int", "v2"),
+        ("b3", "int", "v3"),
+    ];
+    let u_adds_z: Declared<'_> = &[
+        ("a", "int", "ua"),
+        ("status", "text", "us"),
+        ("z", "text", "uz"),
+    ];
+    let mut declared = build(t_adds, u_adds_z, v_adds);
+    // `v` keeps no text; its three adds are not inspected.
+    let before = super::rebound::INSPECTED.with(std::cell::Cell::get);
+    let said = plan(&base, &declared, &Hints::default()).errors;
+    let inspected = super::rebound::INSPECTED.with(std::cell::Cell::get) - before;
+    assert!(
+        said.iter()
+            .all(|e| !matches!(e, DiffError::KeptTextRebound { .. })),
+        "t's added `blocked` does not move u's text: {said:?}"
+    );
+    // `t`'s two adds and `u`'s one: `v` keeps no text.
+    assert_eq!(inspected, 3);
+    // Negative: `u` adds `blocked` itself.
+    let u_blocked: Declared<'_> = &[
+        ("a", "int", "ua"),
+        ("status", "text", "us"),
+        ("blocked", "text", "ub"),
+    ];
+    declared = build(t_adds, u_blocked, v_adds);
+    let said = plan(&base, &declared, &Hints::default()).errors;
+    let tables_refused: Vec<pbps_model::TableName> = said
+        .iter()
+        .filter_map(|e| {
+            if let DiffError::KeptTextRebound { table, .. } = e {
+                Some(table.clone())
+            } else {
+                None
+            }
+        })
+        .collect();
+    assert_eq!(tables_refused.len(), 1, "{said:?}");
+    assert_eq!(tables_refused[0], name("u"));
+}
+
+/// The pass says what a kept text is when it asks the engine (DEC-3540.1): a
+/// check is asked as a check, an index predicate as a predicate and an
+/// expression key as a key, and no other way. Negative: a plan that moves no
+/// name asks nothing.
+#[test]
+fn the_kind_of_a_kept_text_reaches_the_dialect() {
+    use pbps_dialect::KeptText;
+    let text = r#"status <> "blocked""#;
+    for (label, kind) in [
+        ("check", KeptText::Check),
+        ("index predicate", KeptText::IndexPredicate),
+        ("index key", KeptText::IndexKey),
+    ] {
+        let base = keeping(STATUS, label, text);
+        let added = keeping(
+            &[
+                ("a", "int", "a"),
+                ("status", "text", "s"),
+                ("blocked", "text", "b"),
+            ],
+            label,
+            text,
+        );
+        ASKED.with(|asked| asked.borrow_mut().clear());
+        let said = rebound(&base, &added);
+        assert_eq!(said.len(), 1, "{label}: {said:?}");
+        ASKED.with(|asked| {
+            let asked = asked.borrow();
+            assert!(
+                !asked.is_empty() && asked.iter().all(|asked| *asked == kind),
+                "{label}: {asked:?}"
+            );
+        });
+        let DiffError::KeptTextRebound { kind: said_as, .. } = &said[0] else {
+            panic!("{said:?}");
+        };
+        assert_eq!(*said_as, kind.label());
+    }
+    ASKED.with(|asked| asked.borrow_mut().clear());
+    let base = keeping(STATUS, "check", text);
+    assert_eq!(rebound(&base, &base), []);
+    ASKED.with(|asked| assert!(asked.borrow().is_empty()));
 }

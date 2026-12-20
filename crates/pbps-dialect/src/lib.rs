@@ -268,6 +268,51 @@ pub struct ValueChangeVerdict {
     pub probe: ValueProbe,
 }
 
+/// What an engine binds a word of a stored text to over the columns of a table
+/// (DEC-3540.1).
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum Binds {
+    /// A column of the table.
+    Column,
+    /// Something else: a string, a call, a type, the Boolean literal, nothing.
+    NotColumn,
+    /// The engine cannot say, and the caller takes the strict way.
+    CannotSay,
+}
+
+/// What a kept text is: where the engine holds it, which decides what it takes
+/// (DEC-3540.1). A check takes a call an index refuses (`random()`).
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum KeptText {
+    /// The expression of a check constraint.
+    Check,
+    /// The predicate of a partial index.
+    IndexPredicate,
+    /// An expression key of an index.
+    IndexKey,
+}
+
+impl KeptText {
+    /// The words a refusal calls it by.
+    #[must_use]
+    pub const fn label(self) -> &'static str {
+        match self {
+            Self::Check => "check",
+            Self::IndexPredicate => "index predicate",
+            Self::IndexKey => "index key",
+        }
+    }
+}
+
+/// A name a plan moves that a kept text binds before or after it, with what it
+/// binds in each state (DEC-3540.1).
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct Rebound {
+    pub word: String,
+    pub before: Binds,
+    pub after: Binds,
+}
+
 /// A relation an engine creates with a table under a name it generates itself
 /// (#465), with how to move a declared name out of its way (#990).
 #[derive(Debug, Clone, PartialEq, Eq)]
@@ -3316,6 +3361,25 @@ pub trait Dialect {
     /// without itself appending a physical column (DEC-1503.2).
     fn generation_may_read_column(&self, text: &str, column: &pbps_model::ColumnName) -> bool {
         self.may_name(text, column.raw())
+    }
+
+    /// The first name of `moved` (names a plan adds or renames) that `text`, a
+    /// check, an index predicate or an expression key the plan keeps, binds in
+    /// the columns `before` or in the columns `after` or that the engine cannot
+    /// say it binds, or `None` where none does. A kept text means the same
+    /// after the plan only if no moved name is bound in either state: a name
+    /// the engine rewrites is the rename's own, and one it does not is
+    /// captured by a column that arrives (DEC-3540.1). The default asks
+    /// nothing: an engine that has not measured the question says `None`.
+    fn rebound_by_moved_names(
+        &self,
+        _kind: KeptText,
+        _text: &str,
+        _before: &[&str],
+        _after: &[&str],
+        _moved: &[&str],
+    ) -> Option<Rebound> {
+        None
     }
 
     /// The names `text` may read as columns of `table`, for an engine that

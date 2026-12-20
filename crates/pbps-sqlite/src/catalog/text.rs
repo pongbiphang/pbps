@@ -474,13 +474,46 @@ pub(crate) fn names(
     same: impl Fn(&str, &str) -> bool,
     strings: Strings,
 ) -> bool {
-    let Ok(toks) = lex(text, true) else {
-        return true;
-    };
+    match spelled(text, strings) {
+        None => true,
+        Some(spelled) => spelled.iter().any(|spelling| same(spelling, name)),
+    }
+}
+
+/// Which of `candidates` [`names`] says `text` may name, the text read once.
+pub(crate) fn named_among<'c>(
+    text: &str,
+    candidates: &[&'c str],
+    same: impl Fn(&str, &str) -> bool,
+    strings: Strings,
+) -> Vec<&'c str> {
+    match spelled(text, strings) {
+        None => candidates.to_vec(),
+        Some(spelled) => candidates
+            .iter()
+            .copied()
+            .filter(|name| spelled.iter().any(|spelling| same(spelling, name)))
+            .collect(),
+    }
+}
+
+#[cfg(test)]
+thread_local! {
+    /// How often this thread has read a text for the names it spells.
+    pub(crate) static SPELLED: std::cell::Cell<usize> = const { std::cell::Cell::new(0) };
+}
+
+/// The spellings of every name the code of `text` may carry, as [`names`] reads
+/// them: `None` for text the tokenizer cannot read, which may name anything.
+fn spelled(text: &str, strings: Strings) -> Option<Vec<String>> {
+    #[cfg(test)]
+    SPELLED.with(|n| n.set(n.get() + 1));
+    let toks = lex(text, true).ok()?;
+    let mut spelled = Vec::new();
     let mut skip = false;
-    toks.iter().enumerate().any(|(i, tok)| {
+    for (i, tok) in toks.iter().enumerate() {
         if std::mem::take(&mut skip) {
-            return false;
+            continue;
         }
         let next = toks.get(i + 1);
         let glued = next.is_some_and(|n| n.start == tok.end);
@@ -492,24 +525,22 @@ pub(crate) fn names(
                     && next.is_some_and(|n| n.class == Class::Str) =>
             {
                 skip = true;
-                false
             }
-            Class::Word if tok.text.starts_with('$') => false,
-            Class::Word => same(tok.text, name),
-            Class::Punct if matches!(tok.text, ":" | "@") && glued => {
-                skip = true;
-                false
-            }
-            Class::Name => lexis::unquote(tok.text).is_some_and(|n| same(&n, name)),
+            Class::Word if tok.text.starts_with('$') => {}
+            Class::Word => spelled.push(tok.text.to_owned()),
+            Class::Punct if matches!(tok.text, ":" | "@") && glued => skip = true,
+            Class::Name => spelled.extend(lexis::unquote(tok.text)),
             Class::Str => {
                 let after_dot =
                     i > 0 && toks[i - 1].class == Class::Punct && toks[i - 1].text == ".";
-                (strings == Strings::Always || (strings == Strings::AfterDot && after_dot))
-                    && lexis::unquote(tok.text).is_some_and(|n| same(&n, name))
+                if strings == Strings::Always || (strings == Strings::AfterDot && after_dot) {
+                    spelled.extend(lexis::unquote(tok.text));
+                }
             }
-            Class::Number | Class::Punct => false,
+            Class::Number | Class::Punct => {}
         }
-    })
+    }
+    Some(spelled)
 }
 
 /// Every bare word and quoted name of `text`, unquoted, as SQLite's tokenizer

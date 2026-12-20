@@ -83,6 +83,12 @@ pub(crate) fn may_read_column(text: &str, column: &str) -> bool {
     text::names(text, column, ident::same, Strings::AfterDot)
 }
 
+/// The `columns` that [`may_read_column`] says `text` may read, the text read
+/// once for all of them.
+pub(crate) fn may_read_columns<'c>(text: &str, columns: &[&'c str]) -> Vec<&'c str> {
+    text::named_among(text, columns, ident::same, Strings::AfterDot)
+}
+
 fn of_kind(schema: &Schema, kind: ModuleKind) -> impl Iterator<Item = (&ModuleId, &Module)> {
     schema
         .modules

@@ -728,6 +728,9 @@ fn diff_surviving_table<D: Dialect + ?Sized>(
         return;
     }
 
+    // Where this table's own column changes begin: `diff_columns` is the one
+    // that adds and renames a column, and appends nothing of another table.
+    let columns_from = changes.len();
     diff_columns(
         &index,
         &types,
@@ -740,6 +743,7 @@ fn diff_surviving_table<D: Dialect + ?Sized>(
         &mut changes,
         &mut errs,
     );
+    let columns_to = changes.len();
     // Asked of the whole change list below, not of this loop's own: an enum
     // or domain rebuild retypes a column before this loop runs. Any object that
     // can name a column is kept, since a drop is asked of each kind.
@@ -750,11 +754,21 @@ fn diff_surviving_table<D: Dialect + ?Sized>(
         standing.insert(declared_name.clone(), base_name.clone());
     }
     diff_filegroups(declared_name, base_table, declared_table, &mut errs);
+    let kept_base = renames.apply(base_table, base_name);
     diff_constraints(
         declared_name,
-        &renames.apply(base_table, base_name),
+        &kept_base,
         declared_table,
         &mut changes,
+        &mut errs,
+    );
+    super::rebound::refuse_rebound_texts(
+        declared_name,
+        base_table,
+        &kept_base,
+        declared_table,
+        &changes[columns_from..columns_to],
+        dialect,
         &mut errs,
     );
     // A retirement holds the definition as the baseline wrote it, and the
