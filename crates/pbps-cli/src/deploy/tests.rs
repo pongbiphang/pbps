@@ -158,8 +158,18 @@ fn the_probes_read_a_plan_against_the_stored_partitions_under_their_new_parent()
         } else {
             pbps_model::Partitions::default()
         };
+        // As apply asks it: the engine has answered that the check, the last
+        // step, reads `m`.
+        let reads = pbps_dialect::ReadSet {
+            columns: ["m".into()].into(),
+            ..Default::default()
+        };
+        let facts = pbps_dialect::ApplyFacts {
+            reads: [(changes.len() - 1, Ok(reads))].into(),
+            ..Default::default()
+        };
         pbps_pg::Postgres::new()
-            .preflight_with(&names, &partitions)
+            .preflight_with_facts(&names, &partitions, None, &facts)
             .probes
             .iter()
             .any(|p| p.sql.contains("m <= ''ok''"))

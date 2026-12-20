@@ -1,4 +1,4 @@
-//! A `NOT NULL`, a conversion or a `CHECK` asked after earlier steps of a plan,
+//! A `NOT NULL`, a conversion, a `CHECK` or a key asked after earlier steps of a plan,
 //! judged by the engine over what those steps leave (ADR-0021, #3442). Each
 //! answer is held against the plan's own statements run on the same rows.
 
@@ -8,8 +8,8 @@ use pbps_dialect::{Preflight, Probe};
 use pbps_model::plan_names::PlanNames;
 use pbps_model::{
     Change, ChangeSet, CheckConstraint, Column, ColumnChange, ColumnRef, ConstraintChange,
-    EnumRebuildStep, Generated, ManagedType, PartitionChange, Partitions, PlannedChange,
-    TypeValueChange, Uid, UidKind, ValueChange, ValueSource,
+    EnumRebuildStep, Generated, IndexChange, ManagedType, PartitionChange, Partitions,
+    PlannedChange, TypeValueChange, Uid, UidKind, ValueChange, ValueSource,
 };
 use std::collections::BTreeSet;
 
@@ -1945,4 +1945,664 @@ async fn a_check_the_copy_would_bind_differently_is_unchecked_by_name() {
         assert!(ran.is_ok(), "{ran:?}");
         drop_schema(&mut conn, s).await;
     }
+}
+
+fn unique(table: &TableName, columns: &[&str]) -> Change {
+    Change::Constraint(ConstraintChange::AddUnique {
+        table: table.clone(),
+        name: "uq".into(),
+        constraint: pbps_model::UniqueConstraint {
+            columns: columns.iter().map(|c| (*c).into()).collect(),
+            storage_parameters: Default::default(),
+            filegroup: None,
+        },
+        clustered: false,
+    })
+}
+
+fn primary(table: &TableName, column: &str) -> Change {
+    Change::Constraint(ConstraintChange::SetPrimaryKey {
+        table: table.clone(),
+        from: None,
+        to: Some(pbps_model::PrimaryKey {
+            name: None,
+            columns: vec![column.into()],
+            storage_parameters: Default::default(),
+            filegroup: None,
+        }),
+        nonclustered: false,
+    })
+}
+
+fn filtered(table: &TableName, column: &str, predicate: &str) -> Change {
+    Change::Index(IndexChange::AddIndex {
+        table: table.clone(),
+        name: "uq".into(),
+        index: Box::new(pbps_model::Index {
+            columns: vec![pbps_model::IndexColumn {
+                key: pbps_model::IndexKey::Column(column.into()),
+                descending: false,
+                opclass: None,
+                collation: None,
+                opclass_parameters: Default::default(),
+            }],
+            include: Vec::new(),
+            unique: true,
+            filter: Some(predicate.to_owned()),
+            method: Default::default(),
+            storage_parameters: Default::default(),
+            filegroup: None,
+        }),
+        clustered: false,
+        rehearsal: None,
+    })
+}
+
+/// The rows the report's one key is told would collide.
+async fn collisions(conn: &mut Conn, report: &Preflight) -> i64 {
+    let counts = measure(conn, &report.probes).await;
+    one(&counts, "rows that would collide")
+}
+
+/// No count of the report's key is asked, and one reason says `why`.
+fn unasked(report: &Preflight, why: &str) {
+    assert!(
+        report.probes.iter().all(|p| !p.description.contains(" uq")),
+        "{report:#?}"
+    );
+    assert!(
+        report.unchecked.iter().any(|u| u.reason.contains(why)),
+        "{why}: {report:#?}"
+    );
+}
+
+/// The copy the report's key is counted over.
+fn key_copy(report: &Preflight) -> pbps_dialect::Pour {
+    let probe = report
+        .probes
+        .iter()
+        .find(|p| p.description.ends_with(" compares"))
+        .unwrap_or_else(|| panic!("{report:#?}"));
+    *probe.pour.clone().expect("poured")
+}
+
+/// `pour` with its bound of 1,024 MB replaced by `bytes`.
+fn bounded(pour: &pbps_dialect::Pour, bytes: i64) -> pbps_dialect::Pour {
+    let mut pour = pour.clone();
+    assert!(pour.batches.contains("1073741824"), "{}", pour.batches);
+    pour.batches = pour.batches.replace("1073741824", &bytes.to_string());
+    pour
+}
+
+#[tokio::test]
+#[ignore = "needs live PostgreSQL 16 and 18; run scripts/live-tests-pg.sh"]
+async fn a_key_after_a_conversion_is_counted_on_the_converted_values() {
+    for server in servers() {
+        let mut conn = on(&server).await;
+        let s = "replay3442_key_converted";
+        fresh(&mut conn, s).await;
+        conn.execute(&format!(
+            "CREATE TABLE {s}.items (v numeric);
+             INSERT INTO {s}.items VALUES (1.04), (1.01), (2), (NULL), (NULL);"
+        ))
+        .await
+        .unwrap();
+        let t = TableName::new(s, "items");
+        for (to, colliding) in [("numeric(10,0)", 2), ("numeric(10,2)", 0)] {
+            let changes = set(vec![
+                retype(&t, "v", "numeric", to, None),
+                unique(&t, &["v"]),
+            ]);
+            let report = asking(&mut conn, &changes, &[]).await;
+            assert_eq!(collisions(&mut conn, &report).await, colliding, "{to}");
+            let ran = engine_takes(
+                &mut conn,
+                &format!(
+                    "ALTER TABLE {s}.items ALTER COLUMN v TYPE {to};
+                     ALTER TABLE {s}.items ADD CONSTRAINT uq UNIQUE (v);"
+                ),
+            )
+            .await;
+            assert_eq!(ran.err(), (colliding > 0).then(|| "23505".to_owned()));
+        }
+        assert_eq!(temporary_objects(&mut conn).await, "0");
+        drop_schema(&mut conn, s).await;
+    }
+}
+
+#[tokio::test]
+#[ignore = "needs live PostgreSQL 16 and 18; run scripts/live-tests-pg.sh"]
+async fn a_key_after_a_recorded_conversion_counts_what_the_plan_stores() {
+    for server in servers() {
+        let mut conn = on(&server).await;
+        let s = "replay3442_key_recorded";
+        fresh(&mut conn, s).await;
+        conn.execute(&format!(
+            "CREATE TABLE {s}.items (id integer, v integer);
+             INSERT INTO {s}.items VALUES (1, 1), (2, 11), (3, 5), (4, 5);"
+        ))
+        .await
+        .unwrap();
+        let t = TableName::new(s, "items");
+        let columns = [t.column("id"), t.column("v")];
+        // The first folds distinct values together; the second tells the
+        // stored duplicates apart.
+        for (using, colliding) in [("v % 10", 4), ("id * 1", 0)] {
+            let changes = set(vec![
+                retype(&t, "v", "integer", "bigint", Some(using)),
+                unique(&t, &["v"]),
+            ]);
+            let report = preflight(&changes, &Default::default(), &[columns[1].clone()].into());
+            assert_eq!(collisions(&mut conn, &report).await, colliding, "{using}");
+            let ran = engine_takes(
+                &mut conn,
+                &format!(
+                    "ALTER TABLE {s}.items ALTER COLUMN v TYPE bigint USING {using};
+                     ALTER TABLE {s}.items ADD CONSTRAINT uq UNIQUE (v);"
+                ),
+            )
+            .await;
+            assert_eq!(ran.err(), (colliding > 0).then(|| "23505".to_owned()));
+            // Not certified, it may give other values when the plan runs.
+            unasked(&plain(&changes), "may give another value");
+        }
+        assert_eq!(temporary_objects(&mut conn).await, "0");
+        drop_schema(&mut conn, s).await;
+    }
+}
+
+#[tokio::test]
+#[ignore = "needs live PostgreSQL 16 and 18; run scripts/live-tests-pg.sh"]
+async fn a_key_over_an_added_generated_column_counts_what_it_computes() {
+    for server in servers() {
+        let mut conn = on(&server).await;
+        let s = "replay3442_key_generated";
+        fresh(&mut conn, s).await;
+        conn.execute(&format!(
+            "CREATE TABLE {s}.items (qty integer);
+             INSERT INTO {s}.items VALUES (1), (3), (2);
+             CREATE FUNCTION {s}.kept(integer) RETURNS integer LANGUAGE sql IMMUTABLE
+               AS 'SELECT $1';"
+        ))
+        .await
+        .unwrap();
+        let t = TableName::new(s, "items");
+        let held = [t.column("qty")];
+        let computed = |expression: String| {
+            set(vec![
+                add(
+                    &t,
+                    "g",
+                    "integer",
+                    ValueSource::Generated(Generated {
+                        expression,
+                        stored: true,
+                    }),
+                ),
+                unique(&t, &["g"]),
+            ])
+        };
+        for (expression, colliding) in [("qty % 2", 2), ("qty * 2", 0)] {
+            let report = asking(&mut conn, &computed(expression.to_owned()), &held).await;
+            assert_eq!(collisions(&mut conn, &report).await, colliding);
+            let ran = engine_takes(
+                &mut conn,
+                &format!(
+                    "ALTER TABLE {s}.items ADD COLUMN g integer
+                       GENERATED ALWAYS AS ({expression}) STORED;
+                     ALTER TABLE {s}.items ADD CONSTRAINT uq UNIQUE (g);"
+                ),
+            )
+            .await;
+            assert_eq!(ran.err(), (colliding > 0).then(|| "23505".to_owned()));
+        }
+        // A user routine's label is not what makes a value repeat.
+        let report = asking(&mut conn, &computed(format!("{s}.kept(qty)")), &held).await;
+        unasked(&report, "is not admitted");
+        assert_eq!(temporary_objects(&mut conn).await, "0");
+        drop_schema(&mut conn, s).await;
+    }
+}
+
+#[tokio::test]
+#[ignore = "needs live PostgreSQL 16 and 18; run scripts/live-tests-pg.sh"]
+async fn a_primary_key_after_a_conversion_counts_its_nulls_and_duplicates() {
+    for server in servers() {
+        let mut conn = on(&server).await;
+        let s = "replay3442_key_primary";
+        fresh(&mut conn, s).await;
+        conn.execute(&format!(
+            "CREATE TABLE {s}.dirty (v numeric);
+             INSERT INTO {s}.dirty VALUES (1.04), (1.01), (NULL);
+             CREATE TABLE {s}.clean (v numeric);
+             INSERT INTO {s}.clean VALUES (1.04), (2.01);"
+        ))
+        .await
+        .unwrap();
+        for (name, colliding, nulls) in [("dirty", 2, 1), ("clean", 0, 0)] {
+            let t = TableName::new(s, name);
+            let changes = set(vec![
+                retype(&t, "v", "numeric", "numeric(10,0)", None),
+                primary(&t, "v"),
+            ]);
+            let report = asking(&mut conn, &changes, &[]).await;
+            let counts = measure(&mut conn, &report.probes).await;
+            assert_eq!(one(&counts, "rows that would collide"), colliding);
+            assert_eq!(one(&counts, "existing NULLs in"), nulls, "{counts:#?}");
+            let ran = engine_takes(
+                &mut conn,
+                &format!(
+                    "ALTER TABLE {s}.{name} ALTER COLUMN v TYPE numeric(10,0);
+                     ALTER TABLE {s}.{name} ADD PRIMARY KEY (v);"
+                ),
+            )
+            .await;
+            assert_eq!(ran.is_ok(), colliding + nulls == 0, "{ran:?}");
+        }
+        assert_eq!(temporary_objects(&mut conn).await, "0");
+        drop_schema(&mut conn, s).await;
+    }
+}
+
+#[tokio::test]
+#[ignore = "needs live PostgreSQL 16 and 18; run scripts/live-tests-pg.sh"]
+async fn a_key_after_a_detach_does_not_count_the_detached_rows() {
+    for server in servers() {
+        let mut conn = on(&server).await;
+        let s = "replay3442_key_detached";
+        let p = TableName::new(s, "p");
+        let (first, moving) = (TableName::new(s, "p_1"), TableName::new(s, "p_2"));
+        let columns = || {
+            [("id", "integer"), ("v", "integer")]
+                .into_iter()
+                .map(|(name, of)| (name.into(), Column::new(ty(of))))
+                .collect()
+        };
+        let parent = pbps_model::Table {
+            partition_by: Some(pbps_model::PartitionBy {
+                strategy: Default::default(),
+                columns: vec!["id".into()],
+                external: false,
+            }),
+            columns: columns(),
+            ..Default::default()
+        };
+        let member = pbps_model::Table {
+            partition_of: Some(pbps_model::PartitionOf {
+                parent: p.clone(),
+                bound: pbps_model::PartitionBound::Default,
+                columns: Default::default(),
+            }),
+            ..Default::default()
+        };
+        for attaching in [false, true] {
+            fresh(&mut conn, s).await;
+            let second = if attaching {
+                format!("CREATE TABLE {s}.p_2 (id integer, v integer);")
+            } else {
+                format!("CREATE TABLE {s}.p_2 PARTITION OF {s}.p FOR VALUES FROM (10) TO (20);")
+            };
+            // Only the moving table holds duplicates.
+            conn.execute(&format!(
+                "CREATE TABLE {s}.p (id integer, v integer) PARTITION BY RANGE (id);
+                 CREATE TABLE {s}.p_1 PARTITION OF {s}.p FOR VALUES FROM (0) TO (10);
+                 {second}
+                 INSERT INTO {s}.p_1 VALUES (1, 1), (2, 1);
+                 INSERT INTO {s}.p_2 VALUES (11, 5), (11, 5);"
+            ))
+            .await
+            .unwrap();
+            let mut stored = pbps_model::Schema::default();
+            stored.tables.insert(p.clone(), parent.clone());
+            stored.tables.insert(first.clone(), member.clone());
+            stored.tables.insert(
+                moving.clone(),
+                if attaching {
+                    pbps_model::Table {
+                        partition_by: None,
+                        ..parent.clone()
+                    }
+                } else {
+                    member.clone()
+                },
+            );
+            let mut ids = pbps_model::IdsFile::default();
+            for (of, name) in [
+                ("t_aaaaaa", &p),
+                ("t_bbbbbb", &first),
+                ("t_cccccc", &moving),
+            ] {
+                ids.tables.insert(of.parse().unwrap(), name.clone());
+            }
+            ids.columns
+                .insert("c_aaaaaa".parse().unwrap(), p.column("id"));
+            ids.columns
+                .insert("c_bbbbbb".parse().unwrap(), p.column("v"));
+            let mut after = ids.clone();
+            for (of, column) in [("c_cccccc", "id"), ("c_dddddd", "v")] {
+                let own = if attaching { &mut ids } else { &mut after };
+                own.columns
+                    .insert(of.parse().unwrap(), moving.column(column));
+            }
+            let step = Change::Partition(if attaching {
+                PartitionChange::AttachPartition {
+                    uid: "t_cccccc".parse().unwrap(),
+                    table: moving.clone(),
+                    parent: p.clone(),
+                    bound: pbps_model::PartitionBound::Default,
+                    key: Vec::new(),
+                    shape: Box::new(member.clone()),
+                    rehearsal: None,
+                }
+            } else {
+                PartitionChange::DetachPartition {
+                    uid: "t_cccccc".parse().unwrap(),
+                    table: moving.clone(),
+                    parent: p.clone(),
+                    names: Vec::new(),
+                    shape: Box::new(pbps_model::Table {
+                        partition_by: None,
+                        ..parent.clone()
+                    }),
+                }
+            });
+            let changes = set(vec![step, unique(&p, &["id", "v"])]);
+            let names = PlanNames::of(&changes.changes, &after).unwrap();
+            let partitions = Partitions::of(&stored).renamed(&names);
+            let before = pbps_model::operation::Snapshot {
+                schema: &stored,
+                ids: &ids,
+            };
+            let report = Postgres::new().preflight_with_facts(
+                &names,
+                &partitions,
+                Some(before),
+                &Default::default(),
+            );
+            let colliding = if attaching { 2 } else { 0 };
+            assert_eq!(collisions(&mut conn, &report).await, colliding);
+            let moved = if attaching {
+                format!("ALTER TABLE {s}.p ATTACH PARTITION {s}.p_2 FOR VALUES FROM (10) TO (20);")
+            } else {
+                format!("ALTER TABLE {s}.p DETACH PARTITION {s}.p_2;")
+            };
+            let ran = engine_takes(
+                &mut conn,
+                &format!("{moved} ALTER TABLE {s}.p ADD CONSTRAINT uq UNIQUE (id, v);"),
+            )
+            .await;
+            assert_eq!(ran.err(), attaching.then(|| "23505".to_owned()));
+        }
+        drop_schema(&mut conn, s).await;
+    }
+}
+
+#[tokio::test]
+#[ignore = "needs live PostgreSQL 16 and 18; run scripts/live-tests-pg.sh"]
+async fn a_filtered_unique_index_after_a_rename_keeps_its_predicate() {
+    for server in servers() {
+        let mut conn = on(&server).await;
+        let s = "replay3442_key_filtered";
+        fresh(&mut conn, s).await;
+        conn.execute(&format!(
+            "CREATE TABLE {s}.items (k integer, cost integer, note text);
+             INSERT INTO {s}.items VALUES (1, 1, 'a'), (1, 2, 'b'), (2, -1, 'c'), (2, -2, 'd');
+             CREATE FUNCTION {s}.positive(integer) RETURNS boolean LANGUAGE sql IMMUTABLE
+               AS 'SELECT $1 > 0';
+             CREATE DOMAIN {s}.reading AS text
+               CHECK (current_setting('transaction_read_only') = 'on');"
+        ))
+        .await
+        .unwrap();
+        let t = TableName::new(s, "items");
+        let held = [t.column("k"), t.column("cost"), t.column("note")];
+        // A renamed column has its identity from the step, by its final name.
+        let beside = [t.column("k"), t.column("note")];
+        for (predicate, colliding) in [("price > 0", 2), ("price > 1", 0)] {
+            let changes = set(vec![
+                rename(&t, "cost", "price"),
+                filtered(&t, "k", predicate),
+            ]);
+            let report = asking(&mut conn, &changes, &beside).await;
+            assert_eq!(collisions(&mut conn, &report).await, colliding);
+            let ran = engine_takes(
+                &mut conn,
+                &format!(
+                    "ALTER TABLE {s}.items RENAME COLUMN cost TO price;
+                     CREATE UNIQUE INDEX uq ON {s}.items (k) WHERE {predicate};"
+                ),
+            )
+            .await;
+            assert_eq!(ran.err(), (colliding > 0).then(|| "23505".to_owned()));
+        }
+        // An added column the predicate does not read leaves the stored rows
+        // to answer it.
+        let changes = set(vec![
+            add(&t, "extra", "text", ValueSource::None),
+            filtered(&t, "k", "cost > 0"),
+        ]);
+        let report = asking(&mut conn, &changes, &held).await;
+        assert_eq!(collisions(&mut conn, &report).await, 2);
+        // A user routine after a conversion, and a domain whose check passes
+        // only where nothing can be written: the build refuses the second,
+        // which a count over a copy would call clean.
+        for (predicate, why) in [
+            (format!("{s}.positive(cost::integer)"), "is not admitted"),
+            (
+                format!("(note::{s}.reading) IS NOT NULL"),
+                "more than the row",
+            ),
+        ] {
+            let changes = set(vec![
+                retype(&t, "cost", "integer", "bigint", None),
+                filtered(&t, "k", &predicate),
+            ]);
+            let report = asking(&mut conn, &changes, &held).await;
+            unasked(&report, why);
+        }
+        let ran = engine_takes(
+            &mut conn,
+            &format!(
+                "CREATE UNIQUE INDEX uq ON {s}.items (k) WHERE (note::{s}.reading) IS NOT NULL;"
+            ),
+        )
+        .await;
+        assert_eq!(ran.err(), Some("23514".to_owned()));
+        assert_eq!(temporary_objects(&mut conn).await, "0");
+        drop_schema(&mut conn, s).await;
+    }
+}
+
+#[tokio::test]
+#[ignore = "needs live PostgreSQL 16 and 18; run scripts/live-tests-pg.sh"]
+async fn a_unique_key_over_the_copy_bound_is_unchecked_while_the_conversion_is_judged() {
+    for server in servers() {
+        let mut conn = on(&server).await;
+        let s = "replay3442_key_bound";
+        fresh(&mut conn, s).await;
+        // A few megabytes on disk, of which the key is a few kilobytes.
+        conn.execute(&format!(
+            "CREATE TABLE {s}.items (v varchar(20), pad text) WITH (autovacuum_enabled = false);
+             INSERT INTO {s}.items
+               SELECT g, repeat('x', 1000) FROM pg_catalog.generate_series(1, 2000) AS g;"
+        ))
+        .await
+        .unwrap();
+        let t = TableName::new(s, "items");
+        let changes = set(vec![
+            retype(&t, "v", "varchar(20)", "varchar(10)", None),
+            unique(&t, &["v"]),
+        ]);
+        let report = asking(&mut conn, &changes, &[]).await;
+        let pour = key_copy(&report);
+        let reason = |answer: ProbeAnswer| match answer {
+            ProbeAnswer::Unchecked { reason } => reason,
+            other @ (ProbeAnswer::Counted { .. }
+            | ProbeAnswer::Refused { .. }
+            | ProbeAnswer::AtApply) => panic!("{other:?}"),
+        };
+        let counted = ProbeAnswer::Counted {
+            totals: vec![0],
+            complete: true,
+        };
+        // Under the bound on disk, it is asked without statistics.
+        assert_eq!(conn.pour(&pour).await.unwrap(), counted);
+        // Over it, the estimate needs them.
+        let why = reason(conn.pour(&bounded(&pour, 1 << 20)).await.unwrap());
+        assert!(why.contains("no statistics"), "{why}");
+        conn.execute(&format!("ANALYZE {s}.items;")).await.unwrap();
+        // The copy of the key alone is under it, though the table is not.
+        assert_eq!(conn.pour(&bounded(&pour, 1 << 20)).await.unwrap(), counted);
+        let why = reason(conn.pour(&bounded(&pour, 32 << 10)).await.unwrap());
+        assert!(
+            why.contains("estimated at") && why.contains("max_preflight_copy_mb"),
+            "{why}"
+        );
+        // The conversion answers row by row, so no size stops it.
+        let converted = report
+            .probes
+            .iter()
+            .find(|p| p.description.starts_with("the conversion of"))
+            .and_then(|p| p.pour.as_deref())
+            .expect("poured");
+        assert!(
+            !converted.batches.contains("1073741824"),
+            "{}",
+            converted.batches
+        );
+        assert!(matches!(
+            conn.pour(converted).await.unwrap(),
+            ProbeAnswer::Counted { complete: true, .. }
+        ));
+        // With nothing converted first, the stored table is counted and
+        // nothing is copied.
+        let alone = asking(&mut conn, &set(vec![unique(&t, &["v"])]), &[t.column("v")]).await;
+        assert!(alone.probes.iter().all(|p| p.pour.is_none()), "{alone:#?}");
+        assert_eq!(temporary_objects(&mut conn).await, "0");
+        drop_schema(&mut conn, s).await;
+    }
+}
+
+#[tokio::test]
+#[ignore = "needs live PostgreSQL 16 and 18; run scripts/live-tests-pg.sh"]
+async fn a_partitioned_tables_leaves_are_summed_against_the_copy_bound() {
+    for server in servers() {
+        let mut conn = on(&server).await;
+        let s = "replay3442_key_leaves";
+        fresh(&mut conn, s).await;
+        conn.execute(&format!(
+            "CREATE TABLE {s}.p (id integer, v text) PARTITION BY RANGE (id);
+             CREATE TABLE {s}.p_1 PARTITION OF {s}.p FOR VALUES FROM (0) TO (10000);
+             CREATE TABLE {s}.p_2 PARTITION OF {s}.p FOR VALUES FROM (10000) TO (20000);
+             INSERT INTO {s}.p SELECT g, repeat('x', 1000) || g
+               FROM pg_catalog.generate_series(1, 2000) AS g;
+             INSERT INTO {s}.p SELECT 10000 + g, repeat('x', 1000) || g
+               FROM pg_catalog.generate_series(1, 2000) AS g;
+             ANALYZE {s}.p;"
+        ))
+        .await
+        .unwrap();
+        let bound: i64 = 3 << 20;
+        // Each partition alone is under the bound, and the two are not.
+        assert_eq!(
+            text(
+                &mut conn,
+                &format!(
+                    "SELECT (max(b) < {bound} AND sum(b) > {bound})::text FROM (
+                       SELECT pg_catalog.pg_table_size(c) AS b FROM pg_catalog.unnest(
+                         ARRAY['{s}.p_1', '{s}.p_2']::pg_catalog.regclass[]) AS c) AS sizes"
+                )
+            )
+            .await,
+            "true"
+        );
+        let t = TableName::new(s, "p");
+        let changes = set(vec![
+            retype(&t, "v", "text", "varchar(2000)", None),
+            unique(&t, &["id", "v"]),
+        ]);
+        let report = asking(&mut conn, &changes, &[t.column("id")]).await;
+        let pour = key_copy(&report);
+        let ProbeAnswer::Unchecked { reason } = conn.pour(&bounded(&pour, bound)).await.unwrap()
+        else {
+            panic!("the leaves together are over the bound");
+        };
+        assert!(reason.contains("estimated at"), "{reason}");
+        assert!(matches!(
+            conn.pour(&pour).await.unwrap(),
+            ProbeAnswer::Counted { complete: true, .. }
+        ));
+        drop_schema(&mut conn, s).await;
+    }
+}
+
+#[tokio::test]
+#[ignore = "needs live PostgreSQL 16 and 18; run scripts/live-tests-pg.sh"]
+async fn a_key_copy_under_row_security_or_an_event_trigger_is_unchecked() {
+    for server in servers() {
+        let mut conn = on(&server).await;
+        let s = "replay3442_key_filtered_rows";
+        let owner = "replay3442_key_owner";
+        fresh(&mut conn, s).await;
+        conn.execute(&format!(
+            "DROP ROLE IF EXISTS {owner}; CREATE ROLE {owner} NOLOGIN;
+             CREATE TABLE {s}.items (v integer);
+             INSERT INTO {s}.items VALUES (1), (1);
+             ALTER TABLE {s}.items OWNER TO {owner};
+             GRANT USAGE ON SCHEMA {s} TO {owner};
+             ALTER TABLE {s}.items ENABLE ROW LEVEL SECURITY;
+             ALTER TABLE {s}.items FORCE ROW LEVEL SECURITY;"
+        ))
+        .await
+        .unwrap();
+        let t = TableName::new(s, "items");
+        let changes = set(vec![
+            retype(&t, "v", "integer", "bigint", None),
+            unique(&t, &["v"]),
+        ]);
+        let report = asking(&mut conn, &changes, &[]).await;
+        let pour = key_copy(&report);
+        assert_eq!(
+            conn.pour(&pour).await.unwrap(),
+            ProbeAnswer::Counted {
+                totals: vec![2],
+                complete: true
+            }
+        );
+        conn.execute(&format!("SET ROLE {owner}")).await.unwrap();
+        let ProbeAnswer::Unchecked { reason } = conn.pour(&pour).await.unwrap() else {
+            panic!("row security filters the owner");
+        };
+        assert!(reason.contains("row security"), "{reason}");
+        conn.execute("RESET ROLE").await.unwrap();
+        drop_schema(&mut conn, s).await;
+        conn.execute(&format!("DROP ROLE {owner}")).await.unwrap();
+    }
+    let mut db = TestDb::create("replay3442_key_trigger").await;
+    let conn = &mut db.conn;
+    conn.execute(
+        "CREATE TABLE public.items (v integer);
+         CREATE SEQUENCE public.seen;
+         CREATE FUNCTION public.counting() RETURNS event_trigger LANGUAGE plpgsql
+           AS $$ BEGIN PERFORM pg_catalog.nextval('public.seen'); END $$;
+         CREATE EVENT TRIGGER counting ON ddl_command_start WHEN TAG IN ('CREATE TABLE AS')
+           EXECUTE FUNCTION public.counting();",
+    )
+    .await
+    .unwrap();
+    let t = TableName::new("public", "items");
+    let changes = set(vec![
+        retype(&t, "v", "integer", "bigint", None),
+        unique(&t, &["v"]),
+    ]);
+    let report = asking(conn, &changes, &[]).await;
+    let ProbeAnswer::Unchecked { reason } = conn.pour(&key_copy(&report)).await.unwrap() else {
+        panic!("an event trigger would run");
+    };
+    assert!(reason.contains("event trigger"), "{reason}");
+    assert_eq!(
+        text(conn, "SELECT is_called::text FROM public.seen").await,
+        "false"
+    );
+    db.drop().await;
 }

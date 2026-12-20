@@ -1,4 +1,4 @@
-//! What each earlier step does to a later `NOT NULL`, conversion or `CHECK`
+//! What each earlier step does to a later `NOT NULL`, conversion, `CHECK` or key
 //! (ADR-0021), asked through the public pre-flight as apply asks it, with the
 //! read sets the engine would answer written out.
 
@@ -14,8 +14,8 @@ use pbps_dialect::{ApplyFacts, Dialect, Preflight, Probe, ReadSet};
 use pbps_model::plan_names::PlanNames;
 use pbps_model::{
     Change, ChangeSet, CheckConstraint, Column, ColumnChange, ColumnRef, ColumnType,
-    ConstraintChange, EnumRebuildStep, Generated, ManagedType, PlannedChange, RowChange, TableName,
-    TypeChange, TypeValueChange, Uid, UidKind, ValueChange, ValueSource,
+    ConstraintChange, EnumRebuildStep, Generated, IndexChange, ManagedType, PlannedChange,
+    RowChange, TableName, TypeChange, TypeValueChange, Uid, UidKind, ValueChange, ValueSource,
 };
 use std::collections::BTreeSet;
 
@@ -1237,4 +1237,422 @@ fn a_check_after_written_rows_keeps_the_answer_it_had() {
         reading(&["qty"]),
     );
     assert!(left(&out).contains("retyped columns"), "{out:#?}");
+}
+
+const UNIQUE: &str = "rows that would collide under the new unique constraint uq";
+const INDEX: &str = "rows that would collide under the new unique index ix";
+
+fn unique(columns: &[&str]) -> Change {
+    Change::Constraint(ConstraintChange::AddUnique {
+        table: t(),
+        name: "uq".into(),
+        constraint: pbps_model::UniqueConstraint {
+            columns: columns.iter().map(|c| (*c).into()).collect(),
+            storage_parameters: Default::default(),
+            filegroup: None,
+        },
+        clustered: false,
+    })
+}
+
+fn index(column: &str, unique: bool, filter: Option<&str>) -> Change {
+    Change::Index(IndexChange::AddIndex {
+        table: t(),
+        name: "ix".into(),
+        index: Box::new(pbps_model::Index {
+            columns: vec![pbps_model::IndexColumn {
+                key: pbps_model::IndexKey::Column(column.into()),
+                descending: false,
+                opclass: None,
+                collation: None,
+                opclass_parameters: Default::default(),
+            }],
+            include: vec![],
+            unique,
+            filter: filter.map(str::to_owned),
+            method: Default::default(),
+            storage_parameters: Default::default(),
+            filegroup: None,
+        }),
+        clustered: false,
+        rehearsal: None,
+    })
+}
+
+/// The pour a key's counts hang on.
+fn whole<'a>(report: &'a Preflight, count: &str) -> &'a pbps_dialect::Pour {
+    report
+        .probes
+        .iter()
+        .filter_map(|p| p.pour.as_deref())
+        .find(|pour| pour.counts.iter().any(|c| c.description == count))
+        .unwrap_or_else(|| panic!("{report:#?}"))
+}
+
+/// The statement of the one probe described `count`, not poured.
+fn plain<'a>(report: &'a Preflight, count: &str) -> &'a str {
+    let probe = report
+        .probes
+        .iter()
+        .find(|p| p.description == count)
+        .unwrap_or_else(|| panic!("{report:#?}"));
+    assert!(probe.pour.is_none(), "{report:#?}");
+    &probe.sql
+}
+
+fn unasked<'a>(report: &'a Preflight, about: &str) -> &'a str {
+    &report
+        .unchecked
+        .iter()
+        .find(|u| u.description.contains(about))
+        .unwrap_or_else(|| panic!("{report:#?}"))
+        .reason
+}
+
+#[test]
+fn a_key_no_earlier_step_changes_is_counted_as_before() {
+    let alone = report(vec![unique(&["qty"])]);
+    let before = plain(&alone, UNIQUE);
+    for earlier in [
+        retype("price", "numeric(10,2)", "numeric(10,0)", None),
+        add("note", Column::new(ty("text"))),
+        delete(),
+    ] {
+        let out = report(vec![earlier.clone(), unique(&["qty"])]);
+        let probe = out
+            .probes
+            .iter()
+            .find(|p| p.description == UNIQUE)
+            .unwrap_or_else(|| panic!("{out:#?}"));
+        assert!(probe.pour.is_none(), "{out:#?}");
+        // Written rows keep their own projection of the same key.
+        if !matches!(earlier, Change::Row(_)) {
+            assert_eq!(probe.sql, before);
+        }
+    }
+
+    // The same key after its column is converted is counted on the converted
+    // values, poured whole.
+    let out = report(vec![
+        retype("qty", "bigint", "integer", None),
+        unique(&["qty"]),
+    ]);
+    let pour = whole(&out, UNIQUE);
+    assert!(
+        pour.counts[0]
+            .sql
+            .contains("FROM pg_temp.pbps_pour AS \"items\""),
+        "{}",
+        pour.counts[0].sql
+    );
+    // A state the pour stops on is the conversion's to refuse.
+    assert!(pour.refusing.is_empty(), "{pour:#?}");
+    assert!(
+        out.probes
+            .iter()
+            .any(|p| p.description == "the rows the new unique constraint uq compares"),
+        "{out:#?}"
+    );
+}
+
+#[test]
+fn only_a_whole_copy_is_bounded() {
+    let bound = "WHEN h.bytes <= 1073741824 THEN NULL";
+    let converted = || retype("qty", "bigint", "integer", None);
+    for key in [unique(&["qty"]), index("qty", true, None)] {
+        let count = if matches!(key, Change::Index(_)) {
+            INDEX
+        } else {
+            UNIQUE
+        };
+        let out = report(vec![converted(), key]);
+        let pour = whole(&out, count);
+        assert!(pour.batches.contains(bound), "{}", pour.batches);
+        // One batch with every page in it.
+        assert!(!pour.batches.contains("cuts"), "{}", pour.batches);
+        assert!(
+            pour.batches.contains("max_preflight_copy_mb (1024 MB)")
+                && pour
+                    .batches
+                    .contains("s.attname = ANY(ARRAY[E'qty']::pg_catalog.name[])"),
+            "{}",
+            pour.batches
+        );
+    }
+    // The project's bound replaces the default.
+    let out = report_with(
+        vec![converted(), unique(&["qty"])],
+        &ApplyFacts {
+            copy_bound_mb: Some(3),
+            ..Default::default()
+        },
+    );
+    let batches = &whole(&out, UNIQUE).batches;
+    assert!(
+        batches.contains("WHEN h.bytes <= 3145728 THEN NULL")
+            && batches.contains("max_preflight_copy_mb (3 MB)"),
+        "{batches}"
+    );
+    // A literal default has no statistics, so its length stands for it.
+    let out = report(vec![
+        add(
+            "state",
+            valued("text", ValueSource::Default("'new'::text".into())),
+        ),
+        unique(&["state"]),
+    ]);
+    let batches = &whole(&out, UNIQUE).batches;
+    assert!(
+        batches.contains("SELECT 28 + 11 +") && batches.contains("w.found < 0"),
+        "{batches}"
+    );
+    // Negative: a question each row answers for itself goes in batches, and
+    // no size stops it.
+    let out = report(vec![converted(), tighten("qty"), check("qty > 0")]);
+    for pour in out.probes.iter().filter_map(|p| p.pour.as_deref()) {
+        assert!(
+            pour.batches.contains("cuts") && !pour.batches.contains("max_preflight_copy_mb"),
+            "{}",
+            pour.batches
+        );
+    }
+}
+
+#[test]
+fn a_primary_key_over_a_copy_counts_its_nulls_beside_its_duplicates() {
+    let key = Change::Constraint(ConstraintChange::SetPrimaryKey {
+        table: t(),
+        from: None,
+        to: Some(pbps_model::PrimaryKey {
+            name: None,
+            columns: vec!["qty".into(), "price".into()],
+            storage_parameters: Default::default(),
+            filegroup: None,
+        }),
+        nonclustered: false,
+    });
+    let out = report(vec![retype("qty", "bigint", "integer", None), key]);
+    let pour = whole(&out, "rows that would collide under the new primary key");
+    let counted: Vec<&str> = pour.counts.iter().map(|c| c.description.as_str()).collect();
+    assert_eq!(counted.len(), 3, "{counted:?}");
+    assert!(
+        counted[0].starts_with("existing NULLs in app.items.qty,")
+            && counted[1].starts_with("existing NULLs in app.items.price,"),
+        "{counted:?}"
+    );
+}
+
+#[test]
+fn a_key_after_a_recorded_conversion_is_poured_only_when_certified() {
+    let changes = || {
+        vec![
+            retype("price", "bigint", "smallint", Some("price::smallint")),
+            unique(&["price"]),
+        ]
+    };
+    let out = report(changes());
+    assert!(
+        unasked(&out, "uq").contains("may give another value"),
+        "{out:#?}"
+    );
+    let certified = report_certified(changes(), &[t().column("price")].into());
+    let pour = whole(&certified, UNIQUE);
+    assert!(
+        pour.rows.contains("SELECT (price::smallint\n) FROM"),
+        "{}",
+        pour.rows
+    );
+}
+
+#[test]
+fn a_generated_column_a_key_reads_is_asked() {
+    let generated = || {
+        add(
+            "twice",
+            valued(
+                "integer",
+                ValueSource::Generated(Generated {
+                    expression: "qty * 2".into(),
+                    stored: true,
+                }),
+            ),
+        )
+    };
+    let asked_at = |changes: Vec<Change>| -> Vec<usize> {
+        let set = planned(changes);
+        let ids = plan_fixture::ids(&set);
+        let names = PlanNames::of(&set.changes, &ids).unwrap();
+        super::asks(&names, &Default::default(), None)
+            .into_iter()
+            .map(|(step, _)| step)
+            .collect()
+    };
+    assert_eq!(asked_at(vec![generated(), unique(&["twice"])]), [0]);
+    assert_eq!(asked_at(vec![generated(), index("twice", true, None)]), [0]);
+    // Negative: a plain index compares nothing.
+    assert_eq!(
+        asked_at(vec![generated(), index("twice", false, None)]),
+        [0usize; 0]
+    );
+    // With the answer, the key is counted over what the engine computes.
+    let out = report_holding(
+        &["qty"],
+        vec![generated(), unique(&["twice"])],
+        &answers(vec![(0, reading(&["qty"]))]),
+    );
+    let pour = whole(&out, UNIQUE);
+    assert!(
+        pour.rows.contains("SELECT (qty * 2\n) FROM"),
+        "{}",
+        pour.rows
+    );
+}
+
+#[test]
+fn a_filtered_unique_index_is_asked_and_held_to_the_check_rules() {
+    let filtered = |predicate: &str| index("qty", true, Some(predicate));
+    let converted = || retype("price", "bigint", "integer", None);
+
+    // Asked like a check, purity test included.
+    let set = planned(vec![converted(), filtered("price > 0")]);
+    let ids = plan_fixture::ids(&set);
+    let names = PlanNames::of(&set.changes, &ids).unwrap();
+    let asks = super::asks(&names, &Default::default(), None);
+    let [(1, Ok(ask))] = asks.as_slice() else {
+        panic!("{} asks", asks.len());
+    };
+    assert!(
+        ask.statements
+            .iter()
+            .any(|sql| sql.contains("CHECK (price > 0\n) NOT VALID")),
+        "{:#?}",
+        ask.statements
+    );
+    assert!(ask.pure.is_some());
+
+    // The predicate's column and the key are copied, and the predicate narrows
+    // the copy.
+    let out = asked(
+        vec![converted(), filtered("price > 0")],
+        reading(&["price"]),
+    );
+    let pour = whole(&out, INDEX);
+    assert!(pour.rows.contains("(\"price\", \"qty\")"), "{}", pour.rows);
+    assert!(
+        pour.counts[0].sql.contains(
+            "FROM (SELECT * FROM pg_temp.pbps_pour AS \"items\" WHERE (price > 0\n)) AS pbps_kept"
+        ),
+        "{}",
+        pour.counts[0].sql
+    );
+
+    // Each of the check's refusals.
+    let whole_row = ReadSet {
+        beyond: true,
+        ..Default::default()
+    };
+    let out = asked(vec![converted(), filtered("items IS NOT NULL")], whole_row);
+    assert!(unasked(&out, "ix").contains("whole row"), "{out:#?}");
+    let relabelled_read = ReadSet {
+        enums: [("app".to_owned(), "state".to_owned())].into(),
+        ..reading(&["price"])
+    };
+    let out = asked(vec![relabelled(), filtered("price > 0")], relabelled_read);
+    assert!(unasked(&out, "ix").contains("renames labels"), "{out:#?}");
+    let impure = || ReadSet {
+        impure: true,
+        ..reading(&["price"])
+    };
+    let out = asked(vec![converted(), filtered("price > 0")], impure());
+    assert!(
+        unasked(&out, "ix").contains("more than the row"),
+        "{out:#?}"
+    );
+    // An impure predicate nothing changes keeps the count it had.
+    let alone = report(vec![filtered("price > 0")]);
+    let before = plain(&alone, INDEX);
+    let out = asked(vec![filtered("price > 0")], impure());
+    assert_eq!(plain(&out, INDEX), before);
+
+    // A rename reads the stored values under the names the plan uses.
+    let out = asked(
+        vec![rename("cost", "price"), filtered("price > 0")],
+        reading(&["price"]),
+    );
+    let sql = plain(&out, INDEX);
+    assert!(
+        sql.contains("SELECT \"cost\" AS \"price\"") && sql.contains("WHERE (price > 0\n)"),
+        "{sql}"
+    );
+
+    // A column no one reads is added: the stored rows still answer.
+    let note = || add("note", Column::new(ty("text")));
+    let out = asked(vec![note(), filtered("price > 0")], reading(&["price"]));
+    let sql = plain(&out, INDEX);
+    assert!(
+        sql.contains("FROM (SELECT * FROM \"app\".\"items\" WHERE (price > 0\n)) AS pbps_kept"),
+        "{sql}"
+    );
+    // Negative: without the answer nothing says so.
+    let out = report(vec![note(), filtered("price > 0")]);
+    assert!(
+        unasked(&out, "ix").contains("cannot be evaluated"),
+        "{out:#?}"
+    );
+    // Negative: past a conversion it waits for the answer.
+    let out = report(vec![converted(), filtered("price > 0")]);
+    assert_eq!(out.at_apply, [INDEX], "{out:#?}");
+}
+
+#[test]
+fn a_check_naming_a_rebuilt_type_on_an_untouched_table_waits_for_its_read_set() {
+    let elsewhere: TableName = "app.other".parse().unwrap();
+    let moved = || {
+        rebuild(EnumRebuildStep::Retype {
+            column_uid: uid("kind"),
+            column: elsewhere.column("kind"),
+            to: ty("app.state"),
+            array: false,
+            values: Box::new(ValueChange::Relabel {
+                removed: Vec::new(),
+            }),
+        })
+    };
+    let naming = || check("enum_first(NULL::app.state)::text = 'b'");
+    let steps = |last: Change| vec![replaced(&["b", "a"]), moved(), last];
+
+    let out = report(steps(naming()));
+    assert_eq!(
+        out.at_apply,
+        ["rows that violate the new check items_check"],
+        "{out:#?}"
+    );
+    let named = ReadSet {
+        named: [("app".to_owned(), "state".to_owned())].into(),
+        ..Default::default()
+    };
+    let out = asked(steps(naming()), named);
+    assert!(left(&out).contains("names a type"), "{out:#?}");
+
+    // Negative: without the rebuild the same check is counted.
+    stored(&report(vec![naming()]));
+    // Negative: a whole row of a table the rebuild does not touch is the
+    // stored one.
+    let whole_row = ReadSet {
+        beyond: true,
+        ..Default::default()
+    };
+    stored(&asked(steps(check("items IS NOT NULL")), whole_row));
+    // The read set is asked for, though no step touches the check's table.
+    let asked_at = |changes: Vec<Change>| -> Vec<usize> {
+        let set = planned(changes);
+        let ids = plan_fixture::ids(&set);
+        let names = PlanNames::of(&set.changes, &ids).unwrap();
+        super::asks(&names, &Default::default(), None)
+            .into_iter()
+            .map(|(step, _)| step)
+            .collect()
+    };
+    assert_eq!(asked_at(steps(naming())), [2]);
+    assert!(asked_at(vec![naming()]).is_empty());
 }

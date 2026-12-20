@@ -171,6 +171,10 @@ as it is (DEC-3406.4).
 There is no `ids_file` key: the single identity file it named is not read, and a
 `pbps.yml` that names it is refused as an unknown key, by name (5.4).
 
+`max_preflight_copy_mb:` bounds the copy PostgreSQL's pre-flight makes to
+compare rows with each other, in megabytes, 1,024 when absent (7.5, ADR-0021).
+Other engines do not read it.
+
 `partition_runway:` sets how far ahead of its rows a RANGE-partitioned table's
 partitions must run before `doctor` warns that they are running out (9.5): a
 count of partitions (`3`) or, for a date or time key, a width in the grammar of
@@ -2796,7 +2800,7 @@ pre-migration checks are hand-written SQL):
 | Risk class | Probe |
 |---|---|
 | `not-null` | Count existing NULLs when tightening a column, over the rows the plan's own row writes and deletes on its table leave; for a new required column with no DEFAULT/IDENTITY, count every existing row that lacks a value |
-| `constraint` | Count the rows that violate the new UNIQUE / FK / CHECK, or collide under the new unique index — over the rows a filtered index keeps, where its predicate can be asked |
+| `constraint` | Count the rows that violate the new UNIQUE / FK / CHECK, or collide under the new unique index — over the rows a filtered index keeps, where its predicate can be asked. On PostgreSQL, a unique key or index over values an earlier step changes is counted on a copy of them, poured whole; a copy estimated over `max_preflight_copy_mb` is not made and the key is unchecked (ADR-0021, DEC-3442.11) |
 | `narrowing` | Count the values that fail or truncate under conversion. On PostgreSQL, a conversion of the stored values is instead asked of the engine: the rows are poured into an empty copy of the new type, in a transaction that is rolled back (ADR-0021); `inet -> cidr` and an enum's removed labels keep their count (DEC-3442.2) |
 | `rename` | The impact queries of 7.4 |
 

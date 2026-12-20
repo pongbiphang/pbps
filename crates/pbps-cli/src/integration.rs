@@ -1648,6 +1648,37 @@ mod tests {
         }
     }
 
+    /// The configuration schema and the loader agree on
+    /// `max_preflight_copy_mb:` (#3442): a whole number of megabytes.
+    #[test]
+    fn config_schema_and_loader_agree_on_the_preflight_copy_bound() {
+        let validator = jsonschema::validator_for(&schema(SchemaKind::Config)).unwrap();
+        let parsed = |config: &serde_json::Value| {
+            pbps_config::Config::parse(&config.to_string(), std::path::Path::new("pbps.yml"))
+        };
+        for (value, bound) in [
+            (serde_json::json!(1), Some(1)),
+            (serde_json::json!(0), Some(0)),
+            (serde_json::json!(4096), Some(4096)),
+        ] {
+            let config = serde_json::json!({"dialect": "postgres", "max_preflight_copy_mb": value});
+            assert!(validator.is_valid(&config), "schema: {value}");
+            assert_eq!(parsed(&config).unwrap().max_preflight_copy_mb, bound);
+        }
+        for value in [
+            serde_json::json!(-1),
+            serde_json::json!(1.5),
+            serde_json::json!("1GB"),
+        ] {
+            let config = serde_json::json!({"dialect": "postgres", "max_preflight_copy_mb": value});
+            assert!(!validator.is_valid(&config), "schema: {value}");
+            assert!(parsed(&config).is_err(), "loader: {value}");
+        }
+        // Absent stays absent: the pre-flight has the default.
+        let absent = serde_json::json!({"dialect": "postgres"});
+        assert_eq!(parsed(&absent).unwrap().max_preflight_copy_mb, None);
+    }
+
     /// The point of generating rather than writing: the words a user types come
     /// from the enum the loader converts into.
     #[test]

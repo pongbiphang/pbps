@@ -947,6 +947,11 @@ pub struct Preflight {
     /// reads has to be asked first, in a transaction that is not read-only
     /// (ADR-0021, DEC-3442.4).
     pub at_apply: Vec<String>,
+    /// A step that rebuilds a type changes what its column may hold, or asks
+    /// something of its rows. It decides whether planning against the database
+    /// runs these probes too, so that only the dialect says where rows are
+    /// asked about (DEC-3442.6).
+    pub rebuild_asks: bool,
 }
 
 /// Facts about a plan read from the engine at apply, which a probe may rely
@@ -959,6 +964,9 @@ pub struct ApplyFacts {
     /// What the expression a step introduces reads, keyed by the step's
     /// position in the plan. `Err` is why the engine could not say.
     pub reads: BTreeMap<usize, Result<ReadSet, String>>,
+    /// The project's `max_preflight_copy_mb`: the most a copy made to compare
+    /// rows with each other may take. `None` is the dialect's default.
+    pub copy_bound_mb: Option<u32>,
 }
 
 /// What an expression reads and reaches, as the engine bound it.

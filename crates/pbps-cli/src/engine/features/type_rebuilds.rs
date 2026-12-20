@@ -87,9 +87,10 @@ pub(crate) trait Feature<E: crate::emission::Engine + PlanningDialect> {
         recorded_ids: &IdsFile,
     ) -> anyhow::Result<BTreeSet<ModuleId>>;
 
-    /// Counts, by the same probes apply runs, the rows an enum retype or a
-    /// narrower domain base would strand, so the plan is refused by name and
-    /// with a count before anything is written (DEC-1635.7, DEC-1635.9).
+    /// Counts, by the same probes apply runs, the rows a type rebuild's retype
+    /// asks about — a removed label, a narrower domain base, a duplicate under
+    /// a new collation — so the plan is refused by name and with a count before
+    /// anything is written (DEC-1635.7, DEC-1635.9, DEC-3442.6).
     /// `Ok(None)` when the plan asks nothing of the rows; the outer error is
     /// the plan's names failing to resolve, and the inner result is the
     /// probes' own, which neutral code keeps until it has recorded the notes
@@ -154,8 +155,8 @@ pub(crate) async fn probe_stranded_rows<E: Features>(
 }
 
 /// Whether the plan retypes an enum so that rows could be stranded: a cast that
-/// changes the labels' meaning, or a relabel that removes one. PostgreSQL counts
-/// the rows only then, and SQLite, which cannot count them, refuses only then.
+/// changes the labels' meaning, or a relabel that removes one. SQLite, which
+/// cannot count them, refuses only then; PostgreSQL asks its dialect instead.
 fn enum_retype_strands_rows(changes: &ChangeSet) -> bool {
     changes.changes.iter().any(|p| {
         matches!(&p.change, pbps_model::Change::TypeValue(pbps_model::TypeValueChange::EnumRebuild {
@@ -237,7 +238,7 @@ impl Feature<pbps_pg::Postgres> for Postgres {
         Ok(census.rebuild)
     }
 
-    /// Runs apply's probes when an enum retype could strand rows.
+    /// Runs apply's probes when the dialect says a rebuild asks something.
     async fn probe_stranded_rows(
         dialect: &pbps_pg::Postgres,
         conn: &mut Conn,
@@ -246,27 +247,43 @@ impl Feature<pbps_pg::Postgres> for Postgres {
         frame: Frame<'_>,
         progress: Option<&Progress>,
     ) -> anyhow::Result<Option<anyhow::Result<()>>> {
-        // Rows that hold a label an enum rebuild removes, or that a domain's
-        // narrower base cannot hold, are counted now, by the same probes the
+        // What a rebuild asks of the rows is asked now, by the same probes the
         // apply runs, so the plan is refused by name and with a count before
-        // anything is written (DEC-1635.7, DEC-1635.9). A conversion the
-        // engine judges on a copy is the exception: the plan makes no copy,
-        // and apply asks it before anything runs (ADR-0021).
-        if !enum_retype_strands_rows(changes) {
+        // anything is written (DEC-1635.7, DEC-1635.9). What is judged on a
+        // copy is the exception: the plan makes no copy, and apply asks it
+        // before anything runs (ADR-0021).
+        let retypes = changes.changes.iter().any(|p| {
+            matches!(
+                &p.change,
+                pbps_model::Change::TypeValue(pbps_model::TypeValueChange::EnumRebuild {
+                    step: pbps_model::EnumRebuildStep::Retype { .. },
+                    ..
+                })
+            )
+        });
+        if !retypes {
             return Ok(None);
         }
         let names = pbps_model::plan_names::PlanNames::of(&changes.changes, frame.written.ids)?;
+        let partitions = crate::deploy::probe_partitions(frame.recorded.schema, &names);
+        let before = pbps_model::operation::Snapshot {
+            schema: frame.recorded.schema,
+            ids: frame.recorded.ids,
+        };
+        if !dialect
+            .preflight_with_sources(&names, &partitions, before)
+            .rebuild_asks
+        {
+            return Ok(None);
+        }
         Ok(Some(
             crate::deploy::run_probes_observed(
                 conn,
                 admission,
                 dialect,
                 &names,
-                &crate::deploy::probe_partitions(frame.recorded.schema, &names),
-                Some(pbps_model::operation::Snapshot {
-                    schema: frame.recorded.schema,
-                    ids: frame.recorded.ids,
-                }),
+                &partitions,
+                Some(before),
                 None,
                 progress,
             )
@@ -722,17 +739,53 @@ mod tests {
     }
 
     #[test]
-    fn postgres_probes_only_a_retype_that_can_strand_rows() {
+    fn postgres_probes_only_where_the_dialect_says_a_rebuild_asks() {
         let (_tmp, mut conn) = TempDb::create();
         let postgres = pbps_pg::Postgres::new();
-        for changes in stranding_nothing() {
+        // Without a retype no name is resolved and nothing is asked.
+        for changes in [
+            ChangeSet::default(),
+            plan([domain_alteration()]),
+            plan([create(&["sad"])]),
+        ] {
             assert!(
                 probe(&postgres, &mut conn, &IdsFile::default(), &changes)
                     .expect("nothing to probe")
                     .is_none()
             );
         }
-        for changes in stranding() {
+        let onto = |checks: &[&str]| {
+            rebuild(EnumRebuildStep::Create {
+                definition: Box::new(ManagedType::Domain {
+                    base: "integer".parse().expect("base type"),
+                    not_null: false,
+                    default: None,
+                    checks: checks
+                        .iter()
+                        .map(|expression| ("positive".into(), (*expression).to_owned()))
+                        .collect(),
+                    collation: None,
+                }),
+                removed: Vec::new(),
+                ordinal: 0,
+                over: None,
+                why: None,
+            })
+        };
+        let same_base = |checks| plan([onto(checks), retype(cast("integer", "integer"))]);
+        for changes in [
+            plan([retype(relabel(&[]))]),
+            plan([retype(cast("text", "text"))]),
+            same_base(&[]),
+        ] {
+            assert!(
+                probe(&postgres, &mut conn, &retyped_ids(), &changes)
+                    .expect("the plan's names resolve")
+                    .is_none(),
+                "{changes:?}"
+            );
+        }
+        for changes in stranding().into_iter().chain([same_base(&["VALUE > 0"])]) {
             let error = probe(&postgres, &mut conn, &retyped_ids(), &changes)
                 .expect("the plan's names resolve")
                 .expect("the rows are asked about")

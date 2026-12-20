@@ -201,7 +201,9 @@ pub fn cmd_init(root: &Path, args: &InitArgs) -> anyhow::Result<()> {
         // number written into every generated pbps.yml is one more line to
         // explain in the first hour.
         max_data_rows: None,
-        // Like the line above: the default is twice the newest partition's
+        // The default bound suits a new project.
+        max_preflight_copy_mb: None,
+        // Like the line on `max_data_rows`: the default is twice the newest partition's
         // width, and a new project has no partitioned table to be ahead of.
         partition_runway: None,
         policies: None,
@@ -831,6 +833,7 @@ mod tests {
             resolvers: BTreeMap::new(),
             resolve_with: None,
             max_data_rows: None,
+            max_preflight_copy_mb: None,
             partition_runway: None,
             policies: None,
             consumers: Default::default(),

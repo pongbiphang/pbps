@@ -88,6 +88,15 @@
       "format": "uint",
       "minimum": 0
     },
+    "max_preflight_copy_mb": {
+      "description": "The most a copy the PostgreSQL pre-flight compares rows on may take, in\nmegabytes; 1,024 when absent (ADR-0021). A unique key or index is counted\nover a copy when an earlier step of the plan changes its values. Over\nthis, that count is reported as unchecked and the engine enforces the key\nduring the apply. A question each row answers for itself is not bounded.",
+      "type": [
+        "integer",
+        "null"
+      ],
+      "format": "uint32",
+      "minimum": 0
+    },
     "partition_runway": {
       "description": "How far ahead of its rows a RANGE-partitioned table's partitions must\nrun before `doctor` warns that they are running out. Absent means twice\nthe newest partition's width.\n\nA plain number is a count of partitions, for every key type: a number\nalone cannot say whether it counts key values or partitions, and a\npartition count means the same on a `date` key and a `bigint` one. A\ndate or time key may instead be given a width in the grammar of\n`pbps partitions extend --every`: a number and `day`, `week`, `month`\nor `year` (`2month`, `1year`). The text is read where it is used, by\nthe engine that knows the key, and one it cannot read is reported by\n`doctor` rather than ignored.",
       "anyOf": [

@@ -264,6 +264,7 @@ mod tests {
     use pbps_model::ColumnChange;
     use pbps_model::ConstraintChange;
     use pbps_model::PartitionChange;
+    use pbps_model::PlannedChange;
     use pbps_model::RowChange;
     fn fixture(
         attaching: bool,
@@ -568,6 +569,81 @@ mod tests {
         (steps, facts)
     }
 
+    #[test]
+    fn a_key_over_a_moving_tree_reads_the_tables_the_tree_holds_at_its_step() {
+        let parent: pbps_model::TableName = "app.p".parse().unwrap();
+        let unique = |column: &str| {
+            PlannedChange::new(Change::Constraint(ConstraintChange::AddUnique {
+                table: parent.clone(),
+                name: "uq".into(),
+                constraint: pbps_model::UniqueConstraint {
+                    columns: vec![column.into()],
+                    storage_parameters: Default::default(),
+                    filegroup: None,
+                },
+                clustered: false,
+            }))
+        };
+        let asked = |steps: &[PlannedChange], after: &pbps_model::IdsFile, before: Snapshot<'_>| {
+            let names = PlanNames::of(steps, after).unwrap();
+            crate::Postgres::new().preflight_with_sources(
+                &names,
+                &pbps_model::Partitions::of(before.schema).renamed(&names),
+                before,
+            )
+        };
+        for attaching in [false, true] {
+            let (schema, ids, after, mut steps) = fixture(attaching, true);
+            let before = Snapshot {
+                schema: &schema,
+                ids: &ids,
+            };
+            // The move, then a key over a column no step changes.
+            steps.truncate(1);
+            steps.push(unique("k"));
+            let report = asked(&steps, &after, before);
+            let probe = report
+                .probes
+                .iter()
+                .find(|p| p.description.contains("uq"))
+                .unwrap_or_else(|| panic!("{report:#?}"));
+            let sql = &probe.sql;
+            assert!(probe.pour.is_none(), "{report:#?}");
+            assert!(sql.contains("ONLY \"app\".\"b\""), "{attaching}: {sql}");
+            assert_eq!(
+                sql.contains("ONLY \"app\".\"a\""),
+                attaching,
+                "{attaching}: {sql}"
+            );
+            // Negative: with no move the stored table is counted as before.
+            steps.remove(0);
+            let report = asked(&steps, &after, before);
+            assert!(
+                report
+                    .probes
+                    .iter()
+                    .any(|p| p.sql.contains("AS c)") || p.sql.contains("\"app\".\"p\" AS c")),
+                "{report:#?}"
+            );
+        }
+        // Negative: where a step also changes what the key reads, no count.
+        let (schema, ids, after, mut steps) = fixture(false, false);
+        steps.push(unique("d"));
+        let report = asked(
+            &steps,
+            &after,
+            Snapshot {
+                schema: &schema,
+                ids: &ids,
+            },
+        );
+        assert!(
+            report.unchecked.iter().any(|u| u
+                .reason
+                .contains("a partition moves and an earlier step changes what it reads")),
+            "{report:#?}"
+        );
+    }
     #[test]
     fn a_replayed_check_asks_row_security_of_the_relations_it_reads() {
         for moving in [true, false] {

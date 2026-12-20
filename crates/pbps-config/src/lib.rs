@@ -387,6 +387,14 @@ pub struct Config {
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub max_data_rows: Option<usize>,
 
+    /// The most a copy the PostgreSQL pre-flight compares rows on may take, in
+    /// megabytes; 1,024 when absent (ADR-0021). A unique key or index is counted
+    /// over a copy when an earlier step of the plan changes its values. Over
+    /// this, that count is reported as unchecked and the engine enforces the key
+    /// during the apply. A question each row answers for itself is not bounded.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub max_preflight_copy_mb: Option<u32>,
+
     // #1789, DEC-1789.2.
     /// How far ahead of its rows a RANGE-partitioned table's partitions must
     /// run before `doctor` warns that they are running out. Absent means twice
