@@ -926,3 +926,171 @@ async fn a_keyed_copy_an_event_trigger_would_see_is_unchecked() {
         db.drop().await;
     }
 }
+
+#[tokio::test]
+#[ignore = "needs live PostgreSQL 16 and 18; run scripts/live-tests-pg.sh"]
+async fn a_question_a_partition_tree_reaches_is_unchecked() {
+    const ACTION: &str = "a referential action of the planned updates";
+    const ROUTED: &str = "another relation of its partition tree";
+    for server in servers() {
+        let mut db = Db::create(&server, "writes3442_tree").await;
+        db.run(
+            "CREATE SCHEMA app;
+             CREATE TABLE app.q (id integer PRIMARY KEY, code integer UNIQUE);
+             -- A partition with a key of its own, and a key referencing its parent.
+             CREATE TABLE app.own (id integer, ref integer, UNIQUE (id, ref))
+                 PARTITION BY LIST (id);
+             CREATE TABLE app.own1 PARTITION OF app.own FOR VALUES IN (1);
+             ALTER TABLE app.own1 ADD FOREIGN KEY (ref) REFERENCES app.q (code) ON UPDATE CASCADE;
+             CREATE TABLE app.down (id integer PRIMARY KEY, pid integer, ref integer,
+                 FOREIGN KEY (pid, ref) REFERENCES app.own (id, ref) ON UPDATE CASCADE);
+             -- A key referencing one partition of a table an action reaches.
+             CREATE TABLE app.p (id integer,
+                 ref integer REFERENCES app.q (code) ON UPDATE CASCADE) PARTITION BY LIST (id);
+             CREATE TABLE app.p1 PARTITION OF app.p FOR VALUES IN (1);
+             CREATE UNIQUE INDEX p1_ref ON app.p1 (ref);
+             CREATE TABLE app.onleaf (id integer PRIMARY KEY,
+                 ref integer REFERENCES app.p1 (ref) ON UPDATE CASCADE);
+             -- A key referencing one partition of a table the plan updates.
+             CREATE TABLE app.h (id integer PRIMARY KEY, ref integer) PARTITION BY LIST (id);
+             CREATE TABLE app.h1 PARTITION OF app.h FOR VALUES IN (1);
+             CREATE UNIQUE INDEX h1_ref ON app.h1 (ref);
+             CREATE TABLE app.onh (id integer PRIMARY KEY,
+                 ref integer REFERENCES app.h1 (ref) ON UPDATE CASCADE);
+             -- A row written to a parent lands in a partition.
+             CREATE TABLE app.g (id integer PRIMARY KEY, ref integer) PARTITION BY LIST (id);
+             CREATE TABLE app.g1 PARTITION OF app.g FOR VALUES IN (1);
+             INSERT INTO app.q VALUES (1, 1);
+             INSERT INTO app.own VALUES (1, 1);
+             INSERT INTO app.down VALUES (1, 1, 1);
+             INSERT INTO app.p VALUES (1, 1);
+             INSERT INTO app.onleaf VALUES (1, 1);
+             INSERT INTO app.h VALUES (1, 1);
+             INSERT INTO app.onh VALUES (1, 1);",
+        )
+        .await;
+        let app = |name: &str| TableName::new("app", name);
+        let code = || update(&app("q"), "1", "code", "integer", "30");
+        let reference = || update(&app("h"), "1", "ref", "integer", "30");
+        let arriving = || {
+            insert(
+                &app("g"),
+                "1",
+                &[("ref", Some("30"))],
+                &[],
+                &[("ref", "integer")],
+            )
+        };
+        const CODE: &str = "UPDATE app.q SET code = 30 WHERE id = 1";
+        const REF: &str = "UPDATE app.h SET ref = 30 WHERE id = 1";
+        const ARRIVING: &str = "INSERT INTO app.g (id, ref) VALUES (1, 30)";
+        for (table, written, runs, why) in [
+            ("own", code(), CODE, ACTION),
+            ("down", code(), CODE, ACTION),
+            ("onleaf", code(), CODE, ACTION),
+            ("onh", reference(), REF, ACTION),
+            ("g1", arriving(), ARRIVING, ROUTED),
+        ] {
+            let changes = set(vec![written, check(&app(table), "ck", "ref < 25")]);
+            let report = asked(&mut db.conn, &changes).await;
+            left(&report, "ck", why);
+            let ran = engine_takes(
+                &mut db.conn,
+                &format!("{runs}; ALTER TABLE app.{table} ADD CONSTRAINT ck CHECK (ref < 25);"),
+            )
+            .await;
+            assert_eq!(ran, Err("23514".to_owned()), "{table}");
+        }
+        // Negative: the written parent's own rows are on its copy, and a table
+        // no key or tree joins to the write keeps its count.
+        for (table, expression, written, broke) in [
+            ("g", "ref < 25", arriving(), 1),
+            ("q", "code < 25", reference(), 0),
+        ] {
+            let changes = set(vec![written, check(&app(table), "ck", expression)]);
+            let report = asked(&mut db.conn, &changes).await;
+            assert_eq!(
+                broken(&mut db.conn, &report, "ck").await,
+                broke,
+                "{table}: {report:#?}"
+            );
+        }
+        assert_eq!(temporary_objects(&mut db.conn).await, "0");
+        db.drop().await;
+    }
+}
+
+#[tokio::test]
+#[ignore = "needs live PostgreSQL 16 and 18; run scripts/live-tests-pg.sh"]
+async fn a_question_after_a_write_that_fires_a_trigger_is_unchecked() {
+    for server in servers() {
+        let mut db = Db::create(&server, "writes3442_trigger").await;
+        db.run(
+            "CREATE SCHEMA app;
+             CREATE TABLE app.changed (id integer PRIMARY KEY, code integer);
+             CREATE TABLE app.elsewhere (id integer PRIMARY KEY, code integer);
+             CREATE TABLE app.afterwards (id integer PRIMARY KEY, code integer);
+             CREATE TABLE app.dropping (id integer PRIMARY KEY, code integer);
+             CREATE TABLE app.quiet (id integer PRIMARY KEY, code integer);
+             CREATE TABLE app.log (code integer);
+             CREATE FUNCTION app.bump() RETURNS trigger LANGUAGE plpgsql
+                 AS 'BEGIN NEW.code := 7; RETURN NEW; END';
+             CREATE FUNCTION app.spill() RETURNS trigger LANGUAGE plpgsql
+                 AS 'BEGIN INSERT INTO app.log VALUES (30); RETURN NEW; END';
+             CREATE FUNCTION app.swallow() RETURNS trigger LANGUAGE plpgsql
+                 AS 'BEGIN RETURN NULL; END';
+             CREATE TRIGGER tg BEFORE INSERT ON app.changed
+                 FOR EACH ROW EXECUTE FUNCTION app.bump();
+             CREATE TRIGGER tg BEFORE INSERT ON app.elsewhere
+                 FOR EACH ROW EXECUTE FUNCTION app.spill();
+             CREATE TRIGGER tg AFTER INSERT ON app.afterwards
+                 FOR EACH ROW EXECUTE FUNCTION app.spill();
+             CREATE TRIGGER tg BEFORE INSERT ON app.dropping
+                 FOR EACH ROW EXECUTE FUNCTION app.swallow();",
+        )
+        .await;
+        let app = |name: &str| TableName::new("app", name);
+        // (the written table, its arriving code, the asked table, the check,
+        // and what the engine says)
+        for (written, code, table, expression, engine) in [
+            ("changed", "1", "changed", "code < 5", Err("23514")),
+            ("elsewhere", "1", "log", "code < 25", Err("23514")),
+            ("afterwards", "1", "log", "code < 25", Err("23514")),
+            // Counted on the copy, the dropped row would refuse the plan.
+            ("dropping", "-1", "dropping", "code > 0", Ok(())),
+        ] {
+            let row = insert(
+                &app(written),
+                "1",
+                &[("code", Some(code))],
+                &[],
+                &[("code", "integer")],
+            );
+            let changes = set(vec![row, check(&app(table), "ck", expression)]);
+            let report = asked(&mut db.conn, &changes).await;
+            left(&report, "ck", "a trigger of a table the plan writes");
+            let ran = engine_takes(
+                &mut db.conn,
+                &format!(
+                    "INSERT INTO app.{written} (id, code) VALUES (1, {code});
+                     ALTER TABLE app.{table} ADD CONSTRAINT ck CHECK ({expression});"
+                ),
+            )
+            .await;
+            assert_eq!(ran, engine.map_err(str::to_owned), "{written}");
+        }
+        // Negative: a write that reaches no trigger is counted.
+        let row = insert(
+            &app("quiet"),
+            "1",
+            &[("code", Some("-1"))],
+            &[],
+            &[("code", "integer")],
+        );
+        let changes = set(vec![row, check(&app("quiet"), "ck", "code > 0")]);
+        let report = asked(&mut db.conn, &changes).await;
+        assert_eq!(broken(&mut db.conn, &report, "ck").await, 1, "{report:#?}");
+        assert_eq!(temporary_objects(&mut db.conn).await, "0");
+        db.drop().await;
+    }
+}

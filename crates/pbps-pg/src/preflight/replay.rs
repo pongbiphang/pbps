@@ -447,15 +447,6 @@ impl<'a, 'p> Replay<'a, 'p> {
         }
     }
 
-    /// Whether a referential action of the earlier row updates may change
-    /// `table`'s rows. The pre-flight apply runs has the schema; without one
-    /// nothing is counted over the database.
-    fn cascaded(&self, names: &AsStored<'_, '_>, table: &TableName) -> bool {
-        self.physical.is_some_and(|physical| {
-            writes::cascaded(self.earlier(), physical.before().schema, names, table)
-        })
-    }
-
     /// Whether `table` is keyed by an enum whose labels an earlier step
     /// renames. A written or deleted row is found by its key's text, which
     /// then names another row, or none.
@@ -585,10 +576,6 @@ impl<'a, 'p> Replay<'a, 'p> {
 
     /// What the count of a new expression on `table` has to go by.
     pub(super) fn reads(&self, names: &AsStored<'_, '_>, table: &TableName) -> Reads<'a> {
-        // Nothing the engine could say the expression reads would answer it.
-        if self.cascaded(names, table) {
-            return Reads::Unchecked(CASCADED);
-        }
         match self.facts.reads.get(&self.step) {
             Some(Ok(reads)) => Reads::Known(reads),
             Some(Err(why))
@@ -810,9 +797,6 @@ impl<'a, 'p> Replay<'a, 'p> {
         let touched = self.touched(names, table);
         if let Some(why) = touched.unknown {
             return Ok(Asked::Unknown(why.to_owned()));
-        }
-        if self.cascaded(names, table) {
-            return Ok(Asked::Unknown(CASCADED.to_owned()));
         }
         let written = self.written(names, table);
         if let Some(key) = written.key_column()
@@ -1227,10 +1211,6 @@ pub(super) const OTHER_BINDING: &str =
 /// over the stored rows.
 pub(super) const NOT_ADMITTED: &str =
     "its binding over what the earlier steps leave is not admitted";
-
-/// Why a question is unchecked whose rows an `ON UPDATE` action of the plan's
-/// writes may change, which neither the stored rows nor a copy holds.
-const CASCADED: &str = "a referential action of the planned updates may change its rows";
 
 const RELABELLED_KEY: &str = "an earlier step renames labels of the enum its rows are keyed by";
 

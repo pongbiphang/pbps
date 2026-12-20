@@ -7145,20 +7145,47 @@ Pinned by `a_written_table_is_asked_what_its_check_reads`,
 
 <a id="dec-3442-13"></a>
 
-**DEC-3442.13. A question a referential action of the planned updates reaches is unchecked (#3442).**
-An update of a referenced column changes the rows of the tables whose keys say
-`ON UPDATE CASCADE`, `SET NULL` or `SET DEFAULT`, and the rows of tables that
-reference those, in turn. The plan writes none of them, so neither the stored
-table nor a copy written by the plan's rows holds what they will. Every question
-on a table so reached is unchecked by name, whichever column it reads. The keys
-are the snapshot's, less the ones the plan drops, plus the ones it adds. A stored
-generated column is assigned by no statement and may be referenced, so any
-change to a table's row counts as a change of each of its generated columns, at
-every step of the walk; no expression is parsed. Delete
-actions are not read: pbps's own delete refuses while any row references the
-parent, so a declared delete does not cascade.
+**DEC-3442.13. A question the plan's row writes reach beyond its copy is unchecked (#3442).**
+A copy runs one table's own row statements. Apply's writes change more, and a
+question that reads what they changed is unchecked by name, however it is
+counted: a check, a key, `NOT NULL`, a foreign key on either side. It is so in
+three cases, each asked of the steps before the question:
+
+- **A trigger.** A write, or an action it sets off, reaches a table with a
+  trigger, whatever its timing, level or event. Every later question is then
+  unchecked, on any table: a trigger's function writes what it likes, and pbps
+  parses neither the function nor the trigger. A `BEFORE` row trigger is no
+  exception, since its function writes other tables as an `AFTER` one does.
+- **A referential action.** An update of a referenced column changes the rows of
+  the tables whose keys say `ON UPDATE CASCADE`, `SET NULL` or `SET DEFAULT`,
+  and of the tables that reference those, in turn. A stored generated column is
+  assigned by no statement and may be referenced, so any change to a row counts
+  as a change of each of its generated columns. Delete actions are not read:
+  pbps's own delete refuses while any row references the parent.
+- **Another relation of the same partition tree.** A row written to a
+  partitioned parent lands in a partition, or moves between two, and no copy of
+  the partition holds it.
+
+A partition tree, with what the plan attaches or creates under it, is one node
+for all three: a partition's own key, a key referencing its parent or one of its
+partitions, and a partition's or a parent's trigger all count. A question on a
+sibling partition is unchecked too, though nothing may have reached it.
+
+The keys and triggers are the snapshot's, less the ones the plan drops, plus the
+keys it adds; the triggers it creates come after its rows. No second read of the
+catalog is needed: apply refuses a write that reaches a trigger other than the
+recorded one, and any rewrite rule. A table the pull leaves out, and a key
+through it, are not seen. All of it is worked out once for a pre-flight, and
+only where the plan writes rows.
 
 Pinned by `a_referential_action_of_written_rows_leaves_the_question_unchecked`,
-`a_referential_action_of_a_generated_column_leaves_the_question_unchecked`
-(`pbps-pg`) and live by `a_question_a_referential_action_reaches_is_unchecked` and
-`a_question_a_generated_columns_action_reaches_is_unchecked`.
+`a_referential_action_of_a_generated_column_leaves_the_question_unchecked`,
+`a_referential_action_through_a_partition_tree_leaves_the_question_unchecked`,
+`a_row_of_another_relation_of_a_partition_tree_leaves_the_question_unchecked`,
+`a_write_that_reaches_a_trigger_leaves_every_later_question_unchecked`,
+`a_partition_the_plan_adds_is_part_of_its_tree`,
+`a_foreign_key_is_unchecked_where_the_rows_it_references_are` (`pbps-pg`), and
+live by `a_question_a_referential_action_reaches_is_unchecked`,
+`a_question_a_generated_columns_action_reaches_is_unchecked`,
+`a_question_a_partition_tree_reaches_is_unchecked` and
+`a_question_after_a_write_that_fires_a_trigger_is_unchecked`.

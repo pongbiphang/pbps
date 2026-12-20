@@ -25,6 +25,7 @@ pub(super) struct Physical<'a, 'p> {
     names: &'a PlanNames<'p>,
     before: Snapshot<'a>,
     built: OnceCell<Result<PhysicalSources<'p>, String>>,
+    reach: OnceCell<writes::Reach>,
 }
 
 #[cfg(test)]
@@ -38,7 +39,36 @@ impl<'a, 'p> Physical<'a, 'p> {
             names,
             before,
             built: OnceCell::new(),
+            reach: OnceCell::new(),
         }
+    }
+
+    /// Why the rows the plan writes before `step` leave `change`'s question
+    /// there uncounted, whichever way it would be counted (DEC-3442.13).
+    pub(super) fn beyond(&self, step: usize, change: &Change) -> Option<&'static str> {
+        let reach = self
+            .reach
+            .get_or_init(|| writes::Reach::of(self.names, self.before.schema));
+        let referenced = if let Change::Constraint(ConstraintChange::AddForeignKey {
+            constraint,
+            ..
+        }) = change
+        {
+            Some(&constraint.references_table)
+        } else {
+            None
+        };
+        let tables: Vec<TableName> = change
+            .table()
+            .into_iter()
+            .chain(referenced)
+            .map(|name| {
+                self.names
+                    .stored(name, At::Before(step))
+                    .unwrap_or_else(|| name.clone())
+            })
+            .collect();
+        reach.beyond(step, &tables)
     }
 
     /// The schema and identities the plan was made against.

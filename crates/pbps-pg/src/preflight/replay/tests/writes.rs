@@ -5,6 +5,7 @@
 use super::*;
 use pbps_model::operation::Snapshot;
 use pbps_model::{Cell, ForeignKey, ReferentialAction, Row, Schema, Table, Value};
+use pbps_model::{ModuleChange, PartitionChange, TableChange};
 
 fn text(value: &str) -> Value {
     Value::Text(value.to_owned())
@@ -783,4 +784,330 @@ fn a_copy_whose_writes_find_rows_by_key_is_indexed_on_it() {
         let out = asked(changes, reading(&["qty"]));
         assert!(!indexed(copy(&out)), "{out:#?}");
     }
+}
+
+/// `table`, as a partition of `parent`.
+fn under(mut table: Table, parent: &str) -> Table {
+    table.partition_of = Some(pbps_model::PartitionOf {
+        parent: parent.parse().unwrap(),
+        bound: pbps_model::PartitionBound::Default,
+        columns: Default::default(),
+    });
+    table
+}
+
+/// A key on `column` that cascades an update of `parent`'s `referenced`.
+fn cascading(column: &str, parent: &str, referenced: &str) -> Table {
+    use ReferentialAction::{Cascade, NoAction};
+    table(
+        &["id", "qty", "code"],
+        &[("fk", column, parent, referenced, NoAction, Cascade)],
+    )
+}
+
+fn bare() -> Table {
+    table(&["id", "qty", "code"], &[])
+}
+
+fn named(table: &str) -> TableName {
+    table.parse().unwrap()
+}
+
+/// The new check on `app.items` is counted, on the copy or the stored rows.
+fn answered(report: &Preflight) {
+    checked(report);
+}
+
+#[test]
+fn a_referential_action_through_a_partition_tree_leaves_the_question_unchecked() {
+    const WHY: &str = "a referential action of the planned updates";
+    let code = |of: &str| update_of(&named(of), "code", Cell::Value(Value::Int(9)));
+    let q = || ("app.q", bare());
+    let unchecked = |tables: Vec<(&str, Table)>, written: Change| {
+        let out = over(&schema(tables), vec![written, check("qty > 0")], &["qty"]);
+        assert!(left(&out).contains(WHY), "{out:#?}");
+    };
+    // A partition's own key, asked of its parent.
+    unchecked(
+        vec![
+            q(),
+            ("app.items", bare()),
+            (
+                "app.leaf",
+                under(cascading("qty", "app.q", "code"), "app.items"),
+            ),
+        ],
+        code("app.q"),
+    );
+    // A key referencing the parent, moved by a partition's action.
+    let downstream = |of: &str| {
+        vec![
+            q(),
+            ("app.other", bare()),
+            ("app.p", bare()),
+            (
+                "app.leaf",
+                under(cascading("code", "app.q", "code"), "app.p"),
+            ),
+            ("app.items", cascading("qty", of, "code")),
+        ]
+    };
+    unchecked(downstream("app.p"), code("app.q"));
+    // A key referencing a partition of a reached table, and of a written one.
+    let onto_leaf = |p: Table| {
+        vec![
+            q(),
+            ("app.p", p),
+            ("app.leaf", under(bare(), "app.p")),
+            ("app.items", cascading("qty", "app.leaf", "code")),
+        ]
+    };
+    unchecked(onto_leaf(cascading("code", "app.q", "code")), code("app.q"));
+    unchecked(onto_leaf(bare()), code("app.p"));
+    // A parent's key, asked of a partition.
+    unchecked(
+        vec![
+            q(),
+            ("app.p", cascading("qty", "app.q", "code")),
+            ("app.items", under(bare(), "app.p")),
+        ],
+        code("app.q"),
+    );
+    // Negative: a key referencing a table outside the tree.
+    let out = over(
+        &schema(downstream("app.other")),
+        vec![code("app.q"), check("qty > 0")],
+        &["qty"],
+    );
+    answered(&out);
+}
+
+#[test]
+fn a_row_of_another_relation_of_a_partition_tree_leaves_the_question_unchecked() {
+    const WHY: &str = "another relation of its partition tree";
+    let p = named("app.p");
+    let tree = schema(vec![
+        ("app.p", bare()),
+        ("app.items", under(bare(), "app.p")),
+        ("app.other", bare()),
+    ]);
+    // Inserted through the parent, or moved by an update of it, a row lands in
+    // a partition; a delete leaves one.
+    for written in [
+        insert_into(&p, "9", &[], &[], &[]),
+        update_of(&p, "code", Cell::Value(Value::Int(9))),
+        delete_of(&p, "1"),
+    ] {
+        let out = over(&tree, vec![written, check("qty > 0")], &["qty"]);
+        assert!(left(&out).contains(WHY), "{out:#?}");
+    }
+    // Negative: a table outside the tree takes none of them.
+    let elsewhere = insert_into(&named("app.other"), "9", &[], &[], &[]);
+    answered(&over(&tree, vec![elsewhere, check("qty > 0")], &["qty"]));
+    // Negative: the written parent's own rows are on its copy.
+    let parent = schema(vec![
+        ("app.items", bare()),
+        ("app.leaf", under(bare(), "app.items")),
+    ]);
+    let out = over(&parent, vec![inserted(), check("qty > 0")], &["qty"]);
+    assert!(!copy(&out).then.is_empty(), "{out:#?}");
+}
+
+/// `stored`, with an enabled trigger on `on`, whatever it does.
+fn triggered(mut stored: Schema, on: &str) -> Schema {
+    stored.modules.insert(
+        pbps_model::ModuleId::Trigger {
+            on: named(on),
+            name: "tg".into(),
+        },
+        pbps_model::Module {
+            kind: pbps_model::ModuleKind::Trigger,
+            description: None,
+            options: Default::default(),
+            definition: "AFTER DELETE ON it EXECUTE FUNCTION app.f()".into(),
+        },
+    );
+    stored
+}
+
+#[test]
+fn a_write_that_reaches_a_trigger_leaves_every_later_question_unchecked() {
+    const WHY: &str = "a trigger of a table the plan writes";
+    let q = named("app.q");
+    let tables = || {
+        schema(vec![
+            ("app.items", bare()),
+            ("app.q", bare()),
+            ("app.child", cascading("qty", "app.q", "code")),
+            ("app.p", bare()),
+            ("app.leaf", under(bare(), "app.p")),
+        ])
+    };
+    let into = |of: &str| insert_into(&named(of), "9", &[], &[], &[]);
+    let code = || update_of(&q, "code", Cell::Value(Value::Int(9)));
+    let asked_after =
+        |stored: &Schema, written: Change| over(stored, vec![written, check("qty > 0")], &["qty"]);
+    for (on, written) in [
+        // The written table's own, which the check reads or does not.
+        ("app.items", inserted()),
+        ("app.items", update("qty")),
+        ("app.items", delete_of(&t(), "1")),
+        ("app.q", into("app.q")),
+        // A table an action reaches.
+        ("app.child", code()),
+        // A partition's, for a row written to its parent, and the other way.
+        ("app.leaf", into("app.p")),
+        ("app.p", into("app.p")),
+    ] {
+        let out = asked_after(&triggered(tables(), on), written);
+        assert!(left(&out).contains(WHY), "{on}: {out:#?}");
+    }
+    // Keys, `NOT NULL` and foreign keys are counted other ways, and are
+    // questions all the same.
+    let reference = Change::Constraint(ConstraintChange::AddForeignKey {
+        table: t(),
+        name: "fk".into(),
+        constraint: Box::new(ForeignKey {
+            columns: vec!["qty".into()],
+            references_table: q.clone(),
+            references_columns: vec!["id".into()],
+            on_delete: ReferentialAction::NoAction,
+            on_update: ReferentialAction::NoAction,
+        }),
+    });
+    for question in [unique(&["qty"]), tighten("qty"), reference] {
+        let changes = vec![into("app.q"), question];
+        let out = over(&triggered(tables(), "app.q"), changes, &["qty"]);
+        // What a foreign key asks of the catalog alone stays asked.
+        let counted = |description: &str| {
+            description == UNIQUE
+                || description.starts_with("existing NULLs")
+                || description.starts_with("rows with no matching parent")
+        };
+        assert!(
+            !out.probes.iter().any(|p| counted(&p.description)) && out.at_apply.is_empty(),
+            "{out:#?}"
+        );
+        assert!(
+            out.unchecked.iter().any(|u| u.reason.contains(WHY)),
+            "{out:#?}"
+        );
+    }
+    // Negative: a question before the write is not reached by it.
+    let changes = vec![unique(&["qty"]), into("app.q")];
+    let out = over(&triggered(tables(), "app.q"), changes, &["qty"]);
+    assert!(
+        out.probes.iter().any(|p| p.description == UNIQUE),
+        "{out:#?}"
+    );
+    // Negative: no trigger, as when the only one is disabled; one on a table
+    // nothing writes or reaches; one the plan drops first; an action that does
+    // not reach it.
+    let dropped = Change::Module(ModuleChange::DropModule {
+        id: pbps_model::ModuleId::Trigger {
+            on: t(),
+            name: "tg".into(),
+        },
+        kind: pbps_model::ModuleKind::Trigger,
+    });
+    let other = update_of(&q, "qty", Cell::Value(Value::Int(9)));
+    for (stored, changes) in [
+        (tables(), vec![inserted()]),
+        (triggered(tables(), "app.q"), vec![inserted()]),
+        (triggered(tables(), "app.items"), vec![dropped, inserted()]),
+        (triggered(tables(), "app.child"), vec![other]),
+    ] {
+        let all = changes.into_iter().chain([check("qty > 0")]).collect();
+        answered(&over(&stored, all, &["qty"]));
+    }
+}
+
+#[test]
+fn a_partition_the_plan_adds_is_part_of_its_tree() {
+    let p = named("app.p");
+    let into = || insert_into(&p, "9", &[], &[], &[]);
+    // An attached table brings its trigger to the rows written to the parent.
+    let attach = Change::Partition(PartitionChange::AttachPartition {
+        uid: Uid::derived(UidKind::Table, "app.other", 0),
+        table: named("app.other"),
+        parent: p.clone(),
+        bound: pbps_model::PartitionBound::Default,
+        key: Vec::new(),
+        shape: Box::new(bare()),
+        rehearsal: None,
+    });
+    let stored = triggered(
+        schema(vec![
+            ("app.items", bare()),
+            ("app.p", bare()),
+            ("app.other", bare()),
+        ]),
+        "app.other",
+    );
+    let out = over(&stored, vec![attach, into(), check("qty > 0")], &["qty"]);
+    assert!(left(&out).contains("a trigger of a table"), "{out:#?}");
+    // Negative: without the attach, its trigger is another table's.
+    answered(&over(&stored, vec![into(), check("qty > 0")], &["qty"]));
+
+    // A partition the plan creates takes the rows written to its parent.
+    let create = Change::Table(TableChange::CreateTable {
+        uid: Uid::derived(UidKind::Table, "app.items", 0),
+        name: t(),
+        table: Box::new(under(bare(), "app.p")),
+        beside_default: None,
+        moves_at_most: None,
+    });
+    let parent = schema(vec![("app.p", bare())]);
+    let routed = |out: Preflight| {
+        out.unchecked
+            .iter()
+            .any(|u| u.reason.contains("another relation of its partition tree"))
+    };
+    let changes = vec![create.clone(), into(), unique(&["qty"])];
+    assert!(routed(over(&parent, changes, &["qty"])));
+    assert!(!routed(over(
+        &parent,
+        vec![create, unique(&["qty"])],
+        &["qty"]
+    )));
+}
+
+#[test]
+fn a_foreign_key_is_unchecked_where_the_rows_it_references_are() {
+    // The referencing table is written by nothing and holds what it held.
+    let reference = Change::Constraint(ConstraintChange::AddForeignKey {
+        table: named("app.other"),
+        name: "fk".into(),
+        constraint: Box::new(ForeignKey {
+            columns: vec!["qty".into()],
+            references_table: t(),
+            references_columns: vec!["id".into()],
+            on_delete: ReferentialAction::NoAction,
+            on_update: ReferentialAction::NoAction,
+        }),
+    });
+    let stored = schema(vec![
+        ("app.p", bare()),
+        ("app.items", under(bare(), "app.p")),
+        ("app.other", bare()),
+    ]);
+    let asked_after = |written: &str| {
+        let into = insert_into(&named(written), "9", &[], &[], &[]);
+        over(&stored, vec![into, reference.clone()], &["qty"])
+    };
+    let out = asked_after("app.p");
+    assert!(
+        out.unchecked
+            .iter()
+            .any(|u| u.reason.contains("another relation of its partition tree")),
+        "{out:#?}"
+    );
+    // Negative: the referenced table's own rows are projected, as before.
+    let out = asked_after("app.items");
+    assert!(
+        out.probes
+            .iter()
+            .any(|p| p.description.starts_with("rows with no matching parent")),
+        "{out:#?}"
+    );
 }

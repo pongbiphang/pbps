@@ -1,9 +1,12 @@
 //! The rows `data:` writes before a question (ADR-0021): run on the copy of
-//! that question's rows (DEC-3442.12), and the referential actions they set
-//! off in other rows, which no copy holds (DEC-3442.13).
+//! that question's rows (DEC-3442.12), and what they change that no copy
+//! holds: triggers, referential actions and partition routing (DEC-3442.13).
 
 use super::*;
-use pbps_model::{ColumnType, ForeignKey, PlannedChange, ReferentialAction, Schema, TypeRef};
+use pbps_model::plan_names::{At, PlanNames};
+use pbps_model::{
+    ColumnType, ForeignKey, ModuleId, PlannedChange, ReferentialAction, Schema, TypeRef,
+};
 
 /// The row writes of one table, each with its position in the plan.
 #[derive(Default)]
@@ -245,6 +248,47 @@ pub(super) fn generated(
         .cloned()
 }
 
+/// Why no count speaks for a question the plan writes rows before
+/// (DEC-3442.13): those writes change rows that no copy of one table holds.
+const TRIGGERED: &str =
+    "a trigger of a table the plan writes before it may change rows no copy holds";
+const CASCADED: &str = "a referential action of the planned updates may change its rows";
+const ROUTED: &str = "the plan writes rows of another relation of its partition tree before it, \
+                      and no copy holds where they land";
+
+/// What the plan's row writes change beyond the statements a copy is written
+/// by. Built once for a pre-flight, from the plan and the snapshot. A partition
+/// tree, with what the plan adds to it, is one node: a row lands in one of its
+/// relations and is read through another.
+#[derive(Default)]
+pub(super) struct Reach {
+    /// What each partition is under.
+    up: BTreeMap<TableName, TableName>,
+    /// The first step whose write reaches a trigger.
+    triggered: Option<usize>,
+    /// The first step an action changes rows of each tree, by its root.
+    acted: BTreeMap<TableName, usize>,
+    /// The first step each relation is written.
+    written: BTreeMap<TableName, usize>,
+}
+
+/// The cells an update sets.
+type Set = BTreeMap<ColumnName, (Cell, Cell)>;
+
+/// The table a change writes a row of and, for an update, the cells it sets.
+fn row_write(change: &Change) -> Option<(&TableName, Option<&Set>)> {
+    let Change::Row(row) = change else {
+        return None;
+    };
+    match row {
+        RowChange::InsertRow { table, .. } | RowChange::DeleteRow { table, .. } => {
+            Some((table, None))
+        }
+        RowChange::UpdateRow { table, columns, .. } => Some((table, Some(columns))),
+        RowChange::SetDataMode { .. } | RowChange::SetEnsureKeys { .. } => None,
+    }
+}
+
 /// One foreign key, by the names the database has.
 struct Key {
     child: TableName,
@@ -255,164 +299,232 @@ struct Key {
     on_update: ReferentialAction,
 }
 
-/// Whether an `ON UPDATE` action of the row updates in `changes` may change
-/// rows of `table`, directly or through further keys (DEC-3442.13). `stored` is
-/// the schema the plan was made against.
-///
-/// No delete action is followed: the plan's own delete refuses while any row
-/// references the parent, so none of them fires.
-pub(super) fn cascaded(
-    changes: &[PlannedChange],
-    stored: &Schema,
-    names: &AsStored<'_, '_>,
-    table: &TableName,
-) -> bool {
-    let key = |child: TableName, name: &pbps_model::ObjectLocalName, of: &ForeignKey| Key {
-        child,
-        name: name.clone(),
-        columns: of.columns.clone(),
-        parent: of.references_table.clone(),
-        referenced: of.references_columns.clone(),
-        on_update: of.on_update,
-    };
-    let mut keys: Vec<Key> = stored
-        .tables
-        .iter()
-        .flat_map(|(child, table)| {
-            table
-                .foreign_keys
-                .iter()
-                .map(move |(name, of)| key(child.clone(), name, of))
-        })
-        .collect();
-    // A stored generated column changes with the columns its expression reads.
-    // pbps parses none, so any change to a row counts as a change of each.
-    let mut computed: BTreeMap<TableName, BTreeSet<ColumnName>> = stored
-        .tables
-        .iter()
-        .map(|(name, table)| {
-            let generated = table
-                .columns
-                .iter()
-                .filter(|(_, c)| matches!(c.value_source, ValueSource::Generated(_)))
-                .map(|(column, _)| column.clone())
-                .collect();
-            (name.clone(), generated)
-        })
-        .collect();
-    // What each table's rows had changed by an action.
-    let mut reached: BTreeMap<TableName, BTreeSet<ColumnName>> = BTreeMap::new();
-    let held = |of: &TableName, column: &ColumnName| {
-        names
-            .column(&of.column(column))
-            .map_or_else(|| column.clone(), |c| c.name)
-    };
-    for planned in changes {
-        if let Change::Constraint(ConstraintChange::DropForeignKey { table, name }) =
-            &planned.change
-        {
-            let child = names.view().table(table);
-            keys.retain(|k| Some(&k.child) != child.as_ref() || k.name != *name);
-        }
-        if let Change::Constraint(ConstraintChange::AddForeignKey {
-            table,
-            name,
-            constraint,
-        }) = &planned.change
-            && let Some(child) = names.view().table(table)
-            && let Some(parent) = names.view().table(&constraint.references_table)
-        {
-            let mut added = key(child, name, constraint);
-            added.columns = added.columns.iter().map(|c| held(table, c)).collect();
-            added.referenced = added
-                .referenced
-                .iter()
-                .map(|c| held(&constraint.references_table, c))
-                .collect();
-            added.parent = parent;
-            keys.push(added);
-        }
-        if let Change::Column(ColumnChange::AddColumn {
-            table,
-            name,
-            column,
-            ..
-        }) = &planned.change
-            && matches!(column.value_source, ValueSource::Generated(_))
-            && let Some(of) = names.view().table(table)
-        {
-            computed.entry(of).or_default().insert(name.clone());
-        }
-        if let Change::Row(RowChange::UpdateRow { table, columns, .. }) = &planned.change
-            && let Some(updated) = names.view().table(table)
-        {
-            let set: BTreeSet<ColumnName> = columns.keys().map(|c| held(table, c)).collect();
-            follow(&keys, stored, &computed, (updated, set), &mut reached);
+impl Key {
+    fn of(child: TableName, name: &pbps_model::ObjectLocalName, of: &ForeignKey) -> Self {
+        Self {
+            child,
+            name: name.clone(),
+            columns: of.columns.clone(),
+            parent: of.references_table.clone(),
+            referenced: of.references_columns.clone(),
+            on_update: of.on_update,
         }
     }
-    let mut at = Some(table);
-    while let Some(name) = at {
-        if names
-            .view()
-            .table(name)
-            .is_some_and(|stored| reached.contains_key(&stored))
-        {
-            return true;
-        }
-        at = names.partitions.parent(name);
-    }
-    false
 }
 
-/// Adds to `reached` what the actions of `keys` change when the columns of
-/// `updated` do, its table's `computed` ones with them.
-fn follow(
-    keys: &[Key],
-    stored: &Schema,
-    computed: &BTreeMap<TableName, BTreeSet<ColumnName>>,
-    updated: (TableName, BTreeSet<ColumnName>),
-    reached: &mut BTreeMap<TableName, BTreeSet<ColumnName>>,
-) {
-    let mut queue = vec![updated];
-    while let Some((parent, mut changed)) = queue.pop() {
-        // A partition holds its parents' generated columns.
-        let mut at = Some(&parent);
-        while let Some(name) = at {
-            changed.extend(computed.get(name).into_iter().flatten().cloned());
-            at = stored
-                .tables
-                .get(name)
-                .and_then(|t| t.partition_of.as_ref())
-                .map(|of| &of.parent);
+impl Reach {
+    /// `stored` is the schema the plan was made against.
+    ///
+    /// No delete action is followed: the plan's own delete refuses while any
+    /// row references the parent, so none of them fires.
+    pub(super) fn of(plan: &PlanNames<'_>, stored: &Schema) -> Self {
+        let mut reach = Self::default();
+        let changes = plan.changes();
+        if !changes.iter().any(|p| row_write(&p.change).is_some()) {
+            return reach;
         }
-        for key in keys.iter().filter(|k| k.parent == parent) {
-            let moved: Vec<&ColumnName> = key
-                .referenced
-                .iter()
-                .zip(&key.columns)
-                .filter(|(referenced, _)| changed.contains(*referenced))
-                .map(|(_, column)| column)
-                .collect();
-            if moved.is_empty() {
+        // By the name the database has, and by the plan's for what it creates.
+        let at = |step: usize, name: &TableName| {
+            plan.stored(name, At::Before(step))
+                .unwrap_or_else(|| name.clone())
+        };
+        let held = |step: usize, of: &TableName, column: &ColumnName| {
+            plan.stored_column(&of.column(column.clone()), At::Before(step))
+                .map_or_else(|| column.clone(), |c| c.name)
+        };
+        for (name, table) in &stored.tables {
+            if let Some(of) = &table.partition_of {
+                reach.join(name, &of.parent);
+            }
+        }
+        for (step, planned) in changes.iter().enumerate() {
+            if let Change::Partition(PartitionChange::AttachPartition { table, parent, .. }) =
+                &planned.change
+            {
+                reach.join(&at(step, table), &at(step, parent));
+            }
+            if let Change::Table(TableChange::CreateTable { name, table, .. }) = &planned.change
+                && let Some(of) = &table.partition_of
+            {
+                reach.join(&at(step, name), &at(step, &of.parent));
+            }
+        }
+
+        let mut keys: Vec<Key> = stored
+            .tables
+            .iter()
+            .flat_map(|(child, table)| {
+                table
+                    .foreign_keys
+                    .iter()
+                    .map(move |(name, of)| Key::of(child.clone(), name, of))
+            })
+            .collect();
+        // A stored generated column changes with the columns its expression
+        // reads. pbps parses none, so any change to a row is one of each.
+        let mut computed: BTreeMap<TableName, BTreeSet<ColumnName>> = BTreeMap::new();
+        for (name, table) in &stored.tables {
+            computed.entry(reach.root(name)).or_default().extend(
+                table
+                    .columns
+                    .iter()
+                    .filter(|(_, c)| matches!(c.value_source, ValueSource::Generated(_)))
+                    .map(|(column, _)| column.clone()),
+            );
+        }
+        // Whatever its timing, level or event: a trigger's function writes what
+        // it likes, and pbps parses neither.
+        let mut triggers: BTreeSet<&ModuleId> = stored
+            .modules
+            .keys()
+            .filter(|id| matches!(id, ModuleId::Trigger { .. }))
+            .collect();
+        // What each tree had changed by an action.
+        let mut changed: BTreeMap<TableName, BTreeSet<ColumnName>> = BTreeMap::new();
+        for (step, planned) in changes.iter().enumerate() {
+            if let Change::Module(ModuleChange::DropModule { id, .. }) = &planned.change {
+                triggers.remove(id);
+            }
+            if let Change::Constraint(ConstraintChange::DropForeignKey { table, name }) =
+                &planned.change
+            {
+                let child = at(step, table);
+                keys.retain(|k| k.child != child || k.name != *name);
+            }
+            if let Change::Constraint(ConstraintChange::AddForeignKey {
+                table,
+                name,
+                constraint,
+            }) = &planned.change
+            {
+                let mut added = Key::of(at(step, table), name, constraint);
+                added.columns = added.columns.iter().map(|c| held(step, table, c)).collect();
+                added.referenced = added
+                    .referenced
+                    .iter()
+                    .map(|c| held(step, &constraint.references_table, c))
+                    .collect();
+                added.parent = at(step, &constraint.references_table);
+                keys.push(added);
+            }
+            if let Change::Column(ColumnChange::AddColumn {
+                table,
+                name,
+                column,
+                ..
+            }) = &planned.change
+                && matches!(column.value_source, ValueSource::Generated(_))
+            {
+                let of = reach.root(&at(step, table));
+                computed.entry(of).or_default().insert(name.clone());
+            }
+            let Some((table, updated)) = row_write(&planned.change) else {
                 continue;
-            }
-            let set: Vec<&ColumnName> = match key.on_update {
-                ReferentialAction::NoAction | ReferentialAction::Restrict => continue,
-                ReferentialAction::Cascade => moved,
-                // Every column of the key is given the value, whichever moved.
-                ReferentialAction::SetNull | ReferentialAction::SetDefault => {
-                    key.columns.iter().collect()
-                }
             };
-            let known = reached.entry(key.child.clone()).or_default();
-            let new: BTreeSet<ColumnName> = set
-                .into_iter()
-                .filter(|c| known.insert((*c).clone()))
-                .cloned()
-                .collect();
-            if !new.is_empty() {
-                queue.push((key.child.clone(), new));
+            let node = at(step, table);
+            let root = reach.root(&node);
+            reach.written.entry(node).or_insert(step);
+            let mut trees = vec![root.clone()];
+            if let Some(columns) = updated {
+                let set = columns.keys().map(|c| held(step, table, c)).collect();
+                for tree in reach.follow(&keys, &computed, (root, set), &mut changed) {
+                    reach.acted.entry(tree.clone()).or_insert(step);
+                    trees.push(tree);
+                }
+            }
+            let fires = triggers.iter().any(
+                |id| matches!(id, ModuleId::Trigger { on, .. } if trees.contains(&reach.root(on))),
+            );
+            if fires {
+                reach.triggered.get_or_insert(step);
             }
         }
+        reach
+    }
+
+    /// Why no count speaks for a question at `step` reading `tables`, named as
+    /// the database has them.
+    pub(super) fn beyond(&self, step: usize, tables: &[TableName]) -> Option<&'static str> {
+        let before = |at: &usize| *at < step;
+        if self.triggered.as_ref().is_some_and(before) {
+            return Some(TRIGGERED);
+        }
+        tables.iter().find_map(|table| {
+            let root = self.root(table);
+            if self.acted.get(&root).is_some_and(before) {
+                return Some(CASCADED);
+            }
+            // The table's own writes are on its copy.
+            self.written
+                .iter()
+                .any(|(of, at)| of != table && before(at) && self.root(of) == root)
+                .then_some(ROUTED)
+        })
+    }
+
+    fn root(&self, table: &TableName) -> TableName {
+        let mut at = table;
+        while let Some(parent) = self.up.get(at) {
+            at = parent;
+        }
+        at.clone()
+    }
+
+    /// Puts `child`'s tree under `parent`'s. Between roots, so the walk up
+    /// ends even where a plan turns a tree round.
+    fn join(&mut self, child: &TableName, parent: &TableName) {
+        let (child, parent) = (self.root(child), self.root(parent));
+        if child != parent {
+            self.up.insert(child, parent);
+        }
+    }
+
+    /// The trees the actions of `keys` change when the columns of `updated`
+    /// do, each tree's `computed` ones with them.
+    fn follow(
+        &self,
+        keys: &[Key],
+        computed: &BTreeMap<TableName, BTreeSet<ColumnName>>,
+        updated: (TableName, BTreeSet<ColumnName>),
+        changed: &mut BTreeMap<TableName, BTreeSet<ColumnName>>,
+    ) -> Vec<TableName> {
+        let mut reached = Vec::new();
+        let mut queue = vec![updated];
+        while let Some((tree, mut columns)) = queue.pop() {
+            columns.extend(computed.get(&tree).into_iter().flatten().cloned());
+            for key in keys.iter().filter(|k| self.root(&k.parent) == tree) {
+                let moved: Vec<&ColumnName> = key
+                    .referenced
+                    .iter()
+                    .zip(&key.columns)
+                    .filter(|(referenced, _)| columns.contains(*referenced))
+                    .map(|(_, column)| column)
+                    .collect();
+                if moved.is_empty() {
+                    continue;
+                }
+                let set: Vec<&ColumnName> = match key.on_update {
+                    ReferentialAction::NoAction | ReferentialAction::Restrict => continue,
+                    ReferentialAction::Cascade => moved,
+                    // Every column of the key is given the value, whichever
+                    // moved.
+                    ReferentialAction::SetNull | ReferentialAction::SetDefault => {
+                        key.columns.iter().collect()
+                    }
+                };
+                let child = self.root(&key.child);
+                let known = changed.entry(child.clone()).or_default();
+                let new: BTreeSet<ColumnName> = set
+                    .into_iter()
+                    .filter(|c| known.insert((*c).clone()))
+                    .cloned()
+                    .collect();
+                if !new.is_empty() {
+                    reached.push(child.clone());
+                    queue.push((child, new));
+                }
+            }
+        }
+        reached
     }
 }

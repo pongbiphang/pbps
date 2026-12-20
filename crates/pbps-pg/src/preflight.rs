@@ -2705,6 +2705,20 @@ pub(crate) fn probes(
                 &mut deferred,
             ),
         };
+        // Asked of every question this step built, however it is counted.
+        let built = built.map(|probes| {
+            let asks = !(probes.is_empty() && deferred.at_apply.is_empty());
+            let beyond = physical
+                .as_ref()
+                .filter(|_| asks)
+                .and_then(|physical| physical.beyond(step, &p.change));
+            let Some(why) = beyond else {
+                return probes;
+            };
+            deferred.at_apply.clear();
+            unchecked.push(Unchecked::for_change(&p.change, why));
+            Vec::new()
+        });
         let selected: Option<Vec<TableName>> = selected
             .map(|columns| columns.iter().map(|c| c.table.clone()).collect())
             .or(deferred.read);

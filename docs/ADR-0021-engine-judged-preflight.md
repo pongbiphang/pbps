@@ -176,11 +176,17 @@ emitter's `cell_sql`, on the plan's write path, which is left before the counts
 Triggers of the stored table do not fire on the copy. They are not modelled
 today either.
 
-A referential action is not run on the copy either, and it can change rows the
-plan writes none of. Where the plan updates a column that a key with `ON UPDATE
-CASCADE`, `SET NULL` or `SET DEFAULT` references, followed through further keys,
-every question on a table it reaches is unchecked (DEC-3442.13). A stored
-generated column of an updated table counts as updated.
+Apply's writes also change rows the copy's statements do not (DEC-3442.13). A
+question is unchecked, however it is counted:
+
+- after a write that reaches a table with a trigger, whatever the trigger is:
+  every later question, on any table;
+- on a table an `ON UPDATE CASCADE`, `SET NULL` or `SET DEFAULT` of a planned
+  update reaches, through further keys, a stored generated column of an updated
+  table included;
+- on a relation of a partition tree of which the plan writes another.
+
+A partition tree is one node throughout.
 
 ### What the copy cannot know
 
