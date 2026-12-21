@@ -7247,7 +7247,11 @@ the plan and no stored table gives a type, is the same: unchecked with its reaso
 never a clean answer.
 
 A key a created table carries is asked the same way, from the columns of its own
-`CREATE`. Row security hides nothing here: the shapes hold no row.
+`CREATE`. The CLI reports it as a key and never as a copy: `plan --db` counts such
+keys apart ("N foreign key(s) are asked of the engine at apply, on empty shapes …;
+no row is copied"), and `explain` says in one sentence that they are asked of
+empty shapes and that a refused key stops the apply before the first statement,
+keeping the copy sentence for plans that convert. Both read one rule, `Pour.shape`. Row security hides nothing here: the shapes hold no row.
 
 Pinned by `the_key_check_agrees_with_the_engine_for_every_collation_pair` (the 25
 pairs and eight type pairs, against the engine's own `ADD FOREIGN KEY`),
@@ -7257,4 +7261,6 @@ pairs and eight type pairs, against the engine's own `ADD FOREIGN KEY`),
 `a_key_the_shapes_cannot_ask_stays_unchecked` (live, on 16 and 18), and by
 `a_key_is_asked_of_empty_shapes_with_the_plans_own_statement`,
 `a_column_this_plan_adds_is_typed_by_the_plan_in_the_key_shape` and
-`a_key_that_does_not_pair_its_columns_is_unchecked_and_asks_nothing` (`pbps-pg`).
+`a_key_that_does_not_pair_its_columns_is_unchecked_and_asks_nothing` (`pbps-pg`), and
+`a_key_check_is_explained_as_a_key_and_not_as_a_copy` and
+`a_key_at_apply_is_not_said_to_be_a_copy_of_the_rows` (`pbps-cli`).

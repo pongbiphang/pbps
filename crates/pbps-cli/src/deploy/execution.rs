@@ -113,6 +113,9 @@ pub(crate) async fn run_probes_observed(
     let mut passed = 0usize;
     let mut unchecked = 0usize;
     let mut at_apply = 0usize;
+    // Keys asked of empty shapes copy no row, so they are counted apart from
+    // the questions a copy answers and said in their own words (DEC-3442.14).
+    let mut keys_at_apply = 0usize;
     let mut say = |description: &str, counts: &[&str], answer: &pbps_db::ProbeAnswer| match word(
         description,
         counts,
@@ -169,7 +172,12 @@ pub(crate) async fn run_probes_observed(
             // made only once the plan is approved: `plan --db` makes none and
             // stays read-only (ADR-0021, as DEC-2563.2 for expressions).
             let Some(approved) = approved else {
-                say(&probe.description, &counts, &pbps_db::ProbeAnswer::AtApply);
+                match AtApplyKind::of(pour) {
+                    AtApplyKind::Key => keys_at_apply += 1,
+                    AtApplyKind::Copy => {
+                        say(&probe.description, &counts, &pbps_db::ProbeAnswer::AtApply);
+                    }
+                }
                 continue;
             };
             // Opening or closing the copy's transaction failing stops the
@@ -209,15 +217,8 @@ pub(crate) async fn run_probes_observed(
             format!("Pre-flight: {passed} probe(s) passed against the live data."),
         );
     }
-    if at_apply > 0 {
-        services::notice(
-            progress,
-            "apply.preflight",
-            format!(
-                "Pre-flight: {at_apply} question(s) are asked of the engine at apply, on a \
-                 rolled-back copy of the rows; the plan makes no copy."
-            ),
-        );
+    for sentence in at_apply_notices(at_apply, keys_at_apply) {
+        services::notice(progress, "apply.preflight", sentence);
     }
     if unchecked > 0 {
         // Said on stdout as well as in the warnings above: an operator reading
@@ -333,6 +334,42 @@ pub(crate) enum Worded {
     Unchecked(String),
     /// Asked at apply, on a copy this run does not make.
     AtApply,
+}
+
+/// Which kind of question a pour is, for what `plan --db` says of it: a key is
+/// asked of empty shapes and copies no row, anything else is asked of a copy.
+/// One rule, read off [`pbps_dialect::Pour::shape`], also read by `explain`.
+#[derive(Debug, PartialEq, Eq)]
+enum AtApplyKind {
+    Copy,
+    Key,
+}
+
+impl AtApplyKind {
+    fn of(pour: &pbps_dialect::Pour) -> Self {
+        if pour.shape { Self::Key } else { Self::Copy }
+    }
+}
+
+/// What `plan --db` says of the questions only apply can ask. A question a
+/// copy answers says so; a key asked of empty shapes copies no row and is said
+/// apart, in its own words, so that neither reads as the other (DEC-3442.14).
+/// Each is said only when its count is non-zero.
+fn at_apply_notices(copies: usize, keys: usize) -> Vec<String> {
+    let mut said = Vec::new();
+    if copies > 0 {
+        said.push(format!(
+            "Pre-flight: {copies} question(s) are asked of the engine at apply, on a \
+             rolled-back copy of the rows; the plan makes no copy."
+        ));
+    }
+    if keys > 0 {
+        said.push(format!(
+            "Pre-flight: {keys} foreign key(s) are asked of the engine at apply, on \
+             empty shapes of their two ends that are rolled back; no row is copied."
+        ));
+    }
+    said
 }
 
 /// Words one probe's answer, the same way for apply and `plan --db`, text and
@@ -786,7 +823,7 @@ pub(crate) async fn recheck_extension_creates(
 
 #[cfg(test)]
 mod tests {
-    use super::{Worded, word};
+    use super::{AtApplyKind, Worded, at_apply_notices, word};
     use pbps_db::ProbeAnswer;
 
     const CONVERSION: &str = "the conversion of app.t.v";
@@ -796,6 +833,51 @@ mod tests {
     /// apply and `plan --db` share: a count is a number, a count read before a
     /// stop says "at least", a refusal names its SQLSTATE, a question left to
     /// apply is tallied as one (#3570).
+    /// The one rule that tells a key from a copy is the pour's own `shape`.
+    #[test]
+    fn a_pour_is_a_key_only_when_it_is_asked_of_shapes() {
+        let pour = |shape: bool| pbps_dialect::Pour {
+            framing: pbps_dialect::TransactionFraming {
+                begin: "BEGIN;".into(),
+                commit: "COMMIT;".into(),
+                rollback: "ROLLBACK;".into(),
+            },
+            batches: String::new(),
+            before: Vec::new(),
+            rows: String::new(),
+            then: Vec::new(),
+            counts: Vec::new(),
+            after: Vec::new(),
+            refusing: &[],
+            shape,
+        };
+        assert_eq!(AtApplyKind::of(&pour(true)), AtApplyKind::Key);
+        assert_eq!(AtApplyKind::of(&pour(false)), AtApplyKind::Copy);
+    }
+
+    /// A key is said apart from a copy, and each only when it is asked.
+    #[test]
+    fn a_key_at_apply_is_not_said_to_be_a_copy_of_the_rows() {
+        let only_keys = at_apply_notices(0, 2);
+        assert_eq!(only_keys.len(), 1, "{only_keys:?}");
+        assert!(only_keys[0].contains("2 foreign key(s) are asked of the engine at apply"));
+        assert!(!only_keys[0].contains("copy of the rows"), "{only_keys:?}");
+        let both = at_apply_notices(3, 1);
+        assert_eq!(both.len(), 2, "{both:?}");
+        assert!(both[0].contains("3 question(s)") && both[0].contains("copy of the rows"));
+        assert!(both[1].contains("1 foreign key(s)") && !both[1].contains("copy of the rows"));
+        // Negative: nothing asked says nothing, and a conversion alone keeps
+        // today's sentence exactly.
+        assert!(at_apply_notices(0, 0).is_empty());
+        assert_eq!(
+            at_apply_notices(3, 0),
+            [
+                "Pre-flight: 3 question(s) are asked of the engine at apply, on a rolled-back copy of \
+              the rows; the plan makes no copy."
+            ]
+        );
+    }
+
     #[test]
     fn every_answer_is_worded_by_its_kind() {
         let cases = [
