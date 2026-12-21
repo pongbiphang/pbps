@@ -758,14 +758,20 @@ What it times is one operation for every sample of a row: a `plan` of the
 project as committed plus the declared change, **assigning the identities of
 that change**. `plan` writes those identities into the project, so each sample
 starts from a copy made before the first (the copy is not timed, and the script
-refuses a sample whose `git status` differs from the first's). Every command it
-runs gets one scrubbed environment: no `GIT_DIR` and the other variables that
-locate a repository, no `PBPS_*` variables, no user git configuration or hooks;
-the temporary directory must be outside the repository.
+refuses a sample whose `git status` differs from the first's).
+
+What it takes from the machine: the binary it is given, `PATH` and the
+temporary directory (outside the repository). Nothing else: every command gets
+an environment built from nothing, with `HOME` and `XDG_CONFIG_HOME` an empty
+directory (no user git configuration, global ignore file or `GIT_*` variable),
+and after the baseline commit the script checks that `HEAD` holds every file it
+generated.
 
 It runs a binary that is already built (use `--release`; it never runs cargo),
 in a temporary project outside the repository. The shapes are `views`, `chain`,
 `tables`, `add-column`, `create-tables` and `drop-tables`. An exponent of 1.0 is
 linear and 2.0 quadratic. It is a benchmark and not a gate: it has no threshold,
-and it fails only when a command it runs exits with a code it does not expect.
+and it fails only when a command it runs exits with a code it does not expect,
+or when a project is not what it made (a baseline commit missing a file, a
+sample whose tree differs from the first).
 `scripts/plan_bench_test.py` tests its pure parts with a stub binary.

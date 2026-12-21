@@ -4,13 +4,13 @@
 None of them needs a built `pbps`: a stub written into a temporary directory
 stands in for the binary."""
 
+import ast
 import contextlib
 import importlib.util
 import io
 import json
 import os
 import stat
-import subprocess
 import sys
 import tempfile
 import unittest
@@ -22,20 +22,21 @@ pb = importlib.util.module_from_spec(spec)
 spec.loader.exec_module(pb)
 
 STUB = f"""#!{sys.executable}
-import os, subprocess, sys
+import json, os, subprocess, sys
+cfg = json.load(open(os.path.join(os.path.dirname(os.path.realpath(sys.argv[0])), "stub.json")))
 args = sys.argv[1:]
 project = args[1]
 command = args[2]
 log = os.path.join(os.path.dirname(project), "calls.log")
 open(log, "a").write(" ".join(args[2:]) + "\\n")
 if command == "init":
-    if os.environ.get("STUB_FAIL_INIT"):
+    if cfg.get("STUB_FAIL_INIT"):
         sys.stderr.write("init refused\\n")
         sys.exit(1)
     os.makedirs(os.path.join(project, "schema"))
 elif command == "plan":
     plans = open(log).read().count("plan")
-    if os.environ.get("STUB_FAIL_PLAN_FROM") and plans >= int(os.environ["STUB_FAIL_PLAN_FROM"]):
+    if cfg.get("STUB_FAIL_PLAN_FROM") and plans >= int(cfg["STUB_FAIL_PLAN_FROM"]):
         sys.stderr.write("plan crashed\\n")
         sys.exit(101)
     # Like pbps, a plan writes what it assigns into the project: a new file each time.
@@ -44,37 +45,57 @@ elif command == "plan":
     seen = len(os.listdir(meta))
     open(os.path.join(meta, "ids-%d" % seen), "w").write("x")
     toplevel = subprocess.run(["git", "rev-parse", "--show-toplevel"], cwd=project, capture_output=True, text=True).stdout.strip()
-    if os.environ.get("STUB_SEEN"):
-        open(os.environ["STUB_SEEN"], "a").write("seen=%d [%s] pbps_var=%s\\n" % (seen, toplevel, os.environ.get("PBPS_ORDER_SHADOW")))
+    tracked = subprocess.run(["git", "ls-files"], cwd=project, capture_output=True, text=True).stdout.split()
+    if cfg.get("STUB_SEEN"):
+        open(cfg["STUB_SEEN"], "a").write("seen=%d [%s] pbps_var=%s home=%s tracked=%d\\n" % (seen, toplevel, os.environ.get("PBPS_ORDER_SHADOW"), os.environ.get("HOME"), len(tracked)))
 """
 
 
 @contextlib.contextmanager
-def stub(**env):
+def stub(**config):
     with tempfile.TemporaryDirectory() as home:
         path = Path(home) / "pbps"
         path.write_text(STUB)
         path.chmod(path.stat().st_mode | stat.S_IXUSR)
+        configure(path, **config)
         scratch = Path(home) / "scratch"
         scratch.mkdir()
-        saved = {key: os.environ.get(key) for key in env}
-        os.environ.update(env)
         tempfile.tempdir = str(scratch)
         try:
             yield path, scratch
         finally:
             tempfile.tempdir = None
-            for key, value in saved.items():
-                if value is None:
-                    os.environ.pop(key, None)
-                else:
-                    os.environ[key] = value
 
 
-@contextlib.contextmanager
-def stub_seen(path):
-    with mock.patch.dict(os.environ, {"STUB_SEEN": str(path)}):
-        yield
+def configure(binary, **config):
+    """What the stub is told: a file beside it, since the script gives it no environment."""
+    file = Path(binary).with_name("stub.json")
+    known = json.loads(file.read_text()) if file.exists() else {}
+    file.write_text(json.dumps({**known, **config}))
+
+
+# The one way this file starts a process: the script's own `run`, with an
+# environment the script's own `command_env` built (a decoy or a stub is made
+# in a temporary directory and never in a checkout).
+def sh(args, cwd, home):
+    pb.run(args, cwd, pb.command_env(home), what=" ".join(map(str, args[:4])))
+    return pb.run.last_output.strip()
+
+
+def decoy_git(decoy, home, *args):
+    return sh(["git", "-C", str(decoy), "-c", "user.name=t", "-c", "user.email=t@t", *args], decoy, home)
+
+
+def make_decoy(parent, home):
+    """A repository in `parent` with one commit and one uncommitted file."""
+    decoy = Path(parent) / "decoy"
+    decoy.mkdir()
+    decoy_git(decoy, home, "init", "-q")
+    (decoy / "tracked.txt").write_text("a")
+    decoy_git(decoy, home, "add", "-A")
+    decoy_git(decoy, home, "commit", "-q", "-m", "decoy")
+    (decoy / "loose.txt").write_text("b")
+    return decoy
 
 
 def run_main(*argv):
@@ -214,21 +235,23 @@ class Arguments(unittest.TestCase):
                     self.assertIn("not an executable file", err)
 
 
-def git_in(path, *args, env=None):
-    done = subprocess.run(
-        ["git", "-C", str(path), "-c", "user.name=t", "-c", "user.email=t@t", *args],
-        capture_output=True, text=True, env=env,
+POLLUTION = ("GIT_DIR", "GIT_WORK_TREE", "GIT_INDEX_FILE")
+
+
+def polluted(decoy):
+    """The caller's environment, as someone running a test inside a git hook has it."""
+    return mock.patch.dict(
+        os.environ,
+        {"GIT_DIR": str(decoy / ".git"), "GIT_WORK_TREE": str(decoy), "GIT_INDEX_FILE": str(decoy / ".git" / "index")},
     )
-    assert done.returncode == 0, done.stderr
-    return done.stdout.strip()
 
 
 class Isolation(unittest.TestCase):
     def test_every_sample_of_a_row_starts_from_the_same_tree(self):
         with stub() as (path, scratch):
             seen = scratch / "seen.log"
-            with stub_seen(seen):
-                walls = pb.measure(path, "add-column", 2, 4)
+            configure(path, STUB_SEEN=str(seen))
+            walls = pb.measure(path, "add-column", 2, 4)
             self.assertEqual(len(walls), 4)
             lines = seen.read_text().splitlines()
         # The identifying plan before the commit wrote ids-0, which is committed:
@@ -239,68 +262,103 @@ class Isolation(unittest.TestCase):
     def test_without_the_restore_the_samples_would_differ(self):
         with stub() as (path, scratch):
             seen = scratch / "seen.log"
-            with stub_seen(seen), mock.patch.object(pb, "restore", lambda pristine, project: None), \
-                    mock.patch.object(pb, "status", lambda project: ""):
+            configure(path, STUB_SEEN=str(seen))
+            with mock.patch.object(pb, "restore", lambda pristine, project: None), \
+                    mock.patch.object(pb, "status", lambda project, env: ""):
                 pb.measure(path, "add-column", 2, 3)
             counts = [line.split()[0] for line in seen.read_text().splitlines()[1:]]
         self.assertEqual(counts, ["seen=1", "seen=2", "seen=3"])
 
     def test_a_project_that_differs_from_the_first_sample_stops_the_run(self):
-        real = pb.status
         answers = iter(["", "changed"])
         with stub() as (path, _):
-            with mock.patch.object(pb, "status", lambda project: next(answers)):
+            with mock.patch.object(pb, "status", lambda project, env: next(answers)):
                 with self.assertRaisesRegex(pb.BenchError, "differs from its first sample"):
                     pb.measure(path, "tables", 2, 2)
-        self.assertIs(pb.status, real)
 
     def test_the_callers_git_environment_cannot_move_a_commit_to_another_checkout(self):
-        with tempfile.TemporaryDirectory() as home:
-            decoy = Path(home) / "decoy"
-            decoy.mkdir()
-            git_in(decoy, "init", "-q")
-            (decoy / "tracked.txt").write_text("a")
-            git_in(decoy, "add", "-A")
-            git_in(decoy, "commit", "-q", "-m", "decoy")
-            (decoy / "loose.txt").write_text("b")
-            head = git_in(decoy, "rev-parse", "HEAD")
-            status = git_in(decoy, "status", "--porcelain")
+        with tempfile.TemporaryDirectory() as parent:
+            home = Path(parent) / "home"
+            home.mkdir()
+            decoy = make_decoy(parent, home)
+            head, status = decoy_git(decoy, home, "rev-parse", "HEAD"), decoy_git(decoy, home, "status", "--porcelain")
             with stub() as (path, scratch):
                 seen = scratch / "seen.log"
-                with stub_seen(seen), mock.patch.dict(
-                    os.environ,
-                    {"GIT_DIR": str(decoy / ".git"), "GIT_WORK_TREE": str(decoy), "GIT_INDEX_FILE": str(decoy / ".git" / "index")},
-                ):
+                configure(path, STUB_SEEN=str(seen))
+                with polluted(decoy):
                     code, _, err = run_main("--pbps", str(path), "--shapes", "tables", "--sizes", "2", "--runs", "1", "--keep")
                 self.assertEqual(code, 0, err)
                 (kept,) = [p for p in scratch.iterdir() if p.is_dir()]
                 toplevel = seen.read_text().splitlines()[-1].split("[")[1].split("]")[0]
                 self.assertEqual(Path(toplevel).resolve(), (kept / "proj").resolve())
-                self.assertEqual(git_in(kept / "proj", "log", "--format=%s"), "baseline")
-            self.assertEqual(git_in(decoy, "rev-parse", "HEAD"), head)
-            self.assertEqual(git_in(decoy, "status", "--porcelain"), status)
+                self.assertEqual(decoy_git(kept / "proj", home, "log", "--format=%s"), "baseline")
+            self.assertEqual(decoy_git(decoy, home, "rev-parse", "HEAD"), head)
+            self.assertEqual(decoy_git(decoy, home, "status", "--porcelain"), status)
             self.assertEqual(status, "?? loose.txt")
 
-    def test_the_environment_drops_git_locators_and_pbps_variables_and_pins_the_rest(self):
-        env = pb.command_env(
-            {"PATH": "/bin", "HOME": "/home/x", "GIT_DIR": "/d", "GIT_WORK_TREE": "/w", "GIT_NAMESPACE": "n",
-             "GIT_CEILING_DIRECTORIES": "/c", "GIT_COMMON_DIR": "/g", "PBPS_ORDER_SHADOW": "1", "PBPS_X": "y",
-             "LC_ALL": "de_DE.UTF-8"}
-        )
-        self.assertEqual(sorted(k for k in env if k.startswith(("GIT_", "PBPS_"))), ["GIT_CONFIG_GLOBAL", "GIT_CONFIG_NOSYSTEM"])
-        self.assertEqual((env["PATH"], env["HOME"], env["LC_ALL"]), ("/bin", "/home/x", "C"))
-        self.assertEqual(env["GIT_CONFIG_GLOBAL"], os.devnull)
+    def test_the_helper_that_builds_a_decoy_ignores_the_callers_git_environment(self):
+        # Finding 1 of round 2: a helper on `os.environ` would init, add and
+        # commit in whatever checkout the caller's GIT_DIR names.
+        with tempfile.TemporaryDirectory() as parent:
+            home = Path(parent) / "home"
+            home.mkdir()
+            (Path(parent) / "first").mkdir()
+            (Path(parent) / "second").mkdir()
+            second = make_decoy(Path(parent) / "second", home)
+            head, status = decoy_git(second, home, "rev-parse", "HEAD"), decoy_git(second, home, "status", "--porcelain")
+            with polluted(second):
+                first = make_decoy(Path(parent) / "first", home)
+            self.assertEqual(decoy_git(second, home, "rev-parse", "HEAD"), head)
+            self.assertEqual(decoy_git(second, home, "status", "--porcelain"), status)
+            self.assertEqual(decoy_git(first, home, "log", "--format=%s"), "decoy")
 
-    def test_pbps_variables_do_not_reach_the_binary(self):
+    def test_the_environment_is_built_from_nothing(self):
+        env = pb.command_env("/h", path="/bin")
+        self.assertEqual(
+            env,
+            {"PATH": "/bin", "HOME": "/h", "XDG_CONFIG_HOME": "/h", "GIT_CONFIG_NOSYSTEM": "1", "LC_ALL": "C"},
+        )
+
+    def test_nothing_of_the_callers_reaches_the_binary_but_path(self):
         with stub() as (path, scratch):
             seen = scratch / "seen.log"
-            with stub_seen(seen), mock.patch.dict(os.environ, {"PBPS_ORDER_SHADOW": "1"}):
+            configure(path, STUB_SEEN=str(seen))
+            with mock.patch.dict(os.environ, {"PBPS_ORDER_SHADOW": "1", "HOME": "/nonexistent/caller"}):
                 pb.measure(path, "tables", 2, 1)
-            self.assertIn("pbps_var=None", seen.read_text())
+            line = seen.read_text().splitlines()[-1]
+        self.assertIn("pbps_var=None", line)
+        self.assertNotIn("/nonexistent/caller", line)
+        self.assertRegex(line, r"home=\S*/home tracked=")
 
-    def test_every_command_is_started_by_run(self):
-        source = Path(pb.__file__).read_text() if hasattr(pb, "__file__") else Path(__file__).with_name("plan-bench.py").read_text()
-        self.assertEqual(source.count("subprocess.run("), 2, "run() and the one that lists git's variables")
+    def test_a_global_ignore_file_of_the_user_does_not_change_what_is_committed(self):
+        for pattern in ("*.yml", "*"):
+            with self.subTest(ignore=pattern), tempfile.TemporaryDirectory() as user:
+                (Path(user) / "git").mkdir()
+                (Path(user) / "git" / "ignore").write_text(pattern + "\n")
+                with stub() as (path, scratch):
+                    seen = scratch / "seen.log"
+                    configure(path, STUB_SEEN=str(seen))
+                    with mock.patch.dict(os.environ, {"HOME": user, "XDG_CONFIG_HOME": user}):
+                        code, _, err = run_main("--pbps", str(path), "--shapes", "tables", "--sizes", "3", "--runs", "1")
+                    self.assertEqual(code, 0, err)
+                    # three declarations, the project file the real CLI would write is not
+                    # part of the stub: what the stub's own plan wrote is committed too.
+                    self.assertEqual(int(seen.read_text().splitlines()[-1].split("tracked=")[1]), 4)
+
+    def test_an_ignore_rule_that_isolation_misses_is_caught_by_the_baseline_check(self):
+        real = pb.command_env
+        with tempfile.TemporaryDirectory() as user:
+            (Path(user) / "git").mkdir()
+            (Path(user) / "git" / "ignore").write_text("*.yml\n")
+
+            def leaky(home, path=None):
+                return {**real(home, path), "HOME": user, "XDG_CONFIG_HOME": user}
+
+            with stub() as (path, _), mock.patch.object(pb, "command_env", leaky):
+                code, out, err = run_main("--pbps", str(path), "--shapes", "tables", "--sizes", "3", "--runs", "1")
+        self.assertEqual((code, out), (1, ""))
+        self.assertIn("does not hold 3 of the project's files", err)
+        self.assertIn("schema/main.t0.yml", err)
 
     def test_a_temporary_directory_inside_the_repository_is_refused(self):
         with stub() as (path, _):
@@ -311,6 +369,48 @@ class Isolation(unittest.TestCase):
                 tempfile.tempdir = None
         self.assertEqual(code, 2)
         self.assertIn("inside the repository", err)
+
+
+# Calls that start a process, by the function that makes them. Anything else
+# would run with an environment nobody scrubbed.
+PROCESS_CALLS = {
+    ("subprocess", None), ("os", "system"), ("os", "popen"), ("os", "execv"), ("os", "execvp"),
+    ("os", "spawnv"), ("os", "spawnvp"), (None, "Popen"), (None, "check_output"), (None, "check_call"),
+}
+
+
+def process_calls(source):
+    """The functions of `source` that start a process, with the line of each call."""
+    tree = ast.parse(source)
+    found = []
+
+    def visit(node, function):
+        if isinstance(node, (ast.FunctionDef, ast.AsyncFunctionDef)):
+            function = node.name
+        if isinstance(node, ast.Call):
+            target = node.func
+            if isinstance(target, ast.Attribute) and isinstance(target.value, ast.Name):
+                if (target.value.id, None) in PROCESS_CALLS or (target.value.id, target.attr) in PROCESS_CALLS:
+                    found.append((function, node.lineno))
+            elif isinstance(target, ast.Name) and (None, target.id) in PROCESS_CALLS:
+                found.append((function, node.lineno))
+        for child in ast.iter_child_nodes(node):
+            visit(child, function)
+
+    visit(tree, None)
+    return found
+
+
+class OneWayToStartAProcess(unittest.TestCase):
+    def test_the_script_starts_a_process_only_in_run_and_this_file_in_none(self):
+        script = Path(pb.__file__) if getattr(pb, "__file__", None) else Path(__file__).with_name("plan-bench.py")
+        self.assertEqual({name for name, _ in process_calls(script.read_text())}, {"run"})
+        self.assertEqual(process_calls(Path(__file__).read_text()), [])
+
+    def test_a_second_call_is_found(self):
+        extra = "import subprocess, os\ndef run():\n    subprocess.run(['x'])\ndef other():\n    subprocess.run(['y'])\n    os.system('z')\n"
+        self.assertEqual([name for name, _ in process_calls(extra)], ["run", "other", "other"])
+        self.assertEqual(process_calls("def f():\n    return 'subprocess.run(x)'\n"), [])
 
 
 class Runs(unittest.TestCase):
