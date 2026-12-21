@@ -109,36 +109,65 @@ impl Side<'_> {
     }
 }
 
-/// The partition relation of each side, in the order of `sides`: built once by a
-/// pass and handed to every lookup of the pass (#3557).
-pub(super) fn partitions_of(sides: &[Side<'_>]) -> Vec<pbps_model::Partitions> {
-    sides
-        .iter()
-        .map(|side| pbps_model::Partitions::of(side.schema))
-        .collect()
-}
-
-/// The partition relations of two sides, built the first time a lookup asks and
-/// at most once after that: a pass that re-reads many contracts holds one, so a
-/// contract that names no partition column costs no build, and the ones that do
-/// share one (#3557). Pass-local: not kept in `Side`, whose fields are public.
+/// The partition relation of each side, built the first time a column lookup
+/// asks and at most once after that. Every pass holds one: a pass that never
+/// looks a column up (no declaration, table-only declarations, a schema with no
+/// table) builds nothing, and the lookups of a pass share one build (#3557).
+/// This is the only place the relation is built. Pass-local: not kept in
+/// `Side`, whose fields are public.
 pub struct Relations<'a> {
-    sides: [Side<'a>; 2],
+    sides: Vec<Side<'a>>,
     built: std::cell::OnceCell<Vec<pbps_model::Partitions>>,
 }
 
 impl<'a> Relations<'a> {
-    pub fn new(sides: &[Side<'a>; 2]) -> Self {
+    pub fn new(sides: &[Side<'a>]) -> Self {
         Self {
-            sides: *sides,
+            sides: sides.to_vec(),
             built: std::cell::OnceCell::new(),
         }
     }
-    pub(super) fn sides(&self) -> &[Side<'a>; 2] {
-        &self.sides
+    /// Every side, in order.
+    pub(super) fn all(&self) -> Scope<'_, 'a> {
+        Scope {
+            relations: self,
+            from: 0,
+            to: self.sides.len(),
+        }
     }
-    pub(super) fn get(&self) -> &[pbps_model::Partitions] {
-        self.built.get_or_init(|| partitions_of(&self.sides))
+    /// Side `at` alone.
+    pub(super) fn only(&self, at: usize) -> Scope<'_, 'a> {
+        Scope {
+            relations: self,
+            from: at,
+            to: at + 1,
+        }
+    }
+}
+
+/// A run of the sides of a `Relations`: the sides a lookup may read, and, at the
+/// point of a column lookup, the relation of each.
+#[derive(Clone, Copy)]
+pub(super) struct Scope<'r, 'a> {
+    relations: &'r Relations<'a>,
+    from: usize,
+    to: usize,
+}
+
+impl<'r, 'a> Scope<'r, 'a> {
+    pub(super) fn sides(&self) -> &'r [Side<'a>] {
+        &self.relations.sides[self.from..self.to]
+    }
+    /// The relation of `sides()[at]`; builds the relations if none was asked yet.
+    pub(super) fn partitions(&self, at: usize) -> &'r pbps_model::Partitions {
+        let built = self.relations.built.get_or_init(|| {
+            self.relations
+                .sides
+                .iter()
+                .map(|side| pbps_model::Partitions::of(side.schema))
+                .collect()
+        });
+        &built[self.from + at]
     }
 }
 
@@ -240,20 +269,18 @@ pub fn plan(
 /// It holds the sides and the change set it was built from, and `plan_in` reads
 /// them from it, so a pass cannot be asked about other ones.
 pub struct Pass<'a> {
-    sides: [Side<'a>; 2],
+    relations: Relations<'a>,
     cs: &'a ChangeSet,
     interfaces: effective::Interfaces,
-    partitions: Vec<pbps_model::Partitions>,
 }
 
 impl<'a> Pass<'a> {
     pub fn new(sides: &[Side<'a>; 2], cs: &'a ChangeSet) -> Self {
-        let partitions = partitions_of(sides);
+        let relations = Relations::new(sides);
         Self {
-            sides: *sides,
+            interfaces: effective::Interfaces::of_with(relations.all(), cs),
+            relations,
             cs,
-            interfaces: effective::Interfaces::of_with(sides, &partitions, cs),
-            partitions,
         }
     }
 }
@@ -267,9 +294,11 @@ pub fn plan_in(
     unchanged: &dyn Fn(&pbps_model::Change, Option<&Uid>) -> bool,
 ) -> Vec<(usize, Finding)> {
     let mut out = Vec::new();
-    let (cs, sides) = (pass.cs, &pass.sides);
+    let cs = pass.cs;
+    let scope = pass.relations.all();
+    let sides = scope.sides();
     let written = written_tables(bound, sides);
-    let (interfaces, partitions) = (&pass.interfaces, &pass.partitions);
+    let interfaces = &pass.interfaces;
     let mut tables: BTreeMap<_, _> = sides
         .first()
         .into_iter()
@@ -316,7 +345,7 @@ pub fn plan_in(
                 table,
                 entry.table().and_then(|uid| written.get(uid)),
                 interfaces,
-                (sides, partitions),
+                scope,
                 unchanged,
             ) else {
                 continue;

@@ -1,6 +1,5 @@
 //! Effects are exhaustive over Change, independent of spelling and emitted SQL.
 use super::{
-    Side,
     binding::{Entry, Target},
     effective::{ColumnPair, Interfaces},
 };
@@ -38,15 +37,16 @@ pub(super) fn classify(
     table: Option<&Uid>,
     written: Option<&BTreeSet<Uid>>,
     interfaces: &Interfaces,
-    (sides, partitions): (&[Side<'_>], &[pbps_model::Partitions]),
+    scope: super::Scope<'_, '_>,
     unchanged: &dyn Fn(&Change, Option<&Uid>) -> bool,
 ) -> Option<Class> {
     use Class::{Breaking as B, Unproven as U};
+    let sides = scope.sides();
     let hit = table.is_some() && table == entry.table();
     let write_hit = table.is_some_and(|uid| written.is_some_and(|set| set.contains(uid)));
     let column = |uid: &Uid| {
         (hit && entry.column(uid))
-            || sides.iter().zip(partitions).any(|(side, partitions)| {
+            || sides.iter().enumerate().any(|(i, side)| {
                 let Some(c) = side.ids.columns.get(uid) else {
                     return false;
                 };
@@ -56,7 +56,7 @@ pub(super) fn classify(
                 entry
                     .table()
                     .and_then(|t| side.ids.tables.get(t))
-                    .and_then(|t| side.column(partitions, &t.column(c.name.clone())))
+                    .and_then(|t| side.column(scope.partitions(i), &t.column(c.name.clone())))
                     .is_some_and(|(source, _)| {
                         side.ids.column_uid(&source) == Some(uid)
                             && entry.named_column(&c.name, sides)

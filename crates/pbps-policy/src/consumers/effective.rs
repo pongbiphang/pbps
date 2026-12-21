@@ -100,13 +100,13 @@ impl EffectiveColumn {
 impl EffectiveSide {
     /// One entry per column of the side: the identities are asked once per
     /// column, so `ids` is the side's index, built once by the caller.
-    fn of(side: Side<'_>, partitions: &pbps_model::Partitions, ids: &IdsIndex<'_>) -> Self {
+    fn of(side: Side<'_>, scope: super::Scope<'_, '_>, at: usize, ids: &IdsIndex<'_>) -> Self {
         let mut columns = BTreeMap::new();
         for owner in side.schema.tables.keys() {
             let Some(table) = ids.table_uid(owner) else {
                 continue;
             };
-            for (at, source, column) in side.columns(partitions, owner) {
+            for (at, source, column) in side.columns(scope.partitions(at), owner) {
                 if let Some(uid) = ids.column_uid(&source) {
                     columns.insert(
                         (table.clone(), uid.clone()),
@@ -129,15 +129,12 @@ pub(super) struct Interfaces {
 impl Interfaces {
     #[cfg(test)]
     pub fn of(sides: &[Side<'_>; 2], cs: &ChangeSet) -> Self {
-        Self::of_with(sides, &super::partitions_of(sides), cs)
+        Self::of_with(super::Relations::new(sides).all(), cs)
     }
 
     /// For a pass that holds the sides' relations already (`Pass`).
-    pub fn of_with(
-        sides: &[Side<'_>; 2],
-        partitions: &[pbps_model::Partitions],
-        cs: &ChangeSet,
-    ) -> Self {
+    pub(super) fn of_with(scope: super::Scope<'_, '_>, cs: &ChangeSet) -> Self {
+        let sides = scope.sides();
         let mut added = BTreeSet::new();
         let mut created = BTreeSet::new();
         let mut added_columns = BTreeSet::new();
@@ -160,17 +157,17 @@ impl Interfaces {
         // Built once for the pass and dropped with it: nothing writes the
         // identity files between here and the last ask (`sides` are shared
         // borrows for the whole call), so the indexes cannot go stale.
-        let indexes = sides.map(|side| side.ids.index());
+        let indexes: Vec<_> = sides.iter().map(|side| side.ids.index()).collect();
         let effective = [
-            EffectiveSide::of(sides[0], &partitions[0], &indexes[0]),
-            EffectiveSide::of(sides[1], &partitions[1], &indexes[1]),
+            EffectiveSide::of(sides[0], scope, 0, &indexes[0]),
+            EffectiveSide::of(sides[1], scope, 1, &indexes[1]),
         ];
         let [before, after] = &effective;
         let targets: BTreeMap<_, _> = after
             .0
             .iter()
             .filter_map(|(key, column)| {
-                let target = column_target(&column.at, 1, sides, partitions, Some(&indexes))?;
+                let target = column_target(&column.at, 1, scope, Some(&indexes))?;
                 // Only a UID-bearing bridge proves membership continuity: an
                 // inherited spelling can also name a replacement column.
                 matches!(target, Target::Column { .. }).then_some((target, key))
@@ -182,7 +179,7 @@ impl Interfaces {
             // Exact source UIDs also follow inherited column renames. Only the
             // ordinary binder may bridge a membership transition's new UID.
             let next = after.0.get_key_value(key).map(|(key, _)| key).or_else(|| {
-                column_target(&column.at, 0, sides, partitions, Some(&indexes))
+                column_target(&column.at, 0, scope, Some(&indexes))
                     .and_then(|target| targets.get(&target).copied())
                     // Reserve every exact match, even one visited later.
                     .filter(|key| !before.0.contains_key(*key))

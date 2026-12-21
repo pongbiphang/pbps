@@ -297,3 +297,62 @@ fn planning_k_contracts_through_one_pass_builds_the_relations_once() {
     assert_eq!(bound.contracts().count(), 100, "not vacuous");
     assert_eq!(pbps_model::partitions::builds() - before, 2);
 }
+
+/// The builds of the relations by `resolve` (two sides) and `validate` (one)
+/// for `uses` declared by one consumer.
+fn declared(uses: Vec<String>) -> (usize, usize) {
+    let (schema, ids) = schema_of(12, 9);
+    let side = Side {
+        schema: &schema,
+        ids: &ids,
+    };
+    let mut consumers = Consumers::new();
+    consumers.insert(
+        "reports".into(),
+        Consumer {
+            uses,
+            ..Default::default()
+        },
+    );
+    let before = pbps_model::partitions::builds();
+    let _ = Bindings::resolve(&consumers, &[side, side], &Clone::clone);
+    let resolved = pbps_model::partitions::builds() - before;
+    let before = pbps_model::partitions::builds();
+    let _ = validate(&consumers, &schema, &Clone::clone);
+    (resolved, pbps_model::partitions::builds() - before)
+}
+
+/// Declaring consumers costs a build of the relations only where a column is
+/// looked up: none for no declaration or for tables, one build for each side
+/// that a named column asks of, whatever the number of declarations.
+#[test]
+fn declarations_build_the_relations_only_for_a_column_lookup() {
+    assert_eq!(declared(Vec::new()), (0, 0), "no declaration");
+    let tables: Vec<_> = (0..10).map(|p| format!("app.p{}", p)).collect();
+    assert_eq!(declared(tables), (0, 0), "table references");
+    for k in [1, 10, 100] {
+        let named: Vec<_> = (0..k)
+            .map(|i| format!("app.p{}_l{}.bb", i % 12, i / 12))
+            .collect();
+        assert_eq!(declared(named), (2, 1), "{k} named columns");
+    }
+}
+
+/// A schema with no table has no column to look up: nothing is built, whatever
+/// the pass.
+#[test]
+fn a_pass_over_a_schema_without_tables_builds_nothing() {
+    let (schema, ids) = (Schema::default(), IdsFile::default());
+    let side = Side {
+        schema: &schema,
+        ids: &ids,
+    };
+    let before = pbps_model::partitions::builds();
+    let cs = ChangeSet::default();
+    let pass = Pass::new(&[side, side], &cs);
+    let bound = Bindings::default();
+    let _ = plan_in(&pass, &bound, &Policies::default(), &context(), &|_, _| {
+        false
+    });
+    assert_eq!(pbps_model::partitions::builds() - before, 0);
+}
