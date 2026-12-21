@@ -32,7 +32,7 @@
     ],
     "approve_with": "pbps apply --env \"<environment>\" --plan plan.json --checksum 9347c4076b3ff54e8b2d57cc66b84a5648e8ebffda6f05a83b5242819b15389c --allow data-update",
     "probes": [
-      "foreign keys with incompatible collations for app.child.fk_parent",
+      "the columns of the new foreign key app.child.fk_parent",
       "rows of app.partitioned inside the range of its new partition app.part: they are in its DEFAULT partition now, and the engine will not create a partition over them; move or delete them first, then plan again"
     ],
     "unchecked": [],

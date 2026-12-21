@@ -1400,6 +1400,8 @@ to add an entry here.
      check. Live tests compare 25 collation pairs with actual constraint DDL
      and cover renames, new columns, created tables, retypes and missing objects.
 
+     Superseded by DEC-3442.14: the rule is PostgreSQL 18's and wrong on 16.
+
 <a id="decision-478"></a>
 
 478. **Connected PostgreSQL estimates own their catalog provenance.** The
@@ -7205,3 +7207,54 @@ live by `a_question_a_referential_action_reaches_is_unchecked`,
 `a_question_a_partition_tree_reaches_is_unchecked`,
 `a_question_after_a_write_that_fires_a_trigger_is_unchecked` and
 `a_delete_whose_reference_a_trigger_removes_is_left_to_apply`.
+
+<a id="dec-3442-14"></a>
+
+**DEC-3442.14. A key is judged by the engine on empty shapes of its two ends, and asked at apply (#3442, #3565).**
+Whether the engine allows a foreign key between two columns at all does not
+depend on a row: the types need an equality in common (42804), and the
+collations must be comparable (42P21). Decision 476 wrote the second as a rule,
+"different collations, either nondeterministic". That rule is PostgreSQL 18's. On
+16 the engine accepts every pair of the 25 measured and the rule refused 14 of
+them, which stopped a valid plan (#3565); and the types were not asked at all.
+Measured on 16.16 and 18.6, the empty shapes agree with real tables on all 33
+pairs of columns tried, collations and types.
+
+The rule is gone and the engine is asked. Each end of the key is a temporary
+empty shape (`CREATE TEMP TABLE … AS SELECT … WITH NO DATA`) of the key's columns
+only, named `k0`, `k1`, … in the key's order: a stored column is read off its
+table, so its type, length and collation are the engine's; a column the plan adds
+or retypes is `CAST(NULL AS <the plan's type>)`, whose collation is the type's own,
+as `ALTER … TYPE` leaves it (decision 476). The parent's shape gets the unique
+constraint a referenced key needs, which only keeps the engine from answering
+42830 first, and then the plan's own `ADD FOREIGN KEY` runs on the child's, with
+no actions and no `MATCH`, neither of which changes whether two columns can be a
+key. All of it runs in one transaction that is always rolled back, and that is not
+read-only: a read-only transaction refuses `CREATE` and `ALTER` even on temporary
+tables (25006). The question is a pour with no source, so it takes the same road
+as every pour: at `plan --db` it reads "asked at apply", and at apply a refusal
+stops the plan before the first statement, with the pair named by the key, never a
+stored row (`ProbeAnswer::Rejected`).
+
+**Which failures refuse.** 42804 and 42P21 only. Every other failure is
+unchecked, and only its code is kept (DECISIONS 455): no right to create
+temporary tables or read a column (42501), a lock or statement timeout, a table
+or column that is gone (42P01, 42703), a type the plan has not created yet (42704).
+An event trigger on `CREATE TABLE AS` or `ALTER TABLE` would run as the shapes are
+made, so the question is unasked and says why; a trigger on any other command
+asks nothing of it. A key whose columns are not paired, or a column no step of
+the plan and no stored table gives a type, is the same: unchecked with its reason,
+never a clean answer.
+
+A key a created table carries is asked the same way, from the columns of its own
+`CREATE`. Row security hides nothing here: the shapes hold no row.
+
+Pinned by `the_key_check_agrees_with_the_engine_for_every_collation_pair` (the 25
+pairs and eight type pairs, against the engine's own `ADD FOREIGN KEY`),
+`the_key_check_reads_renamed_added_created_and_retyped_columns`,
+`a_refused_key_changes_nothing_and_an_accepted_one_applies` (#3565's own case on
+16, a refusal on 18 that leaves the catalog as it was) and
+`a_key_the_shapes_cannot_ask_stays_unchecked` (live, on 16 and 18), and by
+`a_key_is_asked_of_empty_shapes_with_the_plans_own_statement`,
+`a_column_this_plan_adds_is_typed_by_the_plan_in_the_key_shape` and
+`a_key_that_does_not_pair_its_columns_is_unchecked_and_asks_nothing` (`pbps-pg`).

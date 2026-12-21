@@ -971,6 +971,13 @@ pub struct Pour {
     /// role may not make, or a write the read-only transaction stopped, is no
     /// answer about the data.
     pub refusing: &'static [&'static str],
+    /// The question is whether the engine accepts the statement in `rows` at
+    /// all, asked of empty shapes `before` makes: there are no rows to cut into
+    /// batches, so `batches` returns one row, whose bounds are not read, and
+    /// `rows` is run as it stands with no parameters. A refusal is of the
+    /// statement and not of a stored row, and is answered
+    /// [`ProbeAnswer::Rejected`] in `pbps-db`.
+    pub shape: bool,
 }
 
 impl Pour {

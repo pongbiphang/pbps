@@ -105,7 +105,10 @@ counted. Asking the engine also ends decision 410's coarse rule, which gives up
 every check on a table of which any column is retyped.
 
 A key goes on an empty shape only to ask whether the engine allows it at all, and
-only over plain columns.
+only over plain columns. Both ends are shapes of the key's columns alone, the plan's
+own `ADD FOREIGN KEY` runs on them in a rolled-back transaction that is not
+read-only, and only 42804 and 42P21 refuse. It is a pour with no source, so it is
+asked at apply and reads "asked at apply" at `plan --db` (DEC-3442.14).
 
 ### `INSERT` converts as `ALTER` does
 

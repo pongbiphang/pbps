@@ -10,6 +10,7 @@ async fn probed(conn: &mut pbps_db::Conn, probe: &pbps_dialect::Probe) -> i64 {
             other @ (pbps_db::ProbeAnswer::Counted { .. }
             | pbps_db::ProbeAnswer::Refused { .. }
             | pbps_db::ProbeAnswer::Unchecked { .. }
+            | pbps_db::ProbeAnswer::Rejected { .. }
             | pbps_db::ProbeAnswer::AtApply) => panic!("{}: {other:?}", probe.description),
         },
         None => {

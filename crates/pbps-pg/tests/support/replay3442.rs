@@ -2445,6 +2445,7 @@ async fn a_unique_key_over_the_copy_bound_is_unchecked_while_the_conversion_is_j
             ProbeAnswer::Unchecked { reason } => reason,
             other @ (ProbeAnswer::Counted { .. }
             | ProbeAnswer::Refused { .. }
+            | ProbeAnswer::Rejected { .. }
             | ProbeAnswer::AtApply) => panic!("{other:?}"),
         };
         let counted = ProbeAnswer::Counted {

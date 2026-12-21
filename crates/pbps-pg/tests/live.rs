@@ -24910,10 +24910,14 @@ async fn a_child_collated_differently_from_its_parent_is_still_counted() {
     conn.drop().await;
 }
 
-/// Collation compatibility is a property of the key, even with no child rows.
+/// The key's own question is the engine's, whichever pair of columns it joins
+/// (ADR-0021, DEC-3442.14). Measured on 16.16 and 18.6: 16 accepts all 25
+/// pairs of collations; 18 refuses the 14 pairs where either is
+/// nondeterministic and the two differ, `42P21`. A hand rule written for 18
+/// over-refused 14 pairs on 16 (#3565).
 #[tokio::test]
 #[ignore = "needs a live PostgreSQL; set PBPS_TEST_PG_DB"]
-async fn planned_key_collation_guards_match_the_engine_for_every_collation_pair() {
+async fn the_key_check_agrees_with_the_engine_for_every_collation_pair() {
     use pbps_model::ConstraintChange;
     use pbps_model::{Change, ChangeSet, PlannedChange};
     let mut conn = TestDb::create("key_collation_pairs").await;
@@ -24930,61 +24934,293 @@ async fn planned_key_collation_guards_match_the_engine_for_every_collation_pair(
         format!("{s}.ci"),
         format!("{s}.ci_copy"),
     ];
+    let key = |columns: &[&str], parent: &[&str]| ChangeSet {
+        changes: vec![PlannedChange::new(Change::Constraint(
+            ConstraintChange::AddForeignKey {
+                table: TableName::new(&s, "child"),
+                name: "fk_collations".into(),
+                constraint: Box::new(ForeignKey {
+                    columns: columns.iter().map(|c| (*c).into()).collect(),
+                    references_table: TableName::new(&s, "parent"),
+                    references_columns: parent.iter().map(|c| (*c).into()).collect(),
+                    on_delete: ReferentialAction::NoAction,
+                    on_update: ReferentialAction::NoAction,
+                }),
+            },
+        ))],
+    };
+    let mut refused = 0;
     for (p, parent_collation) in collations.iter().enumerate() {
         for (c, child_collation) in collations.iter().enumerate() {
             conn.execute(&format!(
                 "CREATE TABLE {s}.parent (id integer, code text COLLATE {parent_collation}, PRIMARY KEY (id, code));
                  CREATE TABLE {s}.child (id integer, ref text COLLATE {child_collation});"
             )).await.unwrap();
-            let cs = ChangeSet {
-                changes: vec![PlannedChange::new(Change::Constraint(
-                    ConstraintChange::AddForeignKey {
-                        table: TableName::new(&s, "child"),
-                        name: "fk_collations".into(),
-                        constraint: Box::new(ForeignKey {
-                            columns: vec!["id".into(), "ref".into()],
-                            references_table: TableName::new(&s, "parent"),
-                            references_columns: vec!["id".into(), "code".into()],
-                            on_delete: ReferentialAction::NoAction,
-                            on_update: ReferentialAction::NoAction,
-                        }),
-                    },
-                ))],
-            };
-            let report = Postgres::new().fixture_preflight(&cs);
-            let probe = report
-                .probes
-                .iter()
-                .find(|p| p.description.contains("incompatible collations"))
-                .expect("every planned key gets a collation compatibility guard");
-            let incompatible = p != c && (p >= 3 || c >= 3);
-            assert_eq!(
-                counted(&mut conn, &probe.sql).await,
-                i64::from(incompatible),
-                "{parent_collation} / {child_collation}: {}",
-                probe.sql
-            );
+            let cs = key(&["id", "ref"], &["id", "code"]);
+            let answer = ask_key(&mut conn, &cs).await;
             let sql = &Postgres::new()
                 .fixture_emit(&cs.changes[0].change, Strategy::default())
                 .unwrap()[0]
                 .sql;
             let result = conn.execute(sql).await;
-            if incompatible {
-                assert_eq!(sqlstate(&result.unwrap_err()), "42P21");
-            } else {
-                result.expect("compatible collations accept the key");
+            match (&answer, &result) {
+                (pbps_db::ProbeAnswer::Rejected { sqlstate: asked }, Err(e)) => {
+                    assert_eq!(asked, sqlstate(e), "{parent_collation} / {child_collation}");
+                    assert_eq!(asked, "42P21");
+                    // The 14 pairs of the measured table, and only on 18.
+                    assert!(
+                        p != c && (p >= 3 || c >= 3),
+                        "{parent_collation} / {child_collation}"
+                    );
+                    refused += 1;
+                }
+                (
+                    pbps_db::ProbeAnswer::Counted {
+                        totals,
+                        complete: true,
+                    },
+                    Ok(_),
+                ) => {
+                    assert!(totals.is_empty());
+                }
+                other => panic!("{parent_collation} / {child_collation}: {other:?}"),
             }
             conn.execute(&format!("DROP TABLE {s}.child, {s}.parent"))
                 .await
                 .unwrap();
         }
     }
+    assert_eq!(
+        refused,
+        if nondeterministic_collations_refused(&mut conn).await {
+            14
+        } else {
+            0
+        }
+    );
+    // The same for the pairs of types, on every major: the equality a key is
+    // checked by has to exist between the two (42804), and a pair that
+    // differs only in length or width has one.
+    // (child, parent), as measured: the child's equality has to exist in the
+    // parent key's operator family, so `integer` may reference `bigint` and
+    // `numeric` may not reference `integer`.
+    for (child_type, parent_type, expected) in [
+        ("integer", "text", Some("42804")),
+        ("text", "integer", Some("42804")),
+        ("uuid", "text", Some("42804")),
+        ("numeric", "integer", Some("42804")),
+        ("integer", "bigint", None),
+        ("date", "timestamp", None),
+        ("text", "varchar(5)", None),
+        ("varchar(3)", "varchar(9)", None),
+    ] {
+        conn.execute(&format!(
+            "CREATE TABLE {s}.parent (code {parent_type} PRIMARY KEY);
+             CREATE TABLE {s}.child (ref {child_type});"
+        ))
+        .await
+        .unwrap();
+        let cs = key(&["ref"], &["code"]);
+        let answer = ask_key(&mut conn, &cs).await;
+        let sql = &Postgres::new()
+            .fixture_emit(&cs.changes[0].change, Strategy::default())
+            .unwrap()[0]
+            .sql;
+        let result = conn.execute(sql).await;
+        match (expected, &answer, &result) {
+            (Some(code), pbps_db::ProbeAnswer::Rejected { sqlstate: asked }, Err(e)) => {
+                assert_eq!(
+                    (asked.as_str(), sqlstate(e)),
+                    (code, code),
+                    "{child_type} / {parent_type}"
+                );
+            }
+            (None, pbps_db::ProbeAnswer::Counted { complete: true, .. }, Ok(_)) => {}
+            other => panic!("{child_type} / {parent_type}: {other:?}"),
+        }
+        conn.execute(&format!("DROP TABLE {s}.child, {s}.parent"))
+            .await
+            .unwrap();
+    }
+    conn.drop().await;
+}
+
+/// Negative twin of the pair table: a key the engine refuses is a refusal of
+/// the plan and no more. Asked before any step runs, it leaves the stored
+/// tables and the session's temporary tables as they were; and one the engine
+/// accepts (#3565's own case on 16, where a hand rule refused it) is asked
+/// clean and the plan goes on to apply.
+#[tokio::test]
+#[ignore = "needs a live PostgreSQL; set PBPS_TEST_PG_DB"]
+async fn a_refused_key_changes_nothing_and_an_accepted_one_applies() {
+    use pbps_model::ConstraintChange;
+    use pbps_model::{Change, ChangeSet, PlannedChange};
+    let mut conn = TestDb::create("key_refusal_changes_nothing").await;
+    let s = data_schema("key_refusal_changes_nothing");
+    fresh(&mut conn, &s).await;
+    conn.execute(&format!(
+        "CREATE COLLATION {s}.ci (provider = icu, locale = 'und-u-ks-level2', deterministic = false);
+         CREATE TABLE {s}.parent (code text COLLATE {s}.ci PRIMARY KEY);
+         CREATE TABLE {s}.child (ref text COLLATE pg_catalog.\"C\");"
+    ))
+    .await
+    .unwrap();
+    let cs = ChangeSet {
+        changes: vec![PlannedChange::new(Change::Constraint(
+            ConstraintChange::AddForeignKey {
+                table: TableName::new(&s, "child"),
+                name: "fk_collations".into(),
+                constraint: Box::new(ForeignKey {
+                    columns: vec!["ref".into()],
+                    references_table: TableName::new(&s, "parent"),
+                    references_columns: vec!["code".into()],
+                    on_delete: ReferentialAction::NoAction,
+                    on_update: ReferentialAction::NoAction,
+                }),
+            },
+        ))],
+    };
+    let answer = ask_key(&mut conn, &cs).await;
+    let temporary = "SELECT count(*)::int FROM pg_class \
+         WHERE relnamespace = pg_my_temp_schema() AND relname LIKE 'pbps_key%'";
+    assert_eq!(
+        number(&mut conn, temporary).await,
+        0,
+        "the shapes are rolled back"
+    );
+    let keys = format!(
+        "SELECT count(*)::int FROM pg_constraint c JOIN pg_class t ON t.oid = c.conrelid \
+         JOIN pg_namespace n ON n.oid = t.relnamespace \
+         WHERE n.nspname = '{s}' AND c.contype = 'f'"
+    );
+    if nondeterministic_collations_refused(&mut conn).await {
+        assert_eq!(
+            answer,
+            pbps_db::ProbeAnswer::Rejected {
+                sqlstate: "42P21".into()
+            }
+        );
+        assert_eq!(
+            number(&mut conn, &keys).await,
+            0,
+            "a refusal changes nothing"
+        );
+    } else {
+        assert_eq!(
+            answer,
+            pbps_db::ProbeAnswer::Counted {
+                totals: Vec::new(),
+                complete: true
+            }
+        );
+        apply(&mut conn, &Postgres::new(), &cs).await;
+        assert_eq!(
+            number(&mut conn, &keys).await,
+            1,
+            "the accepted key applies"
+        );
+    }
+    conn.drop().await;
+}
+
+/// Negative: what the shapes cannot say stays unchecked, with only the
+/// code. An event trigger on the commands that make the shapes would run
+/// during the question (DECISIONS 455 keeps its text out of the answer), and
+/// a session that may not create temporary tables cannot make them.
+#[tokio::test]
+#[ignore = "needs a live PostgreSQL; set PBPS_TEST_PG_DB"]
+async fn a_key_the_shapes_cannot_ask_stays_unchecked() {
+    use pbps_model::ConstraintChange;
+    use pbps_model::{Change, ChangeSet, PlannedChange};
+    let mut conn = TestDb::create("key_unchecked").await;
+    let s = data_schema("key_unchecked");
+    fresh(&mut conn, &s).await;
+    conn.execute(&format!(
+        "CREATE TABLE {s}.parent (code integer PRIMARY KEY);
+         CREATE TABLE {s}.child (ref text);"
+    ))
+    .await
+    .unwrap();
+    let cs = ChangeSet {
+        changes: vec![PlannedChange::new(Change::Constraint(
+            ConstraintChange::AddForeignKey {
+                table: TableName::new(&s, "child"),
+                name: "fk_types".into(),
+                constraint: Box::new(ForeignKey {
+                    columns: vec!["ref".into()],
+                    references_table: TableName::new(&s, "parent"),
+                    references_columns: vec!["code".into()],
+                    on_delete: ReferentialAction::NoAction,
+                    on_update: ReferentialAction::NoAction,
+                }),
+            },
+        ))],
+    };
+    // Control: the pair is one the engine refuses when asked.
+    assert!(matches!(
+        ask_key(&mut conn, &cs).await,
+        pbps_db::ProbeAnswer::Rejected { .. }
+    ));
+    for tag in ["CREATE TABLE AS", "ALTER TABLE"] {
+        conn.execute(&format!(
+            "CREATE FUNCTION {s}.noisy() RETURNS event_trigger LANGUAGE plpgsql AS $$ BEGIN NULL; END $$;
+             CREATE EVENT TRIGGER pbps_key_noisy ON ddl_command_end WHEN TAG IN ('{tag}') EXECUTE FUNCTION {s}.noisy();"
+        ))
+        .await
+        .unwrap();
+        let answer = ask_key(&mut conn, &cs).await;
+        conn.execute(&format!(
+            "DROP EVENT TRIGGER pbps_key_noisy; DROP FUNCTION {s}.noisy()"
+        ))
+        .await
+        .unwrap();
+        let pbps_db::ProbeAnswer::Unchecked { reason } = answer else {
+            panic!("{tag}: {answer:?}");
+        };
+        assert!(reason.contains("an event trigger"), "{tag}: {reason}");
+    }
+    // An event trigger on a command the shapes never run asks nothing.
+    conn.execute(&format!(
+        "CREATE FUNCTION {s}.noisy() RETURNS event_trigger LANGUAGE plpgsql AS $$ BEGIN NULL; END $$;
+         CREATE EVENT TRIGGER pbps_key_noisy ON ddl_command_end WHEN TAG IN ('CREATE VIEW') EXECUTE FUNCTION {s}.noisy();"
+    ))
+    .await
+    .unwrap();
+    let answer = ask_key(&mut conn, &cs).await;
+    conn.execute(&format!(
+        "DROP EVENT TRIGGER pbps_key_noisy; DROP FUNCTION {s}.noisy()"
+    ))
+    .await
+    .unwrap();
+    assert!(
+        matches!(answer, pbps_db::ProbeAnswer::Rejected { .. }),
+        "{answer:?}"
+    );
+    // Without TEMPORARY the shapes cannot be made: that is `42501`, no answer
+    // about the key, and only the code is kept.
+    let role = format!("pbps_key_{}_limited", std::process::id());
+    conn.execute(&format!(
+        "CREATE ROLE {role} NOLOGIN;
+         GRANT USAGE ON SCHEMA {s} TO {role};
+         GRANT SELECT ON {s}.parent, {s}.child TO {role};
+         DO $$ BEGIN EXECUTE format('REVOKE TEMPORARY ON DATABASE %I FROM PUBLIC', current_database()); END $$;
+         SET ROLE {role}"
+    ))
+    .await
+    .unwrap();
+    let answer = ask_key(&mut conn, &cs).await;
+    conn.execute("RESET ROLE").await.unwrap();
+    cleanup_role(&mut conn, &role).await;
+    let pbps_db::ProbeAnswer::Unchecked { reason } = answer else {
+        panic!("{answer:?}");
+    };
+    assert!(reason.contains("SQLSTATE 42501"), "{reason}");
     conn.drop().await;
 }
 
 #[tokio::test]
 #[ignore = "needs a live PostgreSQL; set PBPS_TEST_PG_DB"]
-async fn planned_key_collation_guards_use_renamed_added_created_and_retyped_columns() {
+async fn the_key_check_reads_renamed_added_created_and_retyped_columns() {
     use pbps_model::ColumnChange;
     use pbps_model::ConstraintChange;
     use pbps_model::TableChange;
@@ -25101,17 +25337,27 @@ async fn planned_key_collation_guards_use_renamed_added_created_and_retyped_colu
                     "{report:?}"
                 );
             }
-            let probe = report
-                .probes
-                .iter()
-                .find(|p| p.description.contains("incompatible collations"))
-                .expect("the planned key has a collation guard");
+            let probe = key_probe(&report);
             // A rename preserves ci; added, created and retyped columns use the
             // declared type's default collation, including text -> varchar.
-            let incompatible = (mode == "rename") != parent_collation.ends_with(".ci");
+            // Whether the engine refuses that pair is the engine's to say, and
+            // differs by major: 16 accepts every pair of collations.
+            let incompatible = nondeterministic_collations_refused(&mut conn).await
+                && (mode == "rename") != parent_collation.ends_with(".ci");
             assert_eq!(
-                counted(&mut conn, &probe.sql).await,
-                i64::from(incompatible),
+                conn.pour(&probe.pour.clone().expect("a poured key check"))
+                    .await
+                    .unwrap(),
+                if incompatible {
+                    pbps_db::ProbeAnswer::Rejected {
+                        sqlstate: "42P21".into(),
+                    }
+                } else {
+                    pbps_db::ProbeAnswer::Counted {
+                        totals: Vec::new(),
+                        complete: true,
+                    }
+                },
                 "{mode} / {parent_collation}: {}",
                 probe.sql
             );
@@ -25131,9 +25377,14 @@ async fn planned_key_collation_guards_use_renamed_added_created_and_retyped_colu
             conn.execute(&format!("DROP TABLE {s}.parent"))
                 .await
                 .unwrap();
-            // A disappeared column is unreadable metadata, never a zero count.
-            let rows = conn.query(&probe.sql).await.unwrap();
-            assert_eq!(rows[0].try_get_at::<i32>(0).unwrap(), None);
+            // A disappeared column is no answer about the key, never a clean one.
+            assert!(
+                matches!(
+                    conn.pour(&probe.pour.clone().unwrap()).await.unwrap(),
+                    pbps_db::ProbeAnswer::Unchecked { .. }
+                ),
+                "{mode} / {parent_collation}"
+            );
         }
     }
     conn.drop().await;
@@ -27215,6 +27466,31 @@ async fn cleanup_role(db: &mut TestDb, role: &str) {
         .await;
 }
 
+/// The key check of a plan: its one poured probe.
+fn key_probe(report: &pbps_dialect::Preflight) -> pbps_dialect::Probe {
+    let mut keys = report
+        .probes
+        .iter()
+        .filter(|p| p.description.contains("columns of the new foreign key"));
+    let probe = keys.next().expect("every planned key has a key check");
+    assert!(keys.next().is_none(), "one key, one check");
+    probe.clone()
+}
+
+/// What the engine answers to the plan's key, asked as the apply asks it.
+async fn ask_key(conn: &mut Conn, cs: &pbps_model::ChangeSet) -> pbps_db::ProbeAnswer {
+    let probe = key_probe(&Postgres::new().fixture_preflight(cs));
+    conn.pour(&probe.pour.expect("a poured key check"))
+        .await
+        .expect("the shapes' transaction opens and closes")
+}
+
+/// Whether this major refuses a key between two different collations when
+/// either is nondeterministic: measured, 18 does and 16 does not.
+async fn nondeterministic_collations_refused(conn: &mut Conn) -> bool {
+    server_version_num(conn).await >= 180_000
+}
+
 /// A schema for the pre-flight probes of Phase 5 step 9.
 fn probe_schema_9(test: &str) -> String {
     format!("pbps_probe_{}_{test}", std::process::id())
@@ -27261,6 +27537,7 @@ async fn measure(conn: &mut Conn, probes: &[pbps_dialect::Probe]) -> Vec<(String
                 pbps_db::ProbeAnswer::Unchecked { reason } => {
                     panic!("{}: unchecked, {reason}", probe.description)
                 }
+                pbps_db::ProbeAnswer::Rejected { .. } => out.push((probe.description, 1)),
                 pbps_db::ProbeAnswer::AtApply => unreachable!("the pour ran"),
             }
             continue;

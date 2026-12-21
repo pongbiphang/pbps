@@ -175,7 +175,7 @@ fn unspellable_constraint_values_and_check_predicates_are_reported() {
                 report
                     .probes
                     .iter()
-                    .all(|p| p.description.contains("incompatible collations")),
+                    .all(|p| p.description.contains("columns of the new foreign key")),
                 "{report:?}"
             );
             // What the check reads is asked of PostgreSQL at apply, so offline

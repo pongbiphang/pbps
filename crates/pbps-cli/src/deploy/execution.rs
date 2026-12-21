@@ -350,6 +350,9 @@ pub(crate) fn word(description: &str, counts: &[&str], answer: &pbps_db::ProbeAn
         pbps_db::ProbeAnswer::Refused { sqlstate } => Worded::Fails(vec![format!(
             "{description} fails on a stored row (SQLSTATE {sqlstate})"
         )]),
+        pbps_db::ProbeAnswer::Rejected { sqlstate } => Worded::Fails(vec![format!(
+            "{description} are refused by the engine as a key (SQLSTATE {sqlstate})"
+        )]),
         pbps_db::ProbeAnswer::Unchecked { reason } => unchecked(reason),
         pbps_db::ProbeAnswer::AtApply => Worded::AtApply,
         pbps_db::ProbeAnswer::Counted { totals, complete } => {
@@ -823,6 +826,15 @@ mod tests {
                 ),
             ),
             (ProbeAnswer::AtApply, Worded::AtApply),
+            (
+                ProbeAnswer::Rejected {
+                    sqlstate: "42P21".to_owned(),
+                },
+                Worded::Fails(vec![
+                    "the conversion of app.t.v are refused by the engine as a key (SQLSTATE 42P21)"
+                        .to_owned(),
+                ]),
+            ),
             (
                 ProbeAnswer::Counted {
                     totals: vec![0, 0],

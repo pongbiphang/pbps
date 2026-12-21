@@ -517,6 +517,7 @@ async fn stopped(conn: &mut Conn, report: &Preflight) -> String {
         ProbeAnswer::Unchecked { reason } => reason,
         other @ (ProbeAnswer::Refused { .. }
         | ProbeAnswer::Counted { .. }
+        | ProbeAnswer::Rejected { .. }
         | ProbeAnswer::AtApply) => panic!("{other:?}: {report:#?}"),
     }
 }
@@ -667,6 +668,7 @@ async fn a_written_domain_value_is_checked_on_the_row_path() {
             }
             other @ (ProbeAnswer::Refused { .. }
             | ProbeAnswer::Counted { .. }
+            | ProbeAnswer::Rejected { .. }
             | ProbeAnswer::AtApply) => panic!("{other:?}: without the path `g` is not found"),
         }
         let ran = engine_takes(
@@ -917,6 +919,7 @@ async fn a_keyed_copy_an_event_trigger_would_see_is_unchecked() {
             }
             other @ (ProbeAnswer::Refused { .. }
             | ProbeAnswer::Counted { .. }
+            | ProbeAnswer::Rejected { .. }
             | ProbeAnswer::AtApply) => panic!("{other:?}: the trigger would run"),
         }
         // Negative: a copy nothing looks a row up in makes no index.

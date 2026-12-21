@@ -387,6 +387,7 @@ pub(super) fn pour(
             "RELEASE SAVEPOINT pbps_pour;".to_owned(),
         ],
         refusing,
+        shape: false,
     })
 }
 
