@@ -316,7 +316,8 @@ class Isolation(unittest.TestCase):
         env = pb.command_env("/h", path="/bin")
         self.assertEqual(
             env,
-            {"PATH": "/bin", "HOME": "/h", "XDG_CONFIG_HOME": "/h", "GIT_CONFIG_NOSYSTEM": "1", "LC_ALL": "C"},
+            {"PATH": "/bin", "HOME": "/h", "XDG_CONFIG_HOME": "/h", "GIT_CONFIG_NOSYSTEM": "1",
+             "GIT_ATTR_NOSYSTEM": "1", "LC_ALL": "C"},
         )
 
     def test_nothing_of_the_callers_reaches_the_binary_but_path(self):
@@ -359,6 +360,57 @@ class Isolation(unittest.TestCase):
         self.assertEqual((code, out), (1, ""))
         self.assertIn("does not hold 3 of the project's files", err)
         self.assertIn("schema/main.t0.yml", err)
+
+    def test_a_conversion_git_applies_is_refused_by_content_though_every_path_is_there(self):
+        real = pb.command_env
+        with tempfile.TemporaryDirectory() as user:
+            attributes = Path(user) / "attributes"
+            attributes.write_text("*.yml filter=shout\n")
+
+            def leaky(home, path=None):
+                # What a system-wide attributes file and a configured filter would do.
+                return {
+                    **real(home, path),
+                    "GIT_CONFIG_COUNT": "2",
+                    "GIT_CONFIG_KEY_0": "core.attributesFile",
+                    "GIT_CONFIG_VALUE_0": str(attributes),
+                    "GIT_CONFIG_KEY_1": "filter.shout.clean",
+                    "GIT_CONFIG_VALUE_1": "tr a-z A-Z",
+                }
+
+            with stub() as (path, _), mock.patch.object(pb, "command_env", leaky):
+                code, out, err = run_main("--pbps", str(path), "--shapes", "tables", "--sizes", "3", "--runs", "1")
+        self.assertEqual((code, out), (1, ""))
+        self.assertIn("stores differently from their bytes", err)
+        self.assertIn("3 of the project's files", err)
+        self.assertIn("schema/main.t0.yml", err)
+
+    def test_a_clean_run_passes_the_baseline_check_for_every_shape(self):
+        with stub() as (path, _):
+            for shape in pb.SHAPES:
+                with self.subTest(shape=shape):
+                    code, _, err = run_main("--pbps", str(path), "--shapes", shape, "--sizes", "3", "--runs", "1")
+                    self.assertEqual(code, 0, err)
+
+    def test_the_blob_id_is_the_one_git_gives_and_a_symlink_is_its_target(self):
+        self.assertEqual(pb.blob_id(b""), "e69de29bb2d1d6434b8b29ae775ad8c2e48c5391")
+        self.assertEqual(pb.blob_id(b"hello\n"), "ce013625030ba8dba906f756967f9e9ca394464a")
+        with tempfile.TemporaryDirectory() as home:
+            (Path(home) / "a").write_bytes(b"hello\n")
+            os.symlink("a", Path(home) / "link")
+            self.assertEqual(pb.blobs_of(Path(home)), {"a": pb.blob_id(b"hello\n"), "link": pb.blob_id(b"a")})
+
+    def test_an_object_format_other_than_sha1_is_refused(self):
+        real = pb.run
+
+        def sha256(args, cwd, env, **kw):
+            wall = real(args, cwd, env, **kw)
+            sha256.last_output = "sha256\n" if "--show-object-format" in args else real.last_output
+            return wall
+
+        with stub() as (path, _), mock.patch.object(pb, "run", sha256):
+            with self.assertRaisesRegex(pb.BenchError, "not sha1"):
+                pb.measure(path, "tables", 2, 1)
 
     def test_a_temporary_directory_inside_the_repository_is_refused(self):
         with stub() as (path, _):

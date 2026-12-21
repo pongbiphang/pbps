@@ -44,11 +44,13 @@ else. Every command it starts, git and pbps alike, gets the environment
 are one empty directory inside the temporary root (so git reads no user
 configuration, global ignore file, attributes or credential helper, and a
 commit cannot land in another checkout through `GIT_DIR` and the like), git's
-system configuration off, and a fixed locale. Git runs with `-C`, no hook, no
+system configuration off, git's system attributes off, and a fixed locale. Git runs with `-C`, no hook, no
 signing and no template. It does not trust that: after the baseline commit the
-script compares the paths in `HEAD` with the files it generated and stops if
-any is missing, so an ignore rule or filter nobody thought of cannot make a
-sample plan against the wrong baseline.
+script checks that `HEAD` holds every file it made, byte for byte (the id git
+stored against the id of the bytes on disk, computed with no conversion), and
+stops if one is missing or stored differently, so an ignore rule, an attribute
+or a filter nobody thought of cannot make a sample plan against the wrong
+baseline.
 
 The growth exponent between two sizes is log(t2/t1) / log(n2/n1) of the
 medians: 1.0 is linear, 2.0 quadratic. A `plan` that exits with a code the
@@ -57,6 +59,7 @@ says nothing.
 """
 
 import argparse
+import hashlib
 import json
 import math
 import os
@@ -182,6 +185,7 @@ def command_env(home, path=None):
         "HOME": str(home),
         "XDG_CONFIG_HOME": str(home),
         "GIT_CONFIG_NOSYSTEM": "1",
+        "GIT_ATTR_NOSYSTEM": "1",
         "LC_ALL": "C",
     }
 
@@ -219,13 +223,53 @@ def status(project, env):
     return run.last_output
 
 
-def files_of(project):
-    """Every file under the project but git's own, as relative POSIX paths."""
-    found = set()
+def blob_id(data):
+    """The id git gives a file's bytes: SHA-1 of `blob <size> NUL <bytes>`, no conversion."""
+    return hashlib.sha1(b"blob %d\0" % len(data) + data).hexdigest()
+
+
+def blobs_of(project):
+    """Every file under the project but git's own: relative POSIX path -> id of its bytes.
+
+    A symlink is its target's text, as git stores it.
+    """
+    found = {}
     for directory, names, files in os.walk(project):
         names[:] = [name for name in names if not (name == ".git" and directory == str(project))]
-        found.update(Path(directory, name).relative_to(project).as_posix() for name in files)
+        for name in files:
+            path = Path(directory, name)
+            data = os.readlink(path).encode() if path.is_symlink() else path.read_bytes()
+            found[path.relative_to(project).as_posix()] = blob_id(data)
     return found
+
+
+def committed_blobs(project, env, root):
+    """Path -> blob id of everything in `HEAD`."""
+    run(git(project, "ls-tree", "-r", "-z", "HEAD"), root, env, what="git ls-tree")
+    found = {}
+    for entry in filter(None, run.last_output.split("\0")):
+        meta, path = entry.split("\t", 1)
+        found[path] = meta.split()[2]
+    return found
+
+
+def check_baseline(project, env, root, wanted):
+    """`HEAD` holds every file in `wanted`, byte for byte: a stop otherwise.
+
+    Compares what git stored with the id of the bytes on disk, so an ignore
+    rule, a filter, an attribute or a sparse checkout from any source shows as
+    a missing or a differently stored file.
+    """
+    run(git(project, "rev-parse", "--show-object-format"), root, env, what="git object format")
+    if run.last_output.strip() != "sha1":
+        raise BenchError(f"the object format is {run.last_output.strip()}, not sha1: its ids are not computed here")
+    stored = committed_blobs(project, env, root)
+    missing = sorted(path for path in wanted if path not in stored)
+    differing = sorted(path for path in wanted if path in stored and stored[path] != wanted[path])
+    for paths, what in ((missing, "does not hold"), (differing, "stores differently from their bytes")):
+        if paths:
+            shown = ", ".join(paths[:5]) + (f" and {len(paths) - 5} more" if len(paths) > 5 else "")
+            raise BenchError(f"the baseline commit {what} {len(paths)} of the project's files: {shown}")
 
 
 def build(pbps, root, fixture, env):
@@ -237,16 +281,12 @@ def build(pbps, root, fixture, env):
     for name, text in fixture.base.items():
         (schema / name).write_text(text)
     run(cli + ["plan"], root, env, what="the identifying plan")
-    wanted = files_of(project)
+    wanted = blobs_of(project)
     run(git(project, "init", "-q", "--template="), root, env, what="git init")
     for step in (["add", "-A"], ["commit", "-q", "-m", "baseline"]):
         run(git(project, *step), root, env, what="git " + step[0])
     # The baseline is what git committed, not what we meant it to commit.
-    run(git(project, "ls-tree", "-r", "--name-only", "HEAD"), root, env, what="git ls-tree")
-    missing = sorted(wanted - set(run.last_output.splitlines()))
-    if missing:
-        shown = ", ".join(missing[:5]) + (f" and {len(missing) - 5} more" if len(missing) > 5 else "")
-        raise BenchError(f"the baseline commit does not hold {len(missing)} of the project's files: {shown}")
+    check_baseline(project, env, root, wanted)
     for name, text in fixture.changed.items():
         (schema / name).write_text(text)
     for name in fixture.removed:
