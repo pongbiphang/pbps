@@ -742,3 +742,37 @@ parser 8%, `pbps-diff`, `pbps-pg` and `pbps-cli` 8% together, `schemars` and
 B is adopted (DEC-3235.1). Not measured: the SQL Server `flow` suite, the
 effect on the `lint`, `test` and Windows jobs, and the 14 sampled tests that
 need fixtures.
+
+## Plan time against project size
+
+`scripts/plan-bench.py` (#3557) builds offline SQLite projects of growing size
+and prints the wall time of `plan` and the growth exponent between sizes, so
+that two builds can be compared and the next quadratic is seen:
+
+```
+python3 scripts/plan-bench.py --pbps target/release/pbps
+python3 scripts/plan-bench.py --pbps target/release/pbps --shapes tables --sizes 1000,3000 --json
+```
+
+What it times is one operation for every sample of a row: a `plan` of the
+project as committed plus the declared change, **assigning the identities of
+that change**. `plan` writes those identities into the project, so each sample
+starts from a copy made before the first (the copy is not timed, and the script
+refuses a sample whose `git status` differs from the first's).
+
+What it takes from the machine: the binary it is given, `PATH` and the
+temporary directory (outside the repository). Nothing else: every command gets
+an environment built from nothing, with `HOME` and `XDG_CONFIG_HOME` an empty
+directory (no user git configuration, global ignore file or `GIT_*` variable),
+and after the baseline commit the script checks that `HEAD` holds every file it
+made, byte for byte and nothing else (the id git stored against the id of the bytes on
+disk; a directory it cannot list stops the run).
+
+It runs a binary that is already built (use `--release`; it never runs cargo),
+in a temporary project outside the repository. The shapes are `views`, `chain`,
+`tables`, `add-column`, `create-tables` and `drop-tables`. An exponent of 1.0 is
+linear and 2.0 quadratic. It is a benchmark and not a gate: it has no threshold,
+and it fails only when a command it runs exits with a code it does not expect,
+or when a project is not what it made (a baseline commit missing a file or
+storing one differently, a sample whose tree differs from the first).
+`scripts/plan_bench_test.py` tests its pure parts with a stub binary.
