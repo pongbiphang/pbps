@@ -180,7 +180,7 @@ fn binding_builds_the_relation_once_for_all_its_references() {
     assert_eq!(pbps_model::partitions::builds() - before, 2);
     assert_eq!(bound.contracts().count(), 12);
     let before = pbps_model::partitions::builds();
-    let again = bound.on_sides(&[side, side]);
+    let again = bound.on_sides(&Relations::new(&[side, side]));
     assert_eq!(pbps_model::partitions::builds() - before, 2);
     assert_eq!(again.contracts().count(), 12);
 }
@@ -204,4 +204,96 @@ fn a_reference_to_a_column_no_side_holds_is_still_refused() {
     let errors = Bindings::resolve(&consumers, &[side, side], &Clone::clone).unwrap_err();
     assert_eq!(errors.len(), 1, "{errors:?}");
     assert!(errors[0].contains("names no declared object"), "{errors:?}");
+}
+
+/// K historical contracts re-read on the sides of a plan, by `kinds`: the
+/// builds of the partition relation, and how many contracts there were.
+fn reread(kinds: &[&str], k: usize) -> (usize, usize) {
+    let (schema, ids) = schema_of(12, 9);
+    let side = Side {
+        schema: &schema,
+        ids: &ids,
+    };
+    let uses = (0..k).map(|i| {
+        let (p, l) = (i % 12, i / 12);
+        match kinds[i % kinds.len()] {
+            "table" => format!("app.p{p}_l{l}"),
+            "uid" => format!("app.p{p}.aa"),
+            _ => format!("app.p{p}_l{l}.bb"),
+        }
+    });
+    let mut consumers = Consumers::new();
+    consumers.insert(
+        "reports".into(),
+        Consumer {
+            uses: uses
+                .collect::<std::collections::BTreeSet<_>>()
+                .into_iter()
+                .collect(),
+            ..Default::default()
+        },
+    );
+    let bound = Bindings::resolve(&consumers, &[side, side], &Clone::clone).unwrap();
+    let relations = Relations::new(&[side, side]);
+    let before = pbps_model::partitions::builds();
+    for entry in bound.contracts() {
+        let _ = entry.on_sides(&relations);
+    }
+    let _ = bound.on_sides(&relations);
+    (
+        bound.contracts().count(),
+        pbps_model::partitions::builds() - before,
+    )
+}
+
+/// The retirement pass re-reads every historical contract on the plan's sides:
+/// the relations are built once for all of them, and not at all when none names
+/// a partition column by its name.
+#[test]
+fn rereading_k_contracts_builds_the_relations_at_most_once_whatever_k() {
+    for k in [1, 10, 100] {
+        let (contracts, builds) = reread(&["table", "uid"], k);
+        assert!(contracts >= k.min(12), "{k}");
+        assert_eq!(
+            builds, 0,
+            "{contracts} contracts that name no partition column"
+        );
+        let (contracts, builds) = reread(&["named"], k);
+        assert_eq!(contracts, k, "not vacuous");
+        assert_eq!(builds, 2, "{contracts} contracts naming a partition column");
+    }
+}
+
+/// The retirement pass plans each historical contract against the same change
+/// set: the interfaces and relations are read once for all of them.
+#[test]
+fn planning_k_contracts_through_one_pass_builds_the_relations_once() {
+    let (schema, ids) = schema_of(12, 9);
+    let side = Side {
+        schema: &schema,
+        ids: &ids,
+    };
+    let sides = [side, side];
+    let mut consumers = Consumers::new();
+    consumers.insert(
+        "reports".into(),
+        Consumer {
+            uses: (0..100)
+                .map(|i| format!("app.p{}_l{}.bb", i % 12, i / 12))
+                .collect(),
+            ..Default::default()
+        },
+    );
+    let bound = Bindings::resolve(&consumers, &sides, &Clone::clone).unwrap();
+    let policies = Policies::default();
+    let ctx = context();
+    let cs = ChangeSet::default();
+    let before = pbps_model::partitions::builds();
+    let pass = Pass::new(&sides, &cs);
+    for entry in bound.contracts() {
+        let one = entry.bindings();
+        assert!(plan_in(&pass, &cs, &one, &sides, &policies, &ctx, &|_, _| false).is_empty());
+    }
+    assert_eq!(bound.contracts().count(), 100, "not vacuous");
+    assert_eq!(pbps_model::partitions::builds() - before, 2);
 }

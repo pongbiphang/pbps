@@ -33,12 +33,11 @@ impl Bindings {
         self.0.iter()
     }
 
-    pub fn on_sides(&self, sides: &[Side<'_>; 2]) -> Self {
-        let partitions = super::partitions_of(sides);
+    pub fn on_sides(&self, relations: &super::Relations<'_>) -> Self {
         Self(
             self.0
                 .iter()
-                .map(|entry| entry.on_sides_with(sides, &partitions))
+                .map(|entry| entry.on_sides(relations))
                 .collect(),
         )
     }
@@ -72,13 +71,12 @@ impl Entry {
     /// Preserve the bound target, including when a vacated spelling is reused.
     /// Only a named column needs the ordinary partition identity bridge; find
     /// its table by UID and reuse Object::key, never parse the entry's text.
-    pub fn on_sides(&self, sides: &[Side<'_>; 2]) -> Self {
-        self.on_sides_with(sides, &super::partitions_of(sides))
-    }
-
-    fn on_sides_with(&self, sides: &[Side<'_>; 2], partitions: &[pbps_model::Partitions]) -> Self {
+    ///
+    /// `relations` is the pass's, built on the first named column that asks.
+    pub fn on_sides(&self, relations: &super::Relations<'_>) -> Self {
         let mut entry = self.clone();
         if let Target::NamedColumn { table, name } = &self.target {
+            let (sides, partitions) = (relations.sides(), relations.get());
             entry.target = sides
                 .iter()
                 .enumerate()

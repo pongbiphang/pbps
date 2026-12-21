@@ -118,6 +118,30 @@ pub(super) fn partitions_of(sides: &[Side<'_>]) -> Vec<pbps_model::Partitions> {
         .collect()
 }
 
+/// The partition relations of two sides, built the first time a lookup asks and
+/// at most once after that: a pass that re-reads many contracts holds one, so a
+/// contract that names no partition column costs no build, and the ones that do
+/// share one (#3557). Pass-local: not kept in `Side`, whose fields are public.
+pub struct Relations<'a> {
+    sides: [Side<'a>; 2],
+    built: std::cell::OnceCell<Vec<pbps_model::Partitions>>,
+}
+
+impl<'a> Relations<'a> {
+    pub fn new(sides: &[Side<'a>; 2]) -> Self {
+        Self {
+            sides: *sides,
+            built: std::cell::OnceCell::new(),
+        }
+    }
+    pub(super) fn sides(&self) -> &[Side<'a>; 2] {
+        &self.sides
+    }
+    pub(super) fn get(&self) -> &[pbps_model::Partitions] {
+        self.built.get_or_init(|| partitions_of(&self.sides))
+    }
+}
+
 /// Structural checks are never narrowed by `validate --since` or suppressed.
 pub fn validate(
     consumers: &Consumers,
@@ -205,10 +229,50 @@ pub fn plan(
     ctx: &Context,
     unchanged: &dyn Fn(&pbps_model::Change, Option<&Uid>) -> bool,
 ) -> Vec<(usize, Finding)> {
+    plan_in(
+        &Pass::new(sides, cs),
+        cs,
+        bound,
+        sides,
+        policies,
+        ctx,
+        unchanged,
+    )
+}
+
+/// What `plan` reads of the two sides and the change set, whatever the
+/// contracts: the interfaces and the partition relations. A caller that plans
+/// many contracts against one change set (the retirement pass) builds it once
+/// and calls `plan_in` for each (#3557).
+pub struct Pass {
+    interfaces: effective::Interfaces,
+    partitions: Vec<pbps_model::Partitions>,
+}
+
+impl Pass {
+    pub fn new(sides: &[Side<'_>; 2], cs: &ChangeSet) -> Self {
+        let partitions = partitions_of(sides);
+        Self {
+            interfaces: effective::Interfaces::of_with(sides, &partitions, cs),
+            partitions,
+        }
+    }
+}
+
+/// `plan` with the pass's reads already made; `pass` must be of these `sides`
+/// and this `cs`.
+pub fn plan_in(
+    pass: &Pass,
+    cs: &ChangeSet,
+    bound: &Bindings,
+    sides: &[Side<'_>; 2],
+    policies: &Policies,
+    ctx: &Context,
+    unchanged: &dyn Fn(&pbps_model::Change, Option<&Uid>) -> bool,
+) -> Vec<(usize, Finding)> {
     let mut out = Vec::new();
     let written = written_tables(bound, sides);
-    let interfaces = effective::Interfaces::of(sides, cs);
-    let partitions = partitions_of(sides);
+    let (interfaces, partitions) = (&pass.interfaces, &pass.partitions);
     let mut tables: BTreeMap<_, _> = sides
         .first()
         .into_iter()
@@ -254,8 +318,8 @@ pub fn plan(
                 entry,
                 table,
                 entry.table().and_then(|uid| written.get(uid)),
-                &interfaces,
-                (sides, &partitions),
+                interfaces,
+                (sides, partitions),
                 unchanged,
             ) else {
                 continue;

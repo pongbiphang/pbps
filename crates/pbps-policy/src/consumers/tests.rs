@@ -1964,7 +1964,7 @@ fn restored_partition_contracts_share_the_ordinary_two_sided_binding() {
             !new.contains(entry),
             "one-sided targets differ across the transition"
         );
-        let restored = entry.on_sides(&sides);
+        let restored = entry.on_sides(&Relations::new(&sides));
         let current = Bindings::resolve(&declared, &sides, &spell).unwrap();
         assert!(current.contains(&restored));
         // Negative: sharing an object does not retire another consumer's entry.
@@ -2009,14 +2009,14 @@ fn restoration_keeps_table_column_and_module_targets_without_parsing_entry_text(
             Bindings::resolve(&consumers(object, false), &[initial; 2], &Clone::clone).unwrap();
         let mut entry = bound.contracts().next().unwrap().clone();
         entry.text = "this is display text, not a declaration to resolve".into();
-        assert!(bound.contains(&entry.on_sides(&sides)));
+        assert!(bound.contains(&entry.on_sides(&Relations::new(&sides))));
         // The replacement object's UID does not match the original target.
         let replacement =
             Bindings::resolve(&consumers(object, false), &[sides[1]; 2], &Clone::clone).unwrap();
         assert!(
             !replacement
-                .on_sides(&sides)
-                .contains(&entry.on_sides(&sides))
+                .on_sides(&Relations::new(&sides))
+                .contains(&entry.on_sides(&Relations::new(&sides)))
         );
     }
     let mut module = before.clone();
@@ -2038,7 +2038,7 @@ fn restoration_keeps_table_column_and_module_targets_without_parsing_entry_text(
         Bindings::resolve(&consumers("app.view", false), &[side; 2], &Clone::clone).unwrap();
     let mut entry = bound.contracts().next().unwrap().clone();
     entry.text.clear();
-    assert!(bound.contains(&entry.on_sides(&sides)));
+    assert!(bound.contains(&entry.on_sides(&Relations::new(&sides))));
 }
 
 #[test]
@@ -2074,7 +2074,7 @@ fn named_computed_contracts_do_not_acquire_an_ordinary_replacements_uid() {
     let old = Bindings::resolve(&declared, &[derived; 2], &Clone::clone).unwrap();
     let replacement = Bindings::resolve(&declared, &[plain; 2], &Clone::clone).unwrap();
     for sides in [[plain, derived], [derived, plain]] {
-        let restored = old.on_sides(&sides);
+        let restored = old.on_sides(&Relations::new(&sides));
         assert!(restored.contains(old.contracts().next().unwrap()));
         assert!(!restored.contains(replacement.contracts().next().unwrap()));
     }

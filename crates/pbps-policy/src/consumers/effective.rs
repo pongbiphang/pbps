@@ -127,7 +127,17 @@ pub(super) struct Interfaces {
     added_columns: BTreeSet<ColumnRef>,
 }
 impl Interfaces {
+    #[cfg(test)]
     pub fn of(sides: &[Side<'_>; 2], cs: &ChangeSet) -> Self {
+        Self::of_with(sides, &super::partitions_of(sides), cs)
+    }
+
+    /// For a pass that holds the sides' relations already (`Pass`).
+    pub fn of_with(
+        sides: &[Side<'_>; 2],
+        partitions: &[pbps_model::Partitions],
+        cs: &ChangeSet,
+    ) -> Self {
         let mut added = BTreeSet::new();
         let mut created = BTreeSet::new();
         let mut added_columns = BTreeSet::new();
@@ -151,7 +161,6 @@ impl Interfaces {
         // identity files between here and the last ask (`sides` are shared
         // borrows for the whole call), so the indexes cannot go stale.
         let indexes = sides.map(|side| side.ids.index());
-        let partitions = super::partitions_of(sides);
         let effective = [
             EffectiveSide::of(sides[0], &partitions[0], &indexes[0]),
             EffectiveSide::of(sides[1], &partitions[1], &indexes[1]),
@@ -161,7 +170,7 @@ impl Interfaces {
             .0
             .iter()
             .filter_map(|(key, column)| {
-                let target = column_target(&column.at, 1, sides, &partitions, Some(&indexes))?;
+                let target = column_target(&column.at, 1, sides, partitions, Some(&indexes))?;
                 // Only a UID-bearing bridge proves membership continuity: an
                 // inherited spelling can also name a replacement column.
                 matches!(target, Target::Column { .. }).then_some((target, key))
@@ -173,7 +182,7 @@ impl Interfaces {
             // Exact source UIDs also follow inherited column renames. Only the
             // ordinary binder may bridge a membership transition's new UID.
             let next = after.0.get_key_value(key).map(|(key, _)| key).or_else(|| {
-                column_target(&column.at, 0, sides, &partitions, Some(&indexes))
+                column_target(&column.at, 0, sides, partitions, Some(&indexes))
                     .and_then(|target| targets.get(&target).copied())
                     // Reserve every exact match, even one visited later.
                     .filter(|key| !before.0.contains_key(*key))
