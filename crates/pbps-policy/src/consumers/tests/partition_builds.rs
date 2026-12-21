@@ -91,9 +91,9 @@ fn the_effective_columns_of_a_side_are_those_of_a_build_per_column() {
         let partitions = pbps_model::Partitions::of(&schema);
         let mut seen = 0;
         for owner in schema.tables.keys() {
-            let shared: Vec<_> = side.columns(&partitions, owner).collect();
+            let shared: Vec<_> = side.columns(&|| &partitions, owner).collect();
             let each: Vec<_> = side
-                .columns(&partitions, owner)
+                .columns(&|| &partitions, owner)
                 .map(|(at, _, _)| {
                     let (source, column) = column_by_a_build_each(&side, &at).unwrap();
                     (at, source, column)
@@ -181,7 +181,9 @@ fn binding_builds_the_relation_once_for_all_its_references() {
     assert_eq!(bound.contracts().count(), 12);
     let before = pbps_model::partitions::builds();
     let again = bound.on_sides(&Relations::new(&[side, side]));
-    assert_eq!(pbps_model::partitions::builds() - before, 2);
+    // Each contract is found on the first side that holds it: that side's
+    // relation is the only one read.
+    assert_eq!(pbps_model::partitions::builds() - before, 1);
     assert_eq!(again.contracts().count(), 12);
 }
 
@@ -260,7 +262,7 @@ fn rereading_k_contracts_builds_the_relations_at_most_once_whatever_k() {
         );
         let (contracts, builds) = reread(&["named"], k);
         assert_eq!(contracts, k, "not vacuous");
-        assert_eq!(builds, 2, "{contracts} contracts naming a partition column");
+        assert_eq!(builds, 1, "{contracts} contracts naming a partition column");
     }
 }
 
@@ -355,4 +357,43 @@ fn a_pass_over_a_schema_without_tables_builds_nothing() {
         false
     });
     assert_eq!(pbps_model::partitions::builds() - before, 0);
+}
+
+/// A side whose schema no lookup reads is not walked: a column of a table that
+/// exists on one side only (dropped, or added) is looked up on that side alone.
+#[test]
+fn a_side_no_column_lookup_reads_is_not_walked() {
+    let (full, ids) = schema_of(2, 2);
+    let mut without = full.clone();
+    without
+        .tables
+        .remove(&"app.p0_l0".parse::<TableName>().unwrap());
+    let (kept, gone) = (
+        Side {
+            schema: &full,
+            ids: &ids,
+        },
+        Side {
+            schema: &without,
+            ids: &ids,
+        },
+    );
+    let mut consumers = Consumers::new();
+    consumers.insert(
+        "reports".into(),
+        Consumer {
+            uses: vec!["app.p0_l0.bb".into()],
+            ..Default::default()
+        },
+    );
+    for (name, sides, built) in [
+        ("dropped", [kept, gone], 1),
+        ("added", [gone, kept], 1),
+        ("on both", [kept, kept], 2),
+        ("on neither", [gone, gone], 0),
+    ] {
+        let before = pbps_model::partitions::builds();
+        let _ = Bindings::resolve(&consumers, &sides, &Clone::clone);
+        assert_eq!(pbps_model::partitions::builds() - before, built, "{name}");
+    }
 }

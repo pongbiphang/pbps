@@ -100,13 +100,13 @@ impl EffectiveColumn {
 impl EffectiveSide {
     /// One entry per column of the side: the identities are asked once per
     /// column, so `ids` is the side's index, built once by the caller.
-    fn of(side: Side<'_>, scope: super::Scope<'_, '_>, at: usize, ids: &IdsIndex<'_>) -> Self {
+    fn of(side: Side<'_>, scope: super::Scope<'_, '_>, index: usize, ids: &IdsIndex<'_>) -> Self {
         let mut columns = BTreeMap::new();
         for owner in side.schema.tables.keys() {
             let Some(table) = ids.table_uid(owner) else {
                 continue;
             };
-            for (at, source, column) in side.columns(scope.partitions(at), owner) {
+            for (at, source, column) in side.columns(&|| scope.partitions(index), owner) {
                 if let Some(uid) = ids.column_uid(&source) {
                     columns.insert(
                         (table.clone(), uid.clone()),

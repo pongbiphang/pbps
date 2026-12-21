@@ -72,7 +72,7 @@ impl Side<'_> {
     // domain checks; column() applies inherited and partition-local attributes.
     pub(super) fn columns<'a>(
         &'a self,
-        partitions: &'a pbps_model::Partitions,
+        partitions: &'a dyn Fn() -> &'a pbps_model::Partitions,
         owner: &'a pbps_model::TableName,
     ) -> impl Iterator<
         Item = (
@@ -99,7 +99,7 @@ impl Side<'_> {
                     )
                     .filter_map(move |name| {
                         let at = owner.column(name.clone());
-                        self.column(partitions, &at)
+                        self.column(partitions(), &at)
                             .map(|(source, column)| (at, source, column))
                     })
             })
@@ -117,14 +117,14 @@ impl Side<'_> {
 /// `Side`, whose fields are public.
 pub struct Relations<'a> {
     sides: Vec<Side<'a>>,
-    built: std::cell::OnceCell<Vec<pbps_model::Partitions>>,
+    built: Vec<std::cell::OnceCell<pbps_model::Partitions>>,
 }
 
 impl<'a> Relations<'a> {
     pub fn new(sides: &[Side<'a>]) -> Self {
         Self {
             sides: sides.to_vec(),
-            built: std::cell::OnceCell::new(),
+            built: sides.iter().map(|_| std::cell::OnceCell::new()).collect(),
         }
     }
     /// Every side, in order.
@@ -158,16 +158,14 @@ impl<'r, 'a> Scope<'r, 'a> {
     pub(super) fn sides(&self) -> &'r [Side<'a>] {
         &self.relations.sides[self.from..self.to]
     }
-    /// The relation of `sides()[at]`; builds the relations if none was asked yet.
+    /// The relation of `sides()[at]`. A side's relation is built if and only if
+    /// a column lookup reads that side, and at most once: a side no lookup asks
+    /// of is never walked, and a lookup that returns before it needs the
+    /// relation (a missing table) must not call this.
     pub(super) fn partitions(&self, at: usize) -> &'r pbps_model::Partitions {
-        let built = self.relations.built.get_or_init(|| {
-            self.relations
-                .sides
-                .iter()
-                .map(|side| pbps_model::Partitions::of(side.schema))
-                .collect()
-        });
-        &built[self.from + at]
+        let at = self.from + at;
+        self.relations.built[at]
+            .get_or_init(|| pbps_model::Partitions::of(self.relations.sides[at].schema))
     }
 }
 
