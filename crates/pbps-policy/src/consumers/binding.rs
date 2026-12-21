@@ -34,7 +34,13 @@ impl Bindings {
     }
 
     pub fn on_sides(&self, sides: &[Side<'_>; 2]) -> Self {
-        Self(self.0.iter().map(|entry| entry.on_sides(sides)).collect())
+        let partitions = super::partitions_of(sides);
+        Self(
+            self.0
+                .iter()
+                .map(|entry| entry.on_sides_with(sides, &partitions))
+                .collect(),
+        )
     }
 
     /// Spelling and review metadata do not retire an identity-bound contract.
@@ -67,6 +73,10 @@ impl Entry {
     /// Only a named column needs the ordinary partition identity bridge; find
     /// its table by UID and reuse Object::key, never parse the entry's text.
     pub fn on_sides(&self, sides: &[Side<'_>; 2]) -> Self {
+        self.on_sides_with(sides, &super::partitions_of(sides))
+    }
+
+    fn on_sides_with(&self, sides: &[Side<'_>; 2], partitions: &[pbps_model::Partitions]) -> Self {
         let mut entry = self.clone();
         if let Target::NamedColumn { table, name } = &self.target {
             entry.target = sides
@@ -78,10 +88,10 @@ impl Entry {
                     let object = Object::Column(table.column(name.clone()));
                     // Computed columns also have named targets. Start from a
                     // side with this bound key, not an ordinary replacement.
-                    if object.key(0, &[*side])? != self.target {
+                    if object.key(0, &[*side], &partitions[at..=at])? != self.target {
                         return None;
                     }
-                    object.key(at, sides)
+                    object.key(at, sides, partitions)
                 })
                 .unwrap_or_else(|| self.target.clone());
         }
@@ -175,10 +185,15 @@ impl Object {
     }
     /// The target on `sides[at]`. Asked once per declared reference, so the
     /// identities are scanned (DEC-3557.1).
-    fn key(&self, at: usize, sides: &[Side<'_>]) -> Option<Target> {
+    fn key(
+        &self,
+        at: usize,
+        sides: &[Side<'_>],
+        partitions: &[pbps_model::Partitions],
+    ) -> Option<Target> {
         match self {
             Self::Table(t) => sides[at].ids.table_uid(t).cloned().map(Target::Table),
-            Self::Column(c) => column_target(c, at, sides, None),
+            Self::Column(c) => column_target(c, at, sides, partitions, None),
             Self::Module(m) => Some(Target::Module(m.clone())),
         }
     }
@@ -201,9 +216,11 @@ pub(super) fn column_target(
     c: &ColumnRef,
     at: usize,
     sides: &[Side<'_>],
+    partitions: &[pbps_model::Partitions],
     indexes: Option<&[IdsIndex<'_>]>,
 ) -> Option<Target> {
     let side = sides[at];
+    let column_of = |c: &ColumnRef| side.column(&partitions[at], c);
     let table_uid = |of: usize, name: &TableName| match indexes {
         Some(indexes) => indexes[of].table_uid(name),
         None => sides[of].ids.table_uid(name),
@@ -217,7 +234,7 @@ pub(super) fn column_target(
         // Attaching retires the leaf's column UID; detaching assigns
         // one. Its table UID and effective column join the two sides.
         side.schema.tables[&c.table].partition_of.as_ref()?;
-        side.column(c)?;
+        column_of(c)?;
         sides
             .iter()
             .enumerate()
@@ -228,7 +245,7 @@ pub(super) fn column_target(
             table,
             uid: uid.clone(),
         },
-        None if side.column(c).is_some_and(|(source, _)| source != *c)
+        None if column_of(c).is_some_and(|(source, _)| source != *c)
             || side.schema.tables[&c.table].computed.contains_key(&c.name) =>
         {
             Target::NamedColumn {
@@ -243,6 +260,7 @@ pub(super) fn column_target(
 fn candidates(
     text: &str,
     sides: &[Side<'_>],
+    partitions: &[pbps_model::Partitions],
     spell: &dyn Fn(&ModuleId) -> ModuleId,
 ) -> Result<Vec<(Object, usize)>, String> {
     let mut out = Vec::new();
@@ -259,7 +277,7 @@ fn candidates(
                 .into(),
         );
     }
-    for (i, side) in sides.iter().enumerate() {
+    for (i, (side, partitions)) in sides.iter().zip(partitions).enumerate() {
         // Resolve candidates, not a punctuation guess: a declared identifier
         // can itself contain parentheses. Ambiguity must name both objects.
         if let Some(m) = &routine
@@ -269,7 +287,7 @@ fn candidates(
         }
         if let Some(c) = &column
             && let Some(t) = side.schema.tables.get(&c.table)
-            && (side.column(c).is_some() || t.computed.contains_key(&c.name))
+            && (side.column(partitions, c).is_some() || t.computed.contains_key(&c.name))
         {
             out.push((Object::Column(c.clone()), i));
         }
@@ -297,6 +315,7 @@ pub(super) fn entries(
 ) -> (Vec<Entry>, Vec<String>) {
     let mut entries = Vec::new();
     let mut errors = Vec::new();
+    let partitions = super::partitions_of(sides);
     for (consumer, declaration) in consumers {
         if consumer.trim().is_empty() {
             errors.push("a consumer name must not be blank".into());
@@ -304,14 +323,16 @@ pub(super) fn entries(
         for (writes, names) in [(false, &declaration.uses), (true, &declaration.writes)] {
             let mut seen = BTreeSet::new();
             for text in names {
-                let result = candidates(text, sides, spell).and_then(|objects| {
+                let result = candidates(text, sides, &partitions, spell).and_then(|objects| {
                     let keys: BTreeSet<_> = objects
                         .iter()
                         .map(|(o, i)| {
                             if bind {
-                                o.key(*i, sides).map(Key::Bound).ok_or_else(|| {
-                                    format!("{} has no resolved identity", o.label())
-                                })
+                                o.key(*i, sides, &partitions)
+                                    .map(Key::Bound)
+                                    .ok_or_else(|| {
+                                        format!("{} has no resolved identity", o.label())
+                                    })
                             } else {
                                 Ok(Key::Declared(o.clone()))
                             }
@@ -335,7 +356,7 @@ pub(super) fn entries(
                             Object::Column(c) => {
                                 let schema = sides[*i].schema;
                                 let t = &schema.tables[&c.table];
-                                let column = sides[*i].column(c);
+                                let column = sides[*i].column(&partitions[*i], c);
                                 t.computed.contains_key(&c.name)
                                     || column.is_some_and(|(_, c)| {
                                         matches!(

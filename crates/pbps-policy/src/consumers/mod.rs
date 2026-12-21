@@ -36,11 +36,16 @@ pub struct Side<'a> {
 impl Side<'_> {
     // One effective definition for binding and the supplied-new-column rule.
     // Partition-local defaults and NOT NULL refine the parent's column.
+    //
+    // `partitions` is this side's, built by the pass that asks (`partitions_of`):
+    // rebuilding it per column made a plan of N tables build it 22 N times,
+    // each build a walk of every table (#3557).
     pub(super) fn column(
         &self,
+        partitions: &pbps_model::Partitions,
         at: &pbps_model::ColumnRef,
     ) -> Option<(pbps_model::ColumnRef, pbps_model::Column)> {
-        let source = pbps_model::Partitions::of(self.schema).column(at);
+        let source = partitions.column(at);
         let mut column = self
             .schema
             .tables
@@ -67,6 +72,7 @@ impl Side<'_> {
     // domain checks; column() applies inherited and partition-local attributes.
     pub(super) fn columns<'a>(
         &'a self,
+        partitions: &'a pbps_model::Partitions,
         owner: &'a pbps_model::TableName,
     ) -> impl Iterator<
         Item = (
@@ -93,7 +99,7 @@ impl Side<'_> {
                     )
                     .filter_map(move |name| {
                         let at = owner.column(name.clone());
-                        self.column(&at)
+                        self.column(partitions, &at)
                             .map(|(source, column)| (at, source, column))
                     })
             })
@@ -101,6 +107,15 @@ impl Side<'_> {
     pub(super) fn table(&self, uid: Option<&pbps_model::Uid>) -> Option<&pbps_model::Table> {
         self.schema.tables.get(self.ids.tables.get(uid?)?)
     }
+}
+
+/// The partition relation of each side, in the order of `sides`: built once by a
+/// pass and handed to every lookup of the pass (#3557).
+pub(super) fn partitions_of(sides: &[Side<'_>]) -> Vec<pbps_model::Partitions> {
+    sides
+        .iter()
+        .map(|side| pbps_model::Partitions::of(side.schema))
+        .collect()
 }
 
 /// Structural checks are never narrowed by `validate --since` or suppressed.
@@ -193,6 +208,7 @@ pub fn plan(
     let mut out = Vec::new();
     let written = written_tables(bound, sides);
     let interfaces = effective::Interfaces::of(sides, cs);
+    let partitions = partitions_of(sides);
     let mut tables: BTreeMap<_, _> = sides
         .first()
         .into_iter()
@@ -239,7 +255,7 @@ pub fn plan(
                 table,
                 entry.table().and_then(|uid| written.get(uid)),
                 &interfaces,
-                sides,
+                (sides, &partitions),
                 unchanged,
             ) else {
                 continue;

@@ -1,0 +1,207 @@
+//! A pass over a plan builds the partition relation of each side once, and its
+//! answers are those of building it per column (#3557).
+use super::*;
+use pbps_model::{PartitionBound, PartitionBy, PartitionColumn, PartitionOf};
+
+/// `parents` partitioned tables of two columns, each with `leaves` partitions,
+/// one of which has a default and a NOT NULL of its own; one table is the
+/// partition of a parent the schema does not hold.
+fn schema_of(parents: usize, leaves: usize) -> (Schema, IdsFile) {
+    let mut schema = Schema::default();
+    let mut ids = IdsFile::default();
+    let mut number = 0;
+    let mut add = |schema: &mut Schema, ids: &mut IdsFile, name: &TableName, table: Table| {
+        number += 1;
+        ids.tables
+            .insert(format!("t_{number:06}").parse().unwrap(), name.clone());
+        for (k, column) in table.columns.keys().enumerate() {
+            ids.columns.insert(
+                format!("c_{number:05}{k}").parse().unwrap(),
+                name.column(column.clone()),
+            );
+        }
+        schema.tables.insert(name.clone(), table);
+    };
+    for p in 0..parents {
+        let parent: TableName = format!("app.p{p}").parse().unwrap();
+        let mut table = Table::default();
+        for column in ["aa", "bb"] {
+            table
+                .columns
+                .insert(column.into(), Column::new(ColumnType::simple("integer")));
+        }
+        table.partition_by = Some(PartitionBy {
+            strategy: Default::default(),
+            columns: vec!["aa".into()],
+            external: false,
+        });
+        add(&mut schema, &mut ids, &parent, table);
+        for l in 0..leaves {
+            let leaf: TableName = format!("app.p{p}_l{l}").parse().unwrap();
+            let mut own = std::collections::BTreeMap::new();
+            if l == 0 {
+                own.insert(
+                    "bb".into(),
+                    PartitionColumn {
+                        default: Some("7".into()),
+                        not_null: true,
+                    },
+                );
+            }
+            let table = Table {
+                partition_of: Some(PartitionOf {
+                    parent: parent.clone(),
+                    bound: PartitionBound::Default,
+                    columns: own,
+                }),
+                ..Default::default()
+            };
+            add(&mut schema, &mut ids, &leaf, table);
+        }
+    }
+    let orphan: TableName = "app.orphan".parse().unwrap();
+    let table = Table {
+        partition_of: Some(PartitionOf {
+            parent: "app.gone".parse().unwrap(),
+            bound: PartitionBound::Default,
+            columns: Default::default(),
+        }),
+        ..Default::default()
+    };
+    add(&mut schema, &mut ids, &orphan, table);
+    (schema, ids)
+}
+
+/// The rule as it was: the relation rebuilt for every column asked.
+fn column_by_a_build_each(
+    side: &Side<'_>,
+    at: &pbps_model::ColumnRef,
+) -> Option<(pbps_model::ColumnRef, pbps_model::Column)> {
+    side.column(&pbps_model::Partitions::of(side.schema), at)
+}
+
+#[test]
+fn the_effective_columns_of_a_side_are_those_of_a_build_per_column() {
+    for (parents, leaves) in [(1, 1), (2, 3), (3, 0)] {
+        let (schema, ids) = schema_of(parents, leaves);
+        let side = Side {
+            schema: &schema,
+            ids: &ids,
+        };
+        let partitions = pbps_model::Partitions::of(&schema);
+        let mut seen = 0;
+        for owner in schema.tables.keys() {
+            let shared: Vec<_> = side.columns(&partitions, owner).collect();
+            let each: Vec<_> = side
+                .columns(&partitions, owner)
+                .map(|(at, _, _)| {
+                    let (source, column) = column_by_a_build_each(&side, &at).unwrap();
+                    (at, source, column)
+                })
+                .collect();
+            assert_eq!(shared, each, "{owner:?}");
+            seen += shared.len();
+        }
+        // Not vacuous: leaves inherit their parent's two columns, and the
+        // partition-local default reaches `bb` of the first leaf only.
+        assert_eq!(
+            seen,
+            parents * 2 + parents * leaves * 2,
+            "{parents}x{leaves}"
+        );
+        if leaves > 0 {
+            let first: TableName = "app.p0_l0".parse().unwrap();
+            let (source, column) = side.column(&partitions, &first.column("bb")).unwrap();
+            assert_eq!(source, "app.p0".parse::<TableName>().unwrap().column("bb"));
+            assert!(!column.nullable);
+        }
+    }
+}
+
+#[test]
+fn a_column_of_an_orphan_or_of_nothing_is_its_own_or_absent_as_before() {
+    let (schema, ids) = schema_of(1, 1);
+    let side = Side {
+        schema: &schema,
+        ids: &ids,
+    };
+    let partitions = pbps_model::Partitions::of(&schema);
+    let orphan: TableName = "app.orphan".parse().unwrap();
+    for at in [
+        orphan.column("aa"),
+        "app.none".parse::<TableName>().unwrap().column("aa"),
+    ] {
+        assert_eq!(
+            side.column(&partitions, &at),
+            column_by_a_build_each(&side, &at)
+        );
+        assert!(side.column(&partitions, &at).is_none());
+    }
+}
+
+/// Two builds (one for each side) however many tables and partitions there
+/// are; the count is of the relation itself, not of what reads it.
+#[test]
+fn the_interfaces_of_a_plan_build_the_partition_relation_once_for_each_side() {
+    for (parents, leaves) in [(1, 1), (4, 5), (12, 8)] {
+        let (schema, ids) = schema_of(parents, leaves);
+        let side = Side {
+            schema: &schema,
+            ids: &ids,
+        };
+        let before = pbps_model::partitions::builds();
+        let interfaces = effective::Interfaces::of(&[side, side], &ChangeSet::default());
+        let built = pbps_model::partitions::builds() - before;
+        assert!(interfaces.columns().count() > parents, "{parents}x{leaves}");
+        assert_eq!(built, 2, "{parents}x{leaves}");
+    }
+}
+
+/// Binding asks once per declared reference and builds once for the call, not
+/// once per reference; so does re-reading the contracts on the two sides.
+#[test]
+fn binding_builds_the_relation_once_for_all_its_references() {
+    let (schema, ids) = schema_of(6, 6);
+    let side = Side {
+        schema: &schema,
+        ids: &ids,
+    };
+    let mut consumers = Consumers::new();
+    consumers.insert(
+        "reports".into(),
+        Consumer {
+            uses: (0..6).map(|p| format!("app.p{p}_l0.bb")).collect(),
+            writes: (0..6).map(|p| format!("app.p{p}.aa")).collect(),
+            ..Default::default()
+        },
+    );
+    let before = pbps_model::partitions::builds();
+    let bound = Bindings::resolve(&consumers, &[side, side], &Clone::clone).unwrap();
+    assert_eq!(pbps_model::partitions::builds() - before, 2);
+    assert_eq!(bound.contracts().count(), 12);
+    let before = pbps_model::partitions::builds();
+    let again = bound.on_sides(&[side, side]);
+    assert_eq!(pbps_model::partitions::builds() - before, 2);
+    assert_eq!(again.contracts().count(), 12);
+}
+
+/// A reference that names nothing is refused, whatever the relation says.
+#[test]
+fn a_reference_to_a_column_no_side_holds_is_still_refused() {
+    let (schema, ids) = schema_of(2, 2);
+    let side = Side {
+        schema: &schema,
+        ids: &ids,
+    };
+    let mut consumers = Consumers::new();
+    consumers.insert(
+        "reports".into(),
+        Consumer {
+            uses: vec!["app.p0_l0.nope".into()],
+            ..Default::default()
+        },
+    );
+    let errors = Bindings::resolve(&consumers, &[side, side], &Clone::clone).unwrap_err();
+    assert_eq!(errors.len(), 1, "{errors:?}");
+    assert!(errors[0].contains("names no declared object"), "{errors:?}");
+}

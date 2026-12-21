@@ -38,7 +38,7 @@ pub(super) fn classify(
     table: Option<&Uid>,
     written: Option<&BTreeSet<Uid>>,
     interfaces: &Interfaces,
-    sides: &[Side<'_>],
+    (sides, partitions): (&[Side<'_>], &[pbps_model::Partitions]),
     unchanged: &dyn Fn(&Change, Option<&Uid>) -> bool,
 ) -> Option<Class> {
     use Class::{Breaking as B, Unproven as U};
@@ -46,7 +46,7 @@ pub(super) fn classify(
     let write_hit = table.is_some_and(|uid| written.is_some_and(|set| set.contains(uid)));
     let column = |uid: &Uid| {
         (hit && entry.column(uid))
-            || sides.iter().any(|side| {
+            || sides.iter().zip(partitions).any(|(side, partitions)| {
                 let Some(c) = side.ids.columns.get(uid) else {
                     return false;
                 };
@@ -56,7 +56,7 @@ pub(super) fn classify(
                 entry
                     .table()
                     .and_then(|t| side.ids.tables.get(t))
-                    .and_then(|t| side.column(&t.column(c.name.clone())))
+                    .and_then(|t| side.column(partitions, &t.column(c.name.clone())))
                     .is_some_and(|(source, _)| {
                         side.ids.column_uid(&source) == Some(uid)
                             && entry.named_column(&c.name, sides)
