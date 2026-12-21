@@ -1336,15 +1336,12 @@ pub(crate) fn plan_keyed(
     }
     // The record order: what is on disk, with a new column after its YAML
     // predecessor and a tombstone where it was.
+    let mut retired = retired_by_file(after, &existing);
     for (uid, (_, file)) in &existing.files {
         if matches!(file.body, Body::Table(_)) {
             let columns = declared_columns(after, &wanted, &existing, uid);
-            let retired: BTreeSet<Uid> = after
-                .tombstones
-                .keys()
-                .filter(|u| existing.column_home.get(*u) == Some(uid))
-                .cloned()
-                .collect();
+            // `existing.files` is keyed by uid, so each file asks once: take its set.
+            let retired = retired.remove(uid).unwrap_or_default();
             let on_disk = existing.order.get(uid).cloned().unwrap_or_default();
             placement.order.insert(
                 uid.clone(),
@@ -1539,6 +1536,32 @@ pub(crate) fn stale(
     let paths = loaded.declared_paths(&project.schema_dir())?;
     let write = plan(project, after, &paths)?;
     Ok((!write.is_empty()).then_some(write))
+}
+
+/// The tombstones whose column record sits in each table file, grouped in one
+/// pass over the tombstones. A filter per file would visit every tombstone once
+/// per file, which grows with files times tombstones (#3557). A tombstone with
+/// no record on disk is in no group, as it was in no file's filter.
+fn retired_by_file<'a>(
+    after: &IdsFile,
+    existing: &'a Existing,
+) -> BTreeMap<&'a Uid, BTreeSet<Uid>> {
+    let mut out: BTreeMap<&Uid, BTreeSet<Uid>> = BTreeMap::new();
+    for uid in after.tombstones.keys() {
+        #[cfg(test)]
+        TOMBSTONE_VISITS.with(|n| n.set(n.get() + 1));
+        if let Some(file) = existing.column_home.get(uid) {
+            out.entry(file).or_default().insert(uid.clone());
+        }
+    }
+    out
+}
+
+// How many tombstones `retired_by_file` has visited on this thread, for the
+// test that holds the visits to one per tombstone.
+#[cfg(test)]
+thread_local! {
+    static TOMBSTONE_VISITS: std::cell::Cell<usize> = const { std::cell::Cell::new(0) };
 }
 
 /// The live columns of the table that owns `file`, in YAML order when its
