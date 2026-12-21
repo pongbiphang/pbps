@@ -37,7 +37,7 @@ impl Side<'_> {
     // One effective definition for binding and the supplied-new-column rule.
     // Partition-local defaults and NOT NULL refine the parent's column.
     //
-    // `partitions` is this side's, built by the pass that asks (`partitions_of`):
+    // `partitions` is this side's, built once by the pass that asks (`Relations`):
     // rebuilding it per column made a plan of N tables build it 22 N times,
     // each build a walk of every table (#3557).
     pub(super) fn column(
