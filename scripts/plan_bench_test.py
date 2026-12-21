@@ -412,6 +412,64 @@ class Isolation(unittest.TestCase):
             with self.assertRaisesRegex(pb.BenchError, "not sha1"):
                 pb.measure(path, "tables", 2, 1)
 
+    def test_a_directory_that_cannot_be_listed_stops_the_run_and_is_named(self):
+        real = os.scandir
+
+        def scandir(path="."):
+            if Path(path).name == "schema":
+                raise PermissionError(13, "Permission denied", str(path))
+            return real(path)
+
+        with tempfile.TemporaryDirectory() as home:
+            (Path(home) / "schema").mkdir()
+            (Path(home) / "schema" / "a.yml").write_text("x")
+            with mock.patch("os.scandir", scandir):
+                with self.assertRaisesRegex(pb.BenchError, "cannot list .*schema: Permission denied"):
+                    pb.blobs_of(Path(home))
+
+    def test_a_file_that_cannot_be_read_is_a_bench_error_naming_it(self):
+        with tempfile.TemporaryDirectory() as home:
+            (Path(home) / "a.yml").write_text("x")
+            with mock.patch.object(Path, "read_bytes", side_effect=PermissionError(13, "Permission denied")):
+                with self.assertRaisesRegex(pb.BenchError, "cannot read .*a.yml: Permission denied"):
+                    pb.blobs_of(Path(home))
+
+    def test_head_holding_a_file_the_walk_did_not_see_is_refused(self):
+        # The pre-fix walk: a directory silently dropped.
+        real = pb.blobs_of
+
+        def losing(project):
+            return {path: blob for path, blob in real(project).items() if not path.startswith("schema/")}
+
+        with stub() as (path, _), mock.patch.object(pb, "blobs_of", losing):
+            code, out, err = run_main("--pbps", str(path), "--shapes", "tables", "--sizes", "3", "--runs", "1")
+        self.assertEqual((code, out), (1, ""))
+        self.assertRegex(err, "holds 3 files the walk of the project did not see: schema/main.t0.yml")
+
+    def test_a_restore_that_loses_a_file_stops_the_run(self):
+        def partial(pristine, project):
+            pb.shutil.rmtree(project)
+            pb.shutil.copytree(pristine, project, symlinks=True)
+            (Path(project) / "schema" / "main.t0.yml").unlink()
+
+        with stub() as (path, _), mock.patch.object(pb, "restore", partial):
+            with self.assertRaisesRegex(pb.BenchError, "differs from its first sample"):
+                pb.measure(path, "tables", 2, 1)
+
+    def test_a_leftover_temporary_directory_is_reported(self):
+        real = pb.shutil.rmtree
+
+        def stuck(target, *args, **kw):
+            if Path(target).name.startswith("plan-bench-"):
+                raise PermissionError(13, "Permission denied")
+            return real(target, *args, **kw)
+
+        with stub() as (path, scratch), mock.patch.object(pb.shutil, "rmtree", stuck):
+            err = io.StringIO()
+            with contextlib.redirect_stderr(err):
+                pb.measure(path, "tables", 2, 1)
+        self.assertIn("warning: could not remove", err.getvalue())
+
     def test_a_temporary_directory_inside_the_repository_is_refused(self):
         with stub() as (path, _):
             tempfile.tempdir = str(pb.REPOSITORY)

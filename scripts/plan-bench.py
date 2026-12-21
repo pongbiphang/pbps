@@ -233,12 +233,18 @@ def blobs_of(project):
 
     A symlink is its target's text, as git stores it.
     """
+    def unlistable(error):
+        raise BenchError(f"cannot list {error.filename}: {error.strerror}")
+
     found = {}
-    for directory, names, files in os.walk(project):
+    for directory, names, files in os.walk(project, onerror=unlistable):
         names[:] = [name for name in names if not (name == ".git" and directory == str(project))]
         for name in files:
             path = Path(directory, name)
-            data = os.readlink(path).encode() if path.is_symlink() else path.read_bytes()
+            try:
+                data = os.readlink(path).encode() if path.is_symlink() else path.read_bytes()
+            except OSError as error:
+                raise BenchError(f"cannot read {path}: {error.strerror}") from error
             found[path.relative_to(project).as_posix()] = blob_id(data)
     return found
 
@@ -266,10 +272,16 @@ def check_baseline(project, env, root, wanted):
     stored = committed_blobs(project, env, root)
     missing = sorted(path for path in wanted if path not in stored)
     differing = sorted(path for path in wanted if path in stored and stored[path] != wanted[path])
-    for paths, what in ((missing, "does not hold"), (differing, "stores differently from their bytes")):
+    # Both directions: the walk is not trusted to be complete either.
+    unseen = sorted(path for path in stored if path not in wanted)
+    for paths, what in (
+        (missing, "does not hold {n} of the project's files"),
+        (differing, "stores differently from their bytes {n} of the project's files"),
+        (unseen, "holds {n} files the walk of the project did not see"),
+    ):
         if paths:
             shown = ", ".join(paths[:5]) + (f" and {len(paths) - 5} more" if len(paths) > 5 else "")
-            raise BenchError(f"the baseline commit {what} {len(paths)} of the project's files: {shown}")
+            raise BenchError(f"the baseline commit {what.format(n=len(paths))}: {shown}")
 
 
 def build(pbps, root, fixture, env):
@@ -329,7 +341,11 @@ def measure(pbps, shape, n, runs, keep=False):
         if keep:
             print(f"kept {root}", file=sys.stderr)
         else:
-            shutil.rmtree(root, ignore_errors=True)
+            try:
+                shutil.rmtree(root)
+            except OSError as error:
+                # A leftover is reported, not hidden; it never replaces the run's own error.
+                print(f"warning: could not remove {root}: {error.strerror}", file=sys.stderr)
 
 
 def results(pbps, shapes, sizes_for, runs, keep=False):

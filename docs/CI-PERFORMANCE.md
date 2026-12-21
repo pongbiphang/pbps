@@ -765,7 +765,8 @@ temporary directory (outside the repository). Nothing else: every command gets
 an environment built from nothing, with `HOME` and `XDG_CONFIG_HOME` an empty
 directory (no user git configuration, global ignore file or `GIT_*` variable),
 and after the baseline commit the script checks that `HEAD` holds every file it
-made, byte for byte (the id git stored against the id of the bytes on disk).
+made, byte for byte and nothing else (the id git stored against the id of the bytes on
+disk; a directory it cannot list stops the run).
 
 It runs a binary that is already built (use `--release`; it never runs cargo),
 in a temporary project outside the repository. The shapes are `views`, `chain`,
