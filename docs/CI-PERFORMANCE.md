@@ -754,6 +754,15 @@ python3 scripts/plan-bench.py --pbps target/release/pbps
 python3 scripts/plan-bench.py --pbps target/release/pbps --shapes tables --sizes 1000,3000 --json
 ```
 
+What it times is one operation for every sample of a row: a `plan` of the
+project as committed plus the declared change, **assigning the identities of
+that change**. `plan` writes those identities into the project, so each sample
+starts from a copy made before the first (the copy is not timed, and the script
+refuses a sample whose `git status` differs from the first's). Every command it
+runs gets one scrubbed environment: no `GIT_DIR` and the other variables that
+locate a repository, no `PBPS_*` variables, no user git configuration or hooks;
+the temporary directory must be outside the repository.
+
 It runs a binary that is already built (use `--release`; it never runs cargo),
 in a temporary project outside the repository. The shapes are `views`, `chain`,
 `tables`, `add-column`, `create-tables` and `drop-tables`. An exponent of 1.0 is

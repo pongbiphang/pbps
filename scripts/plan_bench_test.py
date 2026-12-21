@@ -10,17 +10,19 @@ import io
 import json
 import os
 import stat
+import subprocess
 import sys
 import tempfile
 import unittest
 from pathlib import Path
+from unittest import mock
 
 spec = importlib.util.spec_from_file_location("plan_bench", Path(__file__).with_name("plan-bench.py"))
 pb = importlib.util.module_from_spec(spec)
 spec.loader.exec_module(pb)
 
 STUB = f"""#!{sys.executable}
-import os, sys
+import os, subprocess, sys
 args = sys.argv[1:]
 project = args[1]
 command = args[2]
@@ -36,6 +38,14 @@ elif command == "plan":
     if os.environ.get("STUB_FAIL_PLAN_FROM") and plans >= int(os.environ["STUB_FAIL_PLAN_FROM"]):
         sys.stderr.write("plan crashed\\n")
         sys.exit(101)
+    # Like pbps, a plan writes what it assigns into the project: a new file each time.
+    meta = os.path.join(project, ".pbps")
+    os.makedirs(meta, exist_ok=True)
+    seen = len(os.listdir(meta))
+    open(os.path.join(meta, "ids-%d" % seen), "w").write("x")
+    toplevel = subprocess.run(["git", "rev-parse", "--show-toplevel"], cwd=project, capture_output=True, text=True).stdout.strip()
+    if os.environ.get("STUB_SEEN"):
+        open(os.environ["STUB_SEEN"], "a").write("seen=%d [%s] pbps_var=%s\\n" % (seen, toplevel, os.environ.get("PBPS_ORDER_SHADOW")))
 """
 
 
@@ -59,6 +69,12 @@ def stub(**env):
                     os.environ.pop(key, None)
                 else:
                     os.environ[key] = value
+
+
+@contextlib.contextmanager
+def stub_seen(path):
+    with mock.patch.dict(os.environ, {"STUB_SEEN": str(path)}):
+        yield
 
 
 def run_main(*argv):
@@ -196,6 +212,105 @@ class Arguments(unittest.TestCase):
                     code, _, err = run_main("--pbps", str(target))
                     self.assertEqual(code, 2)
                     self.assertIn("not an executable file", err)
+
+
+def git_in(path, *args, env=None):
+    done = subprocess.run(
+        ["git", "-C", str(path), "-c", "user.name=t", "-c", "user.email=t@t", *args],
+        capture_output=True, text=True, env=env,
+    )
+    assert done.returncode == 0, done.stderr
+    return done.stdout.strip()
+
+
+class Isolation(unittest.TestCase):
+    def test_every_sample_of_a_row_starts_from_the_same_tree(self):
+        with stub() as (path, scratch):
+            seen = scratch / "seen.log"
+            with stub_seen(seen):
+                walls = pb.measure(path, "add-column", 2, 4)
+            self.assertEqual(len(walls), 4)
+            lines = seen.read_text().splitlines()
+        # The identifying plan before the commit wrote ids-0, which is committed:
+        # every timed plan finds exactly that, and writes the next.
+        self.assertEqual(len(lines), 5)
+        self.assertEqual({line.split()[0] for line in lines[1:]}, {"seen=1"})
+
+    def test_without_the_restore_the_samples_would_differ(self):
+        with stub() as (path, scratch):
+            seen = scratch / "seen.log"
+            with stub_seen(seen), mock.patch.object(pb, "restore", lambda pristine, project: None), \
+                    mock.patch.object(pb, "status", lambda project: ""):
+                pb.measure(path, "add-column", 2, 3)
+            counts = [line.split()[0] for line in seen.read_text().splitlines()[1:]]
+        self.assertEqual(counts, ["seen=1", "seen=2", "seen=3"])
+
+    def test_a_project_that_differs_from_the_first_sample_stops_the_run(self):
+        real = pb.status
+        answers = iter(["", "changed"])
+        with stub() as (path, _):
+            with mock.patch.object(pb, "status", lambda project: next(answers)):
+                with self.assertRaisesRegex(pb.BenchError, "differs from its first sample"):
+                    pb.measure(path, "tables", 2, 2)
+        self.assertIs(pb.status, real)
+
+    def test_the_callers_git_environment_cannot_move_a_commit_to_another_checkout(self):
+        with tempfile.TemporaryDirectory() as home:
+            decoy = Path(home) / "decoy"
+            decoy.mkdir()
+            git_in(decoy, "init", "-q")
+            (decoy / "tracked.txt").write_text("a")
+            git_in(decoy, "add", "-A")
+            git_in(decoy, "commit", "-q", "-m", "decoy")
+            (decoy / "loose.txt").write_text("b")
+            head = git_in(decoy, "rev-parse", "HEAD")
+            status = git_in(decoy, "status", "--porcelain")
+            with stub() as (path, scratch):
+                seen = scratch / "seen.log"
+                with stub_seen(seen), mock.patch.dict(
+                    os.environ,
+                    {"GIT_DIR": str(decoy / ".git"), "GIT_WORK_TREE": str(decoy), "GIT_INDEX_FILE": str(decoy / ".git" / "index")},
+                ):
+                    code, _, err = run_main("--pbps", str(path), "--shapes", "tables", "--sizes", "2", "--runs", "1", "--keep")
+                self.assertEqual(code, 0, err)
+                (kept,) = [p for p in scratch.iterdir() if p.is_dir()]
+                toplevel = seen.read_text().splitlines()[-1].split("[")[1].split("]")[0]
+                self.assertEqual(Path(toplevel).resolve(), (kept / "proj").resolve())
+                self.assertEqual(git_in(kept / "proj", "log", "--format=%s"), "baseline")
+            self.assertEqual(git_in(decoy, "rev-parse", "HEAD"), head)
+            self.assertEqual(git_in(decoy, "status", "--porcelain"), status)
+            self.assertEqual(status, "?? loose.txt")
+
+    def test_the_environment_drops_git_locators_and_pbps_variables_and_pins_the_rest(self):
+        env = pb.command_env(
+            {"PATH": "/bin", "HOME": "/home/x", "GIT_DIR": "/d", "GIT_WORK_TREE": "/w", "GIT_NAMESPACE": "n",
+             "GIT_CEILING_DIRECTORIES": "/c", "GIT_COMMON_DIR": "/g", "PBPS_ORDER_SHADOW": "1", "PBPS_X": "y",
+             "LC_ALL": "de_DE.UTF-8"}
+        )
+        self.assertEqual(sorted(k for k in env if k.startswith(("GIT_", "PBPS_"))), ["GIT_CONFIG_GLOBAL", "GIT_CONFIG_NOSYSTEM"])
+        self.assertEqual((env["PATH"], env["HOME"], env["LC_ALL"]), ("/bin", "/home/x", "C"))
+        self.assertEqual(env["GIT_CONFIG_GLOBAL"], os.devnull)
+
+    def test_pbps_variables_do_not_reach_the_binary(self):
+        with stub() as (path, scratch):
+            seen = scratch / "seen.log"
+            with stub_seen(seen), mock.patch.dict(os.environ, {"PBPS_ORDER_SHADOW": "1"}):
+                pb.measure(path, "tables", 2, 1)
+            self.assertIn("pbps_var=None", seen.read_text())
+
+    def test_every_command_is_started_by_run(self):
+        source = Path(pb.__file__).read_text() if hasattr(pb, "__file__") else Path(__file__).with_name("plan-bench.py").read_text()
+        self.assertEqual(source.count("subprocess.run("), 2, "run() and the one that lists git's variables")
+
+    def test_a_temporary_directory_inside_the_repository_is_refused(self):
+        with stub() as (path, _):
+            tempfile.tempdir = str(pb.REPOSITORY)
+            try:
+                code, _, err = run_main("--pbps", str(path), "--shapes", "tables", "--sizes", "2")
+            finally:
+                tempfile.tempdir = None
+        self.assertEqual(code, 2)
+        self.assertIn("inside the repository", err)
 
 
 class Runs(unittest.TestCase):

@@ -29,6 +29,22 @@ Shapes:
     create-tables  an empty project, N tables declared
     drop-tables    N tables, every one dropped (the intent is recorded)
 
+What is timed is one operation, the same for every sample of a row: a `plan`
+of the project as committed plus the declared change, **assigning the
+identities of that change** (an added table or column has none yet). `plan`
+writes those identities into the project, so each sample starts from a copy of
+the project made before the first one, and the script checks that `git status`
+of the project is the same before every sample. The copy and the check are not
+timed.
+
+Nothing the caller has set can reach the commands it runs: they all get one
+environment (`command_env`) without git's repository-locating variables
+(`GIT_DIR`, `GIT_WORK_TREE`, `GIT_INDEX_FILE` and the rest of
+`git rev-parse --local-env-vars`), without the `PBPS_*` variables, and with
+git's global and system configuration off, so a `git commit` cannot land in
+another checkout and no hook, alias or signing setting of the user's runs.
+The temporary directory must lie outside the repository.
+
 The growth exponent between two sizes is log(t2/t1) / log(n2/n1) of the
 medians: 1.0 is linear, 2.0 quadratic. A `plan` that exits with a code the
 shape does not expect stops the run with its stderr: timing a failing command
@@ -36,6 +52,7 @@ says nothing.
 """
 
 import argparse
+import functools
 import json
 import math
 import os
@@ -148,11 +165,66 @@ class BenchError(Exception):
     pass
 
 
+# The variables that tell git which repository to act on, if the call to ask
+# git for its own list fails.
+LOCAL_GIT_VARIABLES = (
+    "GIT_ALTERNATE_OBJECT_DIRECTORIES", "GIT_CONFIG", "GIT_CONFIG_PARAMETERS", "GIT_CONFIG_COUNT",
+    "GIT_OBJECT_DIRECTORY", "GIT_DIR", "GIT_WORK_TREE", "GIT_IMPLICIT_WORK_TREE", "GIT_GRAFT_FILE",
+    "GIT_INDEX_FILE", "GIT_NO_REPLACE_OBJECTS", "GIT_REPLACE_REF_BASE", "GIT_PREFIX",
+    "GIT_SHALLOW_FILE", "GIT_COMMON_DIR",
+)
+# Also removed, whatever git says: where git looks for a repository, which
+# namespace of refs it uses, and the files and template it reads settings from.
+EXTRA_GIT_VARIABLES = (
+    "GIT_NAMESPACE", "GIT_CEILING_DIRECTORIES", "GIT_DISCOVERY_ACROSS_FILESYSTEM",
+    "GIT_CONFIG_GLOBAL", "GIT_CONFIG_SYSTEM", "GIT_CONFIG_NOSYSTEM", "GIT_TEMPLATE_DIR",
+)
+
+
+@functools.lru_cache(maxsize=None)
+def git_variables():
+    """Names of git's repository-locating variables: its own list and ours.
+
+    The one process started outside `run`: `git rev-parse --local-env-vars`
+    prints names and looks at no repository."""
+    names = set(LOCAL_GIT_VARIABLES)
+    try:
+        listed = subprocess.run(
+            ["git", "rev-parse", "--local-env-vars"], capture_output=True, text=True, check=True
+        ).stdout.split()
+        names.update(name for name in listed if name.startswith("GIT_"))
+    except (OSError, subprocess.CalledProcessError):
+        pass
+    return names | set(EXTRA_GIT_VARIABLES)
+
+
+def command_env(environ=None):
+    """The environment of every command this script runs, git and pbps alike.
+
+    The caller's, without git's repository-locating variables and without the
+    `PBPS_*` ones (the CLI reads, among others, `PBPS_ORDER_SHADOW`,
+    `PBPS_OPERATOR` and `PBPS_AUDIT_PRINT`, which change what `plan` does), and
+    with git's global and system configuration off and the locale fixed.
+    """
+    environ = dict(os.environ if environ is None else environ)
+    for name in git_variables():
+        environ.pop(name, None)
+    for name in [name for name in environ if name.startswith("PBPS_")]:
+        del environ[name]
+    environ.update(GIT_CONFIG_GLOBAL=os.devnull, GIT_CONFIG_NOSYSTEM="1", LC_ALL="C")
+    return environ
+
+
 def run(args, cwd, expect=(0,), what=""):
-    """Run a command; a code outside `expect` stops the benchmark."""
+    """Run a command; a code outside `expect` stops the benchmark.
+
+    The only place this script starts a process for its work, so that every
+    command gets `command_env`.
+    """
     started = time.perf_counter()
-    done = subprocess.run(args, cwd=cwd, capture_output=True, text=True)
+    done = subprocess.run(args, cwd=cwd, capture_output=True, text=True, env=command_env())
     wall = time.perf_counter() - started
+    run.last_output = done.stdout
     if done.returncode not in expect:
         raise BenchError(
             f"{what or ' '.join(map(str, args[:4]))} exited {done.returncode}, "
@@ -161,7 +233,19 @@ def run(args, cwd, expect=(0,), what=""):
     return wall
 
 
-GIT = ["git", "-c", "user.name=bench", "-c", "user.email=bench@example.invalid", "-c", "commit.gpgsign=false"]
+def git(project, *args):
+    """Git on `project` and nothing else, with no hook, signing or identity of the caller's."""
+    return [
+        "git", "-C", str(project), "-c", "user.name=bench", "-c", "user.email=bench@example.invalid",
+        "-c", "commit.gpgsign=false", "-c", "core.hooksPath=" + os.devnull, "-c", "init.defaultBranch=main",
+        *args,
+    ]
+
+
+def status(project):
+    """`git status` of the project, untracked files listed one by one."""
+    run(git(project, "status", "--porcelain", "-uall"), project, what="git status")
+    return run.last_output
 
 
 def build(pbps, root, fixture):
@@ -173,8 +257,9 @@ def build(pbps, root, fixture):
     for name, text in fixture.base.items():
         (schema / name).write_text(text)
     run(cli + ["plan"], root, what="the identifying plan")
-    for step in (["init", "-q"], ["add", "-A"], ["commit", "-q", "-m", "baseline"]):
-        run(GIT + step, project, what="git " + step[0])
+    run(git(project, "init", "-q", "--template="), root, what="git init")
+    for step in (["add", "-A"], ["commit", "-q", "-m", "baseline"]):
+        run(git(project, *step), root, what="git " + step[0])
     for name, text in fixture.changed.items():
         (schema / name).write_text(text)
     for name in fixture.removed:
@@ -184,13 +269,32 @@ def build(pbps, root, fixture):
     return project
 
 
+def restore(pristine, project):
+    """Put the project back as it was before the first sample (not timed)."""
+    shutil.rmtree(project)
+    shutil.copytree(pristine, project, symlinks=True)
+
+
 def measure(pbps, shape, n, runs, keep=False):
     """The walls of `runs` timed `plan`s of `shape` at size `n`."""
     root = tempfile.mkdtemp(prefix=f"plan-bench-{shape}-{n}-")
     try:
         project = build(pbps, root, SHAPES[shape][0](n))
         cli = [str(pbps), "--project", str(project), "plan"]
-        return [run(cli, root, what=f"plan ({shape}, {n})") for _ in range(runs)]
+        # `plan` writes the identities it assigns into the project: every
+        # sample starts from this copy, made before the first, so that all of
+        # them assign the same identities (and `--runs 1` is the same workload
+        # as the median of three).
+        pristine = Path(root) / "pristine"
+        shutil.copytree(project, pristine, symlinks=True)
+        expected = status(project)
+        walls = []
+        for _ in range(runs):
+            restore(pristine, project)
+            if status(project) != expected:
+                raise BenchError(f"the project of {shape} {n} differs from its first sample before a run")
+            walls.append(run(cli, root, what=f"plan ({shape}, {n})"))
+        return walls
     finally:
         if keep:
             print(f"kept {root}", file=sys.stderr)
@@ -254,8 +358,15 @@ def parser():
     return p
 
 
+REPOSITORY = Path(__file__).resolve().parent.parent
+
+
 def main(argv=None):
     args = parser().parse_args(argv)
+    temporary = Path(tempfile.gettempdir()).resolve()
+    if temporary == REPOSITORY or REPOSITORY in temporary.parents:
+        print(f"error: the temporary directory {temporary} is inside the repository", file=sys.stderr)
+        return 2
     if args.runs < 1:
         print("error: --runs is at least 1", file=sys.stderr)
         return 2
