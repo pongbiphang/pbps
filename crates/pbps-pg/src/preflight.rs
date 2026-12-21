@@ -7091,8 +7091,18 @@ mod tests {
     }
 
     fn key_plan(columns: Vec<&str>, references: Vec<&str>, add: Option<&str>) -> Vec<Probe> {
+        key_plan_after(Vec::new(), columns, references, add)
+    }
+
+    /// `key_plan` with `before` steps ahead of the key.
+    fn key_plan_after(
+        before: Vec<Change>,
+        columns: Vec<&str>,
+        references: Vec<&str>,
+        add: Option<&str>,
+    ) -> Vec<Probe> {
         let child: TableName = "app.child".parse().expect("a table name");
-        let mut changes = Vec::new();
+        let mut changes = before;
         if let Some(ty) = add {
             changes.push(Change::Column(ColumnChange::AddColumn {
                 uid: pbps_model::Uid::generate(pbps_model::UidKind::Column),
@@ -7193,6 +7203,46 @@ mod tests {
                 "{}",
                 pour.batches
             );
+        }
+    }
+
+    /// A column the plan moves onto a type it rebuilds is not the stored
+    /// column: the shapes would read the old type and refuse a key the new one
+    /// allows, so the key is left unchecked, with its reason (DEC-3442.14).
+    #[test]
+    fn a_key_over_a_column_a_rebuild_retypes_is_unchecked_and_asks_nothing() {
+        let rebuild = |column: &str| {
+            Change::TypeValue(TypeValueChange::EnumRebuild {
+                uid: pbps_model::Uid::generate(pbps_model::UidKind::Type),
+                name: "app.d".parse().expect("a type name"),
+                tmp: "app.tmp".parse().expect("a type name"),
+                step: pbps_model::EnumRebuildStep::Retype {
+                    column_uid: pbps_model::Uid::generate(pbps_model::UidKind::Column),
+                    column: "app.child"
+                        .parse::<TableName>()
+                        .expect("a table")
+                        .column(column),
+                    to: pbps_model::ColumnType::reference("app.d".parse().expect("a type name")),
+                    array: false,
+                    values: Box::new(pbps_model::ValueChange::Relabel { removed: vec![] }),
+                },
+            })
+        };
+        let asked = key_plan_after(vec![rebuild("status")], vec!["status"], vec!["code"], None);
+        let pour = asked[0].pour.as_ref().expect("a poured key check");
+        assert!(pour.before.is_empty() && pour.rows.is_empty(), "{pour:#?}");
+        assert!(
+            pour.batches
+                .contains("is moved onto a type the plan rebuilds"),
+            "{}",
+            pour.batches
+        );
+        // Negative: a rebuild of another column leaves the key asked, and so
+        // does the same plan without the rebuild.
+        for before in [vec![rebuild("other")], Vec::new()] {
+            let asked = key_plan_after(before, vec!["status"], vec!["code"], None);
+            let pour = asked[0].pour.as_ref().expect("a poured key check");
+            assert_eq!(pour.before.len(), 3, "{pour:#?}");
         }
     }
 

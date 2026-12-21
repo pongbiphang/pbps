@@ -43,7 +43,19 @@ enum Column {
 }
 
 impl Column {
-    fn of(names: &AsStored, column: &ColumnRef) -> Option<Self> {
+    /// The column as the plan leaves it, with its type and its collation, or
+    /// why the shapes cannot spell it. One rule for every source of a column
+    /// (DEC-3442.14): a stored column is read off its table, one the plan
+    /// types is its type, and one the plan moves onto a type it rebuilds is
+    /// not one the shapes can make before it exists.
+    fn of(names: &AsStored, column: &ColumnRef) -> Result<Self, String> {
+        if names.enum_rebuilt.contains(column) {
+            return Err(format!(
+                "{} is moved onto a type the plan rebuilds, which the shapes cannot spell \
+                 before it exists",
+                column.shown()
+            ));
+        }
         let planned = names
             .retyped
             .get(column)
@@ -56,8 +68,13 @@ impl Column {
                     .flatten()
             });
         match planned {
-            Some(ty) => Some(Self::Planned(ty.clone())),
-            None => names.column(column).map(Self::Stored),
+            Some(ty) => Ok(Self::Planned(ty.clone())),
+            None => names.column(column).map(Self::Stored).ok_or_else(|| {
+                format!(
+                    "no step of the plan or stored column gives {} a type",
+                    column.shown()
+                )
+            }),
         }
     }
 }
@@ -179,15 +196,7 @@ fn statements(
     let end = |table: &TableName, columns: &[ColumnName]| -> Result<Vec<Column>, String> {
         columns
             .iter()
-            .map(|column| {
-                Column::of(names, &table.column(column)).ok_or_else(|| {
-                    format!(
-                        "no step of the plan or stored column gives {}.{} a type",
-                        table.shown(),
-                        column.shown()
-                    )
-                })
-            })
+            .map(|column| Column::of(names, &table.column(column)))
             .collect()
     };
     let child = end(table, &constraint.columns)?;

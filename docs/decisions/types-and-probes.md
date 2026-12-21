@@ -7246,6 +7246,13 @@ asks nothing of it. A key whose columns are not paired, or a column no step of
 the plan and no stored table gives a type, is the same: unchecked with its reason,
 never a clean answer.
 
+Each column of the key is the column as the plan leaves it: a stored one read off
+its table, one the plan adds, retypes or creates the type the plan gives it, and
+one the plan moves onto a type it rebuilds (an enum or a domain rebuild) is
+unchecked with its reason, because the shapes cannot spell a type that does not
+exist yet. A PostgreSQL column carries no collation of its own in this model
+(validation refuses one), so a planned column's collation is its type's.
+
 A key a created table carries is asked the same way, from the columns of its own
 `CREATE`. The CLI reports it as a key and never as a copy: `plan --db` counts such
 keys apart ("N foreign key(s) are asked of the engine at apply, on empty shapes …;
@@ -7261,6 +7268,8 @@ pairs and eight type pairs, against the engine's own `ADD FOREIGN KEY`),
 `a_key_the_shapes_cannot_ask_stays_unchecked` (live, on 16 and 18), and by
 `a_key_is_asked_of_empty_shapes_with_the_plans_own_statement`,
 `a_column_this_plan_adds_is_typed_by_the_plan_in_the_key_shape` and
-`a_key_that_does_not_pair_its_columns_is_unchecked_and_asks_nothing` (`pbps-pg`), and
+`a_key_that_does_not_pair_its_columns_is_unchecked_and_asks_nothing`,
+and `a_key_over_a_column_a_rebuild_retypes_is_unchecked_and_asks_nothing` (`pbps-pg`),
+live by `a_key_over_a_column_a_domain_rebuild_retypes_is_unchecked_and_the_apply_goes_on`, and
 `a_key_check_is_explained_as_a_key_and_not_as_a_copy` and
 `a_key_at_apply_is_not_said_to_be_a_copy_of_the_rows` (`pbps-cli`).

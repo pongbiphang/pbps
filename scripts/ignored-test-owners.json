@@ -1367,6 +1367,7 @@
         "managed_types::a_domains_base_or_collation_change_is_rebuilt_under_its_uid_with_its_columns_converted",
         "managed_types::a_narrowed_domain_base_reports_the_rows_that_do_not_fit_and_rolls_back_a_late_one",
         "managed_types::plan_against_the_database_counts_the_stored_data_beside_a_same_base_domain_rebuild",
+        "managed_types::a_key_over_a_column_a_domain_rebuild_retypes_is_unchecked_and_the_apply_goes_on",
         "replayed_preflight3442::a_check_after_a_conversion_is_judged_before_apply_runs_anything_on_both_servers::pg16",
         "replayed_preflight3442::a_check_after_a_conversion_is_judged_before_apply_runs_anything_on_both_servers::pg18",
         "replayed_preflight3442::a_key_after_a_conversion_is_refused_before_apply_runs_anything_on_both_servers::pg16",
