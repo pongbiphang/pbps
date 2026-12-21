@@ -292,7 +292,7 @@ fn planning_k_contracts_through_one_pass_builds_the_relations_once() {
     let pass = Pass::new(&sides, &cs);
     for entry in bound.contracts() {
         let one = entry.bindings();
-        assert!(plan_in(&pass, &cs, &one, &sides, &policies, &ctx, &|_, _| false).is_empty());
+        assert!(plan_in(&pass, &one, &policies, &ctx, &|_, _| false).is_empty());
     }
     assert_eq!(bound.contracts().count(), 100, "not vacuous");
     assert_eq!(pbps_model::partitions::builds() - before, 2);

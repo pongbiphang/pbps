@@ -78,18 +78,11 @@ fn assess(
             continue;
         }
         let pass = pass.get_or_init(|| pbps_policy::consumers::Pass::new(&policy_sides, cs));
-        let errors: Vec<_> = pbps_policy::consumers::plan_in(
-            pass,
-            cs,
-            &restored.bindings(),
-            &policy_sides,
-            &policies,
-            ctx,
-            &unchanged,
-        )
-        .into_iter()
-        .filter(|(_, f)| f.severity == pbps_model::Severity::Error)
-        .collect();
+        let errors: Vec<_> =
+            pbps_policy::consumers::plan_in(pass, &restored.bindings(), &policies, ctx, &unchanged)
+                .into_iter()
+                .filter(|(_, f)| f.severity == pbps_model::Severity::Error)
+                .collect();
         if errors.is_empty() {
             continue;
         }

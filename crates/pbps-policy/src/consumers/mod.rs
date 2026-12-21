@@ -229,48 +229,45 @@ pub fn plan(
     ctx: &Context,
     unchanged: &dyn Fn(&pbps_model::Change, Option<&Uid>) -> bool,
 ) -> Vec<(usize, Finding)> {
-    plan_in(
-        &Pass::new(sides, cs),
-        cs,
-        bound,
-        sides,
-        policies,
-        ctx,
-        unchanged,
-    )
+    plan_in(&Pass::new(sides, cs), bound, policies, ctx, unchanged)
 }
 
 /// What `plan` reads of the two sides and the change set, whatever the
 /// contracts: the interfaces and the partition relations. A caller that plans
 /// many contracts against one change set (the retirement pass) builds it once
 /// and calls `plan_in` for each (#3557).
-pub struct Pass {
+///
+/// It holds the sides and the change set it was built from, and `plan_in` reads
+/// them from it, so a pass cannot be asked about other ones.
+pub struct Pass<'a> {
+    sides: [Side<'a>; 2],
+    cs: &'a ChangeSet,
     interfaces: effective::Interfaces,
     partitions: Vec<pbps_model::Partitions>,
 }
 
-impl Pass {
-    pub fn new(sides: &[Side<'_>; 2], cs: &ChangeSet) -> Self {
+impl<'a> Pass<'a> {
+    pub fn new(sides: &[Side<'a>; 2], cs: &'a ChangeSet) -> Self {
         let partitions = partitions_of(sides);
         Self {
+            sides: *sides,
+            cs,
             interfaces: effective::Interfaces::of_with(sides, &partitions, cs),
             partitions,
         }
     }
 }
 
-/// `plan` with the pass's reads already made; `pass` must be of these `sides`
-/// and this `cs`.
+/// `plan` with the pass's reads already made.
 pub fn plan_in(
-    pass: &Pass,
-    cs: &ChangeSet,
+    pass: &Pass<'_>,
     bound: &Bindings,
-    sides: &[Side<'_>; 2],
     policies: &Policies,
     ctx: &Context,
     unchanged: &dyn Fn(&pbps_model::Change, Option<&Uid>) -> bool,
 ) -> Vec<(usize, Finding)> {
     let mut out = Vec::new();
+    let (cs, sides) = (pass.cs, &pass.sides);
     let written = written_tables(bound, sides);
     let (interfaces, partitions) = (&pass.interfaces, &pass.partitions);
     let mut tables: BTreeMap<_, _> = sides
