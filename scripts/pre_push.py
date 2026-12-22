@@ -7,7 +7,7 @@ of local_gate_scope.py:
 
   - documentation only: the decision checks;
   - workflows and scripts no live run reads: every step but the cargo ones;
-  - anything else, or a base that cannot be read: every step.
+  - anything else, a symlink, no change, or a base that cannot be read: every step.
 
 The checks read the working tree, so a push is refused while the tree differs
 from the commit. A pushed commit that is not checked out here is not checked, and
@@ -84,12 +84,11 @@ def strict(step):
     return [*step, "--", "-D", "warnings"] if step[:2] == ["cargo", "clippy"] else step
 
 
-def select(steps, paths):
-    """The steps the changed paths need; `paths` is None when they are unknown."""
-    classes = [local_gate_scope.classify(path) for path in paths] if paths is not None else [(False, "")]
-    if not all(free for free, _ in classes):
+def select(steps, scope):
+    """The steps a verdict of local_gate_scope.py asks for."""
+    if scope["verdict"] != "non-live":
         return steps
-    if all(label == "documentation" for _, label in classes):
+    if set(scope["classes"]) == {"documentation"}:
         return [step for step in steps if "decisions" in step[-1]]
     return [step for step in steps if step[0] != "cargo"]
 
@@ -101,7 +100,8 @@ def differences(root, head):
     and the commit would pass here and fail in CI."""
     if git(root, "rev-parse", "HEAD").strip() != head:
         return ["another commit was checked out while the checks ran"]
-    lines = git(root, "status", "--porcelain", "-z", "--no-renames", "--untracked-files=all").split("\0")
+    lines = git(root, "status", "--porcelain", "-z", "--no-renames", "--untracked-files=all",
+                "--ignore-submodules=none").split("\0")
     paths = [line[3:] for line in lines if line]
     return ["the checks read the working tree, and it differs from the commit:\n  " + "\n  ".join(paths)] if paths else []
 
@@ -141,14 +141,7 @@ def check(root, pushed):
     if problems:
         raise Refused(problems[0])
     steps = lint_steps((root / WORKFLOW).read_text(encoding="utf-8"))
-    try:
-        base = git(root, "merge-base", "origin/master", head).strip()
-    except subprocess.CalledProcessError:
-        print("pre-push: no merge base with origin/master, so every check runs", file=sys.stderr)
-        paths = None
-    else:
-        paths = [path for path in git(root, "diff", "--name-only", "-z", "--no-renames", base, head).split("\0") if path]
-    selected = select(steps, paths)
+    selected = select(steps, local_gate_scope.verdict(root, "origin/master", head))
     print(f"pre-push: {len(selected)} of the {len(steps)} steps of CI's lint job", file=sys.stderr, flush=True)
     problems += [f"{name}\n{output[-4000:]}" for name, output in run(root, selected)]
     # Again, because a check can write: clippy brings a stale Cargo.lock up to date.

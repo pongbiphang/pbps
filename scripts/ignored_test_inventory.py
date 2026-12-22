@@ -11,6 +11,7 @@ import subprocess
 import sys
 import tokenize
 import tomllib
+import unicodedata
 
 
 class InventoryError(ValueError):
@@ -475,12 +476,14 @@ def python_tokens(source):
 
 # One alternation, tried in this order at each offset: a pattern per token kind,
 # each looked up again for every token, made reading the whole workspace take a minute.
-RUST_TOKEN = re.compile(r"""\s+|//[^\n]*
+# Outside a string or a comment rustc takes a character beyond ASCII for a space or for
+# part of a name, combining marks included, which `\w` is not.
+RUST_TOKEN = re.compile(r"""[\s\u200e\u200f]+|//[^\n]*
     |(?P<raw>[bc]?r(?P<hashes>\#*)")
     |(?P<block>/\*)
     |(?P<string>"(?:[^"\\]|\\.)*")
     |(?P<char>'(?:\\[^\n]|[^'\\\n])')
-    |(?P<word>(?:r\#)?[^\W\d]\w*|[0-9]+)
+    |(?P<word>(?:r\#)?(?:[A-Za-z_]|[^\x00-\x7f])(?:\w|[^\x00-\x7f\s\u200e\u200f])*|[0-9]+)
     |(?P<other>.)""", re.S | re.X)
 
 # `r#name` is `name`, and rustc prints it so, unless `name` is reserved. Measured with
@@ -501,7 +504,8 @@ def rust_tokens(source):
         kind, i = token.lastgroup, token.end()
         if kind == "word":
             plain = token[0].removeprefix("r#")
-            result.append(token[0] if plain in RESERVED else plain)
+            # rustc compares and prints names in this form.
+            result.append(token[0] if plain in RESERVED else unicodedata.normalize("NFC", plain))
         elif kind == "other":
             require(token[0] != '"', "unterminated Rust string")
             result.append(token[0])
@@ -988,19 +992,25 @@ def rule_assignments(owners, rules, cases, platform):
     return assignments
 
 
+def exact_entries(inventory):
+    """{(package, kind, target, test name): its group} of the registry, each case once."""
+    entries = {}
+    for group in inventory["groups"]:
+        require(group["owner"] in inventory["owners"], f"unknown owner: {group['owner']}")
+        require(group["cases"], "empty case group")
+        for name in group["cases"]:
+            case = (*group["target"], name)
+            require(case not in entries, f"duplicate case mapping: {case}")
+            entries[case] = group
+    return entries
+
+
 def validate(root, inventory, targets, platform, rules=None):
     require(inventory.get("version") == 1, "unsupported inventory version")
     require(platform in ("linux", "win32", "darwin"), f"unsupported discovery platform: {platform}")
     owners = inventory["owners"]
-    entries, used = {}, set()
-    for group in inventory["groups"]:
-        key = tuple(group["target"])
-        require(group["owner"] in owners, f"unknown owner: {group['owner']}")
-        require(group["cases"], "empty case group")
-        for name in group["cases"]:
-            case = (*key, name)
-            require(case not in entries, f"duplicate case mapping: {case}")
-            entries[case] = group; used.add(group["owner"])
+    entries = exact_entries(inventory)
+    used = {group["owner"] for group in entries.values()}
     groups = list(inventory["groups"])
     cases = set(entries) | {(*key, name) for key, target in targets.items() for name in target["ignored"]}
     assignments = rule_assignments(owners, rules if rules is not None else {"version": 1, "rules": []},

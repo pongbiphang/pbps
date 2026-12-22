@@ -140,10 +140,24 @@ class Owners(Fixture):
         with self.assertRaisesRegex(inventory.InventoryError, "unknown owner: gp"):
             check.unowned(self.modules, cases, entries, rules())
 
-    def test_a_name_is_read_to_its_end_in_any_alphabet(self):
-        live = "#[test] #[ignore] fn probe() {}\n#[test] #[ignore] fn probe\u00e9() {}\n"
-        self.assertEqual(self.unowned(["probe"], {}, live=live), ["probe\u00e9"])
-        self.assertEqual(self.unowned(["probe", "probe\u00e9"], {}, live=live), [])
+    def test_a_name_is_read_to_its_end_and_as_rustc_prints_it(self):
+        # What rustc printed for each on the left, measured.
+        printed = {"probe": "probe", "probe\u0301": "prob\u00e9", "\u2118x": "\u2118x", "a\u00b7b": "a\u00b7b",
+                   "\u540d\u524d": "\u540d\u524d", "a\u0085": "a", "b\u200e": "b"}
+        live = "".join(f"#[test] #[ignore]\u2028fn {name}() {{}}\n" for name in printed)
+        self.assertEqual(self.unowned(["probe"], {}, live=live), sorted(set(printed.values()) - {"probe"}))
+        self.assertEqual(self.unowned(list(printed.values()), {}, live=live), [])
+
+    def test_a_rule_and_an_entry_that_name_two_owners_of_one_platform_are_an_error(self):
+        cases = self.read(live=self.LIVE)
+        entries = registry("plain", "m::same", "n::same")
+        for owner, platform in (("mssql", "linux"), ("localdb", "win32")):
+            entries["owners"][owner] = dict(entries["owners"]["pg"], platform=platform)
+        entries["groups"][0]["owner"] = "localdb"
+        check.unowned(self.modules, cases, entries, rules(m="pg"))   # the compiled list says which holds
+        entries["groups"][0]["owner"] = "mssql"
+        with self.assertRaisesRegex(inventory.InventoryError, "owners disagree for .*m::same"):
+            check.unowned(self.modules, cases, entries, rules(m="pg"))
 
     def test_a_rule_that_matches_nothing_here_is_left_to_the_inventory(self):
         self.assertEqual(self.unowned(["plain", "m::same", "n::same"], {"gone": "pg"}, live=self.LIVE), [])

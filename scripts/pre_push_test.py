@@ -8,6 +8,7 @@ import subprocess
 import tempfile
 import unittest
 
+import local_gate_scope
 import pre_push
 
 ROOT = Path(__file__).resolve().parents[1]
@@ -72,13 +73,17 @@ class Steps(unittest.TestCase):
     def test_the_changed_paths_choose_the_steps(self):
         steps = pre_push.lint_steps(self.real)
         decisions = [["python3", "scripts/check_decisions_test.py"], ["python3", "scripts/check-decisions.py"]]
-        self.assertEqual(pre_push.select(steps, ["docs/SPEC.md", "AGENTS.md"]), decisions)
-        python = pre_push.select(steps, ["docs/SPEC.md", "scripts/pr-size.py"])
+
+        def select(*paths):
+            verdict, _, classes = local_gate_scope.decide(paths)
+            return pre_push.select(steps, {"verdict": verdict, "classes": classes})
+        self.assertEqual(select("docs/SPEC.md", "AGENTS.md"), decisions)
+        python = select("docs/SPEC.md", "scripts/pr-size.py")
         self.assertEqual(python, [step for step in steps if step[0] != "cargo"])
         self.assertLess(len(decisions), len(python))
-        for paths in (["docs/SPEC.md", "crates/a/src/lib.rs"], ["docs/measurements/a.json"], ["unknown"], None):
+        for paths in (["docs/SPEC.md", "crates/a/src/lib.rs"], ["docs/measurements/a.json"], ["unknown"], []):
             with self.subTest(paths=paths):
-                self.assertEqual(pre_push.select(steps, paths), steps)
+                self.assertEqual(select(*paths), steps)
 
 
 class Push(unittest.TestCase):
@@ -215,13 +220,38 @@ class Push(unittest.TestCase):
         self.assertTrue(accepted, output)
         self.assertEqual(ran, [])
 
-    def test_an_unreadable_base_runs_every_step(self):
-        self.write("docs/a.md", "b\n")
+    def test_a_change_its_paths_do_not_describe_runs_every_step(self):
+        def unreadable_base():
+            self.write("docs/c.md", "c\n")
+            self.git("update-ref", "-d", "refs/remotes/origin/master")
+
+        def symlink():
+            (self.repo / "docs/a.md").unlink()
+            (self.repo / "docs/a.md").symlink_to("b.md")
+
+        for change in (lambda: None, symlink, unreadable_base):
+            with self.subTest(change=change):
+                change()
+                self.git("add", "-A")
+                self.git("commit", "-q", "--allow-empty", "-m", "c")
+                accepted, output, ran = self.push()
+                self.assertTrue(accepted, output)
+                self.assertEqual(ran, ["check-decisions", "other"])
+
+    def test_a_submodule_that_moved_is_a_tree_that_is_not_the_commit(self):
+        inner = self.repo / "docs/inner"
+        self.git("init", "-q", "docs/inner")
+        self.git("commit", "-q", "--allow-empty", "-m", "c", cwd=inner)
+        self.write(".gitmodules", '[submodule "docs/inner"]\n\tpath = docs/inner\n\turl = ../x\n\tignore = all\n')
+        self.git("add", "-f", "docs/inner")
         self.commit()
-        self.git("update-ref", "-d", "refs/remotes/origin/master")
-        accepted, output, ran = self.push()
-        self.assertTrue(accepted, output)
-        self.assertEqual(ran, ["check-decisions", "other"])
+        self.assertTrue(self.push()[0])
+        self.git("commit", "-q", "--allow-empty", "-m", "c", cwd=inner)
+        self.write("docs/a.md", "b\n")
+        self.git("commit", "-q", "-m", "c", "docs/a.md")
+        accepted, output, _ = self.push()
+        self.assertFalse(accepted)
+        self.assertIn("docs/inner", output)
 
 
 if __name__ == "__main__":

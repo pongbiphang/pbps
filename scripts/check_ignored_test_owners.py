@@ -25,8 +25,8 @@ import ignored_test_inventory as inventory
 
 # A module file with none of these holds no ignored test and leads to no other file.
 # Many are such, and reading a file's tokens takes far longer than this search. What
-# it lets through is only read in full; `/` stands for a comment between two tokens.
-IGNORE = r"\bignore\s*[\]=,)/]"
+# it lets through is only read in full.
+IGNORE = r"\bignore\b"
 RELEVANT = re.compile(IGNORE + r"|\bon_both_servers\b|\binclude\s*[!/]|\bmod\b[^;{]*;")
 
 
@@ -149,14 +149,16 @@ def source_cases(modules, targets, files):
 
 
 def unowned(modules, cases, registry, rules):
-    owners = registry["owners"]
-    for group in registry["groups"]:
-        inventory.require(group["owner"] in owners, f"unknown owner: {group['owner']}")
-    exact = {(*group["target"], name) for group in registry["groups"] for name in group["cases"]}
+    owners, exact = registry["owners"], inventory.exact_entries(registry)
     # No platform: whether a rule still matches anything is the inventory's to say.
-    assigned = inventory.rule_assignments(owners, rules, exact | set(cases), None)
+    assigned = inventory.rule_assignments(owners, rules, {*exact, *cases}, None)
+    for case in sorted(assigned.keys() & exact.keys()):
+        rule, entry = assigned[case], exact[case]["owner"]
+        # Owners of two platforms can both be right, which takes the compiled list to say.
+        inventory.require(rule == entry or owners[rule]["platform"] != owners[entry]["platform"],
+                          f"rule and legacy owners disagree for {case}: {rule} != {entry}")
     missing = []
-    for case in sorted(set(cases) - exact):
+    for case in sorted(set(cases) - exact.keys()):
         owner = assigned.get(case)
         if owner is None or (owners[owner]["platform"] != "win32"
                              and modules.still_ignored_on_windows(cases[case], case[3])):
