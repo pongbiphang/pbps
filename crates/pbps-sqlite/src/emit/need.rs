@@ -129,7 +129,7 @@ pub(super) fn column(change: &ColumnChange) -> Option<String> {
         // change that releases it); nullability goes by `NOT NULL` text only
         // inside a rebuild, and stays the rebuild's part, not its reason.
         ColumnChange::DropColumn { column, .. } if is_rowid_name(column.name.raw()) => Some(
-            rowid_refusal(&format!("dropping the column `{}`", column.shown()), "drop", "without"),
+            rowid_refusal(&format!("dropping the column `{}`", column.shown()), false),
         ),
         ColumnChange::RenameColumn { .. }
         | ColumnChange::DropColumn { .. }
@@ -144,18 +144,22 @@ pub(super) fn column(change: &ColumnChange) -> Option<String> {
 }
 
 /// The refusal of a change of a column named like the rowid, said once for the
-/// emitter and the differ (DEC-3544.10). `what` is the change in words, `verb`
-/// the statement the engine refuses, `with` whether the table a rebuild would
-/// write has such a column. Two facts and no route: the engine refuses the
+/// emitter and the differ (DEC-3544.10). `what` is the change in words, and
+/// `adds` whether it adds the column (the table a rebuild would write then has
+/// one) or drops it. Two facts and no route: the engine refuses the
 /// statement on every table that has a rowid, and no rebuild is planned
 /// because a table written with (or without) such a column makes a check, an
 /// index predicate, a view or a trigger that spells the name read the other
 /// thing. Nothing of the table's own objects is read to say it.
-fn rowid_refusal(what: &str, verb: &str, with: &str) -> String {
-    let reads = if with == "with" {
-        "the column where it read the row's number"
+fn rowid_refusal(what: &str, adds: bool) -> String {
+    let (verb, with, reads) = if adds {
+        ("add", "with", "the column where it read the row's number")
     } else {
-        "the row's number where it read the column"
+        (
+            "drop",
+            "without",
+            "the row's number where it read the column",
+        )
     };
     format!(
         "{what}: SQLite refuses to {verb} a column named rowid, _rowid_ or oid, and no rebuild \
@@ -205,8 +209,7 @@ fn add_column(table: &TableName, name: &ColumnName, column: &Column) -> Option<S
     if is_rowid_name(name.raw()) {
         return Some(rowid_refusal(
             &format!("adding the column `{}`", shown()),
-            "add",
-            "with",
+            true,
         ));
     }
     // A source the engine has no form of is the emitter's own refusal.

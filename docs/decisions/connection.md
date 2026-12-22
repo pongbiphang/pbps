@@ -4913,8 +4913,8 @@ This closes the part DEC-3587.1 left "to the maintainer" (maintainer decision of
   replaces the words that said the rebuild was "not built yet", which was not the
   reason: rebuilds are built, and the engine's refusal is.
 - **One source of words.** The dialect says it
-  (`Dialect::no_rebuild_reason`, SQLite's in `emit/need.rs`), the differ repeats
-  it where a plan holds such a column change beside a rebuild, and the emitter
+  (`Dialect::no_rebuild_reason`, SQLite's in `emit/need.rs`), the differ refuses
+  exactly the changes the dialect gives such words for and repeats them, and the emitter
   says the same for a plan with none (`plan --db` of the rename, which the
   emitter refuses). The differ names no engine and no name: the dialect says which
   change it is.
@@ -4931,13 +4931,21 @@ This closes the part DEC-3587.1 left "to the maintainer" (maintainer decision of
   before an add, and the engine refuses the rebuild's `CREATE` of a drop. Nothing
   finds a silent cell afterwards: `integrity_check` is `ok`, `verify` sees no drift
   and `plan --db` plans no change.
-- **What already catches part of it.** DEC-3540.1 refuses every kept check,
-  predicate or key that spells such a name, in every shape, because the engine
-  cannot say what it reads (a drop beside it also says so by DEC-3272.1's scan of
-  kept checks and predicates). Neither reads a view or a trigger: those are caught
-  by nothing, and a drop under a trigger that spells `new.rowid` was not refused.
+- **What already catches part of it.** Asked directly of such a name,
+  DEC-3540.1's question refuses every kept check, predicate or key that spells
+  it, in every shape, because the engine cannot say what it reads; through the
+  tool an add shows this entry's refusal alone, and a drop beside a kept check or
+  predicate that spells the name also shows DEC-3272.1's. Neither reads a view or
+  a trigger: nothing refuses for those.
 - **A table that is created** with such a column plans, applies and verifies, and
   `pull` reads it back: no statement the engine refuses is written.
+- **Decided by the maintainer (2026-12-22): it stays refused.** The other
+  candidate was a plan where no check, predicate, key, view or trigger of the
+  table spells the name, with a scan of the table's views and triggers for the
+  three names to refuse the rest. It is not built: SQLite itself refuses to add
+  such a column, a reader that spells the name changes meaning with no sign
+  (measured above), and a table
+  can still be created with one. This is the answer to the last row of #3544.
 - **Not decided here.** A WITHOUT ROWID table, where the engine accepts all three,
   never reaches a plan, because the model has no field for it. An older library may
   differ. The list of names is the emitter's, older than this entry.

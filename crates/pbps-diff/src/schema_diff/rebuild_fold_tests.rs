@@ -1891,13 +1891,17 @@ fn a_renamed_column_is_no_move_and_a_column_only_a_rebuild_drops_is() {
         table_was: None,
     });
     assert_eq!(moved(&rename, &Rebuilds), None);
+    // The table and the dialect's own words come from one answer.
     let drop_of = |column: &str| {
         Change::Column(ColumnChange::DropColumn {
             uid: uid.clone(),
             column: t.column(column),
         })
     };
-    assert_eq!(moved(&drop_of("rowid"), &Rebuilds), Some(&t));
+    assert_eq!(
+        moved(&drop_of("rowid"), &Rebuilds),
+        Some((&t, "the dialect refuses to drop `rowid`".to_owned()))
+    );
     // Negative: an ordinary drop is the engine's own, and moves nothing.
     assert_eq!(moved(&drop_of("b"), &Rebuilds), None);
 }

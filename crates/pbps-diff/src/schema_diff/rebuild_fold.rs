@@ -97,7 +97,7 @@ pub(super) fn add_heads(
     let mut moving: BTreeSet<TableName> = BTreeSet::new();
     let mut editable = !stored.is_empty();
     for change in read(changes.iter()) {
-        if let Some(table) = moved(change, dialect) {
+        if let Some((table, _)) = moved(change, dialect) {
             moving.insert(table.clone());
         }
         editable = editable && stands_beside_an_edit(change, dialect, &stored);
@@ -330,32 +330,23 @@ pub fn unplanned_rebuilds(
         .collect()
 }
 
-/// The table whose standing columns or column names `change` moves, under the
-/// name the plan declares. A rename of the table moves none: the engine's own
-/// statement runs ahead of the rebuild (DEC-3544.4), and a rename of a column
-/// moves none either, for the same reason (DEC-3544.9). A column `ADD COLUMN` takes is appended
-/// and moves none; one that only a rebuild could add counts (DEC-3544.1), except
-/// a `NOT NULL` column with no default (DEC-3544.5) or with a default `ADD
-/// COLUMN` refuses (DEC-3544.6). A
-/// column `DROP COLUMN` takes leaves the others where they are and moves none
-/// either, unless it is named like the rowid (DEC-3544.2). A column dropped and
-/// added again under one name is both of those, in place, in that order
-/// (DEC-3544.3).
-fn moved<'a>(change: &'a Change, dialect: &(impl Dialect + ?Sized)) -> Option<&'a TableName> {
-    if let Change::Column(ColumnChange::AddColumn { table, .. }) = change {
-        // A `NOT NULL` column with no default, or a default `ADD COLUMN` refuses,
-        // is the rebuild's to write beside the rest: the copy leaves it out or
-        // writes NULL, and the engine refuses a table whose rows cannot take it
-        // (DEC-3544.5, DEC-3544.6). A name of the rowid still counts. The
-        // dialect answers, the one place the emitter and the notes ask too.
-        return (dialect.needs_table_rebuild(change)
-            && dialect.rebuild_writes_added_column(change, None).is_none())
-        .then_some(table);
-    }
-    if let Change::Column(ColumnChange::DropColumn { column, .. }) = change {
-        return dialect.needs_table_rebuild(change).then_some(&column.table);
-    }
-    None
+/// The table of a change that neither a statement of the engine nor a rebuild
+/// makes, under the name the plan declares, with the dialect's words for why
+/// (DEC-3544.10). The dialect is asked that and nothing else, so that what is
+/// refused and what the refusal says cannot differ. Every other change of a
+/// column stands beside a rebuild: a rename of the table or of a column runs as
+/// the engine's own statement ahead of it (DEC-3544.4, DEC-3544.9), a column
+/// `ADD COLUMN` takes is appended (DEC-3544.1), one it refuses for its `NOT
+/// NULL` or its default is written by the rebuild (DEC-3544.5, DEC-3544.6), a
+/// column `DROP COLUMN` takes leaves the others where they are (DEC-3544.2),
+/// and a column dropped and added again under one name is both of those, in
+/// place, in that order (DEC-3544.3).
+fn moved<'a>(
+    change: &'a Change,
+    dialect: &(impl Dialect + ?Sized),
+) -> Option<(&'a TableName, String)> {
+    let why = dialect.no_rebuild_reason(change)?;
+    change.table().map(|table| (table, why))
 }
 
 /// A rebuild writes the whole table again from the declared text, so what that
@@ -375,40 +366,23 @@ pub(super) fn refuse_beside_columns(
     if asked.is_empty() {
         return Vec::new();
     }
-    // Of each table something asks a rebuild of, what moves. Only a table that
-    // stands has anything that moves.
-    let mut tables: BTreeMap<&TableName, Vec<&Change>> = BTreeMap::new();
+    // Of each table something asks a rebuild of, why each change no rebuild
+    // makes is refused. Only a table that stands has any.
+    let mut tables: BTreeMap<&TableName, Vec<String>> = BTreeMap::new();
     for change in read(changes()) {
-        if let Some(table) = moved(change, dialect)
+        if let Some((table, why)) = moved(change, dialect)
             && asked.contains_key(table)
         {
-            tables.entry(table).or_default().push(change);
+            tables.entry(table).or_default().push(why);
         }
     }
     tables
         .into_iter()
-        .map(|(table, moves)| DiffError::RebuildBesideColumns {
+        .map(|(table, why)| DiffError::RebuildBesideColumns {
             table: table.clone(),
-            why: why_beside(&moves, dialect),
+            why: why.join("; "),
         })
         .collect()
-}
-
-/// Why no rebuild is planned over `moves`: the dialect's own words for each,
-/// the engine's refusal and what a rebuild would do to the table's readers
-/// (DEC-3544.10). Only a change the dialect has no statement for and no
-/// rebuild writes is a move (`moved`), so each has an answer; one that has none
-/// is said by what it is.
-fn why_beside(moves: &[&Change], dialect: &(impl Dialect + ?Sized)) -> String {
-    moves
-        .iter()
-        .map(|change| {
-            dialect
-                .no_rebuild_reason(change)
-                .unwrap_or_else(|| change_in_words(change))
-        })
-        .collect::<Vec<_>>()
-        .join("; ")
 }
 
 /// `table` as a rebuild carries it: every type in the spelling the changes use,

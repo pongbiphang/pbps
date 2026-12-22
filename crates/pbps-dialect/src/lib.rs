@@ -4039,9 +4039,9 @@ pub trait Dialect {
     /// Why no rebuild is planned for `change`, which the engine has no statement
     /// for either: the engine's own refusal and what a rebuild would do to the
     /// table's readers, in words that name no route (SQLite, DEC-3544.10). `None`
-    /// for any change a statement or a rebuild does. The differ says these words
-    /// where it refuses a plan beside such a change, so the one source cannot
-    /// drift from the dialect's own refusal.
+    /// for any change a statement or a rebuild does. The differ refuses exactly
+    /// the changes this answers for, in these words, so that what is refused,
+    /// what the refusal says and the dialect's own refusal cannot drift apart.
     fn no_rebuild_reason(&self, _change: &Change) -> Option<String> {
         None
     }
