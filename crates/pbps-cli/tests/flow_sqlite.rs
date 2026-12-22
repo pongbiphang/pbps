@@ -10681,6 +10681,89 @@ fn a_default_the_plan_writes_is_evaluated_and_refused_where_it_fails() {
     }
 }
 
+/// `main.n`, a table the plan creates, whose column `a` has `default` (none when
+/// empty).
+fn n_yaml(default: &str) -> String {
+    let default = if default.is_empty() {
+        String::new()
+    } else {
+        format!(", default: \"{default}\"")
+    };
+    format!("table: main.n\ncolumns:\n  a: {{type: text{default}}}\n")
+}
+
+/// An in-place plan evaluates the defaults it writes, as a rebuild's does: a table
+/// created with a default that compiles and fails when it runs is refused at
+/// apply with the rehearsal's words, and nothing is applied (#3619). Negative: a
+/// good expression, a constant and no default are applied.
+#[test]
+fn an_in_place_apply_refuses_a_created_tables_default_that_fails_when_run() {
+    let base = [("main.o.yml", o_yaml("text", ""))];
+    let with = |default: &str| {
+        [
+            ("main.o.yml", o_yaml("text", "")),
+            ("main.n.yml", n_yaml(default)),
+        ]
+    };
+    let table_n =
+        |p: &SqliteProject| names(&p.db, "SELECT name FROM sqlite_schema WHERE name = 'n'");
+    for (tag, default, words) in [
+        (
+            "created-json",
+            "(json('{'))",
+            "the default of `n.a` cannot be evaluated after the plan: malformed JSON",
+        ),
+        (
+            "created-overflow",
+            "(abs(-9223372036854775808))",
+            "the default of `n.a` cannot be evaluated after the plan: integer overflow",
+        ),
+    ] {
+        let p = verdict_project(tag, &base, "", &with(default));
+        // The rehearsal says it at plan time, and with it off apply says it.
+        let rehearsed = p.pbps(&["plan", "--db", p.db_str()]);
+        assert_ne!(code(&rehearsed), 0, "{tag}");
+        assert!(
+            format!("{}{}", stdout(&rehearsed), stderr(&rehearsed)).contains(words),
+            "{tag}"
+        );
+        let done = applied_without_rehearsal(&p, "");
+        refused_at_apply(&done, &[words]);
+        assert!(table_n(&p).is_empty(), "{tag}: the table exists");
+    }
+    // The same beside a stored-type edit, which has its own transaction: the
+    // edit is not applied either.
+    let edit = |ty: &str| {
+        [
+            ("main.o.yml", o_yaml(ty, "")),
+            ("main.n.yml", n_yaml("(json('{'))")),
+        ]
+    };
+    let p = verdict_project(
+        "created-json-beside-edit",
+        &[("main.o.yml", o_yaml("varchar(10)", ""))],
+        "",
+        &edit("varchar(20)"),
+    );
+    let done = applied_without_rehearsal(&p, "schema-text");
+    refused_at_apply(
+        &done,
+        &["the default of `n.a` cannot be evaluated after the plan: malformed JSON"],
+    );
+    assert!(table_n(&p).is_empty());
+    // Negatives: what evaluates, or has nothing to run, is applied.
+    for (tag, default) in [
+        ("created-good", "(lower('X'))"),
+        ("created-constant", "'abc'"),
+        ("created-none", ""),
+    ] {
+        let p = verdict_project(tag, &base, "", &with(default));
+        let done = applied_without_rehearsal(&p, "");
+        assert_eq!(done.code, 0, "{tag}: {}", done.said);
+        assert_eq!(table_n(&p), ["n"], "{tag}");
+    }
+}
+
 const NOTHING_APPLIED: &str = "Nothing has been applied — the transaction was rolled back.";
 
 fn refused_at_apply(done: &Applied, words: &[&str]) {

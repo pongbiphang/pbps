@@ -4949,3 +4949,68 @@ This closes the part DEC-3587.1 left "to the maintainer" (maintainer decision of
 - **Not decided here.** A WITHOUT ROWID table, where the engine accepts all three,
   never reaches a plan, because the model has no field for it. An older library may
   differ. The list of names is the emitter's, older than this entry.
+
+<a id="dec-3619-1"></a>
+
+**DEC-3619.1. An in-place plan's check at apply evaluates the defaults the plan writes, and compiles every other (#3619).**
+
+- **The rule, one.** The end-of-plan check compiles every default and evaluates the
+  ones in `DefaultsWritten::of(plan)` (DEC-3598.1), whatever it asks of the keys.
+  `Asks` says what is asked of foreign keys and views (`Compiles`: no row read, no
+  view stepped; `CompilesAndOrphans`: both); it no longer says whether a default
+  runs. `compare` already passed the plan's set in both cases, so the change is
+  one condition in `default_answered`, and the in-place and the rebuild's check
+  differ only in the orphan scan and the views. This amends by reference the
+  sentences of DEC-3587.1 that say the in-place check runs "no default" ("compiled,
+  never evaluated"), and the paragraph of DEC-3598.1 that says a created table's
+  default is only compiled at apply ("Not changed here"); those entries are not
+  edited. DEC-3587.1's reason for compiling is unchanged for the defaults it was
+  about: a default that already stands may fail on some evaluations or answer by
+  the connection's state, and the plan did not cause it.
+- **Measured before** (release build of `origin/master`, bundled SQLite 3.54.1, a
+  table `t` with a row; the plan is made with `--no-rehearse`, then applied):
+
+  | plan | `plan --db` | `--no-rehearse`, `apply` |
+  |---|---|---|
+  | creates `n(a default (json('{')))`, in place | refused: ``the default of `n.a` cannot be evaluated after the plan: malformed JSON`` (exit 2) | **applied**, exit 0; `n` exists; `verify` ok |
+  | creates `n` with a good expression, a constant, no default | applied | applied |
+  | adds `b` with a constant default (in place, `ADD COLUMN`) | applied | applied |
+  | adds `b` with `(json('{'))` (not a constant: a rebuild) | refused, as above | the plan is a rebuild: refused at apply (``the default of `t.b` cannot be evaluated after the plan``), exit 1, nothing applied; with `(lower('X'))` applied |
+  | alters a default (to a constant, to `(json('{'))`, or removes it) | as above | always a rebuild: the bad one refused at apply, the others applied |
+  | creates `n` (bad) beside a rebuild of `t` | refused | refused at apply, ``Nothing has been applied`` (a rebuild's transaction evaluates what the plan writes) |
+  | creates `n` (bad) beside a stored-type edit of `t` (DEC-3485) | refused | **applied**, exit 0 (the editing transaction takes the in-place check) |
+
+  So the ways an in-place plan writes a default are two: a table created (any
+  expression) and a column added with a constant default (which the engine takes
+  and cannot fail: the emitter's classification of what `ADD COLUMN` takes is
+  checked against the bundled library by `add_column_is_written_exactly_when_the_engine_takes_it_on_a_table_with_rows`).
+  The gap was the first, in the plain transaction and in the editing one.
+- **What a default can run.** A default cannot hold a subquery or a column (the
+  declaration is refused, or the engine says `default value of column [a] is not
+  constant` at the `CREATE`). It can call a scalar function: `random()`,
+  `total_changes()`, `changes()`, `last_insert_rowid()` and `sqlite_version()` are
+  accepted and read connection state; `load_extension(...)` is refused (``not
+  authorized``); `1/0` is NULL, not an error. The check runs under `query_only`
+  (DEC-3587.1), so nothing a default calls can write.
+- **Cost, counted.** `an_in_place_verdict_runs_exactly_the_defaults_the_plan_writes`
+  asks as an in-place plan asks (`Asks::Compiles` before and after) over 1,000
+  tables of 10 defaults each, and counts statements that prepare and statements
+  that run a default (compiled, evaluated): a plan that writes none, (10,000, 0);
+  one default, (9,999, 1); three, (9,997, 3). A written default is run instead of
+  prepared, so the number of defaults asked does not change, the number run grows
+  by the defaults written, and no row of a table is read
+  (`asking_only_what_compiles_reads_no_row_of_a_table_with_a_key` holds). Nothing
+  grows with the schema.
+- **A default that fails only sometimes, when the plan writes it.** It is the plan's
+  own default, so the refusal is right (DEC-3598.1, "The remaining edge"): one
+  evaluation, accepted or refused with the same words, and a second `apply` of the
+  same plan may pass. A volatile default that evaluates (`random()`,
+  `CURRENT_TIMESTAMP`) is run once and accepted. A default the plan leaves is
+  compiled, so the three rows of #3598 stay at no refusal
+  (`a_default_the_plan_leaves_is_not_evaluated_by_the_rehearsal_or_at_apply`, unchanged).
+- **What it leaves.** The refusal is the rehearsal's and the rebuild's sentence,
+  with ``Nothing has been applied — the transaction was rolled back.``: the table
+  is absent afterwards and the stored schema is as it was
+  (`an_in_place_apply_refuses_a_created_tables_default_that_fails_when_run`, which
+  also pins the stored-type edit beside it and, as negatives, a good expression, a
+  constant and no default).
