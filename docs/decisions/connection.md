@@ -4597,8 +4597,8 @@ Only triggers, in this decision: see the last bullet for the indexes.
   is asked by no SQLite input. A rename to or from `rowid`, `_rowid_` or `oid` is
   refused by the tool, before any statement, in the emitter
   (`is_rowid_name`, `pbps-sqlite/src/emit/column.rs`), with the same words alone
-  and beside a rebuild: ``renaming a column to or from rowid, _rowid_ or oid,
-  which SQLite refuses yet``. That list of names is the emitter's, older than this
+  and beside a rebuild: ``renaming a column to or from rowid, _rowid_ or oid: SQLite refuses to
+  rename ...`` (reworded by DEC-3544.10). That list of names is the emitter's, older than this
   entry and not decided here. Measured on the bundled library (3.54.1), the engine
   too refuses it for a table with a rowid, a plain one or one with an
   `INTEGER PRIMARY KEY`, in both directions and in any case of the letters
@@ -4895,3 +4895,49 @@ This closes the part DEC-3587.1 left "to the maintainer" (maintainer decision of
   writes is stepped once instead of prepared (`a_default_the_plan_leaves_costs_one_prepare_and_one_the_plan_writes_one_step`:
   10,000 compiled and none evaluated for no written default, 9,999 and 1 for
   one).
+
+<a id="dec-3544-10"></a>
+
+**DEC-3544.10. A column named `rowid`, `_rowid_` or `oid` is refused when added, dropped or renamed, by the engine's fact and by what a rebuild would do to the table's readers (#3544, the last row).**
+
+- **What is said.** The refusal states two facts and names no route. SQLite
+  refuses `ADD COLUMN`, `DROP COLUMN` and `RENAME COLUMN` of such a name on a
+  table that has a rowid (``cannot add rowid alias``, ``cannot drop rowid alias``,
+  ``cannot rename to|from rowid alias``; measured on the bundled library, 3.54.1,
+  in any case of the letters and quoted or not, for a plain table and for one with
+  an `INTEGER PRIMARY KEY`). And no rebuild is planned, because in a table rebuilt
+  with such a column (without one) a check, an index predicate, a view or a trigger
+  of the table that spells the name reads the column where it read the row's number
+  (the row's number where it read the column). It says what a rebuild does, and
+  claims nothing of the table's own objects: nothing is scanned to say it. It
+  replaces the words that said the rebuild was "not built yet", which was not the
+  reason: rebuilds are built, and the engine's refusal is.
+- **One source of words.** The dialect says it
+  (`Dialect::no_rebuild_reason`, SQLite's in `emit/need.rs`), the differ repeats
+  it where a plan holds such a column change beside a rebuild, and the emitter
+  says the same for a plan with none (`plan --db` of the rename, which the
+  emitter refuses). The differ names no engine and no name: the dialect says which
+  change it is.
+- **What was measured** (the rebuild simulated by hand on the bundled library, the
+  same for the four names and four spellings, on a plain table and one with an
+  `INTEGER PRIMARY KEY`). A view, a partial index predicate, a trigger body
+  (`new.rowid`, `SELECT rowid FROM t`) and a trigger head (`UPDATE OF rowid`) are
+  rebound silently in both directions: on an add the row's number reads as NULL, on
+  a drop the column reads as the row's number. A quoted expression key
+  (`("rowid"+0)`) is rebound silently too. A bare or bracketed expression key
+  cannot exist before an add, and the engine refuses it at the rebuild of a drop. A
+  check `rowid > 0` is silent on an add (a NULL passes), and the engine refuses
+  `rowid IS NOT NULL` at the copy. A generated column or a foreign key cannot exist
+  before an add, and the engine refuses the rebuild's `CREATE` of a drop. Nothing
+  finds a silent cell afterwards: `integrity_check` is `ok`, `verify` sees no drift
+  and `plan --db` plans no change.
+- **What already catches part of it.** DEC-3540.1 refuses every kept check,
+  predicate or key that spells such a name, in every shape, because the engine
+  cannot say what it reads (a drop beside it also says so by DEC-3272.1's scan of
+  kept checks and predicates). Neither reads a view or a trigger: those are caught
+  by nothing, and a drop under a trigger that spells `new.rowid` was not refused.
+- **A table that is created** with such a column plans, applies and verifies, and
+  `pull` reads it back: no statement the engine refuses is written.
+- **Not decided here.** A WITHOUT ROWID table, where the engine accepts all three,
+  never reaches a plan, because the model has no field for it. An older library may
+  differ. The list of names is the emitter's, older than this entry.

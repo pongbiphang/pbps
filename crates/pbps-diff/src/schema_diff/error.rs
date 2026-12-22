@@ -398,10 +398,9 @@ pub enum DiffError {
     )]
     RebuildTable { table: TableName, why: String },
 
-    /// A change that needs a table rebuild stands beside a change of the
-    /// table's name or columns, over which no rebuild is planned (DEC-2950.42,
-    /// DEC-3544.1).
-    #[error("the rebuild of `{table}`: {why} (DEC-2950.42)", table = .table.shown())]
+    /// A change of a column that no statement and no rebuild makes: the
+    /// dialect's own words say why (DEC-2950.42, DEC-3544.10).
+    #[error("`{table}`: {why} (DEC-3544.10)", table = .table.shown())]
     RebuildBesideColumns { table: TableName, why: String },
 
     #[error(

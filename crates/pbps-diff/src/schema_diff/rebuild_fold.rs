@@ -375,65 +375,40 @@ pub(super) fn refuse_beside_columns(
     if asked.is_empty() {
         return Vec::new();
     }
-    // Of each table something asks a rebuild of: what moves, and the rest. Only
-    // a table that stands has anything that moves.
-    let mut tables: BTreeMap<&TableName, (Vec<&Change>, Vec<&Change>)> = BTreeMap::new();
+    // Of each table something asks a rebuild of, what moves. Only a table that
+    // stands has anything that moves.
+    let mut tables: BTreeMap<&TableName, Vec<&Change>> = BTreeMap::new();
     for change in read(changes()) {
-        let moving = moved(change, dialect);
-        if let Some(table) = moving.or_else(|| change.table())
+        if let Some(table) = moved(change, dialect)
             && asked.contains_key(table)
         {
-            let (moves, rest) = tables.entry(table).or_default();
-            if moving.is_some() { moves } else { rest }.push(change);
+            tables.entry(table).or_default().push(change);
         }
     }
     tables
         .into_iter()
-        .filter(|(_, (moves, _))| !moves.is_empty())
-        .map(|(table, (moves, rest))| DiffError::RebuildBesideColumns {
+        .map(|(table, moves)| DiffError::RebuildBesideColumns {
             table: table.clone(),
-            why: why_beside(&moves, &rest, dialect),
+            why: why_beside(&moves, dialect),
         })
         .collect()
 }
 
-/// What `moves` are, and why no rebuild is planned over them. No other plan is
-/// promised: whether one runs depends on the rows, on what holds a column and on
-/// what a rebuild is refused for, which that plan is asked when it is made
-/// (DEC-2950.42).
-fn why_beside(moves: &[&Change], rest: &[&Change], dialect: &(impl Dialect + ?Sized)) -> String {
-    let mut said = Vec::new();
-    for change in moves {
-        if let Change::Column(ColumnChange::AddColumn { name, .. }) = change {
-            said.push(format!("add the column `{}`", name.shown()));
-        } else if let Change::Column(ColumnChange::DropColumn { column, .. }) = change {
-            said.push(format!("drop the column `{}`", column.name.shown()));
-        }
-    }
-    let said = said.join(", ");
-    if moves
+/// Why no rebuild is planned over `moves`: the dialect's own words for each,
+/// the engine's refusal and what a rebuild would do to the table's readers
+/// (DEC-3544.10). Only a change the dialect has no statement for and no
+/// rebuild writes is a move (`moved`), so each has an answer; one that has none
+/// is said by what it is.
+fn why_beside(moves: &[&Change], dialect: &(impl Dialect + ?Sized)) -> String {
+    moves
         .iter()
-        .any(|change| dialect.needs_table_rebuild(change))
-    {
-        return format!(
-            "the plan would {said}, and the table rebuild that would write that is not built yet \
-             (#3544)"
-        );
-    }
-    let mut needing: Vec<String> = Vec::new();
-    for change in rest {
-        let words = change_in_words(change);
-        if dialect.needs_table_rebuild(change) && !needing.contains(&words) {
-            needing.push(words);
-        }
-    }
-    format!(
-        "the plan would {said}, beside what needs the table rebuilt ({}), and a rebuild is planned \
-         only where the table keeps every column under its name; make the column or \
-         name change and the other changes in separate plans; each plan is checked when it is \
-         made, and may itself be refused (#3544)",
-        needing.join(", ")
-    )
+        .map(|change| {
+            dialect
+                .no_rebuild_reason(change)
+                .unwrap_or_else(|| change_in_words(change))
+        })
+        .collect::<Vec<_>>()
+        .join("; ")
 }
 
 /// `table` as a rebuild carries it: every type in the spelling the changes use,

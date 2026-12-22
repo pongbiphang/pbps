@@ -1443,9 +1443,7 @@ fn pinned(error: &DiffError) -> (usize, &'static str) {
             47,
             r#"whether a kept trigger would still name something this plan removes could not be asked: out of memory (DEC-3171.1)"#,
         ),
-        DiffError::RebuildBesideColumns { .. } => {
-            (51, r#"the rebuild of `app.t`: why (DEC-2950.42)"#)
-        }
+        DiffError::RebuildBesideColumns { .. } => (51, r#"`app.t`: why (DEC-3544.10)"#),
         DiffError::RebuildSplit { .. } => (
             52,
             r#"the add check on `app.t` does not stand with that table's rebuild in the plan's order. Make that change in a plan of its own (DEC-2950.33)"#,

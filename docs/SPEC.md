@@ -3688,11 +3688,10 @@ The plan is refused by name, and no plan file is written:
   part of the rebuild (DEC-3544.1, DEC-3544.2); so is one dropped and added again
   under its own name (DEC-3544.3). A table renamed beside the rebuild is renamed
   by the engine's own statement first, and rebuilt under its new name
-  (DEC-3544.4). Offline too. The refusal of an add or a drop names what the
-  plan would do beside what needs the rebuild, and promises no other plan: each is
-  checked when it is made, and may itself be refused (#3544). Where the add or drop can itself be made only by a
-  rebuild, as one named `rowid`, `_rowid_` or `oid`, it says that rebuild is not
-  built yet. A `NOT NULL` column with no default is written by the rebuild
+  (DEC-3544.4). Offline too. A column named `rowid`, `_rowid_` or `oid` is
+  added or dropped by no plan: SQLite refuses the statement on a table that has a rowid,
+  and the refusal says so and says what a rebuild would do to the table's checks, index
+  predicates, views and triggers that spell the name (DEC-3544.10). A `NOT NULL` column with no default is written by the rebuild
   itself, and the copy refuses a table that has rows (DEC-3544.5). So is a
   column with a default `ADD COLUMN` refuses (`CURRENT_TIMESTAMP`, `CURRENT_DATE`,
   `CURRENT_TIME`, or an expression such as `(1+1)`): the rows that exist hold NULL

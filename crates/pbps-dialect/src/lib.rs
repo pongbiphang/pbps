@@ -4036,6 +4036,16 @@ pub trait Dialect {
         None
     }
 
+    /// Why no rebuild is planned for `change`, which the engine has no statement
+    /// for either: the engine's own refusal and what a rebuild would do to the
+    /// table's readers, in words that name no route (SQLite, DEC-3544.10). `None`
+    /// for any change a statement or a rebuild does. The differ says these words
+    /// where it refuses a plan beside such a change, so the one source cannot
+    /// drift from the dialect's own refusal.
+    fn no_rebuild_reason(&self, _change: &Change) -> Option<String> {
+        None
+    }
+
     /// The stored definition `stored` of a table with each column of `retypes`
     /// declared as asked, where the engine can write that text in place of the
     /// old one with no stored value moving (SQLite, #3485). The differ asks it
