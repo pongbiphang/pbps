@@ -307,15 +307,13 @@ pub(crate) fn changes(
 ) -> Result<Prepared, Error> {
     let names = ids.index();
     let mut changes: Vec<(Origin, PlannedChange)> = Vec::new();
+    // What the changes together give the split is read once for all of them.
+    let module_deps = hints.annotations.modules(desired);
+    let pass =
+        crate::order::generated::ModulePass::new(&ordinary.changes, &module_deps, dialect, false);
     for (position, planned) in ordinary.changes.iter().enumerate() {
-        if let Some(parts) = crate::order::generated::parts(
-            planned,
-            ids,
-            &ordinary.changes,
-            &hints.annotations.modules(desired),
-            dialect,
-        )
-        .map_err(Error::Names)?
+        if let Some(parts) =
+            crate::order::generated::parts_of(planned, ids, &pass).map_err(Error::Names)?
         {
             // Lower the same typed parts before the resolver's ordinary
             // expression splits, retaining their one logical source.

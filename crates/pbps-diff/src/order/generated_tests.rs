@@ -1388,6 +1388,9 @@ fn unreadable_history_gives_paired_and_lone_standing_policies_both_risks() {
 #[path = "generated_tests/dependency_index_tests.rs"]
 mod dependency_index;
 
+#[path = "generated_tests/module_edges_tests.rs"]
+mod module_edges;
+
 #[test]
 fn unreadable_history_gives_no_empty_columns() {
     let table = TableName::new("app", "a");
