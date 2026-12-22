@@ -386,6 +386,13 @@ the artifact and lockfile hashes, compiler, consumer image identity, actual
 engine versions and completed cases. A changed artifact cannot inherit an old
 consumer result.
 
+On Linux each pinned engine image is fetched before its container is created,
+by its own `docker pull` with three attempts and a deadline of its own; an
+image the host already holds is not asked for again. A command's deadline
+therefore measures the command, and a registry fault fails the run by the
+image's name (#3616). The CI job retries the consumer image's
+build the same number of times, since it fetches its base image and Git.
+
 Linux prerequisites are Docker, OpenSSL, Git, Python 3.12+, Rust's musl target
 and a musl C compiler. Build outputs and temporary files belong outside the
 checkout. For example, after building the locked release binary:

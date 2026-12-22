@@ -4,6 +4,7 @@
 import importlib.util
 from pathlib import Path
 import sys
+import tempfile
 from types import SimpleNamespace
 import unittest
 
@@ -61,6 +62,101 @@ class Qualification(unittest.TestCase):
     def test_hung_consumer_has_a_finite_deadline(self):
         with self.assertRaisesRegex(RuntimeError, "deadline"):
             release.run(sys.executable, "-c", "import time; time.sleep(30)", timeout=0.1)
+
+
+class Fetch(unittest.TestCase):
+    """`fetch` with `run` replaced: what it asks Docker, in order."""
+
+    IMAGE = release.IMAGES["mssql"]
+
+    def recorded(self, present, pulls):
+        """Replace `run` and `sleep`; `pulls` is each pull's outcome in turn."""
+        calls, naps, outcomes = [], [], list(pulls)
+
+        def run(*args, codes=(0,), timeout=90, **kwargs):
+            calls.append((args, timeout))
+            if args[:3] == ("docker", "image", "inspect"):
+                return SimpleNamespace(returncode=0 if present else 1)
+            outcome = outcomes.pop(0)
+            if outcome is not None:
+                raise RuntimeError(outcome)
+            return SimpleNamespace(returncode=0)
+
+        originals = release.run, release.time.sleep
+        release.run, release.time.sleep = run, naps.append
+        self.addCleanup(lambda: (setattr(release, "run", originals[0]), setattr(release.time, "sleep", originals[1])))
+        return calls, naps
+
+    def pulls(self, calls):
+        return [(args, timeout) for args, timeout in calls if args[:2] == ("docker", "pull")]
+
+    def test_an_image_the_host_holds_is_not_asked_of_the_registry(self):
+        calls, naps = self.recorded(True, [])
+        release.fetch(self.IMAGE)
+        self.assertEqual(self.pulls(calls), [])
+        self.assertEqual(naps, [])
+
+    def test_an_absent_image_is_pulled_once_under_its_own_deadline(self):
+        calls, naps = self.recorded(False, [None])
+        release.fetch(self.IMAGE)
+        self.assertEqual(self.pulls(calls), [(("docker", "pull", self.IMAGE), 600)])
+        self.assertEqual(naps, [])
+
+    def test_a_pull_that_fails_is_tried_again_after_a_pause(self):
+        calls, naps = self.recorded(False, ["docker exceeded 600s deadline", "docker exited 1: TLS handshake timeout", None])
+        release.fetch(self.IMAGE)
+        self.assertEqual(len(self.pulls(calls)), 3)
+        self.assertEqual(naps, [20, 20])
+
+    def test_a_registry_that_never_answers_fails_by_the_image_and_its_last_words(self):
+        calls, naps = self.recorded(False, ["docker exited 1: first", "docker exited 1: second", "docker exited 1: i/o timeout"])
+        with self.assertRaises(RuntimeError) as error:
+            release.fetch(self.IMAGE)
+        self.assertEqual(len(self.pulls(calls)), 3)
+        self.assertEqual(naps, [20, 20])
+        self.assertIn(self.IMAGE, str(error.exception))
+        self.assertIn("3 attempts", str(error.exception))
+        self.assertIn("i/o timeout", str(error.exception))
+        self.assertNotIn("first", str(error.exception))
+
+    def test_an_inspection_docker_cannot_answer_is_not_read_as_an_absent_image(self):
+        originals = release.run
+
+        def run(*args, codes=(0,), timeout=90, **kwargs):
+            self.assertEqual(args[:3], ("docker", "image", "inspect"))
+            self.assertEqual(codes, (0, 1))
+            raise RuntimeError("docker exited 125: cannot connect to the Docker daemon")
+
+        release.run = run
+        self.addCleanup(lambda: setattr(release, "run", originals))
+        with self.assertRaisesRegex(RuntimeError, "exited 125"):
+            release.fetch(self.IMAGE)
+
+    def test_an_engine_container_is_created_only_after_its_image_is_local(self):
+        for engine in release.IMAGES:
+            with self.subTest(engine=engine), tempfile.TemporaryDirectory() as directory:
+                image, calls = release.IMAGES[engine], []
+                originals = release.run
+
+                def run(*args, codes=(0,), timeout=90, **kwargs):
+                    calls.append(args[:3])
+                    if args[:3] == ("docker", "image", "inspect"):
+                        return SimpleNamespace(returncode=1)
+                    if args[:2] == ("docker", "create"):
+                        self.assertIn(image, args)
+                        raise RuntimeError("stop at create")
+                    return SimpleNamespace(returncode=0)
+
+                release.run = run
+                try:
+                    with self.assertRaisesRegex(RuntimeError, "stop at create"):
+                        with release.linux_engine(engine, Path(directory), "net"):
+                            self.fail("the fixture must not start")
+                finally:
+                    release.run = originals
+                self.assertEqual([call[:2] for call in calls[:3]],
+                                 [("docker", "image"), ("docker", "pull"), ("docker", "create")])
+                self.assertEqual(calls[1], ("docker", "pull", image))
 
 
 if __name__ == "__main__":

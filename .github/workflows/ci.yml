@@ -968,7 +968,16 @@ jobs:
         run: |
           mkdir "$RUNNER_TEMP/release-consumer"
           cp scripts/release-consumer.Dockerfile "$RUNNER_TEMP/release-consumer/Dockerfile"
-          docker build -t pbps-release-consumer "$RUNNER_TEMP/release-consumer"
+          # The build fetches its base image and Git from the network. One slow
+          # answer must not eject a merge-queue entry (#3616): three attempts.
+          for attempt in 1 2 3; do
+            if docker build -t pbps-release-consumer "$RUNNER_TEMP/release-consumer"; then
+              exit 0
+            fi
+            if [ "$attempt" -lt 3 ]; then sleep 20; fi
+          done
+          echo "::error::the consumer image did not build in 3 attempts"
+          exit 1
       - name: Exact musl artifact, both engines and TLS refusals
         run: python3 scripts/qualify-release.py --binary "$CARGO_TARGET_DIR/x86_64-unknown-linux-musl/release/pbps" --consumer-image pbps-release-consumer --evidence "$RUNNER_TEMP/release-evidence.json"
       - uses: actions/upload-artifact@v7
