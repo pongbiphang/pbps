@@ -187,6 +187,8 @@ fn full_catalog() -> RawCatalog {
         // an empty string only so the fixture reads like the catalog it
         // stands in for.
         database_collation: "SQL_Latin1_General_CP1_CI_AS".into(),
+        census: Vec::new(),
+        census_view_hidden: false,
     }
 }
 

@@ -148,10 +148,7 @@ pub(super) fn notices(rows: &[Value]) -> Result<Notices, DbError> {
             None
         };
         if !system && !extension && !owned {
-            let message = format!(
-                "{kind} `{}` is not held by this model; it is left out of the pull and schema comparison",
-                pbps_model::escape::Escaped(&identity),
-            );
+            let message = pbps_db::catalog::unheld_notice(&kind, &identity);
             if let Some(name) = name {
                 out.extensions.insert(name.into(), message);
             } else {

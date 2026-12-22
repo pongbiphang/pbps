@@ -161,6 +161,18 @@ fn has_temporal(product_version: &str, edition: &str) -> bool {
     edition.to_ascii_lowercase().contains("azure") || !major.is_some_and(|v| v < 13)
 }
 
+/// Whether the server is Azure SQL, or SQL Server of at least this major
+/// version (11 is 2012, 13 is 2016). An unreadable version reads as new enough,
+/// as [`has_temporal`] does: the view's absence then fails the read, which is an
+/// error and not an empty census.
+fn server_major_at_least(product_version: &str, edition: &str, major: u32) -> bool {
+    let found = product_version
+        .split('.')
+        .next()
+        .and_then(|v| v.parse::<u32>().ok());
+    edition.to_ascii_lowercase().contains("azure") || !found.is_some_and(|v| v < major)
+}
+
 /// [`COLUMNS`], with the temporal columns of `sys.columns` where the server
 /// has them (2016 and later); an older one has no period to read.
 fn columns_query(temporal: bool) -> String {
@@ -783,6 +795,23 @@ pub async fn introspect(conn: &mut Conn) -> Result<Pulled, DbError> {
             minor_id: get(&row, "minor_id")?,
         });
     }
+
+    // Server 2012 added `sys.sequences` and 2016 `sys.security_policies`, as 2016
+    // added the temporal columns above; the pull already reads a server older
+    // than that, so the census asks for a kind only where its view exists.
+    let (version, edition) = (
+        get::<&str>(version, "version")?,
+        get::<&str>(version, "edition")?,
+    );
+    raw.census = crate::census::read(
+        conn,
+        crate::census::Views {
+            sequences: server_major_at_least(version, edition, 11),
+            security_policies: has_temporal(version, edition),
+        },
+    )
+    .await?;
+    raw.census_view_hidden = !crate::census::view_definition_granted(conn).await?;
 
     Ok(assemble(&raw))
 }

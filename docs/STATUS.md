@@ -730,11 +730,11 @@ catalog census.
 | CLR procedures, functions and triggers | named |  |
 | Modules whose definition cannot be read back (`WITH ENCRYPTION`, or no `VIEW DEFINITION`) | named |  |
 | Columns of a user-defined alias type | named |  |
-| Sequences | not read | #2721; [#2794](https://github.com/pongbiphang/pbps/issues/2794) |
-| Synonyms | not read | [#2794](https://github.com/pongbiphang/pbps/issues/2794) |
-| User-defined table types | not read | [#2794](https://github.com/pongbiphang/pbps/issues/2794) |
-| Security policies | not read | [#2794](https://github.com/pongbiphang/pbps/issues/2794) |
-| Database-level DDL triggers | not read | [#2794](https://github.com/pongbiphang/pbps/issues/2794) |
+| Sequences | named | #2721; [#2794](https://github.com/pongbiphang/pbps/issues/2794) |
+| Synonyms | named | [#2794](https://github.com/pongbiphang/pbps/issues/2794) |
+| User-defined table types | named | [#2794](https://github.com/pongbiphang/pbps/issues/2794) |
+| Security policies | named | [#2794](https://github.com/pongbiphang/pbps/issues/2794) |
+| Database-level DDL triggers | named | [#2794](https://github.com/pongbiphang/pbps/issues/2794) |
 <!-- /generated:sqlserver -->
 
 **Commands refused by name on SQL Server.** A project on SQL Server has no

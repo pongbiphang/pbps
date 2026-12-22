@@ -888,6 +888,12 @@ pub struct RawCatalog {
     /// name*. A database-level warning names this default whenever character
     /// columns exist, because the declarations cannot carry it to a target.
     pub database_collation: String,
+    /// What the census read: objects of kinds the model does not hold (#2794).
+    pub census: Vec<crate::census::RawCensusObject>,
+    /// Whether the census was read by a login without database `VIEW DEFINITION`,
+    /// which sees only what it may and is told nothing about the rest. False
+    /// where nothing was read, so an assembled catalog says nothing by default.
+    pub census_view_hidden: bool,
 }
 
 fn push_limitation(
@@ -2841,7 +2847,10 @@ pub fn assemble(raw: &RawCatalog) -> Pulled {
         database_collation: Some(raw.database_collation.clone()),
         schema,
         onboarding_notices,
-        catalog_notices: filegroup_notices.into_values().collect(),
+        catalog_notices: crate::census::merge(
+            filegroup_notices.into_values().collect(),
+            crate::census::notices(&raw.census, raw.census_view_hidden),
+        ),
         extension_notices: BTreeMap::new(),
         provided_types: BTreeMap::new(),
         provided_classes: BTreeMap::new(),

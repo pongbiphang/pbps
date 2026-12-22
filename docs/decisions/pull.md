@@ -2526,3 +2526,41 @@ stored order. A column left with nothing is not reported, and its draft writes n
   it a `Properties` change.
 - **Not changed:** the index columns' operator class parameters read in `catalog.rs`
   (`attoptions` is NULL on index columns on 16.16).
+
+<a id="dec-2794-1"></a>
+
+**DEC-2794.1. SQL Server names the objects of five kinds the model does not hold, and says
+when its login cannot see them all.** Issue #2794, on the model of DEC-2444.1. The census
+is report-only: its notices travel in `catalog_notices`, which the pull prints and a
+connected plan reports as `plan.unheld-object`, outside schema state, and they are worded by
+the one function both engines use (`pbps_db::catalog::unheld_notice`).
+
+- **What is named.** Sequences (`sys.sequences`), synonyms (`sys.synonyms`), user-defined
+  table types (`sys.table_types`), security policies (`sys.security_policies`) and
+  database-level DDL triggers (`sys.triggers` with `parent_class = 0`). One list
+  (`census::KINDS`) serves the query, the decoder, the hidden-objects notice and the support
+  table, and a test pins the table's SQL Server rows to it. SQL Server holds none of them, so
+  a sequence a column default uses is named too.
+- **Shipped objects.** Every row is read with its `is_ms_shipped` flag (a table type's
+  `is_user_defined`, inverted), and the exclusion is made in one place, after every field of
+  every row was decoded: a row that cannot be read is an error and not a missing line.
+  Pinned by the live test `a_database_with_none_of_the_kinds_reports_no_census_object` (a database with
+  one table names nothing, and says nothing of a grant).
+- **Hidden is not none.** A catalog view lists only what the login may see, with no error
+  (measured for `sys.sql_expression_dependencies`, DEC-1644.1), so a read cannot tell
+  "none" from "hidden". The read asks the grant the dependency read asks
+  (`HAS_PERMS_BY_NAME(DB_NAME(), 'DATABASE', 'VIEW DEFINITION')`, anything but 1 is "not
+  granted"). Without it the census names what the login sees and adds one notice that
+  objects of these kinds "may exist unseen". The pull is not refused: a pull that works
+  without the grant keeps working. `census::hidden_notice` is the one place that decides
+  this, so making it a refusal changes that function and one test. Pinned by the live test
+  `a_login_without_view_definition_names_what_it_sees_and_says_it_cannot_see_the_rest`.
+- **A statement that fails** is an error, never an empty census.
+- **The limit.** A `DENY` of `VIEW DEFINITION` on one object, or one schema, hides it
+  while the database grant is held, and nothing in the catalog tells. The census cannot
+  name it.
+- **Servers.** `sys.sequences` is read where the server is 2012 or later and
+  `sys.security_policies` where it is 2016 or later or Azure, as the pull gates the temporal
+  columns (`has_temporal`); the older paths are not measured (the live tests run on the
+  newest servers).
+- **Not changed:** SQLite's notices have their own wording and keep it.

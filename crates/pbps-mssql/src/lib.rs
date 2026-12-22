@@ -34,6 +34,7 @@ use pbps_model::{
 
 mod binding;
 pub mod catalog;
+mod census;
 pub mod dependencies;
 pub mod doctor;
 pub mod drop_requirements;

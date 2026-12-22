@@ -206,6 +206,16 @@ pub enum LimitationTarget {
     UnnameableModule(ObjectName),
 }
 
+/// The sentence a report-only census object gets, on every engine (DEC-2444.1):
+/// what it is, where it is, and that the pull and the schema comparison leave it
+/// out. The identity is escaped here, so no caller can print a raw name.
+pub fn unheld_notice(kind: &str, identity: &str) -> String {
+    format!(
+        "{kind} `{}` is not held by this model; it is left out of the pull and schema comparison",
+        pbps_model::escape::Escaped(identity),
+    )
+}
+
 impl LimitationTarget {
     pub fn module(id: pbps_model::ModuleId) -> Self {
         match id {
