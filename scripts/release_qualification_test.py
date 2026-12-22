@@ -75,8 +75,9 @@ class Fetch(unittest.TestCase):
 
         def run(*args, codes=(0,), timeout=90, **kwargs):
             calls.append((args, timeout))
-            if args[:3] == ("docker", "image", "inspect"):
-                return SimpleNamespace(returncode=0 if present else 1)
+            if args[:3] == ("docker", "image", "ls"):
+                self.assertEqual(codes, (0,))
+                return SimpleNamespace(returncode=0, stdout="sha256:0123\n" if present else "\n")
             outcome = outcomes.pop(0)
             if outcome is not None:
                 raise RuntimeError(outcome)
@@ -119,18 +120,22 @@ class Fetch(unittest.TestCase):
         self.assertIn("i/o timeout", str(error.exception))
         self.assertNotIn("first", str(error.exception))
 
-    def test_an_inspection_docker_cannot_answer_is_not_read_as_an_absent_image(self):
-        originals = release.run
+    def test_a_daemon_that_cannot_list_images_is_not_read_as_an_absent_image(self):
+        # Exit 1 is what Docker 29.1.3 gives for an unreachable daemon, the
+        # same code `image inspect` gives for an absent image: the listing is
+        # asked with no tolerated failure, so the real `run` raises on it.
+        real, asked = release.run, []
 
-        def run(*args, codes=(0,), timeout=90, **kwargs):
-            self.assertEqual(args[:3], ("docker", "image", "inspect"))
-            self.assertEqual(codes, (0, 1))
-            raise RuntimeError("docker exited 125: cannot connect to the Docker daemon")
+        def run(*args, **kwargs):
+            asked.append(args)
+            self.assertEqual(args[:3], ("docker", "image", "ls"))
+            return real(sys.executable, "-c", "import sys; print('failed to connect to the docker API', file=sys.stderr); sys.exit(1)", **kwargs)
 
         release.run = run
-        self.addCleanup(lambda: setattr(release, "run", originals))
-        with self.assertRaisesRegex(RuntimeError, "exited 125"):
+        self.addCleanup(lambda: setattr(release, "run", real))
+        with self.assertRaisesRegex(RuntimeError, "exited 1: failed to connect"):
             release.fetch(self.IMAGE)
+        self.assertEqual(len(asked), 1)
 
     def test_an_engine_container_is_created_only_after_its_image_is_local(self):
         for engine in release.IMAGES:
@@ -140,8 +145,8 @@ class Fetch(unittest.TestCase):
 
                 def run(*args, codes=(0,), timeout=90, **kwargs):
                     calls.append(args[:3])
-                    if args[:3] == ("docker", "image", "inspect"):
-                        return SimpleNamespace(returncode=1)
+                    if args[:3] == ("docker", "image", "ls"):
+                        return SimpleNamespace(returncode=0, stdout="")
                     if args[:2] == ("docker", "create"):
                         self.assertIn(image, args)
                         raise RuntimeError("stop at create")

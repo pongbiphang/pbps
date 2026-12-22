@@ -57,8 +57,14 @@ def fetch(image, attempts=3, timeout=600, pause=20):
     a command that hung (#3616). The fetch is its own call here, with its own
     deadline and attempts. An image already present is not asked for again,
     so a run that needs nothing from the registry does not wait on it.
+
+    Present, absent and unreadable are three answers. `docker image ls -q`
+    exits 0 with the image's id when the host holds it and 0 with nothing
+    when it does not; a daemon that cannot answer exits otherwise, and that
+    is raised as it is. `docker image inspect` exits 1 for both an absent
+    image and an unreachable daemon, so it cannot be the question.
     """
-    if run("docker", "image", "inspect", image, codes=(0, 1)).returncode == 0:
+    if run("docker", "image", "ls", "-q", image).stdout.strip():
         return
     for attempt in range(1, attempts + 1):
         try:
