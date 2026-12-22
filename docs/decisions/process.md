@@ -3112,8 +3112,8 @@ or if the target is `master`.
 - **`lint` gains one check**, `scripts/check_ignored_test_owners.py`: an `#[ignore]`
   test with no owner. The inventory in `quick` says so too, but only after it has
   compiled every test. This lists the tests from the sources, by the module reader
-  the inventory already had for predicting the Windows build, and judges them by the
-  inventory's own rules. Then it counts: an `#[ignore]` written in a file and not met
+  the inventory already had for predicting the Windows build, and runs the inventory's
+  own validation on them, all of it that needs no compiled list. It also counts: an `#[ignore]` written in a file and not met
   on the walk of the modules is an error, so a shape the reader does not know cannot
   pass for a test that is not there. The inventory stays the authority: the source
   list has 3,132 of the 3,182 registered cases, and the rest are made by macros it

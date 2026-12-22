@@ -1,6 +1,7 @@
 #!/usr/bin/env python3
 """Tests for scripts/check_ignored_test_owners.py. Run: python3 scripts/check_ignored_test_owners_test.py"""
 
+import json
 from pathlib import Path
 import tempfile
 import unittest
@@ -161,6 +162,23 @@ class Owners(Fixture):
 
     def test_a_rule_that_matches_nothing_here_is_left_to_the_inventory(self):
         self.assertEqual(self.unowned(["plain", "m::same", "n::same"], {"gone": "pg"}, live=self.LIVE), [])
+
+
+class Validation(unittest.TestCase):
+    def test_a_case_of_a_rule_is_held_to_every_rule_that_needs_no_compiled_list(self):
+        root = Path(check.__file__).resolve().parents[1]
+        entries, by_rule = (json.loads((root / "scripts" / name).read_text(encoding="utf-8"))
+                            for name in ("ignored-test-owners.json", "ignored-test-rules.json"))
+        case = ("pbps-cli", "test", "flow_pg", "a_new_module::a_case")
+        for owner, refusal in (("pg", None), ("quick", "ordinary runner skips"), ("mssql", "CI no longer executes")):
+            with self.subTest(owner=owner):
+                rule = {"target": list(case[:3]), "prefix": "a_new_module::", "owner": owner}
+                given = {"version": 1, "rules": [r for r in by_rule["rules"] if r["target"] != rule["target"]] + [rule]}
+                if refusal is None:
+                    check.validate(root, {case: None}, entries, given)
+                    continue
+                with self.assertRaisesRegex(inventory.InventoryError, refusal):
+                    check.validate(root, {case: None}, entries, given)
 
 
 class Targets(unittest.TestCase):

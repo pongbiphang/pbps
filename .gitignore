@@ -1,4 +1,6 @@
 target/
+# A gate worktree links it to the build disk, and a link is not a directory
+/target
 **/*.rs.bk
 *.pdb
 

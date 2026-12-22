@@ -1005,9 +1005,16 @@ def exact_entries(inventory):
     return entries
 
 
+def rule_group(owners, case, owner):
+    """The group a case that only a rule covers stands in."""
+    return {"target": list(case[:3]), "owner": owner, "validate_on": owners[owner]["platform"],
+            "ignored_on": ["linux", "win32", "darwin"], "cases": [case[3]]}
+
+
 def validate(root, inventory, targets, platform, rules=None):
+    """`platform` None, with no targets, applies every rule that needs no compiled list."""
     require(inventory.get("version") == 1, "unsupported inventory version")
-    require(platform in ("linux", "win32", "darwin"), f"unsupported discovery platform: {platform}")
+    require(platform in ("linux", "win32", "darwin") or platform is None and not targets, f"unsupported discovery platform: {platform}")
     owners = inventory["owners"]
     entries = exact_entries(inventory)
     used = {group["owner"] for group in entries.values()}
@@ -1048,9 +1055,7 @@ def validate(root, inventory, targets, platform, rules=None):
                     f"owner {owner}'s platform {owners[owner]['platform']}; "
                     "add an exact legacy entry with the right owner, or a rule for an owner "
                     f"that runs on {platform}")
-            group = {"target": list(case[:3]), "owner": owner, "validate_on": owners[owner]["platform"],
-                     "ignored_on": ["linux", "win32", "darwin"], "cases": [case[3]]}
-            entries[case] = group
+            entries[case] = group = rule_group(owners, case, owner)
             groups.append(group)
             used.add(owner)
     # Both sources use the same per-platform existence and ignore-condition

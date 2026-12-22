@@ -196,8 +196,9 @@ portable successful mutation control. Run the integrated suite on actual
   entries independently. Current PRs may still append exact entries unchanged.
 - `scripts/check_ignored_test_owners.py`, a step of `lint` and so of a push, finds
   a case with no owner from the sources, before anything is compiled. It lists the
-  cases by rustc's module rules and judges them by the rules here; an `#[ignore]` in
-  a file that it did not meet on that walk is an error. It does not see a test made
+  cases by rustc's module rules and runs the inventory's validation on them, all of it
+  that needs no compiled list; an `#[ignore]` in a file that it did not meet on that
+  walk is an error. It does not see a test made
   by a macro other than `on_both_servers!`, nor an entry whose test is gone; the
   inventory does, and stays the authority (DEC-3622.2).
 - The Linux run also predicts the win32 run's refusal of such a case

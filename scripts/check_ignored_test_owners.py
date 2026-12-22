@@ -5,7 +5,8 @@ ignored_test_inventory.py decides who runs each ignored test from the list the
 compiled test binaries give, so it answers late. This reads the same list from
 the sources and applies the same two answers to it: a case needs an exact entry
 in ignored-test-owners.json or a rule in ignored-test-rules.json, and a case the
-Windows build lists too needs the entry, unless its rule's owner runs there.
+Windows build lists too needs the entry, unless its rule's owner runs there. Then
+it runs the inventory's own validation, all of it that needs no compiled list.
 
 It walks every test target of the workspace by rustc's module rules, and then
 counts: every `#[ignore]` written in a source file must have been met on the walk,
@@ -148,7 +149,8 @@ def source_cases(modules, targets, files):
     return found
 
 
-def unowned(modules, cases, registry, rules):
+def owned_by_rule(cases, registry, rules):
+    """{case: owner} of the cases with a rule and no exact entry."""
     owners, exact = registry["owners"], inventory.exact_entries(registry)
     # No platform: whether a rule still matches anything is the inventory's to say.
     assigned = inventory.rule_assignments(owners, rules, {*exact, *cases}, None)
@@ -157,13 +159,25 @@ def unowned(modules, cases, registry, rules):
         # Owners of two platforms can both be right, which takes the compiled list to say.
         inventory.require(rule == entry or owners[rule]["platform"] != owners[entry]["platform"],
                           f"rule and legacy owners disagree for {case}: {rule} != {entry}")
+    return {case: owner for case, owner in assigned.items() if case not in exact}
+
+
+def unowned(modules, cases, registry, rules):
+    by_rule = owned_by_rule(cases, registry, rules)
     missing = []
-    for case in sorted(set(cases) - exact.keys()):
-        owner = assigned.get(case)
-        if owner is None or (owners[owner]["platform"] != "win32"
+    for case in sorted(set(cases) - inventory.exact_entries(registry).keys()):
+        owner = by_rule.get(case)
+        if owner is None or (registry["owners"][owner]["platform"] != "win32"
                              and modules.still_ignored_on_windows(cases[case], case[3])):
             missing.append(case)
     return missing
+
+
+def validate(root, cases, registry, rules):
+    """The inventory's own validation, with the cases from the sources and without a compiled list."""
+    groups = [inventory.rule_group(registry["owners"], case, owner)
+              for case, owner in owned_by_rule(cases, registry, rules).items()]
+    inventory.validate(root, {**registry, "groups": registry["groups"] + groups}, {}, None, rules)
 
 
 def test_targets(root):
@@ -187,6 +201,8 @@ def main():
         cases = source_cases(modules, test_targets(root), files)
         inventory.require(cases, "found no ignored test in the sources")
         missing = unowned(modules, cases, registry, rules)
+        if not missing:
+            validate(root, cases, registry, rules)
     except (inventory.InventoryError, OSError, subprocess.SubprocessError, ValueError) as error:
         raise SystemExit(f"cannot check the owners of ignored tests: {error}") from error
     for case in missing:

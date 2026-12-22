@@ -101,7 +101,7 @@ class Push(unittest.TestCase):
             (self.repo / name).parent.mkdir(exist_ok=True)
             shutil.copy(ROOT / name, self.repo / name)
         self.write(pre_push.WORKFLOW, WORKFLOW)
-        self.write(".gitignore", "__pycache__/\n")
+        shutil.copy(ROOT / ".gitignore", self.repo / ".gitignore")
         self.write("docs/a.md", "a\n")
         self.step("check-decisions")
         self.step("other")
@@ -191,7 +191,8 @@ class Push(unittest.TestCase):
         self.assertFalse(accepted, "an untracked file a build can read")
         self.assertIn("docs/measurements/forgotten.json", output)
         self.write(".git/info/exclude", "docs/measurements/\n")
-        self.assertTrue(self.push()[0], "an ignored one")
+        (self.repo / "target").symlink_to(self.top)
+        self.assertTrue(self.push()[0], "an ignored one, and the link to a build disk")
 
     def test_a_tree_a_step_changed_is_refused(self):
         self.write("scripts/other.py", "open('docs/a.md', 'a').write('more')\n")
