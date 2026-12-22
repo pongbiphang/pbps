@@ -7076,10 +7076,52 @@ fn only_a_default_the_plan_changes_is_evaluated_after_it() {
         written.broken,
         ["the default of `d.a` cannot be evaluated after the plan: integer overflow"]
     );
-    // A written default is evaluated only where the resolution evaluates at all.
+    // A written default is evaluated whatever the resolution asked of the keys:
+    // the in-place verdict, which asks only what compiles, says the same words
+    // (#3619), and a default the plan leaves is still not asked of.
     let compiling = resolution_asking(&copy, Asks::Compiles).expect("asked");
     let said = compare(&copy, &compiling, &written_default("d", "a")).expect("compared");
-    assert!(said.broken.is_empty(), "{said:?}");
+    assert_eq!(said.broken, written.broken);
+    let left = compare(&copy, &compiling, &written_default("o", "id")).expect("compared");
+    assert!(left.broken.is_empty(), "{left:?}");
+}
+
+#[test]
+fn an_in_place_verdict_runs_exactly_the_defaults_the_plan_writes() {
+    // 1,000 tables with 10 defaults each, asked as an in-place plan asks
+    // (`Asks::Compiles` before and after): the statements that run a default
+    // grow with the defaults the plan writes and not with the schema (#3619).
+    let mut sql = String::new();
+    for table in 0..1_000 {
+        sql.push_str(&format!("CREATE TABLE t{table}(id integer PRIMARY KEY"));
+        for column in 0..10 {
+            sql.push_str(&format!(", c{column} integer DEFAULT {column}"));
+        }
+        sql.push_str(");");
+    }
+    let mut db = file(&sql);
+    let copy = scratch(db.connection(), SCRATCH_LIMIT).expect("copied");
+    let before = resolution_asking(&copy, Asks::Compiles).expect("asked");
+    let counted = |plan: &ChangeSet| {
+        DEFAULTS_COMPILED.with(|count| count.set(0));
+        DEFAULTS_EVALUATED.with(|count| count.set(0));
+        compare(&copy, &before, plan).expect("compared");
+        (
+            DEFAULTS_COMPILED.with(|count| count.get()),
+            DEFAULTS_EVALUATED.with(|count| count.get()),
+        )
+    };
+    // Negative: a plan that writes none runs none, over a schema full of them.
+    assert_eq!(counted(&ChangeSet::default()), (10_000, 0));
+    assert_eq!(counted(&written_default("t7", "c3")), (9_999, 1));
+    assert_eq!(
+        counted(&written_defaults(&[
+            ("t7", "c3"),
+            ("t8", "c4"),
+            ("t9", "c5")
+        ])),
+        (9_997, 3)
+    );
 }
 
 #[test]

@@ -435,18 +435,13 @@ pub struct Resolution {
     asks: Asks,
 }
 
-/// One question of a resolution: what [`Asks`] says it may do with `sql`.
+/// One question of a view: what [`Asks`] says it may do with `sql`.
 ///
-/// `Compiles` only prepares it. A default is an expression, and one that fails
-/// on some evaluations and not on others (`random()` in a `CASE`) answers
-/// differently on two askings of an unchanged schema: a question like that must
-/// not be in a before and after comparison, or a plan that touches nothing of it
-/// is refused at random (measured, DEC-3587.1). What a prepare tells of a default
-/// or a view is what the engine can compile of it, which no plan of in-place
-/// changes alters for a default (it names no object) and which is the same words
-/// as the evaluation's for every compile error. The whole resolution evaluates
-/// only what [`DefaultsWritten`] names, and only [`compare`] knows a plan to name it
-/// (#3598); a default the plan leaves is compiled, as `Compiles` does for all.
+/// `Compiles` only prepares it, so that no question of an in-place verdict steps
+/// a view (a view over an expression that fails on some evaluations answers
+/// differently on two askings of an unchanged schema, DEC-3587.1). What a column
+/// default is asked is [`default_answered`]'s: run where the plan writes it, and
+/// compiled everywhere else, under either `asks` (#3598, #3619).
 fn answered(scratch: &Connection, asks: Asks, sql: &str) -> Result<(), DbError> {
     match asks {
         Asks::CompilesAndOrphans => scratch.query(sql, &[]).map(drop),
@@ -454,16 +449,17 @@ fn answered(scratch: &Connection, asks: Asks, sql: &str) -> Result<(), DbError> 
     }
 }
 
-/// The question of one column default: stepped only where the plan writes it and
-/// `asks` evaluates, prepared otherwise (#3598). One statement for each default
-/// either way, so a default the plan leaves costs what it did.
-fn default_answered(
-    scratch: &Connection,
-    asks: Asks,
-    written: bool,
-    sql: &str,
-) -> Result<(), DbError> {
-    if written && asks == Asks::CompilesAndOrphans {
+/// The question of one column default: stepped where the plan writes it, whatever
+/// `asks` says of the keys, and prepared otherwise (#3598, #3619). One statement
+/// for each default either way, so a default the plan leaves costs what it did.
+///
+/// Whether a default is run is the plan's question and the keys' is another: an
+/// in-place plan writes a created table's defaults as a rebuild does, and nothing
+/// else checks that they run. What `asks` leaves out is what a plan cannot cause
+/// (a default it leaves is compiled), and the set a resolution taken ahead of a
+/// plan is given is empty.
+fn default_answered(scratch: &Connection, written: bool, sql: &str) -> Result<(), DbError> {
+    if written {
         #[cfg(test)]
         DEFAULTS_EVALUATED.with(|count| count.set(count.get() + 1));
         scratch.query(sql, &[]).map(drop)
@@ -484,13 +480,12 @@ fn default_answered(
 /// (measured, DEC-3587.1), and asks only what compiles.
 #[derive(Debug, Clone, Copy, Default, PartialEq, Eq)]
 pub enum Asks {
-    /// Every view selected from and every default the plan writes evaluated
-    /// (the others compiled), every write compiled, and each key's orphan rows
-    /// counted: [`resolution`].
+    /// Every view selected from, every write compiled, and each key's orphan
+    /// rows counted: [`resolution`].
     #[default]
     CompilesAndOrphans,
-    /// Everything compiled and nothing evaluated: no row of a table is read, no
-    /// default is run, no view is stepped.
+    /// Everything compiled: no row of a table is read and no view is stepped. A
+    /// default the plan writes is still run, by [`compare`] (#3619).
     Compiles,
 }
 
@@ -559,7 +554,7 @@ fn resolution_with(
             // A line feed before the closing parenthesis, so a default that ends
             // in a `--` comment does not swallow it.
             let sql = format!("SELECT ({default}\n)");
-            if let Err(error) = default_answered(scratch, asks, written.has(table, name), &sql) {
+            if let Err(error) = default_answered(scratch, written.has(table, name), &sql) {
                 found.push(failed(
                     "default",
                     format!("{table}.{name}"),
