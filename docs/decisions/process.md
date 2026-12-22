@@ -3132,8 +3132,9 @@ nothing compiled.
 
 *Limits.* The check of owners reads Rust by hand, and can refuse what it reads wrongly,
 such as a test with the word `ignore` inside another attribute; #3625 has the design
-that leaves those to the inventory. A hook has to be turned on, and `--no-verify` passes it. It saves a round
-with CI and proves nothing; CI and the merge group decide.
+that leaves those to the inventory. A hook has to be turned on, and `--no-verify`
+passes it. Its steps are those of a Linux job, so it stays off on native Windows.
+It saves a round with CI and proves nothing; CI and the merge group decide.
 
 Rejected: running the tests that pin a change as well. Only the author knows which
 they are, and a push would take as long as they do.

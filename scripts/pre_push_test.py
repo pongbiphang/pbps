@@ -168,7 +168,16 @@ class Push(unittest.TestCase):
         self.commit()
         accepted, output, _ = self.push("linked")
         self.assertFalse(accepted)
-        self.assertIn("from git: ['GIT_CONFIG_GLOBAL', 'GIT_CONFIG_NOSYSTEM']", output, "and none of the user's")
+        self.assertIn("from git: ['GIT_CONFIG_COUNT', 'GIT_CONFIG_GLOBAL', 'GIT_CONFIG_KEY_0', 'GIT_CONFIG_NOSYSTEM', "
+                      "'GIT_CONFIG_VALUE_0']", output, "and none of the user's")
+
+    def test_a_step_can_read_a_checkout_that_another_user_owns(self):
+        # Git itself got this far because the user's settings trust the checkout.
+        self.write("scripts/other.py", "import os, subprocess\nsubprocess.run(['git', 'ls-files'], check=True, "
+                                       "env=dict(os.environ, GIT_TEST_ASSUME_DIFFERENT_OWNER='1'))\n")
+        self.commit()
+        accepted, output, _ = self.push()
+        self.assertTrue(accepted, output)
 
     def test_master_is_refused_whatever_is_pushed_to_it(self):
         self.write("docs/a.md", "b\n")

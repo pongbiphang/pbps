@@ -10,7 +10,11 @@ Read before running a check or pushing. [AGENTS.md](../../AGENTS.md) is the map.
   - `git push` runs the mechanical part itself (DEC-3622.2): the steps of CI's
     `lint` job that the changed paths need, `fmt`, warning-free `clippy` and the
     owners of new `#[ignore]` tests among them.
-    - Enable it once per clone: `git config core.hooksPath .githooks`.
+    - Enable it once per clone: `git config core.hooksPath .githooks`. It needs
+      Python 3.12 or later, Node with npm, and the Rust toolchain.
+    - The steps are those of a Linux job, and WSL2 runs them. None has been run on
+      native Windows: leave the hook off there, and run `fmt`, `clippy`, the two
+      decision checks and the two raw-in-messages checks by hand.
     - Do not run those steps by hand as well. `git push --dry-run` runs them
       without pushing. Give either command a timeout of ten minutes.
     - Read that they ran: `pre-push: <n> of the <m> steps`. With nothing to push,

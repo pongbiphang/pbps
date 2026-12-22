@@ -36,7 +36,9 @@ WORKERS = 4
 ENV = {name: value for name, value in os.environ.items() if not name.startswith("GIT_")}
 # Nor may such a repository take the user's settings: `commit.gpgSign` fails its
 # commits. Cargo keeps them, since it reads its proxy from there.
-STEP_ENV = dict(ENV, GIT_CONFIG_GLOBAL=os.devnull, GIT_CONFIG_NOSYSTEM="1")
+STEP_ENV = dict(ENV, GIT_CONFIG_GLOBAL=os.devnull, GIT_CONFIG_NOSYSTEM="1",
+                # But a step that reads this checkout needs the trust they may give it.
+                GIT_CONFIG_COUNT="1", GIT_CONFIG_KEY_0="safe.directory")
 
 JOB_KEY = re.compile(r"    (?:name|needs|runs-on|timeout-minutes|steps):")
 RUN = re.compile(r"      - run: ([\w./ -]+)")
@@ -108,11 +110,13 @@ def differences(root, head):
 
 def run(root, steps):
     """Run the steps, the cargo ones one after another; return the ones that failed."""
+    step_env = dict(STEP_ENV, GIT_CONFIG_VALUE_0=str(root))
+
     def one(step):
         start = time.monotonic()
         name = shlex.join(step)
         try:
-            done = subprocess.run(step, cwd=root, env=ENV if step[0] == "cargo" else STEP_ENV,
+            done = subprocess.run(step, cwd=root, env=ENV if step[0] == "cargo" else step_env,
                                   stdin=subprocess.DEVNULL, stdout=subprocess.PIPE, stderr=subprocess.STDOUT)
             failed, output = done.returncode != 0, done.stdout.decode("utf-8", "replace")
         except OSError as error:
