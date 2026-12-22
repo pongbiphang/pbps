@@ -586,27 +586,77 @@ pub(crate) fn carry_answers(
 }
 
 /// What the identity files' failing to be written means after the declarations
-/// were: the rename is carried in them and not recorded, and the same command
-/// finishes it, as it does when a declaration cannot be written (DEC-3325.3).
-/// With no declaration written there is nothing to add, and the error is the
-/// bare one it has always been.
+/// were. How far the write got is a fact of the error (`ids_store::written_of`),
+/// not a guess: a file the write placed stays placed (#3497).
+///
+/// - Nothing placed: the rename is carried in the declarations and not recorded, and
+///   the same command finishes it, as it does when a declaration cannot be written
+///   (DEC-3325.3). With no declaration written there is nothing to add, and the
+///   error is the bare one it has always been.
+/// - Some placed: the batch is partly recorded, and the same batch is refused for the
+///   renames that are (DEC-3325.3), so the command is repeated with only the others.
+/// - All placed: the failure came after, every rename is recorded, and what is left
+///   to do is what the error names, with the old copy of a moved file to delete.
 pub(crate) fn identity_failed(report: Option<&Report>, error: anyhow::Error) -> anyhow::Error {
-    let Some(report) = report.filter(|report| !report.written.is_empty()) else {
+    let declared: Vec<PathBuf> = report
+        .map(|report| report.written.clone())
+        .unwrap_or_default();
+    let Some(said) = identity_failure(&declared, &error) else {
         return error;
     };
-    let list: Vec<String> = report.written.iter().map(|p| shown(p)).collect();
     eprint!(
         "{}",
-        output::human(&[output::Finding::error(
-            "rename.identity-write-failed",
-            format!(
-                "{error:#}; already written: {}; the rename is not recorded, so run the same \
-                 command again",
-                list.join(", ")
-            ),
-        )])
+        output::human(&[output::Finding::error("rename.identity-write-failed", said)])
     );
     anyhow::anyhow!("the identity files could not be written")
+}
+
+/// The sentence for a failed identity write after `declared` were written, or
+/// `None` where the bare error says all there is.
+fn identity_failure(declared: &[PathBuf], error: &anyhow::Error) -> Option<String> {
+    use crate::ids_store::Written;
+    let list = |names: &[String]| {
+        names
+            .iter()
+            .map(|name| output::shown_path(name, cfg!(windows)))
+            .collect::<Vec<_>>()
+            .join(", ")
+    };
+    let mut said = format!("{error:#}");
+    if !declared.is_empty() {
+        let files: Vec<String> = declared.iter().map(|p| shown(p)).collect();
+        said.push_str(&format!("; already written: {}", files.join(", ")));
+    }
+    match crate::ids_store::written_of(error) {
+        Some(Written::Nothing) if !declared.is_empty() => {
+            said.push_str("; the rename is not recorded, so run the same command again");
+        }
+        Some(Written::Nothing) => return None,
+        Some(Written::Partly { placed, pending }) => said.push_str(&format!(
+            "; identity files written: {}; not written: {}; the renames in the written files \
+             are recorded, so run the command again with only the renames not yet recorded",
+            list(placed),
+            list(pending)
+        )),
+        Some(Written::Whole { unremoved }) => {
+            said.push_str(
+                "; every identity file is written, so the rename is recorded and there is \
+                 nothing to run again",
+            );
+            if !unremoved.is_empty() {
+                said.push_str(&format!(
+                    "; the old copies of the files that moved still stand: {}; delete them, \
+                     since the next read names each as a duplicate of its new file",
+                    list(unremoved)
+                ));
+            }
+        }
+        // An error that did not come from the identity writer says nothing about
+        // how far it got, and neither does this.
+        None if !declared.is_empty() => {}
+        None => return None,
+    }
+    Some(said)
 }
 
 fn replace(
@@ -1628,5 +1678,93 @@ mod tests {
         // Negative: a statement trigger is not cloned, so its name is free.
         let none = found("AFTER INSERT ON app.p FOR EACH STATEMENT");
         assert_eq!(none, Vec::<String>::new());
+    }
+
+    /// What a caller says of a write that stopped as `written` after `declared`.
+    fn said_after(declared: &[&str], written: Option<crate::ids_store::Written>) -> Option<String> {
+        let declared: Vec<PathBuf> = declared.iter().map(PathBuf::from).collect();
+        let cause = anyhow::anyhow!("cannot create `ids`");
+        let error = match written {
+            Some(written) => crate::ids_store::stopped(cause, written),
+            None => cause,
+        };
+        identity_failure(&declared, &error)
+    }
+
+    #[test]
+    fn a_failure_before_any_placement_keeps_the_sentence_it_always_had() {
+        use crate::ids_store::Written;
+        assert_eq!(
+            said_after(&["schema/a.yml"], Some(Written::Nothing)).as_deref(),
+            Some(
+                "cannot create `ids`; already written: schema/a.yml; the rename is not \
+                 recorded, so run the same command again"
+            )
+        );
+        // Negative: with no declaration written there is nothing to add.
+        assert_eq!(said_after(&[], Some(Written::Nothing)), None);
+    }
+
+    #[test]
+    fn a_partly_written_batch_is_told_to_repeat_only_the_renames_not_yet_recorded() {
+        use crate::ids_store::Written;
+        let said = said_after(
+            &["schema/a.yml"],
+            Some(Written::Partly {
+                placed: vec!["child.json".to_owned()],
+                pending: vec!["parent.json".to_owned()],
+            }),
+        )
+        .unwrap();
+        assert_eq!(
+            said,
+            "cannot create `ids`; already written: schema/a.yml; identity files written: \
+             child.json; not written: parent.json; the renames in the written files are \
+             recorded, so run the command again with only the renames not yet recorded"
+        );
+        assert!(!said.contains("the rename is not recorded"), "{said}");
+        // Said even where no declaration was rewritten: the identity files alone are partly recorded.
+        let alone = said_after(
+            &[],
+            Some(Written::Partly {
+                placed: vec!["a.json".to_owned()],
+                pending: vec!["b.json".to_owned()],
+            }),
+        )
+        .unwrap();
+        assert!(!alone.contains("already written"), "{alone}");
+        assert!(
+            alone.contains("identity files written: a.json; not written: b.json"),
+            "{alone}"
+        );
+    }
+
+    #[test]
+    fn a_write_that_failed_after_placing_every_file_says_the_rename_is_recorded() {
+        use crate::ids_store::Written;
+        let said = said_after(
+            &[],
+            Some(Written::Whole {
+                unremoved: vec!["old.json".to_owned()],
+            }),
+        )
+        .unwrap();
+        assert_eq!(
+            said,
+            "cannot create `ids`; every identity file is written, so the rename is recorded \
+             and there is nothing to run again; the old copies of the files that moved still \
+             stand: old.json; delete them, since the next read names each as a duplicate of its \
+             new file"
+        );
+        // Negative: with nothing left standing it names no copy.
+        let clean = said_after(&[], Some(Written::Whole { unremoved: vec![] })).unwrap();
+        assert!(!clean.contains("old copies"), "{clean}");
+    }
+
+    #[test]
+    fn an_error_that_is_not_the_writers_claims_nothing_about_how_far_it_got() {
+        assert_eq!(said_after(&[], None), None);
+        let said = said_after(&["schema/a.yml"], None).unwrap();
+        assert_eq!(said, "cannot create `ids`; already written: schema/a.yml");
     }
 }

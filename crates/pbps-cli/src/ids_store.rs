@@ -24,6 +24,7 @@
 //! still refused is a live declaration with no place.
 
 use std::collections::{BTreeMap, BTreeSet};
+use std::fmt;
 use std::path::{Component, Path, PathBuf};
 
 use anyhow::{Context, bail};
@@ -416,17 +417,27 @@ impl TreeWrite {
     /// back by hand. A crash before the aside leaves the tree as it was; after
     /// the new files are in place it leaves both copies; the aside is deleted
     /// together with the removals, last.
+    ///
+    /// A failure says how far the write got ([`Written`], read back with
+    /// [`written_of`]): what was placed stays placed, so a caller cannot tell
+    /// from the error's text whether anything is recorded.
     pub(crate) fn apply(&self) -> anyhow::Result<()> {
         let mut staged = Staged::default();
-        let result = self.stage_and_place(&mut staged);
-        staged.settle(result)
+        let mut progress = Progress::default();
+        let result = self.stage_and_place(&mut staged, &mut progress);
+        staged.settle(result).map_err(|cause| {
+            anyhow::Error::new(WriteStopped {
+                cause,
+                written: progress.written(self),
+            })
+        })
     }
 
     /// The body of [`apply`](Self::apply). Everything it stages is recorded in
     /// `staged`, which takes it away again if this returns an error before the
     /// first file is placed, and takes away only what is still pending after it.
     /// Nothing here undoes anything, so a `?` added later cannot skip the undo.
-    fn stage_and_place(&self, staged: &mut Staged) -> anyhow::Result<()> {
+    fn stage_and_place(&self, staged: &mut Staged, progress: &mut Progress) -> anyhow::Result<()> {
         // Each temp file and the destination it is renamed to.
         let mut files: Vec<(PathBuf, PathBuf)> = Vec::new();
         // Names a temp file or an aside must not take: every planned
@@ -480,7 +491,7 @@ impl TreeWrite {
                 return Err(e).with_context(|| format!("cannot write `{}`", tmp.display()));
             }
         }
-        for (tmp, path) in &files {
+        for ((tmp, path), rel) in files.iter().zip(self.files.keys()) {
             // A directory the new file takes the place of (a move the other
             // way round).
             if entry(path)?.is_some_and(|m| m.is_dir()) {
@@ -493,8 +504,10 @@ impl TreeWrite {
             // moved, as after a crash); the rest of the temp files go, and the
             // directory the next file was to replace is put back.
             staged.placed(tmp);
+            progress.placed.push(rel.clone());
         }
         staged.commit();
+        progress.placement_done = true;
         let placed: Vec<&PathBuf> = files.iter().map(|(_, path)| path).collect();
         let asides = staged.asides();
         for rel in &self.removals {
@@ -507,10 +520,12 @@ impl TreeWrite {
             // places; this asks the filesystem about the aliases the key does
             // not model (another case table, Unicode normalisation).
             if placed.iter().any(|new| same_file(&path, new)) {
+                progress.removed.push(rel.clone());
                 continue;
             }
             std::fs::remove_file(&path)
                 .with_context(|| format!("cannot remove `{}`", path.display()))?;
+            progress.removed.push(rel.clone());
             // A directory a move emptied goes too; one that still holds
             // something stays. That covers a case-only directory rename
             // (`Sales/` to `sales/`, one directory on a case-insensitive
@@ -1020,6 +1035,97 @@ impl Drop for Staged {
             eprintln!("error: {left}");
         }
     }
+}
+
+/// What [`TreeWrite::apply`] had done when it stopped (#3497). Each file a write
+/// places stays placed whatever fails after it, so "the write failed" does not
+/// say whether anything is recorded.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub(crate) enum Written {
+    /// No file was placed, and what was staged is taken away: the tree is as it was.
+    Nothing,
+    /// Some files are in place and the others are as they were, by path under the
+    /// identity directory.
+    Partly {
+        placed: Vec<String>,
+        pending: Vec<String>,
+    },
+    /// Every file is in place and the failure came after: removing what moved, a
+    /// leftover aside or a respelling. `unremoved` are the old paths of the files
+    /// that moved and still stand beside their new ones.
+    Whole { unremoved: Vec<String> },
+}
+
+/// How far a write got, kept while it runs.
+#[derive(Default)]
+struct Progress {
+    placed: Vec<String>,
+    placement_done: bool,
+    removed: Vec<String>,
+}
+
+impl Progress {
+    fn written(&self, write: &TreeWrite) -> Written {
+        if self.placement_done {
+            let unremoved = write
+                .removals
+                .iter()
+                .filter(|rel| !self.removed.contains(rel))
+                .cloned()
+                .collect();
+            return Written::Whole { unremoved };
+        }
+        if self.placed.is_empty() {
+            return Written::Nothing;
+        }
+        let pending = write
+            .files
+            .keys()
+            .filter(|rel| !self.placed.contains(rel))
+            .cloned()
+            .collect();
+        Written::Partly {
+            placed: self.placed.clone(),
+            pending,
+        }
+    }
+}
+
+/// The error of a write that stopped, with how far it got. It shows the cause
+/// as the cause shows itself and has the cause's own chain below it, so a caller
+/// that only prints the error prints what it always did.
+#[derive(Debug)]
+struct WriteStopped {
+    cause: anyhow::Error,
+    written: Written,
+}
+
+impl fmt::Display for WriteStopped {
+    fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
+        write!(f, "{}", self.cause)
+    }
+}
+
+impl std::error::Error for WriteStopped {
+    fn source(&self) -> Option<&(dyn std::error::Error + 'static)> {
+        std::error::Error::source(AsRef::<dyn std::error::Error + Send + Sync>::as_ref(
+            &self.cause,
+        ))
+    }
+}
+
+/// An error of a write that stopped as `written`, for the tests of what callers say of it.
+#[cfg(test)]
+pub(crate) fn stopped(cause: anyhow::Error, written: Written) -> anyhow::Error {
+    anyhow::Error::new(WriteStopped { cause, written })
+}
+
+/// How far the write that failed with `error` had got; `None` for an error that
+/// did not come from [`TreeWrite::apply`], which says nothing either way.
+pub(crate) fn written_of(error: &anyhow::Error) -> Option<&Written> {
+    error
+        .downcast_ref::<WriteStopped>()
+        .map(|stopped| &stopped.written)
 }
 
 /// Renames one entry out of the way. Under test a fault can be armed

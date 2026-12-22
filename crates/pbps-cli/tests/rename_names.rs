@@ -3326,3 +3326,94 @@ fn the_command_a_refused_new_name_suggests_quotes_the_old_name() {
         );
     }
 }
+
+fn ids_of(p: &Project) -> std::collections::BTreeMap<String, Vec<u8>> {
+    let mut out = std::collections::BTreeMap::new();
+    for e in std::fs::read_dir(p.dir.join(".pbps/ids")).unwrap() {
+        let e = e.unwrap().path();
+        out.insert(
+            e.file_name().unwrap().to_string_lossy().into_owned(),
+            std::fs::read(&e).unwrap(),
+        );
+    }
+    out
+}
+
+const TWO_TABLES: [&str; 7] = [
+    "intent",
+    "--rename-table",
+    "app.parent",
+    "app.mother",
+    "--rename-table",
+    "app.child",
+    "app.kid",
+];
+
+/// #3497: what the identity write's failure message tells a person to do is what the
+/// next command does. The states are written by hand where a failure cannot be made to
+/// stop between two files from outside: one file in place, the other as it was.
+#[test]
+fn a_batch_recorded_in_part_is_refused_whole_and_finished_by_its_outstanding_renames() {
+    let p = Project::standard(POSTGRES);
+    let before = ids_of(&p);
+    p.ok(&TWO_TABLES);
+    // `parent.json` as it was: `child`'s rename is recorded, `parent`'s is not.
+    std::fs::write(p.dir.join(".pbps/ids/parent.json"), &before["parent.json"]).unwrap();
+    let again = p.run(&TWO_TABLES);
+    assert_eq!(code(&again), 2, "{}", text(&again));
+    assert!(
+        text(&again).contains("`app.kid` is already recorded and nothing is called `app.child`"),
+        "{}",
+        text(&again)
+    );
+    // Nothing was written by the refusal: the one outstanding rename still finishes it.
+    p.ok(&["intent", "--rename-table", "app.parent", "app.mother"]);
+    p.ok(&["validate"]);
+}
+
+/// The other end: every identity file placed, so the same command is refused as already
+/// recorded and there is nothing to repeat.
+#[test]
+fn a_batch_recorded_whole_is_refused_when_run_again() {
+    let p = Project::standard(POSTGRES);
+    p.ok(&TWO_TABLES);
+    let again = p.run(&TWO_TABLES);
+    assert_eq!(code(&again), 2, "{}", text(&again));
+    assert!(
+        text(&again).contains("`app.mother` is already recorded"),
+        "{}",
+        text(&again)
+    );
+    assert!(
+        text(&again).contains("`app.kid` is already recorded"),
+        "{}",
+        text(&again)
+    );
+}
+
+/// The old copy of a moved identity file that stood beside the new one makes every
+/// command refuse the tree, naming the two files.
+#[test]
+fn an_old_copy_beside_its_new_identity_file_is_refused_by_the_next_command() {
+    let p = Project::standard(POSTGRES);
+    let before = ids_of(&p);
+    p.ok(&["rename-table", "app.parent", "app.mother"]);
+    std::fs::write(
+        p.dir.join(".pbps/ids/parent_old.json"),
+        &before["parent.json"],
+    )
+    .unwrap();
+    for args in [
+        &["rename-table", "app.parent", "app.mother"][..],
+        &["rename-table", "app.child", "app.kid"][..],
+        &["plan", "--check"][..],
+    ] {
+        let o = p.run(args);
+        assert_eq!(code(&o), 1, "{args:?}: {}", text(&o));
+        assert!(
+            text(&o).contains("appears in parent.json and parent_old.json"),
+            "{args:?}: {}",
+            text(&o)
+        );
+    }
+}
