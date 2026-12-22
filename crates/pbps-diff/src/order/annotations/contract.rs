@@ -14,7 +14,7 @@ use pbps_model::TypeChange;
 use pbps_model::TypeValueChange;
 use pbps_model::diagnostic::Declaration;
 use pbps_model::object_ref::{BoundRoot, Registry};
-use pbps_model::operation::effects;
+use pbps_model::operation::EffectsPass;
 use pbps_model::operation::symbolic::Attribute;
 use pbps_model::operation::{
     ColumnKey, ObjectKey, Operations, Origin, Owners, PartKey, PlanOwners, Snapshot, Spelling,
@@ -588,11 +588,12 @@ impl Contract {
         // owners of every step were already read by `defines` above, and a
         // rebuild root is expanded before any pass settles, so a plan the
         // differ emits does not reach this (DEC-2469.10).
+        let pass = EffectsPass::new(owners, before, after);
         let fx: Vec<_> = operations
             .as_slice()
             .iter()
             .map(|op| {
-                effects(op, owners, before, after).map_err(|why| {
+                pass.effects(op).map_err(|why| {
                     format!(
                         "the creation facts of step `{}` cannot be read: {why}",
                         pbps_model::Text::from(op.change().subject()).shown()

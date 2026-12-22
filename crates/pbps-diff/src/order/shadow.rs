@@ -4,7 +4,7 @@ use pbps_dialect::Dialect;
 use pbps_model::ModuleDeps;
 use pbps_model::operation::Requirement;
 use pbps_model::operation::{
-    Effects, Operation, OperationId, Operations, OwnerError, Owners, Snapshot, effects,
+    Effects, EffectsPass, Operation, OperationId, Operations, OwnerError, Owners, Snapshot,
 };
 
 use super::edges::{Baseline, Checks, Graph, graph};
@@ -286,11 +286,12 @@ pub(super) fn analyse_scoped(
     }
     let empty = super::generated::empty_columns(&payload, after.ids);
     let mut unread = Vec::new();
+    let pass = EffectsPass::new(owners, before, after);
     let mut effects: Vec<_> = operations
         .iter()
         .enumerate()
         .map(|(at, op): (_, &Operation)| {
-            let portable = effects(op, owners, before, after).map(|mut fx| {
+            let portable = pass.effects(op).map(|mut fx| {
                 // No portable column values are rewritten before this root's
                 // first write. Object/input effects and engine facts remain hard.
                 if empty.contains(&at) {
