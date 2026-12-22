@@ -211,6 +211,11 @@ pub struct ImpactReport {
     /// this is empty from that engine, and empty means "none", not
     /// "not asked".
     pub carried: Vec<Referrer>,
+    /// The modules among `carried` that the plan being applied itself creates,
+    /// alters or drops-and-creates (`ChangeSet::touched_modules`), set by the
+    /// caller that holds the plan. Empty means "this report was not read
+    /// against a plan", and a note then says nothing about the plan's own text.
+    pub restated: std::collections::BTreeSet<ModuleId>,
 }
 
 impl ImpactReport {

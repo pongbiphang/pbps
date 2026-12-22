@@ -532,13 +532,66 @@ pub(crate) fn carried_module(
 /// say.
 pub fn notes(report: &ImpactReport) -> Vec<String> {
     let mut out = Vec::new();
-    if !report.carried.is_empty() {
+    // A carried view that the same plan restates is dropped and created from
+    // its new text, so the engine's alias for its old output column name is
+    // gone and the names are those of that text (DEC-3325.13). The plan's own
+    // changes are not this function's to read: the caller names them.
+    let restated = |r: &&pbps_db::impact::Referrer| {
+        r.kind == "view"
+            && r.removed_with
+                .as_ref()
+                .is_some_and(|(_, id)| report.restated.contains(id))
+    };
+    let (own_text, kept): (Vec<_>, Vec<_>) = report.carried.iter().partition(restated);
+    if !report.carried.is_empty() && own_text.is_empty() {
         out.push(
             "Those are carried into the new name by the engine and keep working. A view also \
              keeps its old output column name as an alias, so the view's own consumers see no \
              change."
                 .to_owned(),
         );
+    } else if !own_text.is_empty() {
+        let list = |views: &[&pbps_db::impact::Referrer]| {
+            views
+                .iter()
+                .map(|r| {
+                    // The module's own name, not `name`, which is the
+                    // catalog's description ("view app.v").
+                    let name = r.removed_with.as_ref().map_or_else(
+                        || r.name.clone(),
+                        |(_, id)| id.object_name().raw().to_string(),
+                    );
+                    format!("`{}`", pbps_model::escape::Escaped(&name))
+                })
+                .collect::<Vec<_>>()
+                .join(", ")
+        };
+        if !kept.is_empty() {
+            let kept_views: Vec<_> = kept.iter().copied().filter(|r| r.kind == "view").collect();
+            let mut said =
+                "Those are carried into the new name by the engine and keep working.".to_owned();
+            if !kept_views.is_empty() {
+                said.push_str(&format!(
+                    " {} keep{} the old output column name as an alias, so the view's own \
+                     consumers see no change.",
+                    list(&kept_views),
+                    if kept_views.len() == 1 { "s" } else { "" }
+                ));
+            }
+            out.push(said);
+        }
+        out.push(if let [one] = own_text.as_slice() {
+            format!(
+                "{} is restated by this plan: its output column names are those of its new text.",
+                list(&[one])
+            )
+        } else {
+            format!(
+                "{} are restated by this plan: their output column names are those of their \
+                 new text.",
+                list(&own_text)
+            )
+        });
     }
     if !report.advisory.is_empty() {
         out.push(
@@ -1011,6 +1064,110 @@ mod tests {
             assert!(!sql.contains("to_regclass"), "{sql}");
             assert!(sql.contains("($1::int8)::oid"), "{sql}");
         }
+    }
+
+    fn view(name: &str, schema: &str, object: &str) -> pbps_db::impact::Referrer {
+        pbps_db::impact::Referrer {
+            kind: "view".into(),
+            name: name.into(),
+            detail: None,
+            removed_with: Some((
+                ModuleKind::View,
+                ModuleId::Named(ObjectName::new(schema, object)),
+            )),
+        }
+    }
+
+    #[test]
+    fn a_restated_carried_view_is_told_what_decides_its_output_names() {
+        let mut r = ImpactReport {
+            carried: vec![view("view app.v", "app", "v")],
+            ..Default::default()
+        };
+        r.restated
+            .insert(ModuleId::Named(ObjectName::new("app", "v")));
+        assert_eq!(
+            notes(&r)[0],
+            "`app.v` is restated by this plan: its output column names are those of its new text."
+        );
+        assert!(
+            !notes(&r).iter().any(|n| n.contains("alias")),
+            "{:?}",
+            notes(&r)
+        );
+        // Two restated views, and the grammar follows.
+        r.carried.push(view("view app.w", "app", "w"));
+        r.restated
+            .insert(ModuleId::Named(ObjectName::new("app", "w")));
+        assert_eq!(
+            notes(&r)[0],
+            "`app.v`, `app.w` are restated by this plan: their output column names are those \
+             of their new text."
+        );
+    }
+
+    #[test]
+    fn a_view_the_plan_leaves_alone_keeps_the_sentence_it_always_had() {
+        let r = ImpactReport {
+            carried: vec![view("view app.v", "app", "v")],
+            ..Default::default()
+        };
+        assert_eq!(
+            notes(&r)[0],
+            "Those are carried into the new name by the engine and keep working. A view also \
+             keeps its old output column name as an alias, so the view's own consumers see no \
+             change."
+        );
+        // A restated module that is not among the carried ones changes nothing.
+        let mut other = r.clone();
+        other
+            .restated
+            .insert(ModuleId::Named(ObjectName::new("app", "x")));
+        assert_eq!(notes(&other), notes(&r));
+    }
+
+    #[test]
+    fn a_mixed_report_names_each_view_under_its_own_sentence() {
+        let mut r = ImpactReport {
+            carried: vec![
+                view("view app.v", "app", "v"),
+                view("view app.u", "app", "u"),
+                view("view app.z", "app", "z"),
+            ],
+            ..Default::default()
+        };
+        r.restated
+            .insert(ModuleId::Named(ObjectName::new("app", "v")));
+        let said = notes(&r);
+        assert_eq!(
+            said[0],
+            "Those are carried into the new name by the engine and keep working. `app.u`, \
+             `app.z` keep the old output column name as an alias, so the view's own consumers \
+             see no change."
+        );
+        assert_eq!(
+            said[1],
+            "`app.v` is restated by this plan: its output column names are those of its new text."
+        );
+        // Only the kept ones are a table's constraint, not a view: no alias claim.
+        let mut c = ImpactReport {
+            carried: vec![
+                view("view app.v", "app", "v"),
+                pbps_db::impact::Referrer {
+                    kind: "constraint".into(),
+                    name: "constraint fk on table app.o".into(),
+                    detail: None,
+                    removed_with: None,
+                },
+            ],
+            ..Default::default()
+        };
+        c.restated
+            .insert(ModuleId::Named(ObjectName::new("app", "v")));
+        assert_eq!(
+            notes(&c)[0],
+            "Those are carried into the new name by the engine and keep working."
+        );
     }
 
     #[test]

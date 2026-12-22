@@ -2664,3 +2664,48 @@ a discriminator over the edges, and it replaces them.
   before, 2.2 to 2.7 s after; 6,400 tables 33 to 47 s after (241 to 290 s before, measured on
   the earlier build of #3557). The plans are byte for byte the same apart from `created_at`
   (the same checksum).
+
+<a id="dec-3325-13"></a>
+
+**DEC-3325.13. The apply preflight says of a carried view that the same plan restates what
+is true of it, not that its consumers see no change; it compares no names (#3325 part b,
+#3326 part 2).** DECISIONS 395 printed "a view also keeps its old output column name as an
+alias, so the view's own consumers see no change" for every carried view. That holds for a
+view nobody rewrites. A view the plan restates is dropped and created from its new text
+(ADR-0009: `CREATE OR REPLACE VIEW` cannot rename a column), so its output names are those of
+that text and the engine's alias is gone.
+- **Measured** (PostgreSQL 18.6, the primary of CI; a debug build of master 5af858709; a
+  fresh database per cell; `app.t(id, b)`, `app.v = SELECT b FROM app.t`, then
+  `pbps rename app.t.b c`): **restated as
+  `SELECT c FROM app.t`**: the preflight printed the sentence, and `\d+ app.v` after the apply
+  showed the output column `c`: the sentence was false. **Restated as `SELECT c AS b`**: the
+  same sentence, the output column stayed `b`. **Not restated**: `plan --db` refuses
+  (DEC-3325.11) and `plan --out` without a database writes a preview that `apply` refuses, so
+  the sentence is printed for a view the plan leaves alone only when nothing manages it (an
+  undeclared view reading the table directly: printed, true, output column `b` after). **A
+  declared consumer `app.w = SELECT b FROM app.v` left unchanged next to the restated view**:
+  `plan --db` accepted the plan, and `apply` failed on the engine's error (`column "b" does not
+  exist`, statement 5 of 5), the whole plan rolled back and the database untouched; after the
+  false sentence. **An undeclared consumer view or materialized view reading `v.b`**: refused
+  at `plan --db` by `module_dependents` (a materialized view is one this model does not hold).
+  A materialized view cannot be declared as `v`; there is no cell for it.
+- **The rule.** `apply` marks the carried referrers whose module is in
+  `ChangeSet::touched_modules`, the set DEC-3325.11 uses to excuse a module a rename
+  rewrote, so the two cannot disagree about what "restated" means. For a carried view so
+  marked the note is one sentence of fact: "`app.v` is restated by this plan: its output
+  column names are those of its new text." A view not marked keeps the old sentence, word
+  for word; where both occur each sentence names its views. A carried object that is not a
+  view, and a restated module that is not a carried view, change nothing.
+- **Why wording only.** The names the new text produces are known to the engine alone: the
+  model holds no view columns (SPEC 4.1) and pbps never parses SQL (SPEC 14.3). Comparing
+  them (the third option of the design note on #3325) would put a catalog read and a build of the declared
+  view on a path every connected PostgreSQL plan takes, and a printed finding would still be
+  only that. The maintainer chose the wording (2026-12-21). The sentence is also true when
+  the new text keeps the old names, which is the reason it states no change.
+- **Not changed.** The listing line "carried into the new name, keeps working" under a
+  restated view; SQLite's note for a `SELECT *` view whose column was renamed, which says
+  "keeps working" of a view whose own output names changed (measured on SQLite in the design
+  note, cell c5a).
+- **Pinned by** `a_carried_view_the_plan_restates_is_not_promised_its_old_output_name`,
+  `only_the_restated_module_itself_changes_the_view_sentence` (`deploy/tests.rs`) and the
+  three `impact` tests of `pbps-pg` on the sentences.
