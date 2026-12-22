@@ -2,6 +2,7 @@
 //! table: CHECK, DEFAULT and generated columns (#2563, DEC-2563.4), and at the
 //! index keys and filters, policies and created domains beside them (DEC-2563.5).
 use super::*;
+use crate::cli_helpers::plan_and_commit;
 
 const BASE: &str = "table: app.t\ncolumns:\n  id: {type: bigint, nullable: false}\n  email: {type: text}\nprimary_key: {name: pk_t, columns: [id]}\n";
 
@@ -244,8 +245,7 @@ fn cell(version: i32, url: &str, kind: Kind, tag: &str, setup: &Setup<'_>) -> Ce
 
 impl Cell {
     fn plan(&self) -> Output {
-        succeeds(self.d.run(&["plan"]));
-        self.d.commit();
+        plan_and_commit(&self.d);
         self.d.run(&[
             "plan",
             "--db",
@@ -556,8 +556,7 @@ fn a_column_named_like_a_binder_helper_does_not_refuse_an_unrelated_expression_c
                 .replace("default: '1'", "default: '2'")
                 .replace("a + 1", "a + 2"),
         );
-        succeeds(d.run(&["plan"]));
-        d.commit();
+        plan_and_commit(&d);
         let plan = d.dir.join("helper-plan.json");
         let planned = d.run(&["plan", "--db", &connection, "--out", plan.to_str().unwrap()]);
         assert_eq!(code(&planned), 0, "PG{version}: {}", text(&planned));
@@ -640,8 +639,7 @@ fn a_check_that_cannot_be_bound_is_not_evaluated_by_the_preflight_probe() {
              CREATE EVENT TRIGGER refuse_binding ON ddl_command_start \
                WHEN TAG IN ('CREATE TABLE', 'CREATE VIEW') EXECUTE FUNCTION public.refuse_binding()",
         );
-        succeeds(d.run(&["plan"]));
-        d.commit();
+        plan_and_commit(&d);
         let plan = d.dir.join("unbound-plan.json");
         let planned = d.run(&["plan", "--db", &connection, "--out", plan.to_str().unwrap()]);
         assert_eq!(code(&planned), 0, "PG{version}: {}", text(&planned));
@@ -704,8 +702,7 @@ fn an_index_policy_or_domain_that_cannot_be_bound_is_refused_before_it_runs() {
                    WHEN TAG IN ('CREATE TABLE', 'CREATE VIEW', 'CREATE DOMAIN') \
                    EXECUTE FUNCTION public.refuse_binding()",
             );
-            succeeds(d.run(&["plan"]));
-            d.commit();
+            plan_and_commit(&d);
             let plan = d.dir.join("nobind-plan.json");
             let planned = d.run(&["plan", "--db", &connection, "--out", plan.to_str().unwrap()]);
             assert_eq!(
@@ -876,8 +873,7 @@ fn a_filtered_unique_index_that_cannot_be_bound_is_not_evaluated_by_the_prefligh
              CREATE EVENT TRIGGER refuse_binding ON ddl_command_start \
                WHEN TAG IN ('CREATE TABLE', 'CREATE VIEW') EXECUTE FUNCTION public.refuse_binding()",
         );
-        succeeds(d.run(&["plan"]));
-        d.commit();
+        plan_and_commit(&d);
         let plan = d.dir.join("unique-plan.json");
         let planned = d.run(&["plan", "--db", &connection, "--out", plan.to_str().unwrap()]);
         assert_eq!(code(&planned), 0, "PG{version}: {}", text(&planned));
@@ -947,8 +943,7 @@ fn binding_an_expression_never_runs_a_constant_call_in_it() {
                 ),
             );
             d.table(declared);
-            succeeds(d.run(&["plan"]));
-            d.commit();
+            plan_and_commit(&d);
             let plan = d.dir.join("const-plan.json");
             let planned = d.run(&["plan", "--db", &connection, "--out", plan.to_str().unwrap()]);
             assert_eq!(code(&planned), 0, "PG{version} {site}: {}", text(&planned));
@@ -1015,8 +1010,7 @@ fn a_column_qualified_with_its_table_is_bound_in_every_expression_site() {
             d.keyed(&connection);
             on_server(&connection, "INSERT INTO app.t VALUES (1, 'a')");
             d.table(declared);
-            succeeds(d.run(&["plan"]));
-            d.commit();
+            plan_and_commit(&d);
             let plan = d.dir.join("qualified-plan.json");
             let planned = d.run(&["plan", "--db", &connection, "--out", plan.to_str().unwrap()]);
             assert_eq!(code(&planned), 0, "PG{version} {site}: {}", text(&planned));
@@ -1097,8 +1091,7 @@ fn a_whole_row_reference_is_bound_as_the_table_it_names_in_every_site_postgres_a
                     ),
                 );
                 d.table(declared);
-                succeeds(d.run(&["plan"]));
-                d.commit();
+                plan_and_commit(&d);
                 let plan = d.dir.join("row-plan.json");
                 let planned =
                     d.run(&["plan", "--db", &connection, "--out", plan.to_str().unwrap()]);
@@ -1155,8 +1148,7 @@ fn a_function_taking_another_composite_type_stays_refused_for_a_whole_row_refere
                SET search_path = pg_catalog AS 'SELECT 1'",
         );
         d.table(&format!("{BASE}checks:\n  ck: 'app.other(t) > 0'\n"));
-        succeeds(d.run(&["plan"]));
-        d.commit();
+        plan_and_commit(&d);
         let plan = d.dir.join("other-plan.json");
         let planned = d.run(&["plan", "--db", &connection, "--out", plan.to_str().unwrap()]);
         assert_eq!(code(&planned), 0, "PG{version}: {}", text(&planned));
@@ -1285,8 +1277,7 @@ fn every_spelling_of_the_table_binds_as_it_does_on_the_real_table_in_every_site(
                         ),
                     );
                     d.table(&declare(value));
-                    succeeds(d.run(&["plan"]));
-                    d.commit();
+                    plan_and_commit(&d);
                     let plan = d.dir.join("spell-plan.json");
                     let planned =
                         d.run(&["plan", "--db", &connection, "--out", plan.to_str().unwrap()]);
@@ -1336,8 +1327,7 @@ fn a_check_with_a_sublink_is_not_admitted_by_the_view_that_binds_it() {
         let d = bootstrapped_demo(&connection, &slug, BASE);
         d.keyed(&connection);
         d.table(&format!("{BASE}checks:\n  ck: '(SELECT 1) > 0'\n"));
-        succeeds(d.run(&["plan"]));
-        d.commit();
+        plan_and_commit(&d);
         let plan = d.dir.join("sublink-plan.json");
         let planned = d.run(&["plan", "--db", &connection, "--out", plan.to_str().unwrap()]);
         let shown = if code(&planned) == 0 {

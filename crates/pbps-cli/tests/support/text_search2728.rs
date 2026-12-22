@@ -14,7 +14,7 @@ use super::{
 use std::collections::BTreeMap;
 use std::process::Output;
 
-use crate::cli_helpers::{declare, no_changes, said};
+use crate::cli_helpers::{declare, no_changes, plan_and_commit, plan_no_dev_and_commit, said};
 use crate::cli_helpers_db::mappings_of;
 
 fn servers(mut check: impl FnMut(&str, &str)) {
@@ -284,8 +284,7 @@ fn every_difference_is_refused_by_name_and_an_undeclared_object_is_left_alone() 
         .unwrap();
         // A new column is a new identity, and a plan against a database is refused while the
         // identity file lags the declarations; the offline plan records it first.
-        succeeds(f.d.run(&["plan", "--no-dev"]));
-        f.d.commit();
+        plan_no_dev_and_commit(&f.d);
         let out = succeeds(f.d.run(&["plan", "--db", f.target()]));
         assert!(said(&out).contains("note"), "{}", said(&out));
         // The column stays declared: taking it back out is a drop, which the offline plan
@@ -478,8 +477,7 @@ fn a_plan_whose_only_object_in_a_schema_is_a_text_search_object_converges_on_the
         "srch.d.textsearch-dictionary.yml",
         "text_search_dictionary: srch.d\ntemplate: pg_catalog.simple\n",
     );
-    succeeds(f.d.run(&["plan"]));
-    f.d.commit();
+    plan_and_commit(&f.d);
     let planned = crate::cli_helpers::ok(f.plan(&[]));
     let text = stdout(&planned);
     assert!(text.contains("Rehearsal: converged on scratch"), "{text}");
@@ -583,8 +581,7 @@ fn declared_text_search_objects_are_created_in_order_and_dropped_with_a_reason()
         declare(&d, "app.docs.textsearch-config.yml", DOCS);
         declare(&d, "app.words.textsearch-dictionary.yml", WORDS);
         declare(&d, "app.articles.yml", ARTICLES);
-        succeeds(d.run(&["plan", "--no-dev"]));
-        d.commit();
+        plan_no_dev_and_commit(&d);
         let path = d.dir.join("search.plan.json");
         succeeds(d.run(&["plan", "--db", db, "--out", path.to_str().unwrap()]));
         let order = subjects(&path);
@@ -787,8 +784,7 @@ fn a_missing_dictionary_is_refused_and_a_server_file_is_named_and_checked_by_the
             "app.syn.textsearch-dictionary.yml",
             &syn("synonym_sample"),
         );
-        succeeds(d.run(&["plan", "--no-dev"]));
-        d.commit();
+        plan_no_dev_and_commit(&d);
         let path = d.dir.join("syn.plan.json");
         let planned = succeeds(d.run(&["plan", "--db", db, "--out", path.to_str().unwrap()]));
         assert!(
@@ -805,8 +801,7 @@ fn a_missing_dictionary_is_refused_and_a_server_file_is_named_and_checked_by_the
         // leaves nothing of it. (`app.syn` stays as it is: changing one is a later part.)
         let gone = syn("no_such_file").replace("app.syn", "app.gone");
         declare(&d, "app.gone.textsearch-dictionary.yml", &gone);
-        succeeds(d.run(&["plan", "--no-dev"]));
-        d.commit();
+        plan_no_dev_and_commit(&d);
         succeeds(d.run(&["plan", "--db", db, "--out", path.to_str().unwrap()]));
         let out = apply_plan(&d, db, &path, false);
         assert_ne!(code(&out), 0, "{}", said(&out));
@@ -866,8 +861,7 @@ fn a_configuration_over_a_package_dictionary_is_retired_with_the_package() {
             "app.sdocs.textsearch-config.yml",
             "text_search_config: app.sdocs\nparser: pg_catalog.default\nmappings:\n  asciiword: [ext.intdict]\n",
         );
-        succeeds(f.d.run(&["plan"]));
-        f.d.commit();
+        plan_and_commit(&f.d);
         succeeds(f.plan(&[]));
         succeeds(f.apply("destructive"));
         assert_eq!(
@@ -976,8 +970,7 @@ fn a_configuration_altered_away_from_a_package_dictionary_frees_the_package() {
             "app.sdocs.textsearch-config.yml",
             &mapping("ext.intdict"),
         );
-        succeeds(f.d.run(&["plan"]));
-        f.d.commit();
+        plan_and_commit(&f.d);
         succeeds(f.plan(&[]));
         succeeds(f.apply("destructive"));
         // The package is given up while the configuration keeps mapping its dictionary: refused,
@@ -1056,15 +1049,13 @@ fn a_staged_create_stopped_after_the_configuration_exists_resumes() {
         d.commit();
         succeeds(d.run(&["baseline", "--db", db, "--reason", "empty database"]));
         declare(&d, "app.words.textsearch-dictionary.yml", WORDS);
-        succeeds(d.run(&["plan", "--no-dev"]));
-        d.commit();
+        plan_no_dev_and_commit(&d);
         let path = d.dir.join("search.plan.json");
         succeeds(d.run(&["plan", "--db", db, "--out", path.to_str().unwrap()]));
         succeeds(apply_plan(&d, db, &path, false));
         // The configuration is the one logical change of the staged plan.
         declare(&d, "app.docs.textsearch-config.yml", DOCS);
-        succeeds(d.run(&["plan", "--no-dev"]));
-        d.commit();
+        plan_no_dev_and_commit(&d);
         succeeds(d.run(&[
             "plan",
             "--db",
@@ -1137,8 +1128,7 @@ fn a_declaration_that_adopts_an_existing_object_is_recorded_and_verifies() {
         declare(&d, "app.docs.textsearch-config.yml", DOCS);
         declare(&d, "app.words.textsearch-dictionary.yml", WORDS);
         declare(&d, "app.articles.yml", ARTICLES);
-        succeeds(d.run(&["plan", "--no-dev"]));
-        d.commit();
+        plan_no_dev_and_commit(&d);
         let path = d.dir.join("search.plan.json");
         succeeds(d.run(&["plan", "--db", db, "--out", path.to_str().unwrap()]));
         // The adopted objects are not in the plan: only the table is made.
@@ -1200,8 +1190,7 @@ fn a_standing_configuration_and_dictionary_are_altered_in_place_and_the_replan_i
         declare(&d, "app.words.textsearch-dictionary.yml", WORDS);
         declare(&d, "app.docs.textsearch-config.yml", DOCS);
         declare(&d, "app.solo.textsearch-dictionary.yml", SOLO);
-        succeeds(d.run(&["plan", "--no-dev"]));
-        d.commit();
+        plan_no_dev_and_commit(&d);
         let path = d.dir.join("alter.plan.json");
         succeeds(d.run(&["plan", "--db", db, "--out", path.to_str().unwrap()]));
         succeeds(apply_plan(&d, db, &path, false));
@@ -1313,8 +1302,7 @@ fn an_alteration_is_refused_when_another_session_changed_the_object_after_the_pl
         declare(&d, "app.words.textsearch-dictionary.yml", WORDS);
         declare(&d, "app.docs.textsearch-config.yml", DOCS);
         declare(&d, "app.solo.textsearch-dictionary.yml", SOLO);
-        succeeds(d.run(&["plan", "--no-dev"]));
-        d.commit();
+        plan_no_dev_and_commit(&d);
         let path = d.dir.join("moved.plan.json");
         succeeds(d.run(&["plan", "--db", db, "--out", path.to_str().unwrap()]));
         succeeds(apply_plan(&d, db, &path, false));
@@ -1471,8 +1459,7 @@ fn what_would_keep_the_old_behaviour_stops_an_alteration_and_a_parser_or_templat
         declare(&d, "app.docs.textsearch-config.yml", DOCS);
         declare(&d, "app.solo.textsearch-dictionary.yml", SOLO);
         declare(&d, "app.articles.yml", ARTICLES);
-        succeeds(d.run(&["plan", "--no-dev"]));
-        d.commit();
+        plan_no_dev_and_commit(&d);
         let path = d.dir.join("stale.plan.json");
         succeeds(d.run(&["plan", "--db", db, "--out", path.to_str().unwrap()]));
         succeeds(apply_plan(&d, db, &path, false));
@@ -1584,8 +1571,7 @@ fn an_opaque_node_behind_a_stored_dependent_gates_an_alteration_and_one_without_
         declare(&d, "app.words.textsearch-dictionary.yml", WORDS);
         declare(&d, "app.docs.textsearch-config.yml", DOCS);
         declare(&d, "app.solo.textsearch-dictionary.yml", SOLO);
-        succeeds(d.run(&["plan", "--no-dev"]));
-        d.commit();
+        plan_no_dev_and_commit(&d);
         let path = d.dir.join("opaque.plan.json");
         succeeds(d.run(&["plan", "--db", db, "--out", path.to_str().unwrap()]));
         succeeds(apply_plan(&d, db, &path, false));
@@ -1775,8 +1761,7 @@ fn a_stored_dependent_behind_an_operator_is_walked_to_its_function() {
         declare(&d, "app.words.textsearch-dictionary.yml", WORDS);
         declare(&d, "app.docs.textsearch-config.yml", DOCS);
         declare(&d, "app.solo.textsearch-dictionary.yml", SOLO);
-        succeeds(d.run(&["plan", "--no-dev"]));
-        d.commit();
+        plan_no_dev_and_commit(&d);
         let path = d.dir.join("operator.plan.json");
         succeeds(d.run(&["plan", "--db", db, "--out", path.to_str().unwrap()]));
         succeeds(apply_plan(&d, db, &path, false));
@@ -1907,8 +1892,7 @@ fn a_staged_mapping_change_of_several_statements_passes_every_checkpoint_and_res
         succeeds(d.run(&["baseline", "--db", db, "--reason", "empty database"]));
         declare(&d, "app.words.textsearch-dictionary.yml", WORDS);
         declare(&d, "app.docs.textsearch-config.yml", DOCS);
-        succeeds(d.run(&["plan", "--no-dev"]));
-        d.commit();
+        plan_no_dev_and_commit(&d);
         let path = d.dir.join("chain.plan.json");
         succeeds(d.run(&["plan", "--db", db, "--out", path.to_str().unwrap()]));
         succeeds(apply_plan(&d, db, &path, false));

@@ -12,6 +12,7 @@ use super::extensions2447_update::{
 };
 use super::rehearsal2379::Options;
 use super::{approved_apply, code, json_output, on_server, succeeds, text_of};
+use crate::cli_helpers::plan_and_commit;
 
 const MOVE: &str = "rename";
 const BOTH: &str = "extension-code,destructive,rename";
@@ -449,8 +450,7 @@ fn a_move_beside_a_resolver_bound_change_is_refused_by_name_and_writes_nothing()
             ),
         )
         .unwrap();
-        succeeds(f.d.run(&["plan"]));
-        f.d.commit();
+        plan_and_commit(&f.d);
         declare(&f, "upd2447", "moved", "1.0");
         let before = entries(&f);
         let planned = f.plan(&[]);

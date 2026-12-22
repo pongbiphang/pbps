@@ -9,6 +9,7 @@ use super::{
     Demo, OwnDatabase, code, generate_key, key_line, on_server, plan_checksum, stderr, stdout,
     succeeds, text_of,
 };
+use crate::cli_helpers::plan_and_commit;
 use pbps_model::adoption::Skipped;
 use pbps_model::{Change, ConstraintChange, IndexChange, PartitionChange, SavedPlan};
 use std::collections::BTreeMap;
@@ -443,8 +444,7 @@ fn a_meeting_rename_and_an_invalid_index_get_no_answer() {
             Err(Skipped::InvalidIndex)
         );
         p.attach("late", "");
-        succeeds(p.d.run(&["plan"]));
-        p.d.commit();
+        plan_and_commit(&p.d);
         let refusals = [Resolver::None, Resolver::Docker(image)].map(|resolver| {
             p.select(resolver);
             let refused = p.run(&["plan", "--env", "prod"]);
@@ -507,8 +507,7 @@ fn a_staged_plan_can_hold_an_attach_that_keeps_every_own_index() {
         let p = Project::new(server, "adopt-staged-answer-1671", TWO_OF_THE_PARENTS);
         let held = p.oid("late_m");
         p.attach("late", "");
-        succeeds(p.d.run(&["plan"]));
-        p.d.commit();
+        plan_and_commit(&p.d);
         let refused = p.run(&["plan", "--env", "prod", "--staged"]);
         assert_ne!(code(&refused), 0, "{}", stdout(&refused));
         assert!(

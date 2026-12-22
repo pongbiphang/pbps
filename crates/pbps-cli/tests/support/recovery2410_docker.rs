@@ -10,7 +10,7 @@ use super::*;
 use std::process::Stdio;
 use std::time::{Duration, Instant};
 
-use crate::cli_helpers::{containers_of, exists, ok, recovered, said};
+use crate::cli_helpers::{containers_of, exists, ok, plan_and_commit, recovered, said};
 
 const TARGET: &str = "PBPS_REC2410D_TARGET";
 const LIMIT: Duration = Duration::from_secs(120);
@@ -44,8 +44,7 @@ impl Fixture {
         write("app.f%28integer%29.function.yml", FUNCTION);
         write("app.v.view.yml", VIEW);
         std::fs::write(d.dir.join("externals.sql"), "SELECT 1;\n").unwrap();
-        succeeds(d.run(&["plan"]));
-        d.commit();
+        plan_and_commit(&d);
         succeeds(d.run(&["bootstrap", "--db", &connection]));
         std::fs::write(
             d.dir.join("pbps.yml"),
@@ -71,8 +70,7 @@ impl Fixture {
                 "  note: {type: text}\n  extra: {type: boolean, nullable: true, default: \"true\"}\n",
             ),
         );
-        succeeds(d.run(&["plan"]));
-        d.commit();
+        plan_and_commit(&d);
         Self { d, own }
     }
 

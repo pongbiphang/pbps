@@ -8,7 +8,7 @@
 use super::rehearsal2379::{Fixture, Kind, Options};
 use super::{Pg, code, on_each_server, on_server, scalar, succeeds, text_of};
 
-use crate::cli_helpers::{no_changes, ok, said};
+use crate::cli_helpers::{no_changes, ok, plan_and_commit, said};
 
 /// The packages' own text, run on the target and on the scratch.
 const PACKAGES: &str = "CREATE SCHEMA IF NOT EXISTS ext; \
@@ -61,8 +61,7 @@ fn adopted(f: &Fixture, packages: &[&str]) {
 /// An offline plan mints the identities a new declaration needs, and the
 /// project commits them: a connected plan computes against what reviewers read.
 fn minted(f: &Fixture) {
-    succeeds(f.d.run(&["plan"]));
-    f.d.commit();
+    plan_and_commit(&f.d);
 }
 
 fn table_file(f: &Fixture) -> String {
@@ -514,8 +513,7 @@ fn a_package_and_its_consumer_are_planned_together_and_the_type_is_proved_after_
              who: {type: ext.citext}\nprimary_key: {name: pk_mail, columns: [id]}\n",
         )
         .unwrap();
-        succeeds(f.d.run(&["plan"]));
-        f.d.commit();
+        plan_and_commit(&f.d);
         ok(f.plan(&[]));
         let plan = saved(&f);
         let at = |needle: &str| {

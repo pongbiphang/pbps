@@ -6,6 +6,7 @@
 //! (measured, `modules.rs`). Before this slice the reader reported the check
 //! as unrepresentable and the plan was refused.
 use super::*;
+use crate::cli_helpers::plan_and_commit;
 
 /// A domain whose check calls `app.ok(text)`, a table of it, and two rows the
 /// current rule accepts. Adopted, so the domain and the function are declared.
@@ -151,8 +152,7 @@ fn a_put_back_table_check_states_its_lock_and_its_rows() {
     d.commit();
     succeeds(d.run(&["baseline", "--db", connection, "--reason", "adopt"]));
     change_rule(&d, "length(t) > 1");
-    succeeds(d.run(&["plan"]));
-    d.commit();
+    plan_and_commit(&d);
     let put_back_cost = |analyzed: bool| {
         let artifact = d.dir.join(format!("plan-{analyzed}.json"));
         let out = succeeds(d.run(&[
@@ -769,8 +769,7 @@ fn a_domain_renamed_while_its_check_is_put_back_is_refused() {
     let t = std::fs::read_to_string(&table).unwrap();
     std::fs::write(&table, t.replace("app.label", "app.tag")).unwrap();
     change_rule(&d, "length(t) > 1");
-    succeeds(d.run(&["plan"]));
-    d.commit();
+    plan_and_commit(&d);
     let refused = d.run(&["plan", "--db", c]);
     assert!(!refused.status.success(), "{}", stdout(&refused));
     let err = stderr(&refused);
@@ -790,15 +789,13 @@ fn a_domain_renamed_while_its_check_is_put_back_is_refused() {
         .collect();
     assert_ne!(kept, declared, "{declared}");
     std::fs::write(&tag, &kept).unwrap();
-    succeeds(d.run(&["plan"]));
-    d.commit();
+    plan_and_commit(&d);
     succeeds(d.run(&["plan", "--db", c]));
     // And the rename alone, with the check kept and the routine as it is.
     std::fs::write(&tag, &declared).unwrap();
     let function = d.dir.join("schema/app.ok%28text%29.function.yml");
     let body = std::fs::read_to_string(&function).unwrap();
     std::fs::write(&function, body.replace("length(t) > 1", "length(t) > 0")).unwrap();
-    succeeds(d.run(&["plan"]));
-    d.commit();
+    plan_and_commit(&d);
     succeeds(d.run(&["plan", "--db", c]));
 }

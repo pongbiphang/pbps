@@ -2,7 +2,7 @@
 //! leave, asking the engine which columns a check reads (ADR-0021, #3442).
 
 use super::*;
-use crate::cli_helpers::ok;
+use crate::cli_helpers::{ok, plan_and_commit};
 
 const BEFORE: &str = "table: app.t\ncolumns:\n  id: {type: integer, nullable: false}\n  \
      price: {type: \"numeric(10,2)\"}\nprimary_key: [id]\n";
@@ -20,14 +20,12 @@ fn a_check_after_a_conversion_is_judged_before_apply_runs_anything(pg: Pg) {
     on_server(db, "CREATE SCHEMA app");
     let d = Demo::new(&format!("replayed-check-{}", pg.major()));
     d.table(BEFORE);
-    succeeds(d.run(&["plan"]));
-    d.commit();
+    plan_and_commit(&d);
     succeeds(d.run(&["bootstrap", "--db", db]));
     on_server(db, "INSERT INTO app.t VALUES (1, 1.50), (2, 2.25)");
     let planned = |predicate: &str, name: &str| {
         d.table(&after(predicate));
-        succeeds(d.run(&["plan"]));
-        d.commit();
+        plan_and_commit(&d);
         let path = d.dir.join(name);
         succeeds(d.run(&["plan", "--db", db, "--out", path.to_str().unwrap()]));
         path
@@ -86,8 +84,7 @@ fn a_key_after_a_conversion_is_refused_before_apply_runs_anything(pg: Pg) {
     on_server(db, "CREATE SCHEMA app");
     let d = Demo::new(&format!("replayed-key-{}", pg.major()));
     d.table(BEFORE);
-    succeeds(d.run(&["plan"]));
-    d.commit();
+    plan_and_commit(&d);
     succeeds(d.run(&["bootstrap", "--db", db]));
     // Distinct as stored, and one value once converted.
     on_server(db, "INSERT INTO app.t VALUES (1, 1.50), (2, 2.25)");
@@ -95,8 +92,7 @@ fn a_key_after_a_conversion_is_refused_before_apply_runs_anything(pg: Pg) {
         "{}unique:\n  uq_price: [price]\n",
         BEFORE.replace("numeric(10,2)", "numeric(10,0)")
     ));
-    succeeds(d.run(&["plan"]));
-    d.commit();
+    plan_and_commit(&d);
     let path = d.dir.join("refused.plan.json");
     succeeds(d.run(&["plan", "--db", db, "--out", path.to_str().unwrap()]));
     // `explain` asks no engine, and lists the key once.

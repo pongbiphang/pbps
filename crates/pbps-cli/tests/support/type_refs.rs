@@ -1,6 +1,6 @@
 //! User-type enablement through the binary, measured on both supported majors.
 use super::*;
-use crate::cli_helpers::succeeded_stderr;
+use crate::cli_helpers::{plan_and_commit, plan_no_dev_and_commit, succeeded_stderr};
 
 fn servers() -> [String; 2] {
     [
@@ -96,8 +96,7 @@ fn existing_enum_domain_and_composite_columns_round_trip_as_scalars_and_arrays()
         }
         let d = Demo::new("refs-roundtrip");
         d.table(&declarations(&("  mood: {type: app.mood, default: \"'happy'::app.mood\"}\n  moods: {type: 'app.mood[]', default: \"'{}'::app.mood[]\"}\n  n: {type: app.positive}\n  ns: {type: 'app.positive[]'}\n  pair: {type: app.pair}\n  pairs: {type: 'app.pair[]'}\n  quoted: {type: '\"Ext\".\"Mood\"'}\n" .to_owned() + &extra)));
-        succeeds(d.run(&["plan"]));
-        d.commit();
+        plan_and_commit(&d);
         succeeds(d.run(&["bootstrap", "--db", db]));
         succeeds(d.run(&["verify", "--db", db]));
         let path = plan(&d, db);
@@ -257,8 +256,7 @@ fn missing_and_shell_types_refuse_before_bootstrap_creates_a_ledger_or_table() {
         on_server(db, "CREATE SCHEMA app");
         let d = Demo::new("refs-missing");
         d.table(&declarations("  mood: {type: app.missing}\n"));
-        succeeds(d.run(&["plan"]));
-        d.commit();
+        plan_and_commit(&d);
         for (setup, message) in [
             ("", "does not exist"),
             ("CREATE TYPE app.missing", "shell type"),
@@ -319,8 +317,7 @@ fn bootstrap_script_boundary(server: &str) {
     std::fs::write(&config, format!("{text}trusted_roles: [{}]\n", role.name)).unwrap();
     let typed = declarations("  n: {type: app.positive, default: \"'1'::app.positive\"}\n");
     d.table(&typed);
-    succeeds(d.run(&["plan"]));
-    d.commit();
+    plan_and_commit(&d);
     for connected in [true, false] {
         for existing in [false, true] {
             let script = d.dir.join(format!("bootstrap-{connected}-{existing}.sql"));
@@ -370,8 +367,7 @@ fn bootstrap_script_boundary(server: &str) {
     let text = std::fs::read_to_string(&config).unwrap();
     std::fs::write(&config, format!("{text}trusted_roles: [{}]\n", role.name)).unwrap();
     plain_demo.table(&declarations(""));
-    succeeds(plain_demo.run(&["plan"]));
-    plain_demo.commit();
+    plan_and_commit(&plain_demo);
     for connected in [false, true] {
         let script = plain_demo.dir.join(format!("plain-{connected}.sql"));
         let mut args = vec!["bootstrap", "--sql", script.to_str().unwrap()];
@@ -439,12 +435,10 @@ fn enum_label_domain_constraint_and_composite_changes_invalidate_saved_type_pins
             on_server(db, &format!("CREATE SCHEMA app; {setup}"));
             let d = Demo::new(&format!("refs-pin-{name}"));
             d.table(&declarations(""));
-            succeeds(d.run(&["plan"]));
-            d.commit();
+            plan_and_commit(&d);
             succeeds(d.run(&["bootstrap", "--db", db]));
             d.table(&declarations("  value: {type: app.value}\n"));
-            succeeds(d.run(&["plan"]));
-            d.commit();
+            plan_and_commit(&d);
             let path = plan(&d, db);
             on_server(db, mutate);
             let out = apply_plan(&d, db, &path, false);
@@ -492,15 +486,13 @@ fn adding_a_domain_over_rows_checks_builtin_code_and_the_saved_trust_list() {
         );
         let d = Demo::new("refs-trust");
         d.table(&declarations(""));
-        succeeds(d.run(&["plan"]));
-        d.commit();
+        plan_and_commit(&d);
         succeeds(d.run(&["bootstrap", "--db", db]));
         on_server(db, "INSERT INTO app.t VALUES (1), (2)");
         d.table(&declarations(
             "  value: {type: app.value, nullable: false}\n",
         ));
-        succeeds(d.run(&["plan"]));
-        d.commit();
+        plan_and_commit(&d);
         let out = d.run(&["plan", "--db", db]);
         assert_ne!(code(&out), 0);
         assert!(
@@ -564,13 +556,11 @@ fn a_user_domain_check_is_never_evaluated_by_planning_an_add_over_rows() {
         );
         let d = Demo::new("refs-inert");
         d.table(&declarations(""));
-        succeeds(d.run(&["plan"]));
-        d.commit();
+        plan_and_commit(&d);
         succeeds(d.run(&["bootstrap", "--db", db]));
         on_server(db, "INSERT INTO app.t VALUES (1), (2)");
         d.table(&declarations("  value: {type: app.trap}\n"));
-        succeeds(d.run(&["plan"]));
-        d.commit();
+        plan_and_commit(&d);
         let before = scalar(db, "SELECT count(*)::bigint FROM public.__pbps_state");
         let out = d.run(&["plan", "--db", db]);
         assert_ne!(code(&out), 0);
@@ -663,8 +653,7 @@ fn a_nonnull_composite_with_null_attributes_satisfies_column_not_null() {
         );
         let d = Demo::new("refs-composite-null");
         d.table(&declarations("  pair: {type: app.pair}\n"));
-        succeeds(d.run(&["plan"]));
-        d.commit();
+        plan_and_commit(&d);
         succeeds(d.run(&["bootstrap", "--db", db]));
         on_server(
             db,
@@ -682,8 +671,7 @@ fn a_nonnull_composite_with_null_attributes_satisfies_column_not_null() {
             0
         );
         d.table(&declarations("  pair: {type: app.pair, nullable: false}\n"));
-        succeeds(d.run(&["plan"]));
-        d.commit();
+        plan_and_commit(&d);
         let path = plan(&d, db);
         succeeds(approved_apply(&d, db, &path, &["--allow", "not-null"]));
         succeeds(d.run(&["verify", "--db", db]));
@@ -702,15 +690,13 @@ fn a_domain_keeps_a_null_default_while_enum_composite_and_array_null_defaults_ar
         );
         let d = Demo::new("refs-null-default");
         d.table(&declarations(""));
-        succeeds(d.run(&["plan"]));
-        d.commit();
+        plan_and_commit(&d);
         succeeds(d.run(&["bootstrap", "--db", db]));
         on_server(db, "INSERT INTO app.t VALUES (1)");
         d.table(&declarations(
             "  value: {type: app.value, default: 'NULL'}\n",
         ));
-        succeeds(d.run(&["plan"]));
-        d.commit();
+        plan_and_commit(&d);
         let path = plan(&d, db);
         succeeds(apply_plan(&d, db, &path, false));
         succeeds(d.run(&["verify", "--db", db]));
@@ -726,8 +712,7 @@ fn a_domain_keeps_a_null_default_while_enum_composite_and_array_null_defaults_ar
             CREATE TYPE app.pair AS (v app.trap); CREATE DOMAIN app.holder AS app.pair");
         opt_in(&d, db, true);
         d.table(&declarations("  value: {type: app.value, default: 'NULL'}\n  holder: {type: app.holder, default: 'NULL'}\n"));
-        succeeds(d.run(&["plan"]));
-        d.commit();
+        plan_and_commit(&d);
         let path = plan(&d, db);
         succeeds(apply_plan(&d, db, &path, false));
         succeeds(d.run(&["verify", "--db", db]));
@@ -741,8 +726,7 @@ fn a_domain_keeps_a_null_default_while_enum_composite_and_array_null_defaults_ar
             normal.push_str(&format!("  {column}: {{type: '{ty}'}}\n"));
         }
         d.table(&declarations(&normal));
-        succeeds(d.run(&["plan"]));
-        d.commit();
+        plan_and_commit(&d);
         let path = plan(&d, db);
         succeeds(apply_plan(&d, db, &path, false));
         succeeds(d.run(&["verify", "--db", db]));
@@ -751,8 +735,7 @@ fn a_domain_keeps_a_null_default_while_enum_composite_and_array_null_defaults_ar
                 &format!("  {column}: {{type: '{ty}'}}\n"),
                 &format!("  {column}: {{type: '{ty}', default: 'NULL'}}\n"),
             )));
-            succeeds(d.run(&["plan"]));
-            d.commit();
+            plan_and_commit(&d);
             // Apply the spelling to the engine, then ask the connected planner.
             on_server(
                 db,
@@ -811,8 +794,7 @@ fn declared_enum_null_defaults_refuse_planning_without_applying_while_domains_co
         // has an external type pin from which sealing could recover its kind.
         for present in [false, true] {
             d.table(&declarations(&erased));
-            succeeds(d.run(&["plan", "--no-dev"]));
-            d.commit();
+            plan_no_dev_and_commit(&d);
             let out = d.run(&["plan", "--db", db, "--out", refused_plan.to_str().unwrap()]);
             assert_ne!(code(&out), 0, "{}", stdout(&out));
             let message = stderr(&out);
@@ -843,8 +825,7 @@ fn declared_enum_null_defaults_refuse_planning_without_applying_while_domains_co
             );
             if !present {
                 d.table(&declarations(normal));
-                succeeds(d.run(&["plan", "--no-dev"]));
-                d.commit();
+                plan_no_dev_and_commit(&d);
                 let path = plan(&d, db);
                 succeeds(apply_plan(&d, db, &path, false));
                 succeeds(d.run(&["verify", "--db", db]));
@@ -897,13 +878,11 @@ fn partition_null_defaults_keep_domains_but_erase_enum_and_composite_constants()
             )
         };
         d.table(&table(""));
-        succeeds(d.run(&["plan"]));
-        d.commit();
+        plan_and_commit(&d);
         succeeds(d.run(&["bootstrap", "--db", db]));
         let domain = "    columns:\n      domain_value: {default: 'NULL'}\n";
         d.table(&table(domain));
-        succeeds(d.run(&["plan"]));
-        d.commit();
+        plan_and_commit(&d);
         let path = plan(&d, db);
         succeeds(apply_plan(&d, db, &path, false));
         succeeds(d.run(&["verify", "--db", db]));
@@ -921,8 +900,7 @@ fn partition_null_defaults_keep_domains_but_erase_enum_and_composite_constants()
             d.table(&table(&format!(
                 "{domain}      {column}: {{default: 'NULL'}}\n"
             )));
-            succeeds(d.run(&["plan"]));
-            d.commit();
+            plan_and_commit(&d);
             on_server(
                 db,
                 &format!("ALTER TABLE app.low ALTER COLUMN {column} SET DEFAULT NULL"),
@@ -966,16 +944,14 @@ fn a_domains_default_populates_a_new_primary_key_without_a_null_projection() {
         on_server(db, "DROP TABLE app.measure");
         let d = Demo::new("refs-default-key");
         d.table(&declarations(""));
-        succeeds(d.run(&["plan"]));
-        d.commit();
+        plan_and_commit(&d);
         succeeds(d.run(&["bootstrap", "--db", db]));
         on_server(db, "INSERT INTO app.t VALUES (1)");
         d.table(
             &declarations("  n: {type: app.default_key, nullable: false}\n")
                 .replace("primary_key: [id]", "primary_key: [n]"),
         );
-        succeeds(d.run(&["plan"]));
-        d.commit();
+        plan_and_commit(&d);
         let path = plan(&d, db);
         succeeds(approved_apply(
             &d,
@@ -1041,12 +1017,10 @@ fn fast_domain_defaults_evaluate_on_empty_tables_and_require_trusted_owners() {
             let d = Demo::new("refs-empty-default");
             d.keyed(db);
             d.table(&declarations(""));
-            succeeds(d.run(&["plan"]));
-            d.commit();
+            plan_and_commit(&d);
             succeeds(d.run(&["bootstrap", "--db", db]));
             d.table(&declarations("  value: {type: app.trap}\n"));
-            succeeds(d.run(&["plan"]));
-            d.commit();
+            plan_and_commit(&d);
             let refused = d.run(&["plan", "--db", db]);
             assert_ne!(
                 code(&refused),
@@ -1112,8 +1086,7 @@ fn a_domain_default_backfills_foreign_keys_but_a_column_default_overrides_it() {
             let parent = "table: app.parent\ncolumns:\n  id: {type: integer, nullable: false}\nprimary_key: [id]\ndata:\n  mode: exact\n  rows:\n";
             let parent_path = d.dir.join("schema/app.parent.yml");
             std::fs::write(&parent_path, format!("{parent}    1: {{}}\n    2: {{}}\n")).unwrap();
-            succeeds(d.run(&["plan"]));
-            d.commit();
+            plan_and_commit(&d);
             succeeds(d.run(&["bootstrap", "--db", db]));
             on_server(db, "INSERT INTO app.t VALUES (10)");
 
@@ -1142,8 +1115,7 @@ fn a_domain_default_backfills_foreign_keys_but_a_column_default_overrides_it() {
             // The row goes in a plan of its own: a key added into a table
             // beside a delete of its rows is refused (DEC-3439.1).
             std::fs::write(&parent_path, format!("{parent}    2: {{}}\n")).unwrap();
-            succeeds(d.run(&["plan"]));
-            d.commit();
+            plan_and_commit(&d);
             let delete = d.dir.join("delete.plan.json");
             succeeds(d.run(&["plan", "--db", db, "--out", delete.to_str().unwrap()]));
             succeeds(approved_apply(&d, db, &delete, &["--allow", "data-delete"]));
@@ -1154,8 +1126,7 @@ fn a_domain_default_backfills_foreign_keys_but_a_column_default_overrides_it() {
                         if explicit_default { ", default: '2'" } else { "" }
                     ))
                 ));
-            succeeds(d.run(&["plan"]));
-            d.commit();
+            plan_and_commit(&d);
             let path = d.dir.join("domain-default-fk.plan.json");
             let planned = d.run(&["plan", "--db", db, "--out", path.to_str().unwrap()]);
             succeeds(planned);
@@ -1226,15 +1197,13 @@ fn a_null_generated_composite_evaluates_no_attribute_domain_check() {
         hand_over(db, &role, "app.seen(integer)");
         let d = Demo::new("refs-generated-null");
         d.table(&declarations(""));
-        succeeds(d.run(&["plan"]));
-        d.commit();
+        plan_and_commit(&d);
         succeeds(d.run(&["bootstrap", "--db", db]));
         on_server(db, "INSERT INTO app.t VALUES (1), (2)");
         let generated =
             "  g: {type: app.pair, generated: {expression: 'NULL::app.pair', stored: true}}\n";
         d.table(&declarations(generated));
-        succeeds(d.run(&["plan"]));
-        d.commit();
+        plan_and_commit(&d);
         opt_in(&d, db, true);
         let path = plan(&d, db);
         assert_eq!(scalar(db, "SELECT count(*)::bigint FROM app.calls"), 0);
@@ -1255,8 +1224,7 @@ fn a_null_generated_composite_evaluates_no_attribute_domain_check() {
         d.table(&declarations(&format!(
             "{generated}  h: {{type: app.pair, default: 'ROW(1)::app.pair'}}\n"
         )));
-        succeeds(d.run(&["plan"]));
-        d.commit();
+        plan_and_commit(&d);
         let refused = d.run(&["plan", "--db", db]);
         assert_ne!(code(&refused), 0);
         assert!(
@@ -1329,8 +1297,7 @@ fn routine_overloads_and_relations_have_distinct_dependency_identities() {
                 )
             };
             std::fs::write(d.dir.join("schema/other.yml"), other).unwrap();
-            succeeds(d.run(&["plan"]));
-            d.commit();
+            plan_and_commit(&d);
             let bootstrap = d.run(&["bootstrap", "--db", db]);
             if managed == "dependency" {
                 assert_ne!(code(&bootstrap), 0);
@@ -1354,8 +1321,7 @@ fn routine_overloads_and_relations_have_distinct_dependency_identities() {
                 // overload/relation must still not count as its dependency.
                 opt_in(&d, db, true);
                 d.table(&declarations("  value: {type: app.value}\n"));
-                succeeds(d.run(&["plan"]));
-                d.commit();
+                plan_and_commit(&d);
                 let reviewed = plan(&d, db);
                 succeeds(apply_plan(&d, db, &reviewed, false));
                 succeeds(d.run(&["verify", "--db", db]));
@@ -1426,14 +1392,12 @@ fn domain_coercions_keep_null_defaults_on_enum_columns_and_partition_overrides()
             )
         };
         d.table(&table(retained[0], retained[0]));
-        succeeds(d.run(&["plan"]));
-        d.commit();
+        plan_and_commit(&d);
         succeeds(d.run(&["bootstrap", "--db", db]));
         for (index, expr) in retained.into_iter().enumerate() {
             if index > 0 {
                 d.table(&table(expr, expr));
-                succeeds(d.run(&["plan"]));
-                d.commit();
+                plan_and_commit(&d);
             }
             let path = plan(&d, db);
             succeeds(apply_plan(&d, db, &path, false));
@@ -1448,8 +1412,7 @@ fn domain_coercions_keep_null_defaults_on_enum_columns_and_partition_overrides()
                 (retained[0], expr, "app.low.override_mood"),
             ] {
                 d.table(&table(parent, partition));
-                succeeds(d.run(&["plan"]));
-                d.commit();
+                plan_and_commit(&d);
                 let out = d.run(&["plan", "--db", db]);
                 assert_ne!(code(&out), 0, "{expr} at {name} on {server}");
                 assert!(
@@ -1533,8 +1496,7 @@ fn empty_array_defaults_evaluate_no_element_domain_check() {
             )
         };
         d.table(&table("", ""));
-        succeeds(d.run(&["plan"]));
-        d.commit();
+        plan_and_commit(&d);
         succeeds(d.run(&["bootstrap", "--db", db]));
         on_server(db, "INSERT INTO app.t VALUES (1), (2)");
         let mut columns = String::new();
@@ -1546,8 +1508,7 @@ fn empty_array_defaults_evaluate_no_element_domain_check() {
                 "      override{index}: {{default: {expr_yaml}}}\n"
             ));
             d.table(&table(&columns, &overrides));
-            succeeds(d.run(&["plan"]));
-            d.commit();
+            plan_and_commit(&d);
             opt_in(&d, db, true);
             let path = plan(&d, db);
             succeeds(apply_plan(&d, db, &path, false));
@@ -1588,8 +1549,7 @@ fn empty_array_defaults_evaluate_no_element_domain_check() {
                 serde_json::to_string(expr).unwrap()
             );
             d.table(&table(&extra, &overrides));
-            succeeds(d.run(&["plan"]));
-            d.commit();
+            plan_and_commit(&d);
             let out = d.run(&["plan", "--db", db]);
             assert_ne!(code(&out), 0, "{expr} on {server}");
             assert!(
@@ -1671,14 +1631,12 @@ fn stored_generated_empty_arrays_evaluate_no_element_domain_check() {
         let text = std::fs::read_to_string(&config).unwrap();
         std::fs::write(&config, format!("{text}trusted_roles: [{}]\n", role.name)).unwrap();
         d.table(&declarations(""));
-        succeeds(d.run(&["plan"]));
-        d.commit();
+        plan_and_commit(&d);
         succeeds(d.run(&["bootstrap", "--db", db]));
         on_server(db, "INSERT INTO app.t VALUES (1), (2)");
         let generated = "  items: {type: 'app.checked[]', generated: {expression: \"'{}'::app.checked[]\", stored: true}}\n";
         d.table(&declarations(generated));
-        succeeds(d.run(&["plan"]));
-        d.commit();
+        plan_and_commit(&d);
         opt_in(&d, db, true);
         let path = plan(&d, db);
         assert_eq!(scalar(db, "SELECT count(*)::bigint FROM app.calls"), 0);
@@ -1699,8 +1657,7 @@ fn stored_generated_empty_arrays_evaluate_no_element_domain_check() {
         d.table(&declarations(&format!(
             "{generated}  refused: {{type: 'app.checked[]', generated: {{expression: \"'{{x}}'::app.checked[]\", stored: true}}}}\n"
         )));
-        succeeds(d.run(&["plan"]));
-        d.commit();
+        plan_and_commit(&d);
         let out = d.run(&["plan", "--db", db]);
         assert_ne!(code(&out), 0);
         assert!(
@@ -1755,15 +1712,13 @@ fn empty_arrays_still_evaluate_outer_domain_checks_and_keep_array_type_ownership
         let d = Demo::new("refs-empty-outer");
         d.keyed(db);
         d.table(&declarations(""));
-        succeeds(d.run(&["plan"]));
-        d.commit();
+        plan_and_commit(&d);
         succeeds(d.run(&["bootstrap", "--db", db]));
         on_server(db, "INSERT INTO app.t VALUES (1), (2)");
         d.table(&declarations(
             "  items: {type: app.outer_array, default: 'ARRAY[]::app.checked[]'}\n",
         ));
-        succeeds(d.run(&["plan"]));
-        d.commit();
+        plan_and_commit(&d);
         let out = d.run(&["plan", "--db", db]);
         assert_ne!(code(&out), 0);
         assert!(
@@ -1787,8 +1742,7 @@ fn empty_arrays_still_evaluate_outer_domain_checks_and_keep_array_type_ownership
         d.table(&declarations(
             "  items: {type: 'app.checked[]', default: 'ARRAY[]::app.checked[]'}\n",
         ));
-        succeeds(d.run(&["plan"]));
-        d.commit();
+        plan_and_commit(&d);
         let out = d.run(&["plan", "--db", db]);
         assert_ne!(code(&out), 0);
         assert!(
@@ -1942,8 +1896,7 @@ fn polymorphic_index_defaults_survive_multiple_domain_layers() {
             indexes.push_str(&format!("  ix_{name}: {{columns: [{name}]}}\n"));
         }
         d.table(&format!("{}{indexes}", declarations(&extra)));
-        succeeds(d.run(&["plan"]));
-        d.commit();
+        plan_and_commit(&d);
         succeeds(d.run(&["bootstrap", "--db", db]));
         succeeds(d.run(&["verify", "--db", db]));
         let next: pbps_model::SavedPlan =
@@ -1954,8 +1907,7 @@ fn polymorphic_index_defaults_survive_multiple_domain_layers() {
             "{}{indexes}  ix_mood_id: {{columns: [mood, id]}}\n",
             declarations(&extra)
         ));
-        succeeds(d.run(&["plan"]));
-        d.commit();
+        plan_and_commit(&d);
         let path = plan(&d, db);
         succeeds(apply_plan(&d, db, &path, false));
         succeeds(d.run(&["verify", "--db", db]));
@@ -2023,8 +1975,7 @@ fn potential_type_paths_are_checked_even_without_an_added_column() {
         );
         let d = Demo::new("potential");
         d.table(&declarations("  n: {type: app.checked}\n"));
-        succeeds(d.run(&["plan"]));
-        d.commit();
+        plan_and_commit(&d);
         succeeds(d.run(&["baseline", "--db", db, "--reason", "existing table"]));
         // No changes at all: eligibility belongs to the referenced type.
         opt_in(&d, db, true);
@@ -2044,8 +1995,7 @@ fn potential_type_paths_are_checked_even_without_an_added_column() {
         d.table(&declarations(
             "  n: {type: app.checked}\n  free: {type: app.free}\n",
         ));
-        succeeds(d.run(&["plan"]));
-        d.commit();
+        plan_and_commit(&d);
         refused_plan(&d, db, "trusted_roles");
         let config = d.dir.join("pbps.yml");
         let text = std::fs::read_to_string(&config).unwrap();
@@ -2073,15 +2023,13 @@ fn root_demo_unowned(db: &str, slug: &str, root: &str) -> Demo {
     let d = Demo::new(slug);
     d.keyed(db);
     d.table(&declarations(""));
-    succeeds(d.run(&["plan"]));
-    d.commit();
+    plan_and_commit(&d);
     succeeds(d.run(&["bootstrap", "--db", db]));
     on_server(db, "INSERT INTO app.t VALUES (1)");
     d.table(&declarations(
         "  n: {type: app.checked, default: \"'X'\"}\n",
     ));
-    succeeds(d.run(&["plan"]));
-    d.commit();
+    plan_and_commit(&d);
     d
 }
 
@@ -2163,16 +2111,14 @@ fn a_resolver_required_plan_is_refused_while_a_type_routine_awaits_review() {
         "view: app.v\ndefinition: SELECT id FROM app.t\n",
     )
     .unwrap();
-    succeeds(d.run(&["plan"]));
-    d.commit();
+    plan_and_commit(&d);
     succeeds(d.run(&["bootstrap", "--db", db]));
     // A column in front of `id` is a change the kept view over `id` cannot be
     // rebound across without the resolver.
     d.table(
         "table: app.t\ncolumns:\n  n: {type: app.checked, default: \"'X'\"}\n  id: {type: integer, nullable: false}\nprimary_key: [id]\n",
     );
-    succeeds(d.run(&["plan"]));
-    d.commit();
+    plan_and_commit(&d);
     leave_with_untrusted_role(db, "resolver-review", "app.root(varchar)");
     opt_in(&d, db, true);
     // Negative: no resolver selected, an ordinary plan.
@@ -2234,8 +2180,7 @@ fn whole_input_path_owners(server: &str) {
     let d = Demo::new("whole-path");
     d.keyed(db);
     d.table(&declarations(""));
-    succeeds(d.run(&["plan"]));
-    d.commit();
+    plan_and_commit(&d);
     succeeds(d.run(&["bootstrap", "--db", db]));
     on_server(db, "INSERT INTO app.t VALUES (1)");
     let config = d.dir.join("pbps.yml");
@@ -2249,8 +2194,7 @@ fn whole_input_path_owners(server: &str) {
     };
     let refused = |reference: &str, object: &str| {
         d.table(&declarations(&format!("  n: {{type: '{reference}'}}\n")));
-        succeeds(d.run(&["plan"]));
-        d.commit();
+        plan_and_commit(&d);
         let path = d.dir.join("untrusted.json");
         let out = d.run(&["plan", "--db", db, "--out", path.to_str().unwrap()]);
         assert_ne!(code(&out), 0, "{reference}: {}", stdout(&out));
@@ -2324,8 +2268,7 @@ fn whole_input_path_owners(server: &str) {
     );
     trust_owner();
     d.table(&declarations("  n: {type: app.bare}\n"));
-    succeeds(d.run(&["plan"]));
-    d.commit();
+    plan_and_commit(&d);
     on_server(
         db,
         &format!(
@@ -2573,13 +2516,11 @@ fn io_coercion_roots_require_source_review(server: &str) {
     let d = Demo::new("io-review");
     d.keyed(db);
     d.table(&declarations(""));
-    succeeds(d.run(&["plan"]));
-    d.commit();
+    plan_and_commit(&d);
     succeeds(d.run(&["bootstrap", "--db", db]));
     on_server(db, "INSERT INTO app.t VALUES (1)");
     d.table(&declarations("  n: {type: app.outer_text}\n"));
-    succeeds(d.run(&["plan"]));
-    d.commit();
+    plan_and_commit(&d);
     refused_plan(&d, db, "pin_type_routines");
     assert_eq!(
         scalar(db, "SELECT is_called::int::bigint FROM app.calls"),
@@ -2809,8 +2750,7 @@ fn staged_transactional_steps_rollback_changed_roots_and_concurrent_indexes_dete
                 "{}strategy: {{online: {online}}}\nindexes:\n  ix_n: {{columns: [n]}}\n",
                 declarations("  n: {type: app.checked, default: \"'X'\"}\n")
             ));
-            succeeds(d.run(&["plan"]));
-            d.commit();
+            plan_and_commit(&d);
             let path = d.dir.join("staged.json");
             succeeds(d.run(&[
                 "plan",
@@ -2892,8 +2832,7 @@ fn immediate_bootstrap_requires_reviewed_plans_for_user_written_type_roots() {
         let d = Demo::new("bootstrap-review");
         opt_in(&d, db, true);
         d.table(&declarations("  n: {type: app.checked}\n"));
-        succeeds(d.run(&["plan"]));
-        d.commit();
+        plan_and_commit(&d);
         let out = d.run(&["bootstrap", "--db", db]);
         assert_ne!(code(&out), 0);
         assert!(
@@ -2930,8 +2869,7 @@ fn partition_review_demo(db: &str) -> Demo {
     let d = Demo::new("partition-source-review");
     opt_in(&d, db, true);
     d.table(&partition_review_declarations(""));
-    succeeds(d.run(&["plan"]));
-    d.commit();
+    plan_and_commit(&d);
     d
 }
 
@@ -2958,8 +2896,7 @@ fn partition_default_parsing_runs_domain_checks_only_after_source_approval() {
         d.table(&partition_review_declarations(
             "    columns:\n      n: {default: \"'{x}'::app.checked[]\"}\n",
         ));
-        succeeds(d.run(&["plan"]));
-        d.commit();
+        plan_and_commit(&d);
         opt_in(&d, db, false);
         refused_plan(&d, db, "pin_type_routines");
         assert_eq!(
@@ -3002,8 +2939,7 @@ fn bootstrap_refuses_before_partition_default_parsing_can_advance_a_sequence() {
         d.table(&partition_review_declarations(
             "    columns:\n      n: {default: \"'{x}'::app.checked[]\"}\n",
         ));
-        succeeds(d.run(&["plan"]));
-        d.commit();
+        plan_and_commit(&d);
         let rehearsal = d.run(&["plan", "--dev", db]);
         assert_ne!(code(&rehearsal), 0);
         assert!(
@@ -3055,15 +2991,13 @@ fn reviewed_domain_defaults_execute_at_ddl_time_but_sql_running_builtins_stay_re
         let d = Demo::new("default-review");
         d.keyed(db);
         d.table(&declarations(""));
-        succeeds(d.run(&["plan"]));
-        d.commit();
+        plan_and_commit(&d);
         succeeds(d.run(&["bootstrap", "--db", db]));
         // Even without rows, ADD COLUMN evaluates this non-volatile expression
         // once. Mark the fixture IMMUTABLE to exercise fast-default evaluation.
         on_server(db, "ALTER FUNCTION app.fill() IMMUTABLE");
         d.table(&declarations("  n: {type: app.checked}\n"));
-        succeeds(d.run(&["plan"]));
-        d.commit();
+        plan_and_commit(&d);
         refused_plan(&d, db, "pin_type_routines");
         assert_eq!(
             scalar(db, "SELECT is_called::int::bigint FROM app.calls"),
@@ -3090,8 +3024,7 @@ fn reviewed_domain_defaults_execute_at_ddl_time_but_sql_running_builtins_stay_re
         d.table(&declarations(
             "  n: {type: app.checked}\n  trap: {type: app.sql_trap}\n",
         ));
-        succeeds(d.run(&["plan"]));
-        d.commit();
+        plan_and_commit(&d);
         refused_plan(&d, db, "runs SQL or code named by its arguments");
     }
 }
@@ -3193,14 +3126,12 @@ fn generated_expression_replacement_rechecks_domains_on_18_and_is_refused_on_16(
             "  n: {{type: app.checked, generated: {{expression: 'id*{}', stored: true}}}}\n",
             if major == 16 { 2 } else { 3 }
         )));
-        succeeds(d.run(&["plan"]));
-        d.commit();
+        plan_and_commit(&d);
         succeeds(d.run(&["baseline", "--db", db, "--reason", "generated fixture"]));
         d.table(&declarations(
             "  n: {type: app.checked, generated: {expression: 'id*4', stored: true}}\n",
         ));
-        succeeds(d.run(&["plan"]));
-        d.commit();
+        plan_and_commit(&d);
         on_server(db, "SELECT setval('app.calls',1,false)");
         refused_plan(&d, db, "pin_type_routines");
         assert_eq!(
@@ -3254,8 +3185,7 @@ fn existing_type_eligibility_covers_metadata_scans_rebuilds_and_baseline_only_re
             );
             let d = Demo::new("operation-eligibility");
             d.table(&declarations("  n: {type: app.checked, default: '7'}\n"));
-            succeeds(d.run(&["plan"]));
-            d.commit();
+            plan_and_commit(&d);
             succeeds(d.run(&["baseline", "--db", db, "--reason", "existing column"]));
             match case {
                 "default"=>d.table(&declarations("  n: {type: app.checked, default: '8'}\n")),
@@ -3268,8 +3198,7 @@ fn existing_type_eligibility_covers_metadata_scans_rebuilds_and_baseline_only_re
                 "create"=>std::fs::write(d.dir.join("schema/new.yml"),"table: app.new\ncolumns:\n  n: {type: app.checked}\n").unwrap(),
                 _=>unreachable!(),
             }
-            succeeds(d.run(&["plan"]));
-            d.commit();
+            plan_and_commit(&d);
             refused_plan(&d, db, "trusted_roles");
             let config = d.dir.join("pbps.yml");
             let text = std::fs::read_to_string(&config).unwrap();
@@ -3319,14 +3248,12 @@ fn an_existing_reference_cannot_be_unpinned_from_a_saved_default_change() {
         d.table(&declarations(
             "  n: {type: app.checked, default: \"'X'\"}\n",
         ));
-        succeeds(d.run(&["plan"]));
-        d.commit();
+        plan_and_commit(&d);
         succeeds(d.run(&["baseline", "--db", db, "--reason", "existing reference"]));
         d.table(&declarations(
             "  n: {type: app.checked, default: \"'Y'\"}\n",
         ));
-        succeeds(d.run(&["plan"]));
-        d.commit();
+        plan_and_commit(&d);
         let path = plan(&d, db);
         let mut saved: pbps_model::SavedPlan =
             serde_json::from_slice(&std::fs::read(&path).unwrap()).unwrap();
@@ -3364,8 +3291,7 @@ fn empty_apply_checks_referenced_type_prerequisites(server: &str) {
     let d = Demo::new("refs-empty-apply");
     opt_in(&d, db, true);
     d.table(&declarations("  n: {type: app.checked}\n"));
-    succeeds(d.run(&["plan"]));
-    d.commit();
+    plan_and_commit(&d);
     succeeds(d.run(&["baseline", "--db", db, "--reason", "existing reference"]));
     let path = plan(&d, db);
     let saved: pbps_model::SavedPlan =
@@ -3443,8 +3369,7 @@ fn empty_apply_checks_referenced_type_prerequisites(server: &str) {
     let d = Demo::new("refs-empty-plain");
     d.keyed(db);
     d.table(&declarations(""));
-    succeeds(d.run(&["plan"]));
-    d.commit();
+    plan_and_commit(&d);
     succeeds(d.run(&["baseline", "--db", db, "--reason", "reference-free table"]));
     let path = plan(&d, db);
     let saved: pbps_model::SavedPlan =

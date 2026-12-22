@@ -10,7 +10,7 @@ use std::collections::BTreeSet;
 use std::process::Stdio;
 use std::time::{Duration, Instant};
 
-use crate::cli_helpers::{ok, recovered, said};
+use crate::cli_helpers::{ok, plan_and_commit, recovered, said};
 
 const TARGET: &str = "PBPS_REC_TARGET";
 const SCRATCH: &str = "PBPS_REC_SCRATCH";
@@ -102,8 +102,7 @@ impl Fixture {
         write("app.f%28integer%29.function.yml", FUNCTION);
         write("app.v.view.yml", VIEW);
         std::fs::write(d.dir.join("externals.sql"), "SELECT 1;\n").unwrap();
-        succeeds(d.run(&["plan"]));
-        d.commit();
+        plan_and_commit(&d);
         succeeds(d.run(&["bootstrap", "--db", &connection]));
         let (account, scratch, cluster) = if supplied {
             let account = Account::new(server, slug);
@@ -138,8 +137,7 @@ impl Fixture {
                 "  note: {type: text}\n  extra: {type: boolean, nullable: true, default: \"true\"}\n",
             ),
         );
-        succeeds(d.run(&["plan"]));
-        d.commit();
+        plan_and_commit(&d);
         Self {
             d,
             own,

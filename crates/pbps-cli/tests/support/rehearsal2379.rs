@@ -10,7 +10,7 @@ use super::*;
 use std::collections::BTreeSet;
 use std::time::{Duration, Instant};
 
-use crate::cli_helpers::said;
+use crate::cli_helpers::{plan_and_commit, said};
 
 const LIMIT: Duration = Duration::from_secs(90);
 
@@ -225,8 +225,7 @@ impl Fixture {
                 ),
             );
         }
-        succeeds(d.run(&["plan"]));
-        d.commit();
+        plan_and_commit(&d);
         succeeds(d.run(&["bootstrap", "--db", &connection]));
         if let Some(sql) = options.target_only {
             on_server(&connection, sql);
@@ -400,8 +399,7 @@ impl Fixture {
             table_with_policy(role, using),
         )
         .unwrap();
-        succeeds(self.d.run(&["plan"]));
-        self.d.commit();
+        plan_and_commit(&self.d);
     }
 
     /// A plan, left running.
@@ -485,8 +483,7 @@ impl Fixture {
             &format!("  note: {{type: text}}\n  extra: {{type: boolean, nullable: true, default: \"{default}\"}}\n"),
         );
         std::fs::write(self.d.dir.join("schema/app.t.yml"), table).unwrap();
-        succeeds(self.d.run(&["plan"]));
-        self.d.commit();
+        plan_and_commit(&self.d);
     }
 
     pub fn artifact(&self) -> std::path::PathBuf {
@@ -1475,8 +1472,7 @@ pub fn a_container_gets_only_the_roles_it_lacks(server: &str) {
         ),
     )
     .unwrap();
-    succeeds(f.d.run(&["plan"]));
-    f.d.commit();
+    plan_and_commit(&f.d);
     crate::cli_helpers::ok(f.plan(&[]));
     assert_eq!(
         f.record()["converged"]["authorization"],

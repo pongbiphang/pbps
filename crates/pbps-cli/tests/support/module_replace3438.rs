@@ -7,6 +7,7 @@ use super::rehearsal1671::{Project, Resolver};
 use super::type_refs::{leave_with_untrusted_role, opt_in};
 use super::{Demo, OwnDatabase};
 use super::{on_server, stderr, stdout, succeeds, text_of};
+use crate::cli_helpers::plan_and_commit;
 
 /// Replaces `from` with `to` in the one declaration that holds it.
 fn edit(project: &Project, from: &str, to: &str) {
@@ -58,8 +59,7 @@ fn replaced_in_place(server: &str, image: &str, engine: &str) {
 
     // With nothing to prove it the edit is the rebuild it has always been,
     // and a rebuild is refused over the tie no declaration holds.
-    succeeds(project.d.run(&["plan"]));
-    project.d.commit();
+    plan_and_commit(&project.d);
     let rebuild_refused = |extra: &[&str]| {
         let mut args = vec!["plan", "--env", "prod"];
         args.extend_from_slice(extra);
@@ -383,15 +383,13 @@ fn a_pending_type_review_is_proved_nothing(server: &str, _image: &str, engine: &
         "view: app.v\ndefinition: SELECT id FROM app.t\n",
     )
     .unwrap();
-    succeeds(d.run(&["plan"]));
-    d.commit();
+    plan_and_commit(&d);
     succeeds(d.run(&["bootstrap", "--db", db]));
     table(&format!(
         "  n: {{type: app.checked, default: \"'X'\"}}\n{id}"
     ));
     routine(601);
-    succeeds(d.run(&["plan"]));
-    d.commit();
+    plan_and_commit(&d);
 
     let listener = std::net::TcpListener::bind("127.0.0.1:0").unwrap();
     let port = listener.local_addr().unwrap().port();

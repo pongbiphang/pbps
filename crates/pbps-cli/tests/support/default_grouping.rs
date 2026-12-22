@@ -1,5 +1,6 @@
 //! DEFAULT is b_expr in a column constraint and CREATE DOMAIN (DEC-2312.1).
 use super::*;
+use crate::cli_helpers::plan_no_dev_and_commit;
 
 // The grammar failures plus ordinary defaults, comments and existing grouping.
 // Expected values are SQL expressions so date/time display settings cannot
@@ -55,8 +56,7 @@ fn planned(d: &Demo, db: &str) -> (PathBuf, pbps_model::SavedPlan) {
 }
 
 fn applied(d: &Demo, db: &str) {
-    succeeds(d.run(&["plan", "--no-dev"]));
-    d.commit();
+    plan_no_dev_and_commit(d);
     let (path, plan) = planned(d, db);
     assert!(!plan.changes.is_empty());
     succeeds(apply_plan(d, db, &path, false));
@@ -144,8 +144,7 @@ fn added_columns(server: &str) {
     on_server(db, "CREATE SCHEMA app");
     let d = Demo::new("defaults2312-add");
     d.table("table: app.t\ncolumns:\n  id: {type: integer}\n");
-    succeeds(d.run(&["plan", "--no-dev"]));
-    d.commit();
+    plan_no_dev_and_commit(&d);
     succeeds(d.run(&["bootstrap", "--db", db]));
     on_server(db, "INSERT INTO app.t VALUES (1)");
     d.table(&columns(false));

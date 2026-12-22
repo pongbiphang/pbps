@@ -9,7 +9,7 @@ use super::{
     scalar, server, stderr, stdout, succeeds, text_of,
 };
 
-use crate::cli_helpers::{said, servers};
+use crate::cli_helpers::{plan_and_commit, plan_no_dev_and_commit, said, servers};
 
 /// A table and three columns with comments, a table with none, one that sits beside an
 /// undeclared column, and a partitioned parent whose partitions differ.
@@ -1335,8 +1335,7 @@ fn constraint_comments_are_set_changed_cleared_and_written_again_after_a_replace
         let file = schema_file(&d, "app.docs.yml");
         let apply = |connection: &str| {
             // A created table needs its identity minted before the commit.
-            succeeds(d.run(&["plan"]));
-            d.commit();
+            plan_and_commit(&d);
             let (plan, sql) = plan_sql(&d, connection);
             succeeds(approved_apply(
                 &d,
@@ -1761,8 +1760,7 @@ fn a_commented_primary_key_does_not_refuse_an_attach_or_a_detach() {
                 files.table
             );
             let apply = |name: &str| {
-                succeeds(d.run(&["plan"]));
-                d.commit();
+                plan_and_commit(&d);
                 let path = d.dir.join(name);
                 let mut plan = vec!["plan", "--db", connection, "--out", path.to_str().unwrap()];
                 let mut extra = MOVE.to_vec();
@@ -1822,8 +1820,7 @@ fn a_commented_primary_key_does_not_refuse_an_attach_or_a_detach() {
                 read(&d, "app.t.yml") + "description: the table\n",
             )
             .unwrap();
-            succeeds(d.run(&["plan"]));
-            d.commit();
+            plan_and_commit(&d);
             let (plan, _) = plan_sql(&d, connection);
             on_server(
                 connection,
@@ -1924,8 +1921,7 @@ fn a_detach_clears_the_comments_it_declares_as_none_and_keeps_the_undeclared() {
                 ),
             )
             .unwrap();
-            succeeds(d.run(&["plan"]));
-            d.commit();
+            plan_and_commit(&d);
             let path = d.dir.join("detach.json");
             let mut plan = vec!["plan", "--db", connection, "--out", path.to_str().unwrap()];
             let mut extra = MOVE.to_vec();
@@ -2279,8 +2275,7 @@ fn type_comments_are_set_changed_cleared_and_kept() {
             "enum: app.plain_enum\nrenamed_from: app.bare",
         );
         std::fs::write(schema_file(&d, bare), text).unwrap();
-        succeeds(d.run(&["plan", "--no-dev"]));
-        d.commit();
+        plan_no_dev_and_commit(&d);
         let sql = apply_edit(&d, connection, false);
         assert!(
             sql.contains("RENAME TO") && !sql.contains("COMMENT ON"),
@@ -2310,8 +2305,7 @@ fn type_comments_are_set_changed_cleared_and_kept() {
             assert!(text.contains(from), "`{from}` is not in:\n{text}");
             std::fs::write(schema_file(&d, file), text.replacen(from, to, 1)).unwrap();
         }
-        succeeds(d.run(&["plan", "--no-dev"]));
-        d.commit();
+        plan_no_dev_and_commit(&d);
         let renaming = said(&succeeds(d.run(&["plan", "--db", connection])));
         assert!(
             renaming.contains("2 comments in the database are not declared"),
@@ -2654,8 +2648,7 @@ fn a_closing_only_resume_holds_a_domain_check_comment_to_the_checkpoint() {
             text.replacen("columns:\n", "columns:\n  extra:\n    type: text\n", 1),
         )
         .unwrap();
-        succeeds(d.run(&["plan", "--no-dev"]));
-        d.commit();
+        plan_no_dev_and_commit(&d);
         // Someone comments the table as the last statement runs: the apply stops there.
         let plan = d.dir.join("closing.json");
         let stopped = stopped_staged(
@@ -3036,8 +3029,7 @@ fn a_comment_changed_while_a_staged_apply_is_paused_refuses_the_resume_before_a_
                 text.replace("app.t", "app.n").replace("t_ix", "n_ix"),
             )
             .unwrap();
-            succeeds(d.run(&["plan", "--no-dev"]));
-            d.commit();
+            plan_no_dev_and_commit(&d);
             // The index's statement fails: the table is there when it runs.
             let plan = d.dir.join("paused.json");
             let stopped = stopped_staged(
@@ -3148,8 +3140,7 @@ fn renamed(d: &Demo, kind: &str, from: &str, to: &str, suffix: &str) {
         text.replacen(&head, &format!("{kind}: {to}\nrenamed_from: {from}\n"), 1),
     )
     .unwrap();
-    succeeds(d.run(&["plan", "--no-dev"]));
-    d.commit();
+    plan_no_dev_and_commit(d);
 }
 
 /// In a rename chain each name is another object's before the apply than after it: the
@@ -3270,8 +3261,7 @@ fn a_baseline_revision_with_two_declarations_of_a_type_does_not_mix_their_commen
     let d = Demo::new("comments-type-duplicate");
     let first = schema_file(&d, "a.type.yml");
     std::fs::write(&first, "enum: app.e\ndescription: first\nvalues: [a]\n").unwrap();
-    succeeds(d.run(&["plan", "--no-dev"]));
-    d.commit();
+    plan_no_dev_and_commit(&d);
     let head = |d: &Demo| {
         let out = std::process::Command::new("git")
             .arg("-C")

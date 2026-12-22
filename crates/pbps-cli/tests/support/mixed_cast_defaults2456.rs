@@ -1,5 +1,6 @@
 //! Catalog-backed row expectations across current and earlier type moves.
 use super::*;
+use crate::cli_helpers::plan_no_dev_and_commit;
 use std::path::Path;
 
 fn change_kind(change: &pbps_model::Change) -> String {
@@ -75,8 +76,7 @@ fn initial(server: &str, ty: &str, default: &str, other: bool) -> (OwnDatabase, 
         )
         .unwrap();
     }
-    succeeds(d.run(&["plan", "--no-dev"]));
-    d.commit();
+    plan_no_dev_and_commit(&d);
     let path = d.dir.join("mixed.plan.json");
     plan(&d, db, &path);
     succeeds(apply(&d, db, &path));
@@ -142,8 +142,7 @@ fn mixed2456_rename_update_delete_use_catalog_defaults_and_converge() {
                 "    ok: {note: c}\n",
                 Some(from),
             );
-            succeeds(d.run(&["plan", "--no-dev"]));
-            d.commit();
+            plan_no_dev_and_commit(&d);
             let planned = plan(&d, db, &path);
             let kinds: Vec<_> = planned
                 .changes
@@ -197,8 +196,7 @@ fn mixed2456_historical_authored_names_survive_later_update_delete_and_insert() 
             "    sad: {note: a}\n    ok: {note: b}\n",
             Some("app.mood"),
         );
-        succeeds(d.run(&["plan", "--no-dev"]));
-        d.commit();
+        plan_no_dev_and_commit(&d);
         let renamed = plan(&d, db, &path);
         assert_eq!(renamed.changes.changes.len(), 1);
         assert!(matches!(
@@ -220,8 +218,7 @@ fn mixed2456_historical_authored_names_survive_later_update_delete_and_insert() 
             "    ok: {note: c}\n    happy: {note: inserted}\n",
             Some("app.mood"),
         );
-        succeeds(d.run(&["plan", "--no-dev"]));
-        d.commit();
+        plan_no_dev_and_commit(&d);
         let rows = plan(&d, db, &path);
         assert!(!rows.changes.changes.iter().any(|c| matches!(
             c.change,
@@ -285,8 +282,7 @@ fn mixed2456_outside_edits_to_updated_deleted_and_null_cells_refuse_and_rollback
                 "    ok: {note: c}\n",
                 Some("app.mood"),
             );
-            succeeds(d.run(&["plan", "--no-dev"]));
-            d.commit();
+            plan_no_dev_and_commit(&d);
             plan(&d, db, &path);
             on_server(db, sql);
             let refused = apply(&d, db, &path);
@@ -331,8 +327,7 @@ fn mixed2456_rename_chains_reused_names_and_new_defaults_keep_their_source_uid()
         .unwrap();
         // Absorb each identity decision in its own source revision, as the
         // existing rename-chain fixture does, without applying either yet.
-        succeeds(d.run(&["plan", "--no-dev"]));
-        d.commit();
+        plan_no_dev_and_commit(&d);
         declare(
             &d,
             "app.feeling",
@@ -341,15 +336,13 @@ fn mixed2456_rename_chains_reused_names_and_new_defaults_keep_their_source_uid()
             "    ok: {note: c}\n    happy: {note: inserted}\n",
             Some("app.mood"),
         );
-        succeeds(d.run(&["plan", "--no-dev"]));
-        d.commit();
+        plan_no_dev_and_commit(&d);
         std::fs::write(
             d.dir.join("schema/reused.type.yml"),
             "enum: app.mood\nvalues: [replacement]\n",
         )
         .unwrap();
-        succeeds(d.run(&["plan", "--no-dev"]));
-        d.commit();
+        plan_no_dev_and_commit(&d);
         let changes = plan(&d, db, &path);
         assert_eq!(
             changes

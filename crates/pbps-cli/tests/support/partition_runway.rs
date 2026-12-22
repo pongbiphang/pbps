@@ -1,5 +1,5 @@
 use super::*;
-use crate::cli_helpers::ok;
+use crate::cli_helpers::{ok, plan_and_commit};
 
 /// `doctor` on a PostgreSQL target holding partitioned tables of every kind
 /// of runway (#1789, DEC-1789.2), through the real CLI and the real engine.
@@ -95,8 +95,7 @@ pub fn check(server: &str, slug: &str) {
         "  wall_2026: {from: ['2026-01-01 00:00:00'], to: ['2027-01-01 00:00:00']}\n",
     );
     succeeds(d.run(&["fmt"]));
-    succeeds(d.run(&["plan"]));
-    d.commit();
+    plan_and_commit(&d);
     succeeds(d.run(&["bootstrap", "--db", &conn]));
     succeeds(d.run(&["verify", "--db", &conn]));
     on_server(
@@ -452,8 +451,7 @@ pub fn check(server: &str, slug: &str) {
         "--until",
         "2027-03-01",
     ]));
-    succeeds(d.run(&["plan"]));
-    d.commit();
+    plan_and_commit(&d);
     succeeds(d.run(&["plan", "--db", &conn, "--out", plan.to_str().unwrap()]));
     succeeds(approved_apply(&d, &conn, &plan, &[]));
     let (_, json) = doctor(&conn);
@@ -624,8 +622,7 @@ pub fn locked(server: &str, slug: &str) {
     )
     .unwrap();
     succeeds(d.run(&["fmt"]));
-    succeeds(d.run(&["plan"]));
-    d.commit();
+    plan_and_commit(&d);
     succeeds(d.run(&["bootstrap", "--db", &conn]));
     on_server(&conn, "INSERT INTO app.t VALUES (1, '2026-12-15')");
     succeeds(d.run(&[
@@ -775,8 +772,7 @@ pub fn fractions(server: &str, slug: &str) {
     )
     .unwrap();
     succeeds(d.run(&["fmt"]));
-    succeeds(d.run(&["plan"]));
-    d.commit();
+    plan_and_commit(&d);
     succeeds(d.run(&["bootstrap", "--db", &conn]));
     succeeds(d.run(&["verify", "--db", &conn]));
     let rows: String = ["ts", "meets", "misses"]
@@ -912,8 +908,7 @@ pub fn integer_ceiling(server: &str, slug: &str) {
     ];
     std::fs::write(d.dir.join("pbps.yml"), "dialect: postgres\n").unwrap();
     succeeds(d.run(&["fmt"]));
-    succeeds(d.run(&["plan"]));
-    d.commit();
+    plan_and_commit(&d);
     succeeds(d.run(&["bootstrap", "--db", &conn]));
     succeeds(d.run(&["verify", "--db", &conn]));
     for (name, held) in ["small", "plain", "big", "exact"].iter().zip(rows) {
@@ -1057,8 +1052,7 @@ pub fn open_ended_declarations(server: &str, slug: &str) {
     parent("numopen", "integer", ints, true);
     std::fs::write(d.dir.join("pbps.yml"), "dialect: postgres\n").unwrap();
     succeeds(d.run(&["fmt"]));
-    succeeds(d.run(&["plan"]));
-    d.commit();
+    plan_and_commit(&d);
     succeeds(d.run(&["bootstrap", "--db", &conn]));
     succeeds(d.run(&["verify", "--db", &conn]));
     on_server(
@@ -1311,8 +1305,7 @@ pub fn row_security(server: &str, slug: &str) {
         .unwrap();
     }
     succeeds(d.run(&["fmt"]));
-    succeeds(d.run(&["plan"]));
-    d.commit();
+    plan_and_commit(&d);
     succeeds(d.run(&["bootstrap", "--db", &conn]));
     for name in parents {
         on_server(

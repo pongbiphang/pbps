@@ -10,7 +10,7 @@ use pbps_model::adoption::{AttachRehearsal, RelationIndex};
 use pbps_model::{Change, PartitionChange, SavedPlan};
 use std::path::{Path, PathBuf};
 
-use crate::cli_helpers::servers;
+use crate::cli_helpers::{plan_and_commit, servers};
 
 /// A plain index as the catalog prints it under an empty search path.
 fn index(name: &str, table: &str, columns: &str) -> RelationIndex {
@@ -85,8 +85,7 @@ impl Project {
         let tree = std::fs::read_to_string(&parent).unwrap();
         std::fs::remove_file(d.dir.join("schema/app.late.yml")).unwrap();
         std::fs::write(&parent, format!("{tree}partitions:\n  late:\n{bound}{own}")).unwrap();
-        succeeds(d.run(&["plan"]));
-        d.commit();
+        plan_and_commit(&d);
         Self { own: database, d }
     }
 

@@ -1,5 +1,6 @@
 //! Connected evidence for the private consumer value interface (DEC-2484.1).
 use super::*;
+use crate::cli_helpers::plan_and_commit;
 
 fn engines(mut run: impl FnMut(&str)) {
     for variable in ["PBPS_TEST_PG_DB", "PBPS_TEST_PG_OLD_DB"] {
@@ -28,8 +29,7 @@ fn domain(d: &Demo, name: &str, base: &str, attributes: &str) {
 }
 fn setup(d: &Demo, connection: &str) {
     config(d, None);
-    succeeds(d.run(&["plan"]));
-    d.commit();
+    plan_and_commit(d);
     on_server(connection, "CREATE SCHEMA app");
     succeeds(d.run(&["bootstrap", "--db", connection]));
 }
@@ -227,8 +227,7 @@ fn required_domain_columns_need_a_whole_value_supply_for_existing_writers() {
             on_server(c, "BEGIN; INSERT INTO app.t(v) VALUES(1); ROLLBACK");
             d.table(&format!("table: app.t\ncolumns:\n  v: {{type: integer}}\n  added: {{type: app.d{explicit}}}\n"));
             // A deployment must use the new column identity reviewed in git.
-            succeeds(d.run(&["plan"]));
-            d.commit();
+            plan_and_commit(&d);
             config(&d, Some(("app.t", true)));
             check(&d, c, expected);
             config(&d, None);
@@ -651,8 +650,7 @@ fn partition_membership_attachment_keeps_the_reader_bound_to_its_effective_colum
             let before = membership_uids(&d, false);
             rejects_null(c, "INSERT INTO app.leaf(id, v) VALUES(1, NULL)");
             membership(&d, true, ty, false);
-            succeeds(d.run(&["plan"]));
-            d.commit();
+            plan_and_commit(&d);
             let after = membership_uids(&d, true);
             assert_eq!(before.0, after.0, "table identity survives attachment");
             assert_ne!(
@@ -695,8 +693,7 @@ fn partition_membership_detachment_keeps_domain_nullability_visible_to_readers()
             rejects_null(c, "INSERT INTO app.leaf(id, v) VALUES(1, NULL)");
             membership(&d, false, "app.d", local_required);
             domain(&d, "d", "integer", "not_null: false\n");
-            succeeds(d.run(&["plan"]));
-            d.commit();
+            plan_and_commit(&d);
             let after = membership_uids(&d, false);
             assert_eq!(before.0, after.0, "table identity survives detachment");
             assert_ne!(

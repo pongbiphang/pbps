@@ -1,4 +1,5 @@
 use super::*;
+use crate::cli_helpers::plan_and_commit;
 
 const TREE: &str = "table: app.ev\ncolumns:\n  id: {type: integer, nullable: false, identity: [1, 1]}\n  ts: {type: date, nullable: false}\npartition_by: [ts]\npartitions:\n  ev_2025: {from: [\"2025-01-01\"], to: [\"2026-01-01\"]}\n";
 
@@ -17,8 +18,7 @@ fn partition_identity_bootstraps_verifies_and_plans_no_changes() {
         on_server(connection, "CREATE SCHEMA app");
         let d = Demo::new("identity1681-bootstrap");
         std::fs::write(d.dir.join("schema/app.ev.yml"), TREE).unwrap();
-        succeeds(d.run(&["plan"]));
-        d.commit();
+        plan_and_commit(&d);
         succeeds(d.run(&["bootstrap", "--db", connection]));
         settled(&d, connection);
         on_server(connection, "INSERT INTO app.ev(ts) VALUES ('2025-06-01')");
@@ -61,8 +61,7 @@ fn partition_identity_pull_with_a_default_partition_round_trips() {
             assert!(partition.columns.is_empty());
             assert!(partition.partition_of.as_ref().unwrap().columns.is_empty());
         }
-        succeeds(d.run(&["plan"]));
-        d.commit();
+        plan_and_commit(&d);
         on_server(tgt, "CREATE SCHEMA app");
         succeeds(d.run(&["bootstrap", "--db", tgt]));
         settled(&d, tgt);
@@ -100,8 +99,7 @@ fn partition_identity_attach_accepts_plain_columns_and_refuses_own_identity() {
         let own_text = ordinary("own", ", identity: [1, 1]");
         std::fs::write(&plain_path, ordinary("plain", "")).unwrap();
         std::fs::write(&own_path, &own_text).unwrap();
-        succeeds(d.run(&["plan"]));
-        d.commit();
+        plan_and_commit(&d);
         succeeds(d.run(&["bootstrap", "--db", connection]));
         let ids = crate::idtree::snapshot(&d.dir);
         std::fs::remove_file(&own_path).unwrap();
@@ -125,8 +123,7 @@ fn partition_identity_attach_accepts_plain_columns_and_refuses_own_identity() {
             format!("{TREE}  plain: {{from: [\"2026-01-01\"], to: [\"2027-01-01\"]}}\n"),
         )
         .unwrap();
-        succeeds(d.run(&["plan"]));
-        d.commit();
+        plan_and_commit(&d);
         on_server(
             connection,
             "INSERT INTO app.plain VALUES (100, '2026-06-01')",

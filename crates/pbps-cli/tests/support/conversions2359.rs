@@ -9,7 +9,7 @@ use super::{
     server, stderr, stdout, succeeds,
 };
 
-use crate::cli_helpers::with_stdin;
+use crate::cli_helpers::{plan_and_commit, with_stdin};
 use crate::cli_helpers_db::executed;
 
 const PARENT: &str = "table: app.p\ncolumns:\n  id: {type: text, nullable: false}\nprimary_key: {name: pk_p, columns: [id]}\n";
@@ -40,8 +40,7 @@ fn bootstrapped_pair(connection: &str, slug: &str, parent: &str, child: &str) ->
     let d = Demo::new(slug);
     put(&d, "app.p.yml", parent);
     put(&d, "app.c.yml", child);
-    succeeds(d.run(&["plan"]));
-    d.commit();
+    plan_and_commit(&d);
     succeeds(d.run(&["bootstrap", "--db", connection]));
     d
 }
@@ -413,8 +412,7 @@ fn a_key_from_a_table_to_itself_is_rebuilt_around_the_conversion() {
         on_server(connection, "CREATE SCHEMA app");
         let d = Demo::new(&slug);
         put(&d, "app.n.yml", tree);
-        succeeds(d.run(&["plan"]));
-        d.commit();
+        plan_and_commit(&d);
         succeeds(d.run(&["bootstrap", "--db", connection]));
         on_server(
             connection,
@@ -510,8 +508,7 @@ fn nonrepeatable_recorded_self_references_apply_with_an_explicit_unchecked_reaso
             on_server(connection, "CREATE SCHEMA app");
             let d = Demo::new(&slug);
             put(&d, "app.t.yml", before);
-            succeeds(d.run(&["plan"]));
-            d.commit();
+            plan_and_commit(&d);
             succeeds(d.run(&["bootstrap", "--db", connection]));
             on_server(connection, "INSERT INTO app.t VALUES ('2020-01-01')");
             put(&d, "app.t.yml", &declared_as(before, ty));

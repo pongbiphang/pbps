@@ -9,7 +9,7 @@ use crate::{
     Demo, OwnDatabase, approved_apply, as_role, code, on_server, succeeds, text_of, try_on_server,
 };
 
-use crate::cli_helpers::{ok, said};
+use crate::cli_helpers::{ok, plan_and_commit, said};
 
 fn servers(mut check: impl FnMut(&str, &str)) {
     for (variable, tag) in [("PBPS_TEST_PG_OLD_DB", "old"), ("PBPS_TEST_PG_DB", "new")] {
@@ -64,8 +64,7 @@ fn declare(d: &Demo, file: &str, body: &str) {
 /// The declarations as they stand, given identities, committed and planned
 /// against `connection`.
 fn planned(d: &Demo, connection: &str, path: &Path) {
-    succeeds(d.run(&["plan"]));
-    d.commit();
+    plan_and_commit(d);
     succeeds(d.run(&["plan", "--db", connection, "--out", path.to_str().unwrap()]));
 }
 
@@ -121,8 +120,7 @@ fn a_deployer_without_usage_is_refused_only_by_a_statement_that_names_the_type()
             );
             let d = Demo::new(&format!("usage3502-{lack}-{tag}"));
             declare(&d, "a.item.yml", ITEM);
-            succeeds(d.run(&["plan"]));
-            d.commit();
+            plan_and_commit(&d);
             succeeds(d.run(&["bootstrap", "--db", connection]));
             on_server(connection, &format!("ALTER TABLE a.item OWNER TO {role}"));
             grant_ledger(connection, role);
@@ -178,8 +176,7 @@ fn a_deployer_without_usage_is_refused_only_by_a_statement_that_names_the_type()
                 "a.item.yml",
                 &format!("{ITEM_WITH_FEE}checks:\n  ck_cast: price > 0::ext.money2\n"),
             );
-            succeeds(d.run(&["plan"]));
-            d.commit();
+            plan_and_commit(&d);
             let planning =
                 ok(d.run(&["plan", "--db", &deploying, "--out", path.to_str().unwrap()]));
             let unbound = format!(
@@ -282,8 +279,7 @@ fn a_row_security_change_on_a_table_the_deployer_does_not_own_is_refused_at_appl
         on_server(connection, "CREATE SCHEMA app");
         let d = Demo::new(&format!("rls3502-{tag}"));
         d.table(PLAIN);
-        succeeds(d.run(&["plan"]));
-        d.commit();
+        plan_and_commit(&d);
         succeeds(d.run(&["bootstrap", "--db", connection]));
         grant_ledger(connection, role);
         on_server(connection, &format!("GRANT USAGE ON SCHEMA app TO {role}"));

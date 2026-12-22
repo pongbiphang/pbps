@@ -5,6 +5,7 @@
 //! tests pin what only the CLI decides: which outcomes write a plan, what the
 //! plan, `explain` and the ledger record, and that nothing runs at apply.
 use super::{Demo, OwnDatabase, code, on_server, stderr, stdout, try_on_server};
+use crate::cli_helpers::plan_and_commit;
 use pbps_model::{SavedPlan, StateSnapshot};
 use sha2::Digest as _;
 use std::path::PathBuf;
@@ -98,16 +99,14 @@ impl Case {
         }
         let d = Demo::new(&slug);
         d.table(&table(pg, false));
-        succeeds(d.run(&["plan"]));
-        d.commit();
+        plan_and_commit(&d);
         crate::cli_helpers::ok(d.run(&["bootstrap", "--db", &connection]));
         on_server(&connection, &format!("INSERT INTO {t}(id) VALUES (1)"));
         let login = format!("{slug}_{}", std::process::id());
         let assertion = Self::create_login(server, &connection, &login, pg);
         // The edit the plan will carry; the declarations change, the target not.
         d.table(&table(pg, true));
-        succeeds(d.run(&["plan"]));
-        d.commit();
+        plan_and_commit(&d);
         Self {
             pg,
             server: server.to_owned(),

@@ -7,7 +7,7 @@ use pbps_model::IdsFile;
 
 use std::process::{Command, Output, Stdio};
 
-use crate::cli_helpers::{ok, succeeded_stderr, with_stdin};
+use crate::cli_helpers::{ok, plan_no_dev_and_commit, succeeded_stderr, with_stdin};
 use crate::cli_helpers_db::executed;
 
 const TEXT: &str = "table: app.t\ncolumns:\n  id: {type: bigint, nullable: false}\n  amount: {type: text}\nprimary_key: {name: pk_t, columns: [id]}\n";
@@ -26,8 +26,7 @@ fn ids(d: &Demo) -> IdsFile {
 fn text_becoming_integer(name: &str) -> Demo {
     let d = Demo::new(name);
     d.table(TEXT);
-    succeeds(d.run(&["plan", "--no-dev"]));
-    d.commit();
+    plan_no_dev_and_commit(&d);
     d.table(INTEGER);
     d
 }
@@ -343,8 +342,7 @@ fn a_column_renamed_in_the_same_plan_is_refused_with_a_request_to_split_it() {
 fn a_dropped_column_takes_its_record_and_an_unknown_column_is_refused() {
     let d = text_becoming_integer("convert2331-drop");
     succeeds(with_stdin(&d, &CONVERT, b"amount::integer"));
-    succeeds(d.run(&["plan", "--no-dev"]));
-    d.commit();
+    plan_no_dev_and_commit(&d);
     d.table("table: app.t\ncolumns:\n  id: {type: bigint, nullable: false}\nprimary_key: {name: pk_t, columns: [id]}\n");
     succeeds(d.run(&["drop", "app.t.amount", "--reason", "retired"]));
     assert!(ids(&d).conversions.is_empty());
@@ -395,8 +393,7 @@ fn convert_is_postgresql_only_and_a_sql_server_project_refuses_a_record() {
 fn a_zone_dependent_change_needs_a_record_and_takes_one_that_names_the_zone() {
     let d = Demo::new("convert2331-zone");
     d.table("table: app.t\ncolumns:\n  id: {type: bigint, nullable: false}\n  ts: {type: timestamp}\nprimary_key: {name: pk_t, columns: [id]}\n");
-    succeeds(d.run(&["plan", "--no-dev"]));
-    d.commit();
+    plan_no_dev_and_commit(&d);
     d.table("table: app.t\ncolumns:\n  id: {type: bigint, nullable: false}\n  ts: {type: timestamptz}\nprimary_key: {name: pk_t, columns: [id]}\n");
     let refused = d.run(&["plan", "--no-dev"]);
     assert_eq!(code(&refused), 2, "{}", stderr(&refused));

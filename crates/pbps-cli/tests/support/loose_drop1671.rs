@@ -8,14 +8,13 @@ use super::{
     Demo, OwnDatabase, approved_apply, on_server, scalar, stderr, stdout, succeeds, text_of,
 };
 
-use crate::cli_helpers::servers;
+use crate::cli_helpers::{plan_and_commit, servers};
 use crate::cli_helpers_db::adopt;
 
 /// Plans the declarations against the database, applies the plan, and holds the
 /// database to them: verified, and nothing left to plan. The script it ran.
 fn applied(d: &Demo, connection: &str, name: &str) -> String {
-    succeeds(d.run(&["plan"]));
-    d.commit();
+    plan_and_commit(d);
     let plan = d.dir.join(format!("{name}.json"));
     let sql = d.dir.join(format!("{name}.sql"));
     succeeds(d.run(&[
