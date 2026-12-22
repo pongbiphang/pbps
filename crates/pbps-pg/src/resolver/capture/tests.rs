@@ -110,6 +110,30 @@ async fn exercise_capture(connection: String) {
         changes.is_empty(),
         "logical capture must ignore fresh physical OIDs: {changes:?}"
     );
+    // The engine's own column option key is no property of the column: a
+    // different number of it, as a recreation or another minor writes, is
+    // equal, and a user's option beside it still differs (DEC-3624.1).
+    conn.execute("UPDATE pg_catalog.pg_attribute SET attoptions = ARRAY['pg_attver=11'] WHERE attrelid = 'app.t'::regclass AND attname = 'id'").await.unwrap();
+    let (stamped, _) = recapture(&mut conn, &original).await.unwrap();
+    conn.execute("UPDATE pg_catalog.pg_attribute SET attoptions = ARRAY['pg_attver=22'] WHERE attrelid = 'app.t'::regclass AND attname = 'id'").await.unwrap();
+    let (_, changes) = recapture(&mut conn, &stamped).await.unwrap();
+    assert!(
+        changes.is_empty(),
+        "another number of the engine's column option key is no change: {changes:?}"
+    );
+    conn.execute("UPDATE pg_catalog.pg_attribute SET attoptions = ARRAY['pg_attver=22', 'n_distinct=5'] WHERE attrelid = 'app.t'::regclass AND attname = 'id'").await.unwrap();
+    let (_, changes) = recapture(&mut conn, &stamped).await.unwrap();
+    assert!(
+        changes
+            .iter()
+            .any(|change| change.change == InputChange::Properties
+                && change
+                    .object
+                    .as_ref()
+                    .is_some_and(|id| id.class == "column")),
+        "a user's column option is still a change: {changes:?}"
+    );
+    conn.execute("UPDATE pg_catalog.pg_attribute SET attoptions = NULL WHERE attrelid = 'app.t'::regclass AND attname = 'id'").await.unwrap();
     // A foreign key's internal RI triggers are named after their own OID.
     // Their identity is the relation, constraint and function, so dropping
     // and re-adding the same key compares equal.

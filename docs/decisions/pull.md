@@ -2504,6 +2504,25 @@ stored order. A column left with nothing is not reported, and its draft writes n
   draft's read is pinned by `the_column_read_leaves_the_engines_own_option_key_out`. On 16.16,
   17.12 and 18.7 themselves it was checked by hand with a release build: `plan --db` and `pull`
   name `n_distinct` alone.
+- **The resolver's capture** fingerprints a column's options through the same name
+  (`without_engine_option` in `resolver/capture/properties.rs`, which calls
+  `engine_column_option_key!()`): the key is dropped from the value, and a column left with
+  none fingerprints as one whose `attoptions` is NULL. It is done on the value in
+  `normalize` and not in the read, because the read hands every field over as the catalog's
+  own `to_jsonb` of the layout's kind and `qualify_layout` compares those kinds. The capture
+  rule stays `postgres-catalog-inputs-v3`: a fingerprint taken where no key is written is
+  unchanged, and one taken on 16.16 or 18.7 before this never equalled its own recreation.
+  Measured on throwaway containers: before this, the 145 `#[ignore]` tests of the `pbps-pg`
+  library passed on 16.15 and 18.6, and on 16.16 and 18.7 one failed,
+  `coherent_inputs_pin_properties_membership_and_actual_bindings`, at "logical capture must
+  ignore fresh physical OIDs" with `Properties` differences on the columns
+  `app.historical.id` and `app.t.id`: a recreated object did not equal itself. With this the
+  test passes on 16.16 and 18.7, and with the call removed it fails again at the same
+  assertion on 16.16 (the run stops there, so 18.7 without it was not reached).
+  Pinned by the unit test
+  `a_columns_options_are_fingerprinted_without_the_engines_own_key` and, live, by the
+  extended `coherent_inputs_pin_properties_membership_and_actual_bindings`, which writes the
+  stored shape with different numbers and expects no change, and a user's `n_distinct` beside
+  it a `Properties` change.
 - **Not changed:** the index columns' operator class parameters read in `catalog.rs`
-  (`attoptions` is NULL on index columns on 16.16), and the resolver's capture, which
-  fingerprints `pg_attribute.attoptions` as a scalar; #3624 stays open for that reader.
+  (`attoptions` is NULL on index columns on 16.16).
