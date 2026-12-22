@@ -4811,3 +4811,87 @@ Only triggers, in this decision: see the last bullet for the indexes.
   refused on `master` with ``the default of `t.y` cannot be evaluated after the
   plan: malformed JSON``, which a prepare does not say. That is a change of what
   the rebuild verdict catches and is left to the maintainer.
+
+<a id="dec-3598-1"></a>
+
+**DEC-3598.1. The before-and-after check evaluates a column default only where the plan writes it, and compiles every other (#3598).**
+This closes the part DEC-3587.1 left "to the maintainer" (maintainer decision of 2026-12-22, the first of three candidates).
+
+- **The question.** A comparison of a database before and after a plan may only ask
+  a question whose answer is the same for two askings of an unchanged schema.
+  `SELECT (<default>)` is not: a default that fails on some evaluations
+  (`abs(CASE WHEN random() > 0 THEN -9223372036854775808 ELSE 1 END)`) or whose
+  answer depends on the connection (`total_changes()`) passes before and fails
+  after, and the plan is refused for a default it never touched.
+- **What is evaluated.** `compare` steps `SELECT (<default>)` for each default in
+  `DefaultsWritten::of(plan)`: a column the plan adds (`AddColumn`), a default it
+  alters to a new value (`AlterColumnDefault` with a default after), and every
+  default of a table it creates (`CreateTable`), by the names the plan leaves
+  (`Renamed`). **Every other default is prepared**, as `Asks::Compiles` prepares
+  all of them. The decision is the plan's typed changes; the text of a default is
+  read by no one. `resolution`, taken ahead of a plan that is not yet known to it,
+  compiles all.
+- **Why the typed changes and not the stored text.** A rebuild's new `CREATE
+  TABLE` repeats every column's default, so "the table is rebuilt" says nothing,
+  and a rename keeps one. Measured through the tool (release build of
+  `origin/master`, bundled library): `n` retyped alone plans `rebuild_table` and
+  `alter_column_type`; the same with a renamed `a` plans `rename_column`,
+  `rebuild_table` and `alter_column_type`; a default changed plans
+  `alter_column_default` as well; a column added plans `add_column`; a rebuild's
+  parts account for all that it changes, so none of its unchanged defaults is
+  named. The stored text did not change across a rebuild in any of 13 spellings
+  (case, spacing, a comment, quotes, signs, hexadecimal, `TRUE`,
+  `current_timestamp`), so a comparison of texts would also have agreed, but it
+  would have to pair a renamed column's two keys and read SQL; the plan already
+  says what it writes.
+- **What it does to the rows measured on `origin/master`** (40 runs each, copies of
+  one file, the default above on table `d`; refused of 40): a rebuild of another
+  table, `plan --no-rehearse` then `apply`: 9; the same with the rehearsal: 14 at
+  `plan` and 6 more at `apply`; an in-place `ADD COLUMN` on another table,
+  `plan --db`: 6; the same, `--no-rehearse` then `apply`: 0 (DEC-3587.1). With a
+  default that fails only after a row was written: refused before this change on an untouched
+  table, on a rebuilt table whose default is unchanged and on a renamed column that
+  keeps it, accepted after it (`a_default_the_plan_leaves_is_not_evaluated_by_the_rehearsal_or_at_apply`,
+  `only_a_default_the_plan_changes_is_evaluated_after_it`).
+- **What is still refused.** A default the plan writes and that fails to run: a
+  default changed to `(json('{'))`, ``the default of `d.a` cannot be evaluated
+  after the plan: malformed JSON``, in the rehearsal and at apply; one written as
+  `(nosuchfunc(1))`, the engine's own words (a prepare gives the same); a column
+  added by a rebuild with a default that fails (`a_default_the_plan_writes_is_evaluated_and_refused_where_it_fails`,
+  `a_written_default_that_fails_always_is_refused_and_an_unchanged_one_is_not`).
+  No plan makes an unchanged default stop compiling (it names no object), so
+  nothing is lost by compiling it.
+- **Names.** The three changes that write a default carry the declared (final)
+  names (the differ builds them from the declared side), and the set keeps them
+  as they stand, through no rename: a name a rename gave up and a new column
+  took again names the new column. The tool does not accept that plan (`pbps
+  intent --rename` refuses it: ``declares both `a` and `b``, and the table twin
+  ``declares `main.d` and ... `main.e```), so the rule is held by a test over
+  hand-built changes (`a_name_a_rename_gave_up_and_a_new_column_took_is_the_new_columns`).
+  The reading lists every kind of change, with no wildcard arm; a rebuild's
+  parts are entries of the plan beside it, so a default only a rebuild's part
+  changes is written (`a_rebuilds_default_is_written_only_by_the_part_that_changes_it`).
+- **A plan that only creates a table is in place, and writes any expression.**
+  Measured on a release build of this change and of `origin/master` alike
+  (identical): a table created with a default `(json('{'))` or
+  `(abs(-9223372036854775808))`: `plan --db` is refused (``malformed JSON``,
+  ``integer overflow``); `plan --no-rehearse` then `apply` applies it, the check
+  of an in-place plan only compiling (DEC-3587.1), and the table then holds a
+  default that fails every insert omitting the column. Not changed here. An
+  in-place `ADD COLUMN` cannot write one: the engine refuses a non-constant
+  default on it (``Cannot add a column with non-constant default``, measured for
+  `(1+2)`, `CURRENT_TIMESTAMP`, `(random())` and the two above on a table with a
+  row), and the plan then writes the column by a rebuild (DEC-3544.6).
+- **The remaining edge, stated.** A volatile default the plan itself writes can
+  still be refused at random: a rebuild that adds a column whose default is
+  `abs(CASE WHEN random() > 0 ...)` passes its evaluation before the commit about
+  half of the time. A plan that writes a default has answered for it. One more
+  difference: the `before` of a rebuild only compiles, so a plan that rewrites a
+  default which always fails into another which always fails is refused where it
+  was silent, because the plan writes a failing default.
+- **Cost.** One statement for each default, as before: 1,000 tables of 10 defaults
+  ask 10,000 statements before the plan and 10,000 after it, whatever the plan
+  writes; a default the plan leaves is prepared where it was stepped, and one it
+  writes is stepped once instead of prepared (`a_default_the_plan_leaves_costs_one_prepare_and_one_the_plan_writes_one_step`:
+  10,000 compiled and none evaluated for no written default, 9,999 and 1 for
+  one).

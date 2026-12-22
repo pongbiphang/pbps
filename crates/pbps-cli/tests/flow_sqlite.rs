@@ -10462,6 +10462,142 @@ fn applied_without_rehearsal(p: &SqliteProject, allow: &str) -> Applied {
     }
 }
 
+/// A default that fails on every evaluation made after a row was written on the
+/// connection and on none before: asked twice of an unchanged schema, it answers
+/// differently, with no chance in it (#3598). The rehearsal's copy starts with
+/// no row written, so it passes before the plan and fails after any plan that
+/// copies a row.
+const FAILS_AFTER_A_WRITE: &str =
+    "(CASE WHEN total_changes() > 0 THEN abs(-9223372036854775808) ELSE 1 END)";
+
+/// `main.d`, whose default of `a` is `default`, and a column `n` of type `n`.
+fn d_yaml(default: &str, n: &str) -> String {
+    format!(
+        "table: main.d\ncolumns:\n  a: {{type: integer, default: \"{default}\"}}\n  n: {{type: {n}}}\n"
+    )
+}
+
+/// `main.o`, a column `n` of type `n`, and `extra` column lines.
+fn o_yaml(n: &str, extra: &str) -> String {
+    format!("table: main.o\ncolumns:\n  n: {{type: {n}}}\n{extra}")
+}
+
+const ROWS_OF_O: &str = "INSERT INTO o VALUES ('7'); INSERT INTO d(a, n) VALUES (5, '7')";
+const RETYPE_REBUILD: &str = "narrowing,table-rebuild";
+
+/// A plan that does not write a column's default does not evaluate it, whatever it
+/// does to the table: a rebuild of another table, a rebuild of its own table, an
+/// in-place column beside it (#3598).
+#[test]
+fn a_default_the_plan_leaves_is_not_evaluated_by_the_rehearsal_or_at_apply() {
+    let base = || {
+        [
+            ("main.d.yml", d_yaml(FAILS_AFTER_A_WRITE, "text")),
+            ("main.o.yml", o_yaml("text", "")),
+        ]
+    };
+    for (tag, changed) in [
+        (
+            "default-left-other-rebuilt",
+            [
+                ("main.d.yml", d_yaml(FAILS_AFTER_A_WRITE, "text")),
+                ("main.o.yml", o_yaml("integer", "")),
+            ],
+        ),
+        (
+            "default-left-own-rebuilt",
+            [
+                ("main.d.yml", d_yaml(FAILS_AFTER_A_WRITE, "integer")),
+                ("main.o.yml", o_yaml("text", "")),
+            ],
+        ),
+        (
+            "default-left-in-place",
+            [
+                ("main.d.yml", d_yaml(FAILS_AFTER_A_WRITE, "text")),
+                ("main.o.yml", o_yaml("text", "  z: {type: integer}\n")),
+            ],
+        ),
+    ] {
+        let p = verdict_project(tag, &base(), ROWS_OF_O, &changed);
+        let rehearsed = p.pbps(&["plan", "--db", p.db_str()]);
+        assert_eq!(
+            code(&rehearsed),
+            0,
+            "{tag}: {}{}",
+            stdout(&rehearsed),
+            stderr(&rehearsed)
+        );
+        let done = applied_without_rehearsal(&p, RETYPE_REBUILD);
+        assert_eq!(done.code, 0, "{tag}: {}", done.said);
+    }
+}
+
+/// Negative of the above: a default the plan writes is still asked, and still
+/// refused where it fails, with the engine's own words, in the rehearsal and at
+/// apply (#3598).
+#[test]
+fn a_default_the_plan_writes_is_evaluated_and_refused_where_it_fails() {
+    let rows = "INSERT INTO o VALUES ('7')";
+    let flat = [
+        ("main.d.yml", d_yaml("1", "text")),
+        ("main.o.yml", o_yaml("text", "")),
+    ];
+    // A column the plan adds with the default, by a rebuild (SQLite adds no such
+    // column in place): the stated edge, a volatile default the plan writes can
+    // still refuse.
+    let p = verdict_project(
+        "default-written-added",
+        &flat,
+        rows,
+        &[
+            ("main.d.yml", d_yaml("1", "text")),
+            (
+                "main.o.yml",
+                o_yaml(
+                    "integer",
+                    &format!("  z: {{type: integer, default: \"{FAILS_AFTER_A_WRITE}\"}}\n"),
+                ),
+            ),
+        ],
+    );
+    let refused = p.pbps(&["plan", "--db", p.db_str()]);
+    assert_ne!(code(&refused), 0);
+    let said = format!("{}{}", stdout(&refused), stderr(&refused));
+    assert!(
+        said.contains("the default of `o.z` cannot be evaluated after the plan: integer overflow"),
+        "{said}"
+    );
+    for (tag, default, words) in [
+        (
+            "default-written-json",
+            "(json('{'))",
+            "the default of `d.a` cannot be evaluated after the plan: malformed JSON",
+        ),
+        (
+            "default-written-missing-function",
+            "(nosuchfunc(1))",
+            "the default of `d.a` cannot be evaluated after the plan: no such function: nosuchfunc",
+        ),
+    ] {
+        let p = verdict_project(
+            tag,
+            &flat,
+            rows,
+            &[
+                ("main.d.yml", d_yaml(default, "text")),
+                ("main.o.yml", o_yaml("text", "")),
+            ],
+        );
+        let refused = p.pbps(&["plan", "--db", p.db_str()]);
+        assert_ne!(code(&refused), 0, "{tag}");
+        let said = format!("{}{}", stdout(&refused), stderr(&refused));
+        assert!(said.contains(words), "{tag}: {said}");
+        let done = applied_without_rehearsal(&p, RETYPE_REBUILD);
+        refused_at_apply(&done, &[words]);
+    }
+}
+
 const NOTHING_APPLIED: &str = "Nothing has been applied — the transaction was rolled back.";
 
 fn refused_at_apply(done: &Applied, words: &[&str]) {
