@@ -7,6 +7,7 @@
 //! exclusion's, which PostgreSQL 16 does not take on a partitioned table.
 use super::rehearsal1671::{Project, Resolver, drops, engines, saved, taken_off};
 use super::{OwnDatabase, code, on_server, stderr, stdout, succeeds, text_of};
+use crate::cli_helpers::plan_and_commit;
 use pbps_model::adoption::{AdditionRehearsal, Skipped, record};
 use pbps_model::{SavedPlan, TableName};
 use std::collections::BTreeMap;
@@ -421,8 +422,7 @@ fn a_staged_plan_can_hold_a_parents_addition_that_drops_nothing() {
         );
         undeclare(&p, "ev_1_m");
         parent_gains(&p, "indexes", "  ev_m:\n    columns: [m]\n");
-        succeeds(p.d.run(&["plan"]));
-        p.d.commit();
+        plan_and_commit(&p.d);
         let refused = p.run(&["plan", "--env", "prod", "--staged"]);
         assert_ne!(code(&refused), 0, "{}", stdout(&refused));
         assert!(
@@ -585,8 +585,7 @@ fn an_own_an_unmanaged_key_references_is_left_standing() {
             "indexes",
             "  ev_u:\n    columns: [k]\n    include: [m]\n    unique: true\n",
         );
-        succeeds(p.d.run(&["plan"]));
-        p.d.commit();
+        plan_and_commit(&p.d);
         let refused = p.run(&["plan", "--env", "prod"]);
         assert_ne!(code(&refused), 0, "{}", stdout(&refused));
         assert!(stderr(&refused).contains("r_fk"), "{}", stderr(&refused));
@@ -815,8 +814,7 @@ fn a_resolvers_bootstrap_plans_a_standing_own_no_copy_takes_the_name_of() {
         assert_eq!(p.parent_of("ev_1_k_idx"), "");
         parent_gains(&p, "indexes", "  ev_m:\n    columns: [m]\n");
         p.select(Resolver::Docker(image));
-        succeeds(p.d.run(&["plan"]));
-        p.d.commit();
+        plan_and_commit(&p.d);
         let out = p.run(&["plan", "--env", "prod"]);
         let said = format!("{}{}", stdout(&out), stderr(&out));
         assert_ne!(code(&out), 0, "{said}");

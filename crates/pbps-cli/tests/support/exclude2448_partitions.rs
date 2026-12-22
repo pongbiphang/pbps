@@ -10,7 +10,7 @@ use super::{
     try_on_server,
 };
 
-use crate::cli_helpers::said;
+use crate::cli_helpers::{plan_and_commit, said};
 use crate::cli_helpers_db::{adopt, recorded};
 
 const BOTH: &[&str] = &["--allow", "destructive", "--allow", "constraint"];
@@ -807,8 +807,7 @@ fn a_partitions_own_exclusion_the_parents_would_take_is_declared_and_one_left_ou
         ),
     )
     .unwrap();
-    succeeds(d.run(&["plan"]));
-    d.commit();
+    plan_and_commit(&d);
     let (plan, script) = plan_sql(&d, connection);
     assert!(
         script.contains("ATTACH PARTITION \"app\".\"late\""),
@@ -1224,8 +1223,7 @@ fn a_partition_of_a_parent_with_an_exclusion_is_detached_and_its_clone_becomes_i
     let p1 = "  ev_1: {from: [\"0\"], to: [\"10\"]}\n";
     let p2 = "  ev_2: {from: [\"10\"], to: [\"20\"]}\n";
     tree(&format!("{p1}{p2}"));
-    succeeds(d.run(&["plan"]));
-    d.commit();
+    plan_and_commit(&d);
     succeeds(d.run(&["bootstrap", "--db", &connection]));
     assert_eq!(clones(&connection), 2);
     on_server(
@@ -1254,8 +1252,7 @@ fn a_partition_of_a_parent_with_an_exclusion_is_detached_and_its_clone_becomes_i
         ),
     )
     .unwrap();
-    succeeds(d.run(&["plan"]));
-    d.commit();
+    plan_and_commit(&d);
     let plan = d.dir.join("plan.json");
     let planned = succeeds(d.run(&["plan", "--db", &connection, "--out", plan.to_str().unwrap()]));
     assert!(
@@ -1826,8 +1823,7 @@ fn a_declared_twin_exclusion_is_kept_through_a_parents_add_an_attach_and_a_rebui
     )
     .unwrap();
     // The table's identity moves into its parent's file by a local plan before the commit.
-    succeeds(d.run(&["plan"]));
-    d.commit();
+    plan_and_commit(&d);
     let (plan, script) = plan_sql(&d, connection);
     assert!(
         before(
@@ -1921,8 +1917,7 @@ fn plan_refused(
     refused: &str,
 ) -> String {
     write(valid);
-    succeeds(d.run(&["plan"]));
-    d.commit();
+    plan_and_commit(d);
     write(refused);
     d.commit();
     let out = d.run(&["plan", "--db", connection]);

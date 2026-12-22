@@ -14,7 +14,7 @@ use pbps_pg::admission::Admission;
 use pbps_pg::data_triggers::{self, Dropped};
 use std::collections::BTreeSet;
 
-use crate::cli_helpers::runtime;
+use crate::cli_helpers::{plan_and_commit, runtime};
 
 /// Every routine the fixture calls, by the identity a refusal shows.
 const ROUTINES: [&str; 11] = [
@@ -2250,8 +2250,7 @@ fn text(out: &Output) -> String {
 
 impl Standing {
     fn plan_now(&self) -> Output {
-        succeeds(self.d.run(&["plan"]));
-        self.d.commit();
+        plan_and_commit(&self.d);
         let _ = std::fs::remove_file(&self.plan);
         self.d.run(&[
             "plan",

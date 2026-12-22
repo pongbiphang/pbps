@@ -9,7 +9,7 @@ use super::{
 };
 use std::path::Path;
 
-use crate::cli_helpers::said;
+use crate::cli_helpers::{plan_and_commit, said};
 
 fn servers(mut check: impl FnMut(&str, &str)) {
     for variable in ["PBPS_TEST_PG_OLD_DB", "PBPS_TEST_PG_DB"] {
@@ -676,8 +676,7 @@ fn a_package_drop_beside_a_resolver_bound_change_is_refused_by_name_and_writes_n
             ),
         )
         .unwrap();
-        succeeds(f.d.run(&["plan"]));
-        f.d.commit();
+        plan_and_commit(&f.d);
         retire(&f.d, "zzz_base", "retire it beside a column");
         f.d.commit();
         let entries = ledger(f.target());

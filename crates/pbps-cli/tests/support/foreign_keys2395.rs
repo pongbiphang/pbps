@@ -3,6 +3,7 @@ use super::{
     Demo, OwnDatabase, approved_apply, bootstrapped_demo, code, connected_artifact, old_server,
     on_server, scalar, server, stderr, stdout, succeeds,
 };
+use crate::cli_helpers::plan_no_dev_and_commit;
 
 use crate::cli_helpers_db::executed;
 
@@ -55,8 +56,7 @@ fn offline_created_and_added_unjoinable_keys_are_named_with_a_repair() {
         let d = Demo::new(&format!("fk2395-offline-refuse-{added}"));
         if added {
             pair(&d, "text", "integer", false);
-            succeeds(d.run(&["plan", "--no-dev"]));
-            d.commit();
+            plan_no_dev_and_commit(&d);
         }
         pair(&d, "text", "integer", true);
         refused(&d, &["plan", "--no-dev"]);
@@ -69,8 +69,7 @@ fn offline_joinable_created_and_added_keys_still_plan() {
         let d = Demo::new(&format!("fk2395-offline-join-{added}"));
         if added {
             pair(&d, "bigint", "integer", false);
-            succeeds(d.run(&["plan", "--no-dev"]));
-            d.commit();
+            plan_no_dev_and_commit(&d);
         }
         pair(&d, "bigint", "integer", true);
         succeeds(d.run(&["plan", "--no-dev"]));

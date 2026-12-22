@@ -1,5 +1,6 @@
 //! Public CLI acceptance of recorded rebuilds on both supported PG majors.
 use super::*;
+use crate::cli_helpers::plan_no_dev_and_commit;
 
 #[test]
 #[ignore = "needs live pg18"]
@@ -696,8 +697,7 @@ fn rebuild2520_probe_cannot_execute_declared_expressions() {
         let d = Demo::new("rebuild2520");
         let before = "table: app.p\ncolumns:\n  k: {type: integer, nullable: false}\n  bucket: {type: integer, nullable: false}\n  payload: {type: integer}\npartition_by: [k]\npartitions:\n  p1: {from: ['0'], to: ['10']}\n";
         std::fs::write(d.dir.join("schema/app.p.yml"), before).unwrap();
-        succeeds(d.run(&["plan", "--no-dev"]));
-        d.commit();
+        plan_no_dev_and_commit(&d);
         succeeds(d.run(&["bootstrap", "--db", own.connection()]));
         on_server(own.connection(), "INSERT INTO app.p(k,bucket) VALUES(1,1)");
         let desired = before.replace("partition_by: [k]", "partition_by: [bucket]");

@@ -1,4 +1,5 @@
 use super::*;
+use crate::cli_helpers::plan_and_commit;
 use pbps_model::Change;
 use pbps_model::ConstraintChange;
 use pbps_model::IndexChange;
@@ -79,8 +80,7 @@ fn saved_rename_dependencies_apply_and_record_only_surviving_objects() {
         for (i, body) in before.iter().enumerate() {
             std::fs::write(d.dir.join(format!("schema/table{i}.yml")), body).unwrap();
         }
-        succeeds(d.run(&["plan"]));
-        d.commit();
+        plan_and_commit(&d);
         succeeds(d.run(&["bootstrap", "--db", connection]));
         for body in &before {
             let name = body

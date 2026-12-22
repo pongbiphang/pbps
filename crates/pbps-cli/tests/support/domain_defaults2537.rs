@@ -1,5 +1,6 @@
 //! Creation-time domain DEFAULT copies remain physical evidence, not authored overrides.
 use super::*;
+use crate::cli_helpers::plan_no_dev_and_commit;
 use pbps_model::TypeValueChange;
 use pbps_model::{Change, ManagedType, SavedPlan, StateSnapshot};
 
@@ -88,8 +89,7 @@ fn copied_defaults_bootstrap_and_keep_their_creation_values_after_base_edits() {
         domain(&d, "other", "app.inner", Some("9"));
         domain(&d, "array_base", "app.inner[]", None);
         d.table("table: app.t\ncolumns:\n  id: {type: integer, nullable: false}\n  a: {type: app.copied}\n  b: {type: app.same}\n  c: {type: app.other}\n  d: {type: app.array_base}\n  e: {type: 'app.inner[]'}\n  f: {type: app.deeper}\n  g: {type: app.inner}\nprimary_key: [id]\n");
-        succeeds(d.run(&["plan", "--no-dev"]));
-        d.commit();
+        plan_no_dev_and_commit(&d);
         succeeds(d.run(&["bootstrap", "--db", db]));
         let state = snapshot(db);
         let copied = "app.copied".parse().unwrap();
@@ -141,16 +141,14 @@ fn copied_defaults_bootstrap_and_keep_their_creation_values_after_base_edits() {
             1
         );
         domain(&d, "fresh", "app.inner", None);
-        succeeds(d.run(&["plan", "--no-dev"]));
-        d.commit();
+        plan_no_dev_and_commit(&d);
         let (path, saved) = plan(&d, db);
         assert_eq!(saved.changes.changes.len(), 1);
         succeeds(apply_plan(&d, db, &path, false));
         assert_default(db, "app.fresh", Some("11"));
         assert!(plan(&d, db).1.changes.is_empty());
         domain(&d, "external_fresh", "ext.base", None);
-        succeeds(d.run(&["plan", "--no-dev"]));
-        d.commit();
+        plan_no_dev_and_commit(&d);
         let (path, saved) = plan(&d, db);
         assert_eq!(saved.changes.changes.len(), 1);
         succeeds(apply_plan(&d, db, &path, false));
@@ -173,8 +171,7 @@ fn explicit_defaults_equal_to_a_copy_are_written_and_can_be_removed() {
         let d = Demo::new("override2537");
         domain(&d, "inner", "integer", Some("7"));
         domain(&d, "outer", "app.inner", None);
-        succeeds(d.run(&["plan", "--no-dev"]));
-        d.commit();
+        plan_no_dev_and_commit(&d);
         succeeds(d.run(&["bootstrap", "--db", db]));
         for value in [Some("7"), Some("9"), None] {
             domain(&d, "outer", "app.inner", value);
@@ -198,8 +195,7 @@ fn explicit_defaults_equal_to_a_copy_are_written_and_can_be_removed() {
         }
         // An unrelated in-place facet must not drop a copied DEFAULT.
         domain(&d, "another", "app.inner", None);
-        succeeds(d.run(&["plan", "--no-dev"]));
-        d.commit();
+        plan_no_dev_and_commit(&d);
         let (path, _) = plan(&d, db);
         succeeds(apply_plan(&d, db, &path, false));
         let file = d.dir.join("schema/app.another.type.yml");
@@ -228,8 +224,7 @@ fn explicit_defaults_equal_to_a_copy_are_written_and_can_be_removed() {
         std::fs::remove_file(d.dir.join("schema/app.another.type.yml")).unwrap();
         std::fs::write(d.dir.join("schema/moved.final.type.yml"),
             "domain: moved.final\nrenamed_from: app.another\ntype: app.inner\nchecks: {positive: 'VALUE > 0'}\n").unwrap();
-        succeeds(d.run(&["plan", "--no-dev"]));
-        d.commit();
+        plan_no_dev_and_commit(&d);
         let path = d.dir.join("staged-copy.plan.json");
         succeeds(d.run(&[
             "plan",

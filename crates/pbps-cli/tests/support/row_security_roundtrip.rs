@@ -1,6 +1,7 @@
 //! The remaining #1172 acceptance cases compare the engine's source with a
 //! bootstrap. Catalog-only equality cannot prove that a policy enforces access.
 
+use crate::cli_helpers::plan_and_commit;
 use crate::{
     Demo, OwnDatabase, Pg, approved_apply, code, connected_artifact, latest_snapshot, on_server,
     psql_script_in, scalar, stderr, stdout, succeeds, try_on_server,
@@ -493,8 +494,7 @@ fn row_security_d_reference_data_refuses_every_nondefault_security_shape() {
         // Keep HEAD valid: each refusal must come from the current invalid
         // declaration, not from a previously committed invalid baseline.
         demo.table(declaration);
-        succeeds(demo.run(&["plan"]));
-        demo.commit();
+        plan_and_commit(&demo);
         let artifact = demo.dir.join("keep.json");
         let script = demo.dir.join("keep.sql");
         for security in [
@@ -547,8 +547,7 @@ fn row_security_d_reference_data_refuses_every_nondefault_security_shape() {
         demo.table(&format!(
             "{declaration}row_security: {{enabled: false, forced: false}}\nrow_policies: {{}}\n"
         ));
-        succeeds(demo.run(&["plan"]));
-        demo.commit();
+        plan_and_commit(&demo);
         succeeds(demo.run(&["bootstrap", "--db", connection]));
         assert_eq!(
             scalar(connection, "SELECT count(*) FROM app.t WHERE id=1"),

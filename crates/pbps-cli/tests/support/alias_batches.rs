@@ -1,5 +1,6 @@
 //! Large declared data must use the ordinary baseline/plan/apply/verify path.
 use super::{Demo, OwnDatabase, apply_plan, code, on_server, scalar, server, stderr, succeeds};
+use crate::cli_helpers::plan_no_dev_and_commit;
 use pbps_model::RowChange;
 use pbps_model::{Change, SavedPlan};
 use serde_json::{Map, Value, json};
@@ -41,8 +42,7 @@ fn large_exact_and_ensure_catalogues_can_be_adopted_planned_and_verified() {
         );
         let d = Demo::new(&format!("alias1805-{mode}"));
         declare(&d, mode, 10000);
-        succeeds(d.run(&["plan", "--no-dev"]));
-        d.commit();
+        plan_no_dev_and_commit(&d);
         succeeds(d.run(&[
             "baseline",
             "--db",
@@ -82,8 +82,7 @@ fn large_catalogues_read_back_inside_bootstrap_and_apply_transactions() {
     on_server(connection, "CREATE SCHEMA app");
     let d = Demo::new("alias1805-write");
     declare(&d, "exact", 10000);
-    succeeds(d.run(&["plan", "--no-dev"]));
-    d.commit();
+    plan_no_dev_and_commit(&d);
     succeeds(d.run(&["bootstrap", "--db", connection]));
     assert_eq!(
         scalar(connection, "SELECT count(*) FROM app.product"),

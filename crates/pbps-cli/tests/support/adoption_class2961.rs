@@ -6,7 +6,7 @@
 //! case runs on both pinned engines.
 use super::{Demo, OwnDatabase, approved_apply, on_server, scalar, stdout, succeeds};
 
-use crate::cli_helpers::servers;
+use crate::cli_helpers::{plan_and_commit, servers};
 
 const SETUP: &str = "CREATE SCHEMA app; \
     CREATE TABLE app.ev (id integer NOT NULL, k integer NOT NULL, n integer) \
@@ -46,8 +46,7 @@ fn a_parent_index_over_an_expression_leaves_a_partitions_own_under_either_class(
             || held("SELECT count(*) FROM pg_inherits WHERE inhrelid = 'app.ev_1_x'::regclass");
 
         let applied = |name: &str| {
-            succeeds(d.run(&["plan"]));
-            d.commit();
+            plan_and_commit(&d);
             let plan = d.dir.join(name);
             succeeds(d.run(&["plan", "--db", &conn, "--out", plan.to_str().unwrap()]));
             succeeds(approved_apply(

@@ -1,5 +1,6 @@
 //! Tracked removals require recorded reasons even when the checkout lost their UIDs.
 use super::*;
+use crate::cli_helpers::plan_no_dev_and_commit;
 use std::collections::BTreeMap;
 
 fn succeeds(output: std::process::Output) -> std::process::Output {
@@ -104,8 +105,7 @@ pub(super) fn check(server: &str, postgres: bool) {
     for (name, text) in &files {
         std::fs::write(directory.join(name), text).unwrap();
     }
-    succeeds(d.run(&["plan", "--no-dev"]));
-    d.commit();
+    plan_no_dev_and_commit(&d);
     let output = Command::new("git")
         .arg("-C")
         .arg(&d.dir)

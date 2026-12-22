@@ -2,6 +2,7 @@
 //! an arriving name only where the engine's record does not rule the binding
 //! out (#2987, DEC-2987.5).
 use super::*;
+use crate::cli_helpers::plan_and_commit;
 
 const TABLES: [(&str, &str); 2] = [
     ("app.t.yml", "table: app.t\ncolumns:\n  id: {type: int}\n"),
@@ -76,8 +77,7 @@ pub(crate) fn a_mention_the_engine_did_not_bind_is_not_rebuilt(server: &str) {
     let d = Demo::new("rebinding2987");
     write(&d, &TABLES);
     write(&d, &MODULES);
-    succeeds(d.run(&["plan"]));
-    d.commit();
+    plan_and_commit(&d);
     succeeds(d.run(&["bootstrap", "--db", connection]));
 
     write(&d, &[ARRIVAL]);

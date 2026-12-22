@@ -2,6 +2,7 @@ use super::{
     Demo, ONE_COLUMN, OwnDatabase, approved_apply, code, on_server, scalar, server, stderr, stdout,
     succeeds,
 };
+use crate::cli_helpers::plan_no_dev_and_commit;
 
 const SPELLING_GUIDANCE: &str = "Different spellings are treated as different zones";
 const LOCK_GUIDANCE: &str = "write-blocking lock while it builds";
@@ -12,8 +13,7 @@ fn partition_rebuild_refusals_name_the_open_tracking_issue_and_keep_their_exit_c
     let base = "table: app.p\ncolumns:\n  k: {type: integer}\n  bucket: {type: integer}\n\
                 partition_by: [k]\npartitions:\n  p1: {from: [0], to: [10]}\n";
     d.table(base);
-    succeeds(d.run(&["plan", "--no-dev"]));
-    d.commit();
+    plan_no_dev_and_commit(&d);
     let clean = succeeds(d.run(&["plan", "--no-dev"]));
     assert!(!stdout(&clean).contains("#2298"));
     assert!(!stderr(&clean).contains("#2298"));
@@ -104,8 +104,7 @@ fn partition_rebuild_refusals_name_the_open_tracking_issue_and_keep_their_exit_c
 fn a_partial_index_keeps_its_emitted_lock_and_success_exit_code() {
     let d = Demo::new("refusal2333-index-sql");
     d.table(ONE_COLUMN);
-    succeeds(d.run(&["plan", "--no-dev"]));
-    d.commit();
+    plan_no_dev_and_commit(&d);
     for (filter, concurrent) in [("    where: id > 0\n", false), ("", true)] {
         d.table(&format!(
             "{ONE_COLUMN}strategy: {{online: true}}\nindexes:\n  ix: \n    columns: [id]\n{filter}"
@@ -139,8 +138,7 @@ fn alias_time_zones_refuse_with_exact_spelling_guidance_and_exit_one() {
         on_server(connection, "CREATE SCHEMA app");
         let d = Demo::new(&format!("refusal2333-zone-{staged}"));
         d.table(ONE_COLUMN);
-        succeeds(d.run(&["plan", "--no-dev"]));
-        d.commit();
+        plan_no_dev_and_commit(&d);
         succeeds(d.run(&["bootstrap", "--db", connection]));
         d.table(&format!("{ONE_COLUMN}indexes:\n  ix: {{columns: [id]}}\n"));
         let plan = d.dir.join("plan.json");
@@ -194,8 +192,7 @@ fn each_drifted_object_prints_three_remedies_without_changing_exit_two_or_json_i
         ONE_COLUMN.replace("app.t", "app.u").replace("pk_t", "pk_u"),
     )
     .unwrap();
-    succeeds(d.run(&["plan", "--no-dev"]));
-    d.commit();
+    plan_no_dev_and_commit(&d);
     succeeds(d.run(&["bootstrap", "--db", connection]));
     let clean = succeeds(d.run(&["verify", "--db", connection]));
     assert!(!stdout(&clean).contains("Three ways out"));
@@ -256,8 +253,7 @@ fn partial_index_estimates_explain_the_write_lock_and_unfiltered_neighbours_do_n
     on_server(connection, "CREATE SCHEMA app");
     let d = Demo::new("refusal2333-cost");
     d.table(ONE_COLUMN);
-    succeeds(d.run(&["plan", "--no-dev"]));
-    d.commit();
+    plan_no_dev_and_commit(&d);
     succeeds(d.run(&["bootstrap", "--db", connection]));
     for (filter, blocked) in [("    where: id > 0\n", true), ("", false)] {
         d.table(&format!(

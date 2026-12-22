@@ -10,7 +10,7 @@ use super::rehearsal2379::{Fixture, Kind, Options};
 use super::{Pg, code, on_each_server, on_server, scalar, succeeds, text_of, try_on_server};
 use std::process::Output;
 
-use crate::cli_helpers::{no_changes, ok, said};
+use crate::cli_helpers::{no_changes, ok, plan_and_commit, said};
 
 /// The packages' own text, run on the target and on the scratch.
 const PACKAGES: &str = "CREATE SCHEMA IF NOT EXISTS ext; \
@@ -88,8 +88,7 @@ fn adopted(f: &Fixture, setup: &str, packages: &[&str]) {
 }
 
 fn minted(f: &Fixture) {
-    succeeds(f.d.run(&["plan"]));
-    f.d.commit();
+    plan_and_commit(&f.d);
 }
 
 fn table_path(f: &Fixture) -> std::path::PathBuf {

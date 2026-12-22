@@ -1,5 +1,6 @@
 //! Every measured accepted-but-different profile is accounted for here.
 use super::*;
+use crate::cli_helpers::plan_and_commit;
 #[path = "partition_moves/manifest.rs"]
 mod manifest;
 use manifest::{Native, Product, Profile, manifest, profiles};
@@ -242,8 +243,7 @@ fn run_profile(
         // managed set. Naming that parent forces the ordinary baseline route
         // to refuse it before recording a partial snapshot.
         std::fs::write(target.dir.join("schema/app.p.yml"),"table: app.p\ncolumns:\n  k: {type: integer, nullable: false}\n  d: {type: integer}\npartition_by: [k]\npartitions:\n  b: {from: [0], to: [10]}\n").unwrap();
-        succeeds(target.run(&["plan"]));
-        target.commit();
+        plan_and_commit(&target);
         let rejected = target.run(&[
             "baseline",
             "--db",
@@ -344,8 +344,7 @@ fn run_profile(
             return Product::BaselineValidate;
         }
         std::fs::write(d.dir.join("schema/app.p.yml"),"table: app.p\ncolumns:\n  k: {type: integer, nullable: false}\n  d: {type: integer}\npartition_by: [k]\npartitions:\n  b: {from: [0], to: [10]}\n").unwrap();
-        succeeds(d.run(&["plan"]));
-        d.commit();
+        plan_and_commit(&d);
         let rejected = d.run(&[
             "baseline",
             "--db",

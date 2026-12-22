@@ -9,7 +9,7 @@
 //! of the pull by name. Each case runs on both pinned engines.
 use super::{Demo, OwnDatabase, approved_apply, code, on_server, scalar, server, stdout, succeeds};
 
-use crate::cli_helpers::{said, servers};
+use crate::cli_helpers::{plan_and_commit, plan_no_dev_and_commit, said, servers};
 
 /// How many of the index's keys at `attnum` carry exactly this `attoptions`
 /// entry: the options are the key's, not the index's `reloptions`.
@@ -225,8 +225,7 @@ fn a_declared_brin_class_with_options_is_created_by_bootstrap_and_read_back() {
         );
         succeeds(d.run(&["validate"]));
         // The identities of the declarations are minted by a plan, before bootstrap.
-        succeeds(d.run(&["plan", "--no-dev"]));
-        d.commit();
+        plan_no_dev_and_commit(&d);
         succeeds(d.run(&["bootstrap", "--db", connection]));
         assert!(
             has_option(connection, "ix", 1, "values_per_range=0x20")
@@ -501,8 +500,7 @@ fn an_own_brin_index_under_other_class_options_than_its_parents_survives_the_att
         );
         std::fs::remove_file(d.dir.join("schema/app.t.yml")).unwrap();
         std::fs::write(&tree, &attached).unwrap();
-        succeeds(d.run(&["plan"]));
-        d.commit();
+        plan_and_commit(&d);
         let script = plan_sql(&d, connection);
         let (drop, attach, create) = (
             script.find("DROP INDEX"),

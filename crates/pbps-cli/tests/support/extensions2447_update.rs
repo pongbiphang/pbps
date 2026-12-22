@@ -10,6 +10,7 @@
 
 use super::rehearsal2379::{Fixture, Kind, Options};
 use super::{approved_apply, code, json_output, on_server, stdout, succeeds, text_of};
+use crate::cli_helpers::{plan_and_commit, plan_no_dev_and_commit};
 
 pub(super) use crate::cli_helpers::said;
 
@@ -375,8 +376,7 @@ fn an_update_beside_a_resolver_bound_change_is_refused_by_name_and_writes_nothin
             ),
         )
         .unwrap();
-        succeeds(f.d.run(&["plan"]));
-        f.d.commit();
+        plan_and_commit(&f.d);
         declare(&f, "upd2447", "ext", "1.1");
         let before = entries(&f);
         let planned = f.plan(&[]);
@@ -421,8 +421,7 @@ fn an_update_waits_for_the_package_its_target_version_requires() {
             "extension: zzz_base\nschema: ext\nversion: \"1.0\"\n",
         )
         .unwrap();
-        succeeds(f.d.run(&["plan", "--no-dev"]));
-        f.d.commit();
+        plan_no_dev_and_commit(&f.d);
         crate::cli_helpers::ok(f.plan(&[]));
         let plan = saved(&f);
         let order: Vec<_> = plan
@@ -715,8 +714,7 @@ fn an_update_waits_for_a_package_only_a_version_on_its_path_requires() {
             "extension: zzz_base\nschema: ext\nversion: \"1.0\"\n",
         )
         .unwrap();
-        succeeds(f.d.run(&["plan", "--no-dev"]));
-        f.d.commit();
+        plan_no_dev_and_commit(&f.d);
         crate::cli_helpers::ok(f.plan(&[]));
         let plan = saved(&f);
         let order: Vec<_> = plan

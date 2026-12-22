@@ -4,7 +4,8 @@
 //! (#3126, DEC-3127.1). PostgreSQL 16 takes no such constraint.
 use super::resolved_attach3075::Project;
 use super::resolved_parent_add3079::refused_beside;
-use super::{code, on_server, scalar, stderr, stdout, succeeds, text_of};
+use super::{code, on_server, scalar, stderr, stdout, text_of};
+use crate::cli_helpers::plan_and_commit;
 
 /// A partitioned `app.ev` with one partition and an expression index, which
 /// makes a change on it one only the resolver can settle.
@@ -97,8 +98,7 @@ fn a_deferrable_exclusion_on_a_partitioned_parent_is_refused_at_plan_on_16() {
     );
     assert_ne!(declared, tree, "nothing was declared:\n{tree}");
     std::fs::write(&path, declared).unwrap();
-    succeeds(p.d.run(&["plan"]));
-    p.d.commit();
+    plan_and_commit(&p.d);
 
     let plan = p.d.dir.join("plan.json");
     let refused = |why: &[&str]| {

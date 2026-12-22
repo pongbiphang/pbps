@@ -3,7 +3,7 @@ use super::{
     Demo, OwnDatabase, approved_apply, code, json_output, on_server, stderr, stdout, succeeds,
     text_of,
 };
-use crate::cli_helpers::ok;
+use crate::cli_helpers::{ok, plan_no_dev_and_commit};
 use std::path::Path;
 
 fn servers(mut check: impl FnMut(&str, &str)) {
@@ -297,8 +297,7 @@ fn legacy_scope_keeps_unheld_packages_out_until_explicit_adoption() {
         );
         let d = Demo::new(&format!("extensions2447-legacy-{slug}"));
         d.table("table: app.t\ncolumns:\n  id: {type: integer}\n");
-        succeeds(d.run(&["plan", "--no-dev"]));
-        d.commit();
+        plan_no_dev_and_commit(&d);
         succeeds(d.run(&[
             "baseline",
             "--db",
@@ -335,8 +334,7 @@ fn legacy_scope_keeps_unheld_packages_out_until_explicit_adoption() {
             "extension: citext\nschema: public\nversion: '1.4'\n",
         )
         .unwrap();
-        succeeds(d.run(&["plan", "--no-dev"]));
-        d.commit();
+        plan_no_dev_and_commit(&d);
         assert_refused(&d, connection, "already installed", "citext");
         succeeds(d.run(&[
             "pull",
@@ -397,8 +395,7 @@ impl ScratchCase {
             "table: ext.ordinary\ncolumns:\n  id: {type: integer}\n  added: {type: integer}\n",
         )
         .unwrap();
-        succeeds(demo.run(&["plan", "--no-dev"]));
-        demo.commit();
+        plan_no_dev_and_commit(&demo);
         Self {
             _database: database,
             scratch,
@@ -570,8 +567,7 @@ fn scratch_bootstrap_does_not_authorize_real_extension_lifecycle_changes() {
         // is rehearsed beside the standing ones, and its members are pinned.
         let path = extension_file(&case.demo, "pgcrypto");
         std::fs::write(&path, "extension: pgcrypto\nschema: ext\nversion: '1.3'\n").unwrap();
-        succeeds(case.demo.run(&["plan", "--no-dev"]));
-        case.demo.commit();
+        plan_no_dev_and_commit(&case.demo);
         ok(case.plan(false));
         let plan: pbps_model::SavedPlan = serde_json::from_slice(
             &std::fs::read(case.demo.dir.join("scratch.plan.json")).unwrap(),
@@ -662,8 +658,7 @@ fn connected_bootstrap_adopts_exact_preinstalled_packages_without_lifecycle_ddl(
             "--extension",
             "plpgsql",
         ]));
-        succeeds(d.run(&["plan", "--no-dev"]));
-        d.commit();
+        plan_no_dev_and_commit(&d);
         let loaded = pbps_load::load_schema_dir(&d.dir.join("schema")).unwrap();
         assert!(loaded.schema.extensions.contains_key("citext"));
         assert!(!loaded.schema.extensions.contains_key("pgcrypto"));

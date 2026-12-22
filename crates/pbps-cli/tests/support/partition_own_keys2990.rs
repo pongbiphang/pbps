@@ -8,6 +8,7 @@ use super::{
     Demo, OwnDatabase, approved_apply, code, json_output, on_server, scalar, server, stdout,
     succeeds,
 };
+use crate::cli_helpers::plan_and_commit;
 
 pub(super) use crate::cli_helpers::said;
 pub(super) use crate::cli_helpers::servers;
@@ -158,8 +159,7 @@ fn a_parents_column_drop_applies_where_no_own_object_is_lost() {
         );
         let applied = |d: &Demo, connection: &str| {
             // A table the declarations add gets its identities from a local plan.
-            succeeds(d.run(&["plan"]));
-            d.commit();
+            plan_and_commit(d);
             let plan = d.dir.join("plan.json");
             succeeds(d.run(&["plan", "--db", connection, "--out", plan.to_str().unwrap()]));
             succeeds(approved_apply(

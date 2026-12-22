@@ -2,6 +2,7 @@ use super::{
     ClusterRoles, Demo, ONE_COLUMN, OwnDatabase, TWO_COLUMNS, approved_apply, code, json_output,
     on_server, scalar, stderr, stdout, succeeds, text_of,
 };
+use crate::cli_helpers::plan_no_dev_and_commit;
 use serde_json::Value;
 
 const ID: &str = "plan.unmanaged-grant";
@@ -75,8 +76,7 @@ fn seed(connection: &str, slug: &str, role: Option<&str>) -> Demo {
         )
         .unwrap();
     }
-    succeeds(d.run(&["plan", "--no-dev"]));
-    d.commit();
+    plan_no_dev_and_commit(&d);
     succeeds(d.run(&[
         "baseline",
         "--db",
@@ -183,8 +183,7 @@ pub fn check(admin: &str) {
             "retain platform-managed role privileges",
         ]));
         d.table(TWO_COLUMNS);
-        succeeds(d.run(&["plan", "--no-dev"]));
-        d.commit();
+        plan_no_dev_and_commit(&d);
         let changed = plan(&d, connection);
         assert_eq!(changed["data"]["changes"], 1);
         assert_eq!(advisories(&changed), expected);
@@ -293,8 +292,7 @@ fn managed_and_outside_controls(admin: &str, role: &str) {
         format!("role: {role}\ngrants:\n  schema::app: [usage]\n  app.t: [select]\n"),
     )
     .unwrap();
-    succeeds(d.run(&["plan", "--no-dev"]));
-    d.commit();
+    plan_no_dev_and_commit(&d);
     let changed = plan(&d, connection);
     assert!(advisories(&changed).is_empty());
     let path = d.dir.join("advisory.plan.json");

@@ -11,7 +11,7 @@
 use super::rehearsal2379::{Fixture, Kind, Options};
 use super::{code, json_output, on_server, plan_checksum, stdout, succeeds, text_of};
 
-use crate::cli_helpers::said;
+use crate::cli_helpers::{plan_and_commit, said};
 
 fn servers(mut check: impl FnMut(&str, &str)) {
     for variable in ["PBPS_TEST_PG_OLD_DB", "PBPS_TEST_PG_DB"] {
@@ -38,8 +38,7 @@ fn declare(f: &Fixture, name: &str, version: &str) {
 }
 
 fn minted(f: &Fixture) {
-    succeeds(f.d.run(&["plan"]));
-    f.d.commit();
+    plan_and_commit(&f.d);
 }
 
 fn saved(f: &Fixture) -> pbps_model::SavedPlan {

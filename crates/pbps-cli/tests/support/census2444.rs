@@ -3,6 +3,7 @@ use super::{
     ClusterRoles, Demo, OwnDatabase, approved_apply, as_role, code, json_output, on_server, scalar,
     stderr, stdout, succeeds, text_of, try_on_server,
 };
+use crate::cli_helpers::plan_no_dev_and_commit;
 use serde_json::Value;
 use std::process::Command;
 
@@ -31,8 +32,7 @@ fn demo(connection: &str, slug: &str, statistics: bool) -> Demo {
             ""
         }
     ));
-    succeeds(d.run(&["plan", "--no-dev"]));
-    d.commit();
+    plan_no_dev_and_commit(&d);
     succeeds(d.run(&[
         "baseline",
         "--db",

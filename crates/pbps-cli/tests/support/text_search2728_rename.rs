@@ -9,7 +9,7 @@ use super::{
 };
 use std::process::Output;
 
-use crate::cli_helpers::{declare, no_changes, said};
+use crate::cli_helpers::{declare, no_changes, plan_no_dev_and_commit, said};
 use crate::cli_helpers_db::mappings_of;
 
 fn servers(mut check: impl FnMut(&str)) {
@@ -101,8 +101,7 @@ fn setup(own: &OwnDatabase, slug: &str, table: bool) -> Demo {
     if table {
         declare(&d, "app.articles.yml", &articles("app.docs", db));
     }
-    succeeds(d.run(&["plan", "--no-dev"]));
-    d.commit();
+    plan_no_dev_and_commit(&d);
     let path = d.dir.join("make.plan.json");
     succeeds(d.run(&["plan", "--db", db, "--out", path.to_str().unwrap()]));
     succeeds(approved_apply(&d, db, &path, &[]));
@@ -135,8 +134,7 @@ fn a_configuration_rename_keeps_its_oid_and_the_dependents_that_name_it_follow()
             &docs("app.notes", Some("app.docs"), "app.words"),
         );
         declare(&d, "app.articles.yml", &articles("app.notes", db));
-        succeeds(d.run(&["plan", "--no-dev"]));
-        d.commit();
+        plan_no_dev_and_commit(&d);
         let path = d.dir.join("rename.plan.json");
         let out = succeeds(d.run(&["plan", "--db", db, "--out", path.to_str().unwrap()]));
         let text = said(&out);
@@ -202,8 +200,7 @@ fn a_configuration_rename_keeps_its_oid_and_the_dependents_that_name_it_follow()
             "app.memo.textsearch-config.yml",
             &docs("app.memo", Some("app.notes"), "app.words"),
         );
-        succeeds(d.run(&["plan", "--no-dev"]));
-        d.commit();
+        plan_no_dev_and_commit(&d);
         let out = succeeds(d.run(&["plan", "--db", db, "--out", path.to_str().unwrap()]));
         assert_eq!(
             subjects(&path),
@@ -252,8 +249,7 @@ fn oid_of(db: &str, table: &str, column: &str, name: &str) -> i64 {
 }
 
 fn plan_to(d: &Demo, db: &str, out: &std::path::Path) -> Output {
-    succeeds(d.run(&["plan", "--no-dev"]));
-    d.commit();
+    plan_no_dev_and_commit(d);
     succeeds(d.run(&["plan", "--db", db, "--out", out.to_str().unwrap()]))
 }
 
@@ -359,8 +355,7 @@ fn a_renamed_dictionary_keeps_its_mappings_and_the_pair_renames_in_one_plan() {
             &docs("app.notes", None, "app.words"),
         );
         // The identities are written offline, where a mapping change cannot be planned.
-        succeeds(d.run(&["plan", "--no-dev"]));
-        d.commit();
+        plan_no_dev_and_commit(&d);
         declare(
             &d,
             "app.notes.textsearch-config.yml",
@@ -420,8 +415,7 @@ fn a_swap_a_chain_a_move_and_a_change_are_refused_and_a_vacated_name_is_reused_i
         succeed_baseline(&d, db);
         declare(&d, "app.a.textsearch-dictionary.yml", &two("app.a", None));
         declare(&d, "app.b.textsearch-dictionary.yml", &two("app.b", None));
-        succeeds(d.run(&["plan", "--no-dev"]));
-        d.commit();
+        plan_no_dev_and_commit(&d);
         let path = d.dir.join("make.plan.json");
         succeeds(d.run(&["plan", "--db", db, "--out", path.to_str().unwrap()]));
         succeeds(approved_apply(&d, db, &path, &[]));
@@ -499,11 +493,9 @@ fn a_swap_a_chain_a_move_and_a_change_are_refused_and_a_vacated_name_is_reused_i
             "app.c.textsearch-dictionary.yml",
             &two("app.c", Some("app.a")),
         );
-        succeeds(d.run(&["plan", "--no-dev"]));
-        d.commit();
+        plan_no_dev_and_commit(&d);
         declare(&d, files[0], &two("app.a", None));
-        succeeds(d.run(&["plan", "--no-dev"]));
-        d.commit();
+        plan_no_dev_and_commit(&d);
         let out = succeeds(d.run(&["plan", "--db", db, "--out", path.to_str().unwrap()]));
         let planned = subjects(&path);
         assert_eq!(

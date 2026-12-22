@@ -7,7 +7,7 @@
 //! row trigger. Each case runs on both pinned engines.
 use super::{Demo, OwnDatabase, approved_apply, code, on_server, scalar, server, stdout, succeeds};
 
-use crate::cli_helpers::said;
+use crate::cli_helpers::{plan_and_commit, said};
 
 fn servers(mut check: impl FnMut(&str, &str)) {
     for (variable, tag) in [("PBPS_TEST_PG_OLD_DB", "old"), ("PBPS_TEST_PG_DB", "new")] {
@@ -52,8 +52,7 @@ fn started(d: &Demo, own: &OwnDatabase) -> String {
     on_server(&connection, "CREATE SCHEMA app");
     std::fs::write(d.dir.join("schema/app.f.function.yml"), FUNCTION).unwrap();
     tree(d, &format!("{P2025}{REST}"));
-    succeeds(d.run(&["plan"]));
-    d.commit();
+    plan_and_commit(d);
     succeeds(d.run(&["bootstrap", "--db", &connection]));
     on_server(
         &connection,
@@ -64,8 +63,7 @@ fn started(d: &Demo, own: &OwnDatabase) -> String {
 
 /// Plan, apply, verify and the follow-up plan, which must be empty.
 fn applied(d: &Demo, connection: &str, name: &str) -> String {
-    succeeds(d.run(&["plan"]));
-    d.commit();
+    plan_and_commit(d);
     let plan = d.dir.join(name);
     let planned = succeeds(d.run(&["plan", "--db", connection, "--out", plan.to_str().unwrap()]));
     let applied = succeeds(approved_apply(d, connection, &plan, &[]));

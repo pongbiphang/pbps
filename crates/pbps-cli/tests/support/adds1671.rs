@@ -15,7 +15,7 @@ use pbps_model::adoption::{AdditionRehearsal, PartitionOwns, RelationIndex};
 use pbps_model::{Change, IndexChange, SavedPlan};
 use std::path::{Path, PathBuf};
 
-use crate::cli_helpers::engines;
+use crate::cli_helpers::{engines, plan_and_commit};
 
 fn servers(mut check: impl FnMut(&str)) {
     engines(|server, _| check(server));
@@ -96,8 +96,7 @@ impl Project {
 
     /// The connected plan of the declarations, and what planning printed.
     fn plan(&self, name: &str, extra: &[&str]) -> (PathBuf, String) {
-        succeeds(self.d.run(&["plan"]));
-        self.d.commit();
+        plan_and_commit(&self.d);
         let path = self.d.dir.join(format!("{name}.json"));
         let mut args = vec![
             "plan",

@@ -6,6 +6,7 @@
 //! outside it.
 use super::rehearsal1671::Project;
 use super::{Pg, code, on_server, scalar, stderr, stdout, succeeds, text_of};
+use crate::cli_helpers::plan_and_commit;
 
 const COLUMNS: &str = "(k integer NOT NULL, n integer NOT NULL)";
 
@@ -245,8 +246,7 @@ fn uncrossed(pg: Pg) {
 fn refused(p: &Project, shape: &Shape, named: bool, pairs: &[&str]) {
     let before = keys(p, shape.table);
     detach(p, shape, named);
-    succeeds(p.d.run(&["plan"]));
-    p.d.commit();
+    plan_and_commit(&p.d);
     let path = p.d.dir.join("refused.json");
     let out = p.run(&["plan", "--env", "prod", "--out", path.to_str().unwrap()]);
     let said = format!("{}{}", stdout(&out), stderr(&out));
@@ -360,8 +360,7 @@ fn keys_crossed_over_different_columns_are_refused_on_pg16() {
          unique:\n  late_uq_new: [k]\n",
     )
     .unwrap();
-    succeeds(p.d.run(&["plan"]));
-    p.d.commit();
+    plan_and_commit(&p.d);
     let out = p.run(&["plan", "--env", "prod"]);
     let said = format!("{}{}", stdout(&out), stderr(&out));
     assert_ne!(code(&out), 0, "{said}");

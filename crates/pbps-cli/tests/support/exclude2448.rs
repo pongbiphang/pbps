@@ -9,7 +9,7 @@ use super::{
     try_on_server,
 };
 
-use crate::cli_helpers::{said, servers};
+use crate::cli_helpers::{plan_and_commit, said, servers};
 
 const SETUP: &str = "CREATE SCHEMA app; \
     CREATE TABLE app.booking (id integer PRIMARY KEY, room integer NOT NULL, \
@@ -131,8 +131,7 @@ fn an_exclusion_constraint_round_trips_is_added_behind_its_risk_and_enforces() {
         .unwrap();
         // An offline plan mints the new table's identities, and the project
         // commits them: a connected plan computes against what reviewers read.
-        succeeds(d.run(&["plan"]));
-        d.commit();
+        plan_and_commit(&d);
         let sql = d.dir.join("slot.sql");
         succeeds(d.run(&[
             "plan",

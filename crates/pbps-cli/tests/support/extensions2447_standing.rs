@@ -9,7 +9,7 @@
 use super::extensions2447_update::{declare, held, said};
 use super::rehearsal2379::{Fixture, Kind, Options};
 use super::{Pg, code, on_server, stdout, succeeds};
-use crate::cli_helpers::ok;
+use crate::cli_helpers::{ok, plan_and_commit};
 
 const ALLOW: &str = "extension-code,destructive";
 
@@ -513,8 +513,7 @@ fn a_use_added_where_an_updated_package_is_moved_to_is_refused() {
         ] {
             assert_ne!(added, standing, "{standing}");
             std::fs::write(&path, added).unwrap();
-            succeeds(f.d.run(&["plan"]));
-            f.d.commit();
+            plan_and_commit(&f.d);
             let out = f.plan(&[]);
             assert_ne!(code(&out), 0, "{named}: {}", said(&out));
             assert!(

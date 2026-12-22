@@ -8,7 +8,7 @@ use super::{
 };
 use std::process::Output;
 
-use crate::cli_helpers::said;
+use crate::cli_helpers::{plan_and_commit, said};
 
 /// `pg_trgm` installed and declared by nobody, with every way a table can use
 /// it: an index, an exclusion, a partitioned index and a partition's own index
@@ -157,8 +157,7 @@ fn a_left_out_exclusion_keeps_its_constraint_name(d: &Demo, connection: &str) {
 
     // Negative: the same name on a table that holds no constraint of it.
     std::fs::write(&parts, format!("{parts_was}{}", check("docs_title_excl"))).unwrap();
-    succeeds(d.run(&["plan"]));
-    d.commit();
+    plan_and_commit(d);
     let plan = d.dir.join("elsewhere.json");
     let plan_path = plan.to_str().unwrap();
     succeeds(d.run(&["plan", "--db", connection, "--out", plan_path]));
@@ -377,8 +376,7 @@ fn applies_a_column(d: &Demo, connection: &str, column: &str, staged: bool) -> O
     let table = std::fs::read_to_string(&path).unwrap();
     let added = format!("columns:\n  {column}:\n    type: text\n");
     std::fs::write(&path, table.replacen("columns:\n", &added, 1)).unwrap();
-    succeeds(d.run(&["plan"]));
-    d.commit();
+    plan_and_commit(d);
     let plan = d.dir.join(format!("{column}.json"));
     let plan_path = plan.to_str().unwrap();
     let mut planning = vec!["plan", "--db", connection, "--out", plan_path];
