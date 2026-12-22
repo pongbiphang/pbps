@@ -9,6 +9,7 @@
 //! security follow every module, an exclusion constraint is its own step, and
 //! a view's index is held with the whole view.
 use super::{Demo, OwnDatabase, code, on_server, plan_checksum, stderr, stdout};
+use crate::cli_helpers::plan_no_dev_and_commit;
 use std::process::Output;
 
 fn rt() -> tokio::runtime::Runtime {
@@ -81,8 +82,7 @@ fn build(
         std::fs::write(d.dir.join("schema").join(name), body).unwrap();
     }
     // The identities of the declarations, which a typed edge binds to.
-    ok(d.run(&["plan", "--no-dev"]));
-    d.commit();
+    plan_no_dev_and_commit(&d);
     let script = d.dir.join("build.sql");
     ok(d.run(&["bootstrap", "--sql", script.to_str().unwrap()]));
     ok(d.run(&["bootstrap", "--db", own.connection()]));
@@ -326,8 +326,7 @@ pub fn a_project_with_typed_depends_on_applies_in_the_declared_order(server: &st
     std::fs::write(d.dir.join("schema").join(function_file), function(pg, "")).unwrap();
     std::fs::write(d.dir.join("schema").join(file), table(true)).unwrap();
     // The new function's identity, then the plan against the database.
-    ok(d.run(&["plan", "--no-dev"]));
-    d.commit();
+    plan_no_dev_and_commit(&d);
     let plan = d.dir.join("plan.json");
     let sql = d.dir.join("plan.sql");
     ok(d.run(&[

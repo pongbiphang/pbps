@@ -108,8 +108,7 @@ fn described(connection: &str) -> Vec<String> {
 /// `status` names everything left out, as warnings beside a state of `ok`.
 fn status_names_what_is_left_out(d: &Demo, connection: &str) {
     let env = [("PBPS_TEST_LEFT3286", connection)];
-    let status = d.run_with_env(&["status", "--format", "json"], &env);
-    assert_eq!(code(&status), 0, "{}", said(&status));
+    let status = crate::cli_helpers::ok(d.run_with_env(&["status", "--format", "json"], &env));
     let report: serde_json::Value = serde_json::from_str(&stdout(&status)).unwrap();
     assert_eq!(report["data"][0]["state"], "ok", "{report}");
     let findings = report["findings"].as_array().unwrap();
@@ -217,8 +216,7 @@ fn a_left_out_exclusion_refuses_a_retype_of_its_column(d: &Demo, connection: &st
     // exclusion's index alone (measured on 16 and 18), so no row can refuse it
     // and the plan states the change. `text` to `varchar` is one; `varchar(100)`
     // above rewrites the column and is still refused.
-    let kept = retype("schema/app.docs.yml", "title", "varchar");
-    assert_eq!(code(&kept), 0, "{}", said(&kept));
+    let kept = crate::cli_helpers::ok(retype("schema/app.docs.yml", "title", "varchar"));
     assert!(
         said(&kept).contains("title type text -> character varying"),
         "{}",
@@ -270,8 +268,7 @@ fn a_left_out_exclusion_refuses_a_retype_of_its_column(d: &Demo, connection: &st
         }
     }
     // Negative: a column no part holds still drops.
-    let planned = drop("schema/app.docs.yml", "app.docs", "note");
-    assert_eq!(code(&planned), 0, "{}", said(&planned));
+    let planned = crate::cli_helpers::ok(drop("schema/app.docs.yml", "app.docs", "note"));
     assert!(
         said(&planned).contains("drop column note"),
         "{}",
@@ -369,8 +366,7 @@ fn standing(connection: &str) -> i64 {
 }
 
 fn no_changes(d: &Demo, connection: &str) {
-    let plan = d.run(&["plan", "--db", connection]);
-    assert_eq!(code(&plan), 0, "{}", said(&plan));
+    let plan = crate::cli_helpers::ok(d.run(&["plan", "--db", connection]));
     assert!(stdout(&plan).contains("No changes"), "{}", said(&plan));
 }
 
@@ -594,8 +590,8 @@ fn a_left_out_part_is_refused_by_what_the_engine_rebuilds_not_by_its_type_pair(p
             said(&planned)
         );
         // Negative: the same retype of a plain key is planned and stated.
-        let planned = retyped_plan(&d, connection, rooms, "plain", "varchar(40)");
-        assert_eq!(code(&planned), 0, "{}", said(&planned));
+        let planned =
+            crate::cli_helpers::ok(retyped_plan(&d, connection, rooms, "plain", "varchar(40)"));
         assert!(
             !said(&planned).contains("holds column"),
             "{}",

@@ -401,14 +401,7 @@ pub fn a_rename_is_a_drop_and_a_create(server: &str, pg: bool) {
         &["CREATE TABLE {s}.old (id int NOT NULL)"],
     );
     declare(&d, pg, "old", ID);
-    let planned = d.run(&["plan", "--no-dev"]);
-    assert_eq!(
-        code(&planned),
-        0,
-        "{}{}",
-        stdout(&planned),
-        stderr(&planned)
-    );
+    crate::cli_helpers::ok(d.run(&["plan", "--no-dev"]));
     std::fs::remove_file(d.dir.join("schema/old.yml")).unwrap();
     declare(&d, pg, "t", ID);
     let ids = crate::idtree::snapshot(&d.dir);
@@ -480,8 +473,7 @@ pub fn a_respelled_text_is_a_text_difference_until_pulled(server: &str, pg: bool
     );
     assert!(stdout(&out).contains(stored), "{}", stdout(&out));
 
-    let pulled = d.run(&["pull", "--db", own.connection(), "--force"]);
-    assert_eq!(code(&pulled), 0, "{}{}", stdout(&pulled), stderr(&pulled));
+    crate::cli_helpers::ok(d.run(&["pull", "--db", own.connection(), "--force"]));
     let report = answer(&d, own.connection(), 0);
     assert_eq!(report["data"]["text_differences"], serde_json::json!([]));
     assert!(changes(&report).is_empty(), "{report:#}");
@@ -493,17 +485,9 @@ pub fn a_respelled_text_is_a_text_difference_until_pulled(server: &str, pg: bool
 pub fn a_ledger_does_not_change_the_answer(server: &str, pg: bool) {
     let (deployed, d) = fixture(server, pg, "livediff3028g", &[]);
     declare(&d, pg, "t", ID_NAME);
-    let planned = d.run(&["plan", "--no-dev"]);
-    assert_eq!(
-        code(&planned),
-        0,
-        "{}{}",
-        stdout(&planned),
-        stderr(&planned)
-    );
+    crate::cli_helpers::ok(d.run(&["plan", "--no-dev"]));
     d.commit();
-    let deploy = d.run(&["bootstrap", "--db", deployed.connection()]);
-    assert_eq!(code(&deploy), 0, "{}{}", stdout(&deploy), stderr(&deploy));
+    crate::cli_helpers::ok(d.run(&["bootstrap", "--db", deployed.connection()]));
     assert!(ledger_objects(deployed.connection(), pg) > 0);
     let recorded = records(deployed.connection(), pg);
 

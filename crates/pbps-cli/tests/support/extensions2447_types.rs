@@ -8,7 +8,7 @@
 use super::rehearsal2379::{Fixture, Kind, Options};
 use super::{Pg, code, on_each_server, on_server, scalar, succeeds, text_of};
 
-use crate::cli_helpers::{no_changes, said};
+use crate::cli_helpers::{no_changes, ok, said};
 
 /// The packages' own text, run on the target and on the scratch.
 const PACKAGES: &str = "CREATE SCHEMA IF NOT EXISTS ext; \
@@ -240,8 +240,7 @@ fn a_new_column_of_a_provided_type_is_pinned_applied_and_refused_when_the_type_c
         )
         .unwrap();
         minted(&f);
-        let out = f.plan(&[]);
-        assert_eq!(code(&out), 0, "{}", said(&out));
+        ok(f.plan(&[]));
         let plan = saved(&f);
         assert_eq!(plan.version, pbps_model::plan::CURRENT_VERSION);
         let pin = plan
@@ -333,8 +332,7 @@ fn a_move_of_the_package_carries_its_columns_without_retyping_them() {
         let text = std::fs::read_to_string(&declaration).unwrap();
         std::fs::write(&declaration, text.replace("schema: ext", "schema: moved")).unwrap();
         f.d.commit();
-        let out = f.plan(&[]);
-        assert_eq!(code(&out), 0, "{}", said(&out));
+        ok(f.plan(&[]));
         let plan = saved(&f);
         let kinds: Vec<String> = plan
             .changes
@@ -401,8 +399,7 @@ fn a_domain_created_over_the_moved_type_is_planned_after_the_move() {
         .unwrap();
         f.d.commit();
         minted(&f);
-        let out = f.plan(&[]);
-        assert_eq!(code(&out), 0, "{}", said(&out));
+        ok(f.plan(&[]));
         let kinds: Vec<String> = saved(&f)
             .changes
             .changes
@@ -496,11 +493,9 @@ fn a_package_and_its_consumer_are_planned_together_and_the_type_is_proved_after_
              primary_key: {name: pk_t, columns: [id]}\nindexes:\n  ix:\n    columns: [note]\n",
         )
         .unwrap();
-        let out = f.d.run(&["plan"]);
-        assert_eq!(code(&out), 0, "{}", said(&out));
+        ok(f.d.run(&["plan"]));
         f.d.commit();
-        let out = f.plan(&[]);
-        assert_eq!(code(&out), 0, "{}", said(&out));
+        ok(f.plan(&[]));
         succeeds(f.apply("destructive,grant-widen"));
         let dir = f.d.dir.join("schema/extensions");
         std::fs::create_dir_all(&dir).unwrap();
@@ -521,8 +516,7 @@ fn a_package_and_its_consumer_are_planned_together_and_the_type_is_proved_after_
         .unwrap();
         succeeds(f.d.run(&["plan"]));
         f.d.commit();
-        let out = f.plan(&[]);
-        assert_eq!(code(&out), 0, "{}", said(&out));
+        ok(f.plan(&[]));
         let plan = saved(&f);
         let at = |needle: &str| {
             plan.changes
@@ -640,13 +634,12 @@ fn init_from_and_pull_leave_a_table_of_an_unmanaged_packages_type_out_with_its_d
         for root in [&dir, &f.d.dir] {
             assert!(!root.join("schema/app.wants.yml").exists());
             assert!(root.join("schema/app.plain.yml").exists());
-            let validate = std::process::Command::new(super::BIN)
+            ok(std::process::Command::new(super::BIN)
                 .arg("--project")
                 .arg(root)
                 .arg("validate")
                 .output()
-                .unwrap();
-            assert_eq!(code(&validate), 0, "{}", said(&validate));
+                .unwrap());
         }
         let _ = std::fs::remove_dir_all(&dir);
     });

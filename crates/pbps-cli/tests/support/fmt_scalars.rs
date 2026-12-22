@@ -1,11 +1,11 @@
 use super::{Demo, code, stderr, stdout};
+use crate::cli_helpers::ok;
 use pbps_model::RowChange;
 use pbps_model::{Change, Row, RowKey, SavedPlan, Value};
 
 fn inserted_rows(d: &Demo, filename: &str) -> Vec<(RowKey, Row)> {
     let path = d.dir.join(filename);
-    let out = d.run(&["plan", "--no-dev", "--out", path.to_str().unwrap()]);
-    assert_eq!(code(&out), 0, "{}{}", stdout(&out), stderr(&out));
+    ok(d.run(&["plan", "--no-dev", "--out", path.to_str().unwrap()]));
     let plan: SavedPlan = serde_json::from_slice(&std::fs::read(path).unwrap()).unwrap();
     plan.changes
         .changes
@@ -148,8 +148,7 @@ pub fn check(dialect: &str) {
     }
     assert_eq!(inserted_rows(&d, "after.json"), before);
     assert_eq!(pbps_load::load_table_file(&path).unwrap(), loaded);
-    let out = d.run(&["fmt", "--check"]);
-    assert_eq!(code(&out), 0, "{}{}", stdout(&out), stderr(&out));
+    ok(d.run(&["fmt", "--check"]));
 
     // Description escaping must not rewrite SQL's separate literal-block path.
     for (file, source) in [
@@ -167,13 +166,11 @@ pub fn check(dialect: &str) {
         let path = d.dir.join("schema").join(file);
         std::fs::write(&path, source).unwrap();
         let before = pbps_load::load_file(&path).unwrap();
-        let out = d.run(&["fmt"]);
-        assert_eq!(code(&out), 0, "{}{}", stdout(&out), stderr(&out));
+        ok(d.run(&["fmt"]));
         assert_eq!(pbps_load::load_file(&path).unwrap(), before);
     }
     for args in [&["validate"][..], &["fmt", "--check"]] {
-        let out = d.run(args);
-        assert_eq!(code(&out), 0, "{}{}", stdout(&out), stderr(&out));
+        ok(d.run(args));
     }
 
     let bad = Demo::new("fmtmalformed1795");

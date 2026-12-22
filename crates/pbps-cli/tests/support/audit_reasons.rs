@@ -1,7 +1,7 @@
 use super::{Demo, code, stderr, stdout};
 use pbps_model::IdsFile;
 
-use crate::cli_helpers::success;
+use crate::cli_helpers::{ok, success};
 
 const BLANK: &[&str] = &["", "   ", "\t", "\n\t ", "\u{3000}"];
 const MEANINGFUL: &str = " \t核准 REG-2026-042: \"PII\"\n ";
@@ -137,8 +137,7 @@ pub fn connected(dialect: &str, connection: &str) {
     d.commit();
     success(&d, &["bootstrap", "--db", connection]);
     let history = || {
-        let out = d.run(&["state", "list", "--db", connection, "--format", "json"]);
-        assert_eq!(code(&out), 0, "{}{}", stdout(&out), stderr(&out));
+        let out = ok(d.run(&["state", "list", "--db", connection, "--format", "json"]));
         serde_json::from_str::<serde_json::Value>(&stdout(&out)).unwrap()["data"]["entries"].clone()
     };
     let before = history();

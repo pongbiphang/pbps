@@ -7,7 +7,7 @@
 use super::rehearsal2379::{Fixture, Kind, Options};
 use super::{Pg, code, on_server, scalar, stdout, succeeds};
 
-use crate::cli_helpers::said;
+use crate::cli_helpers::{ok, said};
 
 const PACKAGES: &str = "CREATE SCHEMA IF NOT EXISTS ext; CREATE EXTENSION pg_trgm SCHEMA ext";
 
@@ -85,8 +85,7 @@ fn an_exclusion_on_a_package_operator_is_pinned_applied_and_refused_when_the_ope
         adopted(&f);
         std::fs::write(table_path(&f), with_exclusion(&f, "ext.%")).unwrap();
         f.d.commit();
-        let out = f.plan(&[]);
-        assert_eq!(code(&out), 0, "{}", said(&out));
+        ok(f.plan(&[]));
         let plan = saved(&f);
         let operator = plan
             .provider_pins

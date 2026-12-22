@@ -2,6 +2,7 @@
 //! leave, asking the engine which columns a check reads (ADR-0021, #3442).
 
 use super::*;
+use crate::cli_helpers::ok;
 
 const BEFORE: &str = "table: app.t\ncolumns:\n  id: {type: integer, nullable: false}\n  \
      price: {type: \"numeric(10,2)\"}\nprimary_key: [id]\n";
@@ -75,14 +76,7 @@ fn a_check_after_a_conversion_is_judged_before_apply_runs_anything(pg: Pg) {
 
     // Broken by every stored value, and by no converted one.
     let path = planned("price = round(price)", "applied.plan.json");
-    let applied = apply(&path);
-    assert_eq!(
-        code(&applied),
-        0,
-        "{}{}",
-        stdout(&applied),
-        stderr(&applied)
-    );
+    ok(apply(&path));
     assert_eq!(scalar(db, "SELECT count(*) FROM app.t WHERE price = 2"), 2);
 }
 

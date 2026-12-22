@@ -1,4 +1,5 @@
 use super::{BIN, Demo, code, stderr, stdout};
+use crate::cli_helpers::ok;
 use std::process::Command;
 
 #[test]
@@ -54,14 +55,13 @@ fn missing_shallow_history_names_fetch_depth_without_changing_revision_verdicts(
             vec!["validate", "--since", "HEAD"],
         ] {
             let trace = project.root.join(format!("{}.trace", args[0]));
-            let out = Command::new(BIN)
+            let out = ok(Command::new(BIN)
                 .arg("--project")
                 .arg(&project.dir)
                 .args(&args)
                 .env("GIT_TRACE", &trace)
                 .output()
-                .unwrap();
-            assert_eq!(code(&out), 0, "{}{}", stdout(&out), stderr(&out));
+                .unwrap());
             assert!(!stdout(&out).contains("fetch-depth"));
             assert!(!stderr(&out).contains("shallow clone"));
             let trace = std::fs::read_to_string(trace).unwrap();

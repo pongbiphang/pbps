@@ -1,4 +1,5 @@
 //! Connected refusal regressions for DEC-2084.1 (#2069, #2078).
+use crate::cli_helpers::plan_and_commit;
 use crate::{Demo, OwnDatabase, code, on_server, stderr, stdout};
 use std::process::Output;
 
@@ -82,8 +83,7 @@ pub fn drift_and_ledger(server: &str, pg: bool) {
         let files = pbps_load::schema_files(&d.dir.join("schema")).unwrap();
         assert_eq!(files.len(), 1);
         std::fs::write(&files[0], pbps_load::fmt::render(&table, &spec, &[], None)).unwrap();
-        ok(d.run(&["plan"]));
-        d.commit();
+        plan_and_commit(&d);
         let path = d.dir.join("plan.json");
         ok(d.run_with_env(
             &["plan", "--env", name, "--out", path.to_str().unwrap()],
@@ -94,14 +94,8 @@ pub fn drift_and_ledger(server: &str, pg: bool) {
         // The baseline is opaque Text data; its renderer performs the one escape.
         let baseline = format!("{name} as queried (entry #1)");
         assert_eq!(plan.baseline.description.raw(), baseline);
-        let explanation = d.run(&["explain", "--plan", path.to_str().unwrap()]);
-        assert_eq!(
-            code(&explanation),
-            0,
-            "{}{}",
-            stdout(&explanation),
-            stderr(&explanation)
-        );
+        let explanation =
+            crate::cli_helpers::ok(d.run(&["explain", "--plan", path.to_str().unwrap()]));
         assert!(
             stdout(&explanation).contains(&format!(
                 "  baseline    {}\n",

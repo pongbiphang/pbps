@@ -59,6 +59,20 @@ pub(crate) fn ok(out: Output) -> Output {
     out
 }
 
+pub(crate) fn succeeded_stderr(out: &Output) {
+    assert_eq!(code(out), 0, "{}", stderr(out));
+}
+
+pub(crate) fn plan_and_commit(d: &Demo) {
+    ok(d.run(&["plan"]));
+    d.commit();
+}
+
+pub(crate) fn plan_no_dev_and_commit(d: &Demo) {
+    ok(d.run(&["plan", "--no-dev"]));
+    d.commit();
+}
+
 pub(crate) fn schema(pg: bool) -> &'static str {
     if pg { "app" } else { "dbo" }
 }

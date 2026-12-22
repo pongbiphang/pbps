@@ -121,8 +121,7 @@ fn a_recorded_package_is_dropped_with_its_member_table_by_a_pinned_gated_plan() 
         assert!(recorded.extension_uid(&"tabled2447".into()).is_none());
         d.commit();
 
-        let planned = plan_to(&d, connection, &path);
-        assert_eq!(code(&planned), 0, "{}", said(&planned));
+        let planned = crate::cli_helpers::ok(plan_to(&d, connection, &path));
         let plan = saved(&path);
         assert_eq!(plan.version, pbps_model::plan::CURRENT_VERSION);
         let [only] = plan.changes.changes.as_slice() else {
@@ -172,8 +171,12 @@ fn a_recorded_package_is_dropped_with_its_member_table_by_a_pinned_gated_plan() 
             "2"
         );
 
-        let applied = approved_apply(&d, connection, &path, &["--allow", "destructive"]);
-        assert_eq!(code(&applied), 0, "{}", said(&applied));
+        crate::cli_helpers::ok(approved_apply(
+            &d,
+            connection,
+            &path,
+            &["--allow", "destructive"],
+        ));
         assert_eq!(present(connection, "'tabled2447'"), "");
         assert_eq!(
             text_of(
@@ -266,8 +269,7 @@ fn a_managed_module_that_hangs_off_the_package_is_dropped_first_by_the_same_plan
         // The function's own removal in the same plan carries it.
         std::fs::remove_file(&module).unwrap();
         d.commit();
-        let planned = plan_to(&d, connection, &path);
-        assert_eq!(code(&planned), 0, "{}", said(&planned));
+        crate::cli_helpers::ok(plan_to(&d, connection, &path));
         let plan = saved(&path);
         let kinds: Vec<&str> = plan
             .changes
@@ -295,8 +297,12 @@ fn a_managed_module_that_hangs_off_the_package_is_dropped_first_by_the_same_plan
             panic!("{:?}", plan.extension_drops)
         };
         assert_eq!(pin.outside.len(), 1, "{:?}", pin.outside);
-        let applied = approved_apply(&d, connection, &path, &["--allow", "destructive"]);
-        assert_eq!(code(&applied), 0, "{}", said(&applied));
+        crate::cli_helpers::ok(approved_apply(
+            &d,
+            connection,
+            &path,
+            &["--allow", "destructive"],
+        ));
         assert_eq!(present(connection, "'zzz_base'"), "");
         assert_eq!(
             text_of(
@@ -337,8 +343,7 @@ fn a_package_another_package_requires_is_dropped_only_with_it_and_after_it() {
 
         retire(&d, "aaa_dep", "retire the dependent too");
         d.commit();
-        let planned = plan_to(&d, connection, &path);
-        assert_eq!(code(&planned), 0, "{}", said(&planned));
+        crate::cli_helpers::ok(plan_to(&d, connection, &path));
         let plan = saved(&path);
         // The requirer first, though `zzz_base` sorts after `aaa_dep` by name:
         // only the edge can put them in this order.
@@ -364,8 +369,12 @@ fn a_package_another_package_requires_is_dropped_only_with_it_and_after_it() {
             [("aaa_dep".to_owned(), 0), ("zzz_base".to_owned(), 1)]
         );
         assert_eq!(plan.extension_drops.len(), 2);
-        let applied = approved_apply(&d, connection, &path, &["--allow", "destructive"]);
-        assert_eq!(code(&applied), 0, "{}", said(&applied));
+        crate::cli_helpers::ok(approved_apply(
+            &d,
+            connection,
+            &path,
+            &["--allow", "destructive"],
+        ));
         assert_eq!(present(connection, "'aaa_dep', 'zzz_base'"), "");
     });
 }
@@ -430,8 +439,12 @@ fn a_membership_that_changed_since_the_plan_stops_the_apply_before_anything_is_d
                 .iter()
                 .any(|m| m.names == ["app", "later"])
         );
-        let applied = approved_apply(&d, connection, &path, &["--allow", "destructive"]);
-        assert_eq!(code(&applied), 0, "{}", said(&applied));
+        crate::cli_helpers::ok(approved_apply(
+            &d,
+            connection,
+            &path,
+            &["--allow", "destructive"],
+        ));
         assert_eq!(present(connection, "'tabled2447'"), "");
     });
 }
@@ -555,8 +568,7 @@ fn a_staged_apply_vets_and_confirms_the_drop_in_its_own_transaction() {
         assert_eq!(present(connection, "'tabled2447'"), "tabled2447");
         // The plan as written drops it, and the next plan has nothing to do.
         std::fs::write(&path, &original).unwrap();
-        let out = staged();
-        assert_eq!(code(&out), 0, "{}", said(&out));
+        crate::cli_helpers::ok(staged());
         assert_eq!(present(connection, "'tabled2447'"), "");
         let next = json_output(succeeds(
             d.run(&["plan", "--db", connection, "--format", "json"]),
@@ -600,8 +612,7 @@ fn a_drop_is_rehearsed_when_the_project_rehearses_and_pins_the_targets_manifest(
         ]));
         retire(&f.d, "zzz_base", "retire it, rehearsed");
         f.d.commit();
-        let planned = f.plan(&[]);
-        assert_eq!(code(&planned), 0, "{}", said(&planned));
+        let planned = crate::cli_helpers::ok(f.plan(&[]));
         assert!(
             stdout(&planned).contains("Rehearsal: converged"),
             "{}",
@@ -610,8 +621,7 @@ fn a_drop_is_rehearsed_when_the_project_rehearses_and_pins_the_targets_manifest(
         let plan = saved(&f.artifact());
         assert_eq!(plan.extension_drops.len(), 1);
         assert!(plan.extension_pins.is_empty());
-        let applied = f.apply("destructive");
-        assert_eq!(code(&applied), 0, "{}", said(&applied));
+        crate::cli_helpers::ok(f.apply("destructive"));
         assert_eq!(present(f.target(), "'zzz_base'"), "");
     });
 }
@@ -688,8 +698,7 @@ fn a_package_drop_beside_a_resolver_bound_change_is_refused_by_name_and_writes_n
         let alone = fixture(admin, &format!("alone-{slug}"));
         retire(&alone.d, "zzz_base", "retire it alone");
         alone.d.commit();
-        let ok = alone.plan(&[]);
-        assert_eq!(code(&ok), 0, "{}", said(&ok));
+        crate::cli_helpers::ok(alone.plan(&[]));
         assert_eq!(saved(&alone.artifact()).extension_drops.len(), 1);
     });
 }

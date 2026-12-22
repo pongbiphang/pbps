@@ -4,6 +4,7 @@
 //! deliberately supplies shapes and harmless routine stand-ins, never that
 //! source. A scanner that only sees a draft or an unused routine proves little.
 use super::*;
+use crate::cli_helpers::succeeded_stderr;
 use base64::Engine as _;
 use sha2::{Digest as _, Sha256};
 use std::collections::BTreeSet;
@@ -431,7 +432,7 @@ impl Fixture {
             &exported,
             &["state", "export", "2", "--env", "prod", "--format", "json"],
         );
-        assert_eq!(code(&output), 0, "{}", stderr(&output));
+        succeeded_stderr(&output);
         self.ledger();
     }
 
@@ -747,7 +748,7 @@ impl Fixture {
             self.trace.output(&output);
             self.trace.files(&self.d.dir);
             self.trace.files(empty);
-            assert_eq!(code(&output), 0, "{}", stderr(&output));
+            succeeded_stderr(&output);
             let text = stdout(&output);
             let records = plan["analysis"]["evidence"]["before"]["prerequisites"]
                 .as_array()

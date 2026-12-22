@@ -9,6 +9,7 @@
 use super::extensions2447_update::{declare, held, said};
 use super::rehearsal2379::{Fixture, Kind, Options};
 use super::{Pg, code, on_server, stdout, succeeds};
+use crate::cli_helpers::ok;
 
 const ALLOW: &str = "extension-code,destructive";
 
@@ -139,8 +140,7 @@ fn role_exists(server: &str, name: &str) -> bool {
 }
 
 fn planned(f: &Fixture, mode: &[&str]) {
-    let out = f.plan(mode);
-    assert_eq!(code(&out), 0, "{}", said(&out));
+    let out = ok(f.plan(mode));
     assert!(
         std::fs::read_to_string(f.artifact())
             .unwrap()
@@ -163,8 +163,7 @@ fn refused_apply(f: &Fixture, package: Package, mode: &[&str], reason: &str) {
 /// Applies the plan, raises the externals file, and requires the next plan to
 /// find nothing and the target to verify.
 fn applied(f: &Fixture, package: Package, mode: &[&str]) {
-    let out = f.apply_with(ALLOW, mode);
-    assert_eq!(code(&out), 0, "{}", said(&out));
+    ok(f.apply_with(ALLOW, mode));
     assert_eq!(
         held(f, &format!("'{}'", package.name)),
         format!("{}@ext@{}", package.name, package.to)
@@ -175,8 +174,7 @@ fn applied(f: &Fixture, package: Package, mode: &[&str]) {
     )
     .unwrap();
     f.d.commit();
-    let next = f.plan(&[]);
-    assert_eq!(code(&next), 0, "{}", said(&next));
+    let next = ok(f.plan(&[]));
     assert!(stdout(&next).contains("No changes"), "{}", said(&next));
     succeeds(f.d.run(&["verify", "--db", f.target()]));
 }
@@ -405,8 +403,7 @@ const MOVE_ALLOW: &str = "rename,extension-code,destructive";
 /// Applies, raises the externals file, and requires the next plan to find
 /// nothing and the target to verify.
 fn moved_and_settled_in(f: &Fixture, package: Package, from: &str, to: &str) {
-    let out = f.apply_with(MOVE_ALLOW, &[]);
-    assert_eq!(code(&out), 0, "{}", said(&out));
+    ok(f.apply_with(MOVE_ALLOW, &[]));
     assert_eq!(
         held(f, &format!("'{}'", package.name)),
         format!("{}@{to}@{}", package.name, package.to)
@@ -419,8 +416,7 @@ fn moved_and_settled_in(f: &Fixture, package: Package, from: &str, to: &str) {
     )
     .unwrap();
     f.d.commit();
-    let next = f.plan(&[]);
-    assert_eq!(code(&next), 0, "{}", said(&next));
+    let next = ok(f.plan(&[]));
     assert!(stdout(&next).contains("No changes"), "{}", said(&next));
     succeeds(f.d.run(&["verify", "--db", f.target()]));
 }
@@ -648,8 +644,7 @@ fn beside_a_column_in_a_keyword_schema(pg: Pg) {
             );
             declare(&f, HSTORE.name, "order", HSTORE.to);
             planned(&f, mode);
-            let out = f.apply_with(ALLOW, mode);
-            assert_eq!(code(&out), 0, "{}", said(&out));
+            ok(f.apply_with(ALLOW, mode));
             assert_eq!(held(&f, "'hstore'"), "hstore@order@1.8");
         });
     });
@@ -756,8 +751,7 @@ fn a_pinned_member_over_a_prerequisites_type_is_released_across_the_move() {
         );
         declare(&f, package.name, "moved", package.to);
         planned(&f, &[]);
-        let out = f.apply_with(MOVE_ALLOW, &[]);
-        assert_eq!(code(&out), 0, "{}", said(&out));
+        ok(f.apply_with(MOVE_ALLOW, &[]));
         assert_eq!(held(&f, "'dep2447'"), "dep2447@moved@1.1");
     });
 }

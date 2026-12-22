@@ -10,7 +10,7 @@ use std::collections::BTreeSet;
 use std::process::Stdio;
 use std::time::{Duration, Instant};
 
-use crate::cli_helpers::{recovered, said};
+use crate::cli_helpers::{ok, recovered, said};
 
 const SCRATCH: &str = "PBPS_REC2410_SCRATCH";
 const LIMIT: Duration = Duration::from_secs(90);
@@ -258,8 +258,7 @@ pub fn run_owned_after_creation() {
         left.contains(&format!("pbps_run_{token}")),
         "its record is there: {left:?}"
     );
-    let next = f.plan(&["--format", "json"]);
-    assert_eq!(code(&next), 0, "{}", said(&next));
+    let next = ok(f.plan(&["--format", "json"]));
     assert_eq!(f.names(), before, "exactly the dead run's resources went");
     let messages = recovered(&next);
     assert!(
@@ -303,8 +302,7 @@ pub fn run_owned_in_the_reference_window() {
             f.names().contains(&reference),
             "the reference database is left"
         );
-        let next = f.plan(&["--format", "json"]);
-        assert_eq!(code(&next), 0, "{}", said(&next));
+        let next = ok(f.plan(&["--format", "json"]));
         assert_eq!(
             f.names(),
             before,
@@ -331,8 +329,7 @@ pub fn run_owned_during_use() {
         .clone();
     f.kill(&mut child, &token_of(&database));
     f.externals("SELECT 1;\n");
-    let next = f.plan(&["--format", "json"]);
-    assert_eq!(code(&next), 0, "{}", said(&next));
+    let next = ok(f.plan(&["--format", "json"]));
     assert_eq!(f.names(), before, "exactly the dead run's resources went");
     assert!(!recovered(&next).is_empty(), "{}", said(&next));
 }
@@ -345,8 +342,7 @@ pub fn supplied_after_the_sandbox() {
     let token = f.sandboxes()[0]["pbps_sandbox_".len()..].to_owned();
     f.kill(&mut child, &token);
     assert!(!f.sandboxes().is_empty(), "the sandbox is left");
-    let next = f.plan(&["--format", "json"]);
-    assert_eq!(code(&next), 0, "{}", said(&next));
+    let next = ok(f.plan(&["--format", "json"]));
     assert!(f.sandboxes().is_empty(), "the database is empty again");
     assert!(
         recovered(&next)
@@ -369,8 +365,7 @@ pub fn supplied_during_use() {
     f.kill(&mut child, &token);
     assert_eq!(f.tables(), ["left_over"], "its table is left");
     f.externals("SELECT 1;\n");
-    let next = f.plan(&["--format", "json"]);
-    assert_eq!(code(&next), 0, "{}", said(&next));
+    let next = ok(f.plan(&["--format", "json"]));
     assert!(
         f.tables().is_empty(),
         "the database is empty again: {:?}",

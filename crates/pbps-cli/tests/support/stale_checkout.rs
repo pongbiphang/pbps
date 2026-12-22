@@ -4,7 +4,7 @@ use std::path::Path;
 use std::process::{Command, Output};
 
 pub(super) use crate::cli_helpers::ledger;
-use crate::cli_helpers::ok;
+use crate::cli_helpers::{ok, plan_no_dev_and_commit};
 
 pub(super) fn git(root: &Path, args: &[&str]) -> String {
     let out = Command::new("git")
@@ -45,8 +45,7 @@ fn write(d: &Demo, schema: &str, established: bool, coupon: bool, wide: bool) {
     .unwrap();
 }
 fn offline(d: &Demo) {
-    ok(d.run(&["plan", "--no-dev"]));
-    d.commit();
+    plan_no_dev_and_commit(d);
 }
 pub(super) fn plan(d: &Demo, connection: &str, path: &Path) -> pbps_model::SavedPlan {
     ok(d.run(&["plan", "--db", connection, "--out", path.to_str().unwrap()]));

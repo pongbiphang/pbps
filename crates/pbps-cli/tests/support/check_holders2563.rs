@@ -2,6 +2,7 @@
 //! holder blocks `CREATE OR ALTER` with 3729, so the plan takes it off before
 //! the change and puts it back after, validated (#2563 slice 4, DEC-2563.14).
 use super::*;
+use crate::cli_helpers::{ok, succeeded_stderr};
 
 const FUNCTION: &str = "CREATE FUNCTION app.f(@x int) RETURNS int AS BEGIN RETURN @x END";
 
@@ -25,16 +26,16 @@ fn adopted(
     on_server(connection, setup);
     let d = Demo::new(slug);
     let pulled = d.run(&["pull", "--db", connection]);
-    assert_eq!(code(&pulled), 0, "{}", stderr(&pulled));
+    succeeded_stderr(&pulled);
     d.commit();
     let baseline = d.run(&["baseline", "--db", connection, "--reason", "adopt"]);
-    assert_eq!(code(&baseline), 0, "{}", stderr(&baseline));
+    succeeded_stderr(&baseline);
     let mut edited = 0;
     edit(&d.dir.join("schema"), to, &mut edited);
     assert_eq!(edited, 1, "the function's declaration was not found");
     let plan = d.dir.join("plan.json");
     let sql = d.dir.join("plan.sql");
-    let planned = d.run(&[
+    let planned = ok(d.run(&[
         "plan",
         "--db",
         connection,
@@ -42,14 +43,7 @@ fn adopted(
         plan.to_str().unwrap(),
         "--sql",
         sql.to_str().unwrap(),
-    ]);
-    assert_eq!(
-        code(&planned),
-        0,
-        "{}{}",
-        stdout(&planned),
-        stderr(&planned)
-    );
+    ]));
     let shown = format!(
         "{}\n{}",
         stdout(&planned),
@@ -112,7 +106,7 @@ fn a_check_over_a_function_changed_in_place_is_put_back_and_validated() {
     // The plan states what putting it back costs: Sch-M while every row is
     // read, and how many rows there are.
     let report = d.run(&["plan", "--db", connection, "--format", "json"]);
-    assert_eq!(code(&report), 0, "{}", stderr(&report));
+    succeeded_stderr(&report);
     let report: serde_json::Value = serde_json::from_str(&stdout(&report)).unwrap();
     let saved: pbps_model::SavedPlan =
         serde_json::from_str(&std::fs::read_to_string(&plan).unwrap()).unwrap();
@@ -136,14 +130,7 @@ fn a_check_over_a_function_changed_in_place_is_put_back_and_validated() {
     assert_eq!(cost["blocks"], "reads and writes", "{cost}");
     assert_eq!(cost["reads"]["value"], "every_row", "{cost}");
     assert_eq!(cost["rows"]["count"], 1, "{cost}");
-    let applied = apply(&d, connection, &plan);
-    assert_eq!(
-        code(&applied),
-        0,
-        "{}{}",
-        stdout(&applied),
-        stderr(&applied)
-    );
+    ok(apply(&d, connection, &plan));
     on_server(
         connection,
         &format!(
@@ -151,14 +138,7 @@ fn a_check_over_a_function_changed_in_place_is_put_back_and_validated() {
              IF app.f(1) <> 2 THROW 51000, 'the function was not changed', 1;"
         ),
     );
-    let verified = d.run(&["verify", "--db", connection]);
-    assert_eq!(
-        code(&verified),
-        0,
-        "{}{}",
-        stdout(&verified),
-        stderr(&verified)
-    );
+    ok(d.run(&["verify", "--db", connection]));
 }
 
 #[test]
@@ -199,27 +179,13 @@ fn a_default_over_a_function_changed_in_place_is_put_back() {
         "@x + 1",
     );
     assert!(shown.contains("CREATE OR ALTER FUNCTION"), "{shown}");
-    let applied = apply(&d, connection, &plan);
-    assert_eq!(
-        code(&applied),
-        0,
-        "{}{}",
-        stdout(&applied),
-        stderr(&applied)
-    );
+    ok(apply(&d, connection, &plan));
     on_server(
         connection,
         "INSERT app.t DEFAULT VALUES; \
          IF (SELECT c FROM app.t) <> 2 THROW 51000, 'the restored default did not call the new function', 1;",
     );
-    let verified = d.run(&["verify", "--db", connection]);
-    assert_eq!(
-        code(&verified),
-        0,
-        "{}{}",
-        stdout(&verified),
-        stderr(&verified)
-    );
+    ok(d.run(&["verify", "--db", connection]));
 }
 
 #[test]
@@ -235,12 +201,5 @@ fn a_function_no_check_or_default_calls_is_changed_alone() {
         "@x + 1",
     );
     assert!(!shown.contains("DROP CONSTRAINT"), "{shown}");
-    let applied = apply(&d, connection, &plan);
-    assert_eq!(
-        code(&applied),
-        0,
-        "{}{}",
-        stdout(&applied),
-        stderr(&applied)
-    );
+    ok(apply(&d, connection, &plan));
 }

@@ -1,4 +1,5 @@
 use super::*;
+use crate::cli_helpers::ok;
 
 /// `doctor` on a PostgreSQL target holding partitioned tables of every kind
 /// of runway (#1789, DEC-1789.2), through the real CLI and the real engine.
@@ -293,8 +294,7 @@ pub fn check(server: &str, slug: &str) {
         held[0]
     );
     // The human view says the same, and is not the all-clear.
-    let human = d.run(&["doctor", "--db", &conn]);
-    assert_eq!(code(&human), 0, "{}{}", stdout(&human), stderr(&human));
+    let human = ok(d.run(&["doctor", "--db", &conn]));
     assert!(
         stdout(&human).contains("short of the horizon")
             && !stdout(&human).contains("Nothing to report"),

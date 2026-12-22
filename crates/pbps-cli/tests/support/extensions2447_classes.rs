@@ -10,7 +10,7 @@ use super::rehearsal2379::{Fixture, Kind, Options};
 use super::{Pg, code, on_each_server, on_server, scalar, succeeds, text_of, try_on_server};
 use std::process::Output;
 
-use crate::cli_helpers::{no_changes, said};
+use crate::cli_helpers::{no_changes, ok, said};
 
 /// The packages' own text, run on the target and on the scratch.
 const PACKAGES: &str = "CREATE SCHEMA IF NOT EXISTS ext; \
@@ -208,8 +208,7 @@ fn a_new_index_on_a_provider_class_is_pinned_applied_and_refused_when_the_class_
         };
         declare(KEPT);
         minted(&f);
-        let out = f.plan(&[]);
-        assert_eq!(code(&out), 0, "{}", said(&out));
+        ok(f.plan(&[]));
         let plan = saved(&f);
         assert_eq!(plan.version, pbps_model::plan::CURRENT_VERSION);
         let pin = plan
@@ -371,8 +370,7 @@ fn a_package_update_beside_a_use_of_its_class_is_refused_by_name() {
         // Negative: the same update without the use is planned.
         std::fs::write(table_path(&f), &base).unwrap();
         f.d.commit();
-        let out = f.plan(&[]);
-        assert_eq!(code(&out), 0, "{}", said(&out));
+        ok(f.plan(&[]));
     });
 }
 
@@ -413,8 +411,7 @@ fn a_move_of_the_package_carries_its_class_without_rebuilding_the_index() {
         let text = std::fs::read_to_string(&declaration).unwrap();
         std::fs::write(&declaration, text.replace("schema: ext", "schema: moved")).unwrap();
         f.d.commit();
-        let out = f.plan(&[]);
-        assert_eq!(code(&out), 0, "{}", said(&out));
+        ok(f.plan(&[]));
         let kinds: Vec<String> = saved(&f)
             .changes
             .changes
@@ -485,8 +482,7 @@ fn dropping_a_package_lists_the_index_on_its_class_and_removes_it_first() {
         // which has none), so the same plan removes both, and the package after them.
         std::fs::write(table_path(&f), &base).unwrap();
         f.d.commit();
-        let out = f.plan(&[]);
-        assert_eq!(code(&out), 0, "{}", said(&out));
+        ok(f.plan(&[]));
         let kinds: Vec<String> = saved(&f)
             .changes
             .changes
@@ -597,8 +593,7 @@ fn retire(f: &Fixture, package: &str) {
 /// an empty second plan and a clean verify.
 fn removed_in_one_plan(f: &Fixture, removes: (&str, &str), packages: &[&str]) {
     f.d.commit();
-    let out = f.plan(&[]);
-    assert_eq!(code(&out), 0, "{}", said(&out));
+    ok(f.plan(&[]));
     let kinds: Vec<String> = saved(f)
         .changes
         .changes
@@ -1093,8 +1088,7 @@ fn reads_back(f: &Fixture, table: &str, written: &[&str]) {
 /// Plans and applies the declarations, then reads them back as no change.
 fn applies_and_converges(f: &Fixture) {
     f.d.commit();
-    let out = f.plan(&[]);
-    assert_eq!(code(&out), 0, "{}", said(&out));
+    ok(f.plan(&[]));
     succeeds(f.apply("constraint,destructive"));
     no_changes(&succeeds(f.d.run(&["plan", "--db", f.target()])));
     succeeds(f.d.run(&["verify", "--db", f.target()]));
@@ -1230,8 +1224,7 @@ fn a_move_of_the_package_carries_a_default_class_without_rebuilding() {
         let text = std::fs::read_to_string(&declaration).unwrap();
         std::fs::write(&declaration, text.replace("schema: ext", "schema: moved")).unwrap();
         f.d.commit();
-        let out = f.plan(&[]);
-        assert_eq!(code(&out), 0, "{}", said(&out));
+        ok(f.plan(&[]));
         let kinds: Vec<String> = saved(&f)
             .changes
             .changes

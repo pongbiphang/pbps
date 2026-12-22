@@ -1,4 +1,5 @@
 use super::*;
+use crate::cli_helpers::ok;
 
 /// Shared product assertions for the two real-engine CLI entry points.
 pub fn check(server: &str, dialect: &str) {
@@ -36,8 +37,7 @@ pub fn check(server: &str, dialect: &str) {
         }
         cmd.output().unwrap()
     };
-    let output = run(&["doctor", "--db", connection, "--format", "json"]);
-    assert_eq!(code(&output), 0, "{}{}", stdout(&output), stderr(&output));
+    let output = ok(run(&["doctor", "--db", connection, "--format", "json"]));
     let report: serde_json::Value = serde_json::from_str(&stdout(&output)).unwrap();
     let environment = &report["data"]["environments"][0];
     let discovery = &environment["resolver"];
@@ -76,8 +76,7 @@ pub fn check(server: &str, dialect: &str) {
         "{report}"
     );
     crate::envelope_archives::assert_accepted_by_archives(&report, "resolver discovery");
-    let human = run(&["doctor", "--db", connection]);
-    assert_eq!(code(&human), 0, "{}{}", stdout(&human), stderr(&human));
+    let human = ok(run(&["doctor", "--db", connection]));
     let text = stdout(&human);
     assert!(
         text.contains("resolver compatibility: unverified"),

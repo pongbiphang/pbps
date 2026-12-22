@@ -7,7 +7,7 @@ use pbps_model::IdsFile;
 
 use std::process::{Command, Output, Stdio};
 
-use crate::cli_helpers::with_stdin;
+use crate::cli_helpers::{ok, succeeded_stderr, with_stdin};
 use crate::cli_helpers_db::executed;
 
 const TEXT: &str = "table: app.t\ncolumns:\n  id: {type: bigint, nullable: false}\n  amount: {type: text}\nprimary_key: {name: pk_t, columns: [id]}\n";
@@ -70,8 +70,11 @@ fn a_change_that_needs_a_conversion_is_a_finding_with_the_command_and_writes_not
 #[test]
 fn a_recorded_conversion_makes_the_plan_and_shows_the_whole_expression() {
     let d = text_becoming_integer("convert2331-plan");
-    let out = with_stdin(&d, &CONVERT, b"nullif(trim(amount), '')::integer\n");
-    assert_eq!(code(&out), 0, "{}{}", stdout(&out), stderr(&out));
+    ok(with_stdin(
+        &d,
+        &CONVERT,
+        b"nullif(trim(amount), '')::integer\n",
+    ));
     let recorded = ids(&d);
     let uid = recorded
         .column_uid(&"app.t.amount".parse().unwrap())
@@ -85,21 +88,14 @@ fn a_recorded_conversion_makes_the_plan_and_shows_the_whole_expression() {
 
     let artifact = d.dir.join("plan.json");
     let sql = d.dir.join("plan.sql");
-    let planned = d.run(&[
+    let planned = ok(d.run(&[
         "plan",
         "--no-dev",
         "--out",
         artifact.to_str().unwrap(),
         "--sql",
         sql.to_str().unwrap(),
-    ]);
-    assert_eq!(
-        code(&planned),
-        0,
-        "{}{}",
-        stdout(&planned),
-        stderr(&planned)
-    );
+    ]));
     assert!(
         stdout(&planned).contains("type text -> integer USING nullif(trim(amount), '')::integer"),
         "{}",
@@ -182,7 +178,7 @@ fn recording_is_offline_convergent_and_reviewed_in_git() {
     d.commit();
     let recorded = ids_bytes(&d);
     let again = with_stdin(&d, &CONVERT, b"amount::integer");
-    assert_eq!(code(&again), 0, "{}", stderr(&again));
+    succeeded_stderr(&again);
     assert!(
         stdout(&again).contains("already recorded"),
         "{}",
@@ -328,12 +324,11 @@ fn a_column_renamed_in_the_same_plan_is_refused_with_a_request_to_split_it() {
     let d = text_becoming_integer("convert2331-rename");
     d.table(&INTEGER.replace("amount", "total"));
     succeeds(d.run(&["rename", "app.t.amount", "total"]));
-    let out = with_stdin(
+    ok(with_stdin(
         &d,
         &["convert", "app.t.total", "--using", "-", "--from", "text"],
         b"total::integer",
-    );
-    assert_eq!(code(&out), 0, "{}{}", stdout(&out), stderr(&out));
+    ));
     let planned = d.run(&["plan", "--no-dev"]);
     assert_ne!(code(&planned), 0);
     assert!(

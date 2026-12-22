@@ -10,7 +10,7 @@ use super::{
     try_on_server,
 };
 
-use crate::cli_helpers::said;
+use crate::cli_helpers::{ok, said};
 use crate::cli_helpers_db::{adopt, recorded};
 
 fn servers(mut check: impl FnMut(&str, bool)) {
@@ -51,7 +51,7 @@ fn standing(connection: &str, name: &str) -> i64 {
 fn plan_sql(d: &Demo, connection: &str) -> (std::path::PathBuf, String) {
     let plan = d.dir.join("plan.json");
     let sql = d.dir.join("plan.sql");
-    let out = d.run(&[
+    ok(d.run(&[
         "plan",
         "--db",
         connection,
@@ -59,8 +59,7 @@ fn plan_sql(d: &Demo, connection: &str) -> (std::path::PathBuf, String) {
         plan.to_str().unwrap(),
         "--sql",
         sql.to_str().unwrap(),
-    ]);
-    assert_eq!(code(&out), 0, "{}", said(&out));
+    ]));
     (plan, std::fs::read_to_string(&sql).unwrap())
 }
 

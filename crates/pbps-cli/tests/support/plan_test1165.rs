@@ -493,8 +493,7 @@ fn assertions(old: bool) {
     p.ids();
     p.write("tests/f.sql", "INSERT INTO app.t(id,amount) VALUES(1,7)");
     p.manifest(&image(old), &base, &[("f", &base)], "SELECT 1 WHERE false");
-    let out = p.command("human").output().unwrap();
-    assert_eq!(code(&out), 0, "{}{}", stdout(&out), stderr(&out));
+    let out = crate::cli_helpers::ok(p.command("human").output().unwrap());
     for text in [
         "uncommitted working-tree",
         &base,

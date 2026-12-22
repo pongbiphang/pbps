@@ -1,5 +1,6 @@
 //! User-type enablement through the binary, measured on both supported majors.
 use super::*;
+use crate::cli_helpers::succeeded_stderr;
 
 fn servers() -> [String; 2] {
     [
@@ -2118,7 +2119,7 @@ fn any_language_roots_require_source_review_and_the_saved_opt_in() {
                     args.extend(["--format", "json"]);
                 }
                 let out = d.run(&args);
-                assert_eq!(code(&out), 0, "{}", stderr(&out));
+                succeeded_stderr(&out);
                 assert!(stdout(&out).contains("lower"));
                 assert!(stdout(&out).contains("whatever they call"));
             }
@@ -2596,7 +2597,7 @@ fn io_coercion_roots_require_source_review(server: &str) {
         0
     );
     let out = d.run(&["explain", "--plan", path.to_str().unwrap()]);
-    assert_eq!(code(&out), 0, "{}", stderr(&out));
+    succeeded_stderr(&out);
     assert!(stdout(&out).contains("nextval"));
     succeeds(apply_plan(&d, db, &path, false));
     assert_eq!(

@@ -8,7 +8,7 @@ use super::{ClusterRoles, Demo, OwnDatabase, code, on_server, server, stdout, su
 use std::collections::BTreeMap;
 use std::process::Output;
 
-use crate::cli_helpers::{no_changes, said};
+use crate::cli_helpers::{no_changes, ok, said};
 
 fn servers(mut check: impl FnMut(&str, &str)) {
     for variable in ["PBPS_TEST_PG_OLD_DB", "PBPS_TEST_PG_DB"] {
@@ -312,8 +312,7 @@ fn a_rehearsed_plan_beside_a_held_sequence_converges_on_the_scratch() {
             },
         );
         f.revise_row();
-        let out = f.plan(&[]);
-        assert_eq!(code(&out), 0, "{}", said(&out));
+        let out = ok(f.plan(&[]));
         let text = stdout(&out);
         assert!(text.contains("Rehearsal: converged on scratch"), "{text}");
         assert!(

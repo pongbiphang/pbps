@@ -4,7 +4,7 @@ use super::stale_checkout::{git, records};
 use super::{Demo, OwnDatabase, code, on_server, stderr, stdout, try_on_server};
 use serde_json::Value;
 
-use crate::cli_helpers::ok;
+use crate::cli_helpers::{ok, plan_no_dev_and_commit};
 
 /// A PostgreSQL role is the cluster's, so it outlives the database.
 struct Role {
@@ -321,8 +321,7 @@ pub fn retired_and_recreated(server: &str, pg: bool) {
     std::fs::remove_file(&declaration).unwrap();
     ok(a.d.run(&["drop-table", a.table(), "--reason", "replaced on purpose"]));
     std::fs::write(&declaration, yaml).unwrap();
-    ok(a.d.run(&["plan", "--no-dev"]));
-    a.d.commit();
+    plan_no_dev_and_commit(&a.d);
     let before = a.history();
     let path = a.d.dir.join("replace.json");
     let saved = super::stale_checkout::plan(&a.d, a.connection(), &path);

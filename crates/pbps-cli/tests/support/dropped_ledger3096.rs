@@ -9,6 +9,7 @@
 //! The readers told such a database apart from a new one by nothing at all:
 //! each said pbps had never recorded a state there (DEC-3096.3).
 
+use crate::cli_helpers::plan_and_commit;
 use pbps_db::{Conn, Driver};
 
 use super::{Demo, OwnDatabase, code, on_server, plan_checksum, stderr, stdout};
@@ -69,8 +70,7 @@ fn saved_plan_adding(d: &Demo, connection: &str, columns: &str, out: &str) -> (S
         format!("table: app.t\ncolumns:\n{columns}primary_key: [id]\n"),
     )
     .unwrap();
-    ok(d.run(&["plan"]));
-    d.commit();
+    plan_and_commit(d);
     let plan = d.dir.join(out);
     ok(d.run(&["plan", "--db", connection, "--out", plan.to_str().unwrap()]));
     let checksum = plan_checksum(&plan);
@@ -91,8 +91,7 @@ pub(super) fn apply_refuses_before_recreating_the_ledger(server: &str, driver: D
         format!("table: app.t\ncolumns:\n{id}primary_key: [id]\n"),
     )
     .unwrap();
-    ok(d.run(&["plan"]));
-    d.commit();
+    plan_and_commit(&d);
     ok(d.run(&["bootstrap", "--db", connection]));
     assert_eq!(ledger_tables(connection, driver), 2, "the premise");
 
@@ -171,8 +170,7 @@ pub(super) fn readers_name_both_possibilities(server: &str, driver: Driver) {
         "table: app.t\ncolumns:\n  id: {type: bigint, nullable: false}\nprimary_key: [id]\n",
     )
     .unwrap();
-    ok(d.run(&["plan"]));
-    d.commit();
+    plan_and_commit(&d);
     ok(d.run(&["bootstrap", "--db", connection]));
     on_server(connection, &format!("DROP TABLE {ledger}.__pbps_state"));
     on_server(connection, &format!("DROP TABLE {ledger}.__pbps_lock"));
@@ -231,8 +229,7 @@ pub(super) fn readers_name_both_possibilities(server: &str, driver: Driver) {
         Driver::Sqlite => unreachable!("SQLite declares no routines"),
     };
     std::fs::write(d.dir.join("schema/app.f.function.yml"), declared).unwrap();
-    ok(d.run(&["plan"]));
-    d.commit();
+    plan_and_commit(&d);
     on_server(connection, created);
     for command in ["doctor", "plan"] {
         let o = d.run(&[command, "--db", connection]);

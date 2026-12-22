@@ -6,7 +6,7 @@
 use super::{BIN, Demo, OwnDatabase, code, on_server, stderr, stdout, try_on_server};
 use std::process::Command;
 
-use crate::cli_helpers::{credentials, ledger};
+use crate::cli_helpers::{credentials, ledger, succeeded_stderr};
 
 const VAR: &str = "PBPS_LEDGER_1817_DB";
 
@@ -36,14 +36,7 @@ fn prepare(pg: bool, name: &str) -> Demo {
         ),
     )
     .unwrap();
-    let planned = d.run(&["plan", "--no-dev"]);
-    assert_eq!(
-        code(&planned),
-        0,
-        "{}{}",
-        stdout(&planned),
-        stderr(&planned)
-    );
+    crate::cli_helpers::ok(d.run(&["plan", "--no-dev"]));
     d.commit();
     d
 }
@@ -344,27 +337,13 @@ pub fn ledger_states(server: &str, pg: bool) {
         explain: "uninitialized",
     };
     // `explain` reads a plan, which needs no database.
-    let planned = d.run(&["plan", "--out", plan_path(&d).to_str().unwrap()]);
-    assert_eq!(
-        code(&planned),
-        0,
-        "{}{}",
-        stdout(&planned),
-        stderr(&planned)
-    );
+    crate::cli_helpers::ok(d.run(&["plan", "--out", plan_path(&d).to_str().unwrap()]));
     judge(&seen(&d, connection), &uninitialized, &mut misses);
 
     if pg {
         on_server(connection, "CREATE SCHEMA app");
     }
-    let bootstrapped = d.run(&["bootstrap", "--db", connection]);
-    assert_eq!(
-        code(&bootstrapped),
-        0,
-        "{}{}",
-        stdout(&bootstrapped),
-        stderr(&bootstrapped)
-    );
+    crate::cli_helpers::ok(d.run(&["bootstrap", "--db", connection]));
     let valid = Expect {
         case: "valid history",
         doctor: "ready",
@@ -513,9 +492,9 @@ pub fn connection_failures(server: &str, pg: bool) {
         on_server(connection, "CREATE SCHEMA app");
     }
     let bootstrapped = d.run(&["bootstrap", "--db", connection]);
-    assert_eq!(code(&bootstrapped), 0, "{}", stderr(&bootstrapped));
+    succeeded_stderr(&bootstrapped);
     let planned = d.run(&["plan", "--out", plan_path(&d).to_str().unwrap()]);
-    assert_eq!(code(&planned), 0, "{}", stderr(&planned));
+    succeeded_stderr(&planned);
     let password = "Conn1817!Control";
     let name = &login.name;
     if pg {
@@ -605,14 +584,7 @@ pub fn catalog_states(server: &str, pg: bool) {
     if pg {
         on_server(connection, "CREATE SCHEMA app");
     }
-    let bootstrapped = d.run(&["bootstrap", "--db", connection]);
-    assert_eq!(
-        code(&bootstrapped),
-        0,
-        "{}{}",
-        stdout(&bootstrapped),
-        stderr(&bootstrapped)
-    );
+    crate::cli_helpers::ok(d.run(&["bootstrap", "--db", connection]));
 
     let password = "Catalog3216!Control";
     let name = &login.name;

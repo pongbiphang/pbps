@@ -2,7 +2,7 @@
 use super::{BIN, Demo, OwnDatabase, code, on_server, stderr, stdout, try_on_server};
 use std::process::{Command, Output};
 
-use crate::cli_helpers::{credentials, ledger};
+use crate::cli_helpers::{credentials, ledger, plan_no_dev_and_commit};
 
 fn ok(out: Output) {
     assert_eq!(code(&out), 0, "{}{}", stdout(&out), stderr(&out));
@@ -20,8 +20,7 @@ fn prepare(pg: bool, name: &str) -> Demo {
     std::fs::write(d.dir.join(format!("schema/{schema}.product.yml")), format!(
         "table: {schema}.product\ncolumns:\n  code: {{type: varchar(20), nullable: false}}\n  label: {{type: varchar(40), nullable: false}}\nprimary_key: {{name: pk_product, columns: [code]}}\ndata:\n  mode: exact\n  rows:\n    TEA: {{label: Tea}}\n"
     )).unwrap();
-    ok(d.run(&["plan", "--no-dev"]));
-    d.commit();
+    plan_no_dev_and_commit(&d);
     d
 }
 

@@ -100,8 +100,7 @@ impl Case {
         d.table(&table(pg, false));
         succeeds(d.run(&["plan"]));
         d.commit();
-        let out = d.run(&["bootstrap", "--db", &connection]);
-        assert_eq!(code(&out), 0, "{}{}", stdout(&out), stderr(&out));
+        crate::cli_helpers::ok(d.run(&["bootstrap", "--db", &connection]));
         on_server(&connection, &format!("INSERT INTO {t}(id) VALUES (1)"));
         let login = format!("{slug}_{}", std::process::id());
         let assertion = Self::create_login(server, &connection, &login, pg);

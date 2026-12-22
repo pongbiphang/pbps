@@ -1,4 +1,5 @@
 use super::{Demo, code, stderr, stdout};
+use crate::cli_helpers::ok;
 use std::io::Write as _;
 use std::process::{Command, Output, Stdio};
 
@@ -191,8 +192,7 @@ pub fn refusal_before_io(dialect: &str) {
         std::thread::sleep(std::time::Duration::from_millis(20));
     }
     drop(pipe);
-    let out = child.wait_with_output().unwrap();
-    assert_eq!(code(&out), 0, "{}{}", stdout(&out), stderr(&out));
+    ok(child.wait_with_output().unwrap());
     assert!(!missing.exists());
     assert!(!crate::idtree::exists(&d.dir));
 }

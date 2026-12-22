@@ -1,7 +1,7 @@
 //! The same identity/history contract on both live engines (DEC-1790.1).
 use super::{Demo, OwnDatabase, code, on_server, stderr, stdout};
 
-use crate::cli_helpers::{ok, schema};
+use crate::cli_helpers::{ok, plan_and_commit, schema};
 
 fn prepare(connection: &str, pg: bool) {
     if pg {
@@ -263,8 +263,7 @@ pub fn intent_and_drift(server: &str, pg: bool, drift: bool) {
             let uid = old_ids.tables.keys().next().unwrap();
             assert_eq!(intent_ids.tombstones[uid].reason, "retired reference list");
         }
-        ok(d.run(&["plan"]));
-        d.commit();
+        plan_and_commit(&d);
         let plan = d.dir.join("intent-plan.json");
         let out = d.run(&["plan", "--db", connection, "--out", plan.to_str().unwrap()]);
         if drift {

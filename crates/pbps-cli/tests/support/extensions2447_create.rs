@@ -74,8 +74,7 @@ fn a_declared_package_is_created_after_its_prerequisite_pinned_gated_and_recorde
         declare(&f, "aaa_dep", "1.0");
         declare(&f, "zzz_base", "1.0");
         minted(&f);
-        let out = f.plan(&[]);
-        assert_eq!(code(&out), 0, "{}", said(&out));
+        let out = crate::cli_helpers::ok(f.plan(&[]));
         assert!(
             stdout(&out).contains("Rehearsal: converged"),
             "{}",
@@ -141,8 +140,7 @@ fn a_declared_package_is_created_after_its_prerequisite_pinned_gated_and_recorde
         );
         assert_eq!(held(&f, BOTH), "");
         let before = ledger_entries(&f);
-        let applied = f.apply("extension-code");
-        assert_eq!(code(&applied), 0, "{}", said(&applied));
+        crate::cli_helpers::ok(f.apply("extension-code"));
         assert_eq!(held(&f, BOTH), "aaa_dep@ext@1.0,zzz_base@ext@1.0");
         assert_eq!(
             text_of(f.target(), "SELECT ext.aaa_dep_two()::text"),
@@ -560,8 +558,7 @@ fn a_staged_apply_vets_the_install_in_its_own_transaction() {
         );
         declare(&f, "zzz_base", "1.0");
         minted(&f);
-        let planned = f.plan(&["--staged"]);
-        assert_eq!(code(&planned), 0, "{}", said(&planned));
+        crate::cli_helpers::ok(f.plan(&["--staged"]));
         let original = std::fs::read_to_string(f.artifact()).unwrap();
         // Another member than the script makes: the statement's own
         // transaction takes the install back, and nothing is recorded.
@@ -581,8 +578,7 @@ fn a_staged_apply_vets_the_install_in_its_own_transaction() {
         assert_eq!(held(&f, "'zzz_base'"), "");
         // The plan as written installs, and the next plan has nothing to do.
         std::fs::write(f.artifact(), &original).unwrap();
-        let out = staged(&f);
-        assert_eq!(code(&out), 0, "{}", said(&out));
+        crate::cli_helpers::ok(staged(&f));
         assert_eq!(held(&f, "'zzz_base'"), "zzz_base@ext@1.0");
         let next = json_output(f.plan(&["--no-rehearse", "--format", "json"]));
         assert_eq!(next["data"]["changes"], 0, "{next}");
@@ -611,14 +607,13 @@ fn an_offline_saved_plan_holding_a_create_is_refused_by_apply_and_writes_nothing
             .output()
             .unwrap();
         let root = String::from_utf8(root.stdout).unwrap();
-        let out = f.d.run(&[
+        crate::cli_helpers::ok(f.d.run(&[
             "plan",
             "--since",
             root.trim(),
             "--out",
             f.artifact().to_str().unwrap(),
-        ]);
-        assert_eq!(code(&out), 0, "{}", said(&out));
+        ]));
         let plan = saved(&f);
         assert_eq!(plan.origin, pbps_model::PlanOrigin::Preview);
         assert!(plan.extension_pins.is_empty());
@@ -699,10 +694,8 @@ fn create_and_a_binding_change_in_one_plan_is_refused_by_name() {
         );
         declare(&g, "zzz_base", "1.0");
         minted(&g);
-        let out = g.plan(&[]);
-        assert_eq!(code(&out), 0, "{}", said(&out));
-        let out = g.apply("extension-code");
-        assert_eq!(code(&out), 0, "{}", said(&out));
+        crate::cli_helpers::ok(g.plan(&[]));
+        crate::cli_helpers::ok(g.apply("extension-code"));
         assert_eq!(held(&g, "'zzz_base'"), "zzz_base@ext@1.0");
         std::fs::write(
             g.d.dir.join("externals.sql"),
@@ -727,8 +720,7 @@ fn create_and_a_binding_change_in_one_plan_is_refused_by_name() {
         )
         .unwrap();
         minted(&g);
-        let out = g.plan(&[]);
-        assert_eq!(code(&out), 0, "{}", said(&out));
+        crate::cli_helpers::ok(g.plan(&[]));
         let plan = saved(&g);
         assert!(plan.extension_pins.is_empty());
         assert!(matches!(
