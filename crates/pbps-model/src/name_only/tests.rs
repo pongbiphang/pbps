@@ -888,7 +888,20 @@ fn a_configuration_mapping_that_changed_names_its_alias_and_both_lists() {
             ]),
         ),
         [
-            "text search configuration `app.c` differs from the definition recorded for it (mapping `asciiword`: now `app.d2`, recorded `app.d1`, `app.d2`; mapping `hword`: now `app.d1`, recorded not set)"
+            "text search configuration `app.c` differs from the definition recorded for it (mapping `asciiword`: now [`app.d2`], recorded [`app.d1`, `app.d2`]; mapping `hword`: now [`app.d1`], recorded not set)"
+        ]
+    );
+}
+
+#[test]
+fn an_alias_left_with_no_dictionary_reads_as_an_empty_list_and_not_as_nothing() {
+    assert_eq!(
+        said(
+            &configuration(&[("word", &["app.d1"])]),
+            &configuration(&[("word", &[])]),
+        ),
+        [
+            "text search configuration `app.c` differs from the definition recorded for it (mapping `word`: now [], recorded [`app.d1`])"
         ]
     );
 }

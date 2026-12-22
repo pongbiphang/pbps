@@ -390,9 +390,11 @@ named each attribute (DEC-2721.1).
   recorded for it (option `acceptable`: now not set, recorded `1`; option `added`:
   now `x`, recorded not set; option `stopwords`: now `russian`, recorded
   `english`)`. A configuration: `text search configuration `app.c` differs from
-  the definition recorded for it (mapping `asciiword`: now `app.d2`, recorded
-  `app.d1`, `app.d2`; mapping `hword`: now `app.d1`, recorded not set)`. A gone
-  object is unchanged: `sequence `app.s` was recorded and is no longer in the
+  the definition recorded for it (mapping `asciiword`: now [`app.d2`], recorded
+  [`app.d1`, `app.d2`]; mapping `hword`: now [`app.d1`], recorded not set)`. A
+  mapping's dictionaries are in brackets, as the declaration writes the list, so
+  that its commas are not the sentence's; an alias left with none reads
+  `mapping `word`: now [], recorded [`app.d1`]`. A gone object is unchanged: `sequence `app.s` was recorded and is no longer in the
   database`.
 - **One entry per key of a map.** A dictionary's options and a configuration's
   mappings give one entry per key, in the map's order, `not set` on the side that

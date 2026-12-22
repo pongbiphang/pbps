@@ -178,12 +178,14 @@ impl Differs for SearchObject {
                     was,
                     mappings,
                     |alias| format!("mapping {}", quoted(alias)),
+                    // In brackets, as the declaration writes the list: its commas are not
+                    // the sentence's, and an alias with no dictionary reads `[]`.
                     |names| {
-                        names
+                        let names: Vec<_> = names
                             .iter()
                             .map(|name| format!("`{}`", name.shown()))
-                            .collect::<Vec<_>>()
-                            .join(", ")
+                            .collect();
+                        format!("[{}]", names.join(", "))
                     },
                     &mut out,
                 );
