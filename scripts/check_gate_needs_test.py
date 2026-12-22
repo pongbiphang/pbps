@@ -2,8 +2,11 @@
 """Tests for scripts/check_gate_needs.py. Run: python3 scripts/check_gate_needs_test.py"""
 
 import importlib.util
+import tempfile
 import unittest
 from pathlib import Path
+
+import gate_rerun
 
 spec = importlib.util.spec_from_file_location(
     "check_gate_needs", Path(__file__).with_name("check_gate_needs.py")
@@ -93,6 +96,45 @@ class GateNeeds(unittest.TestCase):
 
     def test_the_repository_workflow_passes(self):
         self.assertEqual(gn.problems(gn.WORKFLOW.read_text(encoding="utf-8")), [])
+
+
+# A `scripts/*_test.py` that no lint or quick step names is never run (#2947).
+# These are not steps of their own; each is run by the step named in its reason.
+RUN_BY_ANOTHER = {
+    "ignored_test_inventory_closed_test.py": "ignored_test_inventory_test.py `load_tests`",
+    "ignored_test_inventory_history_test.py": "ignored_test_inventory_test.py `load_tests`",
+    "ignored_test_inventory_obligations_test.py": "ignored_test_inventory_test.py `load_tests`",
+}
+
+
+def unrun_script_tests(scripts, steps, exempt=RUN_BY_ANOTHER):
+    """The tests under `scripts` that no step runs and that nothing exempts,
+    then the exemptions that are stale (no such file, or a step runs it now)."""
+    tests = {p.name for p in scripts.glob("*_test.py")}
+    ran = {step.rsplit("/", 1)[-1] for step in steps}
+    return (sorted(tests - ran - set(exempt)),
+            sorted(name for name in exempt if name not in tests or name in ran))
+
+
+class EveryScriptTestRuns(unittest.TestCase):
+    def test_every_script_test_has_a_step_or_a_reason(self):
+        root = Path(__file__).resolve().parents[1]
+        steps = gate_rerun.python_checks(root)
+        self.assertEqual(unrun_script_tests(root / "scripts", steps), ([], []))
+
+    def test_an_unlisted_test_file_is_named(self):
+        with tempfile.TemporaryDirectory() as tmp:
+            scripts = Path(tmp)
+            for name in ("a_test.py", "b_test.py", "not_a_test_helper.py"):
+                (scripts / name).write_text("")
+            self.assertEqual(unrun_script_tests(scripts, ["scripts/a_test.py"], {}), (["b_test.py"], []))
+
+    def test_an_exemption_that_no_longer_applies_is_named(self):
+        with tempfile.TemporaryDirectory() as tmp:
+            scripts = Path(tmp)
+            (scripts / "a_test.py").write_text("")
+            self.assertEqual(unrun_script_tests(scripts, ["scripts/a_test.py"], {"a_test.py": "x", "gone_test.py": "y"}),
+                             ([], ["a_test.py", "gone_test.py"]))
 
 
 if __name__ == "__main__":

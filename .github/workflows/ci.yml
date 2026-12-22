@@ -165,6 +165,7 @@ jobs:
       - run: python3 scripts/pgwin_qualify_test.py
       # Pins that every mutation's anchor still names one place in effects.rs.
       - run: python3 scripts/effect_mutations_test.py
+      - run: python3 scripts/order_closure_measures_test.py
       - uses: dtolnay/rust-toolchain@stable
         with:
           components: rustfmt, clippy
