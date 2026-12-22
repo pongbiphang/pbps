@@ -2699,7 +2699,13 @@ fn a_change_needs_a_rebuild_when_no_statement_does_it_and_a_rebuild_performs_it(
         );
         // Alone, the emitter refuses it by name, and says what it asks of the rebuild.
         let said = refused(&[change]);
-        assert!(said.contains("the table rebuild"), "{what}: {said}");
+        // A name of the rowid is refused by the engine and by no rebuild
+        // (DEC-3544.10), and says so.
+        assert!(
+            said.contains("the table rebuild") || said.contains("no rebuild is planned for it"),
+            "{what}: {said}"
+        );
+        assert!(!said.contains("not built yet"), "{what}: {said}");
     }
 }
 
@@ -2802,7 +2808,12 @@ fn the_library_refuses_to_drop_a_column_named_like_the_rowid_and_takes_another()
 #[test]
 fn a_drop_of_a_rowid_named_column_is_refused_by_the_emitter_naming_it() {
     let said = refused(&[drop_column("rowid")]);
-    assert!(said.contains("the table rebuild"), "{said}");
+    assert!(
+        said.contains("SQLite refuses to drop a column named rowid"),
+        "{said}"
+    );
+    assert!(said.contains("no rebuild is planned for it"), "{said}");
+    assert!(!said.contains("not built yet"), "{said}");
     assert!(said.contains("main.t.rowid"), "{said}");
     assert!(emitted(&[drop_column("a")]).is_ok());
 }
