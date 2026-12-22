@@ -13,6 +13,9 @@ Read before running a check or pushing. [AGENTS.md](../../AGENTS.md) is the map.
     - Enable it once per clone: `git config core.hooksPath .githooks`.
     - Do not run those steps by hand as well. `git push --dry-run` runs them
       without pushing. Give either command a timeout of ten minutes.
+    - Read that they ran: `pre-push: <n> of the <m> steps`. With nothing to push,
+      because the remote branch is already at `HEAD`, either command runs none of
+      them and still succeeds.
     - Fix what it refuses. Use `--no-verify` only for a refusal shown to be
       wrong, with nothing else refused, and say so in the PR body.
   - before it, run the tests that pin the change or the round's fixes, live ones
