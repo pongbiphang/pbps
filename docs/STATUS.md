@@ -80,7 +80,7 @@ Referenced PostgreSQL types use potential-path eligibility and opt-in reviewed r
 PostgreSQL and SQLite supported through the CLI. SQL Server uses `tiberius` 0.13.0
 with rustls and aws-lc-rs; PostgreSQL's rustls configuration selects the same
 provider; SQLite is statically linked through bundled `rusqlite` (DEC-2950.1).
-The test and clippy bar is in AGENTS.md's "Local checks"; counts
+The test and clippy bar is in docs/workflow/checks.md; counts
 change too often to record here. PostgreSQL is supported from 16, the lowest
 release CI qualifies; an older server is refused by name when the connection
 opens (#2151, DEC-2151.1), and 15 is #2152. SQLite (`dialect: sqlite`) manages

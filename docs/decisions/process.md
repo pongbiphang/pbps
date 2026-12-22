@@ -2557,6 +2557,8 @@ named in `PR_OMITTED` in `.github/workflows/ci.yml`, the live suites among them
 ([DEC-1835.1](#dec-1835-1)), so for an engine-facing change those results are
 still outstanding when the pull request is queued. A local full gate is no longer required before ready, before
 a ready-phase push or before a rebase.
+*Amended by [DEC-3622.2](#dec-3622-2): `git push` runs every part of the round gate
+but the tests that pin the change, and more of CI's `lint` job.*
 
 *What it replaces.* DEC-1838.1 and DEC-2415.1 ran the full gate on every head
 that could be queued. A full gate took one to three hours and waited three to
@@ -3069,3 +3071,60 @@ progress pauses until the pull request is queued again, and no new one starts un
 one issue is in hand. A branch built on the pull request is moved to its new head.
 That move happens before the branch has a pull request, so the resulting-head review
 of a rebase does not apply to it; its own pull request takes the whole review loop.
+
+<a id="dec-3622-1"></a>
+
+**DEC-3622.1. AGENTS.md is a map; the rules of a stage are in the stage's file.**
+`AGENTS.md` keeps what holds at every stage, the reviewer's questions, the product
+guardrails, and a table saying which file to read before which step. The rules for
+issues, checks, reviews and merging moved, unchanged but for what
+[DEC-3622.2](#dec-3622-2) changes, to `issues.md`,
+`checks.md`, `review.md` and `merge.md` in `docs/workflow/`. Earlier entries that
+say "AGENTS.md" for one of those rules mean the file it moved to.
+
+*Why.* Every session and every subagent loads the whole of `AGENTS.md` at its
+start, whatever it was started for. It had reached 507 lines, in 57 commits since
+2026-09-20, and a rule for deleting a branch weighed as much as one for not
+pushing to `master`. It is now a little over a hundred.
+
+"Review guidelines" stays, although it is one stage's: Codex takes the
+instructions for a review from that section of this file.
+
+*The price.* A rule in another file is read only by an agent that follows the
+table. So the rules that are costly to miss are in both places, in one line each.
+
+Rejected: importing the four files from `CLAUDE.md`, which loads them all again;
+and `.claude/rules/`, which one of the two agents used here does not read.
+
+<a id="dec-3622-2"></a>
+
+**DEC-3622.2. `git push` runs the quick checks CI starts with.** A clone turns it on
+once, with `git config core.hooksPath .githooks`. `scripts/pre_push.py` then runs
+the steps of the `lint` job that the changed paths need, and refuses the push if
+one fails, if the working tree is not the commit, or if the target is `master`.
+
+- **The steps are read from `ci.yml`**, so there is no second list to keep. A step
+  the script cannot read fails its own test, in that same job.
+- **One check is not in that job**: an `#[ignore]` test with no entry in
+  `scripts/ignored-test-owners.json`. The inventory check knows this only after
+  compiling every test, for Linux and Windows. By name, from source, it takes a
+  second. The inventory stays the authority: the search does not
+  see a test that a macro other than `on_both_servers!` makes, or a renamed module.
+- **A hook of Git, not of one agent**, because more than one kind of agent, and
+  people, push here.
+
+*Measured.* Of the last 22 failed pull request runs, 7 fail the hook on the branch
+as it was pushed: 5 for an ignored test with no entry, 2 for
+`local_gate_scope_test.py`. Three more failed in `lint` (`clippy` twice) only once
+merged with `master`, which the hook does not see; the other 12 were tests and
+checkouts. Replayed on the last 300 merged pull requests, with 451 new ignored
+tests, the search by name refuses one of them wrongly (#3338, a new file that is
+not compiled on Windows). On a shared 12-core machine under load the hook took
+about 10 seconds for documentation, 23 for scripts, 40 for a change to a crate
+with `clippy` up to date, and 279 with nothing compiled.
+
+*Limits.* A hook has to be turned on, and `--no-verify` passes it. It saves a round
+with CI and proves nothing; CI and the merge group decide.
+
+Rejected: running the tests that pin a change as well. Only the author knows which
+they are, and a push would take as long as they do.

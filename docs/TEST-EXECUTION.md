@@ -249,7 +249,7 @@ apply before queue admission; read the ruleset for configurable queue limits.
 For an ejection, record the failing group ref/SHA, its queue level and entry,
 whether that entry was ours, and whether the failed tree included our head.
 A later entry's tree can include our changes. Read that level's failing job and
-attribute its cause before applying [the ejection rules](../AGENTS.md#ci-and-the-merge-queue)
+attribute its cause before applying [the ejection rules](workflow/merge.md#ci-and-the-merge-queue)
 to our PR.
 
 ## PostgreSQL fixture durability

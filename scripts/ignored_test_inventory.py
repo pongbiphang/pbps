@@ -1010,7 +1010,7 @@ def validate(root, inventory, targets, platform, rules=None):
         if case in entries:
             exact = entries[case]["owner"]
             # The one disagreement that is the documented rule, not a conflict
-            # (AGENTS.md, "Cross-platform discovery needs an exact legacy entry
+            # (docs/workflow/checks.md, "Cross-platform discovery needs an exact legacy entry
             # or an owner that runs on the discovering platform"): a case
             # compiled on one platform only, which a broad rule gives to an
             # owner of another platform, has an exact entry whose owner is
