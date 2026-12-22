@@ -99,21 +99,28 @@ class GateNeeds(unittest.TestCase):
 
 
 # A `scripts/*_test.py` that no lint or quick step names is never run (#2947).
-# These are not steps of their own; each is run by the step named in its reason.
+# These are not steps of their own: each is imported by the test file named
+# beside it, whose `load_tests` adds it to that file's own run.
 RUN_BY_ANOTHER = {
-    "ignored_test_inventory_closed_test.py": "ignored_test_inventory_test.py `load_tests`",
-    "ignored_test_inventory_history_test.py": "ignored_test_inventory_test.py `load_tests`",
-    "ignored_test_inventory_obligations_test.py": "ignored_test_inventory_test.py `load_tests`",
+    "ignored_test_inventory_closed_test.py": "ignored_test_inventory_test.py",
+    "ignored_test_inventory_history_test.py": "ignored_test_inventory_test.py",
+    "ignored_test_inventory_obligations_test.py": "ignored_test_inventory_test.py",
 }
 
 
 def unrun_script_tests(scripts, steps, exempt=RUN_BY_ANOTHER):
     """The tests under `scripts` that no step runs and that nothing exempts,
-    then the exemptions that are stale (no such file, or a step runs it now)."""
+    then the exemptions that do not hold: no such file, a step runs it now,
+    or the file said to run it has no step or does not import it."""
     tests = {p.name for p in scripts.glob("*_test.py")}
     ran = {step.rsplit("/", 1)[-1] for step in steps}
+
+    def holds(name, runner):
+        return (name in tests and name not in ran and runner in ran
+                and f"import {name[:-3]} " in (scripts / runner).read_text(encoding="utf-8"))
+
     return (sorted(tests - ran - set(exempt)),
-            sorted(name for name in exempt if name not in tests or name in ran))
+            sorted(name for name, runner in exempt.items() if not holds(name, runner)))
 
 
 class EveryScriptTestRuns(unittest.TestCase):
@@ -129,12 +136,21 @@ class EveryScriptTestRuns(unittest.TestCase):
                 (scripts / name).write_text("")
             self.assertEqual(unrun_script_tests(scripts, ["scripts/a_test.py"], {}), (["b_test.py"], []))
 
-    def test_an_exemption_that_no_longer_applies_is_named(self):
+    def test_an_exemption_that_does_not_hold_is_named(self):
         with tempfile.TemporaryDirectory() as tmp:
             scripts = Path(tmp)
-            (scripts / "a_test.py").write_text("")
-            self.assertEqual(unrun_script_tests(scripts, ["scripts/a_test.py"], {"a_test.py": "x", "gone_test.py": "y"}),
-                             ([], ["a_test.py", "gone_test.py"]))
+            (scripts / "a_test.py").write_text("import held_test as held\n")
+            for name in ("held_test.py", "dropped_test.py", "orphan_test.py"):
+                (scripts / name).write_text("")
+            exempt = {
+                "held_test.py": "a_test.py",
+                "a_test.py": "a_test.py",        # a step runs it now
+                "gone_test.py": "a_test.py",     # no such file
+                "dropped_test.py": "a_test.py",  # a_test.py does not import it
+                "orphan_test.py": "b_test.py",   # the file said to run it has no step
+            }
+            self.assertEqual(unrun_script_tests(scripts, ["scripts/a_test.py"], exempt),
+                             ([], ["a_test.py", "dropped_test.py", "gone_test.py", "orphan_test.py"]))
 
 
 if __name__ == "__main__":
