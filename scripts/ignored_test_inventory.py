@@ -480,7 +480,7 @@ RUST_TOKEN = re.compile(r"""\s+|//[^\n]*
     |(?P<block>/\*)
     |(?P<string>"(?:[^"\\]|\\.)*")
     |(?P<char>'(?:\\[^\n]|[^'\\\n])')
-    |(?P<word>[A-Za-z_][A-Za-z_0-9]*|[0-9]+)
+    |(?P<word>(?:r\#)?[A-Za-z_][A-Za-z_0-9]*|[0-9]+)
     |(?P<other>.)""", re.S | re.X)
 
 
@@ -1438,8 +1438,10 @@ def rust_items(tokens, start=0, end=None):
                 if token == ";": k += 1; break
                 if token in ("(", "["): k = skip_balanced(tokens, k); continue
                 if token == "{":
+                    # `path::to::name! { .. }` ends at its brace too; read on, and it takes the next items with it.
+                    invocation = tokens[k - 1] == "!"
                     k = skip_balanced(tokens, k)
-                    if braced: break
+                    if braced or invocation: break
                     continue
                 k += 1
             i = max(k, i + 1)
@@ -1469,7 +1471,7 @@ def inline_state(state, name, path_attribute):
     """State of the children of the inline module `name`."""
     if path_attribute is not None:
         return state[0] / path_attribute, None
-    return children_base(state) / name, None
+    return children_base(state) / name.removeprefix("r#"), None
 
 
 class RustModules:
@@ -1498,6 +1500,7 @@ class RustModules:
             candidate = directory / path_attribute
             return (candidate, (candidate.parent, None)) if candidate.is_file() else None
         base = children_base(state)
+        name = name.removeprefix("r#")   # `mod r#type;` is type.rs, though its tests are named `r#type::..`
         for candidate, relative in ((base / f"{name}.rs", name), (base / name / "mod.rs", None)):
             if candidate.is_file():
                 return candidate, (candidate.parent, relative)

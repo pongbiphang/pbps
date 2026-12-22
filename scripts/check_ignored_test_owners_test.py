@@ -30,7 +30,8 @@ class Fixture(unittest.TestCase):
             path.parent.mkdir(parents=True, exist_ok=True)
             path.write_text(text, encoding="utf-8")
         self.modules = inventory.RustModules()
-        return check.source_cases(self.modules, {KEY: Path(directory.name, "live.rs")})
+        root = Path(directory.name)
+        return check.source_cases(self.modules, {KEY: root / "live.rs"}, sorted(root.rglob("*.rs")))
 
     def names(self, **files):
         return {case[3] for case in self.read(**files)}
@@ -63,9 +64,44 @@ class Sources(Fixture):
                                 "fn after() { match x { late => 1 } }\n")
         self.assertEqual(found, {"both::a::pg16", "both::a::pg18", "both::b::pg16", "both::b::pg18"})
 
-    def test_a_module_whose_file_cannot_be_told_is_an_error(self):
-        with self.assertRaises(inventory.InventoryError):
-            self.names(live='#[cfg_attr(feature = "x", path = "a.rs")] mod m;\n')
+    def test_a_table_is_read_in_any_brackets(self):
+        for table in ("on_both_servers!(a => f);", "on_both_servers![a => f];", "crate::on_both_servers! { a => f }"):
+            with self.subTest(table=table):
+                self.assertEqual(self.names(live=table), {"a::pg16", "a::pg18"})
+
+    def test_a_macro_named_by_its_path_does_not_hide_what_follows(self):
+        found = self.names(live="tokio::task_local! { static A: u8; }\n#[test] #[ignore] fn after() {}\n")
+        self.assertEqual(found, {"after"})
+
+    def test_a_raw_identifier_names_its_file_without_the_prefix_and_its_tests_with_it(self):
+        found = self.names(live="mod r#type;\nmod r#mod { mod inner; }\n", type="#[test] #[ignore] fn t() {}\n",
+                           mod__inner="#[test] #[ignore] fn r#fn() {}\n")
+        self.assertEqual(found, {"r#type::t", "r#mod::inner::r#fn"})
+
+    def test_a_module_is_read_from_its_file_on_every_platform(self):
+        leaf = "#[test] #[ignore] fn {}() {{}}\n"
+        found = self.names(live='#[cfg_attr(unix, path = "linux.rs")] mod m;\n'
+                                '#[cfg_attr(windows, path = "w")] mod n { #[test] #[ignore] fn once() {} mod o; }\n',
+                           linux=leaf.format("unix"), m=leaf.format("default"),
+                           w__o=leaf.format("moved"), n__o=leaf.format("kept"))
+        self.assertEqual(found, {"m::unix", "m::default", "n::once", "n::o::moved", "n::o::kept"})
+
+    def test_an_included_file_is_part_of_the_module(self):
+        found = self.names(live='mod m { include!("support/shared.rs"); }\n'
+                                'include!(concat!(env!("CARGO_MANIFEST_DIR"), "/support/more.rs"));\n',
+                           support__shared='include!("once_more.rs");\n',
+                           support__once_more="#[test] #[ignore] fn shared() {}\n",
+                           support__more="mod below;\n", support__below="#[test] #[ignore] fn leaf() {}\n")
+        self.assertEqual(found, {"m::shared", "below::leaf"})
+
+    def test_an_ignored_test_the_walk_does_not_meet_is_an_error(self):
+        for files in ({"live": "", "orphan": "#[test] #[ignore] fn t() {}\n"},
+                      {"live": "proptest! { #[test] #[ignore] fn t() {} }\n"},
+                      {"live": "#[test] #[ignore] fn t() {}\nmacro! { #[ignore] fn u() {} }\n"}):
+            with self.subTest(files=files), self.assertRaisesRegex(inventory.InventoryError, "does not know how"):
+                self.read(**files)
+        self.assertEqual(self.names(live="macro_rules! m { () => { #[test] #[ignore] fn t() {} } }\n"), set(),
+                         "a macro's own definition is no test")
 
 
 class Owners(Fixture):
