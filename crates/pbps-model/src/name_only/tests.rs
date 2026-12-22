@@ -12,6 +12,9 @@ struct Row {
     label: &'static str,
     /// A schema holding the object called `name` in definition `variant` (0 or 1).
     holding: fn(&str, u8) -> Schema,
+    /// What a drift report says differs between variant 0 (recorded) and variant 1 (now):
+    /// the attribute and each side's value.
+    differing: (&'static str, &'static str, &'static str),
 }
 
 fn text_search(name: &str, variant: u8) -> Schema {
@@ -50,10 +53,12 @@ const ROWS: &[Row] = &[
     Row {
         label: "text search",
         holding: text_search,
+        differing: ("template", "pg_catalog.simple", "pg_catalog.synonym"),
     },
     Row {
         label: "sequence",
         holding: sequence,
+        differing: ("start", "1", "2"),
     },
 ];
 
@@ -153,7 +158,27 @@ fn a_recorded_object_that_is_gone_or_altered_is_reported_and_one_never_recorded_
         assert!(gone[0].to_string().contains("app.kept"), "{}", gone[0]);
         let altered = Schema::name_only_drift(&recorded, &(row.holding)("app.kept", 1));
         assert_eq!(altered.len(), 1, "{}", row.label);
-        assert_eq!(altered[0].change, NameOnlyChange::Changed);
+        let NameOnlyChange::Changed(differences) = &altered[0].change else {
+            panic!("{}: not changed: {:?}", row.label, altered[0]);
+        };
+        let (attribute, recorded_value, now_value) = row.differing;
+        let named: Vec<_> = differences
+            .iter()
+            .map(|d| (d.attribute.as_str(), d.recorded.as_str(), d.now.as_str()))
+            .collect();
+        assert_eq!(
+            named,
+            [(attribute, recorded_value, now_value)],
+            "{}",
+            row.label
+        );
+        assert!(
+            altered[0].to_string().ends_with(&format!(
+                "({attribute}: now {now_value}, recorded {recorded_value})"
+            )),
+            "{}",
+            altered[0]
+        );
         // Negative: an object only the database holds was never recorded.
         let extra = merged(
             (row.holding)("app.kept", 0),
@@ -758,4 +783,173 @@ fn a_configuration_over_a_renamed_dictionary_is_recorded_under_the_new_spelling(
         .clone()
         .as_recorded_after_apply(&previous, &nothing_planned(), &ids);
     assert_eq!(unplanned.search[&key("app.docs")], config("app.old"));
+}
+
+fn dictionary(options: &[(&str, &str)]) -> Schema {
+    let mut schema = Schema::default();
+    schema.search.insert(
+        SearchRef::new(SearchKind::Dictionary, "app.d".parse().unwrap()),
+        SearchObject::Dictionary {
+            template: "pg_catalog.simple".parse().unwrap(),
+            options: options
+                .iter()
+                .map(|(k, v)| ((*k).to_owned(), (*v).to_owned()))
+                .collect(),
+        },
+    );
+    schema
+}
+
+fn configuration(mappings: &[(&str, &[&str])]) -> Schema {
+    let mut schema = Schema::default();
+    schema.search.insert(
+        SearchRef::new(SearchKind::Config, "app.c".parse().unwrap()),
+        SearchObject::Config {
+            parser: "pg_catalog.default".parse().unwrap(),
+            mappings: mappings
+                .iter()
+                .map(|(alias, names)| {
+                    (
+                        (*alias).to_owned(),
+                        names.iter().map(|n| n.parse().unwrap()).collect(),
+                    )
+                })
+                .collect(),
+        },
+    );
+    schema
+}
+
+fn said(recorded: &Schema, live: &Schema) -> Vec<String> {
+    Schema::name_only_drift(recorded, live)
+        .iter()
+        .map(ToString::to_string)
+        .collect()
+}
+
+#[test]
+fn a_sequence_differing_in_one_attribute_names_it_with_both_values() {
+    let mut live = sequence("app.order_no", 0);
+    live.sequences.values_mut().for_each(|s| s.increment = 7);
+    assert_eq!(
+        said(&sequence("app.order_no", 0), &live),
+        [
+            "sequence `app.order_no` differs from the definition recorded for it (increment: now 7, recorded 1)"
+        ]
+    );
+}
+
+#[test]
+fn a_sequence_differing_in_two_attributes_names_both_in_a_fixed_order() {
+    let mut live = sequence("app.s", 0);
+    live.sequences.values_mut().for_each(|s| {
+        s.options.cycle = true;
+        s.increment = 7;
+    });
+    // `increment` before `cycle`, whichever was changed first.
+    assert_eq!(
+        said(&sequence("app.s", 0), &live),
+        [
+            "sequence `app.s` differs from the definition recorded for it (increment: now 7, recorded 1; cycle: now true, recorded false)"
+        ]
+    );
+}
+
+#[test]
+fn a_dictionary_option_that_changed_or_stands_on_one_side_only_is_one_entry_per_key() {
+    assert_eq!(
+        said(
+            &dictionary(&[("stopwords", "english"), ("acceptable", "1")]),
+            &dictionary(&[("stopwords", "russian"), ("added", "x")]),
+        ),
+        [
+            "text search dictionary `app.d` differs from the definition recorded for it (option `acceptable`: now not set, recorded `1`; option `added`: now `x`, recorded not set; option `stopwords`: now `russian`, recorded `english`)"
+        ]
+    );
+    // Negative: the same options in another order are the same options.
+    assert!(
+        said(
+            &dictionary(&[("a", "1"), ("b", "2")]),
+            &dictionary(&[("b", "2"), ("a", "1")])
+        )
+        .is_empty()
+    );
+}
+
+#[test]
+fn a_configuration_mapping_that_changed_names_its_alias_and_both_lists() {
+    assert_eq!(
+        said(
+            &configuration(&[("asciiword", &["app.d1", "app.d2"]), ("word", &["app.d1"])]),
+            &configuration(&[
+                ("asciiword", &["app.d2"]),
+                ("word", &["app.d1"]),
+                ("hword", &["app.d1"])
+            ]),
+        ),
+        [
+            "text search configuration `app.c` differs from the definition recorded for it (mapping `asciiword`: now `app.d2`, recorded `app.d1`, `app.d2`; mapping `hword`: now `app.d1`, recorded not set)"
+        ]
+    );
+}
+
+#[test]
+fn a_free_string_is_escaped_once_and_never_a_second_time() {
+    // A value holding a backtick, a line break and `; `, and one with a backslash: the
+    // line break is shown as `\n` and the backslash doubled, once.
+    let said = said(
+        &dictionary(&[("k\u{1}", "plain")]),
+        &dictionary(&[("k\u{1}", "a`b\nc; d"), ("path", "C:\\x")]),
+    );
+    assert_eq!(
+        said,
+        [
+            "text search dictionary `app.d` differs from the definition recorded for it (option `k\\u{1}`: now `a`b\\nc; d`, recorded `plain`; option `path`: now `C:\\\\x`, recorded not set)"
+        ]
+    );
+    assert!(said.iter().all(|line| !line.contains('\n')), "{said:?}");
+}
+
+/// A kind whose answer is always empty: how a kind that cannot say what differs looks.
+#[derive(Debug, PartialEq)]
+struct Opaque(u8);
+
+impl Differs for Opaque {
+    fn differences(_: &Self, _: &Self) -> Vec<Difference> {
+        Vec::new()
+    }
+}
+
+#[test]
+fn an_inequality_a_kind_cannot_attribute_is_said_so_and_never_printed_empty() {
+    let recorded = BTreeMap::from([("a".to_owned(), Opaque(1)), ("b".to_owned(), Opaque(1))]);
+    let live = BTreeMap::from([("a".to_owned(), Opaque(2)), ("b".to_owned(), Opaque(1))]);
+    let mut out = Vec::new();
+    drift_of(
+        &recorded,
+        &live,
+        |name| format!("opaque `{name}`"),
+        &mut out,
+    );
+    assert_eq!(out.len(), 1);
+    assert_eq!(
+        out[0].change,
+        NameOnlyChange::Changed(Differences::Unattributed)
+    );
+    assert_eq!(
+        out[0].to_string(),
+        "opaque `a` differs from the definition recorded for it (its kind names no attribute that differs)"
+    );
+    // Negative: an equal pair is no drift, and a gone one is not "unattributed".
+    out.clear();
+    drift_of(&recorded, &BTreeMap::new(), |name| name.clone(), &mut out);
+    assert!(out.iter().all(|d| d.change == NameOnlyChange::Gone));
+}
+
+#[test]
+fn a_gone_object_reads_as_before_with_no_difference_list() {
+    assert_eq!(
+        said(&sequence("app.s", 0), &Schema::default()),
+        ["sequence `app.s` was recorded and is no longer in the database"]
+    );
 }

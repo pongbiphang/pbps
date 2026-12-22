@@ -353,3 +353,67 @@ Measured on 16.15 and 18.6.
   and `snapshot_agrees_with_verify_about_an_index_comment_written_by_hand`,
   each with the negative that a structural drift is still refused by
   `snapshot` and named by `verify`.
+
+<a id="dec-2884-1"></a>
+
+**DEC-2884.1. The drift report of a name-only object names the attributes that differ, from one walk per kind that the planning refusal shares.**
+Issue #2884. `Schema::name_only_drift` (DEC-2855.1) said that a recorded sequence
+"differs from the definition recorded for it" and no more: the whole-value
+inequality that produced it knew no attribute, so the person compared the record
+with the database by hand. The planning refusal for the same sequence already
+named each attribute (DEC-2721.1).
+
+- **One walk per kind, in the model.** `Differs::differences(recorded, now)`
+  (`name_only.rs`) is what `drift_of` requires of every name-only kind, so a new
+  kind cannot compile without saying what differs. `Sequence` and `SearchObject`
+  implement it. The sides are named in the signature: `recorded` is what a record
+  or a target holds, `now` what it is compared with. The refusal calls it with
+  the target's sequence as `recorded` and the declared one as `now`; the drift
+  report with the record and the live one. `pbps-diff` keeps only its wording
+  (`declared`, `target has`); the report's is `now`, `recorded`.
+- **The refusal text did not move.** Measured on the code before and after, for a
+  pair that differs in all seven attributes: `sequence `app.s`: it differs from the
+  target's (type: declared bigint, target has integer; start: declared 100, target
+  has 1; increment: declared 7, target has 1; min: declared 10, target has the
+  engine's default; max: declared the engine's default, target has 1000; cycle:
+  declared true, target has false; cache: declared the engine's default, target
+  has 5); changing one arrives in a later part of #2721, and for now it stands as
+  the target holds it (DEC-2721.1)`
+  (`a_sequence_differing_in_every_attribute_is_refused_in_one_fixed_sentence`).
+- **The report appends to the sentence.** The sentence keeps its start, so each
+  test and script that looks for it still finds it. For the same pair:
+  `sequence `app.s` differs from the definition recorded for it (type: now bigint,
+  recorded integer; start: now 100, recorded 1; increment: now 7, recorded 1; min:
+  now 10, recorded the engine's default; max: now the engine's default, recorded
+  1000; cycle: now true, recorded false; cache: now the engine's default, recorded
+  5)`. A dictionary: `text search dictionary `app.d` differs from the definition
+  recorded for it (option `acceptable`: now not set, recorded `1`; option `added`:
+  now `x`, recorded not set; option `stopwords`: now `russian`, recorded
+  `english`)`. A configuration: `text search configuration `app.c` differs from
+  the definition recorded for it (mapping `asciiword`: now `app.d2`, recorded
+  `app.d1`, `app.d2`; mapping `hword`: now `app.d1`, recorded not set)`. A gone
+  object is unchanged: `sequence `app.s` was recorded and is no longer in the
+  database`.
+- **One entry per key of a map.** A dictionary's options and a configuration's
+  mappings give one entry per key, in the map's order, `not set` on the side that
+  lacks the key; never the whole map.
+- **Never none.** `NameOnlyChange::Changed` holds `Differences`, which is
+  `Named(first, rest)` or `Unattributed`; an empty list is not a value. A kind that
+  returns nothing for two unequal values reads: `opaque `a` differs from the
+  definition recorded for it (its kind names no attribute that differs)`
+  (`an_inequality_a_kind_cannot_attribute_is_said_so_and_never_printed_empty`, with a
+  test-only kind).
+- **Escaped once, where the kind builds it.** A `Difference` holds text a person
+  reads. A free string (an option's key or value, a mapping alias) goes through
+  `Escaped` and is quoted in backticks like the names beside it; the `Display` adds
+  no escaping, so nothing is escaped twice. A value holding a backtick, a line
+  break, `; ` and a backslash prints `option `path`: now `C:\\x`` and
+  `now `a`b\nc; d`` (`a_free_string_is_escaped_once_and_never_a_second_time`).
+- **No saved format moves.** The report is computed from two schemas and never
+  stored. `verify`, `status` and the `plan --db` gate print the same `Display`, so
+  one change reached all three.
+- **Pinned by** the unit tests above, and by live assertions on 16 and 18 in
+  `a_recorded_sequence_that_was_dropped_renamed_or_altered_is_drift_by_name_and_an_unrecorded_one_is_not`
+  (`increment: now 7, recorded 5`) and
+  `a_recorded_text_search_object_that_is_dropped_or_changed_is_drift_everywhere`
+  (`option `accept`: now `false`, recorded not set`).

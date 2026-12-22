@@ -75,11 +75,88 @@ impl Classified {
     }
 }
 
+/// One attribute of a name-only object that differs, as a person reads it: every part is
+/// escaped once, where the kind builds it, so nothing downstream escapes it again.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct Difference {
+    /// `increment`, `option `k``: what differs.
+    pub attribute: String,
+    /// Its value in the recorded side (`not set` where that side has none).
+    pub recorded: String,
+    /// Its value in the other side.
+    pub now: String,
+}
+
+/// What a kind says differs between two values of it. A kind that is held by name only
+/// must say so (`drift_of` requires it), which is how a new kind cannot forget to.
+///
+/// The sides are named so that a caller cannot pass them the wrong way round unseen:
+/// `recorded` is the one a record or a target holds, `now` the one it is compared with.
+pub trait Differs: Sized {
+    /// The attributes of `now` that are not those of `recorded`, in a fixed order. An
+    /// empty answer for two unequal values is allowed: the report then says so.
+    fn differences(recorded: &Self, now: &Self) -> Vec<Difference>;
+}
+
+/// The attributes that differ, never none: an inequality a kind cannot attribute is one
+/// entry that says so, so the report never prints nothing.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub enum Differences {
+    Named(Difference, Vec<Difference>),
+    /// The values are unequal and their kind named no attribute.
+    Unattributed,
+}
+
+impl Differences {
+    fn of(mut named: Vec<Difference>) -> Self {
+        if named.is_empty() {
+            Self::Unattributed
+        } else {
+            let first = named.remove(0);
+            Self::Named(first, named)
+        }
+    }
+
+    /// The differing attributes, in order; none for [`Differences::Unattributed`].
+    pub fn iter(&self) -> impl Iterator<Item = &Difference> {
+        match self {
+            Self::Named(first, rest) => Some(first).into_iter().chain(rest.iter()),
+            Self::Unattributed => None.into_iter().chain([].iter()),
+        }
+    }
+}
+
+/// An entry on one side only, as one side of a [`Difference`].
+const NOT_SET: &str = "not set";
+
+/// The entries of two maps that differ, one [`Difference`] per key in the maps' order; a
+/// key one side lacks reads `not set` there.
+pub(crate) fn map_differences<K: Ord, V: PartialEq>(
+    recorded: &BTreeMap<K, V>,
+    now: &BTreeMap<K, V>,
+    attribute: impl Fn(&K) -> String,
+    value: impl Fn(&V) -> String,
+    out: &mut Vec<Difference>,
+) {
+    let keys: std::collections::BTreeSet<&K> = recorded.keys().chain(now.keys()).collect();
+    for key in keys {
+        let (was, is) = (recorded.get(key), now.get(key));
+        if was != is {
+            let side = |held: Option<&V>| held.map_or_else(|| NOT_SET.to_owned(), &value);
+            out.push(Difference {
+                attribute: attribute(key),
+                recorded: side(was),
+                now: side(is),
+            });
+        }
+    }
+}
+
 /// What differs between a recorded name-only object and the database.
-#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+#[derive(Debug, Clone, PartialEq, Eq)]
 pub enum NameOnlyChange {
     Gone,
-    Changed,
+    Changed(Differences),
 }
 
 /// One recorded name-only object that is gone from the database or changed.
@@ -92,7 +169,7 @@ pub struct NameOnlyDrift {
 
 impl fmt::Display for NameOnlyDrift {
     fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
-        match self.change {
+        match &self.change {
             NameOnlyChange::Gone => {
                 write!(
                     f,
@@ -100,18 +177,42 @@ impl fmt::Display for NameOnlyDrift {
                     self.object
                 )
             }
-            NameOnlyChange::Changed => {
+            NameOnlyChange::Changed(Differences::Unattributed) => write!(
+                f,
+                "{} differs from the definition recorded for it (its kind names no attribute that differs)",
+                self.object
+            ),
+            NameOnlyChange::Changed(Differences::Named(first, rest)) => {
                 write!(
                     f,
-                    "{} differs from the definition recorded for it",
-                    self.object
-                )
+                    "{} differs from the definition recorded for it ({}",
+                    self.object,
+                    Shown(first)
+                )?;
+                for difference in rest {
+                    write!(f, "; {}", Shown(difference))?;
+                }
+                f.write_str(")")
             }
         }
     }
 }
 
-fn drift_of<K: Ord, V: PartialEq>(
+/// `attribute: now X, recorded Y`.
+struct Shown<'a>(&'a Difference);
+
+impl fmt::Display for Shown<'_> {
+    fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
+        let Difference {
+            attribute,
+            recorded,
+            now,
+        } = self.0;
+        write!(f, "{attribute}: now {now}, recorded {recorded}")
+    }
+}
+
+fn drift_of<K: Ord, V: PartialEq + Differs>(
     recorded: &BTreeMap<K, V>,
     live: &BTreeMap<K, V>,
     shown: impl Fn(&K) -> String,
@@ -120,7 +221,9 @@ fn drift_of<K: Ord, V: PartialEq>(
     for (name, was) in recorded {
         let change = match live.get(name) {
             None => NameOnlyChange::Gone,
-            Some(now) if now != was => NameOnlyChange::Changed,
+            Some(now) if now != was => {
+                NameOnlyChange::Changed(Differences::of(V::differences(was, now)))
+            }
             Some(_) => continue,
         };
         out.push(NameOnlyDrift {
