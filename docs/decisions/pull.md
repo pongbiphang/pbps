@@ -2453,3 +2453,76 @@ counts the warnings as what "could not be expressed and was left out", does not 
   took out are not mentioned), `a_kept_key_is_a_notice_and_never_an_omission` (the count) and
   the live `a_foreign_key_to_a_table_that_is_left_out_is_kept_and_named` (through `validate`,
   `baseline`, `plan --db` and a second `pull`, for both sites, and the summary's count).
+
+<a id="dec-3624-1"></a>
+
+**DEC-3624.1. A reader of a table column's options leaves out the key the engine writes by
+itself, and that key is a measured name (#3624).** The unheld-properties finding for column
+options (S3) and the resolver's draft read a column's `attoptions` through one SQL expression
+(`own_column_options!` in `catalog.rs`), which drops `pg_attver` and keeps the rest in the
+stored order. A column left with nothing is not reported, and its draft writes no `SET`.
+
+- **Measured** on throwaway containers of the official images, engine alone:
+
+  | server | image created | a new table's `attoptions` | `SET (pg_attver = 1)` |
+  |---|---|---|---|
+  | 16.15 (pinned for 16) | 2026-08-25 | NULL | refused: `unrecognized parameter` |
+  | 16.16 | 2026-11-24 | `{pg_attver=...}` | accepted, changes nothing |
+  | 17.11 | 2026-10-21 | NULL | not measured |
+  | 17.12 | 2026-12-19 | `{pg_attver=...}` | accepted, changes nothing |
+  | 18.6 (pinned for 18) | 2026-10-21 | NULL | refused: `unrecognized parameter` |
+  | 18.7 | 2026-12-19 | `{pg_attver=...}` | accepted, changes nothing |
+
+  On 16.16 the key sits on every column of a relation made by a statement (tables,
+  partitioned parents and partitions, views, composite types, temporary tables,
+  `CREATE TABLE AS`) and on a column added later, with a value that differs from one
+  relation to the next; not on index columns or in `reloptions`. A user option is stored
+  after it (`{pg_attver=...,n_distinct=5}`), `RESET (n_distinct)` leaves the key, and
+  `pg_dump -s` does not write it. So on no measured server can the key be something a user
+  set: where it is stored, `SET` cannot change it; where `SET` could name it, it is refused.
+- **Why a name and not a question to the server.** A rule that asks the server was built
+  first: a key every column of every system view carries is the engine's, since no statement
+  sets a column option on a view (measured on 16.16 and 18.6). It holds on a cluster the
+  running minor initialised (762 of 762 system view columns on 16.16) and fails on the common
+  one: a cluster made by 16.15 and then run by 16.16 has the key on **no** system view column
+  (0 of 762, also in a database created after the upgrade), while a new table, a new view and
+  a column added to an old table carry it. `VACUUM FULL` and `CREATE OR REPLACE VIEW` do not
+  add it to older columns. A database where the only thing made since the upgrade is a column
+  added to an old table holds no object that could witness the key, and a census may not make
+  one (`CREATE TEMP VIEW` is refused in a read-only transaction, and a check does not write).
+  The columns of `pg_catalog.pg_class` do not carry it either (0 of 33 on 16.16).
+- **What the name costs.** Another key an engine starts writing would be reported again, once
+  per column, until it is measured and named here. That is noise with the right plan, the
+  state before this entry; a name can be added only with the measurement that `SET` cannot
+  make it the user's.
+- **Pinned by** the live `every_unheld_property_is_named_and_its_object_still_pulled_on_pg16` /
+  `_pg18`, which write the stored shape into `pg_attribute` as the newer servers store it (the
+  pinned servers refuse the word in `SET`; a superuser's catalog write was measured on 16.15
+  and 18.6 to leave reads, `ANALYZE` and `DROP TABLE` working): the column holding only the
+  key draws no notice and the one holding `n_distinct` beside it is named with `n_distinct`
+  alone. Without the expression both servers report `pg_attver=22107464` on each column. The
+  draft's read is pinned by `the_column_read_leaves_the_engines_own_option_key_out`. On 16.16,
+  17.12 and 18.7 themselves it was checked by hand with a release build: `plan --db` and `pull`
+  name `n_distinct` alone.
+- **The resolver's capture** fingerprints a column's options through the same name
+  (`without_engine_option` in `resolver/capture/properties.rs`, which calls
+  `engine_column_option_key!()`): the key is dropped from the value, and a column left with
+  none fingerprints as one whose `attoptions` is NULL. It is done on the value in
+  `normalize` and not in the read, because the read hands every field over as the catalog's
+  own `to_jsonb` of the layout's kind and `qualify_layout` compares those kinds. The capture
+  rule stays `postgres-catalog-inputs-v3`: a fingerprint taken where no key is written is
+  unchanged, and one taken on 16.16 or 18.7 before this never equalled its own recreation.
+  Measured on throwaway containers: before this, the 145 `#[ignore]` tests of the `pbps-pg`
+  library passed on 16.15 and 18.6, and on 16.16 and 18.7 one failed,
+  `coherent_inputs_pin_properties_membership_and_actual_bindings`, at "logical capture must
+  ignore fresh physical OIDs" with `Properties` differences on the columns
+  `app.historical.id` and `app.t.id`: a recreated object did not equal itself. With this the
+  test passes on 16.16 and 18.7, and with the call removed it fails again at the same
+  assertion on 16.16 (the run stops there, so 18.7 without it was not reached).
+  Pinned by the unit test
+  `a_columns_options_are_fingerprinted_without_the_engines_own_key` and, live, by the
+  extended `coherent_inputs_pin_properties_membership_and_actual_bindings`, which writes the
+  stored shape with different numbers and expects no change, and a user's `n_distinct` beside
+  it a `Properties` change.
+- **Not changed:** the index columns' operator class parameters read in `catalog.rs`
+  (`attoptions` is NULL on index columns on 16.16).

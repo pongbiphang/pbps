@@ -24,6 +24,33 @@
 //! pin the empty path — the one value that does not move with the project's
 //! shape — and put back whatever the session had.
 
+/// The one column option key the engine writes by itself (DEC-3624.1):
+/// measured on 16.16, 17.12 and 18.7, where every column a statement makes
+/// carries it and `SET` of it is accepted and changes nothing, so it is never
+/// the user's. 16.15 and 18.6 store none and refuse the word in `SET`.
+macro_rules! engine_column_option_key {
+    () => {
+        "pg_attver"
+    };
+}
+
+/// SQL text: the options of the `attoptions` expression given, as
+/// `key=value, ...` in their stored order, without the engine's own key; `''`
+/// when none is left or the column holds none. Every reader of a table
+/// column's options asks through this, so that they agree on what the user set.
+macro_rules! own_column_options {
+    ($attoptions:literal) => {
+        concat!(
+            "pg_catalog.array_to_string(ARRAY(SELECT u.o FROM pg_catalog.unnest(",
+            $attoptions,
+            ") WITH ORDINALITY u(o, n) WHERE pg_catalog.split_part(u.o, '=', 1) <> '",
+            $crate::catalog::engine_column_option_key!(),
+            "' ORDER BY u.n), ', ')"
+        )
+    };
+}
+pub(crate) use {engine_column_option_key, own_column_options};
+
 /// The objects one session's temporary schema owns, as a recursive CTE body.
 ///
 /// It covers what is recorded in the reading session's temporary schema or

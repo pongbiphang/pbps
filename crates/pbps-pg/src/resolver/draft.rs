@@ -526,7 +526,10 @@ SELECT c.oid::text AS oid, c.relkind::text AS kind, n.nspname::text AS schema, \
   FROM pg_catalog.pg_class c JOIN pg_catalog.pg_namespace n ON n.oid = c.relnamespace \
  WHERE c.oid >= 16384 AND c.relkind IN ('r', 'p', 'f', 'v', 'm', 'c', 'S')";
 
-const COLUMNS: &str = "\
+// The options are the user's own: the key the engine writes itself is not a
+// setting a draft can make (DEC-3624.1).
+const COLUMNS: &str = concat!(
+    "\
 SELECT a.attrelid::text AS relation, a.attnum::text AS number, \
        pg_catalog.quote_ident(a.attname) AS name, \
        pg_catalog.format_type(a.atttypid, a.atttypmod) AS spelled, \
@@ -539,11 +542,14 @@ SELECT a.attrelid::text AS relation, a.attnum::text AS number, \
            WHERE co.oid = a.attcollation) END AS collation, \
        CASE WHEN a.attstorage <> t.typstorage THEN a.attstorage::text ELSE '' END AS storage, \
        a.attcompression::text AS compression, \
-       coalesce(pg_catalog.array_to_string(a.attoptions, ', '), '') AS options, \
+       ",
+    crate::catalog::own_column_options!("a.attoptions"),
+    " AS options, \
        (NOT a.attislocal OR a.attinhcount > 0)::text AS inherited \
   FROM pg_catalog.pg_attribute a JOIN pg_catalog.pg_type t ON t.oid = a.atttypid \
  WHERE a.attrelid >= 16384 AND a.attnum > 0 AND NOT a.attisdropped \
- ORDER BY a.attrelid, a.attnum";
+ ORDER BY a.attrelid, a.attnum"
+);
 
 // A NOT NULL constraint is a row of its own on 18 and none on 16; its name
 // is compared there, so the draft writes it.

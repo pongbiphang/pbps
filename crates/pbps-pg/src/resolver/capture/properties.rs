@@ -391,6 +391,41 @@ fn without_trigger_name(rendered: &str, name: &str) -> Result<String> {
     Ok(format!("{PREFIX}<internal constraint trigger> {tail}"))
 }
 
+/// A column's options as the user set them (DEC-3624.1): the engine's own key
+/// is left out, and a column left with none is the NULL a column without
+/// options reads as. Servers of one family disagree on whether the key is
+/// written at all, and where it is its number differs from one relation to the
+/// next, so a capture that kept it would differ from its own recreation. Done
+/// on the value and not in the read, because the read hands every field over
+/// as the catalog's own `to_jsonb` and the layout check compares those kinds.
+fn without_engine_option(value: &Value) -> Result<Value> {
+    if value.is_null() {
+        return Ok(Value::Null);
+    }
+    let kept = value
+        .as_array()
+        .ok_or(Uncovered::Field)?
+        .iter()
+        .map(|option| {
+            option
+                .as_str()
+                .ok_or(Uncovered::Field)
+                .map(|text| (option, text))
+        })
+        .filter(|entry| {
+            entry.as_ref().map_or(true, |(_, text)| {
+                text.split('=').next() != Some(crate::catalog::engine_column_option_key!())
+            })
+        })
+        .map(|entry| entry.map(|(option, _)| option.clone()))
+        .collect::<Result<Vec<_>>>()?;
+    Ok(if kept.is_empty() {
+        Value::Null
+    } else {
+        Value::Array(kept)
+    })
+}
+
 fn reference(catalog: &Catalog, class: &str, value: &Value) -> Result<Value> {
     let oid = value
         .as_u64()
@@ -504,6 +539,9 @@ pub(super) fn normalize(
         let value = row.get(name).ok_or(Uncovered::Field)?;
         let normalized = match field(class, name, kind)? {
             Field::Physical | Field::Authorization => continue,
+            Field::Scalar if (class, name) == ("pg_attribute", "attoptions") => {
+                without_engine_option(value)?
+            }
             Field::Scalar => {
                 // The raw pass uses a boolean presence marker instead of
                 // invoking an unqualified array element's output function.
@@ -660,6 +698,31 @@ mod tests {
         ] {
             assert!(without_trigger_name(&wrong, name).is_err(), "{wrong}");
         }
+    }
+
+    /// DEC-3624.1: the engine's own key is not a property of the column.
+    #[test]
+    fn a_columns_options_are_fingerprinted_without_the_engines_own_key() {
+        let of = |value: Value| without_engine_option(&value).unwrap();
+        assert_eq!(of(json!(["pg_attver=1"])), Value::Null);
+        assert_eq!(of(json!(["pg_attver=1"])), of(Value::Null));
+        assert_eq!(
+            of(json!(["pg_attver=1", "n_distinct=5"])),
+            of(json!(["n_distinct=5"]))
+        );
+        assert_eq!(
+            of(json!(["n_distinct=5", "pg_attver=2"])),
+            of(json!(["pg_attver=9", "n_distinct=5"]))
+        );
+        // Negative: a user's option is a property, and a longer name is not the key.
+        assert_ne!(of(json!(["n_distinct=5"])), Value::Null);
+        assert_ne!(of(json!(["pg_attver_x=1"])), Value::Null);
+        // An answer of another shape is refused, not read as no options.
+        assert_eq!(
+            without_engine_option(&json!("pg_attver=1")),
+            Err(Uncovered::Field)
+        );
+        assert_eq!(without_engine_option(&json!([1])), Err(Uncovered::Field));
     }
 
     #[test]

@@ -54,12 +54,16 @@ pub(super) const QUERY: &str = concat!(
       FROM pg_catalog.pg_index x JOIN relations r ON r.oid = x.indexrelid
      WHERE x.indisclustered
     UNION ALL
-    -- S3: column options such as n_distinct.
-    SELECT 'column options', 'pg_catalog.pg_class'::regclass, a.attrelid, a.attnum::int4,
-           pg_catalog.array_to_string(a.attoptions, ', ')
+    -- S3: column options such as n_distinct, without the key the engine writes
+    -- itself (DEC-3624.1), in their stored order. A column left with none is
+    -- not reported.
+    SELECT 'column options', 'pg_catalog.pg_class'::regclass, a.attrelid, a.attnum::int4, kept.opts
       FROM pg_catalog.pg_attribute a JOIN relations r ON r.oid = a.attrelid
+     CROSS JOIN LATERAL (SELECT "#,
+    own_column_options!("a.attoptions"),
+    r#" AS opts) kept
      WHERE a.attnum > 0 AND NOT a.attisdropped AND r.relkind IN ('r', 'p')
-       AND a.attoptions IS NOT NULL
+       AND a.attoptions IS NOT NULL AND kept.opts <> ''
     UNION ALL
     -- S4: an UNLOGGED sequence that belongs to a column (a standalone one is
     -- the census's).
@@ -376,6 +380,33 @@ mod tests {
         }
     }
 
+    /// A column's options are named as the query handed them over, in order; a row with no
+    /// value is an error, never an empty notice (#3624).
+    #[test]
+    fn column_options_are_named_as_handed_over_and_never_empty() {
+        let found = notices(&[row(
+            "column options",
+            "table column",
+            "app.t.b",
+            Some("n_distinct=5, fillfactor=70"),
+        )])
+        .unwrap()
+        .notices;
+        assert_eq!(
+            found,
+            [
+                "table column `app.t.b` has the options `n_distinct=5, fillfactor=70`, \
+              which the declarations do not hold"
+            ]
+        );
+        let mut no_value = row("column options", "table column", "app.t.b", None);
+        assert!(notices(&[no_value.clone()]).is_err());
+        no_value["detail"] = json!("");
+        // An empty text is the query's to leave out; the reader does not invent a notice
+        // nor drop it.
+        assert_eq!(notices(&[no_value]).unwrap().notices.len(), 1);
+    }
+
     #[test]
     fn each_property_is_named_with_its_value_and_the_object_stays_pulled() {
         let found = notices(&[
@@ -500,9 +531,16 @@ mod tests {
                 "index `app.s2_v` is the one CLUSTER follows",
                 Some("s2"),
             ),
+            // The catalog write stores what 16.16, 17.12 and 18.7 store on every
+            // column by themselves, the engine's key before the user's own
+            // (DEC-3624.1). The pinned servers refuse the word in `SET`, so
+            // the row is written as those servers write it; a superuser may.
             (
                 "CREATE TABLE app.s3 (id int PRIMARY KEY, v int);
-                 ALTER TABLE app.s3 ALTER COLUMN v SET (n_distinct = 100)",
+                 ALTER TABLE app.s3 ALTER COLUMN v SET (n_distinct = 100);
+                 UPDATE pg_catalog.pg_attribute
+                    SET attoptions = ARRAY['pg_attver=22107464'] || coalesce(attoptions, '{}')
+                  WHERE attrelid = 'app.s3'::regclass AND attnum > 0",
                 "`app.s3.v` has the options `n_distinct=100`",
                 Some("s3"),
             ),
@@ -678,6 +716,22 @@ mod tests {
                 );
             }
         }
+        // A column that holds only the engine's key is not reported, and the one
+        // that holds `n_distinct` beside it is reported with `n_distinct` alone
+        // (DEC-3624.1).
+        assert!(
+            !notices.contains("`app.s3.id`"),
+            "{variable}: a column the user set nothing on drew a notice:\n{notices}"
+        );
+        assert_eq!(
+            pulled
+                .catalog_notices
+                .iter()
+                .filter(|n| n.contains("has the options"))
+                .count(),
+            1,
+            "{variable}: one column holds an option:\n{notices}"
+        );
         assert!(
             !notices.contains("`app.plain"),
             "a table without the properties draws no notice:\n{notices}"
