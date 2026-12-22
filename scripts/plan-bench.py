@@ -218,7 +218,9 @@ def pg_generated(n):
 # name -> (generator, default sizes). The sizes keep a default run to a few
 # minutes on a build whose `plan` is near linear, and to a bounded time on one
 # that is not: the three shapes with a change to find cost the most per
-# object, so they start lower.
+# object, so they start lower. The PostgreSQL shapes are sized on the build
+# after DEC-3557.5: `pg-generated` is still quadratic there (the pair scan the
+# entry leaves alone), so it stops at 800.
 SHAPES = {
     "views": (views, (1000, 3000, 9000)),
     "chain": (chain, (1000, 3000, 9000)),
@@ -227,9 +229,9 @@ SHAPES = {
     "create-tables": (create_tables, (400, 800, 1600)),
     "drop-tables": (drop_tables, (400, 800, 1600)),
     "delete-rows": (delete_rows, (400, 800, 1600)),
-    "pg-functions": (pg_functions, (400, 800, 1600)),
-    "pg-triggers": (pg_triggers, (50, 100, 200)),
-    "pg-generated": (pg_generated, (400, 800, 1600)),
+    "pg-functions": (pg_functions, (1000, 3000, 9000)),
+    "pg-triggers": (pg_triggers, (400, 800, 1600)),
+    "pg-generated": (pg_generated, (200, 400, 800)),
 }
 
 
