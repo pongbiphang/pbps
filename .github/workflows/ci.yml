@@ -157,6 +157,8 @@ jobs:
       - run: python3 scripts/known_flakes_test.py
       - run: python3 scripts/pr_size_test.py
       - run: python3 scripts/plan_bench_test.py
+      # The checks a push runs, which are this job's own steps (DEC-3622.2).
+      - run: python3 scripts/pre_push_test.py
       # The table that scores review findings (DEC-3297.1).
       - run: python3 scripts/review_round_test.py
       - run: python3 scripts/localdb_qualify_test.py
