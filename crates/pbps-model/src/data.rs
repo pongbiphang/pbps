@@ -19,7 +19,7 @@
 
 use crate::ColumnName;
 use schemars::JsonSchema;
-use std::collections::{BTreeMap, BTreeSet};
+use std::collections::{BTreeMap, BTreeSet, HashMap, HashSet};
 use std::fmt;
 
 use crate::name::TableName;
@@ -804,60 +804,106 @@ pub fn insertion_order(schema: &crate::schema::Schema) -> Vec<TableName> {
 /// the partitioned parents a plan attaches a table to, whose rows the attach
 /// brings and whose foreign keys it validates over them (DEC-1545.1).
 pub fn supply_order(schema: &crate::schema::Schema, names: Vec<TableName>) -> Vec<TableName> {
+    // Everything below is built once, so no step of the release re-reads a need
+    // set or scans `names`: the first version recounted every candidate's
+    // needs each round and looked each one up in the `Vec`, a cost of rounds
+    // x candidates x names that a chain of tables multiplied (DEC-3611.1).
+    //
+    // One id per distinct name. A name may appear twice in `names` (the
+    // signature allows it); each occurrence is emitted, a table's needs are
+    // counted once.
+    let mut id_of: HashMap<&TableName, usize> = HashMap::new();
+    let mut distinct: Vec<&TableName> = Vec::new();
+    let mut at: Vec<usize> = Vec::with_capacity(names.len());
+    let mut places: Vec<Vec<usize>> = Vec::new();
+    for (place, name) in names.iter().enumerate() {
+        let id = *id_of.entry(name).or_insert_with(|| {
+            distinct.push(name);
+            places.push(Vec::new());
+            distinct.len() - 1
+        });
+        places[id].push(place);
+        at.push(id);
+    }
+
     // Transitive, so a table between two data tables does not break the chain.
-    let mut needs: BTreeMap<&TableName, BTreeSet<TableName>> = BTreeMap::new();
-    for name in &names {
-        let mut reached = BTreeSet::new();
-        let mut queue = vec![name.clone()];
+    // Only the tables being ordered constrain the order; an edge to a table with
+    // no `data:` block is not a wait, but the walk goes through it.
+    let mut waiting: Vec<usize> = vec![0; distinct.len()];
+    let mut dependents: Vec<Vec<usize>> = vec![Vec::new(); distinct.len()];
+    for (id, name) in distinct.iter().enumerate() {
+        let mut reached: HashSet<&TableName> = HashSet::new();
+        let mut queue: Vec<&TableName> = vec![name];
         while let Some(current) = queue.pop() {
-            let Some(table) = schema.tables.get(&current) else {
+            let Some(table) = schema.tables.get(current) else {
                 continue;
             };
             for fk in table.foreign_keys.values() {
+                let to = &fk.references_table;
                 // A self-reference is a row-order problem inside one table,
                 // which this ordering cannot express and the engine reports.
-                if fk.references_table == *name || !reached.insert(fk.references_table.clone()) {
+                // The root is skipped at every depth, so it never waits on
+                // itself through a cycle either.
+                if to == *name || !reached.insert(to) {
                     continue;
                 }
-                queue.push(fk.references_table.clone());
+                queue.push(to);
+                if let Some(&need) = id_of.get(to) {
+                    waiting[id] += 1;
+                    dependents[need].push(id);
+                }
             }
         }
-        needs.insert(name, reached);
     }
 
-    // Kahn's algorithm, taking the name-least ready table each round so two
-    // runs over the same declarations produce the same plan.
-    let mut done: BTreeSet<TableName> = BTreeSet::new();
-    let mut out: Vec<TableName> = Vec::new();
-    loop {
-        let ready: Vec<&TableName> = names
+    // Kahn's algorithm in rounds: a round emits every table ready when it
+    // began, in the order of `names`, so two runs over the same declarations
+    // produce the same plan. A table that a round releases waits for the next.
+    let mut done = vec![false; distinct.len()];
+    let mut out: Vec<TableName> = Vec::with_capacity(names.len());
+    let mut round: Vec<usize> = (0..distinct.len()).filter(|&id| waiting[id] == 0).collect();
+    while !round.is_empty() {
+        let mut order: Vec<usize> = round
             .iter()
-            .filter(|n| !done.contains(*n))
-            .filter(|n| {
-                needs[*n]
-                    .iter()
-                    // Only the tables being ordered constrain the order; an
-                    // edge to a table with no `data:` block is not a wait.
-                    .filter(|d| names.contains(d))
-                    .all(|d| done.contains(d))
-            })
+            .flat_map(|&id| places[id].iter().copied())
             .collect();
-        if ready.is_empty() {
-            break;
+        order.sort_unstable();
+        out.extend(order.into_iter().map(|place| names[place].clone()));
+        let mut next = Vec::new();
+        for &id in &round {
+            done[id] = true;
+            for &dependent in &dependents[id] {
+                #[cfg(any(test, feature = "count-index-builds"))]
+                CHECKS.with(|releases| releases.set(releases.get() + 1));
+                waiting[dependent] -= 1;
+                if waiting[dependent] == 0 {
+                    next.push(dependent);
+                }
+            }
         }
-        for n in ready {
-            done.insert(n.clone());
-            out.push(n.clone());
-        }
+        round = next;
     }
     // A cycle between two lookup tables: deterministic order, and the engine
     // decides — the same answer `creation_order` gives.
-    for n in &names {
-        if !done.contains(n) {
-            out.push(n.clone());
+    for (place, &id) in at.iter().enumerate() {
+        if !done[id] {
+            out.push(names[place].clone());
         }
     }
     out
+}
+
+#[cfg(any(test, feature = "count-index-builds"))]
+thread_local! {
+    static CHECKS: std::cell::Cell<usize> = const { std::cell::Cell::new(0) };
+}
+
+/// How many dependency checks [`supply_order`] has made on this thread: one per
+/// edge of the needs it built (a release), so a test can hold a pass to a number that does
+/// not depend on how the names sort (#3611).
+#[cfg(any(test, feature = "count-index-builds"))]
+pub fn supply_checks() -> usize {
+    CHECKS.with(std::cell::Cell::get)
 }
 
 /// The default above which a `data:` block stops looking like reference data
@@ -2059,5 +2105,252 @@ mod tests {
         assert!(ensure_key_changes(&before, &after, &before_ids, &after_ids).is_empty());
         assert!(ensure_key_changes(&before, &after, &IdsFile::default(), &after_ids).is_empty());
         assert!(ensure_key_changes(&before, &after, &before_ids, &IdsFile::default()).is_empty());
+    }
+
+    mod supply {
+        use super::*;
+        use crate::schema::{ForeignKey, Schema};
+
+        /// The function as it was before DEC-3611.1, kept verbatim except for a counter of
+        /// the `names.contains` checks, counted in the same counter as the new function's releases: the oracle the counter version is held to.
+        fn supply_order_oracle(
+            schema: &crate::schema::Schema,
+            names: Vec<TableName>,
+        ) -> Vec<TableName> {
+            // Transitive, so a table between two data tables does not break the chain.
+            let mut needs: BTreeMap<&TableName, BTreeSet<TableName>> = BTreeMap::new();
+            for name in &names {
+                let mut reached = BTreeSet::new();
+                let mut queue = vec![name.clone()];
+                while let Some(current) = queue.pop() {
+                    let Some(table) = schema.tables.get(&current) else {
+                        continue;
+                    };
+                    for fk in table.foreign_keys.values() {
+                        // A self-reference is a row-order problem inside one table,
+                        // which this ordering cannot express and the engine reports.
+                        if fk.references_table == *name
+                            || !reached.insert(fk.references_table.clone())
+                        {
+                            continue;
+                        }
+                        queue.push(fk.references_table.clone());
+                    }
+                }
+                needs.insert(name, reached);
+            }
+
+            // Kahn's algorithm, taking the name-least ready table each round so two
+            // runs over the same declarations produce the same plan.
+            let mut done: BTreeSet<TableName> = BTreeSet::new();
+            let mut out: Vec<TableName> = Vec::new();
+            loop {
+                let ready: Vec<&TableName> = names
+                    .iter()
+                    .filter(|n| !done.contains(*n))
+                    .filter(|n| {
+                        needs[*n]
+                            .iter()
+                            // Only the tables being ordered constrain the order; an
+                            // edge to a table with no `data:` block is not a wait.
+                            .filter(|d| {
+                                crate::data::CHECKS.with(|c| c.set(c.get() + 1));
+                                names.contains(d)
+                            })
+                            .all(|d| done.contains(d))
+                    })
+                    .collect();
+                if ready.is_empty() {
+                    break;
+                }
+                for n in ready {
+                    done.insert(n.clone());
+                    out.push(n.clone());
+                }
+            }
+            // A cycle between two lookup tables: deterministic order, and the engine
+            // decides — the same answer `creation_order` gives.
+            for n in &names {
+                if !done.contains(n) {
+                    out.push(n.clone());
+                }
+            }
+            out
+        }
+
+        fn spelled(padded: bool, id: usize) -> TableName {
+            if padded {
+                TableName::new("main", format!("t{id:05}"))
+            } else {
+                TableName::new("main", format!("t{id}"))
+            }
+        }
+
+        /// Tables 0..n; `edges` are (from, to) foreign keys; a table in `bare` has no key
+        /// of its own to declare data with, which the ordering does not read anyway.
+        fn schema(padded: bool, n: usize, edges: &[(usize, usize)]) -> Schema {
+            let mut schema = Schema::default();
+            for id in 0..n {
+                schema.tables.insert(spelled(padded, id), Table::default());
+            }
+            for (k, &(from, to)) in edges.iter().enumerate() {
+                let fk = ForeignKey {
+                    columns: vec![],
+                    references_table: spelled(padded, to),
+                    references_columns: vec![],
+                    on_delete: Default::default(),
+                    on_update: Default::default(),
+                };
+                schema
+                    .tables
+                    .get_mut(&spelled(padded, from))
+                    .unwrap()
+                    .foreign_keys
+                    .insert(format!("fk{k}").into(), fk);
+            }
+            schema
+        }
+
+        fn names_of(padded: bool, ids: &[usize]) -> Vec<TableName> {
+            ids.iter().map(|&id| spelled(padded, id)).collect()
+        }
+
+        fn same_as_oracle(padded: bool, n: usize, edges: &[(usize, usize)], ids: &[usize]) {
+            let schema = schema(padded, n, edges);
+            let names = names_of(padded, ids);
+            assert_eq!(
+                supply_order(&schema, names.clone()),
+                supply_order_oracle(&schema, names.clone()),
+                "padded={padded} n={n} edges={edges:?} names={ids:?}"
+            );
+        }
+
+        fn both_spellings(n: usize, edges: &[(usize, usize)], ids: &[usize]) {
+            same_as_oracle(false, n, edges, ids);
+            same_as_oracle(true, n, edges, ids);
+        }
+
+        fn chain(n: usize) -> Vec<(usize, usize)> {
+            (0..n.saturating_sub(1)).map(|i| (i, i + 1)).collect()
+        }
+
+        #[test]
+        fn named_shapes_come_out_as_the_oracle_has_them() {
+            let all = |n: usize| (0..n).collect::<Vec<_>>();
+            let backwards = |n: usize| (0..n).rev().collect::<Vec<_>>();
+            for n in [1, 2, 3, 12, 40] {
+                both_spellings(n, &chain(n), &all(n));
+                both_spellings(n, &chain(n), &backwards(n));
+                let star: Vec<_> = (1..n).map(|i| (i, 0)).collect();
+                both_spellings(n, &star, &all(n));
+                both_spellings(n, &star, &backwards(n));
+                both_spellings(n, &[], &all(n));
+            }
+            // A diamond, a two-table and a three-table cycle, a cycle with a tail
+            // that waits on it and one that it waits on, a self reference.
+            both_spellings(4, &[(0, 1), (0, 2), (1, 3), (2, 3)], &[0, 1, 2, 3]);
+            both_spellings(2, &[(0, 1), (1, 0)], &[0, 1]);
+            both_spellings(3, &[(0, 1), (1, 2), (2, 0)], &[2, 1, 0]);
+            both_spellings(4, &[(0, 1), (1, 0), (2, 0), (3, 2)], &[3, 2, 1, 0]);
+            both_spellings(4, &[(0, 1), (1, 0), (1, 2), (3, 3)], &[0, 1, 2, 3]);
+            both_spellings(2, &[(0, 0), (0, 1)], &[0, 1]);
+            // A table with no data between two that have, only some names given.
+            both_spellings(3, &[(0, 1), (1, 2)], &[0, 2]);
+            both_spellings(3, &[(0, 1), (1, 2)], &[2, 0]);
+            // A name that is no table of the schema; a need outside the names.
+            both_spellings(2, &[(0, 1)], &[0, 5]);
+            both_spellings(2, &[(0, 1)], &[7, 0, 1]);
+            both_spellings(3, &[(0, 1)], &[0]);
+            // Duplicates: each occurrence is emitted, a cycle's tail keeps them.
+            both_spellings(3, &[(0, 1), (1, 2)], &[0, 0, 1, 2, 2]);
+            both_spellings(2, &[(0, 1), (1, 0)], &[1, 0, 1]);
+            both_spellings(2, &[], &[1, 1, 0]);
+            // The empty list.
+            both_spellings(3, &chain(3), &[]);
+        }
+
+        #[test]
+        fn a_round_does_not_emit_a_table_that_became_ready_inside_it() {
+            // 0 needs 1: names [0, 1] emit 1 in round one and 0 in round two, never [0, 1].
+            let schema = schema(false, 2, &[(0, 1)]);
+            let got = supply_order(&schema, names_of(false, &[0, 1]));
+            assert_eq!(got, names_of(false, &[1, 0]));
+            // Two independent tables are one round, in the order given.
+            let got = supply_order(&schema, names_of(false, &[1, 1]));
+            assert_eq!(got, names_of(false, &[1, 1]));
+        }
+
+        #[test]
+        fn generated_graphs_come_out_as_the_oracle_has_them() {
+            // xorshift with a fixed seed: the cases are the same on every run.
+            let mut state = 0x9E37_79B9_7F4A_7C15_u64;
+            let mut next = move |below: usize| {
+                state ^= state << 13;
+                state ^= state >> 7;
+                state ^= state << 17;
+                (state % below as u64) as usize
+            };
+            let mut cases = 0;
+            for _ in 0..4000 {
+                let n = 1 + next(9);
+                let edges: Vec<(usize, usize)> =
+                    (0..next(2 * n + 1)).map(|_| (next(n), next(n))).collect();
+                let mut ids: Vec<usize> = (0..n).filter(|_| next(3) != 0).collect();
+                for k in (1..ids.len()).rev() {
+                    ids.swap(k, next(k + 1));
+                }
+                for _ in 0..next(3) {
+                    // A repeat, or a name that is no table.
+                    let extra = if ids.is_empty() || next(2) == 0 {
+                        next(n + 2)
+                    } else {
+                        ids[next(ids.len())]
+                    };
+                    let at = next(ids.len() + 1);
+                    ids.insert(at, extra);
+                }
+                both_spellings(n, &edges, &ids);
+                cases += 2;
+            }
+            assert_eq!(cases, 8000);
+        }
+
+        /// Releases of one pass on a chain of `n` tables whose names are given in the
+        /// order of the declarations.
+        fn releases_on_a_chain(padded: bool, n: usize) -> usize {
+            let schema = schema(padded, n, &chain(n));
+            let names = names_of(padded, &(0..n).collect::<Vec<_>>());
+            let before = supply_checks();
+            let got = supply_order(&schema, names);
+            assert_eq!(got.len(), n);
+            supply_checks() - before
+        }
+
+        #[test]
+        fn the_work_on_a_chain_does_not_depend_on_how_the_names_sort() {
+            // Edges among the names: every table needs the ones after it, N(N-1)/2.
+            let n = 1200;
+            let plain = releases_on_a_chain(false, n);
+            let padded = releases_on_a_chain(true, n);
+            assert_eq!(plain, padded);
+            assert!(plain <= n * (n - 1) / 2 + n, "{plain} releases");
+        }
+
+        #[test]
+        fn the_oracles_checks_see_the_difference_the_pin_holds_to() {
+            // The old loop on a chain of 300: far above the releases of the new one.
+            let n = 300;
+            let schema = schema(false, n, &chain(n));
+            let names = names_of(false, &(0..n).collect::<Vec<_>>());
+            let before = supply_checks();
+            let old = supply_order_oracle(&schema, names);
+            let checks = supply_checks() - before;
+            let new = releases_on_a_chain(false, n);
+            assert_eq!(old.len(), n);
+            assert!(
+                checks > 5 * (new + n),
+                "{checks} checks against {new} releases"
+            );
+        }
     }
 }

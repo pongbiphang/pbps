@@ -770,7 +770,8 @@ disk; a directory it cannot list stops the run).
 
 It runs a binary that is already built (use `--release`; it never runs cargo),
 in a temporary project outside the repository. The shapes are `views`, `chain`,
-`tables`, `add-column`, `create-tables` and `drop-tables`. An exponent of 1.0 is
+`tables`, `add-column`, `create-tables`, `drop-tables` and `delete-rows` (a chain of
+foreign-key tables with a declared row removed from each, #3611). An exponent of 1.0 is
 linear and 2.0 quadratic. It is a benchmark and not a gate: it has no threshold,
 and it fails only when a command it runs exits with a code it does not expect,
 or when a project is not what it made (a baseline commit missing a file or
