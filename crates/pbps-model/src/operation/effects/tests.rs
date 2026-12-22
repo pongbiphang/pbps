@@ -705,6 +705,7 @@ fn with_cx_for<R>(
             ids: after.1,
         },
         spelling: op.origin().spelling(),
+        inbound: &Inbound::default(),
         fx: Effects::default(),
     };
     ask(&mut cx)
@@ -1322,4 +1323,506 @@ fn the_public_base_table_needs_a_held_name_and_returns_every_other_answer_as_the
             Some(why)
         );
     }
+}
+
+// ------------------------------- inbound keys of a table (#3557) ---------
+
+/// The five scans the index replaced, kept as the oracles. Each is the body of
+/// the function as it stood, for the same arguments, over the same `Cx`.
+mod scans {
+    use super::*;
+
+    pub fn drop(cx: &mut Cx<'_>, owner: &Recorded) -> Result<(), OwnerError> {
+        let Some((name, _)) = cx.base_of(owner) else {
+            return Ok(());
+        };
+        let name = name.clone();
+        let mut gone = Vec::new();
+        for (other_name, other) in &cx.before.schema.tables {
+            if *other_name == name {
+                continue;
+            }
+            let Some(other_owner) = cx.base_table(other_name)? else {
+                continue;
+            };
+            for (fk_name, fk) in &other.foreign_keys {
+                if fk.references_table == name {
+                    gone.push(Cx::part(&other_owner, PartKey::ForeignKey(fk_name.clone())));
+                }
+            }
+        }
+        for key in gone {
+            cx.requires(Requirement::NotBoundTo {
+                surface: key,
+                target: owner.clone(),
+            });
+        }
+        Ok(())
+    }
+
+    pub fn dependents_of_column(
+        cx: &mut Cx<'_>,
+        owner: &Recorded,
+        column: &str,
+    ) -> Result<(), OwnerError> {
+        let Some((name, table)) = cx.base_of(owner) else {
+            return Ok(());
+        };
+        let name = name.clone();
+        let mut gone = Vec::new();
+        if let Some(pk) = &table.primary_key
+            && pk.columns.iter().any(|c| c.raw() == column)
+        {
+            gone.push(Cx::part(owner, PartKey::PrimaryKey));
+        }
+        for (n, u) in &table.unique {
+            if u.columns.iter().any(|c| c.raw() == column) {
+                gone.push(Cx::part(owner, PartKey::Unique(n.clone())));
+            }
+        }
+        for (n, fk) in &table.foreign_keys {
+            if fk.columns.iter().any(|c| c.raw() == column) {
+                gone.push(Cx::part(owner, PartKey::ForeignKey(n.clone())));
+            }
+        }
+        for (other_name, other) in &cx.before.schema.tables {
+            let Some(other_owner) = cx.base_table(other_name)? else {
+                continue;
+            };
+            for (fk_name, fk) in &other.foreign_keys {
+                if fk.references_table == name
+                    && fk.references_columns.iter().any(|c| c.raw() == column)
+                {
+                    gone.push(Cx::part(&other_owner, PartKey::ForeignKey(fk_name.clone())));
+                }
+            }
+        }
+        for key in gone {
+            cx.requires(Requirement::Absent(key));
+        }
+        Ok(())
+    }
+
+    pub fn foreign_keys_over_column(
+        cx: &mut Cx<'_>,
+        owner: &Recorded,
+        column: &crate::Uid,
+    ) -> Result<(), OwnerError> {
+        let Some((name, table)) = cx.base_of(owner) else {
+            return Ok(());
+        };
+        let Some(column) = cx.before.ids.columns.get(column).map(|c| c.name.clone()) else {
+            return Ok(());
+        };
+        let name = name.clone();
+        let mut gone = Vec::new();
+        for (n, fk) in &table.foreign_keys {
+            if fk.columns.contains(&column) {
+                gone.push(Cx::part(owner, PartKey::ForeignKey(n.clone())));
+            }
+        }
+        for (other_name, other) in &cx.before.schema.tables {
+            let Some(other_owner) = cx.base_table(other_name)? else {
+                continue;
+            };
+            for (fk_name, fk) in &other.foreign_keys {
+                if fk.references_table == name && fk.references_columns.contains(&column) {
+                    gone.push(Cx::part(&other_owner, PartKey::ForeignKey(fk_name.clone())));
+                }
+            }
+        }
+        for key in gone {
+            cx.requires(Requirement::Absent(key));
+        }
+        Ok(())
+    }
+
+    pub fn key_unreferenced(
+        cx: &mut Cx<'_>,
+        owner: &Recorded,
+        columns: &[ColumnName],
+    ) -> Result<(), OwnerError> {
+        let Some((name, _)) = cx.base_of(owner) else {
+            return Ok(());
+        };
+        let name = name.clone();
+        let mut gone = Vec::new();
+        for (other_name, other) in &cx.before.schema.tables {
+            let Some(other_owner) = cx.base_table(other_name)? else {
+                continue;
+            };
+            for (fk_name, fk) in &other.foreign_keys {
+                if fk.references_table == name && fk.references_columns == columns {
+                    gone.push(Cx::part(&other_owner, PartKey::ForeignKey(fk_name.clone())));
+                }
+            }
+        }
+        for key in gone {
+            cx.requires(Requirement::Absent(key));
+        }
+        Ok(())
+    }
+
+    pub fn row_inbound(cx: &mut Cx<'_>, owner: &Recorded) -> Result<(), OwnerError> {
+        let Some((name, _)) = cx.base_of(owner) else {
+            return Ok(());
+        };
+        let name = name.clone();
+        let mut gone = Vec::new();
+        for (other_name, other) in &cx.before.schema.tables {
+            let Some(other_owner) = cx.base_table(other_name)? else {
+                continue;
+            };
+            for (fk_name, fk) in &other.foreign_keys {
+                if fk.references_table == name {
+                    gone.push(ObjectKey::Rows {
+                        table: other_owner.clone(),
+                        side: RowSide::Released(PartKey::ForeignKey(fk_name.clone())),
+                    });
+                }
+            }
+        }
+        for key in gone {
+            cx.requires(Requirement::Is(key, Incarnation::Final));
+        }
+        Ok(())
+    }
+}
+
+/// The key shapes a baseline's keys reference.
+const REFERENCED: [&[&str]; 3] = [&["id"], &["c0"], &["id", "c0"]];
+
+fn referenced(i: usize) -> Vec<ColumnName> {
+    REFERENCED[i % 3].iter().map(|c| (*c).into()).collect()
+}
+
+/// A baseline of `n` tables with keys between them and the ids that hold them.
+/// Table `i` has up to two keys, to tables and columns chosen from `seed`;
+/// some reference their own table, some two keys reference one table.
+fn keyed_baseline(n: usize, seed: u64) -> (Schema, IdsFile) {
+    let mut state = seed;
+    let mut next = |m: usize| {
+        state = state
+            .wrapping_mul(6_364_136_223_846_793_005)
+            .wrapping_add(1_442_695_040_888_963_407);
+        ((state >> 33) as usize) % m
+    };
+    let mut schema = Schema::default();
+    let mut ids = IdsFile::default();
+    for i in 0..n {
+        let name = format!("t{i:03}");
+        let mut table = crate::Table::default();
+        for k in 0..next(3) {
+            let to = if next(5) == 0 { i } else { next(n) };
+            table.foreign_keys.insert(
+                format!("fk{k}").as_str().into(),
+                ForeignKey {
+                    columns: vec!["c0".into()],
+                    references_table: t(&format!("t{to:03}")),
+                    references_columns: referenced(next(3)),
+                    on_delete: Default::default(),
+                    on_update: Default::default(),
+                },
+            );
+        }
+        schema.tables.insert(t(&name), table);
+        ids.tables.insert(uid(UidKind::Table, &name), t(&name));
+        for column in ["id", "c0", "c1"] {
+            ids.columns.insert(
+                uid(UidKind::Column, &format!("{name}.{column}")),
+                t(&name).column(column),
+            );
+        }
+    }
+    (schema, ids)
+}
+
+fn drop_op(name: &str) -> Operation {
+    let planned = PlannedChange::new(Change::Table(crate::TableChange::DropTable {
+        uid: uid(UidKind::Table, name),
+        name: t(name),
+        detach_from: None,
+    }));
+    Operations::of_plan(&[planned]).as_slice()[0].clone()
+}
+
+fn every_table_held(n: usize) -> Script {
+    (0..n).fold(Script::default(), |s, i| s.held_table(&format!("t{i:03}")))
+}
+
+fn names(n: usize) -> Vec<String> {
+    (0..n).map(|i| format!("t{i:03}")).collect()
+}
+
+/// A `Cx` over a baseline for one step, sharing `inbound` with its siblings.
+fn cx_over<'a>(
+    op: &'a Operation,
+    owners: &'a Script,
+    before: Snapshot<'a>,
+    after: Snapshot<'a>,
+    inbound: &'a Inbound,
+) -> Cx<'a> {
+    Cx {
+        op,
+        owners,
+        before,
+        after,
+        spelling: op.origin().spelling(),
+        inbound,
+        fx: Effects::default(),
+    }
+}
+
+/// What each function and its scan answer, for every table named and each of
+/// the five functions, over ONE index shared by all of them (a pass that mixes
+/// the steps): equal results, equal errors, equal requirements in equal order.
+fn answers(schema: &Schema, ids: &IdsFile, owners: &Script, tables: &[&str]) {
+    let none = Schema::default();
+    let none_ids = IdsFile::default();
+    let before = Snapshot { schema, ids };
+    let after = Snapshot {
+        schema: &none,
+        ids: &none_ids,
+    };
+    let shared = Inbound::default();
+    let fresh = Inbound::default();
+    for name in tables {
+        let op = drop_op(name);
+        let owner = recorded(UidKind::Table, name);
+        let column_uid = uid(UidKind::Column, &format!("{name}.c0"));
+        for (site, with_new, with_old) in [
+            (
+                "drop",
+                (&|cx: &mut Cx<'_>| cx.requires_inbound_keys_gone(&owner))
+                    as &dyn Fn(&mut Cx<'_>) -> _,
+                (&|cx: &mut Cx<'_>| scans::drop(cx, &owner)) as &dyn Fn(&mut Cx<'_>) -> _,
+            ),
+            (
+                "dependents of a column",
+                &|cx: &mut Cx<'_>| cx.requires_dependents_of_column_gone(&owner, "c0"),
+                &|cx: &mut Cx<'_>| scans::dependents_of_column(cx, &owner, "c0"),
+            ),
+            (
+                "foreign keys over a column",
+                &|cx: &mut Cx<'_>| cx.requires_foreign_keys_over_column_gone(&owner, &column_uid),
+                &|cx: &mut Cx<'_>| scans::foreign_keys_over_column(cx, &owner, &column_uid),
+            ),
+            (
+                "an old key",
+                &|cx: &mut Cx<'_>| cx.requires_key_unreferenced(&owner, &referenced(0)),
+                &|cx: &mut Cx<'_>| scans::key_unreferenced(cx, &owner, &referenced(0)),
+            ),
+            (
+                "a key over two columns",
+                &|cx: &mut Cx<'_>| cx.requires_key_unreferenced(&owner, &referenced(2)),
+                &|cx: &mut Cx<'_>| scans::key_unreferenced(cx, &owner, &referenced(2)),
+            ),
+            (
+                "rows",
+                &|cx: &mut Cx<'_>| cx.row_inbound_keys_gone(&owner),
+                &|cx: &mut Cx<'_>| scans::row_inbound(cx, &owner),
+            ),
+        ] {
+            let mut new = cx_over(&op, owners, before, after, &shared);
+            let mut old = cx_over(&op, owners, before, after, &fresh);
+            assert_eq!(
+                with_new(&mut new),
+                with_old(&mut old),
+                "{site}: result for {name}"
+            );
+            assert_eq!(
+                new.fx.requires, old.fx.requires,
+                "{site}: requirements for {name}"
+            );
+        }
+    }
+}
+
+#[test]
+fn the_inbound_index_answers_as_each_scan_did_for_every_table() {
+    for seed in 0..40 {
+        let n = 3 + (seed as usize % 9);
+        let (schema, ids) = keyed_baseline(n, seed);
+        let all = names(n);
+        let tables: Vec<&str> = all.iter().map(String::as_str).chain(["gone"]).collect();
+        answers(&schema, &ids, &every_table_held(n), &tables);
+    }
+}
+
+#[test]
+fn the_inbound_index_refuses_as_each_scan_did_when_an_owner_is_unreadable() {
+    for seed in 0..12 {
+        let n = 6;
+        let (schema, ids) = keyed_baseline(n, 100 + seed);
+        let all = names(n);
+        let tables: Vec<&str> = all.iter().map(String::as_str).collect();
+        // One, then two, unreadable owners at each place in the map order, in
+        // each of the four ways a name cannot be read; and a package's table
+        // (undeclared), which is passed over rather than refused.
+        for first in 0..n {
+            for fault in faults("x") {
+                let one = every_table_held(n).table(&all[first], Reply::Fail(fault.clone()));
+                answers(&schema, &ids, &one, &tables);
+                let two = one.table(&all[(first + 2) % n], Reply::Fail(fault));
+                answers(&schema, &ids, &two, &tables);
+            }
+            let mut package = every_table_held(n);
+            package.tables.retain(|(name, _)| *name != t(&all[first]));
+            answers(&schema, &ids, &package, &tables);
+        }
+    }
+}
+
+#[test]
+fn a_drop_skips_its_own_owner_and_no_other_step_does() {
+    let (schema, ids) = keyed_baseline(4, 7);
+    let owners = every_table_held(4).table(
+        "t001",
+        Reply::Fail(OwnerError::Outside {
+            spelling: Spelling::Base,
+        }),
+    );
+    let none = Schema::default();
+    let none_ids = IdsFile::default();
+    let before = Snapshot {
+        schema: &schema,
+        ids: &ids,
+    };
+    let after = Snapshot {
+        schema: &none,
+        ids: &none_ids,
+    };
+    let inbound = Inbound::default();
+    let op = drop_op("t001");
+    let read = |name: &str, rows: bool| {
+        let mut cx = cx_over(&op, &owners, before, after, &inbound);
+        let owner = recorded(UidKind::Table, name);
+        if rows {
+            cx.row_inbound_keys_gone(&owner)
+        } else {
+            cx.requires_inbound_keys_gone(&owner)
+        }
+    };
+    assert!(
+        read("t000", false).is_err(),
+        "t001 is another table's owner"
+    );
+    assert!(
+        read("t001", false).is_ok(),
+        "a drop never asks its own owner"
+    );
+    assert!(read("t001", true).is_err(), "a row delete asks every owner");
+    // The refusal is not remembered as an answer: asked again it is the same.
+    assert_eq!(read("t000", false), read("t002", false));
+}
+
+#[test]
+fn a_pass_walks_the_baseline_once_whatever_mix_of_steps_asks() {
+    let n = 120;
+    let (schema, ids) = keyed_baseline(n, 3);
+    let owners = every_table_held(n);
+    let none = Schema::default();
+    let none_ids = IdsFile::default();
+    let before = Snapshot {
+        schema: &schema,
+        ids: &ids,
+    };
+    let after = Snapshot {
+        schema: &none,
+        ids: &none_ids,
+    };
+    let column = |i: usize| ColumnChange::DropColumn {
+        uid: uid(UidKind::Column, &format!("t{i:03}.c1")),
+        column: crate::ColumnRef::new(t(&format!("t{i:03}")), "c1"),
+    };
+    let key = |i: usize| {
+        Change::Constraint(ConstraintChange::SetPrimaryKey {
+            table: t(&format!("t{i:03}")),
+            from: Some(crate::PrimaryKey {
+                name: None,
+                columns: vec!["id".into()],
+                storage_parameters: Default::default(),
+                filegroup: None,
+            }),
+            to: None,
+            nonclustered: false,
+        })
+    };
+    let retype = |i: usize| ColumnChange::AlterColumnType {
+        uid: uid(UidKind::Column, &format!("t{i:03}.c0")),
+        column: crate::ColumnRef::new(t(&format!("t{i:03}")), "c0"),
+        from: crate::ColumnType::simple("int"),
+        to: crate::ColumnType::simple("bigint"),
+        from_nullable: false,
+        to_nullable: false,
+        from_collation: None,
+        to_collation: None,
+        through_external_partitions: false,
+        using: None,
+    };
+    for k in [1, 10, 100] {
+        let steps: Vec<Operation> = (0..k)
+            .flat_map(|i| {
+                let planned = [
+                    PlannedChange::new(Change::Table(crate::TableChange::DropTable {
+                        uid: uid(UidKind::Table, &format!("t{i:03}")),
+                        name: t(&format!("t{i:03}")),
+                        detach_from: None,
+                    })),
+                    PlannedChange::new(Change::Column(column(i))),
+                    PlannedChange::new(Change::Column(retype(i))),
+                    PlannedChange::new(key(i)),
+                    PlannedChange::new(delete_row_change(&format!("t{i:03}"))),
+                ];
+                Operations::of_plan(&planned).as_slice().to_vec()
+            })
+            .collect();
+        let pass = crate::operation::EffectsPass::new(&owners, before, after);
+        let walks = crate::operation::inbound_walks();
+        for op in &steps {
+            let _ = pass.effects(op);
+        }
+        assert_eq!(
+            crate::operation::inbound_walks() - walks,
+            1,
+            "{k} of each kind of step"
+        );
+    }
+}
+
+fn delete_row_change(table: &str) -> Change {
+    delete_row(table)
+}
+
+#[test]
+fn a_pass_with_no_asking_step_walks_nothing_and_a_single_step_walks_once() {
+    let n = 30;
+    let (schema, ids) = keyed_baseline(n, 5);
+    let owners = every_table_held(n);
+    let none = Schema::default();
+    let none_ids = IdsFile::default();
+    let before = Snapshot {
+        schema: &schema,
+        ids: &ids,
+    };
+    let after = Snapshot {
+        schema: &none,
+        ids: &none_ids,
+    };
+    let walks = crate::operation::inbound_walks();
+    let pass = crate::operation::EffectsPass::new(&owners, before, after);
+    for change in [
+        foreign_key("t001", "t002"),
+        Change::Constraint(ConstraintChange::DropCheck {
+            table: t("t004"),
+            name: "k".into(),
+        }),
+    ] {
+        let ops = Operations::of_plan(&[PlannedChange::new(change)]);
+        let _ = pass.effects(&ops.as_slice()[0]);
+    }
+    assert_eq!(crate::operation::inbound_walks() - walks, 0);
+    // A caller that asks once pays the one walk the scan cost.
+    effects(&drop_op("t000"), &owners, before, after).unwrap();
+    assert_eq!(crate::operation::inbound_walks() - walks, 1);
 }

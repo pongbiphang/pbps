@@ -376,6 +376,47 @@ pub fn effects(
 ) -> Result<Effects, OwnerError> {
     super::effects::effects(op, &op.input_owners(owners), before, after)
 }
+
+/// What a pass that reads the effects of many steps over one baseline holds
+/// for all of them: the baseline, its owners, and what is read from them once
+/// (#3557, DEC-3557.4).
+///
+/// A table drop, a column drop, a retype, a primary key change and a row
+/// delete each ask which foreign keys of the baseline reference a table, and
+/// answering that walks every table of the baseline. A pass builds one of
+/// these where it holds its owners and its two snapshots, and reads each step
+/// with [`EffectsPass::effects`]: the walk runs at most once for the pass, and
+/// not at all when no step asks. The owners and the baseline are the
+/// pass's own and cannot differ between its steps, which is what lets one walk
+/// answer them all. [`effects`] is the pass of one step.
+pub struct EffectsPass<'a> {
+    owners: &'a dyn Owners,
+    before: Snapshot<'a>,
+    after: Snapshot<'a>,
+    inbound: super::effects::Inbound,
+}
+
+impl<'a> EffectsPass<'a> {
+    pub fn new(owners: &'a dyn Owners, before: Snapshot<'a>, after: Snapshot<'a>) -> Self {
+        Self {
+            owners,
+            before,
+            after,
+            inbound: super::effects::Inbound::default(),
+        }
+    }
+
+    /// The same answer as [`effects`] for the same inputs.
+    pub fn effects(&self, op: &Operation) -> Result<Effects, OwnerError> {
+        super::effects::effects_with(
+            op,
+            &op.input_owners(self.owners),
+            self.before,
+            self.after,
+            &self.inbound,
+        )
+    }
+}
 pub fn base_table<'a>(
     op: &Operation,
     owners: &dyn Owners,

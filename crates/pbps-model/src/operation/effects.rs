@@ -51,6 +51,7 @@
 //!   position.
 
 use crate::ColumnName;
+use crate::ObjectLocalName;
 use std::collections::{BTreeMap, BTreeSet};
 
 use super::{
@@ -291,7 +292,61 @@ struct Cx<'a> {
     before: Snapshot<'a>,
     after: Snapshot<'a>,
     spelling: Spelling,
+    inbound: &'a Inbound,
     fx: Effects,
+}
+
+/// The baseline's foreign keys by the table they reference, read from the
+/// baseline once for every step of a pass that asks about them (#3557).
+///
+/// Five steps ask which keys of the baseline point at a table: a drop, a
+/// column drop, a retype, a primary key change, a row delete. The answer
+/// depends on the baseline and on who owns each table's name at the baseline,
+/// and on nothing the step says: a baseline name is answered the same whatever
+/// address chain the step carries. So a pass that reads many steps over one
+/// baseline and one set of owners builds this once ([`Inbound`]), and a pass
+/// with no step that asks builds nothing. It is private to its pass and built
+/// from the pass's own inputs (`EffectsPass`), never stored in a type whose
+/// fields another writer can change (DEC-3557.4). This walk is the only place
+/// the baseline's tables are read for them: a function that scans the tables
+/// itself would be a second one.
+struct InboundKeys {
+    /// For each table, the keys of every table (its own included) that
+    /// reference it: tables in map order, a table's keys in name order.
+    by_target: BTreeMap<TableName, Vec<InboundKey>>,
+    /// The first two tables whose baseline owner could not be read, in map
+    /// order, each with its refusal. Every scan read each table's owner before
+    /// its keys, so an unreadable one refused the step, even when unrelated;
+    /// two are enough because the only scan that skips a table (a drop's own)
+    /// skips one.
+    unreadable: Vec<(TableName, OwnerError)>,
+}
+
+/// One foreign key of the baseline, as the steps that ask for it read it.
+struct InboundKey {
+    /// The table that holds the key, which may be the table it references.
+    from: TableName,
+    owner: Recorded,
+    name: ObjectLocalName,
+    references_columns: Vec<ColumnName>,
+}
+
+/// The lazily built [`InboundKeys`] of one pass: built at most once, and not
+/// at all unless a step asks.
+#[derive(Default)]
+pub(super) struct Inbound(std::sync::OnceLock<InboundKeys>);
+
+#[cfg(any(test, feature = "count-index-builds"))]
+thread_local! {
+    static INBOUND_WALKS: std::cell::Cell<usize> = const { std::cell::Cell::new(0) };
+}
+
+/// How many times this thread has walked the baseline's tables to build the
+/// foreign keys' index, for a test that holds a pass to one walk however many
+/// of its steps ask (#3557).
+#[cfg(any(test, feature = "count-index-builds"))]
+pub fn inbound_walks() -> usize {
+    INBOUND_WALKS.with(std::cell::Cell::get)
 }
 
 /// What the models answer to "who holds this name?" when the question could
@@ -519,12 +574,24 @@ pub fn effects(
     before: Snapshot<'_>,
     after: Snapshot<'_>,
 ) -> Result<Effects, OwnerError> {
+    effects_with(op, owners, before, after, &Inbound::default())
+}
+
+/// [`effects`] over the inbound keys a pass holds for all its steps.
+pub(super) fn effects_with(
+    op: &Operation,
+    owners: &dyn Owners,
+    before: Snapshot<'_>,
+    after: Snapshot<'_>,
+    inbound: &Inbound,
+) -> Result<Effects, OwnerError> {
     let mut cx = Cx {
         op,
         owners,
         before,
         after,
         spelling: op.origin().spelling(),
+        inbound,
         fx: Effects::default(),
     };
     let defined = op.defines(owners)?;
@@ -2259,30 +2326,81 @@ impl Cx<'_> {
             return Ok(());
         };
         let name = name.clone();
-        let mut gone = Vec::new();
-        for (other_name, other) in &self.before.schema.tables {
-            if *other_name == name {
-                continue;
-            }
-            let Some(other_owner) = self.base_table(other_name)? else {
-                continue;
-            };
-            for (fk_name, fk) in &other.foreign_keys {
-                if fk.references_table == name {
-                    gone.push(Self::part(
-                        &other_owner,
-                        PartKey::ForeignKey(fk_name.clone()),
-                    ));
-                }
-            }
-        }
-        for key in gone {
+        let gone = self.inbound(&name, Some(&name), |_| true)?;
+        for (other_owner, fk_name) in gone {
             self.requires(Requirement::NotBoundTo {
-                surface: key,
+                surface: Self::part(&other_owner, PartKey::ForeignKey(fk_name)),
                 target: owner.clone(),
             });
         }
         Ok(())
+    }
+
+    /// One walk of the baseline's tables, in map order. A table whose owner
+    /// is a package's or the cluster's (`None`) has no keys of its own to
+    /// stand in the way and is passed over; one that cannot be read is
+    /// recorded, not raised, so each step can say whether the refusal is its
+    /// own to raise. A key to its own table is held like any other: only a
+    /// drop passes it over, at the lookup.
+    fn inbound_keys(&self) -> InboundKeys {
+        #[cfg(any(test, feature = "count-index-builds"))]
+        INBOUND_WALKS.with(|n| n.set(n.get() + 1));
+        let mut out = InboundKeys {
+            by_target: BTreeMap::new(),
+            unreadable: Vec::new(),
+        };
+        for (table, other) in &self.before.schema.tables {
+            let owner = match self.base_table(table) {
+                Ok(Some(owner)) => owner,
+                Ok(None) => continue,
+                Err(refusal) => {
+                    if out.unreadable.len() < 2 {
+                        out.unreadable.push((table.clone(), refusal));
+                    }
+                    continue;
+                }
+            };
+            for (fk_name, fk) in &other.foreign_keys {
+                out.by_target
+                    .entry(fk.references_table.clone())
+                    .or_default()
+                    .push(InboundKey {
+                        from: table.clone(),
+                        owner: owner.clone(),
+                        name: fk_name.clone(),
+                        references_columns: fk.references_columns.clone(),
+                    });
+            }
+        }
+        out
+    }
+
+    /// The keys of the baseline that reference `target` and that `keep`
+    /// accepts, as the scan of every table found them, or the refusal that
+    /// scan raised: the first table in map order whose owner cannot be read,
+    /// except `exempt`, whose own owner a drop never asks.
+    fn inbound(
+        &self,
+        target: &TableName,
+        exempt: Option<&TableName>,
+        keep: impl Fn(&InboundKey) -> bool,
+    ) -> Result<Vec<(Recorded, ObjectLocalName)>, OwnerError> {
+        let index = self.inbound.0.get_or_init(|| self.inbound_keys());
+        if let Some((_, refusal)) = index
+            .unreadable
+            .iter()
+            .find(|(table, _)| Some(table) != exempt)
+        {
+            return Err(refusal.clone());
+        }
+        Ok(index
+            .by_target
+            .get(target)
+            .into_iter()
+            .flatten()
+            .filter(|key| exempt != Some(&key.from) && keep(key))
+            .map(|key| (key.owner.clone(), key.name.clone()))
+            .collect())
     }
 
     /// The indexes, keys and foreign keys that name a column stand in the way
@@ -2330,20 +2448,10 @@ impl Cx<'_> {
                 gone.push(Self::part(owner, PartKey::Index(n.clone())));
             }
         }
-        for (other_name, other) in &self.before.schema.tables {
-            let Some(other_owner) = self.base_table(other_name)? else {
-                continue;
-            };
-            for (fk_name, fk) in &other.foreign_keys {
-                if fk.references_table == name
-                    && fk.references_columns.iter().any(|c| c.raw() == column)
-                {
-                    gone.push(Self::part(
-                        &other_owner,
-                        PartKey::ForeignKey(fk_name.clone()),
-                    ));
-                }
-            }
+        for (other_owner, fk_name) in self.inbound(&name, None, |key| {
+            key.references_columns.iter().any(|c| c.raw() == column)
+        })? {
+            gone.push(Self::part(&other_owner, PartKey::ForeignKey(fk_name)));
         }
         for key in gone {
             self.requires(Requirement::Absent(key));
@@ -2372,18 +2480,10 @@ impl Cx<'_> {
                 gone.push(Self::part(owner, PartKey::ForeignKey(n.clone())));
             }
         }
-        for (other_name, other) in &self.before.schema.tables {
-            let Some(other_owner) = self.base_table(other_name)? else {
-                continue;
-            };
-            for (fk_name, fk) in &other.foreign_keys {
-                if fk.references_table == name && fk.references_columns.contains(&column) {
-                    gone.push(Self::part(
-                        &other_owner,
-                        PartKey::ForeignKey(fk_name.clone()),
-                    ));
-                }
-            }
+        for (other_owner, fk_name) in
+            self.inbound(&name, None, |key| key.references_columns.contains(&column))?
+        {
+            gone.push(Self::part(&other_owner, PartKey::ForeignKey(fk_name)));
         }
         for key in gone {
             self.requires(Requirement::Absent(key));
@@ -2401,22 +2501,12 @@ impl Cx<'_> {
             return Ok(());
         };
         let name = name.clone();
-        let mut gone = Vec::new();
-        for (other_name, other) in &self.before.schema.tables {
-            let Some(other_owner) = self.base_table(other_name)? else {
-                continue;
-            };
-            for (fk_name, fk) in &other.foreign_keys {
-                if fk.references_table == name && fk.references_columns == columns {
-                    gone.push(Self::part(
-                        &other_owner,
-                        PartKey::ForeignKey(fk_name.clone()),
-                    ));
-                }
-            }
-        }
-        for key in gone {
-            self.requires(Requirement::Absent(key));
+        let gone = self.inbound(&name, None, |key| key.references_columns == columns)?;
+        for (other_owner, fk_name) in gone {
+            self.requires(Requirement::Absent(Self::part(
+                &other_owner,
+                PartKey::ForeignKey(fk_name),
+            )));
         }
         Ok(())
     }
@@ -3012,21 +3102,12 @@ impl Cx<'_> {
             return Ok(());
         };
         let name = name.clone();
-        let mut gone = Vec::new();
-        for (other_name, other) in &self.before.schema.tables {
-            let Some(other_owner) = self.base_table(other_name)? else {
-                continue;
+        let gone = self.inbound(&name, None, |_| true)?;
+        for (other_owner, fk_name) in gone {
+            let key = ObjectKey::Rows {
+                table: other_owner,
+                side: RowSide::Released(PartKey::ForeignKey(fk_name)),
             };
-            for (fk_name, fk) in &other.foreign_keys {
-                if fk.references_table == name {
-                    gone.push(ObjectKey::Rows {
-                        table: other_owner.clone(),
-                        side: RowSide::Released(PartKey::ForeignKey(fk_name.clone())),
-                    });
-                }
-            }
-        }
-        for key in gone {
             self.requires(Requirement::Is(key, Incarnation::Final));
         }
         Ok(())

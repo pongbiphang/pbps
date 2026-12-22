@@ -1458,4 +1458,6 @@ fn checked_relation(
 }
 
 mod address;
-pub use address::{AddressChain, InputOwners, OriginView, base_table, effects};
+pub use address::{AddressChain, EffectsPass, InputOwners, OriginView, base_table, effects};
+#[cfg(any(test, feature = "count-index-builds"))]
+pub use effects::inbound_walks;

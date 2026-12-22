@@ -90,18 +90,17 @@ impl Rule<'_> {
             schema: self.input.desired.schema,
             ids: &self.prepared.target,
         };
+        let pass = EffectsPass::new(&owners, before, after);
         ops.iter()
             .map(|op| {
-                Ok(
-                    effects(op, &owners, before, after)?.merged(self.dialect.engine_effects(
-                        op,
-                        &owners,
-                        before,
-                        after,
-                        Some(&self.prepared.names),
-                        &Default::default(),
-                    )?),
-                )
+                Ok(pass.effects(op)?.merged(self.dialect.engine_effects(
+                    op,
+                    &owners,
+                    before,
+                    after,
+                    Some(&self.prepared.names),
+                    &Default::default(),
+                )?))
             })
             .collect::<Result<Vec<_>, OwnerError>>()
             .map_err(|e| e.to_string())
