@@ -440,7 +440,9 @@ Follow DEC-1473.1 and DEC-1475.1; they define the evidence below.
 - **Do not wait for the merge queue** (DEC-2415.2). A queued PR is not counted
   in the two, so the next issue can start as soon as the PR is queued.
   - Keep watching it. If it leaves the queue unmerged, it is counted again and
-    comes before the other work.
+    comes first: pause the issue in progress until the PR is queued again. The
+    count may pass two that way; drop nothing for it, and start no issue until
+    it is back to one. Take several such PRs in the order they were queued.
 - Start an issue beside another only when the two are independent, or when it
   is built on the head of a queued PR. Never build on any other unmerged head.
 - **Building on a queued head** (DEC-2415.2):
@@ -450,7 +452,9 @@ Follow DEC-1473.1 and DEC-1475.1; they define the evidence below.
     queue merges with a merge commit, so the diff is then the issue's own and
     no rebase is needed.
   - If the queued PR gets a new head, move the branch onto it with
-    `git rebase --onto <new head> <old head>` before going on.
+    `git rebase --onto <new head> <old head>` before going on. "Rebasing" does
+    not apply to that move: the branch has no PR and no review to renew. Its PR
+    goes through the whole review loop when it opens.
 - Take a next issue only when the user asked for a continuous or multi-wave
   loop.
 - The nightly `master` run is not a gate. Read a red one before calling it a

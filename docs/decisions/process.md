@@ -3063,6 +3063,9 @@ rebased. Opened earlier it would either show the other pull request's changes or
 take that branch as its base, and then need the retargeting of
 [DEC-1228.1](#dec-1228-1).
 
-*The price.* When the queued pull request leaves the queue for its own defect, the
-branch on it is moved to the fixed head, and its author puts it down until then:
-the ejected pull request comes first, because it is counted again.
+*The price.* A pull request that leaves the queue unmerged is counted again, so an
+agent can then hold three issues or more. Nothing is dropped for that: the issue in
+progress pauses until the pull request is queued again, and no new one starts until
+one issue is in hand. A branch built on the pull request is moved to its new head.
+That move happens before the branch has a pull request, so the resulting-head review
+of a rebase does not apply to it; its own pull request takes the whole review loop.
