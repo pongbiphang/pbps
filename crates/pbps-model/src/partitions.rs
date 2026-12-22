@@ -62,9 +62,24 @@ pub struct Partitions {
     keys: BTreeMap<TableName, Vec<Option<TypeRef>>>,
 }
 
+#[cfg(any(test, feature = "count-index-builds"))]
+thread_local! {
+    static BUILDS: std::cell::Cell<usize> = const { std::cell::Cell::new(0) };
+}
+
+/// How many times this thread has built the relation ([`Partitions::of`]), for a
+/// test that holds a pass to a number of builds that does not grow with the
+/// project: each build walks every table (#3557).
+#[cfg(any(test, feature = "count-index-builds"))]
+pub fn builds() -> usize {
+    BUILDS.with(std::cell::Cell::get)
+}
+
 impl Partitions {
     /// The relation as `schema` states it.
     pub fn of(schema: &Schema) -> Self {
+        #[cfg(any(test, feature = "count-index-builds"))]
+        BUILDS.with(|builds| builds.set(builds.get() + 1));
         let mut this = Self::default();
         for (name, table) in &schema.tables {
             if let Some(by) = &table.partition_by {

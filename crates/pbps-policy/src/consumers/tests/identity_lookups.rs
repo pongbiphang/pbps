@@ -76,18 +76,19 @@ fn one_declared_column_is_asked_by_a_scan_and_a_pass_by_an_index() {
         schema: &schema,
         ids: &ids,
     }];
+    let relations = Relations::new(&sides);
     let before = pbps_model::ids::linear_lookups();
-    let target = binding::column_target(&name.column("a"), 0, &sides, None);
+    let target = binding::column_target(&name.column("a"), 0, relations.all(), None);
     assert!(matches!(target, Some(binding::Target::Column { .. })));
     assert_eq!(pbps_model::ids::linear_lookups() - before, 2);
     let indexes = [ids.index()];
     let before = pbps_model::ids::linear_lookups();
-    let by_index = binding::column_target(&name.column("a"), 0, &sides, Some(&indexes));
+    let by_index = binding::column_target(&name.column("a"), 0, relations.all(), Some(&indexes));
     assert_eq!(by_index, target);
     assert_eq!(pbps_model::ids::linear_lookups() - before, 0);
     // A column the file does not hold has no uid either way.
     assert_eq!(
-        binding::column_target(&name.column("zz"), 0, &sides, Some(&indexes)),
-        binding::column_target(&name.column("zz"), 0, &sides, None),
+        binding::column_target(&name.column("zz"), 0, relations.all(), Some(&indexes)),
+        binding::column_target(&name.column("zz"), 0, relations.all(), None),
     );
 }

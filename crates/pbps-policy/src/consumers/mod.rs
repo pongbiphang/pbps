@@ -36,11 +36,16 @@ pub struct Side<'a> {
 impl Side<'_> {
     // One effective definition for binding and the supplied-new-column rule.
     // Partition-local defaults and NOT NULL refine the parent's column.
+    //
+    // `partitions` is this side's, built once by the pass that asks (`Relations`):
+    // rebuilding it per column made a plan of N tables build it 22 N times,
+    // each build a walk of every table (#3557).
     pub(super) fn column(
         &self,
+        partitions: &pbps_model::Partitions,
         at: &pbps_model::ColumnRef,
     ) -> Option<(pbps_model::ColumnRef, pbps_model::Column)> {
-        let source = pbps_model::Partitions::of(self.schema).column(at);
+        let source = partitions.column(at);
         let mut column = self
             .schema
             .tables
@@ -67,6 +72,7 @@ impl Side<'_> {
     // domain checks; column() applies inherited and partition-local attributes.
     pub(super) fn columns<'a>(
         &'a self,
+        partitions: &'a dyn Fn() -> &'a pbps_model::Partitions,
         owner: &'a pbps_model::TableName,
     ) -> impl Iterator<
         Item = (
@@ -93,13 +99,73 @@ impl Side<'_> {
                     )
                     .filter_map(move |name| {
                         let at = owner.column(name.clone());
-                        self.column(&at)
+                        self.column(partitions(), &at)
                             .map(|(source, column)| (at, source, column))
                     })
             })
     }
     pub(super) fn table(&self, uid: Option<&pbps_model::Uid>) -> Option<&pbps_model::Table> {
         self.schema.tables.get(self.ids.tables.get(uid?)?)
+    }
+}
+
+/// The partition relation of each side, built the first time a column lookup
+/// asks and at most once after that. Every pass holds one: a pass that never
+/// looks a column up (no declaration, table-only declarations, a schema with no
+/// table) builds nothing, and the lookups of a pass share one build (#3557).
+/// This is the only place the relation is built. Pass-local: not kept in
+/// `Side`, whose fields are public.
+pub struct Relations<'a> {
+    sides: Vec<Side<'a>>,
+    built: Vec<std::cell::OnceCell<pbps_model::Partitions>>,
+}
+
+impl<'a> Relations<'a> {
+    pub fn new(sides: &[Side<'a>]) -> Self {
+        Self {
+            sides: sides.to_vec(),
+            built: sides.iter().map(|_| std::cell::OnceCell::new()).collect(),
+        }
+    }
+    /// Every side, in order.
+    pub(super) fn all(&self) -> Scope<'_, 'a> {
+        Scope {
+            relations: self,
+            from: 0,
+            to: self.sides.len(),
+        }
+    }
+    /// Side `at` alone.
+    pub(super) fn only(&self, at: usize) -> Scope<'_, 'a> {
+        Scope {
+            relations: self,
+            from: at,
+            to: at + 1,
+        }
+    }
+}
+
+/// A run of the sides of a `Relations`: the sides a lookup may read, and, at the
+/// point of a column lookup, the relation of each.
+#[derive(Clone, Copy)]
+pub(super) struct Scope<'r, 'a> {
+    relations: &'r Relations<'a>,
+    from: usize,
+    to: usize,
+}
+
+impl<'r, 'a> Scope<'r, 'a> {
+    pub(super) fn sides(&self) -> &'r [Side<'a>] {
+        &self.relations.sides[self.from..self.to]
+    }
+    /// The relation of `sides()[at]`. A side's relation is built if and only if
+    /// a column lookup reads that side, and at most once: a side no lookup asks
+    /// of is never walked, and a lookup that returns before it needs the
+    /// relation (a missing table) must not call this.
+    pub(super) fn partitions(&self, at: usize) -> &'r pbps_model::Partitions {
+        let at = self.from + at;
+        self.relations.built[at]
+            .get_or_init(|| pbps_model::Partitions::of(self.relations.sides[at].schema))
     }
 }
 
@@ -190,9 +256,47 @@ pub fn plan(
     ctx: &Context,
     unchanged: &dyn Fn(&pbps_model::Change, Option<&Uid>) -> bool,
 ) -> Vec<(usize, Finding)> {
+    plan_in(&Pass::new(sides, cs), bound, policies, ctx, unchanged)
+}
+
+/// What `plan` reads of the two sides and the change set, whatever the
+/// contracts: the interfaces and the partition relations. A caller that plans
+/// many contracts against one change set (the retirement pass) builds it once
+/// and calls `plan_in` for each (#3557).
+///
+/// It holds the sides and the change set it was built from, and `plan_in` reads
+/// them from it, so a pass cannot be asked about other ones.
+pub struct Pass<'a> {
+    relations: Relations<'a>,
+    cs: &'a ChangeSet,
+    interfaces: effective::Interfaces,
+}
+
+impl<'a> Pass<'a> {
+    pub fn new(sides: &[Side<'a>; 2], cs: &'a ChangeSet) -> Self {
+        let relations = Relations::new(sides);
+        Self {
+            interfaces: effective::Interfaces::of_with(relations.all(), cs),
+            relations,
+            cs,
+        }
+    }
+}
+
+/// `plan` with the pass's reads already made.
+pub fn plan_in(
+    pass: &Pass<'_>,
+    bound: &Bindings,
+    policies: &Policies,
+    ctx: &Context,
+    unchanged: &dyn Fn(&pbps_model::Change, Option<&Uid>) -> bool,
+) -> Vec<(usize, Finding)> {
     let mut out = Vec::new();
+    let cs = pass.cs;
+    let scope = pass.relations.all();
+    let sides = scope.sides();
     let written = written_tables(bound, sides);
-    let interfaces = effective::Interfaces::of(sides, cs);
+    let interfaces = &pass.interfaces;
     let mut tables: BTreeMap<_, _> = sides
         .first()
         .into_iter()
@@ -238,8 +342,8 @@ pub fn plan(
                 entry,
                 table,
                 entry.table().and_then(|uid| written.get(uid)),
-                &interfaces,
-                sides,
+                interfaces,
+                scope,
                 unchanged,
             ) else {
                 continue;

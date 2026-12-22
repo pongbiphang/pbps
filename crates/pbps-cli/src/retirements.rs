@@ -67,22 +67,22 @@ fn assess(
     let mut out = Vec::new();
     // Ask the existing rule, including its severity, suppression and restoration
     // decisions. A removal unrelated to an error in this plan is not evidence.
+    // Built on the first named column that asks, and shared by every contract.
+    let relations = pbps_policy::consumers::Relations::new(&policy_sides);
+    // Interfaces and relations of the plan, built for the first contract that
+    // needs the plan rule and shared by the rest.
+    let pass = std::cell::OnceCell::new();
     for contract in &old {
-        let restored = contract.on_sides(&policy_sides);
+        let restored = contract.on_sides(&relations);
         if current.contains(&restored) {
             continue;
         }
-        let errors: Vec<_> = pbps_policy::consumers::plan(
-            cs,
-            &restored.bindings(),
-            &policy_sides,
-            &policies,
-            ctx,
-            &unchanged,
-        )
-        .into_iter()
-        .filter(|(_, f)| f.severity == pbps_model::Severity::Error)
-        .collect();
+        let pass = pass.get_or_init(|| pbps_policy::consumers::Pass::new(&policy_sides, cs));
+        let errors: Vec<_> =
+            pbps_policy::consumers::plan_in(pass, &restored.bindings(), &policies, ctx, &unchanged)
+                .into_iter()
+                .filter(|(_, f)| f.severity == pbps_model::Severity::Error)
+                .collect();
         if errors.is_empty() {
             continue;
         }
@@ -181,7 +181,10 @@ impl History<'_> {
 
     fn contains(&mut self, revision: &str, contract: &BoundContract) -> anyhow::Result<bool> {
         let (bound, sides) = self.bindings(revision)?;
-        Ok(bound.on_sides(&sides).contains(&contract.on_sides(&sides)))
+        let relations = pbps_policy::consumers::Relations::new(&sides);
+        Ok(bound
+            .on_sides(&relations)
+            .contains(&contract.on_sides(&relations)))
     }
 
     fn retiring_commit(
