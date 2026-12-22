@@ -22,6 +22,11 @@ mod cli_helpers;
 #[path = "support/trace_mssql.rs"]
 mod trace2488;
 
+/// The SQL Server the live suite runs against, set by `scripts/live-tests.sh`.
+fn server() -> String {
+    std::env::var("PBPS_TEST_DB").expect("PBPS_TEST_DB is not set")
+}
+
 /// Opens a connection to the live SQL Server this suite runs against.
 ///
 /// The driver is named here, once, rather than at each call site below: every
@@ -55,7 +60,7 @@ mod drop_intent2414;
 #[test]
 #[ignore = "needs live mssql"]
 fn drop_intent2414_removals_require_recorded_reasons_on_mssql() {
-    drop_intent2414::check(&std::env::var("PBPS_TEST_DB").unwrap(), false);
+    drop_intent2414::check(&server(), false);
 }
 
 #[path = "support/plan_assertions2401.rs"]
@@ -65,7 +70,7 @@ mod plan_assertions2401;
 #[ignore = "needs live mssql"]
 fn plan_assertions_pass_are_recorded_and_kept_in_the_ledger_on_mssql() {
     plan_assertions2401::passing_assertions_are_recorded_explained_and_kept_in_the_ledger(
-        &std::env::var("PBPS_TEST_DB").unwrap(),
+        &server(),
         false,
     );
 }
@@ -73,26 +78,20 @@ fn plan_assertions_pass_are_recorded_and_kept_in_the_ledger_on_mssql() {
 #[test]
 #[ignore = "needs live mssql"]
 fn plan_assertion_violations_write_no_plan_on_mssql() {
-    plan_assertions2401::a_violation_writes_no_plan_and_names_the_rows(
-        &std::env::var("PBPS_TEST_DB").unwrap(),
-        false,
-    );
+    plan_assertions2401::a_violation_writes_no_plan_and_names_the_rows(&server(), false);
 }
 
 #[test]
 #[ignore = "needs live mssql"]
 fn plan_assertion_errors_and_write_attempts_are_not_passes_on_mssql() {
-    plan_assertions2401::errors_and_write_attempts_are_errors_not_passes(
-        &std::env::var("PBPS_TEST_DB").unwrap(),
-        false,
-    );
+    plan_assertions2401::errors_and_write_attempts_are_errors_not_passes(&server(), false);
 }
 
 #[test]
 #[ignore = "needs live mssql"]
 fn plan_assertions_need_their_own_connection_on_mssql() {
     plan_assertions2401::the_assertion_connection_is_required_and_never_the_planning_login(
-        &std::env::var("PBPS_TEST_DB").unwrap(),
+        &server(),
         false,
     );
 }
@@ -101,7 +100,7 @@ fn plan_assertions_need_their_own_connection_on_mssql() {
 #[ignore = "needs live mssql"]
 fn plan_assertion_logins_that_can_write_are_refused_on_mssql() {
     plan_assertions2401::a_login_that_can_write_is_refused_and_a_read_only_login_runs(
-        &std::env::var("PBPS_TEST_DB").unwrap(),
+        &server(),
         false,
     );
 }
@@ -189,7 +188,7 @@ mod row_security_risks;
 #[test]
 #[ignore = "needs live mssql"]
 fn raised_guard_messages_are_shown_once_on_every_apply_path() {
-    raised_messages::check(&std::env::var("PBPS_TEST_DB").unwrap(), false);
+    raised_messages::check(&server(), false);
 }
 
 #[path = "support/verify_failures.rs"]
@@ -201,34 +200,31 @@ mod ledger_read_states;
 #[test]
 #[ignore = "needs live mssql"]
 fn verify_distinguishes_missing_empty_and_unreadable_recorded_state() {
-    verify_failures::state_failures(&std::env::var("PBPS_TEST_DB").unwrap(), false);
+    verify_failures::state_failures(&server(), false);
 }
 
 #[test]
 #[ignore = "needs live mssql"]
 fn verify_distinguishes_permission_denials_from_failed_connections() {
-    verify_failures::permission_and_connection_failures(
-        &std::env::var("PBPS_TEST_DB").unwrap(),
-        false,
-    );
+    verify_failures::permission_and_connection_failures(&server(), false);
 }
 
 #[test]
 #[ignore = "needs live mssql"]
 fn ledger_read_failures_are_not_unreachable_environments() {
-    ledger_read_states::ledger_states(&std::env::var("PBPS_TEST_DB").unwrap(), false);
+    ledger_read_states::ledger_states(&server(), false);
 }
 
 #[test]
 #[ignore = "needs live mssql"]
 fn connection_failures_stay_unreachable_environments() {
-    ledger_read_states::connection_failures(&std::env::var("PBPS_TEST_DB").unwrap(), false);
+    ledger_read_states::connection_failures(&server(), false);
 }
 
 #[test]
 #[ignore = "needs live mssql"]
 fn catalog_read_failures_are_not_unreachable_environments() {
-    ledger_read_states::catalog_states(&std::env::var("PBPS_TEST_DB").unwrap(), false);
+    ledger_read_states::catalog_states(&server(), false);
 }
 
 #[path = "support/unexpressible.rs"]
@@ -240,7 +236,7 @@ mod rename_cycles;
 #[test]
 #[ignore = "needs live mssql"]
 fn a_table_swap_is_refused_at_diff_time_on_every_path() {
-    let server = std::env::var("PBPS_TEST_DB").unwrap();
+    let server = server();
     let own = OwnDatabase::new(&server, "swap_1966");
     on_server(
         own.connection(),
@@ -258,7 +254,7 @@ fn a_table_swap_is_refused_at_diff_time_on_every_path() {
 #[test]
 #[ignore = "needs live mssql"]
 fn connected_diff_refusals_keep_temporal_reasons_and_existing_artifacts() {
-    let server = std::env::var("PBPS_TEST_DB").unwrap();
+    let server = server();
     let own = OwnDatabase::new(&server, "diff_findings_1794");
     for name in ["product_price", "supplier_price"] {
         on_server(
@@ -325,37 +321,37 @@ mod data_takeovers;
 #[test]
 #[ignore = "needs live mssql"]
 fn ensure_scope_changes_record_matching_additions_and_removals() {
-    data_takeovers::ensure_scope(&std::env::var("PBPS_TEST_DB").unwrap(), false);
+    data_takeovers::ensure_scope(&server(), false);
 }
 
 #[test]
 #[ignore = "needs live mssql"]
 fn ensure_scope_changes_refuse_edited_plans_and_changed_union_rows() {
-    data_takeovers::ensure_refusals(&std::env::var("PBPS_TEST_DB").unwrap(), false);
+    data_takeovers::ensure_refusals(&server(), false);
 }
 
 #[test]
 #[ignore = "needs live mssql"]
 fn ensure_scope_changes_compose_with_row_writes_and_table_renames() {
-    data_takeovers::ensure_writes_and_rename(&std::env::var("PBPS_TEST_DB").unwrap(), false);
+    data_takeovers::ensure_writes_and_rename(&server(), false);
 }
 
 #[test]
 #[ignore = "needs live mssql"]
 fn matching_rows_still_record_the_first_data_takeover() {
-    data_takeovers::matching(&std::env::var("PBPS_TEST_DB").unwrap(), false);
+    data_takeovers::matching(&server(), false);
 }
 
 #[test]
 #[ignore = "needs live mssql"]
 fn first_data_takeovers_refuse_changed_rows_and_wrong_checksums() {
-    data_takeovers::refusals(&std::env::var("PBPS_TEST_DB").unwrap(), false);
+    data_takeovers::refusals(&server(), false);
 }
 
 #[test]
 #[ignore = "needs live mssql"]
 fn renamed_data_takeovers_use_final_names_and_require_approval() {
-    data_takeovers::renamed(&std::env::var("PBPS_TEST_DB").unwrap(), false);
+    data_takeovers::renamed(&server(), false);
 }
 
 #[path = "support/baseline_ids.rs"]
@@ -382,7 +378,7 @@ mod batch_intent;
 #[test]
 #[ignore = "needs live mssql"]
 fn forced_pull_with_multiple_decisions_provides_a_complete_batch_remedy() {
-    pull_identity::batch_after_forced_pull(&std::env::var("PBPS_TEST_DB").unwrap(), false);
+    pull_identity::batch_after_forced_pull(&server(), false);
 }
 
 #[test]
@@ -426,7 +422,7 @@ fn blank_operators_refuse_before_project_or_connection_io() {
 #[test]
 #[ignore = "needs live mssql"]
 fn ci_operators_are_recorded_and_blank_overrides_leave_the_ledger_unchanged() {
-    let own = OwnDatabase::new(&std::env::var("PBPS_TEST_DB").unwrap(), "operator2330");
+    let own = OwnDatabase::new(&server(), "operator2330");
     audit_operators::connected("mssql", own.connection());
 }
 
@@ -459,7 +455,7 @@ fn blank_audit_reasons_refuse_before_project_or_connection_io() {
 #[test]
 #[ignore = "needs live mssql"]
 fn blank_baseline_reasons_leave_the_live_ledger_unchanged() {
-    let own = OwnDatabase::new(&std::env::var("PBPS_TEST_DB").unwrap(), "reasons1796");
+    let own = OwnDatabase::new(&server(), "reasons1796");
     audit_reasons::connected("mssql", own.connection());
 }
 
@@ -495,7 +491,7 @@ mod role_identity_mssql1527;
 #[test]
 #[ignore = "needs live SQL Server"]
 fn role_identity_changes_need_no_sql_server_resolver() {
-    role_identity_mssql1527::check(&std::env::var("PBPS_TEST_DB").unwrap());
+    role_identity_mssql1527::check(&server());
 }
 
 #[path = "support/rehearsal2379_mssql.rs"]
@@ -597,13 +593,13 @@ fn resolver_configuration_keeps_offline_commands_offline() {
 #[test]
 #[ignore = "needs live mssql"]
 fn resolver_selection_is_lazy_and_obeys_cli_environment_project_precedence() {
-    resolver_selection::connected(&std::env::var("PBPS_TEST_DB").unwrap(), "mssql");
+    resolver_selection::connected(&server(), "mssql");
 }
 
 #[test]
 #[ignore = "needs live mssql"]
 fn a_required_resolver_refuses_by_class_and_keeps_existing_files() {
-    resolver_selection::required(&std::env::var("PBPS_TEST_DB").unwrap(), "mssql");
+    resolver_selection::required(&server(), "mssql");
 }
 
 #[path = "support/resolver_discovery.rs"]
@@ -612,7 +608,7 @@ mod resolver_discovery;
 #[test]
 #[ignore = "needs live SQL Server; set PBPS_TEST_DB"]
 fn doctor_resolver_discovery_is_advisory_and_never_acquires_an_engine() {
-    resolver_discovery::check(&std::env::var("PBPS_TEST_DB").unwrap(), "mssql");
+    resolver_discovery::check(&server(), "mssql");
 }
 
 /// Runs one statement against the server under test, for the state a test needs
@@ -1083,7 +1079,7 @@ fn value_changing_conversions_explain_narrowing_in_every_review_format() {
 #[test]
 #[ignore = "needs a live SQL Server; set PBPS_TEST_DB (see scripts/live-tests.sh)"]
 fn source_default_collation_notice_is_only_printed_once_during_onboarding() {
-    let server = std::env::var("PBPS_TEST_DB").expect("PBPS_TEST_DB is not set");
+    let server = server();
     let own = OwnDatabase::new(&server, "collation_notice");
     on_server(
         own.connection(),
@@ -1160,7 +1156,7 @@ fn source_default_collation_notice_is_only_printed_once_during_onboarding() {
 #[test]
 #[ignore = "needs a live SQL Server; set PBPS_TEST_DB (see scripts/live-tests.sh)"]
 fn pull_reports_system_versioning_without_declaring_either_temporal_table() {
-    let server = std::env::var("PBPS_TEST_DB").expect("PBPS_TEST_DB is not set");
+    let server = server();
     let own = OwnDatabase::new(&server, "temporal_pull");
     on_server(
         own.connection(),
@@ -1207,7 +1203,7 @@ fn pull_reports_system_versioning_without_declaring_either_temporal_table() {
 #[test]
 #[ignore = "needs a live SQL Server; set PBPS_TEST_DB (see scripts/live-tests.sh)"]
 fn pull_names_partition_scheme_placement_and_omits_unrepresentable_objects() {
-    let server = std::env::var("PBPS_TEST_DB").expect("PBPS_TEST_DB is not set");
+    let server = server();
     let own = OwnDatabase::new(&server, "partition_pull");
     on_server(
         own.connection(),
@@ -1259,7 +1255,7 @@ fn pull_names_partition_scheme_placement_and_omits_unrepresentable_objects() {
 #[test]
 #[ignore = "needs a live SQL Server; set PBPS_TEST_DB (see scripts/live-tests.sh)"]
 fn pull_and_plan_declare_an_off_default_filegroup_without_a_notice() {
-    let server = std::env::var("PBPS_TEST_DB").expect("PBPS_TEST_DB is not set");
+    let server = server();
     let own = OwnDatabase::new(&server, "filegroup_pull");
     add_filegroups(own.connection(), &own.name, &["fgx"]);
     on_server(
@@ -1384,7 +1380,7 @@ fn placements(connection: &str) -> String {
 #[test]
 #[ignore = "needs a live SQL Server; set PBPS_TEST_DB (see scripts/live-tests.sh)"]
 fn a_filegroup_round_trips_through_pull_and_bootstrap_and_a_missing_or_changed_one_is_refused() {
-    let server = std::env::var("PBPS_TEST_DB").expect("PBPS_TEST_DB is not set");
+    let server = server();
     let source = OwnDatabase::new(&server, "filegroup2813_src");
     let target = OwnDatabase::new(&server, "filegroup2813_dst");
     let bare = OwnDatabase::new(&server, "filegroup2813_bare");
@@ -1456,7 +1452,7 @@ fn a_filegroup_round_trips_through_pull_and_bootstrap_and_a_missing_or_changed_o
 #[test]
 #[ignore = "needs a live SQL Server; set PBPS_TEST_DB (see scripts/live-tests.sh)"]
 fn a_filegroup_is_resolved_under_the_target_databases_collation() {
-    let server = std::env::var("PBPS_TEST_DB").expect("PBPS_TEST_DB is not set");
+    let server = server();
     let sensitive = OwnDatabase::collated(&server, "fg2813_cs", "SQL_Latin1_General_CP1_CS_AS");
     let insensitive = OwnDatabase::collated(&server, "fg2813_ci", "SQL_Latin1_General_CP1_CI_AS");
     let twins = OwnDatabase::collated(&server, "fg2813_tw", "SQL_Latin1_General_CP1_CS_AS");
@@ -1534,7 +1530,7 @@ fn a_filegroup_is_resolved_under_the_target_databases_collation() {
 #[test]
 #[ignore = "needs a live SQL Server; set PBPS_TEST_DB (see scripts/live-tests.sh)"]
 fn the_model_and_not_the_collation_decides_which_filegroup_a_name_is() {
-    let server = std::env::var("PBPS_TEST_DB").expect("PBPS_TEST_DB is not set");
+    let server = server();
     let accents = OwnDatabase::collated(&server, "fg2813_ai", "Latin1_General_100_CI_AI");
     let first = OwnDatabase::collated(&server, "fg2813_e1", "Latin1_General_100_CS_AS");
     let second = OwnDatabase::collated(&server, "fg2813_e2", "Latin1_General_100_CS_AS");
@@ -1620,7 +1616,7 @@ fn the_model_and_not_the_collation_decides_which_filegroup_a_name_is() {
 #[test]
 #[ignore = "needs a live SQL Server; set PBPS_TEST_DB (see scripts/live-tests.sh)"]
 fn a_case_distinct_filegroup_is_not_pulled_as_beside_its_table() {
-    let server = std::env::var("PBPS_TEST_DB").expect("PBPS_TEST_DB is not set");
+    let server = server();
     let source = OwnDatabase::collated(&server, "fg2813_t1", "Latin1_General_100_CS_AS");
     for (n, name) in ["fgx", "FGX", "other"].iter().enumerate() {
         on_server(
@@ -1714,7 +1710,7 @@ fn a_case_distinct_filegroup_is_not_pulled_as_beside_its_table() {
 #[test]
 #[ignore = "needs a live SQL Server; set PBPS_TEST_DB (see scripts/live-tests.sh)"]
 fn pull_leaves_out_a_trigger_whose_table_it_does_not_write() {
-    let server = std::env::var("PBPS_TEST_DB").expect("PBPS_TEST_DB is not set");
+    let server = server();
     let own = OwnDatabase::new(&server, "pull_ledger_trigger");
     on_server(
         own.connection(),
@@ -1759,7 +1755,7 @@ fn pull_leaves_out_a_trigger_whose_table_it_does_not_write() {
 #[test]
 #[ignore = "needs a live SQL Server; set PBPS_TEST_DB (see scripts/live-tests.sh)"]
 fn pull_refuses_dotted_engine_names_before_writing_declarations_or_ids() {
-    let server = std::env::var("PBPS_TEST_DB").expect("PBPS_TEST_DB is not set");
+    let server = server();
     for (kind, schema, table, column) in [
         ("schema", "schema.dot", "parent", "id"),
         ("table", "dbo", "table.dot", "id"),
@@ -1800,7 +1796,7 @@ fn pull_refuses_dotted_engine_names_before_writing_declarations_or_ids() {
 #[test]
 #[ignore = "needs a live SQL Server; set PBPS_TEST_DB (see scripts/live-tests.sh)"]
 fn pull_round_trips_ordinary_engine_names_without_a_name_warning() {
-    let server = std::env::var("PBPS_TEST_DB").expect("PBPS_TEST_DB is not set");
+    let server = server();
     let own = OwnDatabase::new(&server, "ordinary_names");
     on_server(
         own.connection(),
@@ -1828,7 +1824,7 @@ fn pull_round_trips_ordinary_engine_names_without_a_name_warning() {
 #[test]
 #[ignore = "needs live mssql"]
 fn pull_preserves_trigger_definitions_with_yaml_controls() {
-    let server = std::env::var("PBPS_TEST_DB").unwrap();
+    let server = server();
     let own = OwnDatabase::new(&server, "pull_controls2186");
     let connection = own.connection();
     for (i, name) in ["ordinary", "multi\nline", "guard\n\x1b[31m"]
@@ -1850,18 +1846,14 @@ fn pull_preserves_trigger_definitions_with_yaml_controls() {
             ),
         );
     }
-    let expected = tokio::runtime::Builder::new_current_thread()
-        .enable_all()
-        .build()
-        .unwrap()
-        .block_on(async {
-            let mut conn = connect_live(connection).await.unwrap();
-            pbps_mssql::catalog::introspect(&mut conn)
-                .await
-                .unwrap()
-                .schema
-                .modules
-        });
+    let expected = cli_helpers::runtime().block_on(async {
+        let mut conn = connect_live(connection).await.unwrap();
+        pbps_mssql::catalog::introspect(&mut conn)
+            .await
+            .unwrap()
+            .schema
+            .modules
+    });
     assert_eq!(expected.len(), 3);
     assert!(expected.values().any(|m| m.definition.contains('\x1b')));
 
@@ -1911,7 +1903,7 @@ fn pull_preserves_trigger_definitions_with_yaml_controls() {
 #[test]
 #[ignore = "needs a live SQL Server; set PBPS_TEST_DB (see scripts/live-tests.sh)"]
 fn a_synonym_at_an_added_checks_name_refuses_the_plan() {
-    let server = std::env::var("PBPS_TEST_DB").expect("PBPS_TEST_DB is not set");
+    let server = server();
     let own = OwnDatabase::new(&server, "added_constraint_occupant");
     let connection = own.connection();
     on_server(
@@ -1974,7 +1966,7 @@ fn a_synonym_at_an_added_checks_name_refuses_the_plan() {
 #[test]
 #[ignore = "needs a live SQL Server; set PBPS_TEST_DB (see scripts/live-tests.sh)"]
 fn tightening_a_column_rebuilds_what_indexes_it_through_the_cli() {
-    let server = std::env::var("PBPS_TEST_DB").expect("PBPS_TEST_DB is not set");
+    let server = server();
     let own = OwnDatabase::new(&server, "tighten1363");
     on_server(
         own.connection(),
@@ -2092,7 +2084,7 @@ fn tightening_a_column_rebuilds_what_indexes_it_through_the_cli() {
 #[test]
 #[ignore = "needs a live SQL Server; set PBPS_TEST_DB (see scripts/live-tests.sh)"]
 fn a_tightening_follows_the_rows_that_fill_or_remove_its_nulls_through_the_cli() {
-    let server = std::env::var("PBPS_TEST_DB").expect("PBPS_TEST_DB is not set");
+    let server = server();
     let own = OwnDatabase::new(&server, "after_rows1367");
     let ok = |o: &Output| assert_eq!(code(o), 0, "{}{}", stdout(o), stderr(o));
     let d = Demo::new("after_rows1367");
@@ -2235,7 +2227,7 @@ fn a_tightening_follows_the_rows_that_fill_or_remove_its_nulls_through_the_cli()
 #[test]
 #[ignore = "needs a live SQL Server; set PBPS_TEST_DB (see scripts/live-tests.sh)"]
 fn computed_columns_round_trip_and_change_through_the_cli() {
-    let server = std::env::var("PBPS_TEST_DB").expect("PBPS_TEST_DB is not set");
+    let server = server();
     let source = OwnDatabase::new(&server, "computed1174_src");
     let target = OwnDatabase::new(&server, "computed1174_dst");
     on_server(
@@ -2350,7 +2342,7 @@ fn computed_columns_round_trip_and_change_through_the_cli() {
 #[test]
 #[ignore = "needs a live SQL Server; set PBPS_TEST_DB (see scripts/live-tests.sh)"]
 fn a_system_versioned_table_round_trips_through_the_cli() {
-    let server = std::env::var("PBPS_TEST_DB").expect("PBPS_TEST_DB is not set");
+    let server = server();
     let source = OwnDatabase::new(&server, "temporal1176_src");
     let target = OwnDatabase::new(&server, "temporal1176_dst");
     let taken = OwnDatabase::new(&server, "temporal1176_taken");
@@ -2460,7 +2452,7 @@ fn step5_connected_history_refusals_show_each_name_once() {
 fn late_history_name(name: &str) {
     let quoted = message_boundaries::quote(name, false);
     let shown = pbps_model::escape::Escaped(name).to_string();
-    let server = std::env::var("PBPS_TEST_DB").expect("PBPS_TEST_DB is not set");
+    let server = server();
     let own = OwnDatabase::new(&server, "temporal1176_late");
     on_server(
         own.connection(),
@@ -2545,7 +2537,7 @@ fn late_history_name(name: &str) {
 #[test]
 #[ignore = "needs a live SQL Server; set PBPS_TEST_DB (see scripts/live-tests.sh)"]
 fn a_history_taken_over_mid_apply_rolls_the_plan_back() {
-    let server = std::env::var("PBPS_TEST_DB").expect("PBPS_TEST_DB is not set");
+    let server = server();
     let own = OwnDatabase::new(&server, "temporal1176_race");
     on_server(
         own.connection(),
@@ -2633,7 +2625,7 @@ fn a_history_taken_over_mid_apply_rolls_the_plan_back() {
 #[test]
 #[ignore = "needs a live SQL Server; set PBPS_TEST_DB (see scripts/live-tests.sh)"]
 fn a_history_moved_to_its_schema_does_not_pass_through_the_engines_name() {
-    let server = std::env::var("PBPS_TEST_DB").expect("PBPS_TEST_DB is not set");
+    let server = server();
     let own = OwnDatabase::new(&server, "temporal1512_move");
     on_server(
         own.connection(),
@@ -2740,7 +2732,7 @@ fn a_history_moved_to_its_schema_does_not_pass_through_the_engines_name() {
 #[test]
 #[ignore = "needs a live SQL Server; set PBPS_TEST_DB (see scripts/live-tests.sh)"]
 fn a_history_schema_the_database_spells_otherwise_is_refused() {
-    let server = std::env::var("PBPS_TEST_DB").expect("PBPS_TEST_DB is not set");
+    let server = server();
     let own = OwnDatabase::new(&server, "temporal1176_spelt");
     on_server(own.connection(), "CREATE SCHEMA Hist;");
     let d = Demo::new("temporal1176-spelt");
@@ -2776,7 +2768,7 @@ fn a_history_schema_the_database_spells_otherwise_is_refused() {
 #[test]
 #[ignore = "needs a live SQL Server; set PBPS_TEST_DB (see scripts/live-tests.sh)"]
 fn a_nullable_column_is_added_to_a_populated_temporal_table() {
-    let server = std::env::var("PBPS_TEST_DB").expect("PBPS_TEST_DB is not set");
+    let server = server();
     let own = OwnDatabase::new(&server, "temporal1177_add");
     on_server(
         own.connection(),
@@ -2937,7 +2929,7 @@ fn walk(dir: &std::path::Path) -> Vec<std::path::PathBuf> {
 #[test]
 #[ignore = "needs a live SQL Server; set PBPS_TEST_DB (see scripts/live-tests.sh)"]
 fn a_computed_column_and_the_function_it_calls_drop_together() {
-    let server = std::env::var("PBPS_TEST_DB").expect("PBPS_TEST_DB is not set");
+    let server = server();
     let own = OwnDatabase::new(&server, "computed1174_fn");
     // `plus_one` is schema-bound to `base_one`, which therefore cannot be
     // dropped while it stands: the two leave in that order, after the
@@ -3049,7 +3041,7 @@ fn a_computed_column_and_the_function_it_calls_drop_together() {
 #[test]
 #[ignore = "needs a live SQL Server; set PBPS_TEST_DB (see scripts/live-tests.sh)"]
 fn a_key_to_a_case_variant_of_a_history_is_refused_under_the_collation() {
-    let server = std::env::var("PBPS_TEST_DB").expect("PBPS_TEST_DB is not set");
+    let server = server();
     let declare = |slug: &str| {
         let d = Demo::new(slug);
         std::fs::write(
@@ -3128,7 +3120,7 @@ fn a_key_to_a_case_variant_of_a_history_is_refused_under_the_collation() {
 #[test]
 #[ignore = "needs a live SQL Server; set PBPS_TEST_DB (see scripts/live-tests.sh)"]
 fn a_key_to_a_case_variant_of_a_deleted_table_is_refused_under_the_collation() {
-    let server = std::env::var("PBPS_TEST_DB").expect("PBPS_TEST_DB is not set");
+    let server = server();
     let plan = |slug: &str, collation: &str| {
         let own = OwnDatabase::collated(&server, &slug.replace('-', "_"), collation);
         let d = Demo::new(slug);
@@ -3195,7 +3187,7 @@ fn a_key_to_a_case_variant_of_a_deleted_table_is_refused_under_the_collation() {
 #[test]
 #[ignore = "needs a live SQL Server; set PBPS_TEST_DB (see scripts/live-tests.sh)"]
 fn a_refused_bootstrap_leaves_its_sql_file_as_it_was() {
-    let server = std::env::var("PBPS_TEST_DB").expect("PBPS_TEST_DB is not set");
+    let server = server();
     let own = OwnDatabase::collated(&server, "bootstrap1684_ci", "Latin1_General_100_CI_AS");
     let d = Demo::new("bootstrap1684");
     std::fs::write(
@@ -3293,7 +3285,7 @@ fn a_refused_bootstrap_leaves_its_sql_file_as_it_was() {
 #[test]
 #[ignore = "needs a live SQL Server; set PBPS_TEST_DB (see scripts/live-tests.sh)"]
 fn computed_function_drops_follow_the_catalogs_edges() {
-    let server = std::env::var("PBPS_TEST_DB").expect("PBPS_TEST_DB is not set");
+    let server = server();
     let own = OwnDatabase::new(&server, "edges1431");
     for sql in [
         "CREATE SCHEMA x;",
@@ -3382,7 +3374,7 @@ fn computed_function_drops_follow_the_catalogs_edges() {
 #[test]
 #[ignore = "needs a live SQL Server; set PBPS_TEST_DB (see scripts/live-tests.sh)"]
 fn a_schema_bound_view_round_trips_through_pull_plan_and_apply() {
-    let server = std::env::var("PBPS_TEST_DB").expect("PBPS_TEST_DB is not set");
+    let server = server();
     let own = OwnDatabase::new(&server, "bound2329");
     for sql in [
         "CREATE TABLE dbo.t (id int NOT NULL CONSTRAINT pk_t PRIMARY KEY, a varchar(10) NOT NULL, b int NULL);",
@@ -3503,7 +3495,7 @@ fn a_schema_bound_view_round_trips_through_pull_plan_and_apply() {
 #[test]
 #[ignore = "needs a live SQL Server; set PBPS_TEST_DB (see scripts/live-tests.sh)"]
 fn a_schema_bound_view_is_rebuilt_around_a_column_change() {
-    let server = std::env::var("PBPS_TEST_DB").expect("PBPS_TEST_DB is not set");
+    let server = server();
     let own = OwnDatabase::new(&server, "rebuilt2329");
     for sql in [
         "CREATE TABLE dbo.t (id int NOT NULL CONSTRAINT pk_t PRIMARY KEY, a varchar(10) NOT NULL, b int NULL);",
@@ -3603,7 +3595,7 @@ fn a_schema_bound_view_is_rebuilt_around_a_column_change() {
 #[test]
 #[ignore = "needs a live SQL Server; set PBPS_TEST_DB (see scripts/live-tests.sh)"]
 fn a_trigger_on_a_rebuilt_schema_bound_view_comes_back() {
-    let server = std::env::var("PBPS_TEST_DB").expect("PBPS_TEST_DB is not set");
+    let server = server();
     let own = OwnDatabase::new(&server, "trigger2329");
     for sql in [
         "CREATE TABLE dbo.t (id int NOT NULL CONSTRAINT pk_t PRIMARY KEY, a varchar(10) NOT NULL, b int NULL);",
@@ -3712,7 +3704,7 @@ fn a_trigger_on_a_rebuilt_schema_bound_view_comes_back() {
 #[test]
 #[ignore = "needs a live SQL Server; set PBPS_TEST_DB (see scripts/live-tests.sh)"]
 fn an_indexed_view_round_trips_and_is_restated_with_its_indexes() {
-    let server = std::env::var("PBPS_TEST_DB").expect("PBPS_TEST_DB is not set");
+    let server = server();
     let own = OwnDatabase::new(&server, "indexed2329");
     for sql in [
         "CREATE TABLE dbo.t (id int NOT NULL CONSTRAINT pk_t PRIMARY KEY, a varchar(10) NOT NULL, b int NULL);",
@@ -3885,7 +3877,7 @@ fn changes_in(path: &std::path::Path) -> usize {
 #[test]
 #[ignore = "needs a live SQL Server; set PBPS_TEST_DB (see scripts/live-tests.sh)"]
 fn computed_function_drops_keep_their_place_when_the_renames_are_searched() {
-    let server = std::env::var("PBPS_TEST_DB").expect("PBPS_TEST_DB is not set");
+    let server = server();
     let own = OwnDatabase::new(&server, "edges1461");
     for sql in [
         "CREATE SCHEMA s1;",
@@ -3994,7 +3986,7 @@ fn computed_function_drops_keep_their_place_when_the_renames_are_searched() {
 #[test]
 #[ignore = "needs a live SQL Server; set PBPS_TEST_DB (see scripts/live-tests.sh)"]
 fn a_rename_under_a_denied_referrer_function_fails_naming_it() {
-    let server = std::env::var("PBPS_TEST_DB").expect("PBPS_TEST_DB is not set");
+    let server = server();
     let own = OwnDatabase::new(&server, "referrers1717");
     let login = format!("pbps_flow_referrers_{}", std::process::id());
     // Not a secret: this login exists for one test inside a throwaway container.
@@ -4105,7 +4097,7 @@ fn a_rename_under_a_denied_referrer_function_fails_naming_it() {
 #[test]
 #[ignore = "needs a live SQL Server; set PBPS_TEST_DB (see scripts/live-tests.sh)"]
 fn a_hidden_referrer_refuses_the_plan_rather_than_reading_as_no_edge() {
-    let server = std::env::var("PBPS_TEST_DB").expect("PBPS_TEST_DB is not set");
+    let server = server();
     let own = OwnDatabase::new(&server, "edges1462_hidden");
     let login = format!("pbps_flow_referrer_{}", std::process::id());
     // Not a secret: this login exists for one test inside a throwaway container.
@@ -4368,7 +4360,7 @@ fn a_hidden_referrer_refuses_the_plan_rather_than_reading_as_no_edge() {
 #[test]
 #[ignore = "needs a live SQL Server; set PBPS_TEST_DB (see scripts/live-tests.sh)"]
 fn a_connected_plan_does_not_fold_case_for_a_standing_computed_column() {
-    let server = std::env::var("PBPS_TEST_DB").expect("PBPS_TEST_DB is not set");
+    let server = server();
     let ok = |o: &Output| assert_eq!(code(o), 0, "{}{}", stdout(o), stderr(o));
     let cs = OwnDatabase::collated(&server, "computed1460_cs", "Latin1_General_100_CS_AS");
     on_server(
@@ -4447,7 +4439,7 @@ fn a_connected_plan_does_not_fold_case_for_a_standing_computed_column() {
 #[test]
 #[ignore = "needs a live SQL Server; set PBPS_TEST_DB (see scripts/live-tests.sh)"]
 fn a_readded_computed_columns_calls_are_compared_under_the_collation() {
-    let server = std::env::var("PBPS_TEST_DB").expect("PBPS_TEST_DB is not set");
+    let server = server();
     let ok = |o: &Output| assert_eq!(code(o), 0, "{}{}", stdout(o), stderr(o));
     let ai = OwnDatabase::collated(&server, "computed1459_ai", "SQL_Latin1_General_CP1_CI_AI");
     for sql in [
@@ -4541,7 +4533,7 @@ fn a_readded_computed_columns_calls_are_compared_under_the_collation() {
 #[test]
 #[ignore = "needs a live SQL Server; set PBPS_TEST_DB (see scripts/live-tests.sh)"]
 fn a_call_on_a_column_without_methods_is_a_call_to_the_function() {
-    let server = std::env::var("PBPS_TEST_DB").expect("PBPS_TEST_DB is not set");
+    let server = server();
     let ok = |o: &Output| assert_eq!(code(o), 0, "{}{}", stdout(o), stderr(o));
     let ai = OwnDatabase::collated(&server, "computed1677_ai", "SQL_Latin1_General_CP1_CI_AI");
     for sql in [
@@ -4591,7 +4583,7 @@ fn a_call_on_a_column_without_methods_is_a_call_to_the_function() {
 #[test]
 #[ignore = "needs a live SQL Server; set PBPS_TEST_DB (see scripts/live-tests.sh)"]
 fn the_catalogs_edges_refuse_what_the_engine_would() {
-    let server = std::env::var("PBPS_TEST_DB").expect("PBPS_TEST_DB is not set");
+    let server = server();
     let ok = |o: &Output| assert_eq!(code(o), 0, "{}{}", stdout(o), stderr(o));
     let plan_against = |d: &Demo, connection: &str| {
         ok(&d.run(&["plan"]));
@@ -4748,7 +4740,7 @@ fn plan_against_with(d: &Demo, connection: &str, sql: &std::path::Path) -> Outpu
 #[test]
 #[ignore = "needs a live SQL Server; set PBPS_TEST_DB (see scripts/live-tests.sh)"]
 fn a_computed_column_rewritten_off_a_function_lets_it_change() {
-    let server = std::env::var("PBPS_TEST_DB").expect("PBPS_TEST_DB is not set");
+    let server = server();
     let own = OwnDatabase::new(&server, "edges1455");
     for sql in [
         "CREATE FUNCTION dbo.f (@x int) RETURNS int AS BEGIN RETURN @x * 3 END;",
@@ -4807,7 +4799,7 @@ fn a_computed_column_rewritten_off_a_function_lets_it_change() {
 #[test]
 #[ignore = "needs a live SQL Server; set PBPS_TEST_DB (see scripts/live-tests.sh)"]
 fn a_column_collation_round_trips_and_changes_through_the_cli() {
-    let server = std::env::var("PBPS_TEST_DB").expect("PBPS_TEST_DB is not set");
+    let server = server();
     let source = OwnDatabase::collated(&server, "coll1175_src", "Latin1_General_CI_AS");
     let target = OwnDatabase::collated(&server, "coll1175_dst", "Latin1_General_100_CS_AS_SC_UTF8");
     on_server(
@@ -5014,7 +5006,7 @@ fn a_column_collation_round_trips_and_changes_through_the_cli() {
 #[test]
 #[ignore = "needs a live SQL Server; set PBPS_TEST_DB (see scripts/live-tests.sh)"]
 fn a_staged_resume_rechecks_the_pinned_default_collation() {
-    let server = std::env::var("PBPS_TEST_DB").expect("PBPS_TEST_DB is not set");
+    let server = server();
     let own = OwnDatabase::collated(&server, "coll1175_resume", "Latin1_General_CI_AS");
     let connection = own.connection().to_owned();
     let d = Demo::new("coll1175-resume");
@@ -5023,10 +5015,7 @@ fn a_staged_resume_rechecks_the_pinned_default_collation() {
     ok(&d.run(&["plan"]));
     d.commit();
     ok(&d.run(&["bootstrap", "--db", &connection]));
-    let rt = tokio::runtime::Builder::new_current_thread()
-        .enable_all()
-        .build()
-        .unwrap();
+    let rt = cli_helpers::runtime();
     let resume = |pinned: &str, view: &str| {
         let latest = rt.block_on(async {
             let mut conn = connect_live(&connection).await.unwrap();
@@ -5107,7 +5096,7 @@ fn a_staged_resume_rechecks_the_pinned_default_collation() {
 #[test]
 #[ignore = "needs a live SQL Server; set PBPS_TEST_DB (see scripts/live-tests.sh)"]
 fn a_clustered_layout_round_trips_and_moves_through_the_cli() {
-    let server = std::env::var("PBPS_TEST_DB").expect("PBPS_TEST_DB is not set");
+    let server = server();
     let source = OwnDatabase::new(&server, "layout1178_src");
     let target = OwnDatabase::new(&server, "layout1178_dst");
     on_server(
@@ -5254,7 +5243,7 @@ fn a_clustered_layout_round_trips_and_moves_through_the_cli() {
 #[test]
 #[ignore = "needs a live SQL Server; set PBPS_TEST_DB (see scripts/live-tests.sh)"]
 fn two_added_checks_one_name_under_the_collation_refuse_the_plan() {
-    let server = std::env::var("PBPS_TEST_DB").expect("PBPS_TEST_DB is not set");
+    let server = server();
     let run = |case: &str, collation: Option<&str>| {
         let own = OwnDatabase::new(&server, &format!("planned_alike_{case}"));
         let connection = own.connection().to_owned();
@@ -5325,7 +5314,7 @@ fn two_added_checks_one_name_under_the_collation_refuse_the_plan() {
 #[test]
 #[ignore = "needs a live SQL Server; set PBPS_TEST_DB (see scripts/live-tests.sh)"]
 fn a_hidden_table_is_not_recorded_as_missing() {
-    let server = std::env::var("PBPS_TEST_DB").expect("PBPS_TEST_DB is not set");
+    let server = server();
     let own = OwnDatabase::new(&server, "hidden_missing");
     let login = format!("pbps_flow_hidden_missing_{}", std::process::id());
     // Not a secret: this login exists for one test inside a throwaway container.
@@ -5405,7 +5394,7 @@ fn a_hidden_table_is_not_recorded_as_missing() {
 #[test]
 #[ignore = "needs a live SQL Server; set PBPS_TEST_DB (see scripts/live-tests.sh)"]
 fn a_hidden_role_is_not_recorded_as_missing() {
-    let server = std::env::var("PBPS_TEST_DB").expect("PBPS_TEST_DB is not set");
+    let server = server();
     let own = OwnDatabase::new(&server, "hidden_role");
     let login = format!("pbps_flow_hidden_role_{}", std::process::id());
     // Not a secret: this login exists for one test inside a throwaway container.
@@ -5501,7 +5490,7 @@ fn a_hidden_role_is_not_recorded_as_missing() {
 #[test]
 #[ignore = "needs a live SQL Server; set PBPS_TEST_DB (see scripts/live-tests.sh)"]
 fn a_hidden_table_is_refused_before_a_hidden_role() {
-    let server = std::env::var("PBPS_TEST_DB").expect("PBPS_TEST_DB is not set");
+    let server = server();
     let own = OwnDatabase::new(&server, "hidden_both");
     let login = format!("pbps_flow_hidden_both_{}", std::process::id());
     // Not a secret: this login exists for one test inside a throwaway container.
@@ -5587,7 +5576,7 @@ fn a_hidden_table_is_refused_before_a_hidden_role() {
 #[test]
 #[ignore = "needs a live SQL Server; set PBPS_TEST_DB (see scripts/live-tests.sh)"]
 fn a_name_metadata_visibility_hides_is_not_read_as_free() {
-    let server = std::env::var("PBPS_TEST_DB").expect("PBPS_TEST_DB is not set");
+    let server = server();
     let own = OwnDatabase::new(&server, "hidden_occupant");
     let login = format!("pbps_flow_hidden_{}", std::process::id());
     // Not a secret: this login exists for one test inside a throwaway container.
@@ -5713,7 +5702,7 @@ fn a_name_metadata_visibility_hides_is_not_read_as_free() {
 #[test]
 #[ignore = "needs a live SQL Server; set PBPS_TEST_DB (see scripts/live-tests.sh)"]
 fn a_sequence_or_synonym_at_a_new_tables_name_refuses_the_plan() {
-    let server = std::env::var("PBPS_TEST_DB").expect("PBPS_TEST_DB is not set");
+    let server = server();
     let own = OwnDatabase::new(&server, "object_namespace_occupant");
     let connection = own.connection();
     on_server(
@@ -6388,9 +6377,7 @@ fn two_tables_with_one_constraint_name_are_refused() {
 #[test]
 #[ignore = "needs a live SQL Server; set PBPS_TEST_DB (see scripts/live-tests.sh)"]
 fn a_rehearsal_against_a_real_engine_reports_convergence() {
-    let Ok(connection) = std::env::var("PBPS_TEST_DB") else {
-        panic!("PBPS_TEST_DB is not set");
-    };
+    let connection = server();
     let d = Demo::new("dev-live");
     d.table(ONE_COLUMN);
     d.module("v.yml", A_VIEW);
@@ -6412,9 +6399,7 @@ fn a_rehearsal_against_a_real_engine_reports_convergence() {
 #[test]
 #[ignore = "needs a live SQL Server; set PBPS_TEST_DB (see scripts/live-tests.sh)"]
 fn init_from_a_real_database_produces_a_valid_project() {
-    let Ok(connection) = std::env::var("PBPS_TEST_DB") else {
-        panic!("PBPS_TEST_DB is not set");
-    };
+    let connection = server();
     let dir = std::env::temp_dir().join(format!("pbps-init-live-{}", std::process::id()));
     let _ = std::fs::remove_dir_all(&dir);
     let var = format!("PBPS_INIT_LIVE_{}", std::process::id());
@@ -6646,9 +6631,7 @@ fn explain_names_a_check_that_cannot_run_before_the_plan() {
 #[test]
 #[ignore = "needs a live SQL Server; set PBPS_TEST_DB (see scripts/live-tests.sh)"]
 fn doctor_against_a_real_server_reads_its_edition_and_account() {
-    let Ok(connection) = std::env::var("PBPS_TEST_DB") else {
-        panic!("PBPS_TEST_DB is not set");
-    };
+    let connection = server();
     let d = Demo::new("doctor-live");
     d.table(ONE_COLUMN);
     d.commit();
@@ -6707,7 +6690,7 @@ fn doctor_against_a_real_server_reads_its_edition_and_account() {
 #[test]
 #[ignore = "needs a live SQL Server; set PBPS_TEST_DB"]
 fn doctor_mssql_names_no_grant_for_a_lock_name_that_is_not_a_table() {
-    let server = std::env::var("PBPS_TEST_DB").expect("PBPS_TEST_DB");
+    let server = server();
     let db = OwnDatabase::new(&server, "doctorlockview822");
     let login = format!("pbps_lockview822_{}", std::process::id());
     let password = "pbpsLeastPrivilege!1";
@@ -6832,7 +6815,7 @@ fn login_without_create_table(own: &OwnDatabase, login: &str) -> String {
 #[test]
 #[ignore = "needs a live SQL Server; set PBPS_TEST_DB"]
 fn doctor_reports_no_permission_finding_for_a_login_that_lacks_a_right() {
-    let server = std::env::var("PBPS_TEST_DB").expect("PBPS_TEST_DB");
+    let server = server();
     let db = OwnDatabase::new(&server, "doctorlacking3443");
     let login = format!("pbps_lacking3443_{}", std::process::id());
     let as_login = login_without_create_table(&db, &login);
@@ -6886,7 +6869,7 @@ fn doctor_reports_no_permission_finding_for_a_login_that_lacks_a_right() {
 #[test]
 #[ignore = "needs a live SQL Server; set PBPS_TEST_DB"]
 fn apply_without_create_table_names_the_refused_statement_and_applies_nothing() {
-    let server = std::env::var("PBPS_TEST_DB").expect("PBPS_TEST_DB");
+    let server = server();
     let db = OwnDatabase::new(&server, "applyrefused3443");
     let connection = db.connection();
     let login = format!("pbps_refused3443_{}", std::process::id());
@@ -7417,9 +7400,7 @@ fn plan_check_speaks_json_like_every_other_read_only_command() {
 #[test]
 #[ignore = "needs a live SQL Server; set PBPS_TEST_DB (see scripts/live-tests.sh)"]
 fn the_rehearsal_still_runs_when_the_output_is_json() {
-    let Ok(connection) = std::env::var("PBPS_TEST_DB") else {
-        panic!("PBPS_TEST_DB is not set");
-    };
+    let connection = server();
     let d = Demo::new("rehearsejson");
     // A check constraint the engine stores in its own spelling: the difference
     // only exists once a real engine has written it back.
@@ -7462,9 +7443,7 @@ fn the_rehearsal_still_runs_when_the_output_is_json() {
 #[test]
 #[ignore = "needs a live SQL Server; set PBPS_TEST_DB (see scripts/live-tests.sh)"]
 fn explain_reports_a_locked_target_rather_than_a_ready_one() {
-    let Ok(server) = std::env::var("PBPS_TEST_DB") else {
-        panic!("PBPS_TEST_DB is not set");
-    };
+    let server = server();
     let own = OwnDatabase::new(&server, "explainlock");
     let connection = own.connection().to_owned();
     let d = Demo::new("explainlock");
@@ -7531,9 +7510,7 @@ fn explain_reports_a_locked_target_rather_than_a_ready_one() {
 #[test]
 #[ignore = "needs a live SQL Server; set PBPS_TEST_DB (see scripts/live-tests.sh)"]
 fn doctor_does_not_report_ready_while_the_lock_is_held() {
-    let Ok(server) = std::env::var("PBPS_TEST_DB") else {
-        panic!("PBPS_TEST_DB is not set");
-    };
+    let server = server();
     let own = OwnDatabase::new(&server, "doctorlock");
     let connection = own.connection().to_owned();
     let d = Demo::new("doctorlock");
@@ -7593,9 +7570,7 @@ fn doctor_does_not_report_ready_while_the_lock_is_held() {
 #[test]
 #[ignore = "needs a live SQL Server; set PBPS_TEST_DB (see scripts/live-tests.sh)"]
 fn explain_calls_a_never_initialized_database_uninitialized() {
-    let Ok(connection) = std::env::var("PBPS_TEST_DB") else {
-        panic!("PBPS_TEST_DB is not set");
-    };
+    let connection = server();
     // Point the same server at a database pbps has never initialized.
     let virgin = if connection.to_lowercase().contains("database=") {
         connection
@@ -7647,9 +7622,7 @@ fn explain_calls_a_never_initialized_database_uninitialized() {
 #[test]
 #[ignore = "needs a live SQL Server; set PBPS_TEST_DB (see scripts/live-tests.sh)"]
 fn doctor_reports_server_capabilities_or_says_it_could_not_read_them() {
-    let Ok(connection) = std::env::var("PBPS_TEST_DB") else {
-        panic!("PBPS_TEST_DB is not set");
-    };
+    let connection = server();
     let d = Demo::new("doctorcaps");
     d.table(ONE_COLUMN);
     d.commit();
@@ -7726,9 +7699,7 @@ fn plan_json_emits_an_envelope_when_a_change_cannot_be_expressed() {
 #[test]
 #[ignore = "needs a live SQL Server; set PBPS_TEST_DB (see scripts/live-tests.sh)"]
 fn verify_calls_an_unexpressible_live_difference_drift_not_unreachable() {
-    let Ok(server) = std::env::var("PBPS_TEST_DB") else {
-        panic!("PBPS_TEST_DB is not set");
-    };
+    let server = server();
     let own = OwnDatabase::new(&server, "verifyidentity");
     let connection = own.connection().to_owned();
 
@@ -7831,13 +7802,8 @@ fn verify_calls_an_unexpressible_live_difference_drift_not_unreachable() {
 #[test]
 #[ignore = "needs a live SQL Server; set PBPS_TEST_DB (see scripts/live-tests.sh)"]
 fn status_reports_a_lock_held_over_an_empty_ledger() {
-    let Ok(connection) = std::env::var("PBPS_TEST_DB") else {
-        panic!("PBPS_TEST_DB is not set");
-    };
-    let rt = tokio::runtime::Builder::new_current_thread()
-        .enable_all()
-        .build()
-        .unwrap();
+    let connection = server();
+    let rt = cli_helpers::runtime();
 
     let d = Demo::new("statuslock");
     d.table(ONE_COLUMN);
@@ -7942,13 +7908,8 @@ fn status_reports_a_lock_held_over_an_empty_ledger() {
 #[test]
 #[ignore = "needs a live SQL Server; set PBPS_TEST_DB (see scripts/live-tests.sh)"]
 fn status_reports_a_lock_that_outlived_its_state_table() {
-    let Ok(connection) = std::env::var("PBPS_TEST_DB") else {
-        panic!("PBPS_TEST_DB is not set");
-    };
-    let rt = tokio::runtime::Builder::new_current_thread()
-        .enable_all()
-        .build()
-        .unwrap();
+    let connection = server();
+    let rt = cli_helpers::runtime();
 
     let d = Demo::new("statuslockorphan");
     d.table(ONE_COLUMN);
@@ -8042,13 +8003,8 @@ fn status_reports_a_lock_that_outlived_its_state_table() {
 #[test]
 #[ignore = "needs a live SQL Server; set PBPS_TEST_DB (see scripts/live-tests.sh)"]
 fn status_says_nothing_about_a_lock_on_a_database_with_no_ledger() {
-    let Ok(connection) = std::env::var("PBPS_TEST_DB") else {
-        panic!("PBPS_TEST_DB is not set");
-    };
-    let rt = tokio::runtime::Builder::new_current_thread()
-        .enable_all()
-        .build()
-        .unwrap();
+    let connection = server();
+    let rt = cli_helpers::runtime();
 
     let d = Demo::new("statusnoledger");
     d.table(ONE_COLUMN);
@@ -8103,9 +8059,7 @@ fn status_says_nothing_about_a_lock_on_a_database_with_no_ledger() {
 #[test]
 #[ignore = "needs a live SQL Server; set PBPS_TEST_DB (see scripts/live-tests.sh)"]
 fn verify_keeps_the_expressible_drift_beside_an_unexpressible_one() {
-    let Ok(server) = std::env::var("PBPS_TEST_DB") else {
-        panic!("PBPS_TEST_DB is not set");
-    };
+    let server = server();
     let own = OwnDatabase::new(&server, "verifyboth");
     let connection = own.connection().to_owned();
 
@@ -8176,13 +8130,8 @@ fn verify_keeps_the_expressible_drift_beside_an_unexpressible_one() {
 #[test]
 #[ignore = "needs a live SQL Server; set PBPS_TEST_DB (see scripts/live-tests.sh)"]
 fn doctor_and_explain_see_a_lock_that_outlived_its_state_table() {
-    let Ok(connection) = std::env::var("PBPS_TEST_DB") else {
-        panic!("PBPS_TEST_DB is not set");
-    };
-    let rt = tokio::runtime::Builder::new_current_thread()
-        .enable_all()
-        .build()
-        .unwrap();
+    let connection = server();
+    let rt = cli_helpers::runtime();
 
     let d = Demo::new("orphanlock");
     d.table(ONE_COLUMN);
@@ -8397,15 +8346,10 @@ fn declared_rows_reach_the_plan_as_dml() {
 #[test]
 #[ignore = "needs a live SQL Server; run scripts/live-tests.sh"]
 fn a_renamed_data_table_is_planned_against_the_rows_it_still_holds() {
-    let Ok(server) = std::env::var("PBPS_TEST_DB") else {
-        panic!("PBPS_TEST_DB is not set");
-    };
+    let server = server();
     let own = OwnDatabase::new(&server, "renamedata");
     let name = own.name().to_owned();
-    let rt = tokio::runtime::Builder::new_current_thread()
-        .enable_all()
-        .build()
-        .unwrap();
+    let rt = cli_helpers::runtime();
     let sql = |sql: &str| {
         rt.block_on(async {
             let mut c = connect_live(&server).await.expect("connect");
@@ -8481,9 +8425,7 @@ fn a_renamed_data_table_is_planned_against_the_rows_it_still_holds() {
 #[test]
 #[ignore = "needs a live SQL Server; set PBPS_TEST_DB (see scripts/live-tests.sh)"]
 fn a_rename_and_a_column_drop_in_one_revision_apply_together() {
-    let Ok(server) = std::env::var("PBPS_TEST_DB") else {
-        panic!("PBPS_TEST_DB is not set");
-    };
+    let server = server();
     let own = OwnDatabase::new(&server, "renamedrop");
     let connection = own.connection().to_owned();
 
@@ -8576,9 +8518,7 @@ fn a_rename_and_a_column_drop_in_one_revision_apply_together() {
 #[test]
 #[ignore = "needs a live SQL Server; set PBPS_TEST_DB (see scripts/live-tests.sh)"]
 fn a_drop_and_a_later_rename_that_reuses_its_name_apply_together() {
-    let Ok(server) = std::env::var("PBPS_TEST_DB") else {
-        panic!("PBPS_TEST_DB is not set");
-    };
+    let server = server();
     let own = OwnDatabase::new(&server, "reusedname398");
     let connection = own.connection().to_owned();
 
@@ -8677,9 +8617,7 @@ fn a_drop_and_a_later_rename_that_reuses_its_name_apply_together() {
 #[test]
 #[ignore = "needs a live SQL Server; set PBPS_TEST_DB (see scripts/live-tests.sh)"]
 fn a_table_and_one_of_its_columns_renamed_in_one_revision_apply_together() {
-    let Ok(server) = std::env::var("PBPS_TEST_DB") else {
-        panic!("PBPS_TEST_DB is not set");
-    };
+    let server = server();
     let own = OwnDatabase::new(&server, "renamepair");
     let connection = own.connection().to_owned();
 
@@ -8761,9 +8699,7 @@ fn a_table_and_one_of_its_columns_renamed_in_one_revision_apply_together() {
 #[test]
 #[ignore = "needs a live SQL Server; set PBPS_TEST_DB (see scripts/live-tests.sh)"]
 fn a_foreign_key_is_added_after_the_key_it_references_live() {
-    let Ok(server) = std::env::var("PBPS_TEST_DB") else {
-        panic!("PBPS_TEST_DB is not set");
-    };
+    let server = server();
     let own = OwnDatabase::new(&server, "fkadd");
     let connection = own.connection().to_owned();
 
@@ -8836,9 +8772,7 @@ fn a_foreign_key_is_added_after_the_key_it_references_live() {
 #[test]
 #[ignore = "needs a live SQL Server; set PBPS_TEST_DB (see scripts/live-tests.sh)"]
 fn a_foreign_key_is_dropped_before_the_key_it_references_live() {
-    let Ok(server) = std::env::var("PBPS_TEST_DB") else {
-        panic!("PBPS_TEST_DB is not set");
-    };
+    let server = server();
     let own = OwnDatabase::new(&server, "fkdrop");
     let connection = own.connection().to_owned();
 
@@ -8934,9 +8868,7 @@ const ORDER_X: &str = "table: dbo.order_x\ncolumns:\n  id: {type: int, nullable:
 #[test]
 #[ignore = "needs a live SQL Server; set PBPS_TEST_DB (see scripts/live-tests.sh)"]
 fn a_rename_leaves_the_constraints_that_name_the_column_alone() {
-    let Ok(server) = std::env::var("PBPS_TEST_DB") else {
-        panic!("PBPS_TEST_DB is not set");
-    };
+    let server = server();
     let own = OwnDatabase::new(&server, "renamekeep");
     let connection = own.connection().to_owned();
 
@@ -9039,9 +8971,7 @@ fn a_rename_leaves_the_constraints_that_name_the_column_alone() {
 #[test]
 #[ignore = "needs a live SQL Server; set PBPS_TEST_DB (see scripts/live-tests.sh)"]
 fn a_column_a_check_names_is_renamed_after_the_check_is_dropped() {
-    let Ok(server) = std::env::var("PBPS_TEST_DB") else {
-        panic!("PBPS_TEST_DB is not set");
-    };
+    let server = server();
     let own = OwnDatabase::new(&server, "ckrename");
     let connection = own.connection().to_owned();
 
@@ -9113,9 +9043,7 @@ fn a_column_a_check_names_is_renamed_after_the_check_is_dropped() {
 #[test]
 #[ignore = "needs a live SQL Server; set PBPS_TEST_DB (see scripts/live-tests.sh)"]
 fn a_column_a_filtered_index_names_is_renamed_after_the_index_is_dropped() {
-    let Ok(server) = std::env::var("PBPS_TEST_DB") else {
-        panic!("PBPS_TEST_DB is not set");
-    };
+    let server = server();
     let own = OwnDatabase::new(&server, "ixrename");
     let connection = own.connection().to_owned();
 
@@ -9187,9 +9115,7 @@ fn a_column_a_filtered_index_names_is_renamed_after_the_index_is_dropped() {
 #[test]
 #[ignore = "needs a live SQL Server; set PBPS_TEST_DB (see scripts/live-tests.sh)"]
 fn a_declared_spelling_the_engine_reads_back_differently_is_refused_before_it_is_written() {
-    let Ok(server) = std::env::var("PBPS_TEST_DB") else {
-        panic!("PBPS_TEST_DB is not set");
-    };
+    let server = server();
     let own = OwnDatabase::new(&server, "spelling");
     let connection = own.connection().to_owned();
 
@@ -9271,9 +9197,7 @@ fn a_declared_spelling_the_engine_reads_back_differently_is_refused_before_it_is
 #[test]
 #[ignore = "needs a live SQL Server; set PBPS_TEST_DB (see scripts/live-tests.sh)"]
 fn a_date_or_time_is_taken_as_the_value_the_engine_reads() {
-    let Ok(server) = std::env::var("PBPS_TEST_DB") else {
-        panic!("PBPS_TEST_DB is not set");
-    };
+    let server = server();
     let own = OwnDatabase::new(&server, "temporal-1883");
     let connection = own.connection().to_owned();
     let d = Demo::new("temporal-1883-live");
@@ -9618,15 +9542,10 @@ fn a_refused_delete_names_each_step_beside_it() {
 #[test]
 #[ignore = "needs a live SQL Server; set PBPS_TEST_DB (see scripts/live-tests.sh)"]
 fn a_delete_beside_a_type_change_in_the_same_revision_applies() {
-    let Ok(server) = std::env::var("PBPS_TEST_DB") else {
-        panic!("PBPS_TEST_DB is not set");
-    };
+    let server = server();
     let own = OwnDatabase::new(&server, "retype_delete");
     let name = own.name().to_owned();
-    let rt = tokio::runtime::Builder::new_current_thread()
-        .enable_all()
-        .build()
-        .unwrap();
+    let rt = cli_helpers::runtime();
     let sql = |sql: &str| {
         rt.block_on(async {
             let mut c = connect_live(&server).await.expect("connect");
@@ -9706,9 +9625,7 @@ data:
 #[test]
 #[ignore = "needs a live SQL Server; set PBPS_TEST_DB (see scripts/live-tests.sh)"]
 fn a_schema_name_the_database_spells_differently_is_refused() {
-    let Ok(server) = std::env::var("PBPS_TEST_DB") else {
-        panic!("PBPS_TEST_DB is not set");
-    };
+    let server = server();
     let own = OwnDatabase::new(&server, "schemacase");
     let connection = own.connection().to_owned();
 
@@ -9777,9 +9694,7 @@ fn a_schema_name_the_database_spells_differently_is_refused() {
 #[test]
 #[ignore = "needs a live SQL Server; set PBPS_TEST_DB (see scripts/live-tests.sh)"]
 fn a_connected_plan_refuses_a_schema_name_the_database_spells_differently() {
-    let Ok(server) = std::env::var("PBPS_TEST_DB") else {
-        panic!("PBPS_TEST_DB is not set");
-    };
+    let server = server();
     let own = OwnDatabase::new(&server, "schemacase-plan");
     let connection = own.connection().to_owned();
 
@@ -9819,9 +9734,7 @@ fn a_connected_plan_refuses_a_schema_name_the_database_spells_differently() {
 #[test]
 #[ignore = "needs a live SQL Server; set PBPS_TEST_DB (see scripts/live-tests.sh)"]
 fn a_connected_sql_server_plan_refuses_the_postgresql_only_type_settings_by_name() {
-    let Ok(server) = std::env::var("PBPS_TEST_DB") else {
-        panic!("PBPS_TEST_DB is not set");
-    };
+    let server = server();
     let own = OwnDatabase::new(&server, "typesettings");
     let connection = own.connection().to_owned();
 
@@ -9865,15 +9778,10 @@ fn a_connected_sql_server_plan_refuses_the_postgresql_only_type_settings_by_name
 #[test]
 #[ignore = "needs a live SQL Server; set PBPS_TEST_DB (see scripts/live-tests.sh)"]
 fn a_role_named_like_a_user_is_refused_before_anything_runs() {
-    let Ok(server) = std::env::var("PBPS_TEST_DB") else {
-        panic!("PBPS_TEST_DB is not set");
-    };
+    let server = server();
     let own = OwnDatabase::new(&server, "rolename");
     let name = own.name().to_owned();
-    let rt = tokio::runtime::Builder::new_current_thread()
-        .enable_all()
-        .build()
-        .unwrap();
+    let rt = cli_helpers::runtime();
     let sql = |sql: &str| {
         rt.block_on(async {
             let mut c = connect_live(&server).await.expect("connect");
@@ -10117,15 +10025,10 @@ fn a_role_named_like_a_user_is_refused_before_anything_runs() {
 #[test]
 #[ignore = "needs a live SQL Server; set PBPS_TEST_DB (see scripts/live-tests.sh)"]
 fn roles_holding_each_other_are_dropped_parent_first_through_a_connected_plan() {
-    let Ok(server) = std::env::var("PBPS_TEST_DB") else {
-        panic!("PBPS_TEST_DB is not set");
-    };
+    let server = server();
     let own = OwnDatabase::new(&server, "nestedroles");
     let name = own.name().to_owned();
-    let rt = tokio::runtime::Builder::new_current_thread()
-        .enable_all()
-        .build()
-        .unwrap();
+    let rt = cli_helpers::runtime();
     let sql = |sql: &str| {
         rt.block_on(async {
             let mut c = connect_live(&server).await.expect("connect");
@@ -10208,15 +10111,10 @@ fn roles_holding_each_other_are_dropped_parent_first_through_a_connected_plan() 
 #[test]
 #[ignore = "needs a live SQL Server; set PBPS_TEST_DB (see scripts/live-tests.sh)"]
 fn a_member_added_after_planning_refuses_the_role_drop_before_anything_runs() {
-    let Ok(server) = std::env::var("PBPS_TEST_DB") else {
-        panic!("PBPS_TEST_DB is not set");
-    };
+    let server = server();
     let own = OwnDatabase::new(&server, "roledrop");
     let name = own.name().to_owned();
-    let rt = tokio::runtime::Builder::new_current_thread()
-        .enable_all()
-        .build()
-        .unwrap();
+    let rt = cli_helpers::runtime();
     let sql = |sql: &str| {
         rt.block_on(async {
             let mut c = connect_live(&server).await.expect("connect");
@@ -10319,9 +10217,7 @@ fn a_member_added_after_planning_refuses_the_role_drop_before_anything_runs() {
 #[test]
 #[ignore = "needs a live SQL Server; set PBPS_TEST_DB (see scripts/live-tests.sh)"]
 fn a_declared_expression_the_engine_respells_is_not_restated() {
-    let Ok(server) = std::env::var("PBPS_TEST_DB") else {
-        panic!("PBPS_TEST_DB is not set");
-    };
+    let server = server();
     let own = OwnDatabase::new(&server, "respell");
     let connection = own.connection().to_owned();
     let declared = |check: &str| {
@@ -10381,17 +10277,12 @@ fn a_declared_expression_the_engine_respells_is_not_restated() {
 #[test]
 #[ignore = "needs a live SQL Server; set PBPS_TEST_DB (see scripts/live-tests.sh)"]
 fn reference_data_round_trips_through_a_real_target() {
-    let Ok(server) = std::env::var("PBPS_TEST_DB") else {
-        panic!("PBPS_TEST_DB is not set");
-    };
+    let server = server();
     // A database of its own, so the shared server's `master` never holds the
     // lookup table, and two runs cannot meet in it.
     let own = OwnDatabase::new(&server, "refdata");
     let name = own.name().to_owned();
-    let rt = tokio::runtime::Builder::new_current_thread()
-        .enable_all()
-        .build()
-        .unwrap();
+    let rt = cli_helpers::runtime();
     let sql = |sql: &str| {
         rt.block_on(async {
             let mut c = connect_live(&server).await.expect("connect");
@@ -10613,9 +10504,7 @@ data:
 #[test]
 #[ignore = "needs a live SQL Server; set PBPS_TEST_DB (see scripts/live-tests.sh)"]
 fn a_row_the_declarations_spell_differently_from_the_recorded_ledger_still_plans() {
-    let Ok(server) = std::env::var("PBPS_TEST_DB") else {
-        panic!("PBPS_TEST_DB is not set");
-    };
+    let server = server();
     // A database of its own: the aliasing this test measures is a property of
     // the server's default collation, and another test's rows in a shared
     // database could make that ambiguous.
@@ -10768,7 +10657,7 @@ fn removing_a_permission_is_a_revoke_behind_the_gate() {
 #[test]
 #[ignore = "needs live mssql"]
 fn role_name_reuse_compares_the_grants_of_the_final_principal() {
-    let server = std::env::var("PBPS_TEST_DB").unwrap();
+    let server = server();
     for replacement in [false, true] {
         let own = OwnDatabase::new(
             &server,
@@ -11013,9 +10902,7 @@ fn a_deprecated_type_is_reported_under_its_alias() {
 #[test]
 #[ignore = "needs a live SQL Server; run scripts/live-tests.sh"]
 fn a_created_table_with_a_foreign_key_applies() {
-    let Ok(server) = std::env::var("PBPS_TEST_DB") else {
-        panic!("PBPS_TEST_DB is not set");
-    };
+    let server = server();
     let own = OwnDatabase::new(&server, "newfk");
     let connection = own.connection().to_owned();
 
@@ -11086,9 +10973,7 @@ fn a_created_table_with_a_foreign_key_applies() {
 #[test]
 #[ignore = "needs a live SQL Server; run scripts/live-tests.sh"]
 fn a_plan_that_reshapes_an_existing_table_applies() {
-    let Ok(server) = std::env::var("PBPS_TEST_DB") else {
-        panic!("PBPS_TEST_DB is not set");
-    };
+    let server = server();
     let own = OwnDatabase::new(&server, "reshape");
     let connection = own.connection().to_owned();
 
@@ -11182,9 +11067,7 @@ fn a_plan_that_reshapes_an_existing_table_applies() {
 #[test]
 #[ignore = "needs a live SQL Server; run scripts/live-tests.sh"]
 fn a_retyped_column_that_also_replaces_its_default_applies() {
-    let Ok(server) = std::env::var("PBPS_TEST_DB") else {
-        panic!("PBPS_TEST_DB is not set");
-    };
+    let server = server();
     let own = OwnDatabase::new(&server, "retypedefault");
     let connection = own.connection().to_owned();
 
@@ -11254,9 +11137,7 @@ fn a_retyped_column_that_also_replaces_its_default_applies() {
 #[test]
 #[ignore = "needs a live SQL Server; run scripts/live-tests.sh"]
 fn a_cell_returned_to_its_default_applies() {
-    let Ok(server) = std::env::var("PBPS_TEST_DB") else {
-        panic!("PBPS_TEST_DB is not set");
-    };
+    let server = server();
     let own = OwnDatabase::new(&server, "todefault");
     let connection = own.connection().to_owned();
 
@@ -11326,15 +11207,10 @@ fn a_cell_returned_to_its_default_applies() {
 #[test]
 #[ignore = "needs a live SQL Server; run scripts/live-tests.sh"]
 fn a_change_that_lands_during_an_apply_is_not_recorded_as_the_plan_s_own() {
-    let Ok(server) = std::env::var("PBPS_TEST_DB") else {
-        panic!("PBPS_TEST_DB is not set");
-    };
+    let server = server();
     let own = OwnDatabase::new(&server, "during");
     let name = own.name().to_owned();
-    let rt = tokio::runtime::Builder::new_current_thread()
-        .enable_all()
-        .build()
-        .unwrap();
+    let rt = cli_helpers::runtime();
     let sql = |sql: &str| {
         rt.block_on(async {
             let mut c = connect_live(&server).await.expect("connect");
@@ -11560,7 +11436,7 @@ data:
 #[test]
 #[ignore = "needs a live SQL Server; set PBPS_TEST_DB (see scripts/live-tests.sh)"]
 fn commented_constraint_probes_count_violations_and_accept_nonviolating_rows() {
-    let server = std::env::var("PBPS_TEST_DB").expect("PBPS_TEST_DB is not set");
+    let server = server();
     for (slug, constraint, failure, repair) in [
         (
             "check203",
@@ -11667,7 +11543,7 @@ fn commented_constraint_probes_count_violations_and_accept_nonviolating_rows() {
 #[test]
 #[ignore = "needs a live SQL Server; set PBPS_TEST_DB (see scripts/live-tests.sh)"]
 fn commented_default_arrivals_are_counted_before_constraints_are_applied() {
-    let server = std::env::var("PBPS_TEST_DB").expect("PBPS_TEST_DB is not set");
+    let server = server();
     let db = OwnDatabase::new(&server, "defaultprobe203");
     let connection = db.connection();
     let d = Demo::new("default-probe203");
@@ -11757,11 +11633,8 @@ fn commented_default_arrivals_are_counted_before_constraints_are_applied() {
 #[test]
 #[ignore = "needs a live SQL Server; set PBPS_TEST_DB (see scripts/live-tests.sh)"]
 fn deliberately_unbuilt_constraint_is_reported_as_unchecked() {
-    let connection = std::env::var("PBPS_TEST_DB").expect("PBPS_TEST_DB is not set");
-    let rt = tokio::runtime::Builder::new_current_thread()
-        .enable_all()
-        .build()
-        .unwrap();
+    let connection = server();
+    let rt = cli_helpers::runtime();
     let d = Demo::new("unbuilt-probe");
     let declaration = "table: dbo.pbps_unbuilt_probe\ncolumns:\n  code: {type: varchar(20), nullable: false}\nprimary_key: {name: pk_unbuilt_probe, columns: [code]}\n";
     d.table(&format!(
@@ -11870,11 +11743,8 @@ fn deliberately_unbuilt_constraint_is_reported_as_unchecked() {
 #[test]
 #[ignore = "needs a live SQL Server; set PBPS_TEST_DB (see scripts/live-tests.sh)"]
 fn snapshot_and_baseline_refuse_a_held_deployment_lock() {
-    let connection = std::env::var("PBPS_TEST_DB").expect("PBPS_TEST_DB is not set");
-    let rt = tokio::runtime::Builder::new_current_thread()
-        .enable_all()
-        .build()
-        .unwrap();
+    let connection = server();
+    let rt = cli_helpers::runtime();
     let d = Demo::new("record-lock");
     d.table("table: dbo.pbps_record_lock\ncolumns:\n  id: {type: int, nullable: false}\n");
     assert_eq!(code(&d.run(&["plan"])), 0);
@@ -11921,11 +11791,8 @@ fn snapshot_and_baseline_refuse_a_held_deployment_lock() {
 #[test]
 #[ignore = "needs a live SQL Server; set PBPS_TEST_DB (see scripts/live-tests.sh)"]
 fn a_failed_apply_is_audited_and_emitted_to_the_hook() {
-    let connection = std::env::var("PBPS_TEST_DB").expect("PBPS_TEST_DB is not set");
-    let rt = tokio::runtime::Builder::new_current_thread()
-        .enable_all()
-        .build()
-        .unwrap();
+    let connection = server();
+    let rt = cli_helpers::runtime();
     let d = Demo::new("failed-audit");
     let hook_out = d.dir.join("apply-hook.json");
     let legacy_hook_out = d.dir.join("legacy-apply-hook.json");
@@ -12034,13 +11901,10 @@ fn a_failed_apply_is_audited_and_emitted_to_the_hook() {
 #[test]
 #[ignore = "needs a live SQL Server; set PBPS_TEST_DB (see scripts/live-tests.sh)"]
 fn a_triggers_own_throw_is_redacted_without_being_called_a_sqlstate() {
-    let connection = std::env::var("PBPS_TEST_DB").expect("PBPS_TEST_DB is not set");
+    let connection = server();
     let own = OwnDatabase::new(&connection, "invariant_mssql_code");
     let db = own.connection().to_owned();
-    let rt = tokio::runtime::Builder::new_current_thread()
-        .enable_all()
-        .build()
-        .unwrap();
+    let rt = cli_helpers::runtime();
     let d = Demo::new("invariant-mssql-code");
     d.table(
         "table: dbo.t\ncolumns:\n  code: {type: varchar(20), nullable: false}\n  \
@@ -12127,11 +11991,8 @@ fn a_triggers_own_throw_is_redacted_without_being_called_a_sqlstate() {
 #[test]
 #[ignore = "needs a live SQL Server; set PBPS_TEST_DB (see scripts/live-tests.sh)"]
 fn a_ledger_failure_rolls_back_the_ddl_it_would_have_recorded() {
-    let connection = std::env::var("PBPS_TEST_DB").expect("PBPS_TEST_DB is not set");
-    let rt = tokio::runtime::Builder::new_current_thread()
-        .enable_all()
-        .build()
-        .unwrap();
+    let connection = server();
+    let rt = cli_helpers::runtime();
     let d = Demo::new("atomic-ledger");
     d.table("table: dbo.pbps_atomic_ledger\ncolumns:\n  id: {type: bigint, nullable: false}\n");
     assert_eq!(code(&d.run(&["plan"])), 0);
@@ -12217,11 +12078,8 @@ fn a_ledger_failure_rolls_back_the_ddl_it_would_have_recorded() {
 #[test]
 #[ignore = "needs a live SQL Server; set PBPS_TEST_DB (see scripts/live-tests.sh)"]
 fn an_unexpressible_column_inside_the_managed_set_is_reported_as_drift() {
-    let connection = std::env::var("PBPS_TEST_DB").expect("PBPS_TEST_DB is not set");
-    let rt = tokio::runtime::Builder::new_current_thread()
-        .enable_all()
-        .build()
-        .unwrap();
+    let connection = server();
+    let rt = cli_helpers::runtime();
     let d = Demo::new("computed-drift");
     let env = format!("PBPS_COMPUTED_{}", std::process::id());
     std::fs::write(
@@ -12326,11 +12184,8 @@ fn an_unexpressible_column_inside_the_managed_set_is_reported_as_drift() {
 #[test]
 #[ignore = "needs a live SQL Server; set PBPS_TEST_DB (see scripts/live-tests.sh)"]
 fn connected_planning_keeps_dependencies_for_deleted_modules() {
-    let connection = std::env::var("PBPS_TEST_DB").expect("PBPS_TEST_DB is not set");
-    let rt = tokio::runtime::Builder::new_current_thread()
-        .enable_all()
-        .build()
-        .unwrap();
+    let connection = server();
+    let rt = cli_helpers::runtime();
     let d = Demo::new("deleted-module-deps");
     d.module(
         "dbo.pbps_dep_base.yml",
@@ -12452,11 +12307,8 @@ fn connected_planning_keeps_dependencies_for_deleted_modules() {
 #[test]
 #[ignore = "needs a live SQL Server; set PBPS_TEST_DB (see scripts/live-tests.sh)"]
 fn status_reports_the_unmanaged_error_policy() {
-    let connection = std::env::var("PBPS_TEST_DB").expect("PBPS_TEST_DB is not set");
-    let rt = tokio::runtime::Builder::new_current_thread()
-        .enable_all()
-        .build()
-        .unwrap();
+    let connection = server();
+    let rt = cli_helpers::runtime();
     let d = Demo::new("status-unmanaged");
     let env = format!("PBPS_UNMANAGED_{}", std::process::id());
     std::fs::write(
@@ -12538,11 +12390,8 @@ fn status_reports_the_unmanaged_error_policy() {
 #[ignore = "needs a live SQL Server; set PBPS_TEST_DB (see scripts/live-tests.sh)"]
 fn a_printing_drift_hook_leaves_the_json_envelope_whole() {
     const MARKER: &str = "PBPS-493-HOOK-SAID-THIS";
-    let connection = std::env::var("PBPS_TEST_DB").expect("PBPS_TEST_DB is not set");
-    let rt = tokio::runtime::Builder::new_current_thread()
-        .enable_all()
-        .build()
-        .unwrap();
+    let connection = server();
+    let rt = cli_helpers::runtime();
     let d = Demo::new("drift-hook-stdout");
     let payload = d.dir.join("drift-hook.json");
     let hook = |script: &str| {
@@ -12650,11 +12499,8 @@ fn a_printing_drift_hook_leaves_the_json_envelope_whole() {
 #[test]
 #[ignore = "needs a live SQL Server; set PBPS_TEST_DB (see scripts/live-tests.sh)"]
 fn verify_and_status_reject_an_unreadable_unmanaged_module() {
-    let connection = std::env::var("PBPS_TEST_DB").expect("PBPS_TEST_DB is not set");
-    let rt = tokio::runtime::Builder::new_current_thread()
-        .enable_all()
-        .build()
-        .unwrap();
+    let connection = server();
+    let rt = cli_helpers::runtime();
     let d = Demo::new("verify-unreadable-unmanaged");
     let env = format!("PBPS_UNREADABLE_POLICY_{}", std::process::id());
     let drift_hook = d.dir.join("drift-hook.json");
@@ -12830,11 +12676,8 @@ fn verify_and_status_reject_an_unreadable_unmanaged_module() {
 #[test]
 #[ignore = "needs a live SQL Server; set PBPS_TEST_DB (see scripts/live-tests.sh)"]
 fn a_failed_resume_does_not_relabel_the_interrupted_plan() {
-    let connection = std::env::var("PBPS_TEST_DB").expect("PBPS_TEST_DB is not set");
-    let rt = tokio::runtime::Builder::new_current_thread()
-        .enable_all()
-        .build()
-        .unwrap();
+    let connection = server();
+    let rt = cli_helpers::runtime();
     let d = Demo::new("resume-checksum-audit");
     d.table("table: dbo.pbps_resume_checksum\ncolumns:\n  id: {type: int, nullable: false}\n");
     assert_eq!(code(&d.run(&["plan"])), 0);
@@ -12981,11 +12824,8 @@ fn a_failed_resume_does_not_relabel_the_interrupted_plan() {
 #[test]
 #[ignore = "needs a live SQL Server; set PBPS_TEST_DB (see scripts/live-tests.sh)"]
 fn an_unlock_failure_does_not_relabel_a_successful_apply() {
-    let connection = std::env::var("PBPS_TEST_DB").expect("PBPS_TEST_DB is not set");
-    let rt = tokio::runtime::Builder::new_current_thread()
-        .enable_all()
-        .build()
-        .unwrap();
+    let connection = server();
+    let rt = cli_helpers::runtime();
     let d = Demo::new("unlock-after-success");
     let hook_out = d.dir.join("apply-hook.json");
     let legacy_hook_out = d.dir.join("legacy-apply-hook.json");
@@ -13112,11 +12952,8 @@ fn an_unlock_failure_does_not_relabel_a_successful_apply() {
 #[test]
 #[ignore = "needs a live SQL Server; set PBPS_TEST_DB (see scripts/live-tests.sh)"]
 fn durable_record_commands_report_success_before_an_unlock_failure() {
-    let connection = std::env::var("PBPS_TEST_DB").expect("PBPS_TEST_DB is not set");
-    let rt = tokio::runtime::Builder::new_current_thread()
-        .enable_all()
-        .build()
-        .unwrap();
+    let connection = server();
+    let rt = cli_helpers::runtime();
     let d = Demo::new("unlock-after-record");
     std::fs::write(
         d.dir.join("pbps.yml"),
@@ -13259,11 +13096,8 @@ fn durable_record_commands_report_success_before_an_unlock_failure() {
 #[test]
 #[ignore = "needs a live SQL Server; set PBPS_TEST_DB (see scripts/live-tests.sh)"]
 fn a_declared_module_the_catalog_cannot_read_is_never_recorded() {
-    let connection = std::env::var("PBPS_TEST_DB").expect("PBPS_TEST_DB is not set");
-    let rt = tokio::runtime::Builder::new_current_thread()
-        .enable_all()
-        .build()
-        .unwrap();
+    let connection = server();
+    let rt = cli_helpers::runtime();
     let d = Demo::new("declared-unreadable");
     let env = format!("PBPS_DECLARED_UNREADABLE_{}", std::process::id());
     let config = |unmanaged: &str| {
@@ -13439,11 +13273,8 @@ fn a_declared_module_the_catalog_cannot_read_is_never_recorded() {
 #[test]
 #[ignore = "needs a live SQL Server; set PBPS_TEST_DB (see scripts/live-tests.sh)"]
 fn bootstrap_refuses_a_declared_table_the_projection_left_out() {
-    let connection = std::env::var("PBPS_TEST_DB").expect("PBPS_TEST_DB is not set");
-    let rt = tokio::runtime::Builder::new_current_thread()
-        .enable_all()
-        .build()
-        .unwrap();
+    let connection = server();
+    let rt = cli_helpers::runtime();
     let d = Demo::new("bootstrap-partial");
     std::fs::write(
         d.dir.join("pbps.yml"),
@@ -13513,11 +13344,8 @@ fn bootstrap_refuses_a_declared_table_the_projection_left_out() {
 #[test]
 #[ignore = "needs a live SQL Server; set PBPS_TEST_DB (see scripts/live-tests.sh)"]
 fn an_unreleased_lock_after_a_failed_command_is_reported() {
-    let connection = std::env::var("PBPS_TEST_DB").expect("PBPS_TEST_DB is not set");
-    let rt = tokio::runtime::Builder::new_current_thread()
-        .enable_all()
-        .build()
-        .unwrap();
+    let connection = server();
+    let rt = cli_helpers::runtime();
     let d = Demo::new("unlock-after-failure");
     let hook_out = d.dir.join("apply-hook.json");
     let config = |unmanaged: &str| {
@@ -13676,14 +13504,9 @@ fn an_unreleased_lock_after_a_failed_command_is_reported() {
 #[test]
 #[ignore = "needs a live SQL Server; run scripts/live-tests.sh"]
 fn a_rename_of_a_granted_table_is_applied_rather_than_read_as_movement() {
-    let Ok(server) = std::env::var("PBPS_TEST_DB") else {
-        panic!("PBPS_TEST_DB is not set");
-    };
+    let server = server();
     let own = OwnDatabase::new(&server, "grantrename");
-    let rt = tokio::runtime::Builder::new_current_thread()
-        .enable_all()
-        .build()
-        .unwrap();
+    let rt = cli_helpers::runtime();
     let connection = own.connection().to_owned();
 
     let d = Demo::new("grantrename-live");
@@ -13777,15 +13600,10 @@ fn a_rename_of_a_granted_table_is_applied_rather_than_read_as_movement() {
 #[test]
 #[ignore = "needs a live SQL Server; run scripts/live-tests.sh"]
 fn a_staged_apply_stops_at_a_change_that_is_not_its_own() {
-    let Ok(server) = std::env::var("PBPS_TEST_DB") else {
-        panic!("PBPS_TEST_DB is not set");
-    };
+    let server = server();
     let own = OwnDatabase::new(&server, "stagedmove");
     let name = own.name().to_owned();
-    let rt = tokio::runtime::Builder::new_current_thread()
-        .enable_all()
-        .build()
-        .unwrap();
+    let rt = cli_helpers::runtime();
     let sql = |sql: &str| {
         rt.block_on(async {
             let mut c = connect_live(&server).await.expect("connect");
@@ -13956,14 +13774,9 @@ fn appending_a_key_leaves_exactly_one_separator() {
 #[test]
 #[ignore = "needs a live SQL Server; set PBPS_TEST_DB (see scripts/live-tests.sh)"]
 fn a_panicking_test_leaves_no_database_behind() {
-    let Ok(server) = std::env::var("PBPS_TEST_DB") else {
-        panic!("PBPS_TEST_DB is not set");
-    };
+    let server = server();
     let exists = |name: &str| {
-        let rt = tokio::runtime::Builder::new_current_thread()
-            .enable_all()
-            .build()
-            .unwrap();
+        let rt = cli_helpers::runtime();
         rt.block_on(async {
             let mut c = connect_live(&server).await.expect("connect");
             let rows = c
@@ -14000,9 +13813,7 @@ fn a_panicking_test_leaves_no_database_behind() {
 #[test]
 #[ignore = "needs a live SQL Server; set PBPS_TEST_DB (see scripts/live-tests.sh)"]
 fn state_list_separates_no_ledger_from_an_empty_one_and_from_an_unreachable_server() {
-    let Ok(server) = std::env::var("PBPS_TEST_DB") else {
-        panic!("PBPS_TEST_DB is not set");
-    };
+    let server = server();
     let own = OwnDatabase::new(&server, "statelist");
     let connection = own.connection().to_owned();
     let d = Demo::new("statelist");
@@ -14038,10 +13849,7 @@ fn state_list_separates_no_ledger_from_an_empty_one_and_from_an_unreachable_serv
     // while it runs. `lock` calls `ensure_tables`, so this is the tool's own
     // path to that state, not a hand-written table.
     {
-        let rt = tokio::runtime::Builder::new_current_thread()
-            .enable_all()
-            .build()
-            .unwrap();
+        let rt = cli_helpers::runtime();
         rt.block_on(async {
             let mut conn = connect_live(&connection).await.expect("connect");
             pbps_mssql::state::lock(&mut conn, "state-list-test")
@@ -14277,9 +14085,7 @@ fn ledger_migration_guidance_keeps_the_explicit_or_configured_target() {
 #[test]
 #[ignore = "needs a live SQL Server; set PBPS_TEST_DB (see scripts/live-tests.sh)"]
 fn state_list_returns_the_history_newest_first_in_the_published_shape() {
-    let Ok(server) = std::env::var("PBPS_TEST_DB") else {
-        panic!("PBPS_TEST_DB is not set");
-    };
+    let server = server();
     let own = OwnDatabase::new(&server, "statehist");
     let connection = own.connection().to_owned();
     let d = Demo::new("statehist");
@@ -14372,9 +14178,7 @@ fn state_list_returns_the_history_newest_first_in_the_published_shape() {
 #[test]
 #[ignore = "needs a live SQL Server; set PBPS_TEST_DB (see scripts/live-tests.sh)"]
 fn a_state_list_envelope_with_a_zero_limit_is_refused_by_the_published_schema() {
-    let Ok(server) = std::env::var("PBPS_TEST_DB") else {
-        panic!("PBPS_TEST_DB is not set");
-    };
+    let server = server();
     let own = OwnDatabase::new(&server, "statelimitschema");
     let connection = own.connection().to_owned();
     let d = Demo::new("statelimitschema");
@@ -14583,9 +14387,7 @@ fn state_list_carries_an_unreadable_entry_rather_than_losing_the_timeline() {
 #[test]
 #[ignore = "needs a live SQL Server; set PBPS_TEST_DB (see scripts/live-tests.sh)"]
 fn the_connected_envelopes_match_the_published_schema() {
-    let Ok(server) = std::env::var("PBPS_TEST_DB") else {
-        panic!("PBPS_TEST_DB is not set");
-    };
+    let server = server();
     let own = OwnDatabase::new(&server, "envelopelive");
     let connection = own.connection().to_owned();
     let d = Demo::new("envelopelive");
@@ -14646,7 +14448,7 @@ fn the_connected_envelopes_match_the_published_schema() {
 #[test]
 #[ignore = "needs a live SQL Server; set PBPS_TEST_DB (see scripts/live-tests.sh)"]
 fn a_declared_unreadable_trigger_is_never_recorded_or_planned_over() {
-    let server = std::env::var("PBPS_TEST_DB").expect("PBPS_TEST_DB is not set");
+    let server = server();
     let own = OwnDatabase::new(&server, "unreadable_trigger");
     let connection = own.connection();
     let d = Demo::new("unreadable-trigger");
@@ -14710,7 +14512,7 @@ fn a_declared_unreadable_trigger_is_never_recorded_or_planned_over() {
 #[test]
 #[ignore = "needs a live SQL Server; set PBPS_TEST_DB"]
 fn sql_server_cost_reports_row_work_without_changing_the_saved_plan_or_gate() {
-    let server = std::env::var("PBPS_TEST_DB").expect("PBPS_TEST_DB");
+    let server = server();
     let own = OwnDatabase::new(&server, "cost255");
     let d = Demo::new("cost255");
     let ok = |o: Output| {
@@ -14824,7 +14626,7 @@ fn sql_server_cost_reports_row_work_without_changing_the_saved_plan_or_gate() {
 #[test]
 #[ignore = "needs a live SQL Server; set PBPS_TEST_DB"]
 fn a_connected_sql_server_plan_names_inapplicable_postgres_checks_in_json() {
-    let server = std::env::var("PBPS_TEST_DB").expect("PBPS_TEST_DB");
+    let server = server();
     let own = OwnDatabase::new(&server, "plan-json");
     let d = Demo::new("connected-plan-json");
     d.table(ONE_COLUMN);
@@ -14947,18 +14749,14 @@ fn a_connected_sql_server_plan_names_inapplicable_postgres_checks_in_json() {
 
 /// One text cell from the server under test.
 fn text_on_server(connection: &str, sql: &str) -> String {
-    tokio::runtime::Builder::new_current_thread()
-        .enable_all()
-        .build()
-        .unwrap()
-        .block_on(async {
-            let mut conn = connect_live(connection).await.unwrap();
-            conn.query(sql).await.unwrap()[0]
-                .try_get_at::<&str>(0)
-                .unwrap()
-                .unwrap()
-                .to_owned()
-        })
+    cli_helpers::runtime().block_on(async {
+        let mut conn = connect_live(connection).await.unwrap();
+        conn.query(sql).await.unwrap()[0]
+            .try_get_at::<&str>(0)
+            .unwrap()
+            .unwrap()
+            .to_owned()
+    })
 }
 
 /// #1205 on SQL Server: `NVARCHAR(128)` counts UTF-16 code units, so the
@@ -14967,7 +14765,7 @@ fn text_on_server(connection: &str, sql: &str) -> String {
 #[test]
 #[ignore = "needs a live SQL Server; set PBPS_TEST_DB"]
 fn an_operator_wider_than_the_ledger_column_is_recorded_cut_to_it() {
-    let server = std::env::var("PBPS_TEST_DB").expect("PBPS_TEST_DB");
+    let server = server();
     let own = OwnDatabase::new(&server, "operator_width");
     let connection = own.connection();
     let d = Demo::new("operator-width");
@@ -15009,7 +14807,7 @@ fn an_operator_wider_than_the_ledger_column_is_recorded_cut_to_it() {
 #[test]
 #[ignore = "needs a live SQL Server; set PBPS_TEST_DB"]
 fn a_lock_names_its_holders_process_and_says_how_to_find_its_session() {
-    let server = std::env::var("PBPS_TEST_DB").expect("PBPS_TEST_DB");
+    let server = server();
     let own = OwnDatabase::new(&server, "lock_holder");
     let connection = own.connection();
     let assert_ok = |o: Output| {
@@ -15068,10 +14866,7 @@ fn a_lock_names_its_holders_process_and_says_how_to_find_its_session() {
 
     // A holder that is still connected: this test's own session, taking the
     // lock the way the CLI does.
-    let rt = tokio::runtime::Builder::new_current_thread()
-        .enable_all()
-        .build()
-        .unwrap();
+    let rt = cli_helpers::runtime();
     let (mut held, name, holder) = rt.block_on(async {
         let mut conn = connect_live(connection).await.unwrap();
         let name = pbps_mssql::state::session_application_name(&mut conn)
@@ -15119,7 +14914,7 @@ fn a_lock_names_its_holders_process_and_says_how_to_find_its_session() {
 #[test]
 #[ignore = "needs a live SQL Server; set PBPS_TEST_DB"]
 fn a_staged_rename_checks_recreated_names_under_the_database_collation() {
-    let server = std::env::var("PBPS_TEST_DB").expect("PBPS_TEST_DB");
+    let server = server();
     for (slug, collation, refuses, temporal) in [
         ("recreated_ci", "Latin1_General_100_CI_AS", true, false),
         ("recreated_cs", "Latin1_General_100_CS_AS", false, false),
@@ -15257,7 +15052,7 @@ fn a_staged_rename_checks_recreated_names_under_the_database_collation() {
 #[test]
 #[ignore = "needs a live database; run the engine's live-test script"]
 fn a_referenced_key_replacement_applies_and_the_next_plan_is_empty() {
-    let server = std::env::var("PBPS_TEST_DB").expect("set PBPS_TEST_DB");
+    let server = server();
     for kind in ["index", "unique", "primary"] {
         for staged in [false, true] {
             let slug = format!("referenced_key_{kind}_{staged}");
@@ -15344,7 +15139,7 @@ fn a_referenced_key_replacement_applies_and_the_next_plan_is_empty() {
 #[test]
 #[ignore = "needs a live database; run the engine's live-test script"]
 fn external_referenced_key_dependencies_are_refused_before_planning_and_writing() {
-    let server = std::env::var("PBPS_TEST_DB").expect("set PBPS_TEST_DB");
+    let server = server();
     for kind in ["index", "unique", "primary"] {
         let slug = format!("external_key_{kind}");
         let own = OwnDatabase::new(&server, &slug);
@@ -15447,7 +15242,7 @@ fn external_referenced_key_dependencies_are_refused_before_planning_and_writing(
 #[test]
 #[ignore = "needs a live database; run the engine's live-test script"]
 fn nonstandard_foreign_key_state_refuses_key_replacement_before_writing() {
-    let server = std::env::var("PBPS_TEST_DB").expect("set PBPS_TEST_DB");
+    let server = server();
     for (state, orphan) in [
         ("disabled", false),
         ("disabled", true),
@@ -15593,7 +15388,7 @@ fn nonstandard_foreign_key_state_refuses_key_replacement_before_writing() {
 #[test]
 #[ignore = "needs a live SQL Server; run scripts/live-tests.sh"]
 fn retyped_defaults_and_referenced_keys_apply_through_the_saved_plan_gate() {
-    let server = std::env::var("PBPS_TEST_DB").expect("PBPS_TEST_DB is set");
+    let server = server();
     for key in [false, true] {
         let own = OwnDatabase::new(
             &server,
@@ -15679,7 +15474,7 @@ fn retyped_defaults_and_referenced_keys_apply_through_the_saved_plan_gate() {
 #[test]
 #[ignore = "needs a live SQL Server; run scripts/live-tests.sh"]
 fn unmodelled_check_and_unique_enforcement_refuses_connected_retypes_before_writes() {
-    let server = std::env::var("PBPS_TEST_DB").expect("PBPS_TEST_DB is set");
+    let server = server();
     for unique in [false, true] {
         let own = OwnDatabase::new(
             &server,
@@ -15963,19 +15758,15 @@ fn a_postgres_row_key_holding_a_nul_is_not_exempt_from_the_conversion_note() {
 #[test]
 #[ignore = "needs a live SQL Server; set PBPS_TEST_DB"]
 fn connected_plan_json_keeps_edition_warnings_without_duplicate_prose() {
-    let server = std::env::var("PBPS_TEST_DB").expect("PBPS_TEST_DB is not set");
+    let server = server();
     let own = OwnDatabase::new(&server, "json-edition");
     let connection = own.connection();
-    let limited = tokio::runtime::Builder::new_current_thread()
-        .enable_all()
-        .build()
-        .unwrap()
-        .block_on(async {
-            let mut conn = connect_live(connection).await.unwrap();
-            let edition = pbps_mssql::edition::edition(&mut conn).await.unwrap();
-            eprintln!("edition warning control: {}", edition.name());
-            !edition.supports_online()
-        });
+    let limited = cli_helpers::runtime().block_on(async {
+        let mut conn = connect_live(connection).await.unwrap();
+        let edition = pbps_mssql::edition::edition(&mut conn).await.unwrap();
+        eprintln!("edition warning control: {}", edition.name());
+        !edition.supports_online()
+    });
     let d = Demo::new("json-edition");
     d.table("table: dbo.t\ncolumns:\n  id: {type: int}\n");
     let initial = d.run(&["plan"]);
@@ -16062,19 +15853,15 @@ fn connected_plan_json_keeps_edition_warnings_without_duplicate_prose() {
 #[ignore = "needs SQL Server Express and an online-capable edition; set PBPS_TEST_EXPRESS_DB and PBPS_TEST_DB"]
 fn connected_plan_json_reports_unsupported_online_edition_as_a_finding() {
     let express = std::env::var("PBPS_TEST_EXPRESS_DB").expect("PBPS_TEST_EXPRESS_DB is not set");
-    let capable = std::env::var("PBPS_TEST_DB").expect("PBPS_TEST_DB is not set");
+    let capable = server();
     let online = |connection: &str| {
-        tokio::runtime::Builder::new_current_thread()
-            .enable_all()
-            .build()
-            .unwrap()
-            .block_on(async {
-                let mut conn = connect_live(connection).await.unwrap();
-                pbps_mssql::edition::edition(&mut conn)
-                    .await
-                    .unwrap()
-                    .supports_online()
-            })
+        cli_helpers::runtime().block_on(async {
+            let mut conn = connect_live(connection).await.unwrap();
+            pbps_mssql::edition::edition(&mut conn)
+                .await
+                .unwrap()
+                .supports_online()
+        })
     };
     assert!(
         !online(&express),
@@ -16236,13 +16023,8 @@ fn connected_plan_json_reports_unsupported_online_edition_as_a_finding() {
 #[test]
 #[ignore = "needs a live SQL Server; set PBPS_TEST_DB (see scripts/live-tests.sh)"]
 fn a_declared_child_row_survives_a_parent_delete_with_and_without_a_retype() {
-    let Ok(server) = std::env::var("PBPS_TEST_DB") else {
-        panic!("PBPS_TEST_DB is not set");
-    };
-    let rt = tokio::runtime::Builder::new_current_thread()
-        .enable_all()
-        .build()
-        .unwrap();
+    let server = server();
+    let rt = cli_helpers::runtime();
     // What the child's declaration says once parent `1` is gone from it.
     #[derive(Clone, Copy)]
     enum Child {
@@ -16424,15 +16206,10 @@ fn a_declared_child_row_survives_a_parent_delete_with_and_without_a_retype() {
 #[test]
 #[ignore = "needs a live SQL Server; set PBPS_TEST_DB (see scripts/live-tests.sh)"]
 fn a_staged_delete_a_stored_child_refuses_never_starts() {
-    let Ok(server) = std::env::var("PBPS_TEST_DB") else {
-        panic!("PBPS_TEST_DB is not set");
-    };
+    let server = server();
     let own = OwnDatabase::new(&server, "stagedchild3439");
     let connection = own.connection().to_owned();
-    let rt = tokio::runtime::Builder::new_current_thread()
-        .enable_all()
-        .build()
-        .unwrap();
+    let rt = cli_helpers::runtime();
     let execute = |sql: &str| {
         rt.block_on(async {
             let mut c = connect_live(&connection).await.expect("connect");
@@ -16530,9 +16307,7 @@ fn a_staged_delete_a_stored_child_refuses_never_starts() {
 #[test]
 #[ignore = "needs a live SQL Server; set PBPS_TEST_DB (see scripts/live-tests.sh)"]
 fn an_undeclared_key_is_named_by_connected_planning_and_again_before_apply() {
-    let Ok(server) = std::env::var("PBPS_TEST_DB") else {
-        panic!("PBPS_TEST_DB is not set");
-    };
+    let server = server();
     let own = OwnDatabase::new(&server, "extfk503");
     let connection = own.connection().to_owned();
     let d = Demo::new("extfk503-live");
@@ -16631,10 +16406,7 @@ fn an_undeclared_key_is_named_by_connected_planning_and_again_before_apply() {
         !out.contains("5074"),
         "the statement must never have reached the engine: {out}"
     );
-    let rt = tokio::runtime::Builder::new_current_thread()
-        .enable_all()
-        .build()
-        .unwrap();
+    let rt = cli_helpers::runtime();
     let defaults = rt.block_on(async {
         let mut c = connect_live(&connection).await.expect("connect");
         let r = c
@@ -16661,9 +16433,7 @@ fn an_undeclared_key_is_named_by_connected_planning_and_again_before_apply() {
 #[test]
 #[ignore = "needs a live SQL Server; set PBPS_TEST_DB (see scripts/live-tests.sh)"]
 fn a_table_drop_and_a_later_rename_that_reuses_its_name_apply_together() {
-    let Ok(server) = std::env::var("PBPS_TEST_DB") else {
-        panic!("PBPS_TEST_DB is not set");
-    };
+    let server = server();
     let slug = "reusedtable536";
     let own = OwnDatabase::new(&server, slug);
     let connection = own.connection();
@@ -16801,9 +16571,7 @@ fn a_table_drop_and_a_later_rename_that_reuses_its_name_apply_together() {
 #[test]
 #[ignore = "needs a live SQL Server; set PBPS_TEST_DB (see scripts/live-tests.sh)"]
 fn a_chain_of_renames_into_vacated_names_applies_together() {
-    let Ok(server) = std::env::var("PBPS_TEST_DB") else {
-        panic!("PBPS_TEST_DB is not set");
-    };
+    let server = server();
     let own = OwnDatabase::new(&server, "chain536");
     let connection = own.connection();
     let d = Demo::new("chain536");
@@ -16902,9 +16670,7 @@ fn a_chain_of_renames_into_vacated_names_applies_together() {
 #[test]
 #[ignore = "needs a live SQL Server; set PBPS_TEST_DB (see scripts/live-tests.sh)"]
 fn a_chain_of_moves_through_an_intermediate_name_applies_together() {
-    let Ok(server) = std::env::var("PBPS_TEST_DB") else {
-        panic!("PBPS_TEST_DB is not set");
-    };
+    let server = server();
     let own = OwnDatabase::new(&server, "xschema536");
     let connection = own.connection();
     on_server(
@@ -17001,9 +16767,7 @@ fn column_names_that_change_hands_across_revisions_apply_together() {
 }
 
 fn column_names_change_hands(slug: &str, reclaimed: bool) {
-    let Ok(server) = std::env::var("PBPS_TEST_DB") else {
-        panic!("PBPS_TEST_DB is not set");
-    };
+    let server = server();
     let own = OwnDatabase::new(&server, slug);
     let connection = own.connection();
     let d = Demo::new(slug);
@@ -17090,9 +16854,7 @@ mod trigger_restoration2464;
 #[test]
 #[ignore = "needs a live SQL Server; set PBPS_TEST_DB (see scripts/live-tests.sh)"]
 fn a_trigger_and_grants_on_a_name_that_changes_hands_follow_the_occupant() {
-    let Ok(server) = std::env::var("PBPS_TEST_DB") else {
-        panic!("PBPS_TEST_DB is not set");
-    };
+    let server = server();
     let own = OwnDatabase::new(&server, "handsdependents1118");
     let connection = own.connection();
     let d = Demo::new("handsdependents1118");
@@ -17128,10 +16890,7 @@ fn a_trigger_and_grants_on_a_name_that_changes_hands_follow_the_occupant() {
     let o = d.run(&["bootstrap", "--db", connection]);
     assert_eq!(code(&o), 0, "{}{}", stdout(&o), stderr(&o));
 
-    let rt = tokio::runtime::Builder::new_current_thread()
-        .enable_all()
-        .build()
-        .unwrap();
+    let rt = cli_helpers::runtime();
     let snapshot = || {
         rt.block_on(async {
             let mut conn = connect_live(connection).await.unwrap();
@@ -17222,9 +16981,7 @@ fn a_trigger_and_grants_on_a_name_that_changes_hands_follow_the_occupant() {
 #[test]
 #[ignore = "needs a live SQL Server; set PBPS_TEST_DB (see scripts/live-tests.sh)"]
 fn names_one_under_the_collation_are_ordered_or_refused_at_plan() {
-    let Ok(server) = std::env::var("PBPS_TEST_DB") else {
-        panic!("PBPS_TEST_DB is not set");
-    };
+    let server = server();
     let table = |name: &str, columns: &str| {
         format!(
             "table: {name}\ncolumns:\n  id: {{type: int, nullable: false}}\n{columns}\
@@ -17456,9 +17213,7 @@ fn names_one_under_the_collation_are_ordered_or_refused_at_plan() {
 #[test]
 #[ignore = "needs a live SQL Server; set PBPS_TEST_DB (see scripts/live-tests.sh)"]
 fn renames_only_the_catalog_can_order_apply_or_are_refused_at_plan() {
-    let Ok(server) = std::env::var("PBPS_TEST_DB") else {
-        panic!("PBPS_TEST_DB is not set");
-    };
+    let server = server();
     let table = |name: &str, renamed_from: Option<&str>, pk: &str, columns: &str| {
         let renamed_from = renamed_from.map_or(String::new(), |f| format!("renamed_from: {f}\n"));
         format!(
@@ -17803,9 +17558,7 @@ fn renames_only_the_catalog_can_order_apply_or_are_refused_at_plan() {
 #[test]
 #[ignore = "needs a live SQL Server; set PBPS_TEST_DB (see scripts/live-tests.sh)"]
 fn a_dropped_table_frees_a_name_a_moved_table_carries_in_applies() {
-    let Ok(server) = std::env::var("PBPS_TEST_DB") else {
-        panic!("PBPS_TEST_DB is not set");
-    };
+    let server = server();
     let own = OwnDatabase::new(&server, "carried981");
     let connection = own.connection();
     on_server(
@@ -18115,7 +17868,7 @@ fn binding_releases_preserve_independent_connected_computed_releases() {
 #[test]
 #[ignore = "needs a live SQL Server; set PBPS_TEST_DB"]
 fn collated_callees_are_scheduled_before_new_bindings_and_apply() {
-    let server = std::env::var("PBPS_TEST_DB").unwrap();
+    let server = server();
     for (slug, collation, same) in [
         ("callee2221_ai", "Latin1_General_100_CI_AI", true),
         ("callee2221_as", "Latin1_General_100_CI_AS", false),
@@ -18208,10 +17961,7 @@ fn abrupt_transactional_apply_preserves_atomic_recovery() {
         .into_iter()
         .enumerate()
     {
-        let own = OwnDatabase::new(
-            &std::env::var("PBPS_TEST_DB").unwrap(),
-            &format!("abrupt1131_transactional_{index}"),
-        );
+        let own = OwnDatabase::new(&server(), &format!("abrupt1131_transactional_{index}"));
         abrupt_recovery::run(
             own.connection(),
             pbps_db::Driver::Mssql,
@@ -18229,10 +17979,7 @@ fn abrupt_staged_ddl_refuses_unrecorded_progress() {
         .into_iter()
         .enumerate()
     {
-        let own = OwnDatabase::new(
-            &std::env::var("PBPS_TEST_DB").unwrap(),
-            &format!("abrupt1131_stagedddl_{index}"),
-        );
+        let own = OwnDatabase::new(&server(), &format!("abrupt1131_stagedddl_{index}"));
         abrupt_recovery::run(
             own.connection(),
             pbps_db::Driver::Mssql,
@@ -18250,10 +17997,7 @@ fn abrupt_staged_row_write_refuses_unproved_replay() {
         .into_iter()
         .enumerate()
     {
-        let own = OwnDatabase::new(
-            &std::env::var("PBPS_TEST_DB").unwrap(),
-            &format!("abrupt1131_stagedrow_{index}"),
-        );
+        let own = OwnDatabase::new(&server(), &format!("abrupt1131_stagedrow_{index}"));
         abrupt_recovery::run(
             own.connection(),
             pbps_db::Driver::Mssql,
@@ -18271,10 +18015,7 @@ fn abrupt_committed_apply_without_caller_success_is_not_replayed() {
         .into_iter()
         .enumerate()
     {
-        let own = OwnDatabase::new(
-            &std::env::var("PBPS_TEST_DB").unwrap(),
-            &format!("abrupt1131_committed_{index}"),
-        );
+        let own = OwnDatabase::new(&server(), &format!("abrupt1131_committed_{index}"));
         abrupt_recovery::run(
             own.connection(),
             pbps_db::Driver::Mssql,
@@ -18292,10 +18033,7 @@ fn abrupt_staged_apply_resumes_from_a_durable_checkpoint_before_the_next_step() 
         .into_iter()
         .enumerate()
     {
-        let own = OwnDatabase::new(
-            &std::env::var("PBPS_TEST_DB").unwrap(),
-            &format!("abrupt1131_checkpoint_{index}"),
-        );
+        let own = OwnDatabase::new(&server(), &format!("abrupt1131_checkpoint_{index}"));
         abrupt_recovery::run(
             own.connection(),
             pbps_db::Driver::Mssql,
@@ -18320,25 +18058,25 @@ mod pull_identity;
 #[test]
 #[ignore = "needs live SQL Server"]
 fn unchanged_forced_pull_preserves_identities_rows_and_history() {
-    pull_identity::unchanged(&std::env::var("PBPS_TEST_DB").unwrap(), false);
+    pull_identity::unchanged(&server(), false);
 }
 
 #[test]
 #[ignore = "needs live SQL Server"]
 fn forced_pull_mints_only_added_objects() {
-    pull_identity::additions(&std::env::var("PBPS_TEST_DB").unwrap(), false);
+    pull_identity::additions(&server(), false);
 }
 
 #[test]
 #[ignore = "needs live SQL Server"]
 fn yaml_identity_changes_still_require_intent_and_risk_approval() {
-    pull_identity::intent_and_drift(&std::env::var("PBPS_TEST_DB").unwrap(), false, false);
+    pull_identity::intent_and_drift(&server(), false, false);
 }
 
 #[test]
 #[ignore = "needs live SQL Server"]
 fn forced_pull_publishes_drift_without_accepting_it() {
-    pull_identity::intent_and_drift(&std::env::var("PBPS_TEST_DB").unwrap(), false, true);
+    pull_identity::intent_and_drift(&server(), false, true);
 }
 
 #[test]
@@ -18405,7 +18143,7 @@ fn forced_pull_refuses_damaged_identity_history_before_connecting() {
 #[test]
 #[ignore = "needs live SQL Server"]
 fn forced_pull_preserves_applied_column_rename_and_drop_history() {
-    pull_identity::column_history(&std::env::var("PBPS_TEST_DB").unwrap(), false);
+    pull_identity::column_history(&server(), false);
 }
 
 #[cfg(test)]
@@ -18443,78 +18181,75 @@ mod state_history;
 #[test]
 #[ignore = "needs live mssql"]
 fn state_history_round_trips_and_recovers_through_a_new_forward_plan() {
-    state_history::recovery(&std::env::var("PBPS_TEST_DB").unwrap(), false);
+    state_history::recovery(&server(), false);
 }
 
 #[test]
 #[ignore = "needs live mssql"]
 fn state_history_refusals_preserve_the_project_and_distinguish_ledger_states() {
-    state_history::refusals(&std::env::var("PBPS_TEST_DB").unwrap(), false);
+    state_history::refusals(&server(), false);
 }
 
 #[test]
 #[ignore = "needs live mssql"]
 fn state_history_requires_readable_snapshots_but_no_database_write_privileges() {
-    state_history::permissions(&std::env::var("PBPS_TEST_DB").unwrap(), false);
+    state_history::permissions(&server(), false);
 }
 
 #[cfg(unix)]
 #[test]
 #[ignore = "needs live SQL Server"]
 fn forced_state_export2348_keeps_the_mode_of_the_declaration_it_replaces() {
-    state_history::forced_export_keeps_declaration_modes(
-        &std::env::var("PBPS_TEST_DB").unwrap(),
-        false,
-    );
+    state_history::forced_export_keeps_declaration_modes(&server(), false);
 }
 
 #[test]
 #[ignore = "needs live mssql"]
 fn state_history_keeps_raw_names_in_declarations_and_json_and_shows_them_once() {
-    state_history::hostile_names(&std::env::var("PBPS_TEST_DB").unwrap(), false);
+    state_history::hostile_names(&server(), false);
 }
 
 #[test]
 #[ignore = "needs live mssql"]
 fn state_history_uses_recorded_uids_and_preserves_later_rename_intent() {
-    state_history::identities(&std::env::var("PBPS_TEST_DB").unwrap(), false);
+    state_history::identities(&server(), false);
 }
 
 #[test]
 #[ignore = "needs live mssql"]
 fn state_history_reads_baseline_and_forced_snapshots_with_retained_dropped_column_ids() {
-    state_history::retained_column_ids(&std::env::var("PBPS_TEST_DB").unwrap(), false);
+    state_history::retained_column_ids(&server(), false);
 }
 
 #[test]
 #[ignore = "needs live mssql"]
 fn state_history_diffs_baseline_and_forced_snapshot_columns_without_recorded_uids() {
-    state_history::unrecorded_column_ids(&std::env::var("PBPS_TEST_DB").unwrap(), false);
+    state_history::unrecorded_column_ids(&server(), false);
 }
 
 #[test]
 #[ignore = "needs live mssql"]
 fn state_history_unchanged_snapshots_and_baselines_do_not_restate_authored_sql() {
-    state_history::unchanged_sql(&std::env::var("PBPS_TEST_DB").unwrap(), false);
+    state_history::unchanged_sql(&server(), false);
 }
 
 #[cfg(target_os = "linux")]
 #[test]
 #[ignore = "needs live mssql"]
 fn state_history_export_json_reports_non_utf8_project_and_stale_paths() {
-    state_history::non_utf8_paths(&std::env::var("PBPS_TEST_DB").unwrap(), false);
+    state_history::non_utf8_paths(&server(), false);
 }
 
 #[test]
 #[ignore = "needs live mssql"]
 fn state_history_matches_an_unrecorded_column_to_its_later_recorded_uid() {
-    state_history::acquired_column_ids(&std::env::var("PBPS_TEST_DB").unwrap(), false);
+    state_history::acquired_column_ids(&server(), false);
 }
 
 #[test]
 #[ignore = "needs live mssql"]
 fn state_history_diffs_omit_unrecorded_public_execution_policy_and_report_the_limit() {
-    state_history::public_execution_is_unknown(&std::env::var("PBPS_TEST_DB").unwrap(), false);
+    state_history::public_execution_is_unknown(&server(), false);
 }
 
 #[path = "support/pull_publication.rs"]
@@ -18523,54 +18258,54 @@ mod pull_publication;
 #[test]
 #[ignore = "needs live SQL Server"]
 fn forced_pull2311_replaces_differently_cased_aliases_with_one_loadable_declaration() {
-    pull_publication::aliases(&std::env::var("PBPS_TEST_DB").unwrap(), false, true);
+    pull_publication::aliases(&server(), false, true);
 }
 
 #[cfg(unix)]
 #[test]
 #[ignore = "needs live SQL Server"]
 fn forced_pull2311_replaces_output_symlinks_before_removing_stale_targets() {
-    pull_publication::aliases(&std::env::var("PBPS_TEST_DB").unwrap(), false, false);
+    pull_publication::aliases(&server(), false, false);
 }
 
 #[test]
 #[ignore = "needs live SQL Server"]
 fn forced_pull2311_invalid_staging_leaves_the_project_byte_identical() {
-    pull_publication::invalid_staging(&std::env::var("PBPS_TEST_DB").unwrap(), false);
+    pull_publication::invalid_staging(&server(), false);
 }
 
 #[cfg(unix)]
 #[test]
 #[ignore = "needs live SQL Server"]
 fn forced_pull2311_protects_config_and_identities_from_output_and_stale_aliases() {
-    pull_publication::protected_aliases(&std::env::var("PBPS_TEST_DB").unwrap(), false);
+    pull_publication::protected_aliases(&server(), false);
 }
 
 #[test]
 #[ignore = "needs live SQL Server"]
 fn forced_pull2311_directory_output_failures_restore_the_project() {
-    pull_publication::output_directories(&std::env::var("PBPS_TEST_DB").unwrap(), false);
+    pull_publication::output_directories(&server(), false);
 }
 
 #[cfg(unix)]
 #[test]
 #[ignore = "needs live SQL Server"]
 fn forced_pull2311_preserves_restrictive_permissions_when_replacing_data() {
-    pull_publication::restrictive_permissions(&std::env::var("PBPS_TEST_DB").unwrap(), false);
+    pull_publication::restrictive_permissions(&server(), false);
 }
 
 #[cfg(unix)]
 #[test]
 #[ignore = "needs live SQL Server"]
 fn forced_pull2311_dangling_output_parent_failure_restores_the_project() {
-    pull_publication::dangling_output_parent(&std::env::var("PBPS_TEST_DB").unwrap(), false);
+    pull_publication::dangling_output_parent(&server(), false);
 }
 
 #[cfg(unix)]
 #[test]
 #[ignore = "needs live SQL Server"]
 fn publication2351_pull_and_export_restore_failures_and_keep_restricted_hardlink_replacements() {
-    pull_publication::restorable_commands(&std::env::var("PBPS_TEST_DB").unwrap(), false);
+    pull_publication::restorable_commands(&server(), false);
 }
 
 #[path = "support/message_boundaries.rs"]
@@ -18579,7 +18314,7 @@ mod message_boundaries;
 #[test]
 #[ignore = "needs a live SQL Server; run through the lane wrapper"]
 fn step5_connected_drift_and_ledger_refusals_show_each_name_once() {
-    message_boundaries::drift_and_ledger(&std::env::var("PBPS_TEST_DB").unwrap(), false);
+    message_boundaries::drift_and_ledger(&server(), false);
 }
 
 #[path = "support/dropped_ledger3096.rs"]
@@ -18589,7 +18324,7 @@ mod dropped_ledger3096;
 #[ignore = "needs a live SQL Server; run through the lane wrapper"]
 fn an_apply_on_a_database_whose_ledger_was_dropped_refuses_before_recreating_it() {
     dropped_ledger3096::apply_refuses_before_recreating_the_ledger(
-        &std::env::var("PBPS_TEST_DB").unwrap(),
+        &server(),
         pbps_db::Driver::Mssql,
     );
 }
@@ -18597,10 +18332,7 @@ fn an_apply_on_a_database_whose_ledger_was_dropped_refuses_before_recreating_it(
 #[test]
 #[ignore = "needs a live SQL Server; run through the lane wrapper"]
 fn a_database_holding_declared_objects_without_a_ledger_is_named_both_ways() {
-    dropped_ledger3096::readers_name_both_possibilities(
-        &std::env::var("PBPS_TEST_DB").unwrap(),
-        pbps_db::Driver::Mssql,
-    );
+    dropped_ledger3096::readers_name_both_possibilities(&server(), pbps_db::Driver::Mssql);
 }
 
 #[path = "support/stale_checkout.rs"]
@@ -18609,13 +18341,13 @@ mod stale_checkout;
 #[test]
 #[ignore = "needs live mssql"]
 fn stale_checkouts_cannot_remove_target_managed_objects() {
-    stale_checkout::acceptance(&std::env::var("PBPS_TEST_DB").unwrap(), false);
+    stale_checkout::acceptance(&server(), false);
 }
 
 #[test]
 #[ignore = "needs live mssql"]
 fn failed_attempts_do_not_replace_deployed_commit_evidence() {
-    stale_checkout::failed_attempt(&std::env::var("PBPS_TEST_DB").unwrap(), false);
+    stale_checkout::failed_attempt(&server(), false);
 }
 
 #[path = "support/fresh_identity.rs"]
@@ -18624,49 +18356,49 @@ mod fresh_identity;
 #[test]
 #[ignore = "needs live SQL Server"]
 fn fresh_identities_after_a_forced_pull_are_named_as_replaced() {
-    fresh_identity::forced_pull(&std::env::var("PBPS_TEST_DB").unwrap(), false);
+    fresh_identity::forced_pull(&server(), false);
 }
 
 #[test]
 #[ignore = "needs live SQL Server"]
 fn removed_identity_files_are_refused_as_replaced_identities() {
-    fresh_identity::unwritten_identities(&std::env::var("PBPS_TEST_DB").unwrap(), false);
+    fresh_identity::unwritten_identities(&server(), false);
 }
 
 #[test]
 #[ignore = "needs live SQL Server"]
 fn a_replaced_table_is_named_in_place_of_its_hidden_column() {
-    fresh_identity::column_hidden_by_replaced_table(&std::env::var("PBPS_TEST_DB").unwrap(), false);
+    fresh_identity::column_hidden_by_replaced_table(&server(), false);
 }
 
 #[test]
 #[ignore = "needs live SQL Server"]
 fn a_second_checkout_is_told_the_identity_remedy_with_its_ancestry_refusal() {
-    fresh_identity::second_checkout(&std::env::var("PBPS_TEST_DB").unwrap(), false);
+    fresh_identity::second_checkout(&server(), false);
 }
 
 #[test]
 #[ignore = "needs live SQL Server"]
 fn a_second_project_without_git_is_refused_for_replaced_identities() {
-    fresh_identity::second_project_without_git(&std::env::var("PBPS_TEST_DB").unwrap(), false);
+    fresh_identity::second_project_without_git(&server(), false);
 }
 
 #[test]
 #[ignore = "needs live SQL Server"]
 fn one_replaced_column_identity_is_named_alone() {
-    fresh_identity::one_column(&std::env::var("PBPS_TEST_DB").unwrap(), false);
+    fresh_identity::one_column(&server(), false);
 }
 
 #[test]
 #[ignore = "needs live SQL Server"]
 fn restored_identity_files_plan_no_changes() {
-    fresh_identity::restored(&std::env::var("PBPS_TEST_DB").unwrap(), false);
+    fresh_identity::restored(&server(), false);
 }
 
 #[test]
 #[ignore = "needs live SQL Server"]
 fn a_retired_and_recreated_table_stays_a_gated_destructive_change() {
-    fresh_identity::retired_and_recreated(&std::env::var("PBPS_TEST_DB").unwrap(), false);
+    fresh_identity::retired_and_recreated(&server(), false);
 }
 
 #[path = "support/data_work.rs"]
@@ -18675,25 +18407,25 @@ mod data_work;
 #[test]
 #[ignore = "needs live mssql"]
 fn data_work_records_preserve_schema_and_plan() {
-    data_work::acceptance(&std::env::var("PBPS_TEST_DB").unwrap(), false);
+    data_work::acceptance(&server(), false);
 }
 
 #[test]
 #[ignore = "needs live mssql"]
 fn data_work_refuses_missing_and_unreadable_evidence() {
-    data_work::refusals(&std::env::var("PBPS_TEST_DB").unwrap(), false);
+    data_work::refusals(&server(), false);
 }
 
 #[test]
 #[ignore = "needs live mssql"]
 fn data_work_serializes_writers_and_preserves_staged_checkpoints() {
-    data_work::locked_and_staged(&std::env::var("PBPS_TEST_DB").unwrap(), false);
+    data_work::locked_and_staged(&server(), false);
 }
 
 #[test]
 #[ignore = "needs live mssql"]
 fn data_work_does_not_replace_deployed_commit_evidence() {
-    data_work::ancestry(&std::env::var("PBPS_TEST_DB").unwrap(), false);
+    data_work::ancestry(&server(), false);
 }
 
 #[test]
@@ -18712,52 +18444,37 @@ mod live_diff_mssql {
     #[test]
     #[ignore = "needs live mssql"]
     fn a_matching_database_is_no_difference_and_nothing_is_written() {
-        live_diff::a_matching_database_has_no_difference_and_gains_nothing(
-            &std::env::var("PBPS_TEST_DB").unwrap(),
-            false,
-        );
+        live_diff::a_matching_database_has_no_difference_and_gains_nothing(&super::server(), false);
     }
 
     #[test]
     #[ignore = "needs live mssql"]
     fn a_missing_column_is_one_added_column() {
-        live_diff::a_missing_column_is_one_added_column(
-            &std::env::var("PBPS_TEST_DB").unwrap(),
-            false,
-        );
+        live_diff::a_missing_column_is_one_added_column(&super::server(), false);
     }
 
     #[test]
     #[ignore = "needs live mssql"]
     fn what_was_not_compared_is_listed_and_is_no_difference() {
-        live_diff::what_was_not_compared_is_listed_and_is_no_difference(
-            &std::env::var("PBPS_TEST_DB").unwrap(),
-            false,
-        );
+        live_diff::what_was_not_compared_is_listed_and_is_no_difference(&super::server(), false);
     }
 
     #[test]
     #[ignore = "needs live mssql"]
     fn names_are_all_it_pairs_by_so_a_rename_is_a_drop_and_a_create() {
-        live_diff::a_rename_is_a_drop_and_a_create(&std::env::var("PBPS_TEST_DB").unwrap(), false);
+        live_diff::a_rename_is_a_drop_and_a_create(&super::server(), false);
     }
 
     #[test]
     #[ignore = "needs live mssql"]
     fn a_respelled_text_is_reported_apart_from_the_changes() {
-        live_diff::a_respelled_text_is_a_text_difference_until_pulled(
-            &std::env::var("PBPS_TEST_DB").unwrap(),
-            false,
-        );
+        live_diff::a_respelled_text_is_a_text_difference_until_pulled(&super::server(), false);
     }
 
     #[test]
     #[ignore = "needs live mssql"]
     fn a_ledger_does_not_change_the_answer() {
-        live_diff::a_ledger_does_not_change_the_answer(
-            &std::env::var("PBPS_TEST_DB").unwrap(),
-            false,
-        );
+        live_diff::a_ledger_does_not_change_the_answer(&super::server(), false);
     }
 
     #[test]
@@ -18772,7 +18489,7 @@ mod consumer_contracts;
 #[test]
 #[ignore = "needs live mssql"]
 fn consumer_contracts_connected_refusals_and_saved_apply_boundary() {
-    consumer_contracts::live(&std::env::var("PBPS_TEST_DB").unwrap(), false);
+    consumer_contracts::live(&server(), false);
 }
 
 #[path = "support/consumer_retirements.rs"]
@@ -18781,7 +18498,7 @@ mod consumer_retirements;
 #[test]
 #[ignore = "needs live mssql"]
 fn consumer_retirements_connected_evidence_uses_the_deployed_revision() {
-    consumer_retirements::live(&std::env::var("PBPS_TEST_DB").unwrap());
+    consumer_retirements::live(&server());
 }
 
 #[path = "support/deployment_services.rs"]
@@ -18795,7 +18512,7 @@ fn deployment_services1165_offline_bytes_and_early_refusals_stay_unchanged() {
 #[test]
 #[ignore = "needs live SQL Server"]
 fn deployment_services1165_command_contracts_on_mssql() {
-    deployment_services1165::connected(&std::env::var("PBPS_TEST_DB").unwrap(), false);
+    deployment_services1165::connected(&server(), false);
 }
 
 // The typed `depends_on:` prefixes the engine path of which only a live run
@@ -18813,16 +18530,14 @@ mod typed_depends_on2469 {
     #[test]
     #[ignore = "needs live mssql"]
     fn a_view_index_annotation_holds_the_whole_view_group_on_mssql() {
-        depends_on2469::a_view_index_annotation_holds_the_whole_view_group(
-            &std::env::var("PBPS_TEST_DB").unwrap(),
-        );
+        depends_on2469::a_view_index_annotation_holds_the_whole_view_group(&super::server());
     }
 
     #[test]
     #[ignore = "needs live mssql"]
     fn a_project_with_typed_depends_on_applies_in_the_declared_order_on_mssql() {
         depends_on2469::a_project_with_typed_depends_on_applies_in_the_declared_order(
-            &std::env::var("PBPS_TEST_DB").unwrap(),
+            &super::server(),
             false,
         );
     }
