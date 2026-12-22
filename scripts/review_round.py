@@ -7,8 +7,8 @@ about each finding, and this script turns the answers into the score and the
 tier (DEC-3297.1). A wrong answer can be pointed at; a low number cannot.
 
 It is a scorer, not a referee. It does not know the phases of the review loop,
-their order, or how many quiet reviews each needs: AGENTS.md says that, and the
-agent reads the count printed here against it. Give it the rounds of the
+their order, or how many quiet reviews each needs: docs/workflow/review.md says
+that, and the agent reads the count printed here against it. Give it the rounds of the
 current phase only.
 
 Input: a JSON file.

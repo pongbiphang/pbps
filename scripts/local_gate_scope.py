@@ -1,9 +1,9 @@
 #!/usr/bin/env python3
 """Decide how much of the local gate a head needs (#2859, DEC-2859.1).
 
-AGENTS.md's full gate runs both live suites. A head that changes only files no
-live run reads cannot change their result, so it takes the `non-live` gate:
-the Python checks, `fmt`, `clippy` and
+The full gate (docs/workflow/checks.md) runs both live suites. A head that
+changes only files no live run reads cannot change their result, so it takes the
+`non-live` gate: the Python checks, `fmt`, `clippy` and
 `cargo test --workspace --all-targets --no-fail-fast`. Every other head takes
 `full`. The merge group runs every job either way, so this saves local time and
 never the final proof.

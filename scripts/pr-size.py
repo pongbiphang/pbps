@@ -1,8 +1,8 @@
 #!/usr/bin/env python3
 """Print a branch's changed lines as production code and tests (#2355).
 
-AGENTS.md caps a pull request's production code and its tests separately, so
-a PR that carries the negative cases and revert witnesses this repository
+docs/workflow/issues.md caps a pull request's production code and its tests
+separately, so a PR that carries the negative cases and revert witnesses this repository
 requires is not split for them. Counting both in one number is what the
 separate caps exist to avoid, and a count by file name alone would book every
 inline `#[cfg(test)]` module as production code; this script draws the line

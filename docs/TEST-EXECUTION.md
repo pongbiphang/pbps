@@ -194,6 +194,13 @@ portable successful mutation control. Run the integrated suite on actual
   equivalence and coverage counts; the migration test compares every legacy owner
   with the rule-plus-fallback assignment. Later cleanup may remove covered exact
   entries independently. Current PRs may still append exact entries unchanged.
+- `scripts/check_ignored_test_owners.py`, a step of `lint` and so of a push, finds
+  a case with no owner from the sources, before anything is compiled. It lists the
+  cases by rustc's module rules and runs the inventory's validation on them, all of it
+  that needs no compiled list; an `#[ignore]` in a file that it did not meet on that
+  walk is an error. It does not see a test made
+  by a macro other than `on_both_servers!`, nor an entry whose test is gone; the
+  inventory does, and stays the authority (DEC-3622.2).
 - The Linux run also predicts the win32 run's refusal of such a case
   (`predicted on win32:`, same message). From source it decides whether the
   Windows build compiles each rule-only `#[ignore]` test it discovers and still
@@ -249,7 +256,7 @@ apply before queue admission; read the ruleset for configurable queue limits.
 For an ejection, record the failing group ref/SHA, its queue level and entry,
 whether that entry was ours, and whether the failed tree included our head.
 A later entry's tree can include our changes. Read that level's failing job and
-attribute its cause before applying [the ejection rules](../AGENTS.md#ci-and-the-merge-queue)
+attribute its cause before applying [the ejection rules](workflow/merge.md#ci-and-the-merge-queue)
 to our PR.
 
 ## PostgreSQL fixture durability

@@ -11,6 +11,7 @@ import subprocess
 import sys
 import tokenize
 import tomllib
+import unicodedata
 
 
 class InventoryError(ValueError):
@@ -473,55 +474,60 @@ def python_tokens(source):
     return result
 
 
+# One alternation, tried in this order at each offset: a pattern per token kind,
+# each looked up again for every token, made reading the whole workspace take a minute.
+# Outside a string or a comment rustc takes a character beyond ASCII for a space or for
+# part of a name, combining marks included, which `\w` is not.
+RUST_TOKEN = re.compile(r"""[\s\u200e\u200f]+|//[^\n]*
+    |(?P<raw>[bc]?r(?P<hashes>\#*)")
+    |(?P<block>/\*)
+    |(?P<string>"(?:[^"\\]|\\.)*")
+    |(?P<char>'(?:\\[^\n]|[^'\\\n])')
+    |(?P<word>(?:r\#)?(?:[A-Za-z_]|[^\x00-\x7f])(?:\w|[^\x00-\x7f\s\u200e\u200f])*|[0-9]+)
+    |(?P<other>.)""", re.S | re.X)
+
+# `r#name` is `name`, and rustc prints it so, unless `name` is reserved. Measured with
+# rustc on edition 2024, the workspace's; the four that cannot be raw are not in it.
+RESERVED = frozenset(
+    "abstract as async await become box break const continue do dyn else enum extern false final fn for gen if impl "
+    "in let loop macro match mod move mut override priv pub ref return static struct trait true try type typeof "
+    "unsafe unsized use virtual where while yield".split())
+
+
 def rust_tokens(source):
-    # Match at an offset: copying the remaining tail for each token made
-    # large source fixtures quadratic without changing any token rule.
     """Lex witnesses, not Rust items/cfgs; Cargo supplies compiled case names."""
     result, i = [], 0
     while i < len(source):
-        if source[i].isspace():
-            i += 1
-            continue
-        if source.startswith("//", i):
-            end = source.find("\n", i)
-            i = len(source) if end < 0 else end + 1
-            continue
-        if source.startswith("/*", i):
-            depth, i = 1, i + 2
+        # Match at an offset: copying the remaining tail for each token made
+        # large source fixtures quadratic without changing any token rule.
+        token = RUST_TOKEN.match(source, i)
+        kind, i = token.lastgroup, token.end()
+        if kind == "word":
+            plain = token[0].removeprefix("r#")
+            # rustc compares and prints names in this form.
+            result.append(token[0] if plain in RESERVED else unicodedata.normalize("NFC", plain))
+        elif kind == "other":
+            require(token[0] != '"', "unterminated Rust string")
+            result.append(token[0])
+        elif kind == "string":
+            try: value = json.loads(token[0])
+            except ValueError: value = token[0]
+            result.append(("string", value))
+        elif kind == "char":
+            result.append(("char", token[0]))
+        elif kind == "raw":
+            close = '"' + token["hashes"]
+            end = source.find(close, i)
+            require(end >= 0, "unterminated Rust raw string")
+            result.append(("string", source[i:end]))
+            i = end + len(close)
+        elif kind == "block":
+            depth = 1
             while depth and i < len(source):
                 if source.startswith("/*", i): depth, i = depth + 1, i + 2
                 elif source.startswith("*/", i): depth, i = depth - 1, i + 2
                 else: i += 1
             require(depth == 0, "unterminated Rust comment")
-            continue
-        raw = re.compile(r'(?:b|c)?r(#+)?"').match(source, i)
-        if raw:
-            start = raw.end()
-            end = source.find('"' + (raw[1] or ""), start)
-            require(end >= 0, "unterminated Rust raw string")
-            result.append(("string", source[start:end]))
-            i = end + 1 + len(raw[1] or "")
-            continue
-        if source[i] == '"':
-            end = i + 1
-            while end < len(source):
-                if source[end] == "\\": end += 2
-                elif source[end] == '"': break
-                else: end += 1
-            require(end < len(source), "unterminated Rust string")
-            spelling = source[i:end + 1]
-            try: value = json.loads(spelling)
-            except ValueError: value = spelling
-            result.append(("string", value))
-            i = end + 1
-            continue
-        char = re.compile(r"'(?:\\.|[^'\\\n])'").match(source, i)
-        if char:
-            result.append(("char", char[0])); i += len(char[0]); continue
-        word = re.compile(r"[A-Za-z_][A-Za-z_0-9]*|[0-9]+").match(source, i)
-        if word:
-            result.append(word[0]); i += len(word[0]); continue
-        result.append(source[i]); i += 1
     return result
 
 
@@ -986,19 +992,32 @@ def rule_assignments(owners, rules, cases, platform):
     return assignments
 
 
-def validate(root, inventory, targets, platform, rules=None):
-    require(inventory.get("version") == 1, "unsupported inventory version")
-    require(platform in ("linux", "win32", "darwin"), f"unsupported discovery platform: {platform}")
-    owners = inventory["owners"]
-    entries, used = {}, set()
+def exact_entries(inventory):
+    """{(package, kind, target, test name): its group} of the registry, each case once."""
+    entries = {}
     for group in inventory["groups"]:
-        key = tuple(group["target"])
-        require(group["owner"] in owners, f"unknown owner: {group['owner']}")
+        require(group["owner"] in inventory["owners"], f"unknown owner: {group['owner']}")
         require(group["cases"], "empty case group")
         for name in group["cases"]:
-            case = (*key, name)
+            case = (*group["target"], name)
             require(case not in entries, f"duplicate case mapping: {case}")
-            entries[case] = group; used.add(group["owner"])
+            entries[case] = group
+    return entries
+
+
+def rule_group(owners, case, owner):
+    """The group a case that only a rule covers stands in."""
+    return {"target": list(case[:3]), "owner": owner, "validate_on": owners[owner]["platform"],
+            "ignored_on": ["linux", "win32", "darwin"], "cases": [case[3]]}
+
+
+def validate(root, inventory, targets, platform, rules=None):
+    """`platform` None, with no targets, applies every rule that needs no compiled list."""
+    require(inventory.get("version") == 1, "unsupported inventory version")
+    require(platform in ("linux", "win32", "darwin") or platform is None and not targets, f"unsupported discovery platform: {platform}")
+    owners = inventory["owners"]
+    entries = exact_entries(inventory)
+    used = {group["owner"] for group in entries.values()}
     groups = list(inventory["groups"])
     cases = set(entries) | {(*key, name) for key, target in targets.items() for name in target["ignored"]}
     assignments = rule_assignments(owners, rules if rules is not None else {"version": 1, "rules": []},
@@ -1010,7 +1029,7 @@ def validate(root, inventory, targets, platform, rules=None):
         if case in entries:
             exact = entries[case]["owner"]
             # The one disagreement that is the documented rule, not a conflict
-            # (AGENTS.md, "Cross-platform discovery needs an exact legacy entry
+            # (docs/workflow/checks.md, "Cross-platform discovery needs an exact legacy entry
             # or an owner that runs on the discovering platform"): a case
             # compiled on one platform only, which a broad rule gives to an
             # owner of another platform, has an exact entry whose owner is
@@ -1036,9 +1055,7 @@ def validate(root, inventory, targets, platform, rules=None):
                     f"owner {owner}'s platform {owners[owner]['platform']}; "
                     "add an exact legacy entry with the right owner, or a rule for an owner "
                     f"that runs on {platform}")
-            group = {"target": list(case[:3]), "owner": owner, "validate_on": owners[owner]["platform"],
-                     "ignored_on": ["linux", "win32", "darwin"], "cases": [case[3]]}
-            entries[case] = group
+            entries[case] = group = rule_group(owners, case, owner)
             groups.append(group)
             used.add(owner)
     # Both sources use the same per-platform existence and ignore-condition
@@ -1371,19 +1388,19 @@ def leading_inner_attributes(tokens, i, end):
     return inner
 
 
+GROUPS = {"(": ")", "[": "]", "{": "}"}
+
+
 def skip_balanced(tokens, i):
     """tokens[i] opens a group; return the index after its matching close."""
-    pairs = {"(": ")", "[": "]", "{": "}"}
-    stack = [pairs[tokens[i]]]
-    i += 1
-    while stack and i < len(tokens):
-        token = tokens[i]
-        if isinstance(token, str):
-            if token in pairs: stack.append(pairs[token])
-            elif token == stack[-1]: stack.pop()
-        i += 1
-    require(not stack, "unbalanced Rust group")
-    return i
+    stack = [GROUPS[tokens[i]]]
+    for i in range(i + 1, len(tokens)):
+        token = tokens[i]   # a string or char literal is a tuple, and equals no bracket
+        if token in GROUPS: stack.append(GROUPS[token])
+        elif token == stack[-1]:
+            stack.pop()
+            if not stack: return i + 1
+    raise InventoryError("unbalanced Rust group")
 
 
 ITEM_MODIFIERS = {"pub", "async", "unsafe", "const", "extern", "default", "safe"}
@@ -1444,8 +1461,10 @@ def rust_items(tokens, start=0, end=None):
                 if token == ";": k += 1; break
                 if token in ("(", "["): k = skip_balanced(tokens, k); continue
                 if token == "{":
+                    # `path::to::name! { .. }` ends at its brace too; read on, and it takes the next items with it.
+                    invocation = tokens[k - 1] == "!"
                     k = skip_balanced(tokens, k)
-                    if braced: break
+                    if braced or invocation: break
                     continue
                 k += 1
             i = max(k, i + 1)
@@ -1475,7 +1494,7 @@ def inline_state(state, name, path_attribute):
     """State of the children of the inline module `name`."""
     if path_attribute is not None:
         return state[0] / path_attribute, None
-    return children_base(state) / name, None
+    return children_base(state) / name.removeprefix("r#"), None
 
 
 class RustModules:
@@ -1504,6 +1523,7 @@ class RustModules:
             candidate = directory / path_attribute
             return (candidate, (candidate.parent, None)) if candidate.is_file() else None
         base = children_base(state)
+        name = name.removeprefix("r#")   # `mod r#type;` is type.rs, though its tests are named `r#type::..`
         for candidate, relative in ((base / f"{name}.rs", name), (base / name / "mod.rs", None)):
             if candidate.is_file():
                 return candidate, (candidate.parent, relative)

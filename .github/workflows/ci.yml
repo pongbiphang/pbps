@@ -157,6 +157,8 @@ jobs:
       - run: python3 scripts/known_flakes_test.py
       - run: python3 scripts/pr_size_test.py
       - run: python3 scripts/plan_bench_test.py
+      # The checks a push runs, which are this job's own steps (DEC-3622.2).
+      - run: python3 scripts/pre_push_test.py
       # The table that scores review findings (DEC-3297.1).
       - run: python3 scripts/review_round_test.py
       - run: python3 scripts/localdb_qualify_test.py
@@ -172,6 +174,10 @@ jobs:
         with:
           save-if: ${{ github.ref == 'refs/heads/master' }}
           prefix-key: v0-rust-profiles-37359bfe
+      # An ignored test nobody runs, from source: `quick` says the same with
+      # authority, but only after it has compiled every test (DEC-3622.2).
+      - run: python3 scripts/check_ignored_test_owners_test.py
+      - run: python3 scripts/check_ignored_test_owners.py
       - run: python3 scripts/live_transport_test.py
       - run: python3 scripts/release_qualification_test.py
       - run: python3 scripts/findings_to_github_test.py

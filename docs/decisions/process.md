@@ -1561,6 +1561,8 @@ amends DEC-1838.1 for the first push of a branch.
   and on reviews; the rework that day came from review findings and rebases,
   not from gate failures. A second issue may proceed while the first waits,
   only when it is independent, so a failed gate never invalidates both.
+  *Amended by [DEC-2415.2](#dec-2415-2): a pull request in the merge queue is not
+  counted, and an issue may be built on its head.*
 - **Hot files.** Concurrent pull requests collided on format versions,
   `schema_diff.rs`, `plan.rs` and decision topic files. Recording each issue's
   hot files on one board, and scheduling overlaps through one coordinating
@@ -2555,6 +2557,8 @@ named in `PR_OMITTED` in `.github/workflows/ci.yml`, the live suites among them
 ([DEC-1835.1](#dec-1835-1)), so for an engine-facing change those results are
 still outstanding when the pull request is queued. A local full gate is no longer required before ready, before
 a ready-phase push or before a rebase.
+*Amended by [DEC-3622.2](#dec-3622-2): `git push` runs every part of the round gate
+but the tests that pin the change, and more of CI's `lint` job.*
 
 *What it replaces.* DEC-1838.1 and DEC-2415.1 ran the full gate on every head
 that could be queued. A full gate took one to three hours and waited three to
@@ -2641,6 +2645,8 @@ from such a file.
 The round gate adds, for each engine whose crate the diff touches or a golden
 file of whose emitted SQL it changes, that engine's whole live suite: the
 suites of the engines touched, not the full gate.
+*Amended by [DEC-2861.2](#dec-2861-2): the round gate no longer runs an engine's
+whole live suite.*
 
 An earlier wording let an agent run a full gate "when the change is wide
 enough that you expect an ejection". The maintainer asked for a criterion two
@@ -2982,3 +2988,158 @@ the rule.
 **Pinned by** `a_plan_written_under_other_plan_rules_is_another_builds` and
 `the_recorded_identity_folds_in_the_state_checksum_of_the_fixed_sample`
 (`pbps-model`, `plan` tests).
+
+<a id="dec-2861-2"></a>
+
+**DEC-2861.2. No push runs an engine's whole live suite; the merge group does.**
+The round gate runs the live tests that pin the change, chosen by name or module,
+whichever crate the diff touches. This removes the one paragraph of
+[DEC-2861.1](#dec-2861-1) that asked for the whole live suite of each engine whose
+crate, or whose golden SQL, the diff changes. Its two cases for a local full gate
+stand, and so does the rule that a changed file or step the pull request's run
+does not execute is run locally.
+
+*Why it went.* DEC-2861.1 removed the full gate because it repeated what the merge
+group runs, and kept this part of it. The part turned out to cost what the whole
+had. Counted on the 300 pull requests merged from 2026-11-19 to 2026-12-22, as the
+time from the last draft review record to ready, where both could be read:
+
+| Created | Touches `pbps-pg` or `pbps-mssql` | Pull requests | Median | Third quartile |
+|---|---|---:|---:|---:|
+| Before 2026-12-04, most sessions running the full gate | yes | 20 | 2.9 h | 3.7 h |
+| | no | 51 | 0.0 h | 3.0 h |
+| From 2026-12-04, under DEC-2861.1 | yes | 43 | 3.9 h | 8.2 h |
+| | no | 68 | 0.0 h | 0.0 h |
+
+DEC-2861.1 freed every other pull request of the wait and left it on these. Nine
+whole PostgreSQL runs with a recorded time, on a rootless Podman host, took 2.6 to
+5.4 hours, median 3.4, and ended with the four or five failures that host always
+has. The merge group runs the same tests, in a run with a median of 53 minutes.
+
+*What it caught.* One confirmed case was found in the records of the 43: on #3568
+the whole suite found ten failures of the branch after a clean draft round. The
+search was by text, so another could have been missed. In the 132 merge groups of
+the same period, three failed in a live test step. Two (#3503, #3511) were defects
+of pull requests that touch no engine crate, which the rule never covered; the
+third (#3550) had run the whole suites and failed on a Docker scratch recovery
+test. The trial in DEC-2861.1 asked for no whole suite, engine crates included,
+and put the catches at two or three in 131.
+
+*The price.* A failure such as #3568's is now met in the merge group: about an
+hour, the rebuild of the entries behind it, and then the local full gate that
+DEC-2861.1 asks for on the fixed head. That is paid by the pull requests that
+fail; the hours before ready were paid by every one that touches an engine crate.
+`master` is held to the same tests as before.
+
+*Limits.* The wait also holds whatever else was done between the two moments, and
+the engine pull requests after 2026-12-04 were larger (median 1,961 changed lines
+against 1,397), so not all of the difference between the periods is the rule's.
+
+Rejected: dispatching the workflow on the branch before queueing. It runs the
+merge group's jobs twice, and both runs share the account's limit of concurrent
+jobs, so it would delay the queue it is meant to protect.
+
+<a id="dec-2415-2"></a>
+
+**DEC-2415.2. An agent does not wait for the merge queue, and may build on a
+queued head.** This amends the two-issue limit of [DEC-2415.1](#dec-2415-1). A pull
+request in the queue is not one of the two, and an issue may be cut from its head
+before it merges.
+
+*Why.* An entry spends a median of 1.1 hours in the queue (the same 300 pull
+requests) and nothing in that time needs its author unless it fails. From
+2026-11-11 to 2026-12-22, 387 of 417 finished merge groups passed (93%). Counting
+the entry as an issue in hand, and refusing to build on its head, turned the
+queue's latency into idle time for whatever depends on it.
+
+*Why the head of a queued pull request and no other.* It has finished both review
+phases and its own CI run, so what can still change it is a failed group or a
+conflict. A head in review usually changes again, which is why DEC-2415.1 refuses
+it, and that stands. One level only: with two, a failure at the bottom moves both
+branches above it.
+
+*Why the dependent pull request opens after the merge, against `master`.* The queue
+merges with a merge commit, so the queued head becomes part of `master` and is the
+merge base of the branch cut from it: the diff is the issue's own and nothing is
+rebased. Opened earlier it would either show the other pull request's changes or
+take that branch as its base, and then need the retargeting of
+[DEC-1228.1](#dec-1228-1).
+
+*The price.* A pull request that leaves the queue unmerged is counted again, so an
+agent can then hold three issues or more. Nothing is dropped for that: the issue in
+progress pauses until the pull request is queued again, and no new one starts until
+one issue is in hand. A branch built on the pull request is moved to its new head.
+That move happens before the branch has a pull request, so the resulting-head review
+of a rebase does not apply to it; its own pull request takes the whole review loop.
+
+<a id="dec-3622-1"></a>
+
+**DEC-3622.1. AGENTS.md is a map; the rules of a stage are in the stage's file.**
+`AGENTS.md` keeps what holds at every stage, the reviewer's questions, the product
+guardrails, and a table saying which file to read before which step. The rules for
+issues, checks, reviews and merging moved, unchanged but for what
+[DEC-3622.2](#dec-3622-2) changes, to `issues.md`,
+`checks.md`, `review.md` and `merge.md` in `docs/workflow/`. Earlier entries that
+say "AGENTS.md" for one of those rules mean the file it moved to.
+
+*Why.* Every session and every subagent loads the whole of `AGENTS.md` at its
+start, whatever it was started for. It had reached 507 lines, in 57 commits since
+2026-09-20, and a rule for deleting a branch weighed as much as one for not
+pushing to `master`. It is now a little over a hundred.
+
+"Review guidelines" stays, although it is one stage's: Codex takes the
+instructions for a review from that section of this file.
+
+*The price.* A rule in another file is read only by an agent that follows the
+table. So the rules that are costly to miss are in both places, in one line each.
+
+Rejected: importing the four files from `CLAUDE.md`, which loads them all again;
+and `.claude/rules/`, which one of the two agents used here does not read.
+
+<a id="dec-3622-2"></a>
+
+**DEC-3622.2. `git push` runs the quick checks CI starts with.** A clone turns it on
+once, with `git config core.hooksPath .githooks`. `scripts/pre_push.py` then runs
+the steps of the `lint` job that the changed paths need, and refuses the push if
+one fails, if the working tree is not the commit, before the steps or after them,
+or if the target is `master`.
+
+- **The steps are read from `ci.yml`**, so there is no second list to keep. A step
+  the script cannot read, down to a shell operator or a step's own `env:`, is an
+  error and not a gap, and fails the script's test in that same job. CI refuses a warning
+  through `RUSTFLAGS`; the hook tells `clippy` instead, since another `RUSTFLAGS`
+  would rebuild every dependency each time a push and an ordinary build take turns.
+- **`lint` gains one check**, `scripts/check_ignored_test_owners.py`: an `#[ignore]`
+  test with no owner. The inventory in `quick` says so too, but only after it has
+  compiled every test. This lists the tests from the sources, by the module reader
+  the inventory already had for predicting the Windows build, and runs the inventory's
+  own validation on them, all of it that needs no compiled list. It also counts: an `#[ignore]` written in a file and not met
+  on the walk of the modules is an error, so a shape the reader does not know cannot
+  pass for a test that is not there. The inventory stays the authority: the source
+  list has 3,132 of the 3,182 registered cases, and the rest are made by macros it
+  does not read.
+- **A hook of Git, not of one agent**, because more than one kind of agent, and
+  people, push here.
+
+*Measured.* Of the last 22 failed pull request runs, 7 fail the hook on the branch
+as it was pushed: 5 for an ignored test with no owner, 2 for
+`local_gate_scope_test.py`. Three more failed in `lint` (`clippy` twice) only once
+merged with `master`, which the hook does not see; the other 12 were tests and
+checkouts. The check of owners passes on `master` and on seven merged heads of the
+last 300. On a shared 12-core machine under load a push took about 10 seconds for
+documentation, 45 to 105 with `clippy` up to date, and under 5 minutes with
+nothing compiled.
+
+*Limits.* The check of owners reads Rust by hand, and can refuse what it reads wrongly,
+such as a test with the word `ignore` inside another attribute; #3625 has the design
+that leaves those to the inventory. A hook has to be turned on, and `--no-verify`
+passes it. Its steps are those of a Linux job, so it stays off on native Windows.
+It saves a round with CI and proves nothing; CI and the merge group decide.
+
+Rejected: running the tests that pin a change as well. Only the author knows which
+they are, and a push would take as long as they do.
+
+Rejected: looking for the names of new ignored tests in the changed files. It was
+written first. It mistook a test left out of the Windows build for one with no
+owner, and each fix for what it missed (a lost entry, one server of two, the same
+name in two modules) was another case and not a rule.
