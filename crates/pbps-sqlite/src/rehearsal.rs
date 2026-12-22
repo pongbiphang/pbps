@@ -437,11 +437,13 @@ pub struct Resolution {
 
 /// One question of a view: what [`Asks`] says it may do with `sql`.
 ///
-/// `Compiles` only prepares it, so that no question of an in-place verdict steps
-/// a view (a view over an expression that fails on some evaluations answers
-/// differently on two askings of an unchanged schema, DEC-3587.1). What a column
-/// default is asked is [`default_answered`]'s: run where the plan writes it, and
-/// compiled everywhere else, under either `asks` (#3598, #3619).
+/// `Compiles` only prepares it, so that an in-place verdict steps no view. The
+/// `LIMIT 0` select the whole resolution runs evaluated nothing where it was
+/// measured, and the view is prepared all the same, so that this verdict steps
+/// nothing but the catalog and a default its plan writes (DEC-3587.1,
+/// DEC-3619.1). What a column default is asked is [`default_answered`]'s: run
+/// where the plan writes it, and compiled everywhere else, under either `asks`
+/// (#3598, #3619).
 fn answered(scratch: &Connection, asks: Asks, sql: &str) -> Result<(), DbError> {
     match asks {
         Asks::CompilesAndOrphans => scratch.query(sql, &[]).map(drop),
