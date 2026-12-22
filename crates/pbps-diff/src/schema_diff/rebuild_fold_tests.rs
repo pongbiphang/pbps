@@ -46,6 +46,20 @@ impl Dialect for Rebuilds {
         .then_some(pbps_dialect::AddedByRebuild::Default)
     }
 
+    /// The stand-in's own words for the two changes no rebuild writes, so that a
+    /// test sees the differ say the dialect's sentence and none of its own.
+    fn no_rebuild_reason(&self, change: &Change) -> Option<String> {
+        if let Change::Column(ColumnChange::AddColumn { name, .. }) = change {
+            return (name.raw() == "rowid")
+                .then(|| "the dialect refuses to add `rowid`".to_owned());
+        }
+        if let Change::Column(ColumnChange::DropColumn { column, .. }) = change {
+            return (column.name.raw() == "rowid")
+                .then(|| "the dialect refuses to drop `rowid`".to_owned());
+        }
+        None
+    }
+
     fn needs_table_rebuild(&self, change: &Change) -> bool {
         if let Change::Column(ColumnChange::AddColumn { name, column, .. }) = change {
             return name.raw() == "rowid"
@@ -551,13 +565,7 @@ fn refused(base: &(Schema, IdsFile), declared: &(Schema, IdsFile), table: &str) 
 fn a_change_of_name_or_column_beside_a_rebuild_is_refused_by_name() {
     let plain = edited(AB, |_| {});
     let held = edited(AB, |t| unique(t, "b"));
-    // The add or drop is itself what only a rebuild makes.
-    let not_built = |said: &str| {
-        format!(
-            "the plan would {said}, and the table rebuild that would write that is not built \
-             yet (#3544)"
-        )
-    };
+    // The refusal is the dialect's own sentence, whole and alone.
     let c = |edit: fn(&mut Column)| {
         let mut declared = side(&[(
             "t",
@@ -676,11 +684,11 @@ fn a_change_of_name_or_column_beside_a_rebuild_is_refused_by_name() {
     )]);
     assert_eq!(
         refused(&plain, &rowid, "t"),
-        not_built("add the column `rowid`")
+        "the dialect refuses to add `rowid`"
     );
     assert_eq!(
         refused(&rowid, &plain, "t"),
-        not_built("drop the column `rowid`")
+        "the dialect refuses to drop `rowid`"
     );
     // Beside a column only a rebuild could add, one that is the rebuild's to
     // write (`NOT NULL`, no default, or a default `ADD COLUMN` refuses) is not
@@ -1883,13 +1891,17 @@ fn a_renamed_column_is_no_move_and_a_column_only_a_rebuild_drops_is() {
         table_was: None,
     });
     assert_eq!(moved(&rename, &Rebuilds), None);
+    // The table and the dialect's own words come from one answer.
     let drop_of = |column: &str| {
         Change::Column(ColumnChange::DropColumn {
             uid: uid.clone(),
             column: t.column(column),
         })
     };
-    assert_eq!(moved(&drop_of("rowid"), &Rebuilds), Some(&t));
+    assert_eq!(
+        moved(&drop_of("rowid"), &Rebuilds),
+        Some((&t, "the dialect refuses to drop `rowid`".to_owned()))
+    );
     // Negative: an ordinary drop is the engine's own, and moves nothing.
     assert_eq!(moved(&drop_of("b"), &Rebuilds), None);
 }

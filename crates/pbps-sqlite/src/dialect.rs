@@ -231,6 +231,10 @@ impl Dialect for Sqlite {
         crate::emit::need::written_by_the_rebuild(change, after)
     }
 
+    fn no_rebuild_reason(&self, change: &pbps_model::Change) -> Option<String> {
+        crate::emit::need::no_rebuild_reason(change)
+    }
+
     fn rebuild_performs(&self, change: &pbps_model::Change) -> bool {
         crate::emit::table_rebuild::performs(change)
     }

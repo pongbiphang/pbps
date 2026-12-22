@@ -5,14 +5,18 @@ use pbps_model::{Column, ColumnChange, ColumnName, TableName, ValueSource};
 
 use super::need;
 use super::{
-    Form, Gate, Sql, allowed, closed, is_rowid_name, local, needs_rebuild, qualified, rebuild,
-    statement,
+    Form, Gate, Sql, allowed, closed, is_rowid_name, local, needs_rebuild, qualified, statement,
 };
 use crate::dialect::Sqlite;
 use crate::types;
-use crate::validate::{self, not_built, unsupported};
+use crate::validate::{self, invalid, not_built, unsupported};
 
 pub(super) fn emit(dialect: &Sqlite, gate: Gate, change: &ColumnChange) -> Sql {
+    // A column named like the rowid is refused by the engine and by no rebuild
+    // either: it is never "planned against a database" (DEC-3544.10).
+    if let Some(why) = need::no_rebuild_reason_of(change) {
+        return Err(invalid(why));
+    }
     // What no statement does is the rebuild's, and one function says which.
     if let Some(why) = need::column(change) {
         return Err(needs_rebuild(&why));
@@ -136,9 +140,7 @@ fn rename(
     let at = qualified(table)?;
     allowed(dialect, gate, Form::RenameColumn, "renaming a column")?;
     if is_rowid_name(from.raw()) || is_rowid_name(to.raw()) {
-        return Err(rebuild(
-            "renaming a column to or from rowid, _rowid_ or oid, which SQLite refuses",
-        ));
+        return Err(invalid(need::rowid_rename_refusal()));
     }
     let sql = [
         "ALTER TABLE ",

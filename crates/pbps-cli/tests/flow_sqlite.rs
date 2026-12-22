@@ -2445,10 +2445,28 @@ fn dropped(p: &SqliteProject, object: &str) {
     assert_eq!(code(&out), 0, "{}", stderr(&out));
 }
 
-fn not_built(said: &str) -> String {
+/// The refusal of a column named like the rowid, whole (DEC-3544.10): the
+/// engine's fact, and what a rebuild would do to the readers of the name. No
+/// route, no promise of a later plan.
+fn no_rebuild_for(change: &str, column: &str) -> String {
+    let (verb, with, reads) = if change == "add" {
+        (
+            "adding",
+            "with",
+            "the column where it read the row's number",
+        )
+    } else {
+        (
+            "dropping",
+            "without",
+            "the row's number where it read the column",
+        )
+    };
     format!(
-        "the plan would {said}, and the table rebuild that would write that is not built yet \
-         (#3544) (DEC-2950.42)"
+        "{verb} the column `main.t.{column}`: SQLite refuses to {change} a column named rowid, \
+         _rowid_ or oid, and no rebuild is planned for it, because in a table rebuilt {with} such \
+         a column a check, an index predicate, a view or a trigger of the table that spells the \
+         name reads {reads} (DEC-3544.10)"
     )
 }
 
@@ -3281,7 +3299,7 @@ fn a_refusal_beside_a_column_change_promises_no_route() {
     let rowid = format!("{both}  rowid: {{type: integer}}\n");
     declare(&p, &[("t", &rowid, "")], &[]);
     assert_eq!(code(&p.pbps(&["plan"])), 0);
-    refused_against_the_database(&p, &not_built("add the column `rowid`"));
+    refused_against_the_database(&p, &no_rebuild_for("add", "rowid"));
     let p = SqliteProject::new("route-drop-rowid");
     std::fs::File::create(&p.db).unwrap();
     exec_sqlite(
@@ -3295,7 +3313,7 @@ fn a_refusal_beside_a_column_change_promises_no_route() {
     committed(&p);
     declare(&p, &[("t", "", "")], &[]);
     dropped(&p, "main.t.rowid");
-    refused_beside(&p, &not_built("drop the column `rowid`"));
+    refused_beside(&p, &no_rebuild_for("drop", "rowid"));
 
     // A column replaced under its name by one only a rebuild could add: the
     // table's only column has no order the engine performs. (One `ADD COLUMN`
@@ -3305,6 +3323,71 @@ fn a_refusal_beside_a_column_change_promises_no_route() {
     let now = "columns:\n  k: {type: text, default: CURRENT_TIMESTAMP}\n";
     let p = replaced_column("route-sole", was, without, now, "k");
     refused_against_the_database(&p, "replaces every one of its columns");
+}
+
+/// A column named `rowid`, `_rowid_` or `oid` is refused when added or dropped,
+/// alone and beside a rebuild, with the engine's fact and what a rebuild would do
+/// to the readers of the name, and with no route and no "not built yet"
+/// (DEC-3544.10). The offline plan says it first where a baseline is committed;
+/// the connected plan, which an offline refusal leaves no identity for, is
+/// reached through a baseline that is not committed, as the rows above are.
+/// Negatives: an ordinary column beside the same unique is planned and is given
+/// none of these words, and a table created with such a column is planned,
+/// applied and verified (no refusal exists for it).
+#[test]
+fn a_column_named_like_the_rowid_is_refused_by_the_engines_fact() {
+    let ab = "  a: {type: integer}\n  b: {type: text}\n";
+    for name in ["rowid", "_rowid_", "oid", "RowId"] {
+        let added = format!("{ab}  {name}: {{type: integer}}\n");
+        for (rest, beside) in [("", "alone"), (UNIQUE_B, "beside a rebuild")] {
+            let said = no_rebuild_for("add", name);
+            // Offline, against the committed baseline.
+            let p = a_and_b(&format!("rowid-off-{name}-{}", rest.len()), "");
+            declare(&p, &[("t", &added, rest)], &[]);
+            let out = p.pbps(&["plan"]);
+            let text = format!("{}{}", stdout(&out), stderr(&out));
+            assert_ne!(code(&out), 0, "{name} {beside}: {text}");
+            assert!(text.contains(&said), "{name} {beside}: {text}");
+            assert!(!text.contains("not built yet"), "{name} {beside}: {text}");
+            // Against the database.
+            let p = built_from(&format!("rowid-db-{name}-{}", rest.len()), &[("t", ab, "")]);
+            declare(&p, &[("t", &added, rest)], &[]);
+            assert_eq!(code(&p.pbps(&["plan"])), 0, "{name} {beside}");
+            refused_against_the_database(&p, &said);
+        }
+        // A drop, alone and beside a rebuild.
+        for (rest, beside) in [("", "alone"), (UNIQUE_B, "beside a rebuild")] {
+            let p = built_from(
+                &format!("rowid-drop-{name}-{}", rest.len()),
+                &[("t", &added, "")],
+            );
+            committed(&p);
+            declare(&p, &[("t", ab, rest)], &[]);
+            dropped(&p, &format!("main.t.{name}"));
+            refused_beside(&p, &no_rebuild_for("drop", name));
+            let _ = beside;
+        }
+    }
+    // An ordinary column beside the same unique is no such refusal.
+    let p = a_and_b("rowid-ordinary", "");
+    declare(
+        &p,
+        &[("t", &format!("{ab}  c: {{type: integer}}\n"), UNIQUE_B)],
+        &[],
+    );
+    one_plan(&p, "ordinary.plan.json", "constraint,table-rebuild");
+    // A table created with such a column is planned, applied and verified.
+    let p = SqliteProject::new("rowid-created");
+    declare(
+        &p,
+        &[("t", "  rowid: {type: integer}\n  oid: {type: text}\n", "")],
+        &[],
+    );
+    assert_eq!(code(&p.pbps(&["plan"])), 0);
+    let boot = p.pbps(&["bootstrap", "--db", p.db_str(), "--create"]);
+    assert_eq!(code(&boot), 0, "{}", stderr(&boot));
+    let verified = p.pbps(&["verify", "--db", p.db_str()]);
+    assert_eq!(code(&verified), 0, "{}", stderr(&verified));
 }
 
 /// Negatives of the refusals above: over the same names and columns, each
@@ -9031,7 +9114,7 @@ fn a_required_column_is_still_refused_where_something_else_asks_the_rebuild() {
         &[],
     );
     assert_eq!(code(&p.pbps(&["plan"])), 0);
-    refused_against_the_database(&p, &not_built("add the column `rowid`"));
+    refused_against_the_database(&p, &no_rebuild_for("add", "rowid"));
     // A required column replacing a dropped one under its name: the rebuild
     // would write the name twice, which the emitter refuses by that fact
     // (DEC-3544.3), as for any column only a rebuild adds.
@@ -10362,7 +10445,7 @@ fn an_offline_plan_of_a_rename_beside_a_rebuild_says_it_needs_a_database() {
 /// is planned.
 #[test]
 fn a_rename_to_or_from_a_rowid_name_is_refused_alike_beside_a_rebuild() {
-    let words = "renaming a column to or from rowid, _rowid_ or oid, which SQLite refuses yet";
+    let words = "renaming a column to or from rowid, _rowid_ or oid: SQLite refuses to rename a column to or from such a name, and no rebuild is planned for it";
     for name in ["rowid", "oid"] {
         for retype in [false, true] {
             let declare = |p: &SqliteProject, stage: Stage| {
