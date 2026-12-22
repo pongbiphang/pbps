@@ -78,6 +78,13 @@ class Sources(Fixture):
                            mod__inner="#[test] #[ignore] fn r#fn() {}\n")
         self.assertEqual(found, {"r#type::t", "r#mod::inner::r#fn"})
 
+    def test_every_spelling_of_the_attribute_and_of_a_name_is_one(self):
+        found = self.names(live="mod a;\nmod c;\n#[test] fn inner() { #![ignore] }\n",
+                           a="#[test] #[ignore /* why */] fn comment() {}\n#[test] #[r#ignore] fn r#raw() {}\n",
+                           c="mod /* why */ b /* here */ ;\n",
+                           c__b="#[test] #[ignore // why\n = \"x\"] fn line() {}\n")
+        self.assertEqual(found, {"inner", "a::comment", "a::raw", "c::b::line"})
+
     def test_a_module_is_read_from_its_file_on_every_platform(self):
         leaf = "#[test] #[ignore] fn {}() {{}}\n"
         found = self.names(live='#[cfg_attr(unix, path = "linux.rs")] mod m;\n'

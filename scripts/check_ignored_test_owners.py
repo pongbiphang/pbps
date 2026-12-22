@@ -24,9 +24,10 @@ import sys
 import ignored_test_inventory as inventory
 
 # A module file with none of these holds no ignored test and leads to no other file.
-# Many are such, and reading a file's tokens takes far longer than this search.
-IGNORE = r"\bignore\s*[\]=,)]"
-RELEVANT = re.compile(IGNORE + r"|\bon_both_servers\b|\binclude\s*!|\bmod\s+(?:r#)?\w+\s*;")
+# Many are such, and reading a file's tokens takes far longer than this search. What
+# it lets through is only read in full; `/` stands for a comment between two tokens.
+IGNORE = r"\bignore\s*[\]=,)/]"
+RELEVANT = re.compile(IGNORE + r"|\bon_both_servers\b|\binclude\s*[!/]|\bmod\b[^;{]*;")
 
 
 def groups(tokens, start, end):
@@ -65,8 +66,8 @@ def written(tokens):
     while i < len(tokens):
         if tokens[i:i + 2] == ["macro_rules", "!"]:
             i = inventory.skip_balanced(tokens, i + 3)
-        elif tokens[i] == "#" and tokens[i + 1:i + 2] == ["["]:
-            close = inventory.skip_balanced(tokens, i + 1)
+        elif tokens[i] == "#" and "[" in (following := tokens[i + 1:i + 3]) and following[0] in ("[", "!"):
+            close = inventory.skip_balanced(tokens, i + 1 + following.index("["))
             count += "ignore" in tokens[i:close]
             i = close
         else:

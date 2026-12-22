@@ -483,6 +483,13 @@ RUST_TOKEN = re.compile(r"""\s+|//[^\n]*
     |(?P<word>(?:r\#)?[A-Za-z_][A-Za-z_0-9]*|[0-9]+)
     |(?P<other>.)""", re.S | re.X)
 
+# `r#name` is `name`, and rustc prints it so, unless `name` is reserved. Measured with
+# rustc on edition 2024, the workspace's; the four that cannot be raw are not in it.
+RESERVED = frozenset(
+    "abstract as async await become box break const continue do dyn else enum extern false final fn for gen if impl "
+    "in let loop macro match mod move mut override priv pub ref return static struct trait true try type typeof "
+    "unsafe unsized use virtual where while yield".split())
+
 
 def rust_tokens(source):
     """Lex witnesses, not Rust items/cfgs; Cargo supplies compiled case names."""
@@ -493,7 +500,8 @@ def rust_tokens(source):
         token = RUST_TOKEN.match(source, i)
         kind, i = token.lastgroup, token.end()
         if kind == "word":
-            result.append(token[0])
+            plain = token[0].removeprefix("r#")
+            result.append(token[0] if plain in RESERVED else plain)
         elif kind == "other":
             require(token[0] != '"', "unterminated Rust string")
             result.append(token[0])
