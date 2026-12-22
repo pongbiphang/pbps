@@ -49,6 +49,33 @@ def run(*args, codes=(0,), timeout=90, **kwargs):
     return result
 
 
+def fetch(image, attempts=3, timeout=600, pause=20):
+    """Make a pinned image local before any command is timed against it.
+
+    `docker create` fetches an image the host lacks, inside the deadline of
+    the command itself, and once: a registry that answers slowly then reads as
+    a command that hung (#3616). The fetch is its own call here, with its own
+    deadline and attempts. An image already present is not asked for again,
+    so a run that needs nothing from the registry does not wait on it.
+
+    Present, absent and unreadable are three answers. `docker image ls -q`
+    exits 0 with the image's id when the host holds it and 0 with nothing
+    when it does not; a daemon that cannot answer exits otherwise, and that
+    is raised as it is. `docker image inspect` exits 1 for both an absent
+    image and an unreachable daemon, so it cannot be the question.
+    """
+    if run("docker", "image", "ls", "-q", image).stdout.strip():
+        return
+    for attempt in range(1, attempts + 1):
+        try:
+            run("docker", "pull", image, timeout=timeout)
+            return
+        except RuntimeError as error:
+            if attempt == attempts:
+                raise RuntimeError(f"could not fetch {image} in {attempts} attempts: {error}") from None
+            time.sleep(pause)
+
+
 def digest(path):
     with Path(path).open("rb") as source:
         return hashlib.file_digest(source, "sha256").hexdigest()
@@ -121,6 +148,7 @@ def linux_engine(engine, root, network):
         port = 1433
         (root / "mssql.conf").write_text(
             "[network]\ntlscert = /tmp/peer.pem\ntlskey = /tmp/peer.key\nforceencryption = 1\n")
+    fetch(image)
     try:
         run("docker", "create", "--name", name, "--network", network,
             "--network-alias", "pbps-db", "--user", "0", "--memory", "3g",
