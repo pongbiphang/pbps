@@ -152,7 +152,9 @@ def delete_rows(n):
         extra = ""
         if i + 1 < n:
             extra += f"foreign_keys:\n  fk_{i}:\n    columns: [c0]\n    references: main.t{i + 1}(id)\n"
-        body = "".join(f"    {k}: {{c0: 1}}\n" for k in rows)
+        # A row references the row of the same key in the next table, so the
+        # rows left after the delete still reference rows that exist.
+        body = "".join(f"    {k}: {{c0: {k}}}\n" for k in rows)
         return table_text(f"t{i}", extra + f"data:\n  mode: exact\n  rows:\n{body}")
 
     return Fixture(
