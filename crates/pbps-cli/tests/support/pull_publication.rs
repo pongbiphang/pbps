@@ -3,12 +3,10 @@ use super::{Demo, OwnDatabase, code, on_server, stderr, stdout};
 use std::collections::BTreeMap;
 use std::path::{Path, PathBuf};
 
+use crate::cli_helpers::schema;
+
 fn ok(out: std::process::Output) {
     assert_eq!(code(&out), 0, "{}{}", stdout(&out), stderr(&out));
-}
-
-fn schema(pg: bool) -> &'static str {
-    if pg { "app" } else { "dbo" }
 }
 
 fn prepared(server: &str, pg: bool, name: &str) -> (OwnDatabase, Demo) {

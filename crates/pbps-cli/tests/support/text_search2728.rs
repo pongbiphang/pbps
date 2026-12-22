@@ -9,19 +9,18 @@
 use super::rehearsal2379::{Fixture, Kind, Options};
 use super::{
     Demo, OwnDatabase, apply_plan, approved_apply, code, on_server, plan_checksum, scalar, server,
-    stderr, stdout, succeeds, text_of,
+    stdout, succeeds, text_of,
 };
 use std::collections::BTreeMap;
 use std::process::Output;
+
+use crate::cli_helpers::{declare, no_changes, said};
+use crate::cli_helpers_db::mappings_of;
 
 fn servers(mut check: impl FnMut(&str, &str)) {
     for variable in ["PBPS_TEST_PG_OLD_DB", "PBPS_TEST_PG_DB"] {
         check(&std::env::var(variable).unwrap(), variable);
     }
-}
-
-fn said(output: &Output) -> String {
-    format!("{}{}", stdout(output), stderr(output))
 }
 
 fn fixture(server: &str, slug: &str) -> Fixture {
@@ -58,11 +57,6 @@ fn search_files(f: &Fixture) -> BTreeMap<String, String> {
         }
     }
     out
-}
-
-fn no_changes(out: &Output) {
-    assert_eq!(code(out), 0, "{}", said(out));
-    assert!(stdout(out).contains("No changes"), "{}", said(out));
 }
 
 fn pull(f: &Fixture) -> Output {
@@ -544,10 +538,6 @@ fn a_snapshot_after_a_declaration_is_removed_compares_the_unchanged_database_as_
         succeeds(f.d.run(&["verify", "--db", f.target()]));
         succeeds(f.d.run(&["snapshot", "--db", f.target()]));
     });
-}
-
-fn declare(d: &Demo, name: &str, text: &str) {
-    std::fs::write(d.dir.join("schema").join(name), text).unwrap();
 }
 
 const WORDS: &str = "text_search_dictionary: app.words\ntemplate: pg_catalog.snowball\n\
@@ -1184,21 +1174,6 @@ fn a_declaration_that_adopts_an_existing_object_is_recorded_and_verifies() {
         succeeds(d.run(&["verify", "--db", db]));
         no_changes(&succeeds(d.run(&["plan", "--db", db])));
     }
-}
-
-/// The mappings a configuration holds in the catalog, in the engine's order.
-fn mappings_of(db: &str, config: &str) -> String {
-    text_of(
-        db,
-        &format!(
-            "SELECT string_agg(tt.alias || '=' || d.dictname, ',' ORDER BY m.maptokentype, m.mapseqno) \
-               FROM pg_ts_config_map m \
-               JOIN pg_ts_dict d ON d.oid = m.mapdict \
-               JOIN pg_ts_config c ON c.oid = m.mapcfg \
-               JOIN ts_token_type(c.cfgparser) tt ON tt.tokid = m.maptokentype \
-              WHERE c.cfgname = '{config}'"
-        ),
-    )
 }
 
 fn options_of(db: &str, dictionary: &str) -> String {

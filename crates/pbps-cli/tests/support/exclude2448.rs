@@ -5,19 +5,11 @@
 //! column change under one) is refused by name. Each case runs on both pinned
 //! engines.
 use super::{
-    Demo, OwnDatabase, approved_apply, code, on_server, scalar, server, stderr, stdout, succeeds,
-    text_of, try_on_server,
+    Demo, OwnDatabase, approved_apply, code, on_server, scalar, server, stdout, succeeds, text_of,
+    try_on_server,
 };
 
-fn servers(mut check: impl FnMut(&str)) {
-    for variable in ["PBPS_TEST_PG_OLD_DB", "PBPS_TEST_PG_DB"] {
-        check(&std::env::var(variable).expect(variable));
-    }
-}
-
-fn said(output: &std::process::Output) -> String {
-    format!("{}{}", stdout(output), stderr(output))
-}
+use crate::cli_helpers::{said, servers};
 
 const SETUP: &str = "CREATE SCHEMA app; \
     CREATE TABLE app.booking (id integer PRIMARY KEY, room integer NOT NULL, \

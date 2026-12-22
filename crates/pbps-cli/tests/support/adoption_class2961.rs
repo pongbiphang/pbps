@@ -6,11 +6,7 @@
 //! case runs on both pinned engines.
 use super::{Demo, OwnDatabase, approved_apply, on_server, scalar, stdout, succeeds};
 
-fn servers(mut check: impl FnMut(&str)) {
-    for variable in ["PBPS_TEST_PG_OLD_DB", "PBPS_TEST_PG_DB"] {
-        check(&std::env::var(variable).expect(variable));
-    }
-}
+use crate::cli_helpers::servers;
 
 const SETUP: &str = "CREATE SCHEMA app; \
     CREATE TABLE app.ev (id integer NOT NULL, k integer NOT NULL, n integer) \

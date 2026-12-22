@@ -7,9 +7,7 @@ use serde_json::Value;
 use std::path::Path;
 use std::process::Output;
 
-fn schema(pg: bool) -> &'static str {
-    if pg { "app" } else { "dbo" }
-}
+use crate::cli_helpers::schema;
 
 /// A database of this test's own, holding `statements` (`{s}` is the schema),
 /// and a project that declares nothing yet. No command of pbps has touched

@@ -2,19 +2,9 @@
 //! DEC-3280.1): a comment on a held table, column or index is no drift for either, and a real
 //! structural drift is still refused by `snapshot` and named by `verify`. Each case runs on
 //! both pinned engines.
-use super::{
-    Demo, OwnDatabase, code, latest_snapshot, on_server, scalar, server, stderr, stdout, succeeds,
-};
+use super::{Demo, OwnDatabase, code, latest_snapshot, on_server, scalar, server, succeeds};
 
-fn servers(mut check: impl FnMut(&str)) {
-    for variable in ["PBPS_TEST_PG_OLD_DB", "PBPS_TEST_PG_DB"] {
-        check(&std::env::var(variable).expect(variable));
-    }
-}
-
-fn said(output: &std::process::Output) -> String {
-    format!("{}{}", stdout(output), stderr(output))
-}
+use crate::cli_helpers::{said, servers};
 
 /// A table with a declared (pulled) comment on one column, a plain table, and a held index on
 /// each: nothing else is commented, so every other comment below is written by hand.

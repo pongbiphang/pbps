@@ -4,6 +4,8 @@ use super::{Demo, OwnDatabase, code, on_server, stderr, stdout};
 use pbps_model::StateSnapshot;
 use std::process::Output;
 
+use crate::cli_helpers::{ok, runtime};
+
 struct PendingChild(Option<std::process::Child>);
 impl Drop for PendingChild {
     fn drop(&mut self) {
@@ -14,10 +16,6 @@ impl Drop for PendingChild {
     }
 }
 
-fn ok(out: Output) -> Output {
-    assert_eq!(code(&out), 0, "{}{}", stdout(&out), stderr(&out));
-    out
-}
 fn configure(d: &Demo, pg: bool) {
     std::fs::write(
         d.dir.join("pbps.yml"),
@@ -92,12 +90,7 @@ fn edit_snapshot(connection: &str, pg: bool, id: i64, value: &serde_json::Value)
             .unwrap();
     });
 }
-fn runtime() -> tokio::runtime::Runtime {
-    tokio::runtime::Builder::new_current_thread()
-        .enable_all()
-        .build()
-        .unwrap()
-}
+
 async fn connect(connection: &str, pg: bool) -> pbps_db::Conn {
     pbps_db::Conn::connect(
         if pg {

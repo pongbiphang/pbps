@@ -6,9 +6,10 @@
 use std::path::Path;
 
 use crate::{
-    Demo, OwnDatabase, approved_apply, as_role, code, on_server, stderr, stdout, succeeds, text_of,
-    try_on_server,
+    Demo, OwnDatabase, approved_apply, as_role, code, on_server, succeeds, text_of, try_on_server,
 };
+
+use crate::cli_helpers::said;
 
 fn servers(mut check: impl FnMut(&str, &str)) {
     for (variable, tag) in [("PBPS_TEST_PG_OLD_DB", "old"), ("PBPS_TEST_PG_DB", "new")] {
@@ -66,10 +67,6 @@ fn planned(d: &Demo, connection: &str, path: &Path) {
     succeeds(d.run(&["plan"]));
     d.commit();
     succeeds(d.run(&["plan", "--db", connection, "--out", path.to_str().unwrap()]));
-}
-
-fn said(output: &std::process::Output) -> String {
-    format!("{}{}", stdout(output), stderr(output))
 }
 
 /// The states a ledger has accepted. A failed apply adds none.

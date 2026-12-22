@@ -4,6 +4,8 @@ use super::{
     on_server, scalar, server, stderr, stdout, succeeds,
 };
 
+use crate::cli_helpers_db::executed;
+
 const ANCHOR: &str = "table: app.t\ncolumns:\n  id: {type: bigint, nullable: false}\nprimary_key: {name: pk_t, columns: [id]}\n";
 
 fn put(d: &Demo, name: &str, text: &str) {
@@ -83,13 +85,6 @@ const WITNESS: &str = "CREATE SCHEMA witness; CREATE SEQUENCE witness.executed; 
     WHERE schema_name = 'app') THEN PERFORM nextval('witness.executed'); END IF; END $$; \
     CREATE EVENT TRIGGER count_key_ddl ON ddl_command_end \
     WHEN TAG IN ('CREATE TABLE', 'ALTER TABLE') EXECUTE FUNCTION witness.count_ddl();";
-
-fn executed(connection: &str) -> i64 {
-    scalar(
-        connection,
-        "SELECT CASE WHEN is_called THEN last_value ELSE 0 END FROM witness.executed",
-    )
-}
 
 #[test]
 #[ignore = "needs live PostgreSQL 16 and 18; set PBPS_TEST_PG_DB and PBPS_TEST_PG_OLD_DB"]

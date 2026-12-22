@@ -3,10 +3,9 @@ use super::{Demo, OwnDatabase, code, on_server, stderr, stdout};
 use std::path::Path;
 use std::process::{Command, Output};
 
-fn ok(out: Output) -> Output {
-    assert_eq!(code(&out), 0, "{}{}", stdout(&out), stderr(&out));
-    out
-}
+pub(super) use crate::cli_helpers::ledger;
+use crate::cli_helpers::ok;
+
 pub(super) fn git(root: &Path, args: &[&str]) -> String {
     let out = Command::new("git")
         .arg("-C")
@@ -81,13 +80,7 @@ pub(super) fn apply(
     }
     d.run(&args)
 }
-pub(super) fn ledger(pg: bool) -> &'static str {
-    if pg {
-        "public.__pbps_state"
-    } else {
-        "dbo.__pbps_state"
-    }
-}
+
 pub(super) fn records(connection: &str, pg: bool) -> Vec<(i64, String, Option<String>)> {
     tokio::runtime::Builder::new_current_thread()
         .enable_all()

@@ -7,19 +7,9 @@
 //! refused at `validate`, a filter that does not fit fails the apply and leaves
 //! the old index and its rows, and a shape this model does not hold is left out
 //! of the pull by name. Each case runs on both pinned engines.
-use super::{
-    Demo, OwnDatabase, approved_apply, code, on_server, scalar, server, stderr, stdout, succeeds,
-};
+use super::{Demo, OwnDatabase, approved_apply, code, on_server, scalar, server, stdout, succeeds};
 
-fn servers(mut check: impl FnMut(&str)) {
-    for variable in ["PBPS_TEST_PG_OLD_DB", "PBPS_TEST_PG_DB"] {
-        check(&std::env::var(variable).expect(variable));
-    }
-}
-
-fn said(output: &std::process::Output) -> String {
-    format!("{}{}", stdout(output), stderr(output))
-}
+use crate::cli_helpers::{said, servers};
 
 /// How many of the index's keys at `attnum` carry exactly this `attoptions`
 /// entry: the options are the key's, not the index's `reloptions`.

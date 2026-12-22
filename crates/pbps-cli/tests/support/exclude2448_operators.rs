@@ -5,12 +5,9 @@
 //! commutative boolean operator of its GiST class) on a confined scratch.
 
 use super::rehearsal2379::{Fixture, Kind, Options};
-use super::{Pg, code, on_server, scalar, stderr, stdout, succeeds};
-use std::process::Output;
+use super::{Pg, code, on_server, scalar, stdout, succeeds};
 
-fn said(output: &Output) -> String {
-    format!("{}{}", stdout(output), stderr(output))
-}
+use crate::cli_helpers::said;
 
 const PACKAGES: &str = "CREATE SCHEMA IF NOT EXISTS ext; CREATE EXTENSION pg_trgm SCHEMA ext";
 

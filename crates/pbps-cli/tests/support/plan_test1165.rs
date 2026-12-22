@@ -8,6 +8,8 @@ use std::{
     time::{Duration, Instant},
 };
 
+use crate::cli_helpers::phase;
+
 struct Project(Demo);
 impl Project {
     fn new() -> Self {
@@ -201,14 +203,7 @@ fn engine(v: &Value, old: bool) {
             .starts_with("sha256:")
     );
 }
-fn phase<'a>(v: &'a Value, name: &str) -> &'a Value {
-    v["data"]["phases"]
-        .as_array()
-        .unwrap()
-        .iter()
-        .find(|p| p["phase"] == name)
-        .unwrap()
-}
+
 fn identities(v: &Value) {
     for o in std::iter::once(&v["data"]).chain(v["data"]["phases"].as_array().unwrap()) {
         for (key, val) in o.as_object().unwrap() {

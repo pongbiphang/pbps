@@ -7,14 +7,10 @@
 //! cluster; the move runs on the server scratch as E's does.
 
 use super::rehearsal2379::{Fixture, Kind, Options};
-use super::{
-    Pg, code, on_each_server, on_server, scalar, stderr, stdout, succeeds, text_of, try_on_server,
-};
+use super::{Pg, code, on_each_server, on_server, scalar, succeeds, text_of, try_on_server};
 use std::process::Output;
 
-fn said(output: &Output) -> String {
-    format!("{}{}", stdout(output), stderr(output))
-}
+use crate::cli_helpers::{no_changes, said};
 
 /// The packages' own text, run on the target and on the scratch.
 const PACKAGES: &str = "CREATE SCHEMA IF NOT EXISTS ext; \
@@ -106,11 +102,6 @@ fn table_file(f: &Fixture) -> String {
 
 fn saved(f: &Fixture) -> pbps_model::SavedPlan {
     serde_json::from_slice(&std::fs::read(f.artifact()).unwrap()).unwrap()
-}
-
-fn no_changes(out: &Output) {
-    assert_eq!(code(out), 0, "{}", said(out));
-    assert!(stdout(out).contains("No changes"), "{}", said(out));
 }
 
 /// The table as pulled, with one more index declared.

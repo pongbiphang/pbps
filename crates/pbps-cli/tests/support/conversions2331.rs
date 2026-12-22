@@ -4,25 +4,14 @@ use super::{
     old_server, on_server, plan_checksum, scalar, server, stderr, stdout, succeeds, try_on_server,
 };
 use pbps_model::IdsFile;
-use std::io::Write as _;
+
 use std::process::{Command, Output, Stdio};
+
+use crate::cli_helpers::with_stdin;
+use crate::cli_helpers_db::executed;
 
 const TEXT: &str = "table: app.t\ncolumns:\n  id: {type: bigint, nullable: false}\n  amount: {type: text}\nprimary_key: {name: pk_t, columns: [id]}\n";
 const INTEGER: &str = "table: app.t\ncolumns:\n  id: {type: bigint, nullable: false}\n  amount: {type: integer}\nprimary_key: {name: pk_t, columns: [id]}\n";
-
-fn with_stdin(d: &Demo, args: &[&str], input: &[u8]) -> Output {
-    let mut child = Command::new(BIN)
-        .arg("--project")
-        .arg(&d.dir)
-        .args(args)
-        .stdin(Stdio::piped())
-        .stdout(Stdio::piped())
-        .stderr(Stdio::piped())
-        .spawn()
-        .unwrap();
-    child.stdin.take().unwrap().write_all(input).unwrap();
-    child.wait_with_output().unwrap()
-}
 
 fn ids_bytes(d: &Demo) -> Vec<u8> {
     crate::idtree::snapshot(&d.dir)
@@ -457,13 +446,6 @@ const WITNESS: &str = "CREATE SCHEMA witness; CREATE SEQUENCE witness.executed; 
     THEN PERFORM nextval('witness.executed'); END IF; END $$; \
     CREATE EVENT TRIGGER count_conversion_ddl ON ddl_command_end WHEN TAG IN ('ALTER TABLE') \
     EXECUTE FUNCTION witness.count_ddl();";
-
-fn executed(connection: &str) -> i64 {
-    scalar(
-        connection,
-        "SELECT CASE WHEN is_called THEN last_value ELSE 0 END FROM witness.executed",
-    )
-}
 
 #[test]
 #[ignore = "needs live PostgreSQL 16 and 18; set PBPS_TEST_PG_DB and PBPS_TEST_PG_OLD_DB"]

@@ -1,24 +1,10 @@
 use super::{
-    BIN, Demo, OwnDatabase, approved_apply, bootstrapped_demo, code, connected_artifact,
-    old_server, on_server, plan_checksum, scalar, server, stderr, stdout, succeeds,
+    Demo, OwnDatabase, approved_apply, bootstrapped_demo, code, connected_artifact, old_server,
+    on_server, plan_checksum, scalar, server, stderr, stdout, succeeds,
 };
 use pbps_model::{IdsFile, SavedPlan};
-use std::io::Write as _;
-use std::process::{Command, Output, Stdio};
 
-fn with_stdin(d: &Demo, args: &[&str], input: &[u8]) -> Output {
-    let mut child = Command::new(BIN)
-        .arg("--project")
-        .arg(&d.dir)
-        .args(args)
-        .stdin(Stdio::piped())
-        .stdout(Stdio::piped())
-        .stderr(Stdio::piped())
-        .spawn()
-        .unwrap();
-    child.stdin.take().unwrap().write_all(input).unwrap();
-    child.wait_with_output().unwrap()
-}
+use crate::cli_helpers::with_stdin;
 
 #[test]
 fn blank_non_utf8_and_competing_stdin_requirements_are_usage_errors_before_recording() {

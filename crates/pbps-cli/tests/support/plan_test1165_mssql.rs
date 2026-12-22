@@ -14,6 +14,8 @@ use std::{
     time::{Duration, Instant},
 };
 
+use crate::cli_helpers::phase;
+
 struct Project(Demo);
 impl Project {
     fn new() -> Self {
@@ -159,14 +161,6 @@ impl Drop for Project {
     }
 }
 
-fn phase<'a>(v: &'a Value, name: &str) -> &'a Value {
-    v["data"]["phases"]
-        .as_array()
-        .unwrap()
-        .iter()
-        .find(|p| p["phase"] == name)
-        .unwrap()
-}
 fn findings(v: &Value) -> Vec<String> {
     v["data"]["phases"]
         .as_array()

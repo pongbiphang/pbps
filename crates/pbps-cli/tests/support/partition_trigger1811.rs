@@ -5,18 +5,14 @@
 //! pull is a clone whose enabled mode differs from its parent's, and the one
 //! thing still refused at validation is an own trigger named as the parent's
 //! row trigger. Each case runs on both pinned engines.
-use super::{
-    Demo, OwnDatabase, approved_apply, code, on_server, scalar, server, stderr, stdout, succeeds,
-};
+use super::{Demo, OwnDatabase, approved_apply, code, on_server, scalar, server, stdout, succeeds};
+
+use crate::cli_helpers::said;
 
 fn servers(mut check: impl FnMut(&str, &str)) {
     for (variable, tag) in [("PBPS_TEST_PG_OLD_DB", "old"), ("PBPS_TEST_PG_DB", "new")] {
         check(&std::env::var(variable).expect(variable), tag);
     }
-}
-
-fn said(output: &std::process::Output) -> String {
-    format!("{}{}", stdout(output), stderr(output))
 }
 
 const FUNCTION: &str = "function: app.f()\ndefinition: |-\n  () RETURNS trigger LANGUAGE plpgsql \

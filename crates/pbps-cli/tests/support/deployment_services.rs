@@ -3,6 +3,8 @@ use super::{Demo, OwnDatabase, code, on_server, stderr, stdout};
 use sha2::{Digest as _, Sha256};
 use std::process::{Command, Output};
 
+use crate::cli_helpers::ok;
+
 // Optional local differential run against the preserved pre-extraction binary.
 // CI uses the shipped binary through the ordinary Demo helper.
 fn run(d: &Demo, args: &[&str]) -> Output {
@@ -15,11 +17,6 @@ fn run(d: &Demo, args: &[&str]) -> Output {
         .args(args)
         .output()
         .unwrap()
-}
-
-fn ok(out: Output) -> Output {
-    assert_eq!(code(&out), 0, "{}{}", stdout(&out), stderr(&out));
-    out
 }
 
 fn declaration(pg: bool, extra: &str) -> String {

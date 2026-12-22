@@ -2,19 +2,9 @@
 //! pull holds it with no limitation and an empty re-plan, a bootstrap and a declared
 //! create build the same index, and a declaration that names the default class, or a type
 //! GIN has no class for, is refused by name. Each case runs on both pinned engines.
-use super::{
-    Demo, OwnDatabase, approved_apply, code, on_server, scalar, server, stderr, stdout, succeeds,
-};
+use super::{Demo, OwnDatabase, approved_apply, code, on_server, scalar, server, stdout, succeeds};
 
-fn servers(mut check: impl FnMut(&str)) {
-    for variable in ["PBPS_TEST_PG_OLD_DB", "PBPS_TEST_PG_DB"] {
-        check(&std::env::var(variable).expect(variable));
-    }
-}
-
-fn said(output: &std::process::Output) -> String {
-    format!("{}{}", stdout(output), stderr(output))
-}
+use crate::cli_helpers::{said, servers};
 
 const SETUP: &str = "CREATE SCHEMA app; \
     CREATE TABLE app.doc (id integer PRIMARY KEY, title text, tsv tsvector, d jsonb); \

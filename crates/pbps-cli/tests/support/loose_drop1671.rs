@@ -8,20 +8,8 @@ use super::{
     Demo, OwnDatabase, approved_apply, on_server, scalar, stderr, stdout, succeeds, text_of,
 };
 
-fn servers(mut check: impl FnMut(&str)) {
-    for variable in ["PBPS_TEST_PG_OLD_DB", "PBPS_TEST_PG_DB"] {
-        check(&std::env::var(variable).expect(variable));
-    }
-}
-
-/// A project over the database as it stands, with its identities adopted.
-fn adopt(name: &str, connection: &str) -> Demo {
-    let d = Demo::new(name);
-    succeeds(d.run(&["pull", "--db", connection]));
-    d.commit();
-    succeeds(d.run(&["baseline", "--db", connection, "--reason", "adopt"]));
-    d
-}
+use crate::cli_helpers::servers;
+use crate::cli_helpers_db::adopt;
 
 /// Plans the declarations against the database, applies the plan, and holds the
 /// database to them: verified, and nothing left to plan. The script it ran.

@@ -4,18 +4,16 @@
 //! by name because nothing plans them yet. Each case runs on both pinned engines.
 
 use super::rehearsal2379::{Fixture, Kind, Options};
-use super::{ClusterRoles, Demo, OwnDatabase, code, on_server, server, stderr, stdout, succeeds};
+use super::{ClusterRoles, Demo, OwnDatabase, code, on_server, server, stdout, succeeds};
 use std::collections::BTreeMap;
 use std::process::Output;
+
+use crate::cli_helpers::{no_changes, said};
 
 fn servers(mut check: impl FnMut(&str, &str)) {
     for variable in ["PBPS_TEST_PG_OLD_DB", "PBPS_TEST_PG_DB"] {
         check(&std::env::var(variable).unwrap(), variable);
     }
-}
-
-fn said(output: &Output) -> String {
-    format!("{}{}", stdout(output), stderr(output))
 }
 
 fn fixture(server: &str, slug: &str) -> Fixture {
@@ -42,11 +40,6 @@ fn sequence_files(f: &Fixture) -> BTreeMap<String, String> {
         }
     }
     out
-}
-
-fn no_changes(out: &Output) {
-    assert_eq!(code(out), 0, "{}", said(out));
-    assert!(stdout(out).contains("No changes"), "{}", said(out));
 }
 
 fn pull(f: &Fixture) -> Output {

@@ -4,14 +4,7 @@ use pbps_model::RowChange;
 use pbps_model::{Change, DataMode, SavedPlan};
 use std::process::Output;
 
-fn ok(out: Output) -> Output {
-    assert_eq!(code(&out), 0, "{}{}", stdout(&out), stderr(&out));
-    out
-}
-
-fn schema(pg: bool) -> &'static str {
-    if pg { "app" } else { "dbo" }
-}
+use crate::cli_helpers::{ok, schema};
 
 fn prepare(d: &Demo, connection: &str, pg: bool, key_only: bool, empty: bool) {
     if pg {

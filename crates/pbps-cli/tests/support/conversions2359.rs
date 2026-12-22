@@ -5,11 +5,12 @@
 //! of them; a key the plan would leave between two types the engine cannot
 //! join is refused by `plan` by name. Every case runs on PostgreSQL 16 and 18.
 use super::{
-    BIN, Demo, OwnDatabase, approved_apply, code, connected_artifact, old_server, on_server,
-    scalar, server, stderr, stdout, succeeds,
+    Demo, OwnDatabase, approved_apply, code, connected_artifact, old_server, on_server, scalar,
+    server, stderr, stdout, succeeds,
 };
-use std::io::Write as _;
-use std::process::{Command, Output, Stdio};
+
+use crate::cli_helpers::with_stdin;
+use crate::cli_helpers_db::executed;
 
 const PARENT: &str = "table: app.p\ncolumns:\n  id: {type: text, nullable: false}\nprimary_key: {name: pk_p, columns: [id]}\n";
 const CHILD: &str = "table: app.c\ncolumns:\n  id: {type: bigint, nullable: false}\n  pid: {type: text}\nprimary_key: {name: pk_c, columns: [id]}\nforeign_keys:\n  fk_c_p:\n    columns: [pid]\n    references: app.p(id)\n";
@@ -18,20 +19,6 @@ const GATE: &[&str] = &["--allow", "destructive,narrowing,constraint"];
 
 fn servers() -> [(i32, String); 2] {
     [(16, old_server()), (18, server())]
-}
-
-fn with_stdin(d: &Demo, args: &[&str], input: &[u8]) -> Output {
-    let mut child = Command::new(BIN)
-        .arg("--project")
-        .arg(&d.dir)
-        .args(args)
-        .stdin(Stdio::piped())
-        .stdout(Stdio::piped())
-        .stderr(Stdio::piped())
-        .spawn()
-        .unwrap();
-    child.stdin.take().unwrap().write_all(input).unwrap();
-    child.wait_with_output().unwrap()
 }
 
 fn convert(d: &Demo, column: &str, using: &str) {
@@ -107,13 +94,6 @@ const WITNESS: &str = "CREATE SCHEMA witness; CREATE SEQUENCE witness.executed; 
     THEN PERFORM nextval('witness.executed'); END IF; END $$; \
     CREATE EVENT TRIGGER count_key_ddl ON ddl_command_end WHEN TAG IN ('ALTER TABLE') \
     EXECUTE FUNCTION witness.count_ddl();";
-
-fn executed(connection: &str) -> i64 {
-    scalar(
-        connection,
-        "SELECT CASE WHEN is_called THEN last_value ELSE 0 END FROM witness.executed",
-    )
-}
 
 /// The plan, as a person reads it: the key is down before and up after.
 fn shows_the_key_rebuilt(plan: &str) -> bool {

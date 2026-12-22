@@ -10,6 +10,8 @@ use super::*;
 use std::collections::BTreeSet;
 use std::time::{Duration, Instant};
 
+use crate::cli_helpers::said;
+
 const LIMIT: Duration = Duration::from_secs(90);
 
 #[path = "docker_events2616.rs"]
@@ -609,10 +611,6 @@ fn remaining_containers() -> Vec<String> {
         .lines()
         .map(str::to_owned)
         .collect()
-}
-
-fn said(output: &Output) -> String {
-    format!("{}{}", stdout(output), stderr(output))
 }
 
 fn spellings(record: &serde_json::Value) -> Vec<String> {

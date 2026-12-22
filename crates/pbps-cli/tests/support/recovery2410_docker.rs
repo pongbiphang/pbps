@@ -10,6 +10,8 @@ use super::*;
 use std::process::Stdio;
 use std::time::{Duration, Instant};
 
+use crate::cli_helpers::{containers_of, exists, recovered, said};
+
 const TARGET: &str = "PBPS_REC2410D_TARGET";
 const LIMIT: Duration = Duration::from_secs(120);
 
@@ -109,37 +111,6 @@ fn until(what: &str, ready: impl Fn() -> bool) {
         assert!(started.elapsed() < LIMIT, "gave up waiting for {what}");
         std::thread::sleep(Duration::from_millis(25));
     }
-}
-
-/// The scratch containers the process `pid` started, by name.
-fn containers_of(pid: u32) -> Vec<String> {
-    let out = Command::new("docker")
-        .args([
-            "ps",
-            "--all",
-            "--no-trunc",
-            "--filter",
-            "label=pbps.resolver=scratch",
-            "--format",
-            "{{.Names}} {{.Label \"pbps.resolver.process\"}}",
-        ])
-        .output()
-        .expect("docker");
-    String::from_utf8_lossy(&out.stdout)
-        .lines()
-        .filter_map(|line| line.split_once(' '))
-        .filter(|(_, process)| process.starts_with(&format!("{pid}-")))
-        .map(|(name, _)| name.to_owned())
-        .collect()
-}
-
-fn exists(name: &str) -> bool {
-    Command::new("docker")
-        .args(["container", "inspect", name])
-        .output()
-        .expect("docker")
-        .status
-        .success()
 }
 
 fn volumes_of(name: &str) -> Vec<String> {
@@ -250,23 +221,6 @@ fn sleeping(name: &str, marker: &str) -> bool {
         .parse::<usize>()
         .unwrap_or(0)
         > 0
-}
-
-fn said(output: &Output) -> String {
-    format!("{}{}", stdout(output), stderr(output))
-}
-
-/// What the next run reports, in the plan's JSON findings.
-fn recovered(output: &Output) -> Vec<String> {
-    let report: serde_json::Value = serde_json::from_str(&stdout(output))
-        .unwrap_or_else(|e| panic!("not JSON ({e}): {}", said(output)));
-    report["findings"]
-        .as_array()
-        .into_iter()
-        .flatten()
-        .filter(|finding| finding["id"] == "scratch.recovered")
-        .map(|finding| finding["message"].as_str().unwrap().to_owned())
-        .collect()
 }
 
 /// Killed right after `docker run`, before it connects: its container is kept

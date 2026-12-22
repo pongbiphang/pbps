@@ -15,15 +15,7 @@ use pbps_model::adoption::{AdditionRehearsal, PartitionOwns, RelationIndex};
 use pbps_model::{Change, IndexChange, SavedPlan};
 use std::path::{Path, PathBuf};
 
-fn engines(mut check: impl FnMut(&str, &str)) {
-    for (server, image) in [
-        ("PBPS_TEST_PG_OLD_DB", "PBPS_TEST_PG_OLD_SCRATCH_IMAGE"),
-        ("PBPS_TEST_PG_DB", "PBPS_TEST_PG_SCRATCH_IMAGE"),
-    ] {
-        let read = |variable| std::env::var(variable).expect(variable);
-        check(&read(server), &read(image));
-    }
-}
+use crate::cli_helpers::engines;
 
 fn servers(mut check: impl FnMut(&str)) {
     engines(|server, _| check(server));

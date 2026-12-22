@@ -6,12 +6,9 @@
 //! `hstore`, `ltree`), on a confined scratch of the target's own cluster.
 
 use super::rehearsal2379::{Fixture, Kind, Options};
-use super::{Pg, code, on_each_server, on_server, scalar, stderr, stdout, succeeds, text_of};
-use std::process::Output;
+use super::{Pg, code, on_each_server, on_server, scalar, succeeds, text_of};
 
-fn said(output: &Output) -> String {
-    format!("{}{}", stdout(output), stderr(output))
-}
+use crate::cli_helpers::{no_changes, said};
 
 /// The packages' own text, run on the target and on the scratch.
 const PACKAGES: &str = "CREATE SCHEMA IF NOT EXISTS ext; \
@@ -74,11 +71,6 @@ fn table_file(f: &Fixture) -> String {
 
 fn saved(f: &Fixture) -> pbps_model::SavedPlan {
     serde_json::from_slice(&std::fs::read(f.artifact()).unwrap()).unwrap()
-}
-
-fn no_changes(out: &Output) {
-    assert_eq!(code(out), 0, "{}", said(out));
-    assert!(stdout(out).contains("No changes"), "{}", said(out));
 }
 
 /// With its package managed, a table with a column, an array and a default of

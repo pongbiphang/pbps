@@ -5,13 +5,13 @@
 //! table attached ahead of the drop. The plans that drop the object, drop the
 //! partition ahead of the column, or detach it with the column first, apply.
 use super::{
-    Demo, OwnDatabase, approved_apply, code, json_output, on_server, scalar, server, stderr,
-    stdout, succeeds,
+    Demo, OwnDatabase, approved_apply, code, json_output, on_server, scalar, server, stdout,
+    succeeds,
 };
 
-pub(super) fn said(output: &std::process::Output) -> String {
-    format!("{}{}", stdout(output), stderr(output))
-}
+pub(super) use crate::cli_helpers::said;
+pub(super) use crate::cli_helpers::servers;
+pub(super) use crate::cli_helpers_db::adopt;
 
 pub(super) const TREE: &str = "CREATE SCHEMA app; \
     CREATE TABLE app.ev (k integer NOT NULL, v integer NOT NULL, note text) \
@@ -21,21 +21,6 @@ pub(super) const TREE: &str = "CREATE SCHEMA app; \
     INSERT INTO app.ev VALUES (1, 1, 'a'), (2, 2, 'b'), (50, 1, 'c')";
 
 pub(super) const V: &str = "  v:\n    type: integer\n    nullable: false\n";
-
-pub(super) fn servers(mut check: impl FnMut(&str)) {
-    for variable in ["PBPS_TEST_PG_OLD_DB", "PBPS_TEST_PG_DB"] {
-        check(&std::env::var(variable).expect(variable));
-    }
-}
-
-/// A project over the database as it stands, with its identities adopted.
-pub(super) fn adopt(name: &str, connection: &str) -> Demo {
-    let d = Demo::new(name);
-    succeeds(d.run(&["pull", "--db", connection]));
-    d.commit();
-    succeeds(d.run(&["baseline", "--db", connection, "--reason", "adopt"]));
-    d
-}
 
 pub(super) fn edit(d: &Demo, edit: impl FnOnce(&str) -> String) {
     let path = d.dir.join("schema/app.ev.yml");

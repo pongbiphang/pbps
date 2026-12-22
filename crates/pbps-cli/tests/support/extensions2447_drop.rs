@@ -5,19 +5,16 @@
 //! engines. The packages are the SQL-only ones in `scripts/fixtures/pg-history695`.
 
 use super::{
-    Demo, OwnDatabase, approved_apply, code, json_output, on_server, stderr, stdout, succeeds,
-    text_of,
+    Demo, OwnDatabase, approved_apply, code, json_output, on_server, stdout, succeeds, text_of,
 };
 use std::path::Path;
+
+use crate::cli_helpers::said;
 
 fn servers(mut check: impl FnMut(&str, &str)) {
     for variable in ["PBPS_TEST_PG_OLD_DB", "PBPS_TEST_PG_DB"] {
         check(&std::env::var(variable).unwrap(), variable);
     }
-}
-
-fn said(output: &std::process::Output) -> String {
-    format!("{}{}", stdout(output), stderr(output))
 }
 
 fn file(d: &Demo, name: &str) -> std::path::PathBuf {
