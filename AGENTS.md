@@ -35,7 +35,8 @@ look them up in `docs/decisions/legacy-index.md`.
 ## At every stage
 
 - Write code, comments, docs, commits, issues and PR bodies in English.
-- Work in a worktree cut from a fresh `origin/master`, never in the main checkout.
+- Work in a worktree, never in the main checkout. Cut it from a fresh
+  `origin/master`, or from a queued head as `docs/workflow/issues.md` allows.
 - Claim the issue before starting it, and fix what it says at the size it says.
 - Once per clone, run `git config core.hooksPath .githooks`: `git push` then runs
   the quick checks CI starts with, and refuses what CI would.

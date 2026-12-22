@@ -2,9 +2,8 @@
 """The checks a `git push` runs, started by .githooks/pre-push (DEC-3622.2).
 
 They are the steps of CI's `lint` job, read from .github/workflows/ci.yml so that
-the two cannot come apart, and one check CI makes only after compiling every test:
-an `#[ignore]` test with no entry in scripts/ignored-test-owners.json. Which
-steps run follows the changed paths, by the classes of local_gate_scope.py:
+the two cannot come apart. Which steps run follows the changed paths, by the classes
+of local_gate_scope.py:
 
   - documentation only: the decision checks;
   - workflows and scripts no live run reads: every step but the cargo ones;
@@ -19,7 +18,6 @@ Standard library and Git only.
 """
 
 from concurrent.futures import ThreadPoolExecutor
-import json
 import os
 from pathlib import Path
 import re
@@ -32,7 +30,6 @@ import check_gate_needs
 import local_gate_scope
 
 WORKFLOW = ".github/workflows/ci.yml"
-OWNERS = "scripts/ignored-test-owners.json"
 WORKERS = 4
 # Git exports GIT_DIR and others to a hook. A check that builds a repository of
 # its own would then write into this one.
@@ -44,12 +41,6 @@ STEP_ENV = dict(ENV, GIT_CONFIG_GLOBAL=os.devnull, GIT_CONFIG_NOSYSTEM="1")
 JOB_KEY = re.compile(r"    (?:name|needs|runs-on|timeout-minutes|steps):")
 RUN = re.compile(r"      - run: ([\w./ -]+)")
 SETUP = re.compile(r"      - uses: (?:actions/(?:checkout|setup-python|setup-node)|dtolnay/rust-toolchain|Swatinem/rust-cache)@")
-
-IGNORE = re.compile(r"\s*#\[(?:cfg_attr\(.*\b)?ignore\b")
-FUNCTION = re.compile(r"\s*(?:pub(?:\([^)]*\))?\s+)?(?:async\s+)?(?:unsafe\s+)?fn\s+(\w+)")
-# The one macro many live tests come from: a table of `name => body` lines.
-TABLE = re.compile(r"(\s*)on_both_servers!\s*\{\s*$")
-TABLE_ROW = re.compile(r"    (\w+)\s*=>")
 
 
 class Refused(Exception):
@@ -101,53 +92,6 @@ def select(steps, paths):
     if all(label == "documentation" for _, label in classes):
         return [step for step in steps if "decisions" in step[-1]]
     return [step for step in steps if step[0] != "cargo"]
-
-
-def ignored_tests(source):
-    names, waiting, table = set(), False, None
-    for line in source.splitlines():
-        # A table is read at its own depth: a `match` arm inside a body is deeper.
-        opened = TABLE.match(line)
-        if opened:
-            table = opened[1]
-        elif table is not None and line.startswith(table + "}"):
-            table = None
-        row = TABLE_ROW.match(line, len(table)) if table is not None and line.startswith(table) else None
-        if row:
-            names.add(row[1])
-        waiting = waiting or bool(IGNORE.match(line))
-        function = waiting and FUNCTION.match(line)
-        if function:
-            names.add(function[1])
-            waiting = False
-    return names
-
-
-def registered(text):
-    """Every part of every case name in the registry: a case is found by its function or its macro row."""
-    return {part for group in json.loads(text)["groups"] for case in group["cases"] for part in case.split("::")}
-
-
-def unregistered(root, base, paths):
-    """Ignored tests of the changed files that no registry entry names, as (path, name).
-
-    By name only, without compiling: the inventory check stays the authority, and
-    finds what this does not, such as a test another macro makes. A file that held
-    such a test at the base is left out, since `master` is green: the Windows build
-    does not compile it, so it needs no entry (DEC-3622.2). The base is read with
-    its own registry, or a branch that lost entries would excuse itself."""
-    old = set(git(root, "ls-tree", "-r", "-z", "--name-only", base).split("\0"))
-    known = registered((root / OWNERS).read_text(encoding="utf-8"))
-    known_before = registered(git(root, "show", f"{base}:{OWNERS}")) if OWNERS in old else set()
-    found = []
-    for path in paths:
-        if not path.endswith(".rs") or not (root / path).is_file():
-            continue
-        before = ignored_tests(git(root, "show", f"{base}:{path}")) if path in old else set()
-        if before <= known_before:
-            missing = ignored_tests((root / path).read_text(encoding="utf-8")) - known
-            found += [(path, name) for name in sorted(missing)]
-    return found
 
 
 def differences(root, head):
@@ -204,15 +148,6 @@ def check(root, pushed):
         paths = None
     else:
         paths = [path for path in git(root, "diff", "--name-only", "-z", "--no-renames", base, head).split("\0") if path]
-        missing = unregistered(root, base, paths)
-        if missing:
-            # Reported beside the steps, not before them: the way past it is `--no-verify`,
-            # and whoever takes it must have seen the rest pass.
-            problems.append(f"ignored tests with no entry in {OWNERS}:\n"
-                            + "".join(f"  {path}: {name}\n" for path, name in missing)
-                            + "Add an exact entry (docs/TEST-EXECUTION.md). If the Windows build does not compile the\n"
-                            "test, `python3 scripts/ignored_test_inventory.py` passes without one. Then, with nothing\n"
-                            "else refused, push with --no-verify.")
     selected = select(steps, paths)
     print(f"pre-push: {len(selected)} of the {len(steps)} steps of CI's lint job", file=sys.stderr, flush=True)
     problems += [f"{name}\n{output[-4000:]}" for name, output in run(root, selected)]

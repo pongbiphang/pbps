@@ -473,55 +473,49 @@ def python_tokens(source):
     return result
 
 
+# One alternation, tried in this order at each offset: a pattern per token kind,
+# each looked up again for every token, made reading the whole workspace take a minute.
+RUST_TOKEN = re.compile(r"""\s+|//[^\n]*
+    |(?P<raw>[bc]?r(?P<hashes>\#*)")
+    |(?P<block>/\*)
+    |(?P<string>"(?:[^"\\]|\\.)*")
+    |(?P<char>'(?:\\[^\n]|[^'\\\n])')
+    |(?P<word>[A-Za-z_][A-Za-z_0-9]*|[0-9]+)
+    |(?P<other>.)""", re.S | re.X)
+
+
 def rust_tokens(source):
-    # Match at an offset: copying the remaining tail for each token made
-    # large source fixtures quadratic without changing any token rule.
     """Lex witnesses, not Rust items/cfgs; Cargo supplies compiled case names."""
     result, i = [], 0
     while i < len(source):
-        if source[i].isspace():
-            i += 1
-            continue
-        if source.startswith("//", i):
-            end = source.find("\n", i)
-            i = len(source) if end < 0 else end + 1
-            continue
-        if source.startswith("/*", i):
-            depth, i = 1, i + 2
+        # Match at an offset: copying the remaining tail for each token made
+        # large source fixtures quadratic without changing any token rule.
+        token = RUST_TOKEN.match(source, i)
+        kind, i = token.lastgroup, token.end()
+        if kind == "word":
+            result.append(token[0])
+        elif kind == "other":
+            require(token[0] != '"', "unterminated Rust string")
+            result.append(token[0])
+        elif kind == "string":
+            try: value = json.loads(token[0])
+            except ValueError: value = token[0]
+            result.append(("string", value))
+        elif kind == "char":
+            result.append(("char", token[0]))
+        elif kind == "raw":
+            close = '"' + token["hashes"]
+            end = source.find(close, i)
+            require(end >= 0, "unterminated Rust raw string")
+            result.append(("string", source[i:end]))
+            i = end + len(close)
+        elif kind == "block":
+            depth = 1
             while depth and i < len(source):
                 if source.startswith("/*", i): depth, i = depth + 1, i + 2
                 elif source.startswith("*/", i): depth, i = depth - 1, i + 2
                 else: i += 1
             require(depth == 0, "unterminated Rust comment")
-            continue
-        raw = re.compile(r'(?:b|c)?r(#+)?"').match(source, i)
-        if raw:
-            start = raw.end()
-            end = source.find('"' + (raw[1] or ""), start)
-            require(end >= 0, "unterminated Rust raw string")
-            result.append(("string", source[start:end]))
-            i = end + 1 + len(raw[1] or "")
-            continue
-        if source[i] == '"':
-            end = i + 1
-            while end < len(source):
-                if source[end] == "\\": end += 2
-                elif source[end] == '"': break
-                else: end += 1
-            require(end < len(source), "unterminated Rust string")
-            spelling = source[i:end + 1]
-            try: value = json.loads(spelling)
-            except ValueError: value = spelling
-            result.append(("string", value))
-            i = end + 1
-            continue
-        char = re.compile(r"'(?:\\.|[^'\\\n])'").match(source, i)
-        if char:
-            result.append(("char", char[0])); i += len(char[0]); continue
-        word = re.compile(r"[A-Za-z_][A-Za-z_0-9]*|[0-9]+").match(source, i)
-        if word:
-            result.append(word[0]); i += len(word[0]); continue
-        result.append(source[i]); i += 1
     return result
 
 
@@ -1371,19 +1365,19 @@ def leading_inner_attributes(tokens, i, end):
     return inner
 
 
+GROUPS = {"(": ")", "[": "]", "{": "}"}
+
+
 def skip_balanced(tokens, i):
     """tokens[i] opens a group; return the index after its matching close."""
-    pairs = {"(": ")", "[": "]", "{": "}"}
-    stack = [pairs[tokens[i]]]
-    i += 1
-    while stack and i < len(tokens):
-        token = tokens[i]
-        if isinstance(token, str):
-            if token in pairs: stack.append(pairs[token])
-            elif token == stack[-1]: stack.pop()
-        i += 1
-    require(not stack, "unbalanced Rust group")
-    return i
+    stack = [GROUPS[tokens[i]]]
+    for i in range(i + 1, len(tokens)):
+        token = tokens[i]   # a string or char literal is a tuple, and equals no bracket
+        if token in GROUPS: stack.append(GROUPS[token])
+        elif token == stack[-1]:
+            stack.pop()
+            if not stack: return i + 1
+    raise InventoryError("unbalanced Rust group")
 
 
 ITEM_MODIFIERS = {"pub", "async", "unsafe", "const", "extern", "default", "safe"}

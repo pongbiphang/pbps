@@ -194,6 +194,11 @@ portable successful mutation control. Run the integrated suite on actual
   equivalence and coverage counts; the migration test compares every legacy owner
   with the rule-plus-fallback assignment. Later cleanup may remove covered exact
   entries independently. Current PRs may still append exact entries unchanged.
+- `scripts/check_ignored_test_owners.py`, a step of `lint` and so of a push, finds
+  a case with no owner from the sources, before anything is compiled. It lists the
+  cases by rustc's module rules and judges them by the rules here. It does not see
+  a test made by a macro other than `on_both_servers!`, nor an entry whose test is
+  gone; the inventory below does, and stays the authority (DEC-3622.2).
 - The Linux run also predicts the win32 run's refusal of such a case
   (`predicted on win32:`, same message). From source it decides whether the
   Windows build compiles each rule-only `#[ignore]` test it discovers and still

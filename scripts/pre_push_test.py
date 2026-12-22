@@ -1,7 +1,6 @@
 #!/usr/bin/env python3
 """Tests for scripts/pre_push.py. Run: python3 scripts/pre_push_test.py"""
 
-import json
 import os
 from pathlib import Path
 import shutil
@@ -39,7 +38,7 @@ class Steps(unittest.TestCase):
     def test_the_real_lint_job_is_read_whole(self):
         steps = pre_push.lint_steps(self.real)
         for step in (["python3", "scripts/check-decisions.py"], ["python3", "scripts/pre_push_test.py"],
-                     ["cargo", "fmt", "--all", "--check"]):
+                     ["python3", "scripts/check_ignored_test_owners.py"], ["cargo", "fmt", "--all", "--check"]):
             self.assertIn(step, steps)
         self.assertNotIn(["cargo", "test", "--workspace", "--all-targets"], steps, "a step of another job")
 
@@ -82,40 +81,6 @@ class Steps(unittest.TestCase):
                 self.assertEqual(pre_push.select(steps, paths), steps)
 
 
-class IgnoredTests(unittest.TestCase):
-    def test_ignored_functions_and_table_rows_are_named_and_others_are_not(self):
-        source = """
-#[test]
-#[ignore = "live"]
-fn plain() {}
-    #[tokio::test]
-    #[cfg_attr(windows, ignore)]
-    #[allow(dead_code)]
-    pub(crate) async fn attributed() {}
-#[test]
-fn ordinary() {}
-// #[ignore] in a comment
-fn commented() {}
-on_both_servers! {
-    row => |pg| support::row(pg),
-    long => |pg| match pg {
-        arm => 1,
-    },
-}
-mod nested {
-    on_both_servers! {
-        inner => |pg| support::inner(pg),
-    }
-    fn after() {
-        match x {
-        other => 1,
-        }
-    }
-}
-"""
-        self.assertEqual(pre_push.ignored_tests(source), {"plain", "attributed", "row", "long", "inner"})
-
-
 class Push(unittest.TestCase):
     """The hook as Git runs it: a repository with a bare remote."""
 
@@ -133,9 +98,6 @@ class Push(unittest.TestCase):
         self.write(pre_push.WORKFLOW, WORKFLOW)
         self.write(".gitignore", "__pycache__/\n")
         self.write("docs/a.md", "a\n")
-        self.write("crates/old.rs", "#[ignore]\nfn known() {}\n")
-        self.write("crates/unix.rs", "#[ignore]\nfn not_on_windows() {}\n")
-        self.write(pre_push.OWNERS, json.dumps({"groups": [{"cases": ["m::known", "m::added"]}]}))
         self.step("check-decisions")
         self.step("other")
         self.commit()
@@ -260,29 +222,6 @@ class Push(unittest.TestCase):
         accepted, output, ran = self.push()
         self.assertTrue(accepted, output)
         self.assertEqual(ran, ["check-decisions", "other"])
-
-    def test_a_new_ignored_test_needs_an_entry(self):
-        self.write("crates/new.rs", "#[ignore]\nfn added() {}\n#[ignore]\nfn left_out() {}\n")
-        self.commit()
-        accepted, output, ran = self.push()
-        self.assertFalse(accepted)
-        self.assertEqual(ran, ["check-decisions", "other"], "the way past it is taken knowing the rest")
-        self.assertIn("crates/new.rs: left_out", output)
-        self.assertNotIn("added", output)
-
-    def test_an_entry_the_branch_lost_does_not_excuse_its_test(self):
-        self.write(pre_push.OWNERS, json.dumps({"groups": [{"cases": ["m::added"]}]}))
-        self.write("crates/old.rs", "#[ignore]\nfn known() {}\n// touched\n")
-        self.commit()
-        accepted, output, _ = self.push()
-        self.assertFalse(accepted)
-        self.assertIn("crates/old.rs: known", output)
-
-    def test_a_file_that_already_holds_an_unregistered_test_is_left_to_ci(self):
-        self.write("crates/unix.rs", "#[ignore]\nfn not_on_windows() {}\n#[ignore]\nfn another() {}\n")
-        self.commit()
-        accepted, output, _ = self.push()
-        self.assertTrue(accepted, output)
 
 
 if __name__ == "__main__":

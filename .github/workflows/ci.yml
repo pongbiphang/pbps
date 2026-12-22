@@ -174,6 +174,10 @@ jobs:
         with:
           save-if: ${{ github.ref == 'refs/heads/master' }}
           prefix-key: v0-rust-profiles-37359bfe
+      # An ignored test nobody runs, from source: `quick` says the same with
+      # authority, but only after it has compiled every test (DEC-3622.2).
+      - run: python3 scripts/check_ignored_test_owners_test.py
+      - run: python3 scripts/check_ignored_test_owners.py
       - run: python3 scripts/live_transport_test.py
       - run: python3 scripts/release_qualification_test.py
       - run: python3 scripts/findings_to_github_test.py

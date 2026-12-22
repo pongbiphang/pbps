@@ -3109,28 +3109,31 @@ or if the target is `master`.
   error and not a gap, and fails the script's test in that same job. CI refuses a warning
   through `RUSTFLAGS`; the hook tells `clippy` instead, since another `RUSTFLAGS`
   would rebuild every dependency each time a push and an ordinary build take turns.
-- **One check is not in that job**: an `#[ignore]` test with no entry in
-  `scripts/ignored-test-owners.json`. The inventory check knows this only after
-  compiling every test, for Linux and Windows. By name, from source, it takes a
-  second. The inventory stays the authority: the search does not
-  see a test that a macro other than `on_both_servers!` makes, or a renamed module.
-  It is reported beside the steps, so whoever passes it with `--no-verify` has
-  seen the others.
+- **`lint` gains one check**, `scripts/check_ignored_test_owners.py`: an `#[ignore]`
+  test with no owner. The inventory in `quick` says so too, but only after it has
+  compiled every test. This lists the tests from the sources, by the module reader
+  the inventory already had for predicting the Windows build, and judges them by the
+  inventory's own rules. The inventory stays the authority: the source list has
+  3,124 of the 3,182 registered cases, and the rest come from macros it does not read.
 - **A hook of Git, not of one agent**, because more than one kind of agent, and
   people, push here.
 
 *Measured.* Of the last 22 failed pull request runs, 7 fail the hook on the branch
-as it was pushed: 5 for an ignored test with no entry, 2 for
+as it was pushed: 5 for an ignored test with no owner, 2 for
 `local_gate_scope_test.py`. Three more failed in `lint` (`clippy` twice) only once
 merged with `master`, which the hook does not see; the other 12 were tests and
-checkouts. Replayed on the last 300 merged pull requests, with 451 new ignored
-tests, the search by name refuses one of them wrongly (#3338, a new file that is
-not compiled on Windows). On a shared 12-core machine under load the hook took
-about 10 seconds for documentation, 23 for scripts, 40 for a change to a crate
-with `clippy` up to date, and 279 with nothing compiled.
+checkouts. The check of owners passes on `master` and on seven merged heads of the
+last 300. On a shared 12-core machine under load a push took about 10 seconds for
+documentation, 30 to 60 for scripts or for a crate with `clippy` up to date, and
+under 5 minutes with nothing compiled.
 
 *Limits.* A hook has to be turned on, and `--no-verify` passes it. It saves a round
 with CI and proves nothing; CI and the merge group decide.
 
 Rejected: running the tests that pin a change as well. Only the author knows which
 they are, and a push would take as long as they do.
+
+Rejected: looking for the names of new ignored tests in the changed files. It was
+written first. It mistook a test left out of the Windows build for one with no
+owner, and each fix for what it missed (a lost entry, one server of two, the same
+name in two modules) was another case and not a rule.

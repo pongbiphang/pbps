@@ -8,8 +8,8 @@ Read before running a check or pushing. [AGENTS.md](../../AGENTS.md) is the map.
   combined head, and no local run has to repeat it.
 - Every push runs the **round gate**, all green:
   - `git push` runs the mechanical part itself (DEC-3622.2): the steps of CI's
-    `lint` job that the changed paths need, `fmt` and warning-free `clippy`
-    among them, and a search for `#[ignore]` tests with no registry entry.
+    `lint` job that the changed paths need, `fmt`, warning-free `clippy` and the
+    owners of new `#[ignore]` tests among them.
     - Enable it once per clone: `git config core.hooksPath .githooks`.
     - Do not run those steps by hand as well. `git push --dry-run` runs them
       without pushing. Give either command a timeout of ten minutes.
