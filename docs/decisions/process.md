@@ -1561,6 +1561,8 @@ amends DEC-1838.1 for the first push of a branch.
   and on reviews; the rework that day came from review findings and rebases,
   not from gate failures. A second issue may proceed while the first waits,
   only when it is independent, so a failed gate never invalidates both.
+  *Amended by [DEC-2415.2](#dec-2415-2): a pull request in the merge queue is not
+  counted, and an issue may be built on its head.*
 - **Hot files.** Concurrent pull requests collided on format versions,
   `schema_diff.rs`, `plan.rs` and decision topic files. Recording each issue's
   hot files on one board, and scheduling overlaps through one coordinating
@@ -2641,6 +2643,8 @@ from such a file.
 The round gate adds, for each engine whose crate the diff touches or a golden
 file of whose emitted SQL it changes, that engine's whole live suite: the
 suites of the engines touched, not the full gate.
+*Amended by [DEC-2861.2](#dec-2861-2): the round gate no longer runs an engine's
+whole live suite.*
 
 An earlier wording let an agent run a full gate "when the change is wide
 enough that you expect an ejection". The maintainer asked for a criterion two
@@ -2982,3 +2986,83 @@ the rule.
 **Pinned by** `a_plan_written_under_other_plan_rules_is_another_builds` and
 `the_recorded_identity_folds_in_the_state_checksum_of_the_fixed_sample`
 (`pbps-model`, `plan` tests).
+
+<a id="dec-2861-2"></a>
+
+**DEC-2861.2. No push runs an engine's whole live suite; the merge group does.**
+The round gate runs the live tests that pin the change, chosen by name or module,
+whichever crate the diff touches. This removes the one paragraph of
+[DEC-2861.1](#dec-2861-1) that asked for the whole live suite of each engine whose
+crate, or whose golden SQL, the diff changes. Its two cases for a local full gate
+stand, and so does the rule that a changed file or step the pull request's run
+does not execute is run locally.
+
+*Why it went.* DEC-2861.1 removed the full gate because it repeated what the merge
+group runs, and kept this part of it. The part turned out to cost what the whole
+had. Counted on the 300 pull requests merged from 2026-11-19 to 2026-12-22, as the
+time from the last draft review record to ready, where both could be read:
+
+| Created | Touches `pbps-pg` or `pbps-mssql` | Pull requests | Median | Third quartile |
+|---|---|---:|---:|---:|
+| Before 2026-12-04, most sessions running the full gate | yes | 20 | 2.9 h | 3.7 h |
+| | no | 51 | 0.0 h | 3.0 h |
+| From 2026-12-04, under DEC-2861.1 | yes | 43 | 3.9 h | 8.2 h |
+| | no | 68 | 0.0 h | 0.0 h |
+
+DEC-2861.1 freed every other pull request of the wait and left it on these. Nine
+whole PostgreSQL runs with a recorded time, on a rootless Podman host, took 2.6 to
+5.4 hours, median 3.4, and ended with the four or five failures that host always
+has. The merge group runs the same tests, in a run with a median of 53 minutes.
+
+*What it caught.* One confirmed case was found in the records of the 43: on #3568
+the whole suite found ten failures of the branch after a clean draft round. The
+search was by text, so another could have been missed. In the 132 merge groups of
+the same period, three failed in a live test step. Two (#3503, #3511) were defects
+of pull requests that touch no engine crate, which the rule never covered; the
+third (#3550) had run the whole suites and failed on a Docker scratch recovery
+test. The trial in DEC-2861.1 asked for no whole suite, engine crates included,
+and put the catches at two or three in 131.
+
+*The price.* A failure such as #3568's is now met in the merge group: about an
+hour, the rebuild of the entries behind it, and then the local full gate that
+DEC-2861.1 asks for on the fixed head. That is paid by the pull requests that
+fail; the hours before ready were paid by every one that touches an engine crate.
+`master` is held to the same tests as before.
+
+*Limits.* The wait also holds whatever else was done between the two moments, and
+the engine pull requests after 2026-12-04 were larger (median 1,961 changed lines
+against 1,397), so not all of the difference between the periods is the rule's.
+
+Rejected: dispatching the workflow on the branch before queueing. It runs the
+merge group's jobs twice, and both runs share the account's limit of concurrent
+jobs, so it would delay the queue it is meant to protect.
+
+<a id="dec-2415-2"></a>
+
+**DEC-2415.2. An agent does not wait for the merge queue, and may build on a
+queued head.** This amends the two-issue limit of [DEC-2415.1](#dec-2415-1). A pull
+request in the queue is not one of the two, and an issue may be cut from its head
+before it merges.
+
+*Why.* An entry spends a median of 1.1 hours in the queue (the same 300 pull
+requests) and nothing in that time needs its author unless it fails. From
+2026-11-11 to 2026-12-22, 387 of 417 finished merge groups passed (93%). Counting
+the entry as an issue in hand, and refusing to build on its head, turned the
+queue's latency into idle time for whatever depends on it.
+
+*Why the head of a queued pull request and no other.* It has finished both review
+phases and its own CI run, so what can still change it is a failed group or a
+conflict. A head in review usually changes again, which is why DEC-2415.1 refuses
+it, and that stands. One level only: with two, a failure at the bottom moves both
+branches above it.
+
+*Why the dependent pull request opens after the merge, against `master`.* The queue
+merges with a merge commit, so the queued head becomes part of `master` and is the
+merge base of the branch cut from it: the diff is the issue's own and nothing is
+rebased. Opened earlier it would either show the other pull request's changes or
+take that branch as its base, and then need the retargeting of
+[DEC-1228.1](#dec-1228-1).
+
+*The price.* When the queued pull request leaves the queue for its own defect, the
+branch on it is moved to the fixed head, and its author puts it down until then:
+the ejected pull request comes first, because it is counted again.

@@ -41,7 +41,8 @@ Read before changing things:
 ## Working here
 
 - Write code, comments, docs, commit messages, issues and PR bodies in English.
-- Fetch first. Cut every worktree from the latest `origin/master`.
+- Fetch first. Cut every worktree from the latest `origin/master`, or from a
+  queued head as "The issue loop" allows.
 - Keep the notes of recurring background work (CI watches, check-ins)
   accurate. Stop the work when it is done.
 
@@ -61,8 +62,9 @@ Read before changing things:
   topic files) on the coordination board
   (`~/pbps-workers/board.md`) before starting. Do not start an issue whose hot
   files overlap one in progress; ask the coordinating session (DEC-2415.1).
-- Use one branch per issue, cut from `origin/master`, named
-  `fix/issue-<n>-<slug>`.
+  Overlap with a queued PR is no obstacle to an issue built on its head.
+- Use one branch per issue, cut from `origin/master` (or from a queued head, as
+  "The issue loop" allows), named `fix/issue-<n>-<slug>`.
 - Push the issue branch without asking. Never push to `master` or to another
   issue's branch.
 - Open the PR as a **draft**, with `Closes #<n>` in the body. Taking the issue
@@ -98,11 +100,9 @@ Read before changing things:
   - the two decision checks and the two raw-in-messages checks;
   - `fmt` and warning-free `clippy`;
   - the tests that pin the change or the round's fixes, live ones included
-    when it is engine-facing.
-  - for each engine whose crate (`pbps-mssql`, `pbps-pg`) the diff touches,
-    or a golden file of whose emitted SQL it changes, that engine's whole
-    live suite (`scripts/live-tests.sh` for SQL Server,
-    `scripts/live-tests-pg.sh` for PostgreSQL), one after the other.
+    when it is engine-facing. Choose them by name or module: an engine's whole
+    live suite is the merge group's to run, whichever crate the diff touches
+    (DEC-2861.2).
   - where the PR run does not execute what changed (a file, or one step of
     a workflow whose other jobs do run), whatever does execute it, run
     locally: the command of the omitted job or step, or the script itself
@@ -435,10 +435,22 @@ Follow DEC-1473.1 and DEC-1475.1; they define the evidence below.
 
 ## The issue loop
 
-- Hold at most two issues per agent: one waiting on a gate, a review or the
-  queue, and one in progress (DEC-2415.1).
-- Start the second only when it is independent of the first. Never build on
-  a head that has not passed its gate.
+- Hold at most two issues per agent: one waiting on a gate or a review, and
+  one in progress (DEC-2415.1).
+- **Do not wait for the merge queue** (DEC-2415.2). A queued PR is not counted
+  in the two, so the next issue can start as soon as the PR is queued.
+  - Keep watching it. If it leaves the queue unmerged, it is counted again and
+    comes before the other work.
+- Start an issue beside another only when the two are independent, or when it
+  is built on the head of a queued PR. Never build on any other unmerged head.
+- **Building on a queued head** (DEC-2415.2):
+  - Cut the branch from that head, and only from the head of a PR that is
+    itself based on `master` and in the queue: one level, no chain.
+  - Open its PR, against `master`, only after the queued PR has merged. The
+    queue merges with a merge commit, so the diff is then the issue's own and
+    no rebase is needed.
+  - If the queued PR gets a new head, move the branch onto it with
+    `git rebase --onto <new head> <old head>` before going on.
 - Take a next issue only when the user asked for a continuous or multi-wave
   loop.
 - The nightly `master` run is not a gate. Read a red one before calling it a
