@@ -9,17 +9,14 @@
 //! requires `zzz_base`.
 
 use super::rehearsal2379::{Fixture, Kind, Options};
-use super::{approved_apply, code, json_output, on_server, stderr, stdout, succeeds, text_of};
-use std::process::Output;
+use super::{approved_apply, code, json_output, on_server, stdout, succeeds, text_of};
+
+pub(super) use crate::cli_helpers::said;
 
 pub(super) fn servers(mut check: impl FnMut(&str, &str)) {
     for variable in ["PBPS_TEST_PG_OLD_DB", "PBPS_TEST_PG_DB"] {
         check(&std::env::var(variable).unwrap(), variable);
     }
-}
-
-pub(super) fn said(output: &Output) -> String {
-    format!("{}{}", stdout(output), stderr(output))
 }
 
 /// A project that holds `name` at `version` on its target and on its scratch

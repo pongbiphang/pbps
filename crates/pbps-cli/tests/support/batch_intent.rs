@@ -1,10 +1,7 @@
 use super::{Demo, code, stderr, stdout};
 use pbps_model::IdsFile;
 
-fn success(d: &Demo, args: &[&str]) {
-    let out = d.run(args);
-    assert_eq!(code(&out), 0, "{args:?}: {}{}", stdout(&out), stderr(&out));
-}
+use crate::cli_helpers::success;
 
 fn ids(d: &Demo) -> Vec<u8> {
     crate::idtree::snapshot(&d.dir)

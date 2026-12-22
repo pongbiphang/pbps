@@ -6,19 +6,9 @@
 //! nothing else, and a declaration this part does not hold is refused by name (its classes with options are
 //! `index_brin2449_classes`).
 //! Each case runs on both pinned engines.
-use super::{
-    Demo, OwnDatabase, approved_apply, code, on_server, scalar, server, stderr, stdout, succeeds,
-};
+use super::{Demo, OwnDatabase, approved_apply, code, on_server, scalar, server, stdout, succeeds};
 
-fn servers(mut check: impl FnMut(&str)) {
-    for variable in ["PBPS_TEST_PG_OLD_DB", "PBPS_TEST_PG_DB"] {
-        check(&std::env::var(variable).expect(variable));
-    }
-}
-
-fn said(output: &std::process::Output) -> String {
-    format!("{}{}", stdout(output), stderr(output))
-}
+use crate::cli_helpers::{said, servers};
 
 const SETUP: &str = "CREATE SCHEMA app; \
     CREATE TABLE app.reading (id integer PRIMARY KEY, taken timestamptz NOT NULL, \

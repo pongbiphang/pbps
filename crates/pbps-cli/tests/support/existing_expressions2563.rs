@@ -14,6 +14,8 @@ use pbps_pg::admission::Admission;
 use pbps_pg::data_triggers::{self, Dropped};
 use std::collections::BTreeSet;
 
+use crate::cli_helpers::runtime;
+
 /// Every routine the fixture calls, by the identity a refusal shows.
 const ROUTINES: [&str; 11] = [
     "app.f_check(integer)",
@@ -84,13 +86,6 @@ fn fixture(owner: &str) -> String {
         ));
     }
     sql
-}
-
-fn runtime() -> tokio::runtime::Runtime {
-    tokio::runtime::Builder::new_current_thread()
-        .enable_all()
-        .build()
-        .unwrap()
 }
 
 /// What `prepare` says to `operation` on `table`, with `as_role` set for the

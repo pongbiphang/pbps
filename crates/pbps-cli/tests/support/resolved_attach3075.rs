@@ -11,17 +11,9 @@ use super::{
 };
 use std::process::Output;
 
-const TARGET: &str = "PBPS_RES3075_TARGET";
+pub(super) use crate::cli_helpers::engines;
 
-pub(super) fn engines(mut check: impl FnMut(&str, &str)) {
-    for (server, image) in [
-        ("PBPS_TEST_PG_OLD_DB", "PBPS_TEST_PG_OLD_SCRATCH_IMAGE"),
-        ("PBPS_TEST_PG_DB", "PBPS_TEST_PG_SCRATCH_IMAGE"),
-    ] {
-        let read = |variable| std::env::var(variable).expect(variable);
-        check(&read(server), &read(image));
-    }
-}
+const TARGET: &str = "PBPS_RES3075_TARGET";
 
 /// A partitioned `app.ev` with a column index and an expression index, which
 /// makes a change under it one only the resolver can settle.

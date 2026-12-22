@@ -7,37 +7,9 @@ use super::*;
 use std::process::Stdio;
 use std::time::{Duration, Instant};
 
+use crate::cli_helpers::{containers_of, exists};
+
 const LIMIT: Duration = Duration::from_secs(180);
-
-fn containers_of(pid: u32) -> Vec<String> {
-    let out = Command::new("docker")
-        .args([
-            "ps",
-            "--all",
-            "--no-trunc",
-            "--filter",
-            "label=pbps.resolver=scratch",
-            "--format",
-            "{{.Names}} {{.Label \"pbps.resolver.process\"}}",
-        ])
-        .output()
-        .expect("docker");
-    String::from_utf8_lossy(&out.stdout)
-        .lines()
-        .filter_map(|line| line.split_once(' '))
-        .filter(|(_, process)| process.starts_with(&format!("{pid}-")))
-        .map(|(name, _)| name.to_owned())
-        .collect()
-}
-
-fn exists(name: &str) -> bool {
-    Command::new("docker")
-        .args(["container", "inspect", name])
-        .output()
-        .expect("docker")
-        .status
-        .success()
-}
 
 /// Whether the container's server shows a request waiting in `WAITFOR`.
 fn waiting(name: &str) -> bool {

@@ -3,14 +3,12 @@
 //! it, so no plan proposes to drop what nobody declared (#3286, DEC-3286.1).
 
 use super::{
-    Demo, OwnDatabase, Pg, code, latest_snapshot, on_server, plan_checksum, scalar, stderr, stdout,
+    Demo, OwnDatabase, Pg, code, latest_snapshot, on_server, plan_checksum, scalar, stdout,
     succeeds,
 };
 use std::process::Output;
 
-fn said(output: &Output) -> String {
-    format!("{}{}", stdout(output), stderr(output))
-}
+use crate::cli_helpers::said;
 
 /// `pg_trgm` installed and declared by nobody, with every way a table can use
 /// it: an index, an exclusion, a partitioned index and a partition's own index

@@ -9,15 +9,7 @@ use super::{
     scalar, server, stderr, stdout, succeeds, text_of,
 };
 
-fn servers(mut check: impl FnMut(&str)) {
-    for variable in ["PBPS_TEST_PG_OLD_DB", "PBPS_TEST_PG_DB"] {
-        check(&std::env::var(variable).expect(variable));
-    }
-}
-
-fn said(output: &std::process::Output) -> String {
-    format!("{}{}", stdout(output), stderr(output))
-}
+use crate::cli_helpers::{said, servers};
 
 /// A table and three columns with comments, a table with none, one that sits beside an
 /// undeclared column, and a partitioned parent whose partitions differ.

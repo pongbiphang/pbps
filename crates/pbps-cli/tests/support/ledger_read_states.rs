@@ -6,15 +6,9 @@
 use super::{BIN, Demo, OwnDatabase, code, on_server, stderr, stdout, try_on_server};
 use std::process::Command;
 
-const VAR: &str = "PBPS_LEDGER_1817_DB";
+use crate::cli_helpers::{credentials, ledger};
 
-fn ledger(pg: bool) -> &'static str {
-    if pg {
-        "public.__pbps_state"
-    } else {
-        "dbo.__pbps_state"
-    }
-}
+const VAR: &str = "PBPS_LEDGER_1817_DB";
 
 fn lock(pg: bool) -> &'static str {
     if pg {
@@ -268,32 +262,6 @@ fn judge(seen: &Seen, e: &Expect, misses: &mut Vec<String>) {
         seen.explain_exit.to_string(),
         "0".to_owned(),
     );
-}
-
-fn credentials(connection: &str, name: &str, password: &str, pg: bool) -> String {
-    if pg {
-        let base = connection
-            .split_whitespace()
-            .filter(|part| !part.starts_with("user=") && !part.starts_with("password="))
-            .collect::<Vec<_>>()
-            .join(" ");
-        format!("{base} user={name} password={password}")
-    } else {
-        let base = connection
-            .split(';')
-            .filter(|part| {
-                !part.trim().is_empty()
-                    && !part.split_once('=').is_some_and(|(key, _)| {
-                        matches!(
-                            key.trim().to_lowercase().as_str(),
-                            "user id" | "uid" | "user" | "password" | "pwd"
-                        )
-                    })
-            })
-            .collect::<Vec<_>>()
-            .join(";");
-        format!("{base};User Id={name};Password={password}")
-    }
 }
 
 /// The same server on a port nothing listens on.

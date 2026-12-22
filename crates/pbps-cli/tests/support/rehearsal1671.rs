@@ -14,18 +14,10 @@ use pbps_model::{Change, ConstraintChange, IndexChange, PartitionChange, SavedPl
 use std::collections::BTreeMap;
 use std::path::{Path, PathBuf};
 
+pub(super) use crate::cli_helpers::engines;
+
 const TARGET: &str = "PBPS_ADOPT1671_TARGET";
 const SCRATCH: &str = "PBPS_ADOPT1671_SCRATCH";
-
-pub(super) fn engines(mut check: impl FnMut(&str, &str)) {
-    for (server, image) in [
-        ("PBPS_TEST_PG_OLD_DB", "PBPS_TEST_PG_OLD_SCRATCH_IMAGE"),
-        ("PBPS_TEST_PG_DB", "PBPS_TEST_PG_SCRATCH_IMAGE"),
-    ] {
-        let read = |variable| std::env::var(variable).expect(variable);
-        check(&read(server), &read(image));
-    }
-}
 
 /// What `pbps.yml` selects.
 #[derive(Clone, Copy)]

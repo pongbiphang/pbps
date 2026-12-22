@@ -16,6 +16,9 @@ mod idtree;
 #[path = "support/stand_in.rs"]
 mod stand_in;
 
+#[path = "support/cli_helpers.rs"]
+mod cli_helpers;
+
 #[path = "support/trace_mssql.rs"]
 mod trace2488;
 

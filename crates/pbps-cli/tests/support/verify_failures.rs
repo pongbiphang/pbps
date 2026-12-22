@@ -2,16 +2,10 @@
 use super::{BIN, Demo, OwnDatabase, code, on_server, stderr, stdout, try_on_server};
 use std::process::{Command, Output};
 
+use crate::cli_helpers::{credentials, ledger};
+
 fn ok(out: Output) {
     assert_eq!(code(&out), 0, "{}{}", stdout(&out), stderr(&out));
-}
-
-fn ledger(pg: bool) -> &'static str {
-    if pg {
-        "public.__pbps_state"
-    } else {
-        "dbo.__pbps_state"
-    }
 }
 
 fn prepare(pg: bool, name: &str) -> Demo {
@@ -160,34 +154,6 @@ impl Drop for Login {
         } else {
             super::data_work::drop_test_login(&self.server, &self.name);
         }
-    }
-}
-
-fn credentials(connection: &str, name: &str, password: &str, pg: bool) -> String {
-    // The live-fixture contract uses simple keyword/ADO strings. Replace both
-    // credentials so the negative control cannot silently retain the admin.
-    if pg {
-        let base = connection
-            .split_whitespace()
-            .filter(|part| !part.starts_with("user=") && !part.starts_with("password="))
-            .collect::<Vec<_>>()
-            .join(" ");
-        format!("{base} user={name} password={password}")
-    } else {
-        let base = connection
-            .split(';')
-            .filter(|part| {
-                !part.trim().is_empty()
-                    && !part.split_once('=').is_some_and(|(key, _)| {
-                        matches!(
-                            key.trim().to_lowercase().as_str(),
-                            "user id" | "uid" | "user" | "password" | "pwd"
-                        )
-                    })
-            })
-            .collect::<Vec<_>>()
-            .join(";");
-        format!("{base};User Id={name};Password={password}")
     }
 }
 

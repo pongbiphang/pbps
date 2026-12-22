@@ -10,6 +10,8 @@ use std::collections::BTreeSet;
 use std::process::Stdio;
 use std::time::{Duration, Instant};
 
+use crate::cli_helpers::{recovered, said};
+
 const TARGET: &str = "PBPS_REC_TARGET";
 const SCRATCH: &str = "PBPS_REC_SCRATCH";
 const LIMIT: Duration = Duration::from_secs(60);
@@ -208,23 +210,6 @@ impl Fixture {
         child.kill().unwrap();
         child.wait().unwrap();
     }
-}
-
-fn said(output: &Output) -> String {
-    format!("{}{}", stdout(output), stderr(output))
-}
-
-/// What the next run reports, in the plan's JSON findings.
-fn recovered(output: &Output) -> Vec<String> {
-    let report: serde_json::Value = serde_json::from_str(&stdout(output))
-        .unwrap_or_else(|e| panic!("not JSON ({e}): {}", said(output)));
-    report["findings"]
-        .as_array()
-        .into_iter()
-        .flatten()
-        .filter(|finding| finding["id"] == "scratch.recovered")
-        .map(|finding| finding["message"].as_str().unwrap().to_owned())
-        .collect()
 }
 
 /// Killed once its database exists: the next run removes the database, the

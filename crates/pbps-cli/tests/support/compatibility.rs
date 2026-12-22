@@ -4,12 +4,7 @@ use pbps_db::{Conn, Driver};
 use serde_json::Value;
 use std::process::Output;
 
-fn runtime() -> tokio::runtime::Runtime {
-    tokio::runtime::Builder::new_current_thread()
-        .enable_all()
-        .build()
-        .unwrap()
-}
+use crate::cli_helpers::runtime;
 
 fn text(driver: Driver, connection: &str, sql: &str) -> String {
     runtime().block_on(async {

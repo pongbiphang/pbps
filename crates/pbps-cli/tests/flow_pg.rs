@@ -113,6 +113,12 @@ mod unix_socket;
 #[path = "support/stand_in.rs"]
 mod stand_in;
 
+#[path = "support/cli_helpers.rs"]
+mod cli_helpers;
+
+#[path = "support/cli_helpers_db.rs"]
+mod cli_helpers_db;
+
 #[path = "support/trace.rs"]
 mod trace;
 

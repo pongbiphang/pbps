@@ -6,24 +6,14 @@
 //! rebuild that builds it again. A partition's own exclusion is held on both engines, with the
 //! record of its drop in its parent's identity file.
 use super::{
-    Demo, OwnDatabase, approved_apply, code, json_output, on_server, scalar, server, stderr,
-    stdout, succeeds, try_on_server,
+    Demo, OwnDatabase, approved_apply, code, on_server, scalar, server, stdout, succeeds,
+    try_on_server,
 };
 
-fn said(output: &std::process::Output) -> String {
-    format!("{}{}", stdout(output), stderr(output))
-}
+use crate::cli_helpers::said;
+use crate::cli_helpers_db::{adopt, recorded};
 
 const BOTH: &[&str] = &["--allow", "destructive", "--allow", "constraint"];
-
-/// A project over the database as it stands, with its identities adopted.
-fn adopt(name: &str, connection: &str) -> Demo {
-    let d = Demo::new(name);
-    succeeds(d.run(&["pull", "--db", connection]));
-    d.commit();
-    succeeds(d.run(&["baseline", "--db", connection, "--reason", "adopt"]));
-    d
-}
 
 fn plan_sql(d: &Demo, connection: &str) -> (std::path::PathBuf, String) {
     // A plan reads the identities its reviewers read: a partition the declarations add is
@@ -58,18 +48,6 @@ fn settled(d: &Demo, connection: &str) {
     let next = succeeds(d.run(&["plan", "--db", connection]));
     assert!(stdout(&next).contains("No changes"), "{}", stdout(&next));
     succeeds(d.run(&["verify", "--db", connection]));
-}
-
-fn recorded(d: &Demo, connection: &str) -> usize {
-    let listed = json_output(succeeds(
-        d.run(&["state", "list", "--db", connection, "--format", "json"]),
-    ));
-    listed["data"]["entries"]
-        .as_array()
-        .unwrap()
-        .iter()
-        .filter(|e| e["kind"] != "failed")
-        .count()
 }
 
 /// The constraints of the tree that are clones of the parent's: `conparentid` set.

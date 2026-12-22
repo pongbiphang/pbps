@@ -1,15 +1,7 @@
 //! The same identity/history contract on both live engines (DEC-1790.1).
 use super::{Demo, OwnDatabase, code, on_server, stderr, stdout};
-use std::process::Output;
 
-fn ok(out: Output) -> Output {
-    assert_eq!(code(&out), 0, "{}{}", stdout(&out), stderr(&out));
-    out
-}
-
-fn schema(pg: bool) -> &'static str {
-    if pg { "app" } else { "dbo" }
-}
+use crate::cli_helpers::{ok, schema};
 
 fn prepare(connection: &str, pg: bool) {
     if pg {

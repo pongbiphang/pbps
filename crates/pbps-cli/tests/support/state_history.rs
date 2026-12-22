@@ -4,10 +4,7 @@ use std::collections::BTreeMap;
 use std::path::{Path, PathBuf};
 use std::process::Output;
 
-fn ok(out: Output) -> Output {
-    assert_eq!(code(&out), 0, "{}{}", stdout(&out), stderr(&out));
-    out
-}
+use crate::cli_helpers::{ledger, ok};
 
 fn json(out: Output) -> serde_json::Value {
     let report = serde_json::from_slice(&out.stdout)
@@ -21,14 +18,6 @@ fn json(out: Output) -> serde_json::Value {
         "report does not match the published envelope: {report}"
     );
     report
-}
-
-fn ledger(pg: bool) -> &'static str {
-    if pg {
-        "public.__pbps_state"
-    } else {
-        "dbo.__pbps_state"
-    }
 }
 
 fn records(connection: &str, pg: bool) -> Vec<(i64, String)> {

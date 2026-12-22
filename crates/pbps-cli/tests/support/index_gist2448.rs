@@ -8,11 +8,7 @@ use super::{
     Demo, OwnDatabase, approved_apply, code, on_server, scalar, server, stderr, stdout, succeeds,
 };
 
-fn servers(mut check: impl FnMut(&str)) {
-    for variable in ["PBPS_TEST_PG_OLD_DB", "PBPS_TEST_PG_DB"] {
-        check(&std::env::var(variable).expect(variable));
-    }
-}
+use crate::cli_helpers::servers;
 
 const SETUP: &str = "CREATE SCHEMA app; \
     CREATE TABLE app.booking (id integer PRIMARY KEY, starts integer NOT NULL, \

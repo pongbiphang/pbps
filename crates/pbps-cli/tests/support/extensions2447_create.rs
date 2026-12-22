@@ -9,17 +9,14 @@
 //! prerequisite edge can put the two in order.
 
 use super::rehearsal2379::{Fixture, Kind, Options};
-use super::{code, json_output, on_server, plan_checksum, stderr, stdout, succeeds, text_of};
-use std::process::Output;
+use super::{code, json_output, on_server, plan_checksum, stdout, succeeds, text_of};
+
+use crate::cli_helpers::said;
 
 fn servers(mut check: impl FnMut(&str, &str)) {
     for variable in ["PBPS_TEST_PG_OLD_DB", "PBPS_TEST_PG_DB"] {
         check(&std::env::var(variable).unwrap(), variable);
     }
-}
-
-fn said(output: &Output) -> String {
-    format!("{}{}", stdout(output), stderr(output))
 }
 
 fn fixture(server: &str, slug: &str, options: &Options<'_>) -> Fixture {

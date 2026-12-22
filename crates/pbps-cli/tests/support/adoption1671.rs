@@ -10,11 +10,7 @@ use pbps_model::adoption::{AttachRehearsal, RelationIndex};
 use pbps_model::{Change, PartitionChange, SavedPlan};
 use std::path::{Path, PathBuf};
 
-fn servers(mut check: impl FnMut(&str)) {
-    for variable in ["PBPS_TEST_PG_OLD_DB", "PBPS_TEST_PG_DB"] {
-        check(&std::env::var(variable).expect(variable));
-    }
-}
+use crate::cli_helpers::servers;
 
 /// A plain index as the catalog prints it under an empty search path.
 fn index(name: &str, table: &str, columns: &str) -> RelationIndex {

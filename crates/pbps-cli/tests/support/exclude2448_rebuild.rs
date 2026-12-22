@@ -6,18 +6,17 @@
 //! `SET EXPRESSION`), and ends with the constraint standing with its definition, an empty
 //! re-plan and a clean `verify`.
 use super::{
-    Demo, OwnDatabase, approved_apply, code, json_output, on_server, scalar, server, stderr,
-    stdout, succeeds, text_of, try_on_server,
+    Demo, OwnDatabase, approved_apply, code, on_server, scalar, server, stdout, succeeds, text_of,
+    try_on_server,
 };
+
+use crate::cli_helpers::said;
+use crate::cli_helpers_db::{adopt, recorded};
 
 fn servers(mut check: impl FnMut(&str, bool)) {
     for (variable, current) in [("PBPS_TEST_PG_OLD_DB", false), ("PBPS_TEST_PG_DB", true)] {
         check(&std::env::var(variable).expect(variable), current);
     }
-}
-
-fn said(output: &std::process::Output) -> String {
-    format!("{}{}", stdout(output), stderr(output))
 }
 
 const BOTH: &[&str] = &["--allow", "destructive", "--allow", "constraint"];
@@ -46,29 +45,6 @@ fn standing(connection: &str, name: &str) -> i64 {
         connection,
         &format!("SELECT count(*) FROM pg_constraint WHERE conname = '{name}' AND contype = 'x'"),
     )
-}
-
-/// How many entries of the state ledger record a state: a failed apply leaves an entry of
-/// its own, of kind `failed`, which records none.
-fn recorded(d: &Demo, connection: &str) -> usize {
-    let listed = json_output(succeeds(
-        d.run(&["state", "list", "--db", connection, "--format", "json"]),
-    ));
-    listed["data"]["entries"]
-        .as_array()
-        .unwrap()
-        .iter()
-        .filter(|e| e["kind"] != "failed")
-        .count()
-}
-
-/// A project over the database as it stands, with its identities adopted.
-fn adopt(name: &str, connection: &str) -> Demo {
-    let d = Demo::new(name);
-    succeeds(d.run(&["pull", "--db", connection]));
-    d.commit();
-    succeeds(d.run(&["baseline", "--db", connection, "--reason", "adopt"]));
-    d
 }
 
 /// The plan's SQL, with the plan beside it.

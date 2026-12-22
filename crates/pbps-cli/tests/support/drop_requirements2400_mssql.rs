@@ -4,13 +4,13 @@ use std::{
     path::{Path, PathBuf},
     process::{Command, Output, Stdio},
 };
+
+use crate::cli_helpers::ok;
+
 const BEFORE: &str = "table: dbo.t\ncolumns:\n  id: {type: int, nullable: false}\n  amount: {type: int}\n  cents: {type: int}\nprimary_key: {name: pk_t, columns: [id]}\n";
 const AFTER: &str = "table: dbo.t\ncolumns:\n  id: {type: int, nullable: false}\n  cents: {type: int}\n  marker: {type: int}\nprimary_key: {name: pk_t, columns: [id]}\n";
 const PREDICATE: &str = "cents=amount*100 AND ABS(amount)>=0";
-fn ok(out: Output) -> Output {
-    assert_eq!(code(&out), 0, "{}{}", stdout(&out), stderr(&out));
-    out
-}
+
 fn server() -> String {
     std::env::var("PBPS_TEST_DB").unwrap()
 }

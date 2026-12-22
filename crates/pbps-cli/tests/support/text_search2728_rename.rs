@@ -4,23 +4,18 @@
 //! it, and what names it as text does not. Each case runs on PostgreSQL 16 and 18.
 
 use super::{
-    Demo, OwnDatabase, approved_apply, code, on_server, scalar, server, stderr, stdout, succeeds,
-    text_of, try_on_server,
+    Demo, OwnDatabase, approved_apply, code, on_server, scalar, server, stdout, succeeds, text_of,
+    try_on_server,
 };
 use std::process::Output;
+
+use crate::cli_helpers::{declare, no_changes, said};
+use crate::cli_helpers_db::mappings_of;
 
 fn servers(mut check: impl FnMut(&str)) {
     for server in [server(), std::env::var("PBPS_TEST_PG_OLD_DB").unwrap()] {
         check(&server);
     }
-}
-
-fn said(output: &Output) -> String {
-    format!("{}{}", stdout(output), stderr(output))
-}
-
-fn declare(d: &Demo, name: &str, text: &str) {
-    std::fs::write(d.dir.join("schema").join(name), text).unwrap();
 }
 
 fn undeclare(d: &Demo, name: &str) {
@@ -249,21 +244,6 @@ fn a_configuration_rename_keeps_its_oid_and_the_dependents_that_name_it_follow()
     });
 }
 
-/// The dictionaries each token type of `config` maps, in order, as the catalog holds them.
-fn mappings_of(db: &str, config: &str) -> String {
-    text_of(
-        db,
-        &format!(
-            "SELECT string_agg(tt.alias || '=' || d.dictname, ',' ORDER BY m.maptokentype, m.mapseqno) \
-               FROM pg_ts_config_map m \
-               JOIN pg_ts_dict d ON d.oid = m.mapdict \
-               JOIN pg_ts_config c ON c.oid = m.mapcfg \
-               JOIN ts_token_type(c.cfgparser) tt ON tt.tokid = m.maptokentype \
-              WHERE c.cfgname = '{config}'"
-        ),
-    )
-}
-
 fn oid_of(db: &str, table: &str, column: &str, name: &str) -> i64 {
     scalar(
         db,
@@ -409,11 +389,6 @@ fn a_renamed_dictionary_keeps_its_mappings_and_the_pair_renames_in_one_plan() {
         no_changes(&succeeds(d.run(&["plan", "--db", db])));
         succeeds(d.run(&["verify", "--db", db]));
     });
-}
-
-fn no_changes(out: &Output) {
-    assert_eq!(code(out), 0, "{}", said(out));
-    assert!(stdout(out).contains("No changes"), "{}", said(out));
 }
 
 const TWO: &str = "text_search_dictionary: app.a\ntemplate: pg_catalog.simple\n";

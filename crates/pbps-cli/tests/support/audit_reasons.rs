@@ -1,13 +1,10 @@
 use super::{Demo, code, stderr, stdout};
 use pbps_model::IdsFile;
 
+use crate::cli_helpers::success;
+
 const BLANK: &[&str] = &["", "   ", "\t", "\n\t ", "\u{3000}"];
 const MEANINGFUL: &str = " \t核准 REG-2026-042: \"PII\"\n ";
-
-fn success(d: &Demo, args: &[&str]) {
-    let out = d.run(args);
-    assert_eq!(code(&out), 0, "{args:?}: {}{}", stdout(&out), stderr(&out));
-}
 
 fn refused(d: &Demo, args: &[&str]) {
     assert_refused(d.run(args), args);

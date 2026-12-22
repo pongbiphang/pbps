@@ -3,12 +3,8 @@
 use super::stale_checkout::{git, records};
 use super::{Demo, OwnDatabase, code, on_server, stderr, stdout, try_on_server};
 use serde_json::Value;
-use std::process::Output;
 
-fn ok(out: Output) -> Output {
-    assert_eq!(code(&out), 0, "{}{}", stdout(&out), stderr(&out));
-    out
-}
+use crate::cli_helpers::ok;
 
 /// A PostgreSQL role is the cluster's, so it outlives the database.
 struct Role {

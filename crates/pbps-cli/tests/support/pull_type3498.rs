@@ -2,13 +2,11 @@
 //! it, instead of stopping the whole pull (#3498 box 4, DEC-3498.1): the pull writes the rest,
 //! and the project it writes passes `validate`, pulls again with no difference and plans empty.
 
-use super::{Demo, OwnDatabase, code, on_server, server, stderr, stdout, succeeds};
+use super::{Demo, OwnDatabase, code, on_server, server, stdout, succeeds};
 use std::collections::BTreeSet;
 use std::process::Output;
 
-fn said(output: &Output) -> String {
-    format!("{}{}", stdout(output), stderr(output))
-}
+use crate::cli_helpers::said;
 
 /// Ten types `validate` accepts, as the issue's database has them.
 const TEN: &str = "\
