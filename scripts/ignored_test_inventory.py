@@ -480,7 +480,7 @@ RUST_TOKEN = re.compile(r"""\s+|//[^\n]*
     |(?P<block>/\*)
     |(?P<string>"(?:[^"\\]|\\.)*")
     |(?P<char>'(?:\\[^\n]|[^'\\\n])')
-    |(?P<word>(?:r\#)?[A-Za-z_][A-Za-z_0-9]*|[0-9]+)
+    |(?P<word>(?:r\#)?[^\W\d]\w*|[0-9]+)
     |(?P<other>.)""", re.S | re.X)
 
 # `r#name` is `name`, and rustc prints it so, unless `name` is reserved. Measured with

@@ -3130,9 +3130,9 @@ last 300. On a shared 12-core machine under load a push took about 10 seconds fo
 documentation, 45 to 105 with `clippy` up to date, and under 5 minutes with
 nothing compiled.
 
-*Limits.* The check of owners reads Rust by hand, and refuses a test it reads wrongly,
-such as one with a letter outside ASCII in its name; #3625 has the design that leaves
-those to the inventory. A hook has to be turned on, and `--no-verify` passes it. It saves a round
+*Limits.* The check of owners reads Rust by hand, and can refuse what it reads wrongly,
+such as a test with the word `ignore` inside another attribute; #3625 has the design
+that leaves those to the inventory. A hook has to be turned on, and `--no-verify` passes it. It saves a round
 with CI and proves nothing; CI and the merge group decide.
 
 Rejected: running the tests that pin a change as well. Only the author knows which

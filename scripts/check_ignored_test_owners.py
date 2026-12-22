@@ -150,6 +150,8 @@ def source_cases(modules, targets, files):
 
 def unowned(modules, cases, registry, rules):
     owners = registry["owners"]
+    for group in registry["groups"]:
+        inventory.require(group["owner"] in owners, f"unknown owner: {group['owner']}")
     exact = {(*group["target"], name) for group in registry["groups"] for name in group["cases"]}
     # No platform: whether a rule still matches anything is the inventory's to say.
     assigned = inventory.rule_assignments(owners, rules, exact | set(cases), None)
@@ -163,10 +165,13 @@ def unowned(modules, cases, registry, rules):
 
 
 def test_targets(root):
+    """Every target `cargo test --all-targets` builds, as the inventory does: examples too, which
+    Cargo's own `test` flag leaves out, and no build script."""
     metadata = json.loads(subprocess.check_output(
         ["cargo", "metadata", "--no-deps", "--format-version=1"], cwd=root, text=True, encoding="utf-8"))
     return {(package["name"], target["kind"][0], target["name"]): Path(target["src_path"])
-            for package in metadata["packages"] for target in package["targets"] if target["test"]}
+            for package in metadata["packages"] for target in package["targets"]
+            if target["kind"] != ["custom-build"]}
 
 
 def main():

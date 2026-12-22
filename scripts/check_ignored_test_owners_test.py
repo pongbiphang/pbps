@@ -133,8 +133,33 @@ class Owners(Fixture):
                 self.assertEqual(self.unowned([], {"m": owner}, live=live), unowned)
         self.assertEqual(self.unowned(["m::t"], {"m": "pg"}, live="mod m { #[test] #[ignore] fn t() {} }"), [])
 
+    def test_an_entry_of_an_owner_that_does_not_exist_is_an_error(self):
+        cases = self.read(live=self.LIVE)
+        entries = registry("plain", "m::same", "n::same")
+        entries["groups"][0]["owner"] = "gp"
+        with self.assertRaisesRegex(inventory.InventoryError, "unknown owner: gp"):
+            check.unowned(self.modules, cases, entries, rules())
+
+    def test_a_name_is_read_to_its_end_in_any_alphabet(self):
+        live = "#[test] #[ignore] fn probe() {}\n#[test] #[ignore] fn probe\u00e9() {}\n"
+        self.assertEqual(self.unowned(["probe"], {}, live=live), ["probe\u00e9"])
+        self.assertEqual(self.unowned(["probe", "probe\u00e9"], {}, live=live), [])
+
     def test_a_rule_that_matches_nothing_here_is_left_to_the_inventory(self):
         self.assertEqual(self.unowned(["plain", "m::same", "n::same"], {"gone": "pg"}, live=self.LIVE), [])
+
+
+class Targets(unittest.TestCase):
+    def test_every_target_the_inventory_compiles_is_walked(self):
+        with tempfile.TemporaryDirectory() as directory:
+            root = Path(directory)
+            for name in ("src/lib.rs", "src/main.rs", "tests/t.rs", "examples/e.rs", "benches/b.rs", "build.rs"):
+                (root / name).parent.mkdir(exist_ok=True)
+                (root / name).write_text("fn main() {}\n", encoding="utf-8")
+            (root / "Cargo.toml").write_text('[package]\nname = "krate"\nversion = "0.1.0"\nedition = "2024"\n'
+                                             "[workspace]\n", encoding="utf-8")
+            self.assertEqual({key[1:] for key in check.test_targets(root)},
+                             {("lib", "krate"), ("bin", "krate"), ("test", "t"), ("example", "e"), ("bench", "b")})
 
 
 if __name__ == "__main__":
