@@ -3127,10 +3127,12 @@ as it was pushed: 5 for an ignored test with no owner, 2 for
 merged with `master`, which the hook does not see; the other 12 were tests and
 checkouts. The check of owners passes on `master` and on seven merged heads of the
 last 300. On a shared 12-core machine under load a push took about 10 seconds for
-documentation, 30 to 60 for scripts or for a crate with `clippy` up to date, and
-under 5 minutes with nothing compiled.
+documentation, 45 to 105 with `clippy` up to date, and under 5 minutes with
+nothing compiled.
 
-*Limits.* A hook has to be turned on, and `--no-verify` passes it. It saves a round
+*Limits.* The check of owners reads Rust by hand, and refuses a test it reads wrongly,
+such as one with a letter outside ASCII in its name; #3625 has the design that leaves
+those to the inventory. A hook has to be turned on, and `--no-verify` passes it. It saves a round
 with CI and proves nothing; CI and the merge group decide.
 
 Rejected: running the tests that pin a change as well. Only the author knows which
