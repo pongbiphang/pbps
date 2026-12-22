@@ -28,6 +28,7 @@ import subprocess
 import sys
 import time
 
+import check_gate_needs
 import local_gate_scope
 
 WORKFLOW = ".github/workflows/ci.yml"
@@ -36,6 +37,13 @@ WORKERS = 4
 # Git exports GIT_DIR and others to a hook. A check that builds a repository of
 # its own would then write into this one.
 ENV = {name: value for name, value in os.environ.items() if not name.startswith("GIT_")}
+# Nor may such a repository take the user's settings: `commit.gpgSign` fails its
+# commits. Cargo keeps them, since it reads its proxy from there.
+STEP_ENV = dict(ENV, GIT_CONFIG_GLOBAL=os.devnull, GIT_CONFIG_NOSYSTEM="1")
+
+JOB_KEY = re.compile(r"    (?:name|needs|runs-on|timeout-minutes|steps):")
+RUN = re.compile(r"      - run: ([\w./ -]+)")
+SETUP = re.compile(r"      - uses: (?:actions/(?:checkout|setup-python|setup-node)|dtolnay/rust-toolchain|Swatinem/rust-cache)@")
 
 IGNORE = re.compile(r"\s*#\[(?:cfg_attr\(.*\b)?ignore\b")
 FUNCTION = re.compile(r"\s*(?:pub(?:\([^)]*\))?\s+)?(?:async\s+)?(?:unsafe\s+)?fn\s+(\w+)")
@@ -54,13 +62,29 @@ def git(root, *args):
 
 
 def lint_steps(workflow):
-    """The commands of the `lint` job. A step this cannot read is an error, not a gap."""
-    job = re.search(r"^  lint:\n((?:    .*\n|\s*\n|  #.*\n)*)", workflow, re.M)
-    steps = re.findall(r"^      - run: ([^|>\s].*)$", job[1], re.M) if job else []
-    if (not steps or len(steps) != len(re.findall(r"^\s+(?:- )?run:", job[1], re.M))
-            or re.search(r"^\s+(?:- )?(?:env|if|shell|working-directory|defaults|continue-on-error):", job[1], re.M)):
-        raise Refused(f"cannot read every step of the lint job in {WORKFLOW}")
-    return [strict(shlex.split(step)) for step in steps]
+    """The commands of the `lint` job, every line of which must have a form known here.
+
+    What this skipped would be a check that did not run and did not say so: a shell
+    operator, a step's own `env:` or `if:`, an action that is itself a check."""
+    steps, setup = [], False
+    try:
+        lines = check_gate_needs.jobs(workflow)["lint"]
+    except (KeyError, ValueError) as error:
+        raise Refused(f"cannot read the lint job in {WORKFLOW}: {error}") from error
+    for line in lines:
+        if not line.strip() or line.lstrip().startswith("#"):
+            continue
+        command = RUN.fullmatch(line)
+        if command:
+            steps.append(strict(command[1].split()))
+            setup = False
+        elif SETUP.match(line):
+            setup = True
+        elif not (JOB_KEY.match(line) or (setup and line.startswith("        "))):
+            raise Refused(f"cannot read this line of the lint job in {WORKFLOW}: {line.strip()}")
+    if not steps:
+        raise Refused(f"the lint job in {WORKFLOW} runs nothing")
+    return steps
 
 
 def strict(step):
@@ -126,23 +150,31 @@ def unregistered(root, base, paths):
     return found
 
 
-def uncommitted(root):
-    """Paths whose content here is not the commit's, untracked ones too: a build can read one from any
-    directory (`include_str!`), and the commit would pass here and fail in CI."""
+def differences(root, head):
+    """How the tree here is not the commit `head`: at most one message.
+
+    Untracked files count: a build can read one from any directory (`include_str!`),
+    and the commit would pass here and fail in CI."""
+    if git(root, "rev-parse", "HEAD").strip() != head:
+        return ["another commit was checked out while the checks ran"]
     lines = git(root, "status", "--porcelain", "-z", "--no-renames", "--untracked-files=all").split("\0")
-    return [line[3:] for line in lines if line]
+    paths = [line[3:] for line in lines if line]
+    return ["the checks read the working tree, and it differs from the commit:\n  " + "\n  ".join(paths)] if paths else []
 
 
 def run(root, steps):
     """Run the steps, the cargo ones one after another; return the ones that failed."""
     def one(step):
         start = time.monotonic()
-        done = subprocess.run(step, cwd=root, env=ENV, stdin=subprocess.DEVNULL,
-                              stdout=subprocess.PIPE, stderr=subprocess.STDOUT)
         name = shlex.join(step)
-        print(f"  {'FAILED' if done.returncode else 'ok':6} {time.monotonic() - start:5.0f}s  {name}",
-              file=sys.stderr, flush=True)
-        return (name, done.stdout.decode("utf-8", "replace")) if done.returncode else None
+        try:
+            done = subprocess.run(step, cwd=root, env=ENV if step[0] == "cargo" else STEP_ENV,
+                                  stdin=subprocess.DEVNULL, stdout=subprocess.PIPE, stderr=subprocess.STDOUT)
+            failed, output = done.returncode != 0, done.stdout.decode("utf-8", "replace")
+        except OSError as error:
+            failed, output = True, f"cannot start: {error}"
+        print(f"  {'FAILED' if failed else 'ok':6} {time.monotonic() - start:5.0f}s  {name}", file=sys.stderr, flush=True)
+        return (name, output) if failed else None
 
     cargo = [step for step in steps if step[0] == "cargo"]
     with ThreadPoolExecutor(WORKERS) as pool:
@@ -161,10 +193,9 @@ def check(root, pushed):
         print(f"pre-push: {sha[:9]} is not checked out here, so it is not checked", file=sys.stderr)
     if head not in commits:
         return
-    dirty = uncommitted(root)
-    if dirty:
-        raise Refused("the checks read the working tree, and it differs from the commit:\n  " + "\n  ".join(dirty))
-    problems = []
+    problems = differences(root, head)
+    if problems:
+        raise Refused(problems[0])
     steps = lint_steps((root / WORKFLOW).read_text(encoding="utf-8"))
     try:
         base = git(root, "merge-base", "origin/master", head).strip()
@@ -185,6 +216,8 @@ def check(root, pushed):
     selected = select(steps, paths)
     print(f"pre-push: {len(selected)} of the {len(steps)} steps of CI's lint job", file=sys.stderr, flush=True)
     problems += [f"{name}\n{output[-4000:]}" for name, output in run(root, selected)]
+    # Again, because a check can write: clippy brings a stale Cargo.lock up to date.
+    problems += differences(root, head)
     if problems:
         raise Refused("\n".join(problems))
 

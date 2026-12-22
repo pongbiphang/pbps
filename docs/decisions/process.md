@@ -3101,10 +3101,12 @@ and `.claude/rules/`, which one of the two agents used here does not read.
 **DEC-3622.2. `git push` runs the quick checks CI starts with.** A clone turns it on
 once, with `git config core.hooksPath .githooks`. `scripts/pre_push.py` then runs
 the steps of the `lint` job that the changed paths need, and refuses the push if
-one fails, if the working tree is not the commit, or if the target is `master`.
+one fails, if the working tree is not the commit, before the steps or after them,
+or if the target is `master`.
 
 - **The steps are read from `ci.yml`**, so there is no second list to keep. A step
-  the script cannot read fails its own test, in that same job. CI refuses a warning
+  the script cannot read, down to a shell operator or a step's own `env:`, is an
+  error and not a gap, and fails the script's test in that same job. CI refuses a warning
   through `RUSTFLAGS`; the hook tells `clippy` instead, since another `RUSTFLAGS`
   would rebuild every dependency each time a push and an ordinary build take turns.
 - **One check is not in that job**: an `#[ignore]` test with no entry in

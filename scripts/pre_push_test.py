@@ -27,7 +27,7 @@ jobs:
 """
 STEP = """\
 import os, sys
-print("from git:", [name for name in os.environ if name.startswith("GIT_")])
+print("from git:", sorted(name for name in os.environ if name.startswith("GIT_")))
 open("../ran", "a").write({!r})
 sys.exit({})
 """
@@ -44,17 +44,31 @@ class Steps(unittest.TestCase):
         self.assertNotIn(["cargo", "test", "--workspace", "--all-targets"], steps, "a step of another job")
 
     def test_a_warning_fails_clippy_as_it_does_in_ci(self):
-        self.assertRegex(self.real, r"(?m)^  RUSTFLAGS: -D warnings$", "CI's own policy, which this stands for")
+        # What CI sets for every job. A new line here is one the hook has to answer for.
+        environment = self.real.split("\nenv:\n")[1].split("\n\n")[0]
+        self.assertEqual(environment, "  CARGO_TERM_COLOR: always\n  RUSTFLAGS: -D warnings")
+        self.assertNotIn("\ndefaults:", self.real)
         self.assertEqual([step[2:] for step in pre_push.lint_steps(self.real) if step[:2] == ["cargo", "clippy"]],
                          [["--workspace", "--all-targets", "--", "-D", "warnings"]])
 
     def test_a_job_that_cannot_be_read_whole_is_refused(self):
-        block = WORKFLOW.replace("  quick:", "      - name: two\n        run: |\n          true\n  quick:")
-        changed = [WORKFLOW.replace("other.py\n", f"other.py\n        {key}\n")
-                   for key in ("env:\n          A: b", "if: false", "working-directory: x")]
-        for workflow in ("", "jobs:\n", WORKFLOW.replace("  lint:", "  check:"), block, *changed):
+        last = "      - run: python3 scripts/other.py\n"
+        changed = [WORKFLOW.replace(last, last + line + "\n") for line in (
+            "      - name: two\n        run: |\n          true", "        env:\n          A: b", "        if: false",
+            "    env:\n      A: b", "      - uses: ./.github/actions/check", "      - run: true && false",
+            "      - run: A=b true", "      - run: true | false", "      - run: true $HOME", "      - run: true 'a b'",
+            "# a comment\n      - run: true > out")]
+        self.assertNotIn(WORKFLOW, changed)
+        nothing = WORKFLOW.replace("      - run: python3 scripts/check-decisions.py\n" + last, "")
+        for workflow in ("", "jobs:\n", WORKFLOW.replace("  lint:", "  check:"), nothing, *changed):
             with self.subTest(workflow=workflow), self.assertRaises(pre_push.Refused):
                 pre_push.lint_steps(workflow)
+
+    def test_a_comment_does_not_end_the_job(self):
+        last = "      - run: python3 scripts/other.py\n"
+        steps = pre_push.lint_steps(WORKFLOW.replace(last, "# at the margin\n  # deeper\n\n" + last))
+        self.assertEqual(steps, pre_push.lint_steps(WORKFLOW))
+        self.assertEqual(len(steps), 2)
 
     def test_the_changed_paths_choose_the_steps(self):
         steps = pre_push.lint_steps(self.real)
@@ -112,7 +126,8 @@ class Push(unittest.TestCase):
         self.repo = self.top / "repo"
         self.git("init", "-q", "--bare", "-b", "master", "remote", cwd=self.top)
         self.git("init", "-q", "-b", "master", "repo", cwd=self.top)
-        for name in (".githooks/pre-push", "scripts/pre_push.py", "scripts/local_gate_scope.py"):
+        for name in (".githooks/pre-push", "scripts/pre_push.py", "scripts/local_gate_scope.py",
+                     "scripts/check_gate_needs.py"):
             (self.repo / name).parent.mkdir(exist_ok=True)
             shutil.copy(ROOT / name, self.repo / name)
         self.write(pre_push.WORKFLOW, WORKFLOW)
@@ -170,6 +185,13 @@ class Push(unittest.TestCase):
         self.assertEqual(ran, ["check-decisions", "other"])
         self.assertIn("refused: python3 scripts/check-decisions.py", output)
 
+    def test_a_step_that_cannot_start_is_refused(self):
+        self.write(pre_push.WORKFLOW, WORKFLOW.replace("python3 scripts/other.py", "scripts/missing.sh"))
+        self.commit()
+        accepted, output, _ = self.push()
+        self.assertFalse(accepted)
+        self.assertIn("scripts/missing.sh\ncannot start", output)
+
     def test_the_environment_git_gives_a_hook_does_not_reach_a_step(self):
         # In a linked worktree Git exports GIT_DIR: a step that makes its own
         # repository would write into this one.
@@ -179,7 +201,7 @@ class Push(unittest.TestCase):
         self.commit()
         accepted, output, _ = self.push("linked")
         self.assertFalse(accepted)
-        self.assertIn("from git: []", output)
+        self.assertIn("from git: ['GIT_CONFIG_GLOBAL', 'GIT_CONFIG_NOSYSTEM']", output, "and none of the user's")
 
     def test_master_is_refused_whatever_is_pushed_to_it(self):
         self.write("docs/a.md", "b\n")
@@ -203,6 +225,21 @@ class Push(unittest.TestCase):
         self.assertIn("docs/measurements/forgotten.json", output)
         self.write(".git/info/exclude", "docs/measurements/\n")
         self.assertTrue(self.push()[0], "an ignored one")
+
+    def test_a_tree_a_step_changed_is_refused(self):
+        self.write("scripts/other.py", "open('docs/a.md', 'a').write('more')\n")
+        self.commit()
+        accepted, output, _ = self.push()
+        self.assertFalse(accepted)
+        self.assertIn("differs from the commit:\n  docs/a.md", output)
+
+    def test_a_commit_made_meanwhile_is_refused(self):
+        self.write("scripts/other.py", "import subprocess\nsubprocess.run(['git', '-c', 'user.name=t', '-c', "
+                                       "'user.email=t@t', 'commit', '-q', '--allow-empty', '-m', 'c'], check=True)\n")
+        self.commit()
+        accepted, output, _ = self.push()
+        self.assertFalse(accepted)
+        self.assertIn("another commit was checked out", output)
 
     def test_a_deletion_and_a_commit_not_checked_out_run_nothing(self):
         self.write("docs/a.md", "b\n")
