@@ -307,7 +307,7 @@ struct Cx<'a> {
 /// baseline and one set of owners builds this once ([`Inbound`]), and a pass
 /// with no step that asks builds nothing. It is private to its pass and built
 /// from the pass's own inputs (`EffectsPass`), never stored in a type whose
-/// fields another writer can change (DEC-3557.1). This walk is the only place
+/// fields another writer can change (DEC-3557.4). This walk is the only place
 /// the baseline's tables are read for them: a function that scans the tables
 /// itself would be a second one.
 struct InboundKeys {
