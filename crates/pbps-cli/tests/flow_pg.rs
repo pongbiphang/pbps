@@ -203,7 +203,7 @@ mod plan_assertions2401;
 #[ignore = "needs live PostgreSQL"]
 fn plan_assertions_pass_are_recorded_and_kept_in_the_ledger_on_postgres() {
     plan_assertions2401::passing_assertions_are_recorded_explained_and_kept_in_the_ledger(
-        &std::env::var("PBPS_TEST_PG_DB").unwrap(),
+        &server(),
         true,
     );
 }
@@ -211,26 +211,20 @@ fn plan_assertions_pass_are_recorded_and_kept_in_the_ledger_on_postgres() {
 #[test]
 #[ignore = "needs live PostgreSQL"]
 fn plan_assertion_violations_write_no_plan_on_postgres() {
-    plan_assertions2401::a_violation_writes_no_plan_and_names_the_rows(
-        &std::env::var("PBPS_TEST_PG_DB").unwrap(),
-        true,
-    );
+    plan_assertions2401::a_violation_writes_no_plan_and_names_the_rows(&server(), true);
 }
 
 #[test]
 #[ignore = "needs live PostgreSQL"]
 fn plan_assertion_errors_and_write_attempts_are_not_passes_on_postgres() {
-    plan_assertions2401::errors_and_write_attempts_are_errors_not_passes(
-        &std::env::var("PBPS_TEST_PG_DB").unwrap(),
-        true,
-    );
+    plan_assertions2401::errors_and_write_attempts_are_errors_not_passes(&server(), true);
 }
 
 #[test]
 #[ignore = "needs live PostgreSQL"]
 fn plan_assertions_need_their_own_connection_on_postgres() {
     plan_assertions2401::the_assertion_connection_is_required_and_never_the_planning_login(
-        &std::env::var("PBPS_TEST_PG_DB").unwrap(),
+        &server(),
         true,
     );
 }
@@ -239,7 +233,7 @@ fn plan_assertions_need_their_own_connection_on_postgres() {
 #[ignore = "needs live PostgreSQL"]
 fn plan_assertion_logins_that_can_write_are_refused_on_postgres() {
     plan_assertions2401::a_login_that_can_write_is_refused_and_a_read_only_login_runs(
-        &std::env::var("PBPS_TEST_PG_DB").unwrap(),
+        &server(),
         true,
     );
 }
@@ -339,7 +333,7 @@ fn unsupported_unmanaged_grants_are_report_only_on_pg18() {
 #[test]
 #[ignore = "needs live PostgreSQL 16; set PBPS_TEST_PG_OLD_DB"]
 fn unsupported_unmanaged_grants_are_report_only_on_pg16() {
-    grant_advisories2446::check(&std::env::var("PBPS_TEST_PG_OLD_DB").unwrap());
+    grant_advisories2446::check(&old_server());
 }
 
 const BIN: &str = env!("CARGO_BIN_EXE_pbps");
@@ -379,13 +373,13 @@ mod partition_identity;
 #[test]
 #[ignore = "needs live pg18"]
 fn drop_intent2414_removals_require_recorded_reasons_on_pg18() {
-    drop_intent2414::check(&std::env::var("PBPS_TEST_PG_DB").unwrap(), true);
+    drop_intent2414::check(&server(), true);
 }
 
 #[test]
 #[ignore = "needs live pg16"]
 fn drop_intent2414_removals_require_recorded_reasons_on_pg16() {
-    drop_intent2414::check(&std::env::var("PBPS_TEST_PG_OLD_DB").unwrap(), true);
+    drop_intent2414::check(&old_server(), true);
 }
 
 #[path = "support/refusal_next_steps_pg.rs"]
@@ -1190,20 +1184,16 @@ fn pull_preserves_trigger_definitions_with_yaml_controls() {
             ),
         );
     }
-    let expected = tokio::runtime::Builder::new_current_thread()
-        .enable_all()
-        .build()
-        .unwrap()
-        .block_on(async {
-            let mut conn = pbps_db::Conn::connect(pbps_db::Driver::Postgres, connection)
-                .await
-                .unwrap();
-            pbps_pg::catalog::introspect(&mut conn)
-                .await
-                .unwrap()
-                .schema
-                .modules
-        });
+    let expected = cli_helpers::runtime().block_on(async {
+        let mut conn = pbps_db::Conn::connect(pbps_db::Driver::Postgres, connection)
+            .await
+            .unwrap();
+        pbps_pg::catalog::introspect(&mut conn)
+            .await
+            .unwrap()
+            .schema
+            .modules
+    });
     assert_eq!(expected.len(), 4);
     assert!(expected.values().any(|m| m.definition.contains('\x1b')));
 
@@ -1279,7 +1269,7 @@ fn connection_failures_stay_unreachable_environments() {
 #[test]
 #[ignore = "needs live pg"]
 fn catalog_read_failures_are_not_unreachable_environments() {
-    for server in [server(), std::env::var("PBPS_TEST_PG_OLD_DB").unwrap()] {
+    for server in [server(), old_server()] {
         ledger_read_states::catalog_states(&server, true);
     }
 }
@@ -2235,54 +2225,42 @@ fn json_output(o: Output) -> serde_json::Value {
 }
 
 fn scalar(connection: &str, sql: &str) -> i64 {
-    tokio::runtime::Builder::new_current_thread()
-        .enable_all()
-        .build()
-        .unwrap()
-        .block_on(async {
-            let mut c = pbps_db::Conn::connect(pbps_db::Driver::Postgres, connection)
-                .await
-                .unwrap();
-            c.query(sql).await.unwrap()[0]
-                .try_get_at::<i64>(0)
-                .unwrap()
-                .unwrap()
-        })
+    cli_helpers::runtime().block_on(async {
+        let mut c = pbps_db::Conn::connect(pbps_db::Driver::Postgres, connection)
+            .await
+            .unwrap();
+        c.query(sql).await.unwrap()[0]
+            .try_get_at::<i64>(0)
+            .unwrap()
+            .unwrap()
+    })
 }
 
 /// One text cell, for the catalog questions a test asks in passing.
 fn text_of(connection: &str, sql: &str) -> String {
-    tokio::runtime::Builder::new_current_thread()
-        .enable_all()
-        .build()
-        .unwrap()
-        .block_on(async {
-            let mut c = pbps_db::Conn::connect(pbps_db::Driver::Postgres, connection)
-                .await
-                .unwrap();
-            c.query(sql).await.unwrap()[0]
-                .try_get_at::<&str>(0)
-                .unwrap()
-                .unwrap()
-                .to_owned()
-        })
+    cli_helpers::runtime().block_on(async {
+        let mut c = pbps_db::Conn::connect(pbps_db::Driver::Postgres, connection)
+            .await
+            .unwrap();
+        c.query(sql).await.unwrap()[0]
+            .try_get_at::<&str>(0)
+            .unwrap()
+            .unwrap()
+            .to_owned()
+    })
 }
 
 fn latest_snapshot(connection: &str) -> pbps_model::StateSnapshot {
-    tokio::runtime::Builder::new_current_thread()
-        .enable_all()
-        .build()
-        .unwrap()
-        .block_on(async {
-            let mut c = pbps_db::Conn::connect(pbps_db::Driver::Postgres, connection)
-                .await
-                .unwrap();
-            pbps_pg::state::latest(&mut c)
-                .await
-                .unwrap()
-                .unwrap()
-                .snapshot
-        })
+    cli_helpers::runtime().block_on(async {
+        let mut c = pbps_db::Conn::connect(pbps_db::Driver::Postgres, connection)
+            .await
+            .unwrap();
+        pbps_pg::state::latest(&mut c)
+            .await
+            .unwrap()
+            .unwrap()
+            .snapshot
+    })
 }
 
 #[test]
@@ -2313,22 +2291,18 @@ fn a_real_ledger_snapshot_with_a_grantless_role_remains_an_offline_baseline() {
     d.commit();
     succeeds(d.run(&["bootstrap", "--db", own.connection()]));
     // Export the actual persisted bytes, including a role with no grant rows.
-    let text = tokio::runtime::Builder::new_current_thread()
-        .enable_all()
-        .build()
-        .unwrap()
-        .block_on(async {
-            let mut conn = pbps_db::Conn::connect(pbps_db::Driver::Postgres, own.connection())
-                .await
-                .unwrap();
-            conn.query("SELECT state_json FROM public.__pbps_state ORDER BY id DESC LIMIT 1")
-                .await
-                .unwrap()[0]
-                .try_get::<&str>("state_json")
-                .unwrap()
-                .unwrap()
-                .to_owned()
-        });
+    let text = cli_helpers::runtime().block_on(async {
+        let mut conn = pbps_db::Conn::connect(pbps_db::Driver::Postgres, own.connection())
+            .await
+            .unwrap();
+        conn.query("SELECT state_json FROM public.__pbps_state ORDER BY id DESC LIMIT 1")
+            .await
+            .unwrap()[0]
+            .try_get::<&str>("state_json")
+            .unwrap()
+            .unwrap()
+            .to_owned()
+    });
     let snapshot = pbps_model::StateSnapshot::from_json(&text).unwrap();
     assert!(
         snapshot
@@ -2348,8 +2322,7 @@ fn a_real_ledger_snapshot_with_a_grantless_role_remains_an_offline_baseline() {
         "--format",
         "json",
     ];
-    let out = d.run(&args);
-    assert_eq!(code(&out), 0, "{}{}", stdout(&out), stderr(&out));
+    let out = cli_helpers::ok(d.run(&args));
     let report: serde_json::Value = serde_json::from_str(&stdout(&out)).unwrap();
     assert_eq!(report["data"]["changes"], 0, "{report}");
 
@@ -4433,10 +4406,7 @@ fn explicit_serial_sequence_grants_preserve_the_union_and_round_trip_on_both_ser
             }
         }
     }
-    for (version, server) in [
-        (16, std::env::var("PBPS_TEST_PG_OLD_DB").unwrap()),
-        (18, server()),
-    ] {
+    for (version, server) in [(16, old_server()), (18, server())] {
         let roles = Roles(
             server.clone(),
             ["usage", "select", "update", "insert"]
@@ -4755,13 +4725,7 @@ fn partition_insert_uses_root_serial_sequences_and_round_trips_on_both_servers()
             }
         }
     }
-    for (version, server) in [
-        (
-            16,
-            std::env::var("PBPS_TEST_PG_OLD_DB").expect("PBPS_TEST_PG_OLD_DB"),
-        ),
-        (18, server()),
-    ] {
+    for (version, server) in [(16, old_server()), (18, server())] {
         let roles = Roles(
             server.clone(),
             ["serial", "plain"]
@@ -5382,7 +5346,7 @@ fn a_connected_plan_knows_a_serials_generated_sequence_name() {
 #[test]
 #[ignore = "needs a live PostgreSQL; set PBPS_TEST_PG_DB"]
 fn a_partitioned_parents_serial_round_trips_without_partition_drift() {
-    let old = std::env::var("PBPS_TEST_PG_OLD_DB").expect("PBPS_TEST_PG_OLD_DB");
+    let old = old_server();
     for (version, server) in [(16, old), (18, server())] {
         let source = OwnDatabase::new(&server, "serial_parent_source");
         let target = OwnDatabase::new(&server, "serial_parent_target");
@@ -5564,7 +5528,7 @@ fn a_partitioned_parents_serial_round_trips_without_partition_drift() {
 #[test]
 #[ignore = "needs a live PostgreSQL; set PBPS_TEST_PG_DB"]
 fn an_attached_partition_takes_its_serial_parents_default_on_both_servers() {
-    let old = std::env::var("PBPS_TEST_PG_OLD_DB").expect("PBPS_TEST_PG_OLD_DB");
+    let old = old_server();
     for (version, server) in [(16, old), (18, server())] {
         let own = OwnDatabase::new(&server, "serial_attach");
         let connection = own.connection();
@@ -6433,7 +6397,7 @@ fn a_numbering_change_applies_behind_its_gate_and_verifies() {
 #[test]
 #[ignore = "needs both live PostgreSQL versions; see scripts/live-tests-pg.sh"]
 fn a_conversion_past_an_exhausted_counter_is_refused_before_apply() {
-    let old = std::env::var("PBPS_TEST_PG_OLD_DB").expect("PBPS_TEST_PG_OLD_DB");
+    let old = old_server();
     for (version, server) in [("18", server()), ("16", old)] {
         let slug = format!("exhausted_{version}");
         let own = OwnDatabase::new(&server, &slug);
@@ -8461,31 +8425,27 @@ fn init_from_a_database_says_which_permissions_it_could_not_take_with_it() {
     // And the command after it accepts the project: `validate`, and a plan
     // that builds it — the `$user` view was the one `validate` used to pass
     // and the emitter refuse.
-    let validated = Command::new(BIN)
-        .arg("--project")
-        .arg(&dir)
-        .arg("validate")
-        .output()
-        .unwrap();
-    assert_eq!(
-        code(&validated),
-        0,
-        "{}{}",
-        stdout(&validated),
-        stderr(&validated)
+    cli_helpers::ok(
+        Command::new(BIN)
+            .arg("--project")
+            .arg(&dir)
+            .arg("validate")
+            .output()
+            .unwrap(),
     );
     let empty = OwnDatabase::new(&server, "init-dollar-empty");
     // `bootstrap` builds the declared objects, not the schemas they live in.
     on_server(empty.connection(), "CREATE SCHEMA app");
     let script = dir.join("bootstrap.sql");
-    let built = Command::new(BIN)
-        .arg("--project")
-        .arg(&dir)
-        .args(["bootstrap", "--db", empty.connection(), "--sql"])
-        .arg(&script)
-        .output()
-        .unwrap();
-    assert_eq!(code(&built), 0, "{}{}", stdout(&built), stderr(&built));
+    cli_helpers::ok(
+        Command::new(BIN)
+            .arg("--project")
+            .arg(&dir)
+            .args(["bootstrap", "--db", empty.connection(), "--sql"])
+            .arg(&script)
+            .output()
+            .unwrap(),
+    );
     let _ = std::fs::remove_dir_all(&dir);
 
     // The control: the same adoption against a database whose grants the
@@ -8546,25 +8506,20 @@ fn init_from_a_database_says_which_permissions_it_could_not_take_with_it() {
     // And the claim the suggestion no longer makes is the one the next
     // command settles.
     let var = format!("PBPS_INIT_UX_outside_{}", std::process::id());
-    let baselined = Command::new(BIN)
-        .env(&var, aside.connection())
-        .arg("--project")
-        .arg(&dir)
-        .args([
-            "baseline",
-            "--env",
-            "source",
-            "--reason",
-            "initial-adoption",
-        ])
-        .output()
-        .unwrap();
-    assert_eq!(
-        code(&baselined),
-        0,
-        "{}{}",
-        stdout(&baselined),
-        stderr(&baselined)
+    cli_helpers::ok(
+        Command::new(BIN)
+            .env(&var, aside.connection())
+            .arg("--project")
+            .arg(&dir)
+            .args([
+                "baseline",
+                "--env",
+                "source",
+                "--reason",
+                "initial-adoption",
+            ])
+            .output()
+            .unwrap(),
     );
     let _ = std::fs::remove_dir_all(&dir);
 }
@@ -8614,8 +8569,7 @@ fn pull_leaves_out_and_names_what_validate_would_refuse() {
     );
 
     let d = Demo::new("pull-refused");
-    let o = d.run(&["pull", "--db", &connection]);
-    assert_eq!(code(&o), 0, "{}{}", stdout(&o), stderr(&o));
+    let o = cli_helpers::ok(d.run(&["pull", "--db", &connection]));
     let err = stderr(&o);
     for named in [
         "table `$user.mine` was left out",
@@ -8637,8 +8591,7 @@ fn pull_leaves_out_and_names_what_validate_would_refuse() {
 
     // What was written is what `validate` accepts, and nothing of `$user` is
     // in it.
-    let o = d.run(&["validate"]);
-    assert_eq!(code(&o), 0, "{}{}", stdout(&o), stderr(&o));
+    cli_helpers::ok(d.run(&["validate"]));
     let mut files = Vec::new();
     let mut dirs = vec![d.dir.join("schema")];
     while let Some(dir) = dirs.pop() {
@@ -8755,12 +8708,10 @@ fn pull_draws_the_line_the_projects_own_rules_draw() {
     // accepts what it wrote.
     let d = Demo::new("pull-policy-warning");
     std::fs::write(d.dir.join("pbps.yml"), rule.replace("SEVERITY", "warning")).unwrap();
-    let o = d.run(&["pull", "--db", &connection]);
-    assert_eq!(code(&o), 0, "{}{}", stdout(&o), stderr(&o));
+    let o = cli_helpers::ok(d.run(&["pull", "--db", &connection]));
     assert!(stderr(&o).contains("app.BadName"), "{}", stderr(&o));
     assert!(!stderr(&o).contains("deprecated"), "{}", stderr(&o));
-    let o = d.run(&["validate"]);
-    assert_eq!(code(&o), 0, "{}{}", stdout(&o), stderr(&o));
+    let o = cli_helpers::ok(d.run(&["validate"]));
     assert!(!stderr(&o).contains("deprecated"), "{}", stderr(&o));
 
     // Excused by name at `error`: the pull writes, and so does `validate` pass.
@@ -8773,11 +8724,9 @@ fn pull_draws_the_line_the_projects_own_rules_draw() {
         ),
     )
     .unwrap();
-    let o = d.run(&["pull", "--db", &connection]);
-    assert_eq!(code(&o), 0, "{}{}", stdout(&o), stderr(&o));
+    cli_helpers::ok(d.run(&["pull", "--db", &connection]));
     assert!(d.dir.join("schema/app.BadName.yml").is_file());
-    let o = d.run(&["validate"]);
-    assert_eq!(code(&o), 0, "{}{}", stdout(&o), stderr(&o));
+    cli_helpers::ok(d.run(&["validate"]));
 }
 
 /// `naming.table` at `error` with no pattern: the rule cannot run, and
@@ -8961,8 +8910,7 @@ fn pull_still_reports_an_unresolvable_target_under_a_valid_policies_block() {
         ),
     )
     .unwrap();
-    let v = d.run(&["validate"]);
-    assert_eq!(code(&v), 0, "{}{}", stdout(&v), stderr(&v));
+    cli_helpers::ok(d.run(&["validate"]));
     assert!(std::env::var_os(PULL_UNSET_URL_VAR).is_none());
 
     for (args, expected) in [
@@ -9119,8 +9067,7 @@ fn pull_still_reports_a_malformed_table_argument_under_a_valid_policies_block() 
         ),
     )
     .unwrap();
-    let v = d.run(&["validate"]);
-    assert_eq!(code(&v), 0, "{}{}", stdout(&v), stderr(&v));
+    cli_helpers::ok(d.run(&["validate"]));
     assert!(std::env::var_os(PULL_UNSET_URL_VAR).is_none());
 
     for (bad, expected) in PULL_MALFORMED_TABLE_ARGS {
@@ -9323,7 +9270,7 @@ fn pull_data_on_a_table_validate_refuses_leaves_it_out_and_reads_the_rest() {
     );
 
     let d = Demo::new("pull-data-refused");
-    let o = d.run(&[
+    let o = cli_helpers::ok(d.run(&[
         "pull",
         "--db",
         &connection,
@@ -9331,8 +9278,7 @@ fn pull_data_on_a_table_validate_refuses_leaves_it_out_and_reads_the_rest() {
         "app.big",
         "--data",
         "app.good",
-    ]);
-    assert_eq!(code(&o), 0, "{}{}", stdout(&o), stderr(&o));
+    ]));
     let err = stderr(&o);
     assert!(err.contains("table `app.big` was left out"), "{err}");
     assert!(
@@ -9345,8 +9291,7 @@ fn pull_data_on_a_table_validate_refuses_leaves_it_out_and_reads_the_rest() {
         good.contains("mode: exact") && good.contains("two"),
         "{good}"
     );
-    let o = d.run(&["validate"]);
-    assert_eq!(code(&o), 0, "{}{}", stdout(&o), stderr(&o));
+    cli_helpers::ok(d.run(&["validate"]));
 
     // The line between "left out" and "not there" holds: a name the database
     // does not have is refused, and nothing is written.
@@ -10961,10 +10906,7 @@ fn bootstrap_requires_cluster_roles_before_building_and_before_recording() {
             role.1
         ),
     );
-    let rt = tokio::runtime::Builder::new_current_thread()
-        .enable_all()
-        .build()
-        .unwrap();
+    let rt = cli_helpers::runtime();
     rt.block_on(async {
         let mut conn = pbps_db::Conn::connect(pbps_db::Driver::Postgres, connection)
             .await
@@ -11106,10 +11048,7 @@ fn grantless_cluster_role_additions_and_removals_update_the_recorded_scope() {
     assert!(saved.changes.is_empty());
     assert!(saved.ids.roles.is_empty());
     succeeds(apply_plan(&d, connection, &plan, false));
-    let rt = tokio::runtime::Builder::new_current_thread()
-        .enable_all()
-        .build()
-        .unwrap();
+    let rt = cli_helpers::runtime();
     rt.block_on(async {
         let mut conn = pbps_db::Conn::connect(pbps_db::Driver::Postgres, connection)
             .await
@@ -11276,8 +11215,7 @@ fn completed_cluster_role_renames_are_pinned_and_recorded_without_role_sql() {
 fn postgres_rehearsals_refuse_before_connecting_or_starting_a_container() {
     let d = Demo::new("unsupported-dev");
     d.table(ONE_COLUMN);
-    let o = d.run(&["plan"]);
-    assert_eq!(code(&o), 0, "{}{}", stdout(&o), stderr(&o));
+    cli_helpers::ok(d.run(&["plan"]));
     d.commit();
 
     for backend in ["not-a-connection", "docker://not-an-image"] {
@@ -11308,8 +11246,7 @@ fn postgres_rehearsals_refuse_before_connecting_or_starting_a_container() {
     );
 
     // The configured backend must not prevent the existing read-only check.
-    let o = d.run(&["plan", "--check"]);
-    assert_eq!(code(&o), 0, "{}{}", stdout(&o), stderr(&o));
+    cli_helpers::ok(d.run(&["plan", "--check"]));
 }
 
 /// PostgreSQL keeps a check or foreign-key name per table (issue #496,
@@ -11361,8 +11298,7 @@ fn two_tables_with_one_check_name_are_accepted() {
         "table: app.t2\ncolumns:\n  n: {type: integer}\nchecks:\n  c: n > 0\n",
     )
     .unwrap();
-    let o = d.run(&["validate"]);
-    assert_eq!(code(&o), 0, "{}{}", stdout(&o), stderr(&o));
+    cli_helpers::ok(d.run(&["validate"]));
 }
 
 /// An index occupies the schema's relation namespace on PostgreSQL, alongside
@@ -11559,8 +11495,7 @@ fn bootstrap_grants_to_an_existing_cluster_role_without_adopting_existing_grants
         ),
     )
     .unwrap();
-    let o = d.run(&["plan"]);
-    assert_eq!(code(&o), 0, "{}{}", stdout(&o), stderr(&o));
+    cli_helpers::ok(d.run(&["plan"]));
     d.commit();
 
     // WITH GRANT OPTION is outside role.grants, but must still refuse before
@@ -11617,10 +11552,7 @@ fn bootstrap_grants_to_an_existing_cluster_role_without_adopting_existing_grants
         connection,
         "DO $$ BEGIN IF to_regclass('app.t') IS NOT NULL THEN RAISE EXCEPTION 'refused bootstrap committed its table'; END IF; END $$",
     );
-    let rt = tokio::runtime::Builder::new_current_thread()
-        .enable_all()
-        .build()
-        .unwrap();
+    let rt = cli_helpers::runtime();
     rt.block_on(async {
         let mut conn = pbps_db::Conn::connect(pbps_db::Driver::Postgres, connection)
             .await
@@ -11635,8 +11567,7 @@ fn bootstrap_grants_to_an_existing_cluster_role_without_adopting_existing_grants
         "DROP EVENT TRIGGER inject_grant; DROP FUNCTION public.inject_grant()",
     );
 
-    let o = d.run(&["bootstrap", "--db", connection]);
-    assert_eq!(code(&o), 0, "{}{}", stdout(&o), stderr(&o));
+    cli_helpers::ok(d.run(&["bootstrap", "--db", connection]));
     on_server(
         connection,
         &format!(
@@ -11646,8 +11577,7 @@ fn bootstrap_grants_to_an_existing_cluster_role_without_adopting_existing_grants
             role.name, role.name
         ),
     );
-    let o = d.run(&["verify", "--db", connection]);
-    assert_eq!(code(&o), 0, "{}{}", stdout(&o), stderr(&o));
+    cli_helpers::ok(d.run(&["verify", "--db", connection]));
 
     // The existing table must remain protected by the ordinary empty check.
     let o = d.run(&["bootstrap", "--db", connection]);
@@ -11809,7 +11739,7 @@ fn a_generated_columns_expression_changes_through_the_cli_and_its_inputs_are_hel
 #[test]
 #[ignore = "needs PostgreSQL 16; set PBPS_TEST_PG_OLD_DB"]
 fn a_generated_columns_expression_change_is_refused_by_name_before_postgres_17() {
-    let server = std::env::var("PBPS_TEST_PG_OLD_DB").expect("PBPS_TEST_PG_OLD_DB");
+    let server = old_server();
     on_server(
         &server,
         "DO $$ BEGIN IF current_setting('server_version_num')::integer >= 170000 THEN RAISE EXCEPTION 'this regression needs a pre-17 server'; END IF; END $$",
@@ -12091,7 +12021,7 @@ fn an_array_column_widens_through_the_cli() {
 #[test]
 #[ignore = "needs PostgreSQL 16 and 18 with pg_partman; set PBPS_TEST_PG_DB and PBPS_TEST_PG_OLD_DB"]
 fn pg_partman_parents_are_pulled_with_external_partitions() {
-    let old_server = std::env::var("PBPS_TEST_PG_OLD_DB").expect("PBPS_TEST_PG_OLD_DB");
+    let old_server = old_server();
     for (k, server) in [old_server, server()].iter().enumerate() {
         pg_partman_parent_is_pulled_with_external_partitions(server, k);
     }
@@ -12281,7 +12211,7 @@ fn pg_partman_parent_is_pulled_with_external_partitions(server: &str, k: usize) 
 #[test]
 #[ignore = "needs a live PostgreSQL; set PBPS_TEST_PG_DB"]
 fn a_part_the_read_cannot_hold_leaves_the_part_out_and_keeps_the_table() {
-    let old_server = std::env::var("PBPS_TEST_PG_OLD_DB").expect("PBPS_TEST_PG_OLD_DB");
+    let old_server = old_server();
     for (k, server) in [old_server, server()].iter().enumerate() {
         let own = OwnDatabase::new(server, &format!("part_left_out3285_{k}"));
         let connection = own.connection();
@@ -12405,7 +12335,7 @@ fn a_numbered_column_added_to_rows_names_the_publications_that_miss_it() {
         .replace('\u{9b}', "\\u009b");
     let identity =
         format!("  {column_yaml}: {{type: integer, nullable: false, identity: [1, 1]}}\n");
-    let old_server = std::env::var("PBPS_TEST_PG_OLD_DB").expect("PBPS_TEST_PG_OLD_DB");
+    let old_server = old_server();
     for (k, server) in [old_server, server()].iter().enumerate() {
         let own = OwnDatabase::new(server, &format!("numbered_fill1890_{k}"));
         let connection = own.connection();
@@ -12559,7 +12489,7 @@ fn a_numbered_column_added_to_rows_names_the_publications_that_miss_it() {
 #[test]
 #[ignore = "needs PostgreSQL 16 and 18; set PBPS_TEST_PG_DB and PBPS_TEST_PG_OLD_DB"]
 fn baseline_catalog_evidence_names_only_the_rebound_held_partition() {
-    let old = std::env::var("PBPS_TEST_PG_OLD_DB").unwrap();
+    let old = old_server();
     for (k, server) in [old, server()].iter().enumerate() {
         let db = OwnDatabase::new(server, "catalog2179_rebound");
         let d = catalog_handover_fixture(&db, k);
@@ -12614,7 +12544,7 @@ fn baseline_catalog_evidence_names_only_the_rebound_held_partition() {
 #[test]
 #[ignore = "needs PostgreSQL 16 and 18; set PBPS_TEST_PG_DB and PBPS_TEST_PG_OLD_DB"]
 fn baseline_catalog_evidence_allows_a_hand_dropped_partition_without_reverting_intent() {
-    let old = std::env::var("PBPS_TEST_PG_OLD_DB").unwrap();
+    let old = old_server();
     for (k, server) in [old, server()].iter().enumerate() {
         let db = OwnDatabase::new(server, "catalog2179_dropped");
         let d = catalog_handover_fixture(&db, k);
@@ -12781,7 +12711,7 @@ fn unreadable_cluster_identity_allows_deployment_but_keeps_the_parent_refusal() 
 #[test]
 #[ignore = "needs PostgreSQL 16 and 18 and pg_dump/psql or container variables"]
 fn baseline_catalog_evidence_keeps_the_parent_refusal_after_database_restore() {
-    let old = std::env::var("PBPS_TEST_PG_OLD_DB").unwrap();
+    let old = old_server();
     for (k, server) in [old, server()].iter().enumerate() {
         let source = OwnDatabase::new(server, "catalog2179_source");
         let mut restored = OwnDatabase::new(server, "catalog2179_restore");
@@ -13006,7 +12936,7 @@ fn dump_catalog_database(source: &OwnDatabase, target: &OwnDatabase, container_v
 #[test]
 #[ignore = "needs a live PostgreSQL; set PBPS_TEST_PG_DB"]
 fn a_baseline_does_not_hand_over_a_held_partition_a_drop_intent_names() {
-    let old_server = std::env::var("PBPS_TEST_PG_OLD_DB").expect("PBPS_TEST_PG_OLD_DB");
+    let old_server = old_server();
     for (k, server) in [old_server, server()].iter().enumerate() {
         a_baseline_does_not_hand_over_a_held_partition_on(server, k);
         a_baseline_does_not_hand_over_a_partition_renamed_first_on(server, k);
@@ -13237,7 +13167,7 @@ fn a_baseline_does_not_hand_over_a_held_partition_on(server: &str, k: usize) {
 #[test]
 #[ignore = "needs PostgreSQL 16 and 18; set PBPS_TEST_PG_DB and PBPS_TEST_PG_OLD_DB"]
 fn pull_declares_a_named_parents_partitions_external() {
-    let old_server = std::env::var("PBPS_TEST_PG_OLD_DB").expect("PBPS_TEST_PG_OLD_DB");
+    let old_server = old_server();
     for (k, server) in [old_server, server()].iter().enumerate() {
         pull_declares_a_named_parents_partitions_external_on(server, k);
     }
@@ -13776,7 +13706,7 @@ fn a_partition_tree_round_trips_through_the_cli() {
 #[test]
 #[ignore = "needs PostgreSQL 16 and 18; set PBPS_TEST_PG_DB and PBPS_TEST_PG_OLD_DB"]
 fn created_partition_bounds_are_checked_before_writes_and_survive_staging() {
-    let old = std::env::var("PBPS_TEST_PG_OLD_DB").expect("PostgreSQL 16 fixture");
+    let old = old_server();
     for (i, server) in [server(), old].iter().enumerate() {
         let own = OwnDatabase::new(server, &format!("bounds1910-{i}"));
         let connection = own.connection();
@@ -14218,7 +14148,7 @@ fn a_generated_series_is_planned_applied_and_verified_through_the_cli() {
 #[test]
 #[ignore = "needs PostgreSQL 16; set PBPS_TEST_PG_OLD_DB"]
 fn a_generated_series_is_planned_applied_and_verified_through_the_cli_before_postgres_17() {
-    let server = std::env::var("PBPS_TEST_PG_OLD_DB").expect("PBPS_TEST_PG_OLD_DB");
+    let server = old_server();
     on_server(
         &server,
         "DO $$ BEGIN IF current_setting('server_version_num')::integer >= 170000 THEN RAISE EXCEPTION 'this regression needs a pre-17 server'; END IF; END $$",
@@ -14241,7 +14171,7 @@ fn doctor_warns_when_a_partition_series_is_about_to_run_out() {
 #[test]
 #[ignore = "needs PostgreSQL 16; set PBPS_TEST_PG_OLD_DB"]
 fn doctor_warns_when_a_partition_series_is_about_to_run_out_before_postgres_17() {
-    let server = std::env::var("PBPS_TEST_PG_OLD_DB").expect("PBPS_TEST_PG_OLD_DB");
+    let server = old_server();
     on_server(
         &server,
         "DO $$ BEGIN IF current_setting('server_version_num')::integer >= 170000 THEN RAISE EXCEPTION 'this regression needs a pre-17 server'; END IF; END $$",
@@ -14262,7 +14192,7 @@ fn doctor_does_not_queue_behind_a_locked_partitioned_table() {
 #[test]
 #[ignore = "needs PostgreSQL 16; set PBPS_TEST_PG_OLD_DB"]
 fn doctor_does_not_queue_behind_a_locked_partitioned_table_before_postgres_17() {
-    let server = std::env::var("PBPS_TEST_PG_OLD_DB").expect("PBPS_TEST_PG_OLD_DB");
+    let server = old_server();
     on_server(
         &server,
         "DO $$ BEGIN IF current_setting('server_version_num')::integer >= 170000 THEN RAISE EXCEPTION 'this regression needs a pre-17 server'; END IF; END $$",
@@ -14278,7 +14208,7 @@ fn doctor_does_not_queue_behind_a_locked_partitioned_table_before_postgres_17() 
 #[test]
 #[ignore = "needs PostgreSQL 16 and 18; set PBPS_TEST_PG_DB and PBPS_TEST_PG_OLD_DB"]
 fn doctor_reads_a_runway_in_utc_on_a_database_in_another_zone() {
-    let old_server = std::env::var("PBPS_TEST_PG_OLD_DB").expect("PBPS_TEST_PG_OLD_DB");
+    let old_server = old_server();
     for (k, server) in [old_server, server()].iter().enumerate() {
         let own = OwnDatabase::new(server, &format!("runway_zone_1916_{k}"));
         let connection = own.connection();
@@ -14312,8 +14242,7 @@ fn doctor_reads_a_runway_in_utc_on_a_database_in_another_zone() {
             "the scenario needs a session outside UTC"
         );
 
-        let o = d.run(&["doctor", "--db", connection, "--format", "json"]);
-        assert_eq!(code(&o), 0, "{}{}", stdout(&o), stderr(&o));
+        let o = cli_helpers::ok(d.run(&["doctor", "--db", connection, "--format", "json"]));
         let json: serde_json::Value = serde_json::from_str(&stdout(&o)).unwrap();
         let findings = json["findings"].as_array().unwrap();
         let with = |id: &str| -> Vec<&serde_json::Value> {
@@ -14341,7 +14270,7 @@ fn doctor_reads_a_runway_in_utc_on_a_database_in_another_zone() {
 #[test]
 #[ignore = "needs PostgreSQL 16 and 18; set PBPS_TEST_PG_DB and PBPS_TEST_PG_OLD_DB"]
 fn doctor_keeps_fractions_of_a_second_in_a_partition_runway() {
-    let old_server = std::env::var("PBPS_TEST_PG_OLD_DB").expect("PBPS_TEST_PG_OLD_DB");
+    let old_server = old_server();
     for (k, server) in [old_server, server()].iter().enumerate() {
         partition_runway::fractions(server, &format!("runway-frac-1923-{k}"));
     }
@@ -14354,7 +14283,7 @@ fn doctor_keeps_fractions_of_a_second_in_a_partition_runway() {
 #[test]
 #[ignore = "needs PostgreSQL 16 and 18; set PBPS_TEST_PG_DB and PBPS_TEST_PG_OLD_DB"]
 fn doctor_does_not_call_a_series_short_of_a_value_past_the_integer_maximum() {
-    let old_server = std::env::var("PBPS_TEST_PG_OLD_DB").expect("PBPS_TEST_PG_OLD_DB");
+    let old_server = old_server();
     for (k, server) in [old_server, server()].iter().enumerate() {
         partition_runway::integer_ceiling(server, &format!("runway-int-2020-{k}"));
     }
@@ -14368,7 +14297,7 @@ fn doctor_does_not_call_a_series_short_of_a_value_past_the_integer_maximum() {
 #[test]
 #[ignore = "needs PostgreSQL 16 and 18; set PBPS_TEST_PG_DB and PBPS_TEST_PG_OLD_DB"]
 fn doctor_names_the_plan_when_declarations_with_no_upper_end_reach_a_horizon_past_the_axis() {
-    let old_server = std::env::var("PBPS_TEST_PG_OLD_DB").expect("PBPS_TEST_PG_OLD_DB");
+    let old_server = old_server();
     for (k, server) in [old_server, server()].iter().enumerate() {
         partition_runway::open_ended_declarations(server, &format!("runway-open-2036-{k}"));
     }
@@ -14382,7 +14311,7 @@ fn doctor_names_the_plan_when_declarations_with_no_upper_end_reach_a_horizon_pas
 #[test]
 #[ignore = "needs PostgreSQL 16 and 18; set PBPS_TEST_PG_DB and PBPS_TEST_PG_OLD_DB"]
 fn doctor_does_not_read_partition_occupancy_through_row_level_security() {
-    let old_server = std::env::var("PBPS_TEST_PG_OLD_DB").expect("PBPS_TEST_PG_OLD_DB");
+    let old_server = old_server();
     for (k, server) in [old_server, server()].iter().enumerate() {
         partition_runway::row_security(server, &format!("runway-rls-1925-{k}"));
     }
@@ -15666,10 +15595,7 @@ fn staged_attach_type_pins_preserve_check_recovery_on_postgres_18() {
 #[test]
 #[ignore = "needs a live PostgreSQL 16; set PBPS_TEST_PG_OLD_DB"]
 fn staged_attach_type_pins_preserve_check_recovery_on_postgres_16() {
-    staged_attach_recovery(
-        &std::env::var("PBPS_TEST_PG_OLD_DB").expect("set PBPS_TEST_PG_OLD_DB"),
-        true,
-    );
+    staged_attach_recovery(&old_server(), true);
 }
 
 fn staged_attach_recovery(server: &str, referenced: bool) {
@@ -16723,14 +16649,7 @@ fn a_released_input_dropped_past_an_inserted_row_carries_its_consumers() {
 #[test]
 #[ignore = "needs live PostgreSQL 16 and 18; set PBPS_TEST_PG_DB and PBPS_TEST_PG_OLD_DB"]
 fn a_defaulted_generated_input_is_released_before_its_insert() {
-    for (label, server, modern) in [
-        ("pg18", server(), true),
-        (
-            "pg16",
-            std::env::var("PBPS_TEST_PG_OLD_DB").expect("PBPS_TEST_PG_OLD_DB is not set"),
-            false,
-        ),
-    ] {
+    for (label, server, modern) in [("pg18", server(), true), ("pg16", old_server(), false)] {
         let own = OwnDatabase::new(&server, &format!("defaulted_release_{label}"));
         let connection = own.connection();
         on_server(
@@ -17488,7 +17407,7 @@ fn a_tightening_follows_the_rows_that_fill_or_remove_its_nulls() {
 #[test]
 #[ignore = "needs PostgreSQL 16; set PBPS_TEST_PG_OLD_DB"]
 fn the_deployment_loop_reads_constraints_before_postgres_18() {
-    let server = std::env::var("PBPS_TEST_PG_OLD_DB").expect("PBPS_TEST_PG_OLD_DB");
+    let server = old_server();
     on_server(
         &server,
         "DO $$ BEGIN IF current_setting('server_version_num')::integer >= 180000 THEN RAISE EXCEPTION 'this regression needs a pre-18 server'; END IF; END $$",
@@ -17509,10 +17428,8 @@ fn deployment_loop(server: &str, slug: &str) {
     assert_eq!(code(&o), 0, "{}", stderr(&o));
     d.commit();
 
-    let o = d.run(&["bootstrap", "--db", &connection]);
-    assert_eq!(code(&o), 0, "{}{}", stdout(&o), stderr(&o));
-    let o = d.run(&["verify", "--db", &connection]);
-    assert_eq!(code(&o), 0, "{}{}", stdout(&o), stderr(&o));
+    cli_helpers::ok(d.run(&["bootstrap", "--db", &connection]));
+    let o = cli_helpers::ok(d.run(&["verify", "--db", &connection]));
     assert!(stdout(&o).contains("No drift"), "{}", stdout(&o));
 
     // One revision, planned against the database and applied through the
@@ -17522,10 +17439,9 @@ fn deployment_loop(server: &str, slug: &str) {
     assert_eq!(code(&d.run(&["plan"])), 0);
     d.commit();
     let plan = d.dir.join("plan.json");
-    let o = d.run(&["plan", "--db", &connection, "--out", plan.to_str().unwrap()]);
-    assert_eq!(code(&o), 0, "{}{}", stdout(&o), stderr(&o));
+    let o = cli_helpers::ok(d.run(&["plan", "--db", &connection, "--out", plan.to_str().unwrap()]));
     assert!(stdout(&o).contains("label"), "{}", stdout(&o));
-    let o = d.run(&[
+    cli_helpers::ok(d.run(&[
         "apply",
         "--db",
         &connection,
@@ -17533,18 +17449,14 @@ fn deployment_loop(server: &str, slug: &str) {
         plan.to_str().unwrap(),
         "--checksum",
         &plan_checksum(&plan),
-    ]);
-    assert_eq!(code(&o), 0, "{}{}", stdout(&o), stderr(&o));
+    ]));
 
-    let o = d.run(&["verify", "--db", &connection]);
-    assert_eq!(code(&o), 0, "{}{}", stdout(&o), stderr(&o));
-    let o = d.run(&["plan", "--db", &connection]);
-    assert_eq!(code(&o), 0, "{}{}", stdout(&o), stderr(&o));
+    cli_helpers::ok(d.run(&["verify", "--db", &connection]));
+    let o = cli_helpers::ok(d.run(&["plan", "--db", &connection]));
     assert!(stdout(&o).contains("No changes"), "{}", stdout(&o));
 
     // The ledger, read back: the bootstrap and the apply, newest first.
-    let o = d.run(&["state", "list", "--db", &connection, "--format", "json"]);
-    assert_eq!(code(&o), 0, "{}{}", stdout(&o), stderr(&o));
+    let o = cli_helpers::ok(d.run(&["state", "list", "--db", &connection, "--format", "json"]));
     let v: serde_json::Value = serde_json::from_str(&stdout(&o))
         .unwrap_or_else(|e| panic!("stdout was not JSON ({e}): {}", stdout(&o)));
     let entries = v["data"]["entries"]
@@ -17584,8 +17496,7 @@ fn drift_and_pull_are_read_from_the_postgres_catalog() {
     d.table(ONE_COLUMN);
     assert_eq!(code(&d.run(&["plan"])), 0);
     d.commit();
-    let o = d.run(&["bootstrap", "--db", &connection]);
-    assert_eq!(code(&o), 0, "{}{}", stdout(&o), stderr(&o));
+    cli_helpers::ok(d.run(&["bootstrap", "--db", &connection]));
 
     on_server(&connection, "ALTER TABLE app.t ADD COLUMN stray integer");
     let o = d.run(&["verify", "--db", &connection, "--format", "json"]);
@@ -17597,12 +17508,10 @@ fn drift_and_pull_are_read_from_the_postgres_catalog() {
 
     // `pull --force` overwrites the declarations with what the catalog holds,
     // and what it writes must validate under the same dialect.
-    let o = d.run(&["pull", "--db", &connection, "--force"]);
-    assert_eq!(code(&o), 0, "{}{}", stdout(&o), stderr(&o));
+    cli_helpers::ok(d.run(&["pull", "--db", &connection, "--force"]));
     let pulled = std::fs::read_to_string(d.dir.join("schema/app.t.yml")).unwrap();
     assert!(pulled.contains("stray"), "{pulled}");
-    let o = d.run(&["validate"]);
-    assert_eq!(code(&o), 0, "{}{}", stdout(&o), stderr(&o));
+    cli_helpers::ok(d.run(&["validate"]));
 }
 
 /// `doctor` examines a PostgreSQL environment through the seam: the version
@@ -18238,7 +18147,7 @@ fn a_plan_saved_before_a_grammar_upgrade_is_refused_after_the_transfer() {
     use std::io::Write;
     use std::process::Stdio;
 
-    let old_server = std::env::var("PBPS_TEST_PG_OLD_DB").expect("PBPS_TEST_PG_OLD_DB");
+    let old_server = old_server();
     let old_container =
         std::env::var("PBPS_TEST_PG_OLD_CONTAINER").expect("PBPS_TEST_PG_OLD_CONTAINER");
     let new_container = std::env::var("PBPS_TEST_PG_CONTAINER").expect("PBPS_TEST_PG_CONTAINER");
@@ -19966,7 +19875,7 @@ fn a_move_onto_a_managed_table_holding_its_carried_name_is_refused() {
 #[test]
 #[ignore = "needs PostgreSQL 16 and 18; set PBPS_TEST_PG_DB and PBPS_TEST_PG_OLD_DB"]
 fn a_rename_that_moves_a_carried_names_holder_away_runs_first_on_both_servers() {
-    let old_server = std::env::var("PBPS_TEST_PG_OLD_DB").expect("PBPS_TEST_PG_OLD_DB");
+    let old_server = old_server();
     for (k, server) in [old_server, server()].iter().enumerate() {
         let own = OwnDatabase::new(server, "hoist1767");
         let connection = own.connection();
@@ -20051,7 +19960,7 @@ fn a_rename_that_moves_a_carried_names_holder_away_runs_first_on_both_servers() 
 #[test]
 #[ignore = "needs PostgreSQL 16 and 18; set PBPS_TEST_PG_DB and PBPS_TEST_PG_OLD_DB"]
 fn a_chain_of_carried_name_handovers_is_ordered_on_both_servers() {
-    let old_server = std::env::var("PBPS_TEST_PG_OLD_DB").expect("PBPS_TEST_PG_OLD_DB");
+    let old_server = old_server();
     for (k, server) in [old_server, server()].iter().enumerate() {
         let own = OwnDatabase::new(server, "chain1957");
         let connection = own.connection();
@@ -20230,7 +20139,7 @@ fn a_hoisted_rename_stays_ahead_when_a_view_rebuild_plans_again() {
 #[test]
 #[ignore = "needs PostgreSQL 16 and 18; set PBPS_TEST_PG_DB and PBPS_TEST_PG_OLD_DB"]
 fn a_restrict_foreign_key_round_trips_and_its_actions_change_on_both_servers() {
-    let old_server = std::env::var("PBPS_TEST_PG_OLD_DB").expect("PBPS_TEST_PG_OLD_DB");
+    let old_server = old_server();
     for (k, server) in [old_server, server()].iter().enumerate() {
         let source = OwnDatabase::new(server, "restrict_source");
         on_server(
@@ -20309,7 +20218,7 @@ fn permission_versions_are_checked_before_planning_bootstrap_apply_and_resume() 
             }
         }
     }
-    let old_server = std::env::var("PBPS_TEST_PG_OLD_DB").expect("PBPS_TEST_PG_OLD_DB");
+    let old_server = old_server();
     let new_server = server();
     let role = format!("pbps_version_{}", std::process::id());
     let _roles = Roles(vec![
@@ -20682,10 +20591,7 @@ fn drop_blockers_do_not_refuse_a_closing_resume_after_the_drop_completed() {
         1,
         "a pending DROP cannot follow a prior statement of this change"
     );
-    let rt = tokio::runtime::Builder::new_current_thread()
-        .enable_all()
-        .build()
-        .unwrap();
+    let rt = cli_helpers::runtime();
     rt.block_on(async {
         let mut conn = pbps_db::Conn::connect(pbps_db::Driver::Postgres, connection)
             .await
@@ -20884,10 +20790,7 @@ fn a_lock_names_its_holders_process_and_says_how_to_find_its_session() {
 
     // A holder that is still connected: this test's own session, taking the
     // lock the way the CLI does.
-    let rt = tokio::runtime::Builder::new_current_thread()
-        .enable_all()
-        .build()
-        .unwrap();
+    let rt = cli_helpers::runtime();
     let (mut held, name, holder) = rt.block_on(async {
         let mut conn = pbps_db::Conn::connect(pbps_db::Driver::Postgres, connection)
             .await
@@ -21374,17 +21277,13 @@ fn constraint_triggers_pull_bootstrap_and_plan_without_duplicate_constraints() {
         ),
         4
     );
-    tokio::runtime::Builder::new_current_thread()
-        .enable_all()
-        .build()
-        .unwrap()
-        .block_on(async {
-            let mut conn = pbps_db::Conn::connect(pbps_db::Driver::Postgres, connection)
-                .await
-                .unwrap();
-            let pulled = pbps_pg::catalog::introspect(&mut conn).await.unwrap();
-            assert!(pulled.limitations.is_empty(), "{:?}", pulled.limitations);
-        });
+    cli_helpers::runtime().block_on(async {
+        let mut conn = pbps_db::Conn::connect(pbps_db::Driver::Postgres, connection)
+            .await
+            .unwrap();
+        let pulled = pbps_pg::catalog::introspect(&mut conn).await.unwrap();
+        assert!(pulled.limitations.is_empty(), "{:?}", pulled.limitations);
+    });
     succeeds(d.run(&["plan"]));
     d.commit();
     succeeds(d.run(&[
@@ -21480,20 +21379,16 @@ fn adopted_constraint_trigger(connection: &str, slug: &str, function_body: &str)
 }
 
 fn adopt_constraint_trigger_modules(connection: &str, d: &Demo) {
-    let modules = tokio::runtime::Builder::new_current_thread()
-        .enable_all()
-        .build()
-        .unwrap()
-        .block_on(async {
-            let mut conn = pbps_db::Conn::connect(pbps_db::Driver::Postgres, connection)
-                .await
-                .unwrap();
-            pbps_pg::catalog::introspect(&mut conn)
-                .await
-                .unwrap()
-                .schema
-                .modules
-        });
+    let modules = cli_helpers::runtime().block_on(async {
+        let mut conn = pbps_db::Conn::connect(pbps_db::Driver::Postgres, connection)
+            .await
+            .unwrap();
+        pbps_pg::catalog::introspect(&mut conn)
+            .await
+            .unwrap()
+            .schema
+            .modules
+    });
     for (index, (id, module)) in modules.into_iter().enumerate() {
         let body = module
             .definition
@@ -21666,16 +21561,12 @@ fn nonordinary_trigger_modes_are_reported_instead_of_recorded() {
             ),
             2
         );
-        let pulled = tokio::runtime::Builder::new_current_thread()
-            .enable_all()
-            .build()
-            .unwrap()
-            .block_on(async {
-                let mut conn = pbps_db::Conn::connect(pbps_db::Driver::Postgres, connection)
-                    .await
-                    .unwrap();
-                pbps_pg::catalog::introspect(&mut conn).await.unwrap()
-            });
+        let pulled = cli_helpers::runtime().block_on(async {
+            let mut conn = pbps_db::Conn::connect(pbps_db::Driver::Postgres, connection)
+                .await
+                .unwrap();
+            pbps_pg::catalog::introspect(&mut conn).await.unwrap()
+        });
         assert!(pulled.schema.tables.contains_key(&"app.t".parse().unwrap()));
         assert!(
             !pulled
@@ -23755,10 +23646,7 @@ fn update_of_generated_columns_follows_their_source_columns() {
     assert_eq!(scalar(connection, "SELECT count(*) FROM public.fired"), 0);
     on_server(connection, "UPDATE app.t SET label = 'Measured'");
     assert_eq!(scalar(connection, "SELECT count(*) FROM public.fired"), 1);
-    let rt = tokio::runtime::Builder::new_current_thread()
-        .enable_all()
-        .build()
-        .unwrap();
+    let rt = cli_helpers::runtime();
     rt.block_on(async {
         let mut conn = pbps_db::Conn::connect(pbps_db::Driver::Postgres, connection)
             .await
@@ -24029,19 +23917,15 @@ fn recorded_audit_trigger(topology: &Topology, event: &str) -> pbps_model::Schem
              CREATE TRIGGER audit BEFORE {event} ON app.t FOR EACH ROW EXECUTE FUNCTION hook.audit()"
         ),
     );
-    let recorded = tokio::runtime::Builder::new_current_thread()
-        .enable_all()
-        .build()
-        .unwrap()
-        .block_on(async {
-            let mut conn = pbps_db::Conn::connect(pbps_db::Driver::Postgres, &topology.deployment)
-                .await
-                .unwrap();
-            pbps_pg::catalog::introspect(&mut conn)
-                .await
-                .unwrap()
-                .schema
-        });
+    let recorded = cli_helpers::runtime().block_on(async {
+        let mut conn = pbps_db::Conn::connect(pbps_db::Driver::Postgres, &topology.deployment)
+            .await
+            .unwrap();
+        pbps_pg::catalog::introspect(&mut conn)
+            .await
+            .unwrap()
+            .schema
+    });
     let id = pbps_model::ModuleId::Trigger {
         on: pbps_model::TableName::new("app", "t"),
         name: "audit".to_owned(),
@@ -24114,51 +23998,47 @@ fn effective_ownership_decides_trust(admin: &str, slug: &str) {
         ),
     ];
     let connection = topology.connection().to_owned();
-    tokio::runtime::Builder::new_current_thread()
-        .enable_all()
-        .build()
-        .unwrap()
-        .block_on(async {
-            use pbps_dialect::Dialect;
-            let mut conn = pbps_db::Conn::connect(pbps_db::Driver::Postgres, &topology.deployment)
-                .await
-                .unwrap();
-            // Inside this runtime rather than through `on_server`: a nested
-            // `block_on` panics, and the grants have to land between the checks.
-            let mut admin = pbps_db::Conn::connect(pbps_db::Driver::Postgres, &connection)
-                .await
-                .unwrap();
-            let dialect = pbps_pg::Postgres::new();
-            for (property, grant, trusted) in cases {
-                if !grant.is_empty() {
-                    admin.execute(&grant).await.unwrap();
-                }
-                conn.begin(&dialect.transaction_framing(&pbps_model::SessionZone::utc()))
-                    .await
-                    .unwrap();
-                let checked = pbps_pg::data_triggers::prepare(
-                    &mut conn,
-                    &pbps_pg::admission::Admission::default(),
-                    &[pbps_dialect::RowWrite {
-                        table: pbps_model::TableName::new("app", "t"),
-                        operation: pbps_dialect::RowOperation::Insert {
-                            columns: Default::default(),
-                        },
-                    }],
-                    &recorded,
-                    &Default::default(),
-                )
-                .await;
-                let refusal = checked.as_ref().err().map(|e| e.to_string());
-                conn.rollback(&dialect.transaction_framing(&pbps_model::SessionZone::utc()))
-                    .await
-                    .unwrap();
-                assert_eq!(checked.is_ok(), trusted, "{property}: {refusal:?}");
-                if let Some(message) = refusal {
-                    assert!(message.contains("unsafe data trigger"), "{message}");
-                }
+    cli_helpers::runtime().block_on(async {
+        use pbps_dialect::Dialect;
+        let mut conn = pbps_db::Conn::connect(pbps_db::Driver::Postgres, &topology.deployment)
+            .await
+            .unwrap();
+        // Inside this runtime rather than through `on_server`: a nested
+        // `block_on` panics, and the grants have to land between the checks.
+        let mut admin = pbps_db::Conn::connect(pbps_db::Driver::Postgres, &connection)
+            .await
+            .unwrap();
+        let dialect = pbps_pg::Postgres::new();
+        for (property, grant, trusted) in cases {
+            if !grant.is_empty() {
+                admin.execute(&grant).await.unwrap();
             }
-        });
+            conn.begin(&dialect.transaction_framing(&pbps_model::SessionZone::utc()))
+                .await
+                .unwrap();
+            let checked = pbps_pg::data_triggers::prepare(
+                &mut conn,
+                &pbps_pg::admission::Admission::default(),
+                &[pbps_dialect::RowWrite {
+                    table: pbps_model::TableName::new("app", "t"),
+                    operation: pbps_dialect::RowOperation::Insert {
+                        columns: Default::default(),
+                    },
+                }],
+                &recorded,
+                &Default::default(),
+            )
+            .await;
+            let refusal = checked.as_ref().err().map(|e| e.to_string());
+            conn.rollback(&dialect.transaction_framing(&pbps_model::SessionZone::utc()))
+                .await
+                .unwrap();
+            assert_eq!(checked.is_ok(), trusted, "{property}: {refusal:?}");
+            if let Some(message) = refusal {
+                assert!(message.contains("unsafe data trigger"), "{message}");
+            }
+        }
+    });
 }
 
 #[test]
@@ -24174,7 +24054,7 @@ fn effective_function_ownership_not_the_direct_owner_decides_trigger_trust() {
 #[test]
 #[ignore = "needs PostgreSQL 16; set PBPS_TEST_PG_OLD_DB"]
 fn effective_function_ownership_decides_trigger_trust_before_postgres_17() {
-    let server = std::env::var("PBPS_TEST_PG_OLD_DB").expect("PBPS_TEST_PG_OLD_DB");
+    let server = old_server();
     on_server(
         &server,
         "DO $$ BEGIN IF current_setting('server_version_num')::integer >= 170000 THEN RAISE EXCEPTION 'this regression needs a pre-17 server'; END IF; END $$",
@@ -24415,7 +24295,7 @@ fn a_trigger_editor_with_set_to_a_superuser_allows_the_reference_data_write() {
 #[test]
 #[ignore = "needs PostgreSQL 16; set PBPS_TEST_PG_OLD_DB"]
 fn a_trigger_editor_with_set_to_a_superuser_allows_the_reference_data_write_before_postgres_17() {
-    let server = std::env::var("PBPS_TEST_PG_OLD_DB").expect("PBPS_TEST_PG_OLD_DB");
+    let server = old_server();
     on_server(
         &server,
         "DO $$ BEGIN IF current_setting('server_version_num')::integer >= 170000 THEN RAISE EXCEPTION 'this regression needs a pre-17 server'; END IF; END $$",
@@ -24437,58 +24317,53 @@ fn a_membership_granted_after_planning_is_refused_before_the_row_write() {
         "GRANT {} TO {} WITH INHERIT TRUE, SET FALSE",
         topology.owner, topology.inheritor
     );
-    tokio::runtime::Builder::new_current_thread()
-        .enable_all()
-        .build()
-        .unwrap()
-        .block_on(async {
-            use pbps_dialect::Dialect;
-            let mut writer =
-                pbps_db::Conn::connect(pbps_db::Driver::Postgres, &topology.deployment)
-                    .await
-                    .unwrap();
-            let dialect = pbps_pg::Postgres::new();
-            let write = pbps_dialect::RowWrite {
-                table: pbps_model::TableName::new("app", "t"),
-                operation: pbps_dialect::RowOperation::Insert {
-                    columns: Default::default(),
-                },
-            };
-            writer
-                .begin(&dialect.transaction_framing(&pbps_model::SessionZone::utc()))
-                .await
-                .unwrap();
-            let guard = pbps_pg::data_triggers::prepare(
-                &mut writer,
-                &pbps_pg::admission::Admission::default(),
-                std::slice::from_ref(&write),
-                &recorded,
-                &Default::default(),
-            )
+    cli_helpers::runtime().block_on(async {
+        use pbps_dialect::Dialect;
+        let mut writer = pbps_db::Conn::connect(pbps_db::Driver::Postgres, &topology.deployment)
             .await
-            .expect("the topology is trusted while planning");
-            // From another session, so the guarded table's lock is the one thing
-            // that could have stopped it, and it does not.
-            pbps_db::Conn::connect(pbps_db::Driver::Postgres, &connection)
-                .await
-                .unwrap()
-                .execute(&grant)
-                .await
-                .unwrap();
-            let refused = pbps_pg::data_triggers::check(
-                &mut writer,
-                &pbps_pg::admission::Admission::default(),
-                &write,
-                &guard,
-            )
-            .await;
-            writer
-                .rollback(&dialect.transaction_framing(&pbps_model::SessionZone::utc()))
-                .await
-                .unwrap();
-            let message = refused.expect_err("the write must not run").to_string();
-            assert!(message.contains("unsafe data trigger"), "{message}");
-        });
+            .unwrap();
+        let dialect = pbps_pg::Postgres::new();
+        let write = pbps_dialect::RowWrite {
+            table: pbps_model::TableName::new("app", "t"),
+            operation: pbps_dialect::RowOperation::Insert {
+                columns: Default::default(),
+            },
+        };
+        writer
+            .begin(&dialect.transaction_framing(&pbps_model::SessionZone::utc()))
+            .await
+            .unwrap();
+        let guard = pbps_pg::data_triggers::prepare(
+            &mut writer,
+            &pbps_pg::admission::Admission::default(),
+            std::slice::from_ref(&write),
+            &recorded,
+            &Default::default(),
+        )
+        .await
+        .expect("the topology is trusted while planning");
+        // From another session, so the guarded table's lock is the one thing
+        // that could have stopped it, and it does not.
+        pbps_db::Conn::connect(pbps_db::Driver::Postgres, &connection)
+            .await
+            .unwrap()
+            .execute(&grant)
+            .await
+            .unwrap();
+        let refused = pbps_pg::data_triggers::check(
+            &mut writer,
+            &pbps_pg::admission::Admission::default(),
+            &write,
+            &guard,
+        )
+        .await;
+        writer
+            .rollback(&dialect.transaction_framing(&pbps_model::SessionZone::utc()))
+            .await
+            .unwrap();
+        let message = refused.expect_err("the write must not run").to_string();
+        assert!(message.contains("unsafe data trigger"), "{message}");
+    });
 }
 
 /// The path a user types, on the topology of DECISIONS 450. The trigger is
@@ -25314,10 +25189,7 @@ fn the_write_closure_follows_writing_actions_and_stops_at_the_others() {
             true,
         ),
     ];
-    let rt = tokio::runtime::Builder::new_current_thread()
-        .enable_all()
-        .build()
-        .unwrap();
+    let rt = cli_helpers::runtime();
     rt.block_on(async {
         let mut conn = pbps_db::Conn::connect(pbps_db::Driver::Postgres, connection)
             .await
@@ -25602,43 +25474,39 @@ fn a_reached_table_the_deployment_role_cannot_lock_is_named_in_the_refusal() {
         connection,
         "ALTER TABLE public.c ADD FOREIGN KEY (ukey) REFERENCES app.p(ukey) ON UPDATE CASCADE",
     );
-    tokio::runtime::Builder::new_current_thread()
-        .enable_all()
-        .build()
-        .unwrap()
-        .block_on(async {
-            let mut conn = pbps_db::Conn::connect(pbps_db::Driver::Postgres, &deployment)
-                .await
-                .unwrap();
-            let dialect = pbps_pg::Postgres::new();
-            let write = RowWrite {
-                table: pbps_model::TableName::new("app", "p"),
-                operation: RowOperation::Update {
-                    columns: ["ukey".into()].into(),
-                },
-            };
-            conn.begin(&dialect.transaction_framing(&pbps_model::SessionZone::utc()))
-                .await
-                .unwrap();
-            let refused = pbps_pg::data_triggers::prepare(
-                &mut conn,
-                &pbps_pg::admission::Admission::default(),
-                &[write],
-                &Default::default(),
-                &Default::default(),
-            )
+    cli_helpers::runtime().block_on(async {
+        let mut conn = pbps_db::Conn::connect(pbps_db::Driver::Postgres, &deployment)
             .await
-            .err()
-            .map(|e| e.to_string())
-            .unwrap_or_default();
-            assert!(
-                refused.contains("cannot lock") && refused.contains("public.c"),
-                "{refused}"
-            );
-            conn.rollback(&dialect.transaction_framing(&pbps_model::SessionZone::utc()))
-                .await
-                .unwrap();
-        });
+            .unwrap();
+        let dialect = pbps_pg::Postgres::new();
+        let write = RowWrite {
+            table: pbps_model::TableName::new("app", "p"),
+            operation: RowOperation::Update {
+                columns: ["ukey".into()].into(),
+            },
+        };
+        conn.begin(&dialect.transaction_framing(&pbps_model::SessionZone::utc()))
+            .await
+            .unwrap();
+        let refused = pbps_pg::data_triggers::prepare(
+            &mut conn,
+            &pbps_pg::admission::Admission::default(),
+            &[write],
+            &Default::default(),
+            &Default::default(),
+        )
+        .await
+        .err()
+        .map(|e| e.to_string())
+        .unwrap_or_default();
+        assert!(
+            refused.contains("cannot lock") && refused.contains("public.c"),
+            "{refused}"
+        );
+        conn.rollback(&dialect.transaction_framing(&pbps_model::SessionZone::utc()))
+            .await
+            .unwrap();
+    });
 }
 
 /// An action uses ONLY on a regular table but still reaches every partition.
@@ -25661,7 +25529,7 @@ fn referential_action_locks_exclude_plain_children_and_hold_partitions() {
 #[test]
 #[ignore = "needs PostgreSQL 16; set PBPS_TEST_PG_OLD_DB"]
 fn referential_action_locks_exclude_plain_children_and_hold_partitions_before_postgres_17() {
-    let admin = std::env::var("PBPS_TEST_PG_OLD_DB").expect("PBPS_TEST_PG_OLD_DB");
+    let admin = old_server();
     on_server(
         &admin,
         "DO $$ BEGIN IF current_setting('server_version_num')::integer >= 170000 THEN RAISE EXCEPTION 'this regression needs a pre-17 server'; END IF; END $$",
@@ -27469,7 +27337,7 @@ fn an_approved_table_rename_does_not_read_as_a_routine_change() {
             .any(|r| r.signature == "ext.on_row(app.t)")
     );
     let checksum = plan_checksum(&plan);
-    let applied = h.run(
+    cli_helpers::ok(h.run(
         &[
             "apply",
             "--env",
@@ -27482,14 +27350,7 @@ fn an_approved_table_rename_does_not_read_as_a_routine_change() {
             "rename",
         ],
         Some(&key),
-    );
-    assert_eq!(
-        code(&applied),
-        0,
-        "{}{}",
-        stdout(&applied),
-        stderr(&applied)
-    );
+    ));
     assert_eq!(
         scalar(
             h.db.connection(),
@@ -27784,10 +27645,7 @@ fn a_concurrent_replacement_is_seen_under_a_repeatable_read_default() {
             h.db.name
         ),
     );
-    let rt = tokio::runtime::Builder::new_current_thread()
-        .enable_all()
-        .build()
-        .unwrap();
+    let rt = cli_helpers::runtime();
     let connect = || async {
         pbps_db::Conn::connect(pbps_db::Driver::Postgres, h.db.connection())
             .await
@@ -27927,10 +27785,7 @@ fn another_sessions_temporary_routine_is_not_pinned() {
         ])
         .collect::<Vec<_>>()
         .join(" ");
-    let rt = tokio::runtime::Builder::new_current_thread()
-        .enable_all()
-        .build()
-        .unwrap();
+    let rt = cli_helpers::runtime();
     let mut session = rt.block_on(async {
         let mut c = pbps_db::Conn::connect(pbps_db::Driver::Postgres, &as_role)
             .await
@@ -28310,10 +28165,7 @@ fn a_trigger_function_replaced_between_the_check_and_the_row_write_is_rolled_bac
         );
 
         // Hold the window, start the apply, and wait until it sits in it.
-        let rt = tokio::runtime::Builder::new_current_thread()
-            .enable_all()
-            .build()
-            .unwrap();
+        let rt = cli_helpers::runtime();
         let mut holder = rt.block_on(async {
             let mut c = pbps_db::Conn::connect(pbps_db::Driver::Postgres, &connection)
                 .await
@@ -28556,8 +28408,7 @@ fn a_table_drop_and_a_later_rename_that_reuses_its_name_apply_together() {
 
     // v1b: `other` goes, and its key to `target` with it. Never deployed.
     declare("other", None);
-    let o = d.run(&["drop-table", "app.other", "--reason", "no longer used"]);
-    assert_eq!(code(&o), 0, "{}{}", stdout(&o), stderr(&o));
+    cli_helpers::ok(d.run(&["drop-table", "app.other", "--reason", "no longer used"]));
     assert_eq!(code(&d.run(&["plan"])), 0);
     d.commit();
 
@@ -28567,8 +28418,7 @@ fn a_table_drop_and_a_later_rename_that_reuses_its_name_apply_together() {
         "child",
         Some(keyed("pk_child", "  target_id: {type: bigint}\n")),
     );
-    let o = d.run(&["drop-table", "app.target", "--reason", "no longer used"]);
-    assert_eq!(code(&o), 0, "{}{}", stdout(&o), stderr(&o));
+    cli_helpers::ok(d.run(&["drop-table", "app.target", "--reason", "no longer used"]));
     assert_eq!(code(&d.run(&["plan"])), 0);
     d.commit();
 
@@ -28584,8 +28434,7 @@ fn a_table_drop_and_a_later_rename_that_reuses_its_name_apply_together() {
         "child",
         Some(keyed("pk_child", "  target_id: {type: bigint}\n") + child_key),
     );
-    let o = d.run(&["rename-table", "app.old", "app.target"]);
-    assert_eq!(code(&o), 0, "{}{}", stdout(&o), stderr(&o));
+    cli_helpers::ok(d.run(&["rename-table", "app.old", "app.target"]));
     assert_eq!(code(&d.run(&["plan"])), 0);
     d.commit();
 
@@ -28615,8 +28464,7 @@ fn a_table_drop_and_a_later_rename_that_reuses_its_name_apply_together() {
     );
 
     // The database really is in the declared shape, not merely un-errored.
-    let o = d.run(&["verify", "--db", connection]);
-    assert_eq!(code(&o), 0, "{}{}", stdout(&o), stderr(&o));
+    cli_helpers::ok(d.run(&["verify", "--db", connection]));
     let o = d.run(&["plan", "--db", connection]);
     assert!(stdout(&o).contains("No changes"), "{}", stdout(&o));
 }
@@ -28763,22 +28611,19 @@ fn a_chain_of_renames_into_vacated_names_applies_together() {
     assert_eq!(code(&o), 0, "{}", stderr(&o));
 
     declare("a", None);
-    let o = d.run(&["drop-table", "app.a", "--reason", "no longer used"]);
-    assert_eq!(code(&o), 0, "{}{}", stdout(&o), stderr(&o));
+    cli_helpers::ok(d.run(&["drop-table", "app.a", "--reason", "no longer used"]));
     step(&d);
 
     declare("z", None);
     declare("a", Some(keyed("pk_z", "  zed: {type: bigint}\n")));
     declare("head_keeper", Some(head_keeper("app.a")));
-    let o = d.run(&["rename-table", "app.z", "app.a"]);
-    assert_eq!(code(&o), 0, "{}{}", stdout(&o), stderr(&o));
+    cli_helpers::ok(d.run(&["rename-table", "app.z", "app.a"]));
     step(&d);
 
     declare("y", None);
     declare("z", Some(keyed("pk_y", "  why: {type: bigint}\n")));
     declare("keeper", Some(keeper("app.z")));
-    let o = d.run(&["rename-table", "app.y", "app.z"]);
-    assert_eq!(code(&o), 0, "{}{}", stdout(&o), stderr(&o));
+    cli_helpers::ok(d.run(&["rename-table", "app.y", "app.z"]));
     step(&d);
 
     let plan = d.dir.join("plan.json");
@@ -28803,8 +28648,7 @@ fn a_chain_of_renames_into_vacated_names_applies_together() {
         stdout(&o),
         stderr(&o)
     );
-    let o = d.run(&["verify", "--db", connection]);
-    assert_eq!(code(&o), 0, "{}{}", stdout(&o), stderr(&o));
+    cli_helpers::ok(d.run(&["verify", "--db", connection]));
     let o = d.run(&["plan", "--db", connection]);
     assert!(stdout(&o).contains("No changes"), "{}", stdout(&o));
 }
@@ -28846,14 +28690,12 @@ fn a_chain_of_moves_through_an_intermediate_name_applies_together() {
 
     declare("s1.z", None);
     declare("s2.a", Some(keyed("pk_z", "zed")));
-    let o = d.run(&["rename-table", "s1.z", "s2.a"]);
-    assert_eq!(code(&o), 0, "{}{}", stdout(&o), stderr(&o));
+    cli_helpers::ok(d.run(&["rename-table", "s1.z", "s2.a"]));
     step(&d);
 
     declare("s1.y", None);
     declare("s2.z", Some(keyed("pk_y", "why")));
-    let o = d.run(&["rename-table", "s1.y", "s2.z"]);
-    assert_eq!(code(&o), 0, "{}{}", stdout(&o), stderr(&o));
+    cli_helpers::ok(d.run(&["rename-table", "s1.y", "s2.z"]));
     step(&d);
 
     let plan = d.dir.join("plan.json");
@@ -28878,8 +28720,7 @@ fn a_chain_of_moves_through_an_intermediate_name_applies_together() {
         stdout(&o),
         stderr(&o)
     );
-    let o = d.run(&["verify", "--db", connection]);
-    assert_eq!(code(&o), 0, "{}{}", stdout(&o), stderr(&o));
+    cli_helpers::ok(d.run(&["verify", "--db", connection]));
     let o = d.run(&["plan", "--db", connection]);
     assert!(stdout(&o).contains("No changes"), "{}", stdout(&o));
 }
@@ -28936,24 +28777,20 @@ fn column_names_change_hands(slug: &str, reclaimed: bool) {
     if reclaimed {
         // `a -> b` after `b` goes, then a new `a`.
         declare("  a: {type: int}\n");
-        let o = d.run(&["drop", "app.t.b", "--reason", "no longer used"]);
-        assert_eq!(code(&o), 0, "{}{}", stdout(&o), stderr(&o));
+        cli_helpers::ok(d.run(&["drop", "app.t.b", "--reason", "no longer used"]));
         step(&d);
         declare("  b: {type: int}\n");
-        let o = d.run(&["rename", "app.t.a", "b"]);
-        assert_eq!(code(&o), 0, "{}{}", stdout(&o), stderr(&o));
+        cli_helpers::ok(d.run(&["rename", "app.t.a", "b"]));
         step(&d);
         declare("  b: {type: int}\n  a: {type: smallint}\n");
         step(&d);
     } else {
         // `b -> c`, then `a -> b`.
         declare("  a: {type: int}\n  c: {type: text}\n");
-        let o = d.run(&["rename", "app.t.b", "c"]);
-        assert_eq!(code(&o), 0, "{}{}", stdout(&o), stderr(&o));
+        cli_helpers::ok(d.run(&["rename", "app.t.b", "c"]));
         step(&d);
         declare("  b: {type: int}\n  c: {type: text}\n");
-        let o = d.run(&["rename", "app.t.a", "b"]);
-        assert_eq!(code(&o), 0, "{}{}", stdout(&o), stderr(&o));
+        cli_helpers::ok(d.run(&["rename", "app.t.a", "b"]));
         step(&d);
     }
 
@@ -29369,21 +29206,17 @@ fn a_name_that_already_resolves_on_the_target_is_not_refused() {
 
     // A project `format` the lookup must not call: unqualified, it would
     // beat the catalog's variadic one and answer NULL.
-    tokio::runtime::Builder::new_current_thread()
-        .enable_all()
-        .build()
-        .unwrap()
-        .block_on(async {
-            let mut c = pbps_db::Conn::connect(pbps_db::Driver::Postgres, connection)
-                .await
-                .unwrap();
-            c.execute(
-                "CREATE FUNCTION public.format(text, text, text) RETURNS text \
-                 LANGUAGE sql AS 'SELECT NULL::text'",
-            )
+    cli_helpers::runtime().block_on(async {
+        let mut c = pbps_db::Conn::connect(pbps_db::Driver::Postgres, connection)
             .await
             .unwrap();
-        });
+        c.execute(
+            "CREATE FUNCTION public.format(text, text, text) RETURNS text \
+                 LANGUAGE sql AS 'SELECT NULL::text'",
+        )
+        .await
+        .unwrap();
+    });
     d.table(&format!(
         "{columns}{}primary_key: [id]\nindexes:\n  pg_class:\n    columns: [id]\n",
         label("('pg_class'::regclass)::text")
@@ -30374,7 +30207,7 @@ fn a_partitioned_parents_columns_change_through_the_cli() {
 #[test]
 #[ignore = "needs PostgreSQL 16; set PBPS_TEST_PG_OLD_DB"]
 fn a_partitioned_parents_columns_change_through_the_cli_before_postgres_17() {
-    let server = std::env::var("PBPS_TEST_PG_OLD_DB").expect("PBPS_TEST_PG_OLD_DB");
+    let server = old_server();
     on_server(
         &server,
         "DO $$ BEGIN IF current_setting('server_version_num')::integer >= 170000 THEN RAISE EXCEPTION 'this regression needs a pre-17 server'; END IF; END $$",
@@ -30404,7 +30237,7 @@ fn a_partitioned_parents_column_changes_reach_its_partitions_own_through_the_cli
 #[ignore = "needs PostgreSQL 16; set PBPS_TEST_PG_OLD_DB"]
 fn a_partitioned_parents_column_changes_reach_its_partitions_own_through_the_cli_before_postgres_17()
  {
-    let server = std::env::var("PBPS_TEST_PG_OLD_DB").expect("PBPS_TEST_PG_OLD_DB");
+    let server = old_server();
     on_server(
         &server,
         "DO $$ BEGIN IF current_setting('server_version_num')::integer >= 170000 THEN RAISE EXCEPTION 'this regression needs a pre-17 server'; END IF; END $$",
@@ -30611,7 +30444,7 @@ fn a_partitioned_parents_keys_checks_and_foreign_keys_change_through_the_cli() {
 #[test]
 #[ignore = "needs PostgreSQL 16; set PBPS_TEST_PG_OLD_DB"]
 fn a_partitioned_parents_keys_checks_and_foreign_keys_change_through_the_cli_before_postgres_17() {
-    let server = std::env::var("PBPS_TEST_PG_OLD_DB").expect("PBPS_TEST_PG_OLD_DB");
+    let server = old_server();
     on_server(
         &server,
         "DO $$ BEGIN IF current_setting('server_version_num')::integer >= 170000 THEN RAISE EXCEPTION 'this regression needs a pre-17 server'; END IF; END $$",
@@ -30863,7 +30696,7 @@ fn a_range_beside_a_default_takes_its_rows_through_the_cli() {
 #[test]
 #[ignore = "needs PostgreSQL 16; set PBPS_TEST_PG_OLD_DB"]
 fn a_range_beside_a_default_takes_its_rows_through_the_cli_before_postgres_17() {
-    let server = std::env::var("PBPS_TEST_PG_OLD_DB").expect("PBPS_TEST_PG_OLD_DB");
+    let server = old_server();
     on_server(
         &server,
         "DO $$ BEGIN IF current_setting('server_version_num')::integer >= 170000 THEN RAISE \
@@ -30923,13 +30756,11 @@ fn default_move_flow(server: &str, slug: &str, container: &str) {
     };
     let plan = d.dir.join("move.json");
     let connected = |d: &Demo| {
-        let o = d.run(&["plan", "--db", &conn, "--out", plan.to_str().unwrap()]);
-        assert_eq!(code(&o), 0, "{}{}", stdout(&o), stderr(&o));
+        let o = cli_helpers::ok(d.run(&["plan", "--db", &conn, "--out", plan.to_str().unwrap()]));
         stdout(&o)
     };
     let planned = |d: &Demo| {
-        let o = d.run(&["plan"]);
-        assert_eq!(code(&o), 0, "{}{}", stdout(&o), stderr(&o));
+        cli_helpers::ok(d.run(&["plan"]));
         d.commit();
         connected(d)
     };
@@ -31127,22 +30958,20 @@ fn default_move_flow(server: &str, slug: &str, container: &str) {
     );
 
     with("  ev_2025:\n    from: [\"2025-01-01\"]\n    to: [\"2026-01-01\"]\n");
-    let o = d.run(&["plan"]);
-    assert_eq!(code(&o), 0, "{}{}", stdout(&o), stderr(&o));
+    cli_helpers::ok(d.run(&["plan"]));
     d.commit();
 
     // Without the check, the rows move, and staged too: the lock, the table,
     // the move and the attach are one statement, which the engine runs as one
     // transaction outside an explicit one.
-    let o = d.run(&[
+    let o = cli_helpers::ok(d.run(&[
         "plan",
         "--db",
         &conn,
         "--staged",
         "--out",
         plan.to_str().unwrap(),
-    ]);
-    assert_eq!(code(&o), 0, "{}{}", stdout(&o), stderr(&o));
+    ]));
     assert!(stdout(&o).contains("app.ev_2025"), "{}", stdout(&o));
     succeeds(approved_apply(&d, &conn, &plan, &["--staged"]));
     succeeds(d.run(&["verify", "--db", &conn]));
@@ -31286,7 +31115,7 @@ fn a_partitioned_parent_is_renamed_through_the_cli() {
 #[test]
 #[ignore = "needs PostgreSQL 16; set PBPS_TEST_PG_OLD_DB"]
 fn a_partitioned_parent_is_renamed_through_the_cli_before_postgres_17() {
-    let server = std::env::var("PBPS_TEST_PG_OLD_DB").expect("PBPS_TEST_PG_OLD_DB");
+    let server = old_server();
     on_server(
         &server,
         "DO $$ BEGIN IF current_setting('server_version_num')::integer >= 170000 THEN RAISE \
@@ -31343,12 +31172,10 @@ fn parent_rename_flow(server: &str, slug: &str) {
     assert!(text.contains("app.ev(id, ts)"), "{text}");
     std::fs::write(&child, text.replace("app.ev(id, ts)", "app.events(id, ts)")).unwrap();
 
-    let o = d.run(&["plan"]);
-    assert_eq!(code(&o), 0, "{}{}", stdout(&o), stderr(&o));
+    cli_helpers::ok(d.run(&["plan"]));
     d.commit();
     let plan = d.dir.join("rename.json");
-    let o = d.run(&["plan", "--db", &conn, "--out", plan.to_str().unwrap()]);
-    assert_eq!(code(&o), 0, "{}{}", stdout(&o), stderr(&o));
+    let o = cli_helpers::ok(d.run(&["plan", "--db", &conn, "--out", plan.to_str().unwrap()]));
     let planned = stdout(&o);
     assert!(planned.contains("app.events"), "{planned}");
     succeeds(approved_apply(&d, &conn, &plan, &["--allow", "rename"]));
@@ -31449,12 +31276,10 @@ fn parent_rename_flow(server: &str, slug: &str) {
     )
     .unwrap();
     succeeds(d.run(&["drop", "app.ev2.note", "--reason", "unused"]));
-    let o = d.run(&["plan"]);
-    assert_eq!(code(&o), 0, "{}{}", stdout(&o), stderr(&o));
+    cli_helpers::ok(d.run(&["plan"]));
     d.commit();
     let plan = d.dir.join("again.json");
-    let o = d.run(&["plan", "--db", &conn, "--out", plan.to_str().unwrap()]);
-    assert_eq!(code(&o), 0, "{}{}", stdout(&o), stderr(&o));
+    cli_helpers::ok(d.run(&["plan", "--db", &conn, "--out", plan.to_str().unwrap()]));
     // The check's text names the renamed column, so it is taken down and
     // put back, as on any table.
     succeeds(approved_apply(
@@ -31515,8 +31340,7 @@ fn parent_rename_flow(server: &str, slug: &str) {
     let text = std::fs::read_to_string(&child).unwrap();
     let cut = text.find("\nforeign_keys:").expect("the child's key");
     std::fs::write(&child, &text[..=cut]).unwrap();
-    let o = d.run(&["plan"]);
-    assert_eq!(code(&o), 0, "{}{}", stdout(&o), stderr(&o));
+    cli_helpers::ok(d.run(&["plan"]));
     d.commit();
     let o = d.run(&["plan", "--db", &conn]);
     assert_ne!(code(&o), 0, "{}", stdout(&o));
@@ -31549,7 +31373,7 @@ fn a_partitioned_parents_indexes_change_through_the_cli() {
 #[test]
 #[ignore = "needs PostgreSQL 16; set PBPS_TEST_PG_OLD_DB"]
 fn a_partitioned_parents_indexes_change_through_the_cli_before_postgres_17() {
-    let server = std::env::var("PBPS_TEST_PG_OLD_DB").expect("PBPS_TEST_PG_OLD_DB");
+    let server = old_server();
     on_server(
         &server,
         "DO $$ BEGIN IF current_setting('server_version_num')::integer >= 170000 THEN RAISE EXCEPTION 'this regression needs a pre-17 server'; END IF; END $$",
@@ -32310,7 +32134,7 @@ fn a_partitions_default_taken_back_resolves_under_its_parents_schema() {
 #[test]
 #[ignore = "needs a live PostgreSQL; set PBPS_TEST_PG_DB and PBPS_TEST_PG_OLD_DB"]
 fn a_warning_stays_in_the_envelope_beside_a_spelling_refusal() {
-    let old = std::env::var("PBPS_TEST_PG_OLD_DB").expect("PBPS_TEST_PG_OLD_DB");
+    let old = old_server();
     for (version, server) in [("18", server()), ("16", old)] {
         let db = OwnDatabase::new(&server, &format!("envelope-1702-{version}"));
         let conn = db.connection().to_owned();
@@ -32397,7 +32221,7 @@ fn a_warning_stays_in_the_envelope_beside_a_spelling_refusal() {
 #[test]
 #[ignore = "needs both live PostgreSQL versions; see scripts/live-tests-pg.sh"]
 fn a_partitions_own_default_stored_as_its_parents_is_refused_at_apply_naming_both_texts() {
-    let old = std::env::var("PBPS_TEST_PG_OLD_DB").expect("PBPS_TEST_PG_OLD_DB");
+    let old = old_server();
     for (version, server) in [("18", server()), ("16", old)] {
         let db = OwnDatabase::new(&server, &format!("parts-3441-{version}"));
         let conn = db.connection().to_owned();
@@ -32581,7 +32405,7 @@ fn a_partitions_own_default_stored_as_its_parents_is_refused_at_apply_naming_bot
 #[test]
 #[ignore = "needs both live PostgreSQL versions; see scripts/live-tests-pg.sh"]
 fn bootstrap_refuses_a_partition_default_stored_as_its_parents() {
-    let old = std::env::var("PBPS_TEST_PG_OLD_DB").expect("PBPS_TEST_PG_OLD_DB");
+    let old = old_server();
     for (version, server) in [("18", server()), ("16", old)] {
         let own = OwnDatabase::new(&server, &format!("boot-3441-{version}"));
         let conn = own.connection().to_owned();
@@ -32724,7 +32548,7 @@ fn bootstrap_refuses_a_partition_default_stored_as_its_parents() {
 #[test]
 #[ignore = "needs both live PostgreSQL versions; see scripts/live-tests-pg.sh"]
 fn a_staged_apply_refused_for_a_default_stored_as_its_parents_says_what_works() {
-    let old = std::env::var("PBPS_TEST_PG_OLD_DB").expect("PBPS_TEST_PG_OLD_DB");
+    let old = old_server();
     for (version, server) in [("18", server()), ("16", old)] {
         let slug = format!("staged-3441-{version}");
         let own = OwnDatabase::new(&server, &slug);
@@ -32848,7 +32672,7 @@ fn trap_operators(schema: &str) -> String {
 #[test]
 #[ignore = "needs both live PostgreSQL versions; see scripts/live-tests-pg.sh"]
 fn pbps_sql_calls_no_operator_a_schema_user_could_add() {
-    let old = std::env::var("PBPS_TEST_PG_OLD_DB").expect("PBPS_TEST_PG_OLD_DB");
+    let old = old_server();
     for (version, server) in [("18", server()), ("16", old)] {
         let slug = format!("operator_traps_{version}");
         let own = OwnDatabase::new(&server, &slug);
@@ -33197,7 +33021,7 @@ fn a_renamed_parents_generated_column_goes_with_its_function() {
 #[test]
 #[ignore = "needs PostgreSQL 16; set PBPS_TEST_PG_OLD_DB"]
 fn a_renamed_parents_generated_column_goes_with_its_function_before_postgres_17() {
-    let server = std::env::var("PBPS_TEST_PG_OLD_DB").expect("PBPS_TEST_PG_OLD_DB");
+    let server = old_server();
     on_server(
         &server,
         "DO $$ BEGIN IF current_setting('server_version_num')::integer >= 170000 THEN RAISE \
@@ -33649,7 +33473,7 @@ fn an_ambiguous_date_or_time_literal_is_refused_with_both_readings() {
 #[test]
 #[ignore = "needs PostgreSQL 16 and 18; set PBPS_TEST_PG_DB and PBPS_TEST_PG_OLD_DB"]
 fn an_offset_less_value_is_read_in_the_target_databases_own_zone() {
-    let old_server = std::env::var("PBPS_TEST_PG_OLD_DB").expect("PBPS_TEST_PG_OLD_DB");
+    let old_server = old_server();
     for (k, server) in [old_server, server()].iter().enumerate() {
         an_offset_less_value_is_read_in_the_target_databases_own_zone_on(server, k);
     }
@@ -35923,7 +35747,7 @@ mod pull_publication;
 #[test]
 #[ignore = "needs live PostgreSQL"]
 fn forced_pull2311_replaces_differently_cased_aliases_with_one_loadable_declaration() {
-    for server in [server(), std::env::var("PBPS_TEST_PG_OLD_DB").unwrap()] {
+    for server in [server(), old_server()] {
         pull_publication::aliases(&server, true, true);
     }
 }
@@ -35932,7 +35756,7 @@ fn forced_pull2311_replaces_differently_cased_aliases_with_one_loadable_declarat
 #[test]
 #[ignore = "needs live PostgreSQL"]
 fn forced_pull2311_replaces_output_symlinks_before_removing_stale_targets() {
-    for server in [server(), std::env::var("PBPS_TEST_PG_OLD_DB").unwrap()] {
+    for server in [server(), old_server()] {
         pull_publication::aliases(&server, true, false);
     }
 }
@@ -35940,7 +35764,7 @@ fn forced_pull2311_replaces_output_symlinks_before_removing_stale_targets() {
 #[test]
 #[ignore = "needs live PostgreSQL"]
 fn forced_pull2311_invalid_staging_leaves_the_project_byte_identical() {
-    for server in [server(), std::env::var("PBPS_TEST_PG_OLD_DB").unwrap()] {
+    for server in [server(), old_server()] {
         pull_publication::invalid_staging(&server, true);
     }
 }
@@ -35949,7 +35773,7 @@ fn forced_pull2311_invalid_staging_leaves_the_project_byte_identical() {
 #[test]
 #[ignore = "needs live PostgreSQL"]
 fn forced_pull2311_protects_config_and_identities_from_output_and_stale_aliases() {
-    for server in [server(), std::env::var("PBPS_TEST_PG_OLD_DB").unwrap()] {
+    for server in [server(), old_server()] {
         pull_publication::protected_aliases(&server, true);
     }
 }
@@ -35957,7 +35781,7 @@ fn forced_pull2311_protects_config_and_identities_from_output_and_stale_aliases(
 #[test]
 #[ignore = "needs live PostgreSQL"]
 fn forced_pull2311_directory_output_failures_restore_the_project() {
-    for server in [server(), std::env::var("PBPS_TEST_PG_OLD_DB").unwrap()] {
+    for server in [server(), old_server()] {
         pull_publication::output_directories(&server, true);
     }
 }
@@ -35966,7 +35790,7 @@ fn forced_pull2311_directory_output_failures_restore_the_project() {
 #[test]
 #[ignore = "needs live PostgreSQL"]
 fn forced_pull2311_preserves_restrictive_permissions_when_replacing_data() {
-    for server in [server(), std::env::var("PBPS_TEST_PG_OLD_DB").unwrap()] {
+    for server in [server(), old_server()] {
         pull_publication::restrictive_permissions(&server, true);
     }
 }
@@ -35975,7 +35799,7 @@ fn forced_pull2311_preserves_restrictive_permissions_when_replacing_data() {
 #[test]
 #[ignore = "needs live PostgreSQL"]
 fn forced_pull2311_dangling_output_parent_failure_restores_the_project() {
-    for server in [server(), std::env::var("PBPS_TEST_PG_OLD_DB").unwrap()] {
+    for server in [server(), old_server()] {
         pull_publication::dangling_output_parent(&server, true);
     }
 }
@@ -35984,7 +35808,7 @@ fn forced_pull2311_dangling_output_parent_failure_restores_the_project() {
 #[test]
 #[ignore = "needs live PostgreSQL"]
 fn publication2351_pull_and_export_restore_failures_and_keep_restricted_hardlink_replacements() {
-    for server in [server(), std::env::var("PBPS_TEST_PG_OLD_DB").unwrap()] {
+    for server in [server(), old_server()] {
         pull_publication::restorable_commands(&server, true);
     }
 }
@@ -36274,10 +36098,7 @@ fn step5_failed_status_preserves_opaque_ledger_reason_in_text_and_json() {
     )
     .unwrap();
     let reason = "ledger\n\u{1b}[31m\u{202e}opaque\\literal";
-    let rt = tokio::runtime::Builder::new_current_thread()
-        .enable_all()
-        .build()
-        .unwrap();
+    let rt = cli_helpers::runtime();
     rt.block_on(async {
         let mut conn = pbps_db::Conn::connect(pbps_db::Driver::Postgres, connection)
             .await
@@ -36307,16 +36128,14 @@ fn step5_failed_status_preserves_opaque_ledger_reason_in_text_and_json() {
             .output()
             .unwrap()
     };
-    let text = run(&["status"]);
-    assert_eq!(code(&text), 0, "{}{}", stdout(&text), stderr(&text));
+    let text = cli_helpers::ok(run(&["status"]));
     assert_eq!(
         stdout(&text),
         format!(
             "ENVIRONMENT  STATE   LAST RECORDED            GIT        BY\ndev          failed  2026-10-23T00:00:00.000  -          status-fixture\n\n  dev: {detail}\n"
         )
     );
-    let json = run(&["status", "--format", "json"]);
-    assert_eq!(code(&json), 0, "{}{}", stdout(&json), stderr(&json));
+    let json = cli_helpers::ok(run(&["status", "--format", "json"]));
     let report: serde_json::Value = serde_json::from_str(&stdout(&json)).unwrap();
     assert_eq!(report["data"][0]["state"], "failed");
     assert_eq!(report["data"][0]["detail"], detail);
@@ -36652,8 +36471,7 @@ fn consumer_domain_project(slug: &str, ty: &str, default: bool) -> Demo {
         .unwrap();
     }
     d.table(&format!("table: app.t\ncolumns:\n  v: {{type: '{ty}'}}\n"));
-    let out = d.run(&["plan"]);
-    assert_eq!(code(&out), 0, "{}{}", stdout(&out), stderr(&out));
+    cli_helpers::ok(d.run(&["plan"]));
     d.commit();
     std::fs::write(
         d.dir.join("pbps.yml"),
@@ -36904,13 +36722,13 @@ fn deployment_services1165_offline_bytes_and_early_refusals_stay_unchanged() {
 #[test]
 #[ignore = "needs live PostgreSQL 18"]
 fn deployment_services1165_command_contracts_on_pg18() {
-    deployment_services1165::connected(&std::env::var("PBPS_TEST_PG_DB").unwrap(), true);
+    deployment_services1165::connected(&server(), true);
 }
 
 #[test]
 #[ignore = "needs live PostgreSQL 16"]
 fn deployment_services1165_command_contracts_on_pg16() {
-    deployment_services1165::connected(&std::env::var("PBPS_TEST_PG_OLD_DB").unwrap(), true);
+    deployment_services1165::connected(&old_server(), true);
 }
 
 #[path = "support/column_meeting_rows.rs"]
@@ -36931,20 +36749,14 @@ fn a_default_rebuild_with_rename_and_attach_keeps_each_declaration_before_postgr
 #[test]
 #[ignore = "needs live pg16 and pg18"]
 fn column_meeting_probes_follow_the_certified_row_contributions() {
-    for db in [
-        server(),
-        std::env::var("PBPS_TEST_PG_OLD_DB").expect("PG16 fixture"),
-    ] {
+    for db in [server(), old_server()] {
         column_meeting_rows::rows(&db);
     }
 }
 #[test]
 #[ignore = "needs live pg16 and pg18"]
 fn a_pending_column_meeting_keeps_unrelated_renamed_default_sources() {
-    for db in [
-        server(),
-        std::env::var("PBPS_TEST_PG_OLD_DB").expect("PG16 fixture"),
-    ] {
+    for db in [server(), old_server()] {
         default_rebuild::unrelated_rename(&db);
     }
 }
@@ -36979,20 +36791,14 @@ mod all_measured_partition_move_d_profiles_have_live_product_dispositions_before
 #[test]
 #[ignore = "needs live pg16 and pg18"]
 fn matching_owned_sequence_types_keep_the_existing_continuation_contract() {
-    for db in [
-        server(),
-        std::env::var("PBPS_TEST_PG_OLD_DB").expect("PG16 fixture"),
-    ] {
+    for db in [server(), old_server()] {
         partition_moves::supported_numbering(&db);
     }
 }
 #[test]
 #[ignore = "needs live pg16 and pg18"]
 fn parent_column_and_address_moves_apply_at_their_proved_boundaries() {
-    for db in [
-        server(),
-        std::env::var("PBPS_TEST_PG_OLD_DB").expect("PG16 fixture"),
-    ] {
+    for db in [server(), old_server()] {
         partition_moves::issue_cases(&db);
     }
 }
