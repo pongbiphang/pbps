@@ -299,7 +299,7 @@ struct Cx<'a> {
 /// The baseline's foreign keys by the table they reference, read from the
 /// baseline once for every step of a pass that asks about them (#3557).
 ///
-/// Six functions ask which keys of other tables point at a table: a drop, a
+/// Five steps ask which keys of the baseline point at a table: a drop, a
 /// column drop, a retype, a primary key change, a row delete. The answer
 /// depends on the baseline and on who owns each table's name at the baseline,
 /// and on nothing the step says: a baseline name is answered the same whatever
@@ -332,7 +332,7 @@ struct InboundKey {
 }
 
 /// The lazily built [`InboundKeys`] of one pass: built at most once, and not
-/// at all unless a drop asks.
+/// at all unless a step asks.
 #[derive(Default)]
 pub(super) struct Inbound(std::sync::OnceLock<InboundKeys>);
 
@@ -343,7 +343,7 @@ thread_local! {
 
 /// How many times this thread has walked the baseline's tables to build the
 /// foreign keys' index, for a test that holds a pass to one walk however many
-/// tables it drops (#3557).
+/// of its steps ask (#3557).
 #[cfg(any(test, feature = "count-index-builds"))]
 pub fn inbound_walks() -> usize {
     INBOUND_WALKS.with(std::cell::Cell::get)
@@ -2339,8 +2339,9 @@ impl Cx<'_> {
     /// One walk of the baseline's tables, in map order. A table whose owner
     /// is a package's or the cluster's (`None`) has no keys of its own to
     /// stand in the way and is passed over; one that cannot be read is
-    /// recorded, not raised, so each drop can say whether it is the one the
-    /// refusal belongs to. A key to its own table is not an inbound key.
+    /// recorded, not raised, so each step can say whether the refusal is its
+    /// own to raise. A key to its own table is held like any other: only a
+    /// drop passes it over, at the lookup.
     fn inbound_keys(&self) -> InboundKeys {
         #[cfg(any(test, feature = "count-index-builds"))]
         INBOUND_WALKS.with(|n| n.set(n.get() + 1));
