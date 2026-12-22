@@ -2556,9 +2556,12 @@ the one function both engines use (`pbps_db::catalog::unheld_notice`).
   this, so making it a refusal changes that function and one test. Pinned by the live test
   `a_login_without_view_definition_names_what_it_sees_and_says_it_cannot_see_the_rest`.
 - **A statement that fails** is an error, never an empty census.
-- **The limit.** A `DENY` of `VIEW DEFINITION` on one object, or one schema, hides it
-  while the database grant is held, and nothing in the catalog tells. The census cannot
-  name it.
+- **The limit.** The notice follows the database grant alone. Whether a `DENY` of
+  `VIEW DEFINITION` on one object or one schema hides it from a login that holds the
+  database grant is not measured here; if it does, the census does not name that object
+  and gives no notice.
+- **Order.** The census's sentences follow the pull's other notices, which keep the order
+  they had.
 - **Servers.** `sys.sequences` is read where the server is 2012 or later and
   `sys.security_policies` where it is 2016 or later or Azure, as the pull gates the temporal
   columns (`has_temporal`); the older paths are not measured (the live tests run on the

@@ -7,34 +7,74 @@ use pbps_db::{Conn, DbError};
 use crate::catalog::{get, opt};
 
 /// A kind the census names: the label an object is named by, the plural a notice
-/// about hidden objects lists it by, and the view that lists it. One list serves
-/// the query, the decoder, the notice and the support table, so a kind cannot be
-/// named in one and missing from another.
+/// about hidden objects lists it by, and how the statement reads it. One list
+/// serves the query, the decoder, the notice and the support table, so a kind
+/// cannot be named in one and missing from another, and a kind's label cannot be
+/// put on another kind's rows.
 pub(crate) struct Kind {
     pub label: &'static str,
     pub plural: &'static str,
+    /// The view that lists it, as `o`, with its filter.
+    from: &'static str,
+    /// Whether it is in a schema; a database trigger is not.
+    in_schema: bool,
+    /// What makes one a shipped object, as a 0 or a 1.
+    system: &'static str,
+    /// The view a server may lack.
+    needs: Needs,
+}
+
+/// What a kind's view needs of the server.
+#[derive(Clone, Copy, PartialEq, Eq)]
+enum Needs {
+    /// On every server the pull reads.
+    Nothing,
+    /// `sys.sequences`, from 2012.
+    Sequences,
+    /// `sys.security_policies`, from 2016.
+    SecurityPolicies,
 }
 
 pub(crate) const KINDS: &[Kind] = &[
     Kind {
         label: "sequence",
         plural: "sequences",
+        from: "sys.sequences o",
+        in_schema: true,
+        system: "o.is_ms_shipped",
+        needs: Needs::Sequences,
     },
     Kind {
         label: "synonym",
         plural: "synonyms",
+        from: "sys.synonyms o",
+        in_schema: true,
+        system: "o.is_ms_shipped",
+        needs: Needs::Nothing,
     },
     Kind {
         label: "user-defined table type",
         plural: "user-defined table types",
+        from: "sys.table_types o",
+        in_schema: true,
+        system: "1 - o.is_user_defined",
+        needs: Needs::Nothing,
     },
     Kind {
         label: "security policy",
         plural: "security policies",
+        from: "sys.security_policies o",
+        in_schema: true,
+        system: "o.is_ms_shipped",
+        needs: Needs::SecurityPolicies,
     },
     Kind {
         label: "database DDL trigger",
         plural: "database DDL triggers",
+        from: "sys.triggers o",
+        in_schema: false,
+        system: "o.is_ms_shipped",
+        needs: Needs::Nothing,
     },
 ];
 
@@ -59,42 +99,36 @@ pub struct RawCensusObject {
 
 /// The statement: one row per object, shipped ones included, so that what is
 /// excluded is decided in one place (`notices`) and a row that cannot be read is
-/// an error there and not a missing line here. `kind` is each label of [`KINDS`]
-/// as a literal; a view the server lacks is left out of the union.
+/// an error there and not a missing line here. Each arm is built from its
+/// [`Kind`]; a view the server lacks is left out of the union.
 pub(crate) fn query(views: Views) -> String {
-    let label = |i: usize| KINDS[i].label;
-    let mut arms = vec![
-        format!(
-            "SELECT N'{}' AS kind, s.name AS schema_name, o.name AS object_name, \
-             CONVERT(bit, o.is_ms_shipped) AS system \
-             FROM sys.synonyms o JOIN sys.schemas s ON s.schema_id = o.schema_id",
-            label(1)
-        ),
-        format!(
-            "SELECT N'{}', s.name, o.name, CONVERT(bit, 1 - o.is_user_defined) \
-             FROM sys.table_types o JOIN sys.schemas s ON s.schema_id = o.schema_id",
-            label(2)
-        ),
-        format!(
-            "SELECT N'{}', NULL, o.name, CONVERT(bit, o.is_ms_shipped) \
-             FROM sys.triggers o WHERE o.parent_class = 0",
-            label(4)
-        ),
-    ];
-    if views.sequences {
-        arms.push(format!(
-            "SELECT N'{}', s.name, o.name, CONVERT(bit, o.is_ms_shipped) \
-             FROM sys.sequences o JOIN sys.schemas s ON s.schema_id = o.schema_id",
-            label(0)
-        ));
-    }
-    if views.security_policies {
-        arms.push(format!(
-            "SELECT N'{}', s.name, o.name, CONVERT(bit, o.is_ms_shipped) \
-             FROM sys.security_policies o JOIN sys.schemas s ON s.schema_id = o.schema_id",
-            label(3)
-        ));
-    }
+    let arms: Vec<String> = KINDS
+        .iter()
+        .filter(|kind| match kind.needs {
+            Needs::Nothing => true,
+            Needs::Sequences => views.sequences,
+            Needs::SecurityPolicies => views.security_policies,
+        })
+        .map(|kind| {
+            let (schema, source) = if kind.in_schema {
+                (
+                    "s.name",
+                    format!(
+                        "{} JOIN sys.schemas s ON s.schema_id = o.schema_id",
+                        kind.from
+                    ),
+                )
+            } else {
+                // A database trigger: the same view lists a table's triggers.
+                ("NULL", format!("{} WHERE o.parent_class = 0", kind.from))
+            };
+            format!(
+                "SELECT N'{}' AS kind, {schema} AS schema_name, o.name AS object_name, \
+                 CONVERT(bit, {}) AS system FROM {source}",
+                kind.label, kind.system
+            )
+        })
+        .collect();
     arms.join("\nUNION ALL\n") + ";"
 }
 
@@ -186,14 +220,6 @@ pub(crate) fn notices(rows: &[RawCensusObject], view_hidden: bool) -> Vec<String
     out
 }
 
-/// The notices of the pull's other reports and the census, in one sorted list.
-pub(crate) fn merge(mut others: Vec<String>, census: Vec<String>) -> Vec<String> {
-    others.extend(census);
-    others.sort();
-    others.dedup();
-    others
-}
-
 #[cfg(test)]
 mod tests {
     use super::*;
@@ -278,6 +304,20 @@ mod tests {
         assert!(!old.contains("sys.sequences") && !old.contains("sys.security_policies"));
         assert!(old.contains("sys.synonyms") && old.contains("sys.table_types"));
         assert!(old.contains("parent_class = 0"));
+        // Each arm reads its own kind's view: a label is never on another's rows.
+        for (label, view) in [
+            ("sequence", "sys.sequences"),
+            ("synonym", "sys.synonyms"),
+            ("user-defined table type", "sys.table_types"),
+            ("security policy", "sys.security_policies"),
+            ("database DDL trigger", "sys.triggers"),
+        ] {
+            let arm = all
+                .split("UNION ALL")
+                .find(|arm| arm.contains(&format!("N'{label}'")))
+                .unwrap_or_else(|| panic!("no arm for {label}"));
+            assert!(arm.contains(&format!("FROM {view} o")), "{label}: {arm}");
+        }
     }
 
     #[test]
@@ -296,11 +336,5 @@ mod tests {
                 .filter(|r| !r.census.is_empty())
                 .all(|r| r.tier == Tier::Named)
         );
-    }
-
-    #[test]
-    fn the_notices_of_the_pull_and_the_census_are_one_sorted_list() {
-        let merged = merge(vec!["b".into(), "a".into()], vec!["c".into(), "a".into()]);
-        assert_eq!(merged, ["a", "b", "c"]);
     }
 }

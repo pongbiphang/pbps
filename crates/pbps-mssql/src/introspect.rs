@@ -2847,10 +2847,11 @@ pub fn assemble(raw: &RawCatalog) -> Pulled {
         database_collation: Some(raw.database_collation.clone()),
         schema,
         onboarding_notices,
-        catalog_notices: crate::census::merge(
-            filegroup_notices.into_values().collect(),
-            crate::census::notices(&raw.census, raw.census_view_hidden),
-        ),
+        // The census's sentences follow the others, which keep their order.
+        catalog_notices: filegroup_notices
+            .into_values()
+            .chain(crate::census::notices(&raw.census, raw.census_view_hidden))
+            .collect(),
         extension_notices: BTreeMap::new(),
         provided_types: BTreeMap::new(),
         provided_classes: BTreeMap::new(),
