@@ -65,7 +65,7 @@ MUTATIONS = [
      "                self.creates(Resource::Column(ObjectKey::Column(column.clone())));\n",
      ""),
     ("DropColumn: Absent of the column's dependents",
-     "                self.requires_dependents_of_column_gone(&owner, column.name.raw());\n",
+     "                self.requires_dependents_of_column_gone(&owner, column.name.raw())?;\n",
      ""),
     ("RenameColumn: Rewrites of the column",
      "                let key = ObjectKey::Column(ColumnKey::Recorded(Recorded(uid.clone())));\n"
@@ -74,49 +74,49 @@ MUTATIONS = [
      "                let key = ObjectKey::Column(ColumnKey::Recorded(Recorded(uid.clone())));\n"
      "                self.exists(key.clone());\n"),
     ("AlterColumnType: Writes of the column's values",
-     "                self.writes_values(ObjectKey::Column(key.clone()), &owner);\n"
-     "                self.nullability_moves(&key, *from_nullable, *to_nullable);\n",
-     "                self.nullability_moves(&key, *from_nullable, *to_nullable);\n"),
+     "        self.writes_values(ObjectKey::Column(key.clone()), owner);\n"
+     "        // A default written for the old type blocks the retype, and one\n",
+     "        // A default written for the old type blocks the retype, and one\n"),
     ("AlterColumnDefault: Exists of the column",
      "                    // with.\n"
      "                    self.exists(column);\n",
      "                    // with.\n"
      "                    let _ = column;\n"),
     ("AddUnique: Reads of the rows",
-     "            Change::AddUnique {\n"
+     "            Change::Constraint(ConstraintChange::AddUnique {\n"
      "                table, constraint, ..\n"
-     "            } => {\n"
-     "                let owner = self.table(table)?;\n"
+     "            }) => {\n"
+     "                let owner = self.table(table)?.subject()?;\n"
      "                self.exists(ObjectKey::Table(owner.clone()));\n"
      "                self.requires_valid_data(&owner);\n",
-     "            Change::AddUnique {\n"
+     "            Change::Constraint(ConstraintChange::AddUnique {\n"
      "                table, constraint, ..\n"
-     "            } => {\n"
-     "                let owner = self.table(table)?;\n"
+     "            }) => {\n"
+     "                let owner = self.table(table)?.subject()?;\n"
      "                self.exists(ObjectKey::Table(owner.clone()));\n"),
     ("AddForeignKey: Is of the referenced key",
-     "                    self.requires(Requirement::Is(\n"
-     "                        Self::part(&referenced, part),\n"
-     "                        Incarnation::Final,\n"
-     "                    ));\n",
-     "                    let _ = part;\n"),
+     "                        self.requires(Requirement::Is(\n"
+     "                            Self::part(&referenced, part),\n"
+     "                            Incarnation::Final,\n"
+     "                        ));\n",
+     "                        let _ = part;\n"),
     ("AddCheck: Reads of the rows",
-     "            Change::AddCheck { table, .. } => {\n"
-     "                let owner = self.table(table)?;\n"
+     "            Change::Constraint(ConstraintChange::AddCheck { table, .. }) => {\n"
+     "                let owner = self.table(table)?.subject()?;\n"
      "                self.exists(ObjectKey::Table(owner.clone()));\n"
      "                self.requires_valid_data(&owner);\n",
-     "            Change::AddCheck { table, .. } => {\n"
-     "                let owner = self.table(table)?;\n"
+     "            Change::Constraint(ConstraintChange::AddCheck { table, .. }) => {\n"
+     "                let owner = self.table(table)?.subject()?;\n"
      "                self.exists(ObjectKey::Table(owner.clone()));\n"),
     ("AddIndex: Exists of the indexed columns",
      "                for key in index.columns.iter().map(|c| &c.key) {\n"
      "                    if let IndexKey::Column(c) = key {\n"
-     "                        self.requires_column(table, c.raw(), false);\n"
+     "                        self.requires_column(table, c.raw(), false)?;\n"
      "                    }\n"
      "                }\n",
      ""),
     ("DeleteRow: rows blocking the delete",
-     "                self.row_inbound_keys_gone(&owner);\n",
+     "                self.row_inbound_keys_gone(&owner)?;\n",
      ""),
     ("AlterModule: Rewrites of a module edited in place",
      "                    let key = ObjectKey::Module(id.clone());\n"
@@ -125,7 +125,7 @@ MUTATIONS = [
      "                    let key = ObjectKey::Module(id.clone());\n"
      "                    self.exists(key.clone());\n"),
     ("SetPrimaryKey: Absent of the foreign keys into the old key",
-     "                    self.requires_key_unreferenced(&owner, &old.columns);\n",
+     "                    self.requires_key_unreferenced(&owner, &old.columns)?;\n",
      ""),
     ("DropComputedColumn: Absent of what reads it",
      "                    self.requires_computed_dependents_gone(&owner, name.raw());\n",
@@ -213,27 +213,29 @@ def legacy_main(args):
 # in #1965. The default/--audit modes retain #2091's narrower sample.
 EXTRA = {
     "DropTable": ("DropTable: Absent of inbound foreign keys",
-                  "                self.requires_inbound_keys_gone(&owner);\n", ""),
+                  "                self.requires_inbound_keys_gone(&owner)?;\n", ""),
     "AlterColumnNullability": (
         "AlterColumnNullability: the NOT NULL produced or ended",
         "                self.nullability_moves(&key, !*to_nullable, *to_nullable);\n", ""),
     "InsertRow": ("InsertRow: the columns the row writes",
                   "                written.extend(defaults.keys().map(ColumnName::raw));\n"
-                  "                self.row_writes(table, &owner, &written);\n"
+                  "                self.row_writes(table, &owner, &written)?;\n"
                   "                // The statement's postcondition",
                   "                written.extend(defaults.keys().map(ColumnName::raw));\n"
                   "                // The statement's postcondition"),
     "Grant": ("Grant: every grant effect",
-              "            Change::Grant { role, target, .. } => self.permission(role, target, true)?,\n",
-              "            Change::Grant { .. } => {},\n"),
+              "            Change::Permission(GrantChange::Grant { role, target, .. }) => {\n"
+              "                self.permission(role, target, true)?\n"
+              "            }\n",
+              "            Change::Permission(GrantChange::Grant { .. }) => {}\n"),
     "PublicExecution": (
         "PublicExecution: Is of the routine",
-        "            Change::PublicExecution { routine, .. } => {\n"
+        "            Change::Permission(GrantChange::PublicExecution { routine, .. }) => {\n"
         "                self.requires(Requirement::Is(\n"
         "                    ObjectKey::Module(crate::ModuleId::Routine(routine.clone())),\n"
         "                    Incarnation::Final,\n"
         "                ));\n",
-        "            Change::PublicExecution { .. } => {\n"),
+        "            Change::Permission(GrantChange::PublicExecution { .. }) => {\n"),
 }
 ORIGINAL_KINDS = (
     "CreateTable", "DropTable", "RenameTable", "AddColumn", "DropColumn",
