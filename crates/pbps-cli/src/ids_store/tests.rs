@@ -3177,3 +3177,133 @@ fn a_component_outside_the_project_that_cannot_be_inspected_is_an_error() {
     assert!(error.contains("cannot inspect"), "{error}");
     assert!(error.contains("gone"), "{error}");
 }
+
+// ------------------------------------- retired columns per file (#3557) ----
+
+/// The grouping this replaced: one filter over every tombstone per table file.
+fn retired_per_file_oracle(after: &IdsFile, existing: &Existing, file: &Uid) -> BTreeSet<Uid> {
+    after
+        .tombstones
+        .keys()
+        .filter(|u| existing.column_home.get(*u) == Some(file))
+        .cloned()
+        .collect()
+}
+
+/// `tombstones` column tombstones, spread over `files` table files; every
+/// seventh has no record on disk and every eleventh sits in a file that is not
+/// among the files indexed.
+fn spread(tombstones: usize, files: usize) -> (IdsFile, Existing, Vec<Uid>) {
+    let uid = |prefix: &str, n: usize| -> Uid { format!("{prefix}_{n:06x}").parse().unwrap() };
+    let mut dead = serde_json::Map::new();
+    let mut existing = Existing::default();
+    let owners: Vec<Uid> = (0..files).map(|n| uid("t", n)).collect();
+    for n in 0..tombstones {
+        let column = uid("c", n);
+        dead.insert(
+            column.to_string(),
+            json!({"was": format!("dbo.t{n}.c"), "dropped_at": "2026-11-06", "reason": "r", "operator": "o"}),
+        );
+        if n % 7 == 6 {
+            continue;
+        }
+        let home = if n % 11 == 10 {
+            uid("t", files + n)
+        } else {
+            owners[n % files.max(1)].clone()
+        };
+        existing.column_home.insert(column, home);
+    }
+    let after = ids(json!({"version": 1, "tombstones": dead}));
+    (after, existing, owners)
+}
+
+#[test]
+fn retired_columns_group_as_the_filter_per_file_did() {
+    for (tombstones, files) in [(0, 0), (0, 3), (1, 1), (40, 5), (200, 13)] {
+        let (after, existing, owners) = spread(tombstones, files);
+        let grouped = retired_by_file(&after, &existing);
+        for file in &owners {
+            assert_eq!(
+                grouped.get(file).cloned().unwrap_or_default(),
+                retired_per_file_oracle(&after, &existing, file),
+                "{tombstones} tombstones in {files} files, file {file}"
+            );
+        }
+        // No tombstone is in two groups, and one with no record is in none.
+        let placed: usize = grouped.values().map(BTreeSet::len).sum();
+        let homed = after
+            .tombstones
+            .keys()
+            .filter(|u| existing.column_home.contains_key(*u))
+            .count();
+        assert_eq!(placed, homed);
+    }
+}
+
+#[test]
+fn a_tombstone_with_no_record_on_disk_belongs_to_no_file() {
+    let (after, existing, _) = spread(7, 3);
+    // Tombstone 6 is the one the generator leaves without a home.
+    let homeless: Uid = format!("c_{:06x}", 6).parse().unwrap();
+    assert!(!existing.column_home.contains_key(&homeless));
+    assert!(
+        retired_by_file(&after, &existing)
+            .values()
+            .all(|set| !set.contains(&homeless))
+    );
+    // And a file that holds nothing gets nothing.
+    let other: Uid = "t_ffffff".parse().unwrap();
+    assert!(!retired_by_file(&after, &existing).contains_key(&other));
+}
+
+#[test]
+fn the_tombstones_are_visited_once_whatever_the_number_of_files() {
+    // Files x tombstones is the cost this holds off: the visits equal the
+    // tombstones when the files double, not their product.
+    let mut visits = Vec::new();
+    for files in [4, 40, 400] {
+        let (after, existing, _) = spread(300, files);
+        let before = TOMBSTONE_VISITS.with(Cell::get);
+        let _ = retired_by_file(&after, &existing);
+        visits.push(TOMBSTONE_VISITS.with(Cell::get) - before);
+    }
+    assert_eq!(visits, [300, 300, 300]);
+}
+
+#[test]
+fn planning_many_dropped_tables_keeps_each_columns_tombstone_in_its_file() {
+    // End to end: every dropped table's column tombstones are read back from
+    // the file the tree held them in.
+    let mut live = serde_json::Map::new();
+    let mut dead = serde_json::Map::new();
+    let mut files = Vec::new();
+    for n in 0..12 {
+        let table = format!("t_{n:06x}");
+        let column = format!("c_{n:06x}");
+        let name = format!("dbo.t{n}");
+        let tomb = |was: String| json!({"was": was, "dropped_at": "2026-11-06", "reason": "r", "operator": "o"});
+        live.insert(table, json!(name));
+        dead.insert(column, tomb(format!("{name}.gone")));
+        files.push((name, format!("dbo/t{n}.yml")));
+    }
+    let after = ids(json!({"version": 1, "tables": live, "tombstones": dead}));
+    let rows: Vec<(&str, &str, &[&str])> = files
+        .iter()
+        .map(|(n, f)| (n.as_str(), f.as_str(), &[][..]))
+        .collect();
+    let paths = declared(&rows);
+    let project = written("many-dropped", &after, &paths);
+    let tree = tree(&project);
+    for n in 0..12 {
+        let text = &tree[&format!("dbo/t{n}.json")];
+        assert!(text.contains(&format!("c_{n:06x}")), "t{n}: {text}");
+        for other in (0..12).filter(|m| *m != n) {
+            assert!(
+                !text.contains(&format!("c_{other:06x}")),
+                "t{n} holds c{other}"
+            );
+        }
+    }
+    assert_eq!(read_opt(&project).unwrap(), Some(after));
+}
