@@ -365,6 +365,7 @@ fn a_recorded_text_search_object_that_is_dropped_or_changed_is_drift_everywhere(
             assert!(said(&verify).contains(why), "{}", said(&verify));
             let shown = status(&f);
             assert!(shown.contains("drift"), "status: {shown}");
+            assert!(shown.contains(why), "status: {shown}");
             let plan = f.d.run(&["plan", "--db", f.target()]);
             assert_ne!(code(&plan), 0, "{}", said(&plan));
             assert!(
@@ -380,7 +381,10 @@ fn a_recorded_text_search_object_that_is_dropped_or_changed_is_drift_everywhere(
             f.target(),
             "CREATE TEXT SEARCH DICTIONARY app.russian (TEMPLATE = pg_catalog.simple, ACCEPT = false)",
         );
-        drifted("differs from the definition recorded for it");
+        // The recorded dictionary has no option; the one put back carries `accept`.
+        drifted(
+            "differs from the definition recorded for it (option `accept`: now `false`, recorded not set)",
+        );
         // Back as it was: clean again.
         on_server(
             f.target(),

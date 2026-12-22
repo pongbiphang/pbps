@@ -339,7 +339,8 @@ fn a_recorded_sequence_that_was_dropped_renamed_or_altered_is_drift_by_name_and_
         // Negative: a sequence nobody recorded is not drift.
         on_server(f.target(), "CREATE SEQUENCE app.made_later");
         succeeds(f.d.run(&["verify", "--db", f.target()]));
-        let drifted = |sql: &str| {
+        // `named` is what every one of the three commands must say, beside the sentence.
+        let drifted = |sql: &str, named: &str| {
             on_server(f.target(), sql);
             let out = f.d.run(&["verify", "--db", f.target()]);
             assert_eq!(code(&out), 2, "{}", said(&out));
@@ -347,6 +348,7 @@ fn a_recorded_sequence_that_was_dropped_renamed_or_altered_is_drift_by_name_and_
             // sees the kind, and both read clean where `verify` did not (#2846).
             let status = said(&f.d.run_with_env(&["status"], &[("PBPS_REH_TARGET", f.target())]));
             assert!(status.contains("drift"), "status: {status}");
+            assert!(status.contains(named), "status: {status}");
             let plan = f.d.run(&["plan", "--db", f.target()]);
             assert_ne!(code(&plan), 0, "{}", said(&plan));
             assert!(
@@ -354,23 +356,31 @@ fn a_recorded_sequence_that_was_dropped_renamed_or_altered_is_drift_by_name_and_
                 "{}",
                 said(&plan)
             );
+            assert!(said(&plan).contains(named), "{}", said(&plan));
+            assert!(said(&out).contains(named), "{}", said(&out));
             said(&out)
         };
-        let text = drifted("ALTER SEQUENCE app.order_no INCREMENT BY 7");
+        // `MADE` records `app.order_no` with INCREMENT 5; only that attribute moves.
+        let text = drifted(
+            "ALTER SEQUENCE app.order_no INCREMENT BY 7",
+            "increment: now 7, recorded 5",
+        );
         assert!(
-            text.contains("sequence `app.order_no` differs from the definition recorded for it"),
+            text.contains(
+                "sequence `app.order_no` differs from the definition recorded for it (increment: now 7, recorded 5)"
+            ),
             "{text}"
         );
         on_server(f.target(), "ALTER SEQUENCE app.order_no INCREMENT BY 5");
         succeeds(f.d.run(&["verify", "--db", f.target()]));
-        let text = drifted("DROP SEQUENCE app.plain");
+        let text = drifted("DROP SEQUENCE app.plain", "");
         assert!(
             text.contains("sequence `app.plain` was recorded and is no longer in the database"),
             "{text}"
         );
         on_server(f.target(), "CREATE SEQUENCE app.plain");
         succeeds(f.d.run(&["verify", "--db", f.target()]));
-        let text = drifted("ALTER SEQUENCE app.stride RENAME TO stride_moved");
+        let text = drifted("ALTER SEQUENCE app.stride RENAME TO stride_moved", "");
         assert!(
             text.contains("sequence `app.stride` was recorded and is no longer in the database"),
             "{text}"

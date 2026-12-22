@@ -13,6 +13,7 @@
 
 use schemars::JsonSchema;
 
+use crate::name_only::{Difference, Differs};
 use crate::{ColumnType, SequenceOptions};
 
 /// What a standalone sequence is, without its name, its owner or its current value.
@@ -30,6 +31,53 @@ pub struct Sequence {
     pub increment: i64,
     #[serde(default, skip_serializing_if = "SequenceOptions::is_default")]
     pub options: SequenceOptions,
+}
+
+/// A bound or a cache that is `None` is the engine's default, and is said so.
+fn bound(value: Option<i64>) -> String {
+    value.map_or_else(|| "the engine's default".to_owned(), |v| v.to_string())
+}
+
+impl Differs for Sequence {
+    /// Attribute by attribute, in the order `type, start, increment, min, max, cycle,
+    /// cache`: one walk for the drift report and the planning refusal, so that the two
+    /// cannot name different attributes for one pair (#2884).
+    fn differences(recorded: &Self, now: &Self) -> Vec<Difference> {
+        let mut out = Vec::new();
+        let mut note = |attribute: &str, now: String, recorded: String| {
+            if now != recorded {
+                out.push(Difference {
+                    attribute: attribute.to_owned(),
+                    recorded,
+                    now,
+                });
+            }
+        };
+        note(
+            "type",
+            now.ty.shown().to_string(),
+            recorded.ty.shown().to_string(),
+        );
+        note("start", now.start.to_string(), recorded.start.to_string());
+        note(
+            "increment",
+            now.increment.to_string(),
+            recorded.increment.to_string(),
+        );
+        note("min", bound(now.options.min), bound(recorded.options.min));
+        note("max", bound(now.options.max), bound(recorded.options.max));
+        note(
+            "cycle",
+            now.options.cycle.to_string(),
+            recorded.options.cycle.to_string(),
+        );
+        note(
+            "cache",
+            bound(now.options.cache),
+            bound(recorded.options.cache),
+        );
+        out
+    }
 }
 
 #[cfg(test)]

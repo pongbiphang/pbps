@@ -1,6 +1,7 @@
 //! Standalone sequences.
 
 use super::*;
+use pbps_model::Differs;
 
 /// Standalone sequences, by name (DEC-2721.1). **Every difference is refused here, by
 /// name**: this part reads and holds them and plans nothing for them. Creating one arrives
@@ -29,7 +30,8 @@ pub(super) fn diff_sequences(
             }
             Some(was) => {
                 let (was, now) = (normal(was), normal(now));
-                let differing = sequence_differences(&was, &now, ("declared", "target has"));
+                // `was` is the target's (the recorded side), `now` the declared one.
+                let differing = declared_against_target(&was, &now);
                 if differing.is_empty() {
                     continue;
                 }
@@ -47,45 +49,20 @@ pub(super) fn diff_sequences(
     }
 }
 
-/// What differs between the held sequence and the new one, attribute by attribute, each as
-/// `name: <words.0> new, <words.1> held` ("declared", "target has" in a plan; "now",
-/// "recorded" in a drift report). A bound or a cache that is `None` is
-/// the engine's default, and is said so.
-fn sequence_differences(
-    was: &pbps_model::Sequence,
-    now: &pbps_model::Sequence,
-    words: (&str, &str),
+/// What differs between the target's sequence and the declared one, attribute by
+/// attribute, as `name: declared <new>, target has <held>`. The walk is the model's, which
+/// the drift report words as `now`/`recorded` from the same pair (#2884).
+fn declared_against_target(
+    target: &pbps_model::Sequence,
+    declared: &pbps_model::Sequence,
 ) -> Vec<String> {
-    fn bound(value: Option<i64>) -> String {
-        value.map_or_else(|| "the engine's default".to_owned(), |v| v.to_string())
-    }
-    let mut out = Vec::new();
-    let mut note = |what: &str, declared: String, held: String| {
-        if declared != held {
-            out.push(format!(
-                "{what}: {} {declared}, {} {held}",
-                words.0, words.1
-            ));
-        }
-    };
-    note(
-        "type",
-        now.ty.shown().to_string(),
-        was.ty.shown().to_string(),
-    );
-    note("start", now.start.to_string(), was.start.to_string());
-    note(
-        "increment",
-        now.increment.to_string(),
-        was.increment.to_string(),
-    );
-    note("min", bound(now.options.min), bound(was.options.min));
-    note("max", bound(now.options.max), bound(was.options.max));
-    note(
-        "cycle",
-        now.options.cycle.to_string(),
-        was.options.cycle.to_string(),
-    );
-    note("cache", bound(now.options.cache), bound(was.options.cache));
-    out
+    pbps_model::Sequence::differences(target, declared)
+        .into_iter()
+        .map(|d| {
+            format!(
+                "{}: declared {}, target has {}",
+                d.attribute, d.now, d.recorded
+            )
+        })
+        .collect()
 }

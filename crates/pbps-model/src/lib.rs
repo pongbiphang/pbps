@@ -146,7 +146,7 @@ pub use module::{
 pub use name::{
     ColumnName, ColumnRef, NameError, ObjectLocalName, RoleName, TableName, check_segment,
 };
-pub use name_only::{NameOnly, NameOnlyChange, NameOnlyDrift};
+pub use name_only::{Difference, Differences, Differs, NameOnly, NameOnlyChange, NameOnlyDrift};
 pub use partitions::Partitions;
 pub use plan::{
     DeclaredTypeBefore, DeclaredTypePin, ExtensionChangePin, ExtensionDropPin, ExtensionPin,

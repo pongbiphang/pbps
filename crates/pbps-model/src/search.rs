@@ -12,6 +12,8 @@ use std::str::FromStr;
 
 use schemars::JsonSchema;
 
+use crate::escape::Escaped;
+use crate::name_only::{Difference, Differs, map_differences};
 use crate::{CollationName, TypeRef};
 
 /// A text search object's name. Not a [`TypeRef`]: that refuses a leading underscore, which
@@ -143,6 +145,77 @@ pub enum SearchObject {
         /// dictionary's file name is one of them.
         options: BTreeMap<String, String>,
     },
+}
+
+/// A free string as a person reads it: escaped once, quoted like the names beside it.
+fn quoted(text: &str) -> String {
+    format!("`{}`", Escaped(text))
+}
+
+impl Differs for SearchObject {
+    /// A configuration: its parser and each token alias whose dictionaries differ; a
+    /// dictionary: its template and each option whose value differs. An entry one side
+    /// lacks reads `not set`. Two objects of different kinds name nothing: a reference
+    /// holds its kind, so a pair is always one kind.
+    fn differences(recorded: &Self, now: &Self) -> Vec<Difference> {
+        let mut out = Vec::new();
+        match (recorded, now) {
+            (
+                Self::Config {
+                    parser: was_parser,
+                    mappings: was,
+                },
+                Self::Config { parser, mappings },
+            ) => {
+                if parser != was_parser {
+                    out.push(Difference {
+                        attribute: "parser".to_owned(),
+                        recorded: was_parser.shown().to_string(),
+                        now: parser.shown().to_string(),
+                    });
+                }
+                map_differences(
+                    was,
+                    mappings,
+                    |alias| format!("mapping {}", quoted(alias)),
+                    // In brackets, as the declaration writes the list: its commas are not
+                    // the sentence's, and an alias with no dictionary reads `[]`.
+                    |names| {
+                        let names: Vec<_> = names
+                            .iter()
+                            .map(|name| format!("`{}`", name.shown()))
+                            .collect();
+                        format!("[{}]", names.join(", "))
+                    },
+                    &mut out,
+                );
+            }
+            (
+                Self::Dictionary {
+                    template: was_template,
+                    options: was,
+                },
+                Self::Dictionary { template, options },
+            ) => {
+                if template != was_template {
+                    out.push(Difference {
+                        attribute: "template".to_owned(),
+                        recorded: was_template.shown().to_string(),
+                        now: template.shown().to_string(),
+                    });
+                }
+                map_differences(
+                    was,
+                    options,
+                    |key| format!("option {}", quoted(key)),
+                    |value| quoted(value),
+                    &mut out,
+                );
+            }
+            _ => {}
+        }
+        out
+    }
 }
 
 impl SearchObject {

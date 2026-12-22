@@ -794,6 +794,59 @@ fn every_difference_in_a_standalone_sequence_is_refused_by_name_and_an_undeclare
     assert!(said.iter().all(|m| !m.contains("last_value")), "{said:?}");
 }
 
+/// The whole sentence the refusal says for a pair that differs in every attribute the
+/// walk names, one bound being the engine's default on one side. Pinned byte for byte
+/// because the drift report shares the walk and words it differently (#2884).
+#[test]
+fn a_sequence_differing_in_every_attribute_is_refused_in_one_fixed_sentence() {
+    let held = pbps_model::Sequence {
+        ty: ColumnType::simple("integer"),
+        start: 1,
+        increment: 1,
+        options: pbps_model::SequenceOptions {
+            min: None,
+            max: Some(1000),
+            cycle: false,
+            cache: Some(5),
+        },
+    };
+    let wanted = pbps_model::Sequence {
+        ty: ColumnType::simple("bigint"),
+        start: 100,
+        increment: 7,
+        options: pbps_model::SequenceOptions {
+            min: Some(10),
+            max: None,
+            cycle: true,
+            cache: None,
+        },
+    };
+    let (mut base, mut declared) = (Schema::default(), Schema::default());
+    base.sequences.insert("app.s".parse().unwrap(), held);
+    declared.sequences.insert("app.s".parse().unwrap(), wanted);
+    let mut errs = Vec::new();
+    diff_sequences(&base, &declared, &MinimalDialect, &mut errs);
+    let said: Vec<String> = errs.iter().map(ToString::to_string).collect();
+    // Taken from the code before the walk moved to the model (#2884), and unchanged by it.
+    assert_eq!(
+        said,
+        vec![
+            "sequence `app.s`: it differs from the target's (type: declared bigint, target has integer; start: declared 100, target has 1; increment: declared 7, target has 1; min: declared 10, target has the engine's default; max: declared the engine's default, target has 1000; cycle: declared true, target has false; cache: declared the engine's default, target has 5); changing one arrives in a later part of #2721, and for now it stands as the target holds it (DEC-2721.1)"
+                .to_owned()
+        ]
+    );
+    // The drift report of the same pair names the same attributes, the recorded side being
+    // the target's and the live one the declared: swap either caller and the values flip.
+    let drift = Schema::name_only_drift(&base, &declared);
+    assert_eq!(
+        drift.iter().map(ToString::to_string).collect::<Vec<_>>(),
+        vec![
+            "sequence `app.s` differs from the definition recorded for it (type: now bigint, recorded integer; start: now 100, recorded 1; increment: now 7, recorded 1; min: now 10, recorded the engine's default; max: now the engine's default, recorded 1000; cycle: now true, recorded false; cache: now the engine's default, recorded 5)"
+                .to_owned()
+        ]
+    );
+}
+
 /// `app.<name>` partitioned by `d`, with its partition `app.p` still attached
 /// or standing on its own, under the identity every spelling of it keeps.
 fn rebinding_side(name: &str, attached: bool) -> (Schema, pbps_model::IdsFile) {
