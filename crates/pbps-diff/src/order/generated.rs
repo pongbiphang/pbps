@@ -259,24 +259,151 @@ fn reading_types(dialect: &(impl Dialect + ?Sized), scratch: bool) -> Types {
     }
 }
 
+/// The edges the user declared between modules: the cheap part of the relation
+/// (DEC-1503.5). Each edge is `(provider, consumer, declared)`; these are all
+/// `declared`.
+fn declared_module_edges(
+    modules: &[ModuleStep<'_>],
+    deps: &ModuleDeps,
+) -> Vec<(usize, usize, bool)> {
+    super::annotations::modules(modules.iter().map(|(at, id, _)| (*at, *id)), deps)
+        .into_iter()
+        .map(|edge| (edge.before, edge.after, true))
+        .collect()
+}
+
 /// Keep selection and settlement on exactly the same relation, including
 /// declared dependencies and the existing same-name exclusions (DEC-1503.5).
 /// Each edge is `(provider, consumer, declared)`: a declared one is stated by
 /// the user, and one that is only a name matched in the consumer's text is a
 /// guess (DEC-2389.4).
+///
+/// The guesses are the costly part: a question for each pair of modules, each
+/// reading a whole definition. `infer` is false for a caller that would drop
+/// them, which then never asks (DEC-3557.5).
+fn module_edges(
+    modules: &[ModuleStep<'_>],
+    deps: &ModuleDeps,
+    dialect: &(impl Dialect + ?Sized),
+    scratch: bool,
+    infer: bool,
+) -> Vec<(usize, usize, bool)> {
+    let mut edges = declared_module_edges(modules, deps);
+    if infer {
+        #[cfg(test)]
+        INFERENCES.with(|count| count.set(count.get() + 1));
+        infer_module_dependencies(modules, dialect, scratch, &mut edges);
+    }
+    edges
+}
+
+/// The whole relation, declared and guessed, built eagerly: what every caller
+/// ran before DEC-3557.5, kept as the oracle the lazy pass is held to.
+#[cfg(test)]
 fn module_dependencies(
     modules: &[ModuleStep<'_>],
     deps: &ModuleDeps,
     dialect: &(impl Dialect + ?Sized),
     scratch: bool,
 ) -> Vec<(usize, usize, bool)> {
-    let mut edges: Vec<_> =
-        super::annotations::modules(modules.iter().map(|(at, id, _)| (*at, *id)), deps)
-            .into_iter()
-            .map(|edge| (edge.before, edge.after, true))
-            .collect();
-    infer_module_dependencies(modules, dialect, scratch, &mut edges);
-    edges
+    module_edges(modules, deps, dialect, scratch, true)
+}
+
+#[cfg(test)]
+thread_local! {
+    /// How many times the guessed edges were built, and how many pairs of modules
+    /// the building asked the dialect about (#3557).
+    static INFERENCES: std::cell::Cell<usize> = const { std::cell::Cell::new(0) };
+    static PAIR_QUESTIONS: std::cell::Cell<usize> = const { std::cell::Cell::new(0) };
+}
+
+/// What one pass over a plan's changes reads from the whole of them, built once
+/// and only when a change asks (DEC-3557.5): the modules, the functions, the
+/// edges between modules (declared and guessed) and the lookups over them.
+/// `parts_in` used to rebuild each of them for every change of the pass, and
+/// the edges (a question for each pair of modules) for every new table.
+/// The changes are the pass's own and cannot differ between the changes it
+/// reads, which is what lets one build answer them all.
+pub(super) struct ModulePass<'a, D: Dialect + ?Sized> {
+    changes: &'a [PlannedChange],
+    deps: &'a ModuleDeps,
+    dialect: &'a D,
+    scratch: bool,
+    modules: std::cell::OnceCell<Vec<ModuleStep<'a>>>,
+    functions: std::cell::OnceCell<Vec<ModuleId>>,
+    providers: std::cell::OnceCell<BTreeMap<usize, Vec<usize>>>,
+    by_at: std::cell::OnceCell<BTreeMap<usize, (&'a ModuleId, &'a Module)>>,
+    by_id: std::cell::OnceCell<BTreeMap<ModuleId, Vec<usize>>>,
+}
+
+impl<'a, D: Dialect + ?Sized> ModulePass<'a, D> {
+    pub(super) fn new(
+        changes: &'a [PlannedChange],
+        deps: &'a ModuleDeps,
+        dialect: &'a D,
+        scratch: bool,
+    ) -> Self {
+        Self {
+            changes,
+            deps,
+            dialect,
+            scratch,
+            modules: Default::default(),
+            functions: Default::default(),
+            providers: Default::default(),
+            by_at: Default::default(),
+            by_id: Default::default(),
+        }
+    }
+
+    fn modules(&self) -> &[ModuleStep<'a>] {
+        self.modules.get_or_init(|| modules(self.changes))
+    }
+
+    fn functions(&self) -> &[ModuleId] {
+        self.functions.get_or_init(|| functions(self.changes))
+    }
+
+    /// The modules each module waits for, in the order of the edges: walking
+    /// the very edges settlement uses rather than predicting a different call
+    /// graph. Built at most once for the pass, and not at all when no table
+    /// reaches a module.
+    fn providers(&self, consumer: usize) -> &[usize] {
+        self.providers
+            .get_or_init(|| {
+                let mut providers: BTreeMap<_, Vec<_>> = BTreeMap::new();
+                for (provider, consumer, _) in
+                    module_edges(self.modules(), self.deps, self.dialect, self.scratch, true)
+                {
+                    providers.entry(consumer).or_default().push(provider);
+                }
+                providers
+            })
+            .get(&consumer)
+            .map_or(&[], Vec::as_slice)
+    }
+
+    fn module_at(&self, at: usize) -> (&'a ModuleId, &'a Module) {
+        self.by_at.get_or_init(|| {
+            self.modules()
+                .iter()
+                .map(|(at, id, module)| (*at, (*id, *module)))
+                .collect()
+        })[&at]
+    }
+
+    fn modules_named(&self, id: &ModuleId) -> &[usize] {
+        self.by_id
+            .get_or_init(|| {
+                let mut by_id: BTreeMap<_, Vec<_>> = BTreeMap::new();
+                for (at, id, _) in self.modules() {
+                    by_id.entry((*id).clone()).or_default().push(*at);
+                }
+                by_id
+            })
+            .get(id)
+            .map_or(&[], Vec::as_slice)
+    }
 }
 
 fn infer_module_dependencies<P: Copy + Ord>(
@@ -294,7 +421,12 @@ fn infer_module_dependencies<P: Copy + Ord>(
             if i == j || id.name() == provider.name() {
                 continue;
             }
-            if !seen.contains(&(*j, *i)) && dialect.generation_may_call(&text, provider.name()) {
+            if seen.contains(&(*j, *i)) {
+                continue;
+            }
+            #[cfg(test)]
+            PAIR_QUESTIONS.with(|count| count.set(count.get() + 1));
+            if dialect.generation_may_call(&text, provider.name()) {
                 seen.insert((*j, *i));
                 edges.push((*j, *i, false));
             }
@@ -315,16 +447,21 @@ pub fn parts(
     deps: &ModuleDeps,
     dialect: &(impl Dialect + ?Sized),
 ) -> Result<Option<Vec<PlannedChange>>, String> {
-    parts_in(
+    parts_of(
         planned,
         ids,
-        changes,
-        deps,
-        dialect,
-        false,
-        &BTreeSet::new(),
-        &Default::default(),
+        &ModulePass::new(changes, deps, dialect, false),
     )
+}
+
+/// [`parts`] of one change of a pass that makes it for many: the pass reads
+/// what it needs from all the changes once (DEC-3557.5).
+pub(super) fn parts_of<D: Dialect + ?Sized>(
+    planned: &PlannedChange,
+    ids: &IdsFile,
+    pass: &ModulePass<'_, D>,
+) -> Result<Option<Vec<PlannedChange>>, String> {
+    parts_in(planned, ids, pass, &BTreeSet::new(), &Default::default())
 }
 
 #[derive(Clone, PartialEq, Eq, PartialOrd, Ord)]
@@ -337,18 +474,14 @@ enum CreationNeed {
 /// engine splits every new table, not only one whose generation needs a
 /// planned function (DEC-2389.1).
 #[allow(clippy::wildcard_enum_match_arm)]
-#[allow(clippy::too_many_arguments)]
-fn parts_in(
+fn parts_in<D: Dialect + ?Sized>(
     planned: &PlannedChange,
     ids: &IdsFile,
-    changes: &[PlannedChange],
-    deps: &ModuleDeps,
-    dialect: &(impl Dialect + ?Sized),
-    scratch: bool,
+    pass: &ModulePass<'_, D>,
     demanded: &BTreeSet<pbps_model::object_ref::ObjectRef>,
     prerequisites: &super::annotations::Creation,
 ) -> Result<Option<Vec<PlannedChange>>, String> {
-    let functions = functions(changes);
+    let (dialect, scratch) = (pass.dialect, pass.scratch);
     // A reader can be behind any number of callees. Walk the very edges
     // settlement uses rather than predicting a different call graph here.
     let (table_reader, required_columns) = if let Change::Table(TableChange::CreateTable {
@@ -357,13 +490,8 @@ fn parts_in(
         ..
     }) = &planned.change
     {
-        let modules = modules(changes);
-        let edges = module_dependencies(&modules, deps, dialect, scratch);
-        let mut providers: BTreeMap<_, Vec<_>> = BTreeMap::new();
-        for (provider, consumer, _) in &edges {
-            providers.entry(*consumer).or_default().push(*provider);
-        }
-        let mut pending: Vec<_> = modules
+        let mut pending: Vec<_> = pass
+                .modules()
                 .iter()
                 .filter(|(_,id,module)| module.kind==ModuleKind::Function && table.columns.values().any(|c|matches!(&c.value_source,ValueSource::Generated(g) if dialect.generation_may_call(&g.expression,id.name()))))
                 .map(|(at, _, _)| CreationNeed::Module(*at))
@@ -375,14 +503,6 @@ fn parts_in(
                 .cloned()
                 .map(CreationNeed::Reference),
         );
-        let by_at: BTreeMap<_, _> = modules
-            .iter()
-            .map(|(at, id, module)| (*at, (*id, *module)))
-            .collect();
-        let mut by_id: BTreeMap<_, Vec<_>> = BTreeMap::new();
-        for (at, id, _) in &modules {
-            by_id.entry((*id).clone()).or_default().push(*at);
-        }
         let mut reached = BTreeSet::new();
         let mut required = BTreeSet::new();
         let mut reader = false;
@@ -392,15 +512,8 @@ fn parts_in(
             }
             match need {
                 CreationNeed::Module(at) => {
-                    let (id, module) = by_at[&at];
-                    pending.extend(
-                        providers
-                            .get(&at)
-                            .into_iter()
-                            .flatten()
-                            .copied()
-                            .map(CreationNeed::Module),
-                    );
+                    let (id, module) = pass.module_at(at);
+                    pending.extend(pass.providers(at).iter().copied().map(CreationNeed::Module));
                     let reference = pbps_model::object_ref::ObjectRef {
                         root: pbps_model::object_ref::Root::Module(id.clone()),
                         part: pbps_model::object_ref::Selector::Whole,
@@ -423,10 +536,8 @@ fn parts_in(
                     }
                     if let pbps_model::object_ref::Root::Module(id) = &reference.root {
                         pending.extend(
-                            by_id
-                                .get(id)
-                                .into_iter()
-                                .flatten()
+                            pass.modules_named(id)
+                                .iter()
                                 .copied()
                                 .map(CreationNeed::Module),
                         );
@@ -451,7 +562,7 @@ fn parts_in(
         dialect.annotation_parts(
             &planned.change,
             ids,
-            &functions,
+            pass.functions(),
             table_reader,
             pbps_dialect::creation::Request {
                 scratch,
@@ -461,9 +572,9 @@ fn parts_in(
             &required_columns,
         )
     } else if scratch {
-        dialect.scratch_table_parts(&planned.change, ids, &functions, table_reader)
+        dialect.scratch_table_parts(&planned.change, ids, pass.functions(), table_reader)
     } else {
-        dialect.generated_table_parts(&planned.change, ids, &functions, table_reader)
+        dialect.generated_table_parts(&planned.change, ids, pass.functions(), table_reader)
     };
     let Some(parts) = split.map_err(|e| e.to_string())? else {
         return Ok(None);
@@ -986,6 +1097,9 @@ pub(super) fn expand_in(
     let mut inline = BTreeMap::new();
     let mut origins = Vec::new();
     let mut added = 0;
+    // `plan.changes` is not touched until the loop is done, so what the pass
+    // reads from all of them is read once (DEC-3557.5).
+    let pass = ModulePass::new(&plan.changes, deps, dialect, scratch);
     for (p, origin) in plan.changes.iter().zip(&plan.origins) {
         let demanded = plan
             .annotations
@@ -995,16 +1109,7 @@ pub(super) fn expand_in(
             .annotations
             .as_ref()
             .map_or_else(Default::default, |a| a.prerequisites(origin));
-        match parts_in(
-            p,
-            ids,
-            &plan.changes,
-            deps,
-            dialect,
-            scratch,
-            &demanded,
-            &prerequisites,
-        )? {
+        match parts_in(p, ids, &pass, &demanded, &prerequisites)? {
             Some(parts) => {
                 if plan.annotations.as_ref().is_some_and(|a| a.extended)
                     && let Change::Table(TableChange::CreateTable {
@@ -1666,7 +1771,11 @@ pub(super) fn constraints_in(
     let infer_modules = !out.constraints().is_empty();
     // A function moved past a held table reader must not pass a module it
     // calls. Keep the same lexical and declared prerequisites as the differ.
-    for (provider, consumer, declared) in module_dependencies(&modules, deps, dialect, scratch) {
+    // The guessed edges are read only under `infer_modules`: they are not built
+    // otherwise (DEC-3557.5).
+    for (provider, consumer, declared) in
+        module_edges(&modules, deps, dialect, scratch, infer_modules)
+    {
         if declared {
             out.edge(
                 provider,
