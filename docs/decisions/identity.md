@@ -2742,6 +2742,13 @@ recorded, so run the same command again" was true only of the first case.
   `an_old_copy_beside_its_new_identity_file_is_refused_by_the_next_command`) and the
   remedy is to delete the old file: the same test deletes it, and the next rename is
   then recorded.
+- **`unremoved` is established, not subtracted.** Before the first removal the write
+  settles which planned removals are old copies (the path after any set-aside, dropped
+  when it is the file this write placed), and `unremoved` is those not yet removed, named
+  where they stand and only while they do. A removal the loop had not reached was not
+  checked, so naming it could name a placed file through an alias; measured with a
+  symlinked directory (`an_alias_of_a_placed_file_is_never_named_as_an_old_copy_to_delete`:
+  the old subtraction named the alias, this names only the removal that failed).
 - **Not changed:** the writer does not undo a placed file. A write that stops between
   two files is finished by the next command, as DEC-3325.3 says; this only stops the
   message from saying otherwise.

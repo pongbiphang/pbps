@@ -3376,3 +3376,39 @@ fn a_removal_that_fails_after_every_file_is_placed_names_the_old_copy_that_stand
     assert!(!dir.join("gone.json").exists());
     assert!(dir.join("stuck.json").exists());
 }
+
+#[cfg(unix)]
+#[test]
+fn an_alias_of_a_placed_file_is_never_named_as_an_old_copy_to_delete() {
+    let project = project("alias-not-old-copy");
+    let dir = project.ids_dir();
+    std::fs::create_dir_all(dir.join("real")).unwrap();
+    // `link/x.json` is the file this write places at `real/x.json`.
+    std::os::unix::fs::symlink(dir.join("real"), dir.join("link")).unwrap();
+    // The first removal fails (a directory is not removed as a file), so the
+    // second, the alias, is one the loop never reached.
+    std::fs::create_dir_all(dir.join("stuck.json")).unwrap();
+    std::fs::write(dir.join("stuck.json/inside"), "x").unwrap();
+    let write = TreeWrite {
+        dir: dir.clone(),
+        files: [("real/x.json".to_owned(), "new".to_owned())].into(),
+        removals: vec!["stuck.json".to_owned(), "link/x.json".to_owned()],
+        ..TreeWrite::default()
+    };
+    let failure = write.apply().unwrap_err();
+    assert!(same_file(
+        &dir.join("link/x.json"),
+        &dir.join("real/x.json")
+    ));
+    assert_eq!(
+        written_of(&failure),
+        Some(&Written::Whole {
+            unremoved: vec!["stuck.json".to_owned()],
+        })
+    );
+    // Negative: the placed file is intact.
+    assert_eq!(
+        std::fs::read_to_string(dir.join("real/x.json")).unwrap(),
+        "new"
+    );
+}

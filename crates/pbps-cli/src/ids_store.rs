@@ -512,27 +512,33 @@ impl TreeWrite {
         progress.placement_done = true;
         let placed: Vec<&PathBuf> = files.iter().map(|(_, _, path)| path).collect();
         let asides = staged.asides();
-        for rel in &self.removals {
-            // What was set aside is removed where it went. The aside was made
-            // under the spelling of the new path, the removal carries the old
-            // one: they are compared by key.
-            let path = redirected(&self.dir.join(rel), asides, key);
-            // A path that is the very file this write just placed is not an old
-            // copy. The plan never removes a path with the key of one it
-            // places; this asks the filesystem about the aliases the key does
-            // not model (another case table, Unicode normalisation).
-            if placed.iter().any(|new| same_file(&path, new)) {
-                progress.removed.push(rel.clone());
-                continue;
-            }
-            std::fs::remove_file(&path)
+        // First, which removals are old copies, and where each stands. What was
+        // set aside is removed where it went: the aside was made under the
+        // spelling of the new path, the removal carries the old one, and they are
+        // compared by key. A path that is the very file this write just placed is
+        // not an old copy. The plan never removes a path with the key of one it
+        // places; this asks the filesystem about the aliases the key does not
+        // model (another case table, Unicode normalisation). Only what this
+        // pass established can be named as an old copy that stands, so it is
+        // settled before the first removal and not found out one removal at a time.
+        let old_copies: Vec<(String, PathBuf)> = self
+            .removals
+            .iter()
+            .filter_map(|rel| {
+                let path = redirected(&self.dir.join(rel), asides, key);
+                (!placed.iter().any(|new| same_file(&path, new))).then(|| (rel.clone(), path))
+            })
+            .collect();
+        progress.old_copies.clone_from(&old_copies);
+        for (rel, path) in &old_copies {
+            std::fs::remove_file(path)
                 .with_context(|| format!("cannot remove `{}`", path.display()))?;
             progress.removed.push(rel.clone());
             // A directory a move emptied goes too; one that still holds
             // something stays. That covers a case-only directory rename
             // (`Sales/` to `sales/`, one directory on a case-insensitive
             // filesystem): the placed files are in it, so `remove_dir` refuses.
-            prune_emptied_parents(&path, &self.dir);
+            prune_emptied_parents(path, &self.dir);
         }
         // A directory that stood at a destination is empty when it held only
         // empty directories: that is nothing to account for, so it goes. What
@@ -1053,8 +1059,10 @@ pub(crate) enum Written {
         pending: Vec<String>,
     },
     /// Every file is in place and the failure came after: removing what moved, a
-    /// leftover aside or a respelling. `unremoved` are the old paths of the files
-    /// that moved and still stand beside their new ones.
+    /// leftover aside or a respelling. `unremoved` are the old copies of the files
+    /// that moved that the write established and that still stand, where they
+    /// stand (relative to the identity directory when inside it): never a path the
+    /// write could not tell from a file it placed.
     Whole { unremoved: Vec<String> },
 }
 
@@ -1063,17 +1071,30 @@ pub(crate) enum Written {
 struct Progress {
     placed: Vec<String>,
     placement_done: bool,
+    /// The removals that are old copies, as `(planned path, where it stands)`; empty
+    /// until the pass that establishes them has run.
+    old_copies: Vec<(String, PathBuf)>,
+    /// The planned paths of those already removed.
     removed: Vec<String>,
 }
 
 impl Progress {
     fn written(&self, write: &TreeWrite) -> Written {
         if self.placement_done {
-            let unremoved = write
-                .removals
+            // Old copies the write established and has not removed, named where they
+            // stand (an aside, when the old path was set aside) and only if they do.
+            let unremoved = self
+                .old_copies
                 .iter()
-                .filter(|rel| !self.removed.contains(rel))
-                .cloned()
+                .filter(|(rel, path)| {
+                    !self.removed.contains(rel) && std::fs::symlink_metadata(path).is_ok()
+                })
+                .map(|(_, path)| {
+                    path.strip_prefix(&write.dir)
+                        .unwrap_or(path)
+                        .display()
+                        .to_string()
+                })
                 .collect();
             return Written::Whole { unremoved };
         }
