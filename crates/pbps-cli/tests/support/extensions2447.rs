@@ -3,6 +3,7 @@ use super::{
     Demo, OwnDatabase, approved_apply, code, json_output, on_server, stderr, stdout, succeeds,
     text_of,
 };
+use crate::cli_helpers::ok;
 use std::path::Path;
 
 fn servers(mut check: impl FnMut(&str, &str)) {
@@ -571,8 +572,7 @@ fn scratch_bootstrap_does_not_authorize_real_extension_lifecycle_changes() {
         std::fs::write(&path, "extension: pgcrypto\nschema: ext\nversion: '1.3'\n").unwrap();
         succeeds(case.demo.run(&["plan", "--no-dev"]));
         case.demo.commit();
-        let out = case.plan(false);
-        assert_eq!(code(&out), 0, "{}{}", stdout(&out), stderr(&out));
+        ok(case.plan(false));
         let plan: pbps_model::SavedPlan = serde_json::from_slice(
             &std::fs::read(case.demo.dir.join("scratch.plan.json")).unwrap(),
         )

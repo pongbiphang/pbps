@@ -1,6 +1,7 @@
 //! SQL Server role identity changes leave the database user's schema lookup
 //! path unchanged. Selecting a resolver must retain case 2 (DEC-1527.1).
 use super::*;
+use crate::cli_helpers::ok;
 
 pub(super) fn check(server: &str) {
     let own = OwnDatabase::new(server, "roles1527");
@@ -11,14 +12,11 @@ pub(super) fn check(server: &str) {
         "view: dbo.v\ndefinition: SELECT id FROM dbo.t\n",
     )
     .unwrap();
-    let output = d.run(&["plan"]);
-    assert_eq!(code(&output), 0, "{}{}", stdout(&output), stderr(&output));
+    ok(d.run(&["plan"]));
     d.commit();
-    let output = d.run(&["bootstrap", "--db", own.connection()]);
-    assert_eq!(code(&output), 0, "{}{}", stdout(&output), stderr(&output));
+    ok(d.run(&["bootstrap", "--db", own.connection()]));
     std::fs::write(d.dir.join("schema/reader.yml"), "role: reader1527\n").unwrap();
-    let output = d.run(&["plan"]);
-    assert_eq!(code(&output), 0, "{}{}", stdout(&output), stderr(&output));
+    ok(d.run(&["plan"]));
     d.commit();
     std::fs::write(
         d.dir.join("pbps.yml"),
@@ -29,15 +27,14 @@ pub(super) fn check(server: &str) {
         ),
     )
     .unwrap();
-    let output = Command::new(BIN)
+    let output = ok(Command::new(BIN)
         .arg("--project")
         .arg(&d.dir)
         .args(["plan", "--env", "prod", "--no-rehearse", "--format", "json"])
         .env("PBPS_TARGET_1527", own.connection())
         .env_remove("PBPS_UNSET_SCRATCH_1527")
         .output()
-        .unwrap();
-    assert_eq!(code(&output), 0, "{}{}", stdout(&output), stderr(&output));
+        .unwrap());
     let report: serde_json::Value = serde_json::from_str(&stdout(&output)).unwrap();
     assert_eq!(
         report["data"]["resolver_assessment"]["need"], "not_needed",

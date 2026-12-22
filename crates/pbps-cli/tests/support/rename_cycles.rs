@@ -1,4 +1,5 @@
 use super::{Demo, code, stderr, stdout, unexpressible};
+use crate::cli_helpers::ok;
 
 /// #1966: two tables trading names through a third, over three revisions,
 /// net to a swap no engine performs. The differ refuses it by name on every
@@ -19,8 +20,7 @@ pub fn swap(d: &Demo, connection: &str, schema: &str) {
             text.replace(&format!("table: {from}"), &format!("table: {to}")),
         )
         .unwrap();
-        let o = d.run(&["rename-table", &from, &to]);
-        assert_eq!(code(&o), 0, "{}{}", stdout(&o), stderr(&o));
+        ok(d.run(&["rename-table", &from, &to]));
     };
     moved("a", "c");
     moved("b", "a");

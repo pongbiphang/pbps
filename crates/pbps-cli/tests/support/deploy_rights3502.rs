@@ -9,7 +9,7 @@ use crate::{
     Demo, OwnDatabase, approved_apply, as_role, code, on_server, succeeds, text_of, try_on_server,
 };
 
-use crate::cli_helpers::said;
+use crate::cli_helpers::{ok, said};
 
 fn servers(mut check: impl FnMut(&str, &str)) {
     for (variable, tag) in [("PBPS_TEST_PG_OLD_DB", "old"), ("PBPS_TEST_PG_DB", "new")] {
@@ -180,8 +180,8 @@ fn a_deployer_without_usage_is_refused_only_by_a_statement_that_names_the_type()
             );
             succeeds(d.run(&["plan"]));
             d.commit();
-            let planning = d.run(&["plan", "--db", &deploying, "--out", path.to_str().unwrap()]);
-            assert_eq!(code(&planning), 0, "{}", said(&planning));
+            let planning =
+                ok(d.run(&["plan", "--db", &deploying, "--out", path.to_str().unwrap()]));
             let unbound = format!(
                 "the CHECK `ck_cast` of a.item cannot be bound at plan time (SQLSTATE 42501: \
                  {refusal}), so they are judged at apply only"

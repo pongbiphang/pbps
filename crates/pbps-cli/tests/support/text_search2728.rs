@@ -415,10 +415,8 @@ fn an_apply_keeps_the_text_search_objects_the_record_names() {
         // Not rehearsed: a rehearsal builds the target's state without the text search
         // objects, and `app.articles` names one, so the scratch rejects the table until
         // creating them is planned (#2728 B).
-        let planned = f.plan(&["--no-rehearse"]);
-        assert_eq!(code(&planned), 0, "{}", said(&planned));
-        let applied = f.apply("data-update");
-        assert_eq!(code(&applied), 0, "{}", said(&applied));
+        crate::cli_helpers::ok(f.plan(&["--no-rehearse"]));
+        crate::cli_helpers::ok(f.apply("data-update"));
         succeeds(f.d.run(&["verify", "--db", f.target()]));
         // The one nothing names was not recorded by the apply: taking it away is no drift.
         on_server(f.target(), "DROP TEXT SEARCH DICTIONARY app.outside");
@@ -449,8 +447,7 @@ fn an_undeclared_text_search_object_does_not_stop_a_rehearsal() {
             "CREATE TEXT SEARCH DICTIONARY app.undeclared (TEMPLATE = pg_catalog.simple)",
         );
         f.add_column("true");
-        let planned = f.plan(&[]);
-        assert_eq!(code(&planned), 0, "{}", said(&planned));
+        let planned = crate::cli_helpers::ok(f.plan(&[]));
         assert!(
             stdout(&planned).contains("Rehearsal: converged on scratch"),
             "{}",
@@ -483,8 +480,7 @@ fn a_plan_whose_only_object_in_a_schema_is_a_text_search_object_converges_on_the
     );
     succeeds(f.d.run(&["plan"]));
     f.d.commit();
-    let planned = f.plan(&[]);
-    assert_eq!(code(&planned), 0, "{}", said(&planned));
+    let planned = crate::cli_helpers::ok(f.plan(&[]));
     let text = stdout(&planned);
     assert!(text.contains("Rehearsal: converged on scratch"), "{text}");
     assert!(
@@ -894,8 +890,7 @@ fn a_configuration_over_a_package_dictionary_is_retired_with_the_package() {
             "retired",
         ]));
         f.d.commit();
-        let planned = f.plan(&[]);
-        assert_eq!(code(&planned), 0, "{}", said(&planned));
+        crate::cli_helpers::ok(f.plan(&[]));
         let order = subjects(&f.artifact());
         let kinds: Vec<String> = {
             let saved: pbps_model::SavedPlan =
@@ -1003,8 +998,7 @@ fn a_configuration_altered_away_from_a_package_dictionary_frees_the_package() {
             "app.sdocs.textsearch-config.yml",
             &mapping("pg_catalog.simple"),
         );
-        let planned = f.plan(&[]);
-        assert_eq!(code(&planned), 0, "{}", said(&planned));
+        crate::cli_helpers::ok(f.plan(&[]));
         let order = subjects(&f.artifact());
         let kinds: Vec<String> = {
             let saved: pbps_model::SavedPlan =

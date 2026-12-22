@@ -4,7 +4,7 @@ use pbps_db::{Conn, Driver};
 use serde_json::Value;
 use std::process::Output;
 
-use crate::cli_helpers::runtime;
+use crate::cli_helpers::{plan_and_commit, runtime};
 
 fn text(driver: Driver, connection: &str, sql: &str) -> String {
     runtime().block_on(async {
@@ -176,8 +176,7 @@ pub fn run(driver: Driver, variable: &str, default_cell: &str) {
         .unwrap();
     };
     grants("select");
-    ok(d.run(&["plan"]));
-    d.commit();
+    plan_and_commit(&d);
     ok(d.run(&["bootstrap", "--db", &connection]));
     ok(d.run(&["verify", "--db", &connection]));
     let initial = entries(&d, &connection);
@@ -227,8 +226,7 @@ pub fn run(driver: Driver, variable: &str, default_cell: &str) {
 
     let changed = table.replace("primary_key:", "  label: {type: varchar(40)}\nprimary_key:");
     d.table(&changed);
-    ok(d.run(&["plan"]));
-    d.commit();
+    plan_and_commit(&d);
     let plan = d.dir.join("compatibility.json");
     let path = plan.to_str().unwrap();
     ok(d.run(&["plan", "--db", &connection, "--out", path]));
@@ -315,8 +313,7 @@ pub fn run(driver: Driver, variable: &str, default_cell: &str) {
             "{changed}indexes:\n  ix_amount:\n    columns: [amount]\nstrategy:\n  online: true\n"
         ));
     }
-    ok(d.run(&["plan"]));
-    d.commit();
+    plan_and_commit(&d);
     let feature = d.dir.join("feature.json");
     let feature_path = feature.to_str().unwrap();
     std::fs::write(&feature, "sentinel").unwrap();

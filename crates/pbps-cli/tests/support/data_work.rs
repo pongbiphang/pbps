@@ -4,7 +4,7 @@ use super::{Demo, OwnDatabase, code, on_server, stderr, stdout};
 use pbps_model::StateSnapshot;
 use std::process::Output;
 
-use crate::cli_helpers::{ok, runtime};
+use crate::cli_helpers::{ok, plan_no_dev_and_commit, runtime};
 
 struct PendingChild(Option<std::process::Child>);
 impl Drop for PendingChild {
@@ -126,8 +126,7 @@ fn expanded(
     let artifacts = Demo::new(&format!("{slug}-artifacts"));
     configure(&d, pg);
     d.table(&table(pg, existing_column, false));
-    ok(d.run(&["plan", "--no-dev"]));
-    d.commit();
+    plan_no_dev_and_commit(&d);
     ok(d.run(&["bootstrap", "--db", connection]));
     let expanded = table(pg, true, false);
     d.table(&if existing_column {
@@ -135,8 +134,7 @@ fn expanded(
     } else {
         expanded
     });
-    ok(d.run(&["plan", "--no-dev"]));
-    d.commit();
+    plan_no_dev_and_commit(&d);
     let path = artifacts.dir.join("expand.json");
     let expand = plan(&d, connection, &path);
     ok(apply(&d, connection, &path, &expand));
@@ -166,8 +164,7 @@ pub fn acceptance(server: &str, pg: bool) {
     on_server(connection, &format!("ALTER TABLE {} {drops}", ledger(pg)));
 
     d.table(&table(pg, true, true));
-    ok(d.run(&["plan", "--no-dev"]));
-    d.commit();
+    plan_no_dev_and_commit(&d);
     let candidate = artifacts.dir.join("candidate.json");
     let before_plan = plan(&d, connection, &candidate);
     let saved_bytes = std::fs::read(&candidate).unwrap();
@@ -371,8 +368,7 @@ pub fn refusals(server: &str, pg: bool) {
         on_server(connection, "CREATE SCHEMA app");
     }
     d.table(&table(pg, false, false));
-    ok(d.run(&["plan", "--no-dev"]));
-    d.commit();
+    plan_no_dev_and_commit(&d);
     ok(d.run(&["bootstrap", "--db", connection]));
     let before = records(connection, pg);
     let blank = d.run_with_env(

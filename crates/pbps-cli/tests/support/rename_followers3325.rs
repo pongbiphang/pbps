@@ -14,6 +14,7 @@
 //! then succeeds*.
 
 use super::*;
+use crate::cli_helpers::succeeded_stderr;
 use std::collections::BTreeSet;
 
 /// The objects every test starts from, in the order a pull needs them.
@@ -123,7 +124,7 @@ CREATE TRIGGER trg_other BEFORE UPDATE OF note ON app.t FOR EACH ROW EXECUTE FUN
     );
     succeeds(d.run(&["rename", "app.t.b", "c"]));
     let (planned, plan) = plan_to(&d, connection);
-    assert_eq!(code(&planned), 0, "{}", stderr(&planned));
+    succeeded_stderr(&planned);
     let applied = succeeds(approved_apply(
         &d,
         connection,
@@ -183,7 +184,7 @@ CREATE VIEW app.v_a AS SELECT a FROM app.t;
     // Dropped in the same plan.
     std::fs::remove_file(d.dir.join("schema/app.v3.view.yml")).unwrap();
     let (planned, plan) = plan_to(&d, connection);
-    assert_eq!(code(&planned), 0, "{}", stderr(&planned));
+    succeeded_stderr(&planned);
     succeeds(approved_apply(
         &d,
         connection,
@@ -223,7 +224,7 @@ CREATE VIEW other.v_p AS SELECT id FROM other.p;
     succeeds(d.run(&["rename-table", "app.p", "app.p2"]));
     succeeds(d.run(&["rename-table", "app.pp", "app.pp2"]));
     let (planned, plan) = plan_to(&d, connection);
-    assert_eq!(code(&planned), 0, "{}", stderr(&planned));
+    succeeded_stderr(&planned);
     succeeds(approved_apply(
         &d,
         connection,
@@ -274,7 +275,7 @@ CREATE VIEW app.v_plain AS SELECT b FROM app.t;
     // Through today: plan one drops the view with the rename.
     std::fs::remove_file(d.dir.join("schema/app.v_alias.view.yml")).unwrap();
     let (planned, plan) = plan_to(&d, connection);
-    assert_eq!(code(&planned), 0, "{}", stderr(&planned));
+    succeeded_stderr(&planned);
     succeeds(approved_apply(
         &d,
         connection,
@@ -288,7 +289,7 @@ CREATE VIEW app.v_plain AS SELECT b FROM app.t;
         "SELECT x.stable FROM app.one AS x(stable)",
     );
     let (planned, plan) = plan_to(&d, connection);
-    assert_eq!(code(&planned), 0, "{}", stderr(&planned));
+    succeeded_stderr(&planned);
     succeeds(approved_apply(&d, connection, &plan, &[]));
     assert_eq!(
         scalar(
@@ -895,7 +896,7 @@ fn a_table_matrix(pg: Pg, scenario: usize, to: [&str; 3], slug: &str) {
     // which the plan will not do behind its back.
     on_server(connection, "DROP RULE r_ins ON app.v_rulecast");
     let (planned, plan) = plan_to(&d, connection);
-    assert_eq!(code(&planned), 0, "{}", stderr(&planned));
+    succeeded_stderr(&planned);
     succeeds(approved_apply(
         &d,
         connection,
@@ -995,7 +996,7 @@ CREATE FUNCTION app.f_next() RETURNS bigint LANGUAGE sql BEGIN ATOMIC SELECT nex
     succeeds(d.run(&["rename-table", "app.s", "app.s2"]));
     succeeds(d.run(&["rename-table", "app.pt", "app.pt2"]));
     let (planned, plan) = plan_to(&d, connection);
-    assert_eq!(code(&planned), 0, "{}", stderr(&planned));
+    succeeded_stderr(&planned);
     succeeds(approved_apply(
         &d,
         connection,
@@ -1024,7 +1025,7 @@ CREATE VIEW app.v_both AS SELECT r, ARRAY[]::app.t[] AS arr FROM app.holder;
     let connection = own.connection();
     succeeds(d.run(&["rename-table", "app.t", "app.t2"]));
     let (planned, plan) = plan_to(&d, connection);
-    assert_eq!(code(&planned), 0, "{}", stderr(&planned));
+    succeeded_stderr(&planned);
     let refused = approved_apply(&d, connection, &plan, &["--allow", "rename"]);
     assert_eq!(code(&refused), 1, "{}", stderr(&refused));
     // The read-back comparison is what refused it, not an unrelated failure:
@@ -1104,7 +1105,7 @@ pub(crate) fn a_view_over_a_partition_detached_before_the_rename_is_not_refused(
     );
     forget(&d, "view app.v_b");
     let (planned, plan) = plan_to(&d, connection);
-    assert_eq!(code(&planned), 0, "{}", stderr(&planned));
+    succeeded_stderr(&planned);
     succeeds(approved_apply(
         &d,
         connection,
@@ -1163,7 +1164,7 @@ CREATE VIEW app.v_b_n AS SELECT n FROM app.b;
     forget(&d, "view app.v_b_d");
     forget(&d, "view app.v_b_n");
     let (planned, plan) = plan_to(&d, connection);
-    assert_eq!(code(&planned), 0, "{}", stderr(&planned));
+    succeeded_stderr(&planned);
     succeeds(approved_apply(
         &d,
         connection,
@@ -1238,7 +1239,7 @@ pub(crate) fn apply_asks_the_same_question_before_its_first_statement(pg: Pg) {
     succeeds(d.run(&["rename", "app.t.b", "c"]));
     declare_view(&d, "app.v1", "SELECT c FROM app.t");
     let (planned, plan) = plan_to(&d, connection);
-    assert_eq!(code(&planned), 0, "{}", stderr(&planned));
+    succeeded_stderr(&planned);
     let mut saved: serde_json::Value =
         serde_json::from_str(&std::fs::read_to_string(&plan).unwrap()).unwrap();
     let steps = saved["changes"]["changes"].as_array_mut().unwrap();

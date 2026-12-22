@@ -30,7 +30,7 @@ fn plan_sql(d: &Demo, connection: &str) -> (std::path::PathBuf, String) {
     git(&["commit", "-qm", "ids"]);
     let plan = d.dir.join("plan.json");
     let sql = d.dir.join("plan.sql");
-    let out = d.run(&[
+    crate::cli_helpers::ok(d.run(&[
         "plan",
         "--db",
         connection,
@@ -38,8 +38,7 @@ fn plan_sql(d: &Demo, connection: &str) -> (std::path::PathBuf, String) {
         plan.to_str().unwrap(),
         "--sql",
         sql.to_str().unwrap(),
-    ]);
-    assert_eq!(code(&out), 0, "{}", said(&out));
+    ]));
     (plan, std::fs::read_to_string(&sql).unwrap())
 }
 
@@ -2355,8 +2354,7 @@ fn an_own_an_attach_builds_after_its_copies_under_a_copys_name_is_refused() {
         assert_eq!(is_partition(connection), 0, "nothing ran");
 
         // Negative: the engine's own name for the own, which no copy takes.
-        let out = attach_planned(&d, connection, &own_index("ev_2_note_idx"));
-        assert_eq!(code(&out), 0, "{}", said(&out));
+        crate::cli_helpers::ok(attach_planned(&d, connection, &own_index("ev_2_note_idx")));
         let path = d.dir.join("schema/app.ev.yml");
         let tree = std::fs::read_to_string(&path).unwrap();
         std::fs::remove_file(d.dir.join("schema/app.ev_2.yml")).unwrap();

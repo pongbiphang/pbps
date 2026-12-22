@@ -45,17 +45,15 @@ fn adopt_project(connection: &str, slug: &str) -> Demo {
         "dialect: postgres\nunmanaged: ignore\n",
     )
     .unwrap();
-    let out = d.run(&["pull", "--db", connection]);
-    assert_eq!(code(&out), 0, "{}{}", stdout(&out), stderr(&out));
+    crate::cli_helpers::ok(d.run(&["pull", "--db", connection]));
     d.commit();
-    let out = d.run(&[
+    crate::cli_helpers::ok(d.run(&[
         "baseline",
         "--db",
         connection,
         "--reason",
         "catalog warning fixture",
-    ]);
-    assert_eq!(code(&out), 0, "{}{}", stdout(&out), stderr(&out));
+    ]));
     d
 }
 
@@ -75,8 +73,7 @@ fn catalog_warnings_follow_plan_and_verify_reports_in_both_formats() {
             assert_eq!(stderr(&out), "", "{version}: {command}");
 
             // Human diagnostics retain their text and are emitted once per read.
-            let out = d.run(&[command, "--db", conn]);
-            assert_eq!(code(&out), 0, "{}{}", stdout(&out), stderr(&out));
+            let out = crate::cli_helpers::ok(d.run(&[command, "--db", conn]));
             assert_eq!(
                 stderr(&out)
                     .matches(&format!("warning: {SUPERUSER}"))
@@ -244,11 +241,9 @@ fn catalog_permission_warnings_follow_the_managed_scope_and_its_refusals() {
             ),
         )
         .unwrap();
-        let out = d.run(&["plan", "--no-dev"]);
-        assert_eq!(code(&out), 0, "{}{}", stdout(&out), stderr(&out));
+        crate::cli_helpers::ok(d.run(&["plan", "--no-dev"]));
         d.commit();
-        let out = d.run(&["baseline", "--db", conn, "--reason", "adopt recipient"]);
-        assert_eq!(code(&out), 0, "{}{}", stdout(&out), stderr(&out));
+        crate::cli_helpers::ok(d.run(&["baseline", "--db", conn, "--reason", "adopt recipient"]));
         on_server(
             conn,
             &format!("GRANT SELECT ON app.t TO {} WITH GRANT OPTION", role.1),
@@ -304,8 +299,13 @@ fn catalog_warnings_survive_a_row_read_failure_and_disappear_when_not_observed()
         .unwrap();
         d.commit();
         on_server(conn, "INSERT INTO app.t VALUES (1)");
-        let out = d.run(&["baseline", "--db", conn, "--reason", "watch declared rows"]);
-        assert_eq!(code(&out), 0, "{}{}", stdout(&out), stderr(&out));
+        crate::cli_helpers::ok(d.run(&[
+            "baseline",
+            "--db",
+            conn,
+            "--reason",
+            "watch declared rows",
+        ]));
         on_server(
             conn,
             &format!(

@@ -10,7 +10,7 @@ use super::*;
 use std::process::Stdio;
 use std::time::{Duration, Instant};
 
-use crate::cli_helpers::{containers_of, exists, recovered, said};
+use crate::cli_helpers::{containers_of, exists, ok, recovered, said};
 
 const TARGET: &str = "PBPS_REC2410D_TARGET";
 const LIMIT: Duration = Duration::from_secs(120);
@@ -235,8 +235,7 @@ pub fn before_the_first_connection(server: &str) {
     child.wait().unwrap();
     let name = containers_of(pid).remove(0);
     let _left = Leftovers(vec![name.clone()]);
-    let next = f.plan(&["--format", "json"]);
-    assert_eq!(code(&next), 0, "{}", said(&next));
+    let next = ok(f.plan(&["--format", "json"]));
     assert!(exists(&name), "inside the grace, with no keeper: kept");
     assert!(
         recovered(&next).iter().all(|m| !m.contains(&name)),
@@ -347,8 +346,7 @@ pub fn during_use(server: &str) {
     child.kill().unwrap();
     child.wait().unwrap();
     f.externals("SELECT 1;\n");
-    let next = f.plan(&["--format", "json"]);
-    assert_eq!(code(&next), 0, "{}", said(&next));
+    let next = ok(f.plan(&["--format", "json"]));
     assert!(!exists(&name), "the next run removed it");
     assert!(recovered(&next).iter().any(|m| m.contains(&name)));
 }

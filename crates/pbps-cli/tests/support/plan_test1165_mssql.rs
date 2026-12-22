@@ -48,8 +48,7 @@ impl Project {
         );
     }
     fn ids(&self) {
-        let out = self.0.run(&["plan", "--no-dev"]);
-        assert_eq!(code(&out), 0, "{}{}", stdout(&out), stderr(&out));
+        crate::cli_helpers::ok(self.0.run(&["plan", "--no-dev"]));
     }
     fn head(&self) -> String {
         let out = Command::new("git")
@@ -184,8 +183,7 @@ fn renamed() -> (Project, String) {
         "INSERT INTO app.t(id, amount) VALUES (1, 7);",
     );
     p.table("total");
-    let out = p.0.run(&["intent", "--rename", "app.t.amount", "total"]);
-    assert_eq!(code(&out), 0, "{}{}", stdout(&out), stderr(&out));
+    crate::cli_helpers::ok(p.0.run(&["intent", "--rename", "app.t.amount", "total"]));
     p.ids();
     (p, base)
 }

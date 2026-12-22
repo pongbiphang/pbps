@@ -5,6 +5,7 @@
 //! `engine::mssql_live_tests::rehearsal_refusal1920`: no project this CLI can load makes it refuse, so it is
 //! driven from the entry the CLI calls, with a plan that omits a change.
 use super::*;
+use crate::cli_helpers::{ok, succeeded_stderr};
 
 /// The scratch server is refused before anything is started, so a rehearsal
 /// that gets as far as connecting has passed every refusal that comes first.
@@ -39,8 +40,7 @@ fn repaired_history(d: &Demo) {
     for name in ["a", "b"] {
         table(d, name, false, false);
     }
-    let o = d.run(&["plan"]);
-    assert_eq!(code(&o), 0, "{}{}", stdout(&o), stderr(&o));
+    ok(d.run(&["plan"]));
     for name in ["a", "b"] {
         table(d, name, false, true);
     }
@@ -354,7 +354,7 @@ fn a_rehearsal_that_converges_names_no_written_file() {
         ],
     );
     assert_eq!(code(&human), 0, "{}{}", stdout(&human), stderr(&human));
-    assert_eq!(code(&json), 0, "{}", stderr(&json));
+    succeeded_stderr(&json);
     assert!(sql.exists() && out.exists());
     assert!(unverified(&envelope).is_empty(), "{envelope}");
     for text in [stdout(&human), stderr(&human)] {

@@ -1,4 +1,5 @@
 use super::{Demo, code, stderr, stdout};
+use crate::cli_helpers::ok;
 use std::path::Path;
 
 fn table(dialect: &str, name: &str) -> String {
@@ -47,8 +48,7 @@ pub fn before_writes(dialect: &str) {
                 // A repaired input permits both rewrites, and the next check
                 // is clean; staging must not turn a refusal into a stuck state.
                 std::fs::write(&last, table(dialect, "z")).unwrap();
-                let out = d.run(&["fmt", "--format", "json"]);
-                assert_eq!(code(&out), 0, "{}{}", stdout(&out), stderr(&out));
+                let out = ok(d.run(&["fmt", "--format", "json"]));
                 let report: serde_json::Value = serde_json::from_slice(&out.stdout).unwrap();
                 assert_eq!(report["data"]["changed"], 2);
                 assert_eq!(report["data"]["checked"], 2);

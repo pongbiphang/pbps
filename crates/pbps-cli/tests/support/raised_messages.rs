@@ -1,6 +1,7 @@
 //! Exercise the actual returned guard sentence, after the CLI's SQL context.
 
 use super::{Demo, OwnDatabase, code, on_server, stderr, stdout};
+use crate::cli_helpers::plan_no_dev_and_commit;
 use std::process::Output;
 
 fn ok(out: Output) {
@@ -105,8 +106,7 @@ pub fn check(server: &str, pg: bool) {
                 std::fs::read_to_string(&table).unwrap()
             );
             std::fs::write(&table, &declared).unwrap();
-            ok(d.run(&["plan", "--no-dev"]));
-            d.commit();
+            plan_no_dev_and_commit(&d);
             ok(d.run(&[
                 "baseline",
                 "--db",

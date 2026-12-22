@@ -37,8 +37,7 @@ fn a_move_is_rehearsed_sealed_gated_applied_and_the_next_plan_waits_for_the_exte
         );
         on_server(f.target(), "CREATE SCHEMA moved");
         declare(&f, "upd2447", "moved", "1.0");
-        let out = f.plan(&[]);
-        assert_eq!(code(&out), 0, "{}", said(&out));
+        let out = crate::cli_helpers::ok(f.plan(&[]));
         assert!(
             super::stdout(&out).contains("Rehearsal: converged"),
             "{}",
@@ -77,8 +76,7 @@ fn a_move_is_rehearsed_sealed_gated_applied_and_the_next_plan_waits_for_the_exte
         assert!(said(&refused).contains("rename"), "{}", said(&refused));
         assert_eq!(held(&f, "'upd2447'"), "upd2447@ext@1.0");
         let before = entries(&f);
-        let applied = f.apply(MOVE);
-        assert_eq!(code(&applied), 0, "{}", said(&applied));
+        crate::cli_helpers::ok(f.apply(MOVE));
         assert_eq!(held(&f, "'upd2447'"), "upd2447@moved@1.0");
         assert_eq!(text_of(f.target(), "SELECT moved.upd2447_one()::text"), "1");
         assert_ne!(entries(&f), before, "the apply was recorded");
@@ -115,8 +113,7 @@ fn a_version_and_a_schema_change_in_one_plan_update_first_then_move_under_one_pi
         );
         on_server(f.target(), "CREATE SCHEMA moved");
         declare(&f, "upd2447", "moved", "1.1");
-        let out = f.plan(&[]);
-        assert_eq!(code(&out), 0, "{}", said(&out));
+        crate::cli_helpers::ok(f.plan(&[]));
         let plan = saved(&f);
         let kinds: Vec<String> = plan
             .changes
@@ -167,8 +164,7 @@ fn a_version_and_a_schema_change_in_one_plan_update_first_then_move_under_one_pi
         assert_ne!(code(&refused), 0);
         assert!(said(&refused).contains("rename"), "{}", said(&refused));
         assert_eq!(held(&f, "'upd2447'"), "upd2447@ext@1.0");
-        let applied = f.apply(BOTH);
-        assert_eq!(code(&applied), 0, "{}", said(&applied));
+        crate::cli_helpers::ok(f.apply(BOTH));
         assert_eq!(held(&f, "'upd2447'"), "upd2447@moved@1.1");
         assert_eq!(
             text_of(f.target(), "SELECT moved.upd2447_one()::text"),
@@ -202,8 +198,7 @@ fn a_staged_apply_vets_and_confirms_the_move_in_its_own_transaction() {
         );
         on_server(f.target(), "CREATE SCHEMA moved");
         declare(&f, "upd2447", "moved", "1.0");
-        let out = f.plan(&["--staged"]);
-        assert_eq!(code(&out), 0, "{}", said(&out));
+        crate::cli_helpers::ok(f.plan(&["--staged"]));
         let original = std::fs::read_to_string(f.artifact()).unwrap();
         let staged = || {
             approved_apply(
@@ -244,8 +239,7 @@ fn a_staged_apply_vets_and_confirms_the_move_in_its_own_transaction() {
         );
         assert_eq!(held(&f, "'upd2447'"), "upd2447@ext@1.0");
         std::fs::write(f.artifact(), &original).unwrap();
-        let out = staged();
-        assert_eq!(code(&out), 0, "{}", said(&out));
+        crate::cli_helpers::ok(staged());
         assert_eq!(held(&f, "'upd2447'"), "upd2447@moved@1.0");
     });
 }
@@ -316,19 +310,15 @@ fn a_destination_name_an_unmanaged_object_holds_is_refused_until_the_plan_before
             said(&both)
         );
         declare(&f, "upd2447", "ext", "1.0");
-        let dropped = f.plan(&[]);
-        assert_eq!(code(&dropped), 0, "{}", said(&dropped));
-        let applied = f.apply("destructive");
-        assert_eq!(code(&applied), 0, "{}", said(&applied));
+        crate::cli_helpers::ok(f.plan(&[]));
+        crate::cli_helpers::ok(f.apply("destructive"));
         declare(&f, "upd2447", "moved", "1.0");
-        let out = f.plan(&[]);
-        assert_eq!(code(&out), 0, "{}", said(&out));
+        crate::cli_helpers::ok(f.plan(&[]));
         assert!(matches!(
             saved(&f).changes.changes.as_slice(),
             [p] if matches!(p.change, pbps_model::Change::Extension(pbps_model::ExtensionChange::SetExtensionSchema { .. }))
         ));
-        let applied = f.apply(MOVE);
-        assert_eq!(code(&applied), 0, "{}", said(&applied));
+        crate::cli_helpers::ok(f.apply(MOVE));
         assert_eq!(held(&f, "'upd2447'"), "upd2447@moved@1.0");
         assert_eq!(text_of(f.target(), "SELECT moved.upd2447_one()::text"), "1");
     });
@@ -369,8 +359,7 @@ fn a_move_that_the_package_cannot_make_is_refused_by_name_before_a_plan_exists()
         assert_eq!(held(&f, "'relflip2447'"), "relflip2447@ext@1.0");
         // Negative: at 1.0 it is relocatable, and the plan is made.
         declare(&f, "relflip2447", "moved", "1.0");
-        let out = f.plan(&[]);
-        assert_eq!(code(&out), 0, "{}", said(&out));
+        crate::cli_helpers::ok(f.plan(&[]));
         assert_eq!(saved(&f).extension_changes.len(), 1);
     });
 }
@@ -388,8 +377,7 @@ fn a_move_is_refused_when_the_packages_members_changed_after_the_plan() {
         );
         on_server(f.target(), "CREATE SCHEMA moved");
         declare(&f, "upd2447", "moved", "1.0");
-        let out = f.plan(&[]);
-        assert_eq!(code(&out), 0, "{}", said(&out));
+        crate::cli_helpers::ok(f.plan(&[]));
         on_server(
             f.target(),
             "CREATE FUNCTION public.later2447() RETURNS int LANGUAGE sql AS 'SELECT 1'; \
@@ -421,8 +409,7 @@ fn a_move_is_refused_at_the_opening_when_the_destination_is_gone_since_the_plan(
         );
         on_server(f.target(), "CREATE SCHEMA moved");
         declare(&f, "upd2447", "moved", "1.0");
-        let out = f.plan(&[]);
-        assert_eq!(code(&out), 0, "{}", said(&out));
+        crate::cli_helpers::ok(f.plan(&[]));
         on_server(f.target(), "DROP SCHEMA moved");
         let refused = f.apply(MOVE);
         assert_ne!(code(&refused), 0, "{}", said(&refused));
@@ -436,8 +423,7 @@ fn a_move_is_refused_at_the_opening_when_the_destination_is_gone_since_the_plan(
         assert_eq!(held(&f, "'upd2447'"), "upd2447@ext@1.0");
         // Negative: with the destination back, the same plan applies.
         on_server(f.target(), "CREATE SCHEMA moved");
-        let applied = f.apply(MOVE);
-        assert_eq!(code(&applied), 0, "{}", said(&applied));
+        crate::cli_helpers::ok(f.apply(MOVE));
         assert_eq!(held(&f, "'upd2447'"), "upd2447@moved@1.0");
     });
 }
@@ -554,8 +540,12 @@ fn a_move_is_rolled_back_when_its_result_is_not_the_sealed_one() {
         assert_eq!(held(&f, "'upd2447'"), "upd2447@ext@1.0");
         // Negative: the plan as written moves it.
         std::fs::write(f.artifact(), &original).unwrap();
-        let out = approved_apply(&f.d, f.target(), &f.artifact(), &["--allow", MOVE]);
-        assert_eq!(code(&out), 0, "{}", said(&out));
+        crate::cli_helpers::ok(approved_apply(
+            &f.d,
+            f.target(),
+            &f.artifact(),
+            &["--allow", MOVE],
+        ));
         assert_eq!(held(&f, "'upd2447'"), "upd2447@moved@1.0");
     });
 }

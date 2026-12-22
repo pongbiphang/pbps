@@ -91,8 +91,7 @@ pub fn aliases(server: &str, pg: bool, cased: bool) {
         assert!(stderr(&refused).contains("already has declarations"));
         assert_eq!(project_bytes(&d.dir), before, "unforced pull changed files");
 
-        let pulled = d.run(&["pull", "--force", "--db", own.connection()]);
-        assert_eq!(code(&pulled), 0, "{}{}", stdout(&pulled), stderr(&pulled));
+        let pulled = crate::cli_helpers::ok(d.run(&["pull", "--force", "--db", own.connection()]));
         assert!(stderr(&pulled).contains("removed 1 declaration file(s)"));
         let mut expected_files = vec![output.clone()];
         expected_files.extend(
@@ -386,15 +385,14 @@ pub fn restorable_commands(server: &str, pg: bool) {
         pbps_load::schema_files(&dir).unwrap().as_slice(),
         std::slice::from_ref(&output)
     );
-    let list = d.run(&[
+    let list = crate::cli_helpers::ok(d.run(&[
         "state",
         "list",
         "--db",
         own.connection(),
         "--format",
         "json",
-    ]);
-    assert_eq!(code(&list), 0, "{}{}", stdout(&list), stderr(&list));
+    ]));
     let list: serde_json::Value = serde_json::from_slice(&list.stdout).unwrap();
     let id = list["data"]["entries"][0]["id"]
         .as_i64()

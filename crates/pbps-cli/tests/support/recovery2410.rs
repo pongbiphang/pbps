@@ -10,7 +10,7 @@ use std::collections::BTreeSet;
 use std::process::Stdio;
 use std::time::{Duration, Instant};
 
-use crate::cli_helpers::{recovered, said};
+use crate::cli_helpers::{ok, recovered, said};
 
 const TARGET: &str = "PBPS_REC_TARGET";
 const SCRATCH: &str = "PBPS_REC_SCRATCH";
@@ -240,8 +240,7 @@ pub fn run_owned_after_creation(server: &str) {
             "SELECT count(*)::text FROM pg_stat_activity WHERE datname = '{database}'"
         )) == "0"
     });
-    let next = f.plan(&["--format", "json"]);
-    assert_eq!(code(&next), 0, "{}", said(&next));
+    let next = ok(f.plan(&["--format", "json"]));
     assert_eq!(f.names(), before, "exactly the dead run's resources went");
     let messages = recovered(&next);
     assert!(
@@ -285,8 +284,7 @@ pub fn run_owned_during_use(server: &str) {
         )) == "0"
     });
     f.externals("SELECT 1;\n");
-    let next = f.plan(&["--format", "json"]);
-    assert_eq!(code(&next), 0, "{}", said(&next));
+    let next = ok(f.plan(&["--format", "json"]));
     assert_eq!(f.names(), before, "exactly the dead run's resources went");
     assert!(!recovered(&next).is_empty(), "{}", said(&next));
 }
@@ -323,8 +321,7 @@ pub fn supplied_during_use(server: &str) {
         )) == "0"
     });
     f.externals("CREATE TABLE app.left_over (id integer);\n");
-    let next = f.plan(&["--format", "json"]);
-    assert_eq!(code(&next), 0, "{}", said(&next));
+    let next = ok(f.plan(&["--format", "json"]));
     assert_eq!(
         in_database(
             &f,

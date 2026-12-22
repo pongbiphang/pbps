@@ -1,5 +1,6 @@
 //! These cases run with both flow harnesses; the public CLI owns the boundary.
 use super::*;
+use crate::cli_helpers::plan_and_commit;
 
 fn config(d: &Demo, contracts: &str) {
     let path = d.dir.join("pbps.yml");
@@ -34,8 +35,7 @@ fn refused(d: &Demo, id: &str, args: &[&str]) -> serde_json::Value {
 fn consumer_contracts_refuse_recorded_drops_without_publishing_and_retirement_permits_them() {
     let d = Demo::new("consumer-drop");
     table(&d, "  old: {type: integer}\n");
-    ok(d.run(&["plan"]));
-    d.commit();
+    plan_and_commit(&d);
     config(&d, "consumers:\n  billing-v41: {uses: [app.t.old]}\n");
     table(&d, "  kept: {type: integer}\n");
     ok(d.run(&["drop", "app.t.old", "--reason", "retired"]));
@@ -81,8 +81,7 @@ fn consumer_contracts_refuse_recorded_drops_without_publishing_and_retirement_pe
 fn consumer_contracts_follow_renamed_uids_and_distinguish_narrowing_from_widening() {
     let d = Demo::new("consumer-rename");
     table(&d, "  old: {type: varchar(50)}\n");
-    ok(d.run(&["plan"]));
-    d.commit();
+    plan_and_commit(&d);
     table(&d, "  new: {type: varchar(50), renamed_from: old}\n");
     config(&d, "consumers:\n  billing-v41: {uses: [app.t.new]}\n");
     refused(&d, "consumer.breaking", &["plan"]);
@@ -104,8 +103,7 @@ fn consumer_contracts_follow_renamed_uids_and_distinguish_narrowing_from_widenin
 fn consumer_contracts_validate_every_reference_and_plain_strings_have_no_kind_escape() {
     let d = Demo::new("consumer-validation");
     table(&d, "  old: {type: integer}\n");
-    ok(d.run(&["plan"]));
-    d.commit();
+    plan_and_commit(&d);
     config(&d, "consumers:\n  bad: {uses: [app.absent]}\n");
     refused(&d, "consumer.invalid", &["validate", "--since", "HEAD"]);
     config(&d, "consumers:\n  bad: {uses: [app.t.old, app.t.old]}\n");
@@ -129,8 +127,7 @@ fn consumer_contracts_validate_every_reference_and_plain_strings_have_no_kind_es
 fn consumer_contracts_writes_have_their_own_unproven_rule_and_default_exception() {
     let d = Demo::new("consumer-writes");
     table(&d, "  old: {type: integer}\n");
-    ok(d.run(&["plan"]));
-    d.commit();
+    plan_and_commit(&d);
     config(&d, "consumers:\n  billing-v41: {writes: [app.t]}\n");
     table(&d, "  old: {type: integer, nullable: false}\n");
     let json = refused(&d, "consumer.unproven", &["plan"]);
@@ -156,8 +153,7 @@ fn consumer_contracts_writes_have_their_own_unproven_rule_and_default_exception(
         &d,
         "  old: {type: integer}\n  added: {type: integer, nullable: false, default: '0'}\n",
     );
-    let o = d.run(&["plan", "--format", "json"]);
-    assert_eq!(code(&o), 0, "{}{}", stdout(&o), stderr(&o));
+    let o = crate::cli_helpers::ok(d.run(&["plan", "--format", "json"]));
     assert!(!stdout(&o).contains("consumer.unproven"));
     table(
         &d,
@@ -173,13 +169,11 @@ fn consumer_contracts_suppressions_do_not_spill_between_unrelated_written_tables
     let second = d.dir.join("schema/second.yml");
     let declaration = "table: app.second\ncolumns:\n  old: {type: integer}\n";
     std::fs::write(&second, declaration).unwrap();
-    ok(d.run(&["plan"]));
-    d.commit();
+    plan_and_commit(&d);
     let contracts = "consumers:\n  writer: {writes: [app.t.old, app.second.old]}\npolicies:\n  suppress:\n    - {rule: consumer.unproven, on: app.second.old, reason: reviewed exception, until: '2099-01-01'}\n";
     config(&d, contracts);
     std::fs::write(second, format!("{declaration}checks:\n  ck: old > 0\n")).unwrap();
-    let o = d.run(&["plan", "--format", "json"]);
-    assert_eq!(code(&o), 0, "{}{}", stdout(&o), stderr(&o));
+    let o = crate::cli_helpers::ok(d.run(&["plan", "--format", "json"]));
     assert!(!stdout(&o).contains("consumer.unproven"));
     config(&d, &contracts.replace("2099-01-01", "2020-01-01"));
     let json = refused(&d, "consumer.unproven", &["plan"]);
@@ -205,8 +199,7 @@ fn consumer_contracts_accept_new_written_tables_with_foreign_keys() {
     d.table(
         "table: app.t\ncolumns:\n  old: {type: integer, nullable: false}\nprimary_key: [old]\n",
     );
-    ok(d.run(&["plan"]));
-    d.commit();
+    plan_and_commit(&d);
     std::fs::write(d.dir.join("schema/new.yml"), "table: app.new\ncolumns:\n  old: {type: integer}\nforeign_keys:\n  fk: {columns: [old], references: app.t(old)}\n").unwrap();
     config(&d, "consumers:\n  writer: {writes: [app.new.old]}\n");
     ok(d.run(&["plan"]));
@@ -226,8 +219,7 @@ pub(super) fn live(server: &str, pg: bool) {
         format!("view: app.restored\ndescription: consumer report\n{}definition: SELECT old FROM app.t\n",
             if pg { "" } else { "schemabinding: true\n" }),
     ).unwrap();
-    ok(d.run(&["plan"]));
-    d.commit();
+    plan_and_commit(&d);
     ok(d.run(&["bootstrap", "--db", connection]));
     let contracts = "consumers:\n  billing-v41: {uses: [app.restored], writes: [app.t.old]}\n";
     config(&d, contracts);
@@ -326,8 +318,7 @@ pub(super) fn live(server: &str, pg: bool) {
         let d = Demo::new("consumer-unnamed-key");
         let declared = "table: app.t\ncolumns:\n  old: {type: integer, nullable: false}\n  other: {type: integer, nullable: false}\nprimary_key: [old]\n";
         d.table(declared);
-        ok(d.run(&["plan"]));
-        d.commit();
+        plan_and_commit(&d);
         ok(d.run(&["bootstrap", "--db", connection]));
         config(&d, "consumers:\n  writer: {writes: [app.t]}\n");
         let wider = declared.replace("old: {type: integer", "old: {type: bigint");
@@ -367,8 +358,7 @@ pub(super) fn live(server: &str, pg: bool) {
         let unrelated = d.dir.join("schema/unrelated.yml");
         let other = "table: app.unrelated\ncolumns:\n  old: {type: integer}\n";
         std::fs::write(&unrelated, other).unwrap();
-        ok(d.run(&["plan"]));
-        d.commit();
+        plan_and_commit(&d);
         ok(d.run(&["bootstrap", "--db", connection]));
         config(&d, "consumers:\n  writer: {writes: [app.leaf]}\n");
         d.table(&format!("{parent}checks:\n  ck: old >= 0\n"));
@@ -383,8 +373,7 @@ pub(super) fn live(server: &str, pg: bool) {
             "  old: {type: integer}\n",
             "  old: {type: integer}\n  added: {type: integer, nullable: false, default: '0'}\n",
         ));
-        ok(d.run(&["plan"]));
-        d.commit();
+        plan_and_commit(&d);
         ok(d.run(&["plan", "--db", connection]));
         let supplied = parent.replace(
             "  old: {type: integer}\n",
@@ -418,13 +407,11 @@ pub(super) fn live(server: &str, pg: bool) {
                 }
             };
             set(!attach);
-            ok(d.run(&["plan"]));
-            d.commit();
+            plan_and_commit(&d);
             ok(d.run(&["bootstrap", "--db", connection]));
             config(&d, "consumers:\n  reader: {uses: [app.leaf.old]}\n");
             set(attach);
-            ok(d.run(&["plan"]));
-            d.commit();
+            plan_and_commit(&d);
             let plan = d.dir.join("transition.json");
             let o = d.run(&[
                 "plan",
@@ -472,8 +459,7 @@ pub(super) fn live(server: &str, pg: bool) {
         format!("function: {name}\ndefinition: |\n  {body}\n"),
     )
     .unwrap();
-    ok(d.run(&["plan"]));
-    d.commit();
+    plan_and_commit(&d);
     let own = OwnDatabase::new(server, "consumer_modules2398");
     let connection = own.connection();
     on_server(connection, "CREATE SCHEMA app");
@@ -705,8 +691,7 @@ fn consumer_writers_keep_defaults_needed_by_other_existing_columns() {
             d.table(&shape(Some("7"), !added));
             let other = d.dir.join("schema/other.yml");
             std::fs::write(&other, "table: app.other\ncolumns:\n  a: {type: integer}\n  b: {type: integer, nullable: false, default: '7'}\n").unwrap();
-            ok(d.run(&["plan"]));
-            d.commit();
+            plan_and_commit(&d);
             on_server(c, "CREATE SCHEMA app");
             ok(d.run(&["bootstrap", "--db", c]));
             on_server(
@@ -721,8 +706,7 @@ fn consumer_writers_keep_defaults_needed_by_other_existing_columns() {
             if added {
                 // Connected planning consumes identity intent already recorded
                 // by the offline plan; allocate the new column first.
-                ok(d.run(&["plan"]));
-                d.commit();
+                plan_and_commit(&d);
             }
             config(&d, "consumers:\n  client: {writes: [app.t.a]}\n");
             let path = d.dir.join("sibling.json");

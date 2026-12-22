@@ -107,8 +107,7 @@ fn an_update_is_rehearsed_sealed_gated_applied_and_the_next_plan_waits_for_the_e
             &Options::default(),
         );
         declare(&f, "upd2447", "ext", "1.1");
-        let out = f.plan(&[]);
-        assert_eq!(code(&out), 0, "{}", said(&out));
+        let out = crate::cli_helpers::ok(f.plan(&[]));
         assert!(
             stdout(&out).contains("Rehearsal: converged"),
             "{}",
@@ -159,8 +158,7 @@ fn an_update_is_rehearsed_sealed_gated_applied_and_the_next_plan_waits_for_the_e
         );
         assert_eq!(held(&f, "'upd2447'"), "upd2447@ext@1.0");
         let before = entries(&f);
-        let applied = f.apply(ALLOW);
-        assert_eq!(code(&applied), 0, "{}", said(&applied));
+        crate::cli_helpers::ok(f.apply(ALLOW));
         assert_eq!(held(&f, "'upd2447'"), "upd2447@ext@1.1");
         assert_eq!(
             text_of(f.target(), "SELECT ext.upd2447_one()::text"),
@@ -296,8 +294,7 @@ fn an_update_that_deletes_a_dependent_is_rolled_back_and_records_nothing() {
             &Options::default(),
         );
         declare(&f, "updcascade2447", "ext", "1.1");
-        let out = f.plan(&[]);
-        assert_eq!(code(&out), 0, "{}", said(&out));
+        crate::cli_helpers::ok(f.plan(&[]));
         // After the plan, something outside the project comes to depend on the
         // member the update script drops with CASCADE, which the engine allows.
         on_server(
@@ -337,8 +334,7 @@ fn an_update_is_refused_when_the_packages_members_changed_after_the_plan() {
             &Options::default(),
         );
         declare(&f, "upd2447", "ext", "1.1");
-        let out = f.plan(&[]);
-        assert_eq!(code(&out), 0, "{}", said(&out));
+        crate::cli_helpers::ok(f.plan(&[]));
         on_server(
             f.target(),
             "CREATE FUNCTION public.later2447() RETURNS int LANGUAGE sql AS 'SELECT 1'; \
@@ -427,8 +423,7 @@ fn an_update_waits_for_the_package_its_target_version_requires() {
         .unwrap();
         succeeds(f.d.run(&["plan", "--no-dev"]));
         f.d.commit();
-        let out = f.plan(&[]);
-        assert_eq!(code(&out), 0, "{}", said(&out));
+        crate::cli_helpers::ok(f.plan(&[]));
         let plan = saved(&f);
         let order: Vec<_> = plan
             .changes
@@ -459,8 +454,7 @@ fn an_update_waits_for_the_package_its_target_version_requires() {
             ["create zzz_base", "update updreq2447 (1 required)"],
             "{order:?}"
         );
-        let applied = f.apply(ALLOW);
-        assert_eq!(code(&applied), 0, "{}", said(&applied));
+        crate::cli_helpers::ok(f.apply(ALLOW));
         assert_eq!(
             held(&f, "'updreq2447', 'zzz_base'"),
             "updreq2447@ext@1.1,zzz_base@ext@1.0"
@@ -480,8 +474,7 @@ fn a_staged_apply_vets_and_confirms_the_update_in_its_own_transaction() {
             &Options::default(),
         );
         declare(&f, "upd2447", "ext", "1.1");
-        let out = f.plan(&["--staged"]);
-        assert_eq!(code(&out), 0, "{}", said(&out));
+        crate::cli_helpers::ok(f.plan(&["--staged"]));
         let original = std::fs::read_to_string(f.artifact()).unwrap();
         let staged = || {
             approved_apply(
@@ -527,8 +520,7 @@ fn a_staged_apply_vets_and_confirms_the_update_in_its_own_transaction() {
         assert_eq!(held(&f, "'upd2447'"), "upd2447@ext@1.0");
         // The plan as written updates it.
         std::fs::write(f.artifact(), &original).unwrap();
-        let out = staged();
-        assert_eq!(code(&out), 0, "{}", said(&out));
+        crate::cli_helpers::ok(staged());
         assert_eq!(held(&f, "'upd2447'"), "upd2447@ext@1.1");
     });
 }
@@ -588,8 +580,7 @@ fn an_update_is_refused_at_the_opening_when_the_engine_lost_its_path_since_the_p
             &Options::default(),
         );
         declare(&f, "upd2447", "ext", "1.1");
-        let out = f.plan(&[]);
-        assert_eq!(code(&out), 0, "{}", said(&out));
+        crate::cli_helpers::ok(f.plan(&[]));
         let hidden =
             HiddenUpdateScript::new(std::env::var(variable.replace("_DB", "_CONTAINER")).unwrap());
         let applied = f.apply(ALLOW);
@@ -604,8 +595,7 @@ fn an_update_is_refused_at_the_opening_when_the_engine_lost_its_path_since_the_p
         assert_eq!(held(&f, "'upd2447'"), "upd2447@ext@1.0");
         failed_leaving(&f, "upd2447", "1.0");
         // Restored, the same plan applies.
-        let applied = f.apply(ALLOW);
-        assert_eq!(code(&applied), 0, "{}", said(&applied));
+        crate::cli_helpers::ok(f.apply(ALLOW));
     });
 }
 
@@ -674,8 +664,7 @@ fn a_real_packages_update_retires_and_adds_members_and_leaves_what_depends_on_it
              CREATE VIEW public.h2447_v AS SELECT ext.akeys(h) FROM public.h2447",
         );
         declare(&f, "hstore", "ext", "1.8");
-        let out = f.plan(&[]);
-        assert_eq!(code(&out), 0, "{}", said(&out));
+        crate::cli_helpers::ok(f.plan(&[]));
         let plan = saved(&f);
         let [pin] = plan.extension_changes.as_slice() else {
             panic!("{:#?}", plan.extension_changes)
@@ -684,8 +673,7 @@ fn a_real_packages_update_retires_and_adds_members_and_leaves_what_depends_on_it
         let added = pin.after.members.difference(&pin.before.members).count();
         let retired = pin.before.members.difference(&pin.after.members).count();
         assert!(added > 0 && retired > 0, "added {added}, retired {retired}");
-        let applied = f.apply(ALLOW);
-        assert_eq!(code(&applied), 0, "{}", said(&applied));
+        crate::cli_helpers::ok(f.apply(ALLOW));
         assert_eq!(held(&f, "'hstore'"), "hstore@ext@1.8");
         assert_eq!(
             text_of(
@@ -729,8 +717,7 @@ fn an_update_waits_for_a_package_only_a_version_on_its_path_requires() {
         .unwrap();
         succeeds(f.d.run(&["plan", "--no-dev"]));
         f.d.commit();
-        let out = f.plan(&[]);
-        assert_eq!(code(&out), 0, "{}", said(&out));
+        crate::cli_helpers::ok(f.plan(&[]));
         let plan = saved(&f);
         let order: Vec<_> = plan
             .changes
@@ -762,8 +749,7 @@ fn an_update_waits_for_a_package_only_a_version_on_its_path_requires() {
             "{order:?}"
         );
         assert_eq!(plan.extension_changes[0].path, ["1.0", "1.1", "1.2"]);
-        let applied = f.apply(ALLOW);
-        assert_eq!(code(&applied), 0, "{}", said(&applied));
+        crate::cli_helpers::ok(f.apply(ALLOW));
         assert_eq!(
             held(&f, "'updmid2447', 'zzz_base'"),
             "updmid2447@ext@1.2,zzz_base@ext@1.0"

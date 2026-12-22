@@ -702,8 +702,7 @@ pub fn converges(server: &str, kind: Kind) {
     assert_ne!(plan_checksum(&bare), plan_checksum(&f.artifact()));
 
     // `apply` only displays it, and reaches no scratch.
-    let applied = f.apply("data-update");
-    assert_eq!(code(&applied), 0, "{}", said(&applied));
+    let applied = crate::cli_helpers::ok(f.apply("data-update"));
     assert!(
         stdout(&applied).contains("Rehearsal, recorded in the plan: converged on scratch"),
         "{}",
@@ -978,8 +977,7 @@ pub fn stages_and_compares_externals(server: &str) {
         },
     );
     f.revise_row();
-    let out = f.plan(&[]);
-    assert_eq!(code(&out), 0, "{}", said(&out));
+    let out = crate::cli_helpers::ok(f.plan(&[]));
     assert!(f.record()["converged"].is_object(), "{}", said(&out));
 
     // Negative: the file stages a function the target does not hold.
@@ -994,8 +992,7 @@ pub fn stages_and_compares_externals(server: &str) {
     assert_eq!(std::fs::read_to_string(f.artifact()).unwrap(), prior);
 
     // The switch gets past a scratch that is at fault, and says so.
-    let off = f.plan(&["--no-rehearse"]);
-    assert_eq!(code(&off), 0, "{}", said(&off));
+    crate::cli_helpers::ok(f.plan(&["--no-rehearse"]));
 }
 
 /// A role of this test on the target's cluster, which is dropped with it.
@@ -1178,8 +1175,7 @@ pub fn an_account_without_createrole_downgrades_and_says_so(server: &str) {
     // A policy the engine would reject: it is what the downgrade does not see.
     f.revise_authorization(&role.name, "no_such_column > 0");
     let before = f.rehearsal_roles();
-    let out = f.plan(&[]);
-    assert_eq!(code(&out), 0, "{}", said(&out));
+    let out = crate::cli_helpers::ok(f.plan(&[]));
     let text = stdout(&out);
     assert!(
         text.contains("Rehearsal: converged on scratch (server scratch, supplied)"),
@@ -1228,8 +1224,7 @@ pub fn an_account_without_createrole_downgrades_and_says_so(server: &str) {
     // no role has nothing to skip.
     let (_role, same) = authorized(server, "down3", Kind::Supplied, false);
     same.revise_authorization(&_role.name, "id > 1");
-    let full = same.plan(&[]);
-    assert_eq!(code(&full), 0, "{}", said(&full));
+    crate::cli_helpers::ok(same.plan(&[]));
     assert_eq!(
         same.record()["converged"]["authorization"],
         "rehearsed",
@@ -1238,8 +1233,7 @@ pub fn an_account_without_createrole_downgrades_and_says_so(server: &str) {
     );
     let plain = Fixture::new(server, "rehearse-down2-supplied", kind, &Options::default());
     plain.revise_row();
-    let ok = plain.plan(&[]);
-    assert_eq!(code(&ok), 0, "{}", said(&ok));
+    crate::cli_helpers::ok(plain.plan(&[]));
     assert_eq!(
         plain.record()["converged"]["authorization"],
         "rehearsed",
@@ -1308,8 +1302,7 @@ pub fn a_killed_rehearsal_is_cleaned_up_by_the_next_run(server: &str, kind: Kind
     if kind == Kind::Server {
         let (other_role, other) = authorized(server, "kill2", kind, false);
         other.revise_authorization(&other_role.name, "id > 1");
-        let swept = other.plan(&["--format", "json"]);
-        assert_eq!(code(&swept), 0, "{}", said(&swept));
+        let swept = crate::cli_helpers::ok(other.plan(&["--format", "json"]));
         assert!(
             live.is_subset(&f.rehearsal_roles()),
             "a live run's roles stand"
@@ -1387,8 +1380,7 @@ pub fn a_killed_same_cluster_rehearsal_leaves_nothing_naming_the_real_role(serve
     });
     // A run makes no role here, so a kill leaves none.
     assert_eq!(f.all_roles(), roles, "no role was made");
-    let next = f.plan(&["--format", "json"]);
-    assert_eq!(code(&next), 0, "{}", said(&next));
+    crate::cli_helpers::ok(f.plan(&["--format", "json"]));
     assert_eq!(
         in_database("SELECT count(*) FROM pg_namespace WHERE nspname = 'pbps_claim'"),
         0,
@@ -1485,8 +1477,7 @@ pub fn a_container_gets_only_the_roles_it_lacks(server: &str) {
     .unwrap();
     succeeds(f.d.run(&["plan"]));
     f.d.commit();
-    let out = f.plan(&[]);
-    assert_eq!(code(&out), 0, "{}", said(&out));
+    crate::cli_helpers::ok(f.plan(&[]));
     assert_eq!(
         f.record()["converged"]["authorization"],
         "rehearsed",
@@ -1535,8 +1526,7 @@ pub fn a_declared_domain_is_rehearsed(server: &str) {
         },
     );
     f.revise_row();
-    let out = f.plan(&[]);
-    assert_eq!(code(&out), 0, "{}", said(&out));
+    let out = crate::cli_helpers::ok(f.plan(&[]));
     let text = stdout(&out);
     assert!(text.contains("Rehearsal: converged on scratch"), "{text}");
     let spelt = spellings(&f.record()).join("\n");
@@ -1563,8 +1553,7 @@ pub fn a_declared_enum_is_rehearsed(server: &str) {
         },
     );
     f.revise_row();
-    let out = f.plan(&[]);
-    assert_eq!(code(&out), 0, "{}", said(&out));
+    let out = crate::cli_helpers::ok(f.plan(&[]));
     assert!(
         stdout(&out).contains("Rehearsal: converged on scratch"),
         "{}",
@@ -1597,8 +1586,7 @@ pub fn a_kept_module_is_rebuilt_under_its_recorded_dependencies(server: &str) {
     )
     .unwrap();
     f.d.commit();
-    let out = f.plan(&[]);
-    assert_eq!(code(&out), 0, "{}", said(&out));
+    let out = crate::cli_helpers::ok(f.plan(&[]));
     assert!(
         stdout(&out).contains("Rehearsal: converged on scratch"),
         "{}",

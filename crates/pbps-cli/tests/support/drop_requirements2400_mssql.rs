@@ -5,7 +5,7 @@ use std::{
     process::{Command, Output, Stdio},
 };
 
-use crate::cli_helpers::ok;
+use crate::cli_helpers::{ok, plan_no_dev_and_commit};
 
 const BEFORE: &str = "table: dbo.t\ncolumns:\n  id: {type: int, nullable: false}\n  amount: {type: int}\n  cents: {type: int}\nprimary_key: {name: pk_t, columns: [id]}\n";
 const AFTER: &str = "table: dbo.t\ncolumns:\n  id: {type: int, nullable: false}\n  cents: {type: int}\n  marker: {type: int}\nprimary_key: {name: pk_t, columns: [id]}\n";
@@ -17,8 +17,7 @@ fn server() -> String {
 fn setup(connection: &str, tag: &str) -> Demo {
     let d = Demo::new(tag);
     d.table(BEFORE);
-    ok(d.run(&["plan", "--no-dev"]));
-    d.commit();
+    plan_no_dev_and_commit(&d);
     ok(d.run(&["bootstrap", "--db", connection]));
     d.table(AFTER);
     d
@@ -39,8 +38,7 @@ fn record(d: &Demo, connection: &str, predicate: &str) {
     ]));
 }
 fn plan(d: &Demo, connection: &str) -> PathBuf {
-    ok(d.run(&["plan", "--no-dev"]));
-    d.commit();
+    plan_no_dev_and_commit(d);
     let path = d.dir.join("guarded-plan.json");
     ok(d.run(&["plan", "--db", connection, "--out", path.to_str().unwrap()]));
     path

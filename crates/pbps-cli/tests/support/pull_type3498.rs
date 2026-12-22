@@ -67,8 +67,7 @@ fn a_type_validate_refuses_is_left_out_and_named_and_the_other_ten_are_pulled() 
 
     on_server(connection, "CREATE DOMAIN app.d_bit AS bit(3)");
     let d = Demo::new("pull-type3498-issue");
-    let out = d.run(&["pull", "--db", connection]);
-    assert_eq!(code(&out), 0, "{}", said(&out));
+    let out = crate::cli_helpers::ok(d.run(&["pull", "--db", connection]));
     let text = said(&out);
     assert!(
         text.contains(
@@ -86,8 +85,7 @@ fn a_type_validate_refuses_is_left_out_and_named_and_the_other_ten_are_pulled() 
     assert_eq!(written.len(), 10, "{written:?}");
     assert!(!written.iter().any(|f| f.contains("d_bit")), "{written:?}");
     // The project that was written passes `validate`.
-    let valid = d.run(&["validate"]);
-    assert_eq!(code(&valid), 0, "{}", said(&valid));
+    crate::cli_helpers::ok(d.run(&["validate"]));
 
     // Pulled again, it is the same project: no file changes and no identity is minted.
     d.commit();
@@ -110,8 +108,7 @@ fn a_type_validate_refuses_is_left_out_and_named_and_the_other_ten_are_pulled() 
     );
     // Adopted, it plans nothing: the type left out is not a difference of what is declared.
     succeeds(d.run(&["baseline", "--db", connection, "--reason", "adopt"]));
-    let plan = d.run(&["plan", "--db", connection]);
-    assert_eq!(code(&plan), 0, "{}", said(&plan));
+    let plan = crate::cli_helpers::ok(d.run(&["plan", "--db", connection]));
     assert!(stdout(&plan).contains("No changes"), "{}", said(&plan));
 }
 
@@ -138,8 +135,7 @@ fn what_needs_a_left_out_type_is_left_out_with_it_and_a_table_that_does_not_is_w
         ),
     );
     let d = Demo::new("pull-type3498-needs");
-    let out = d.run(&["pull", "--db", connection]);
-    assert_eq!(code(&out), 0, "{}", said(&out));
+    let out = crate::cli_helpers::ok(d.run(&["pull", "--db", connection]));
     let text = said(&out);
     for line in [
         "type `app.d_bit` was left out: `pbps validate` refuses its declaration",
@@ -170,8 +166,7 @@ fn what_needs_a_left_out_type_is_left_out_with_it_and_a_table_that_does_not_is_w
         plain.contains("app.mood") && plain.contains("app.d_int"),
         "{plain}"
     );
-    let valid = d.run(&["validate"]);
-    assert_eq!(code(&valid), 0, "{}", said(&valid));
+    crate::cli_helpers::ok(d.run(&["validate"]));
 }
 
 /// Every file of the project but git's, to compare a refused pull with what it started from.
@@ -256,8 +251,7 @@ fn a_recorded_table_or_type_that_is_left_out_is_refused_whole_and_not_read_as_ab
     );
     // The refusal is about the database: with the condition gone the same pull succeeds.
     on_server(own.connection(), "ALTER TABLE app.t DROP COLUMN b");
-    let out = d.run(&["pull", "--force", "--db", own.connection()]);
-    assert_eq!(code(&out), 0, "{}", said(&out));
+    crate::cli_helpers::ok(d.run(&["pull", "--force", "--db", own.connection()]));
     let (own, _) = refused(
         "pull-type3498-hidden-b",
         table,
@@ -268,8 +262,7 @@ fn a_recorded_table_or_type_that_is_left_out_is_refused_whole_and_not_read_as_ab
     );
     // A fresh adoption of that database still skips the table and names it.
     let fresh = Demo::new("pull-type3498-hidden-fresh");
-    let out = fresh.run(&["pull", "--db", own.connection()]);
-    assert_eq!(code(&out), 0, "{}", said(&out));
+    let out = crate::cli_helpers::ok(fresh.run(&["pull", "--db", own.connection()]));
     assert!(
         said(&out).contains("table `app.t` was left out"),
         "{}",
@@ -424,15 +417,14 @@ fn a_recorded_table_left_out_for_an_unmanaged_extension_is_restored_by_managing_
     };
     // One provider: the flag takes the table back.
     let (_own, d, connection) = refused("pull-type3498-ext-flag", "ADD c public.citext");
-    let out = d.run(&[
+    crate::cli_helpers::ok(d.run(&[
         "pull",
         "--force",
         "--extension",
         "citext",
         "--db",
         &connection,
-    ]);
-    assert_eq!(code(&out), 0, "{}", said(&out));
+    ]));
     // A declared extension, no flag.
     let (_own, d, connection) = refused("pull-type3498-ext-declared", "ADD c public.citext");
     std::fs::write(
@@ -440,8 +432,7 @@ fn a_recorded_table_left_out_for_an_unmanaged_extension_is_restored_by_managing_
         "extension: citext\nschema: public\nversion: '1.4'\n",
     )
     .unwrap();
-    let out = d.run(&["pull", "--force", "--db", &connection]);
-    assert_eq!(code(&out), 0, "{}", said(&out));
+    crate::cli_helpers::ok(d.run(&["pull", "--force", "--db", &connection]));
     // Two providers: one alone is refused again, for the other.
     let (_own, d, connection) = refused(
         "pull-type3498-ext-two",
@@ -458,7 +449,7 @@ fn a_recorded_table_left_out_for_an_unmanaged_extension_is_restored_by_managing_
     let text = said(&out);
     assert_eq!(code(&out), 1, "{text}");
     assert!(text.contains("`public.hstore`"), "{text}");
-    let out = d.run(&[
+    crate::cli_helpers::ok(d.run(&[
         "pull",
         "--force",
         "--extension",
@@ -467,8 +458,7 @@ fn a_recorded_table_left_out_for_an_unmanaged_extension_is_restored_by_managing_
         "hstore",
         "--db",
         &connection,
-    ]);
-    assert_eq!(code(&out), 0, "{}", said(&out));
+    ]));
 }
 
 /// A table an adoption pass leaves out leaves the foreign keys that point at it where the

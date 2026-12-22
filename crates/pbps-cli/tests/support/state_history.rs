@@ -4,7 +4,7 @@ use std::collections::BTreeMap;
 use std::path::{Path, PathBuf};
 use std::process::Output;
 
-use crate::cli_helpers::{ledger, ok};
+use crate::cli_helpers::{ledger, ok, plan_no_dev_and_commit};
 
 fn json(out: Output) -> serde_json::Value {
     let report = serde_json::from_slice(&out.stdout)
@@ -118,8 +118,7 @@ fn prepared(pg: bool, name: &str) -> Demo {
     let d = Demo::new(name);
     let schema = if pg { "app" } else { "dbo" };
     std::fs::write(d.dir.join("schema/product.yml"), table(schema, false)).unwrap();
-    ok(d.run(&["plan", "--no-dev"]));
-    d.commit();
+    plan_no_dev_and_commit(&d);
     d
 }
 
@@ -244,8 +243,7 @@ pub fn recovery(server: &str, pg: bool) {
         );
         std::fs::write(d.dir.join("schema/secured.yml"), declaration).unwrap();
     }
-    ok(d.run(&["plan", "--no-dev"]));
-    d.commit();
+    plan_no_dev_and_commit(&d);
     ok(d.run(&["bootstrap", "--db", connection]));
     on_server(
         connection,
@@ -970,8 +968,7 @@ fn column_fixture(server: &str, pg: bool, name: &str) -> (OwnDatabase, Demo) {
         ),
     )
     .unwrap();
-    ok(d.run(&["plan", "--no-dev"]));
-    d.commit();
+    plan_no_dev_and_commit(&d);
     ok(d.run(&["bootstrap", "--db", own.connection()]));
     (own, d)
 }
@@ -1143,8 +1140,7 @@ pub fn unchanged_sql(server: &str, pg: bool) {
         schema = schema,
     );
     std::fs::write(d.dir.join("schema/product.yml"), &declaration).unwrap();
-    ok(d.run(&["plan", "--no-dev"]));
-    d.commit();
+    plan_no_dev_and_commit(&d);
     ok(d.run(&["bootstrap", "--db", connection]));
     for later in [false, true] {
         if later {
@@ -1280,8 +1276,7 @@ pub fn acquired_column_ids(server: &str, pg: bool) {
         declaration.replace("columns:\n", "columns:\n  observed: {type: int}\n"),
     )
     .unwrap();
-    ok(d.run(&["plan", "--no-dev"]));
-    d.commit();
+    plan_no_dev_and_commit(&d);
     ok(d.run(&[
         "baseline",
         "--reason",
@@ -1368,8 +1363,7 @@ pub fn public_execution_is_unknown(server: &str, pg: bool) {
         )
     };
     std::fs::write(&path, declaration).unwrap();
-    ok(d.run(&["plan", "--no-dev"]));
-    d.commit();
+    plan_no_dev_and_commit(&d);
     ok(d.run(&["bootstrap", "--db", connection]));
     let first = records(connection, pg)[0].0.to_string();
     std::fs::write(&path, declaration.replace('7', "8")).unwrap();
