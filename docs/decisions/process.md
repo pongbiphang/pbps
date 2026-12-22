@@ -3104,12 +3104,16 @@ the steps of the `lint` job that the changed paths need, and refuses the push if
 one fails, if the working tree is not the commit, or if the target is `master`.
 
 - **The steps are read from `ci.yml`**, so there is no second list to keep. A step
-  the script cannot read fails its own test, in that same job.
+  the script cannot read fails its own test, in that same job. CI refuses a warning
+  through `RUSTFLAGS`; the hook tells `clippy` instead, since another `RUSTFLAGS`
+  would rebuild every dependency each time a push and an ordinary build take turns.
 - **One check is not in that job**: an `#[ignore]` test with no entry in
   `scripts/ignored-test-owners.json`. The inventory check knows this only after
   compiling every test, for Linux and Windows. By name, from source, it takes a
   second. The inventory stays the authority: the search does not
   see a test that a macro other than `on_both_servers!` makes, or a renamed module.
+  It is reported beside the steps, so whoever passes it with `--no-verify` has
+  seen the others.
 - **A hook of Git, not of one agent**, because more than one kind of agent, and
   people, push here.
 

@@ -14,7 +14,7 @@ Read before running a check or pushing. [AGENTS.md](../../AGENTS.md) is the map.
     - Do not run those steps by hand as well. `git push --dry-run` runs them
       without pushing. Give either command a timeout of ten minutes.
     - Fix what it refuses. Use `--no-verify` only for a refusal shown to be
-      wrong, and say so in the PR body.
+      wrong, with nothing else refused, and say so in the PR body.
   - before it, run the tests that pin the change or the round's fixes, live ones
     included when it is engine-facing. Choose them by name or module: an engine's
     whole live suite is the merge group's to run, whichever crate the diff

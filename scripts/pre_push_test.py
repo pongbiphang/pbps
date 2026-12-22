@@ -39,13 +39,20 @@ class Steps(unittest.TestCase):
     def test_the_real_lint_job_is_read_whole(self):
         steps = pre_push.lint_steps(self.real)
         for step in (["python3", "scripts/check-decisions.py"], ["python3", "scripts/pre_push_test.py"],
-                     ["cargo", "fmt", "--all", "--check"], ["cargo", "clippy", "--workspace", "--all-targets"]):
+                     ["cargo", "fmt", "--all", "--check"]):
             self.assertIn(step, steps)
         self.assertNotIn(["cargo", "test", "--workspace", "--all-targets"], steps, "a step of another job")
 
+    def test_a_warning_fails_clippy_as_it_does_in_ci(self):
+        self.assertRegex(self.real, r"(?m)^  RUSTFLAGS: -D warnings$", "CI's own policy, which this stands for")
+        self.assertEqual([step[2:] for step in pre_push.lint_steps(self.real) if step[:2] == ["cargo", "clippy"]],
+                         [["--workspace", "--all-targets", "--", "-D", "warnings"]])
+
     def test_a_job_that_cannot_be_read_whole_is_refused(self):
         block = WORKFLOW.replace("  quick:", "      - name: two\n        run: |\n          true\n  quick:")
-        for workflow in ("", "jobs:\n", WORKFLOW.replace("  lint:", "  check:"), block):
+        changed = [WORKFLOW.replace("other.py\n", f"other.py\n        {key}\n")
+                   for key in ("env:\n          A: b", "if: false", "working-directory: x")]
+        for workflow in ("", "jobs:\n", WORKFLOW.replace("  lint:", "  check:"), block, *changed):
             with self.subTest(workflow=workflow), self.assertRaises(pre_push.Refused):
                 pre_push.lint_steps(workflow)
 
@@ -77,10 +84,22 @@ fn ordinary() {}
 fn commented() {}
 on_both_servers! {
     row => |pg| support::row(pg),
+    long => |pg| match pg {
+        arm => 1,
+    },
 }
-fn after() { match x { arm => 1 } }
+mod nested {
+    on_both_servers! {
+        inner => |pg| support::inner(pg),
+    }
+    fn after() {
+        match x {
+        other => 1,
+        }
+    }
+}
 """
-        self.assertEqual(pre_push.ignored_tests(source), {"plain", "attributed", "row"})
+        self.assertEqual(pre_push.ignored_tests(source), {"plain", "attributed", "row", "long", "inner"})
 
 
 class Push(unittest.TestCase):
@@ -178,11 +197,12 @@ class Push(unittest.TestCase):
         self.write("docs/a.md", "c\n")
         self.assertFalse(self.push()[0], "a tracked change")
         self.write("docs/a.md", "b\n")
-        self.write("crates/forgotten.rs", "")
-        self.assertIn("crates/forgotten.rs", self.push()[1])
-        (self.repo / "crates/forgotten.rs").unlink()
-        self.write("notes.txt", "scratch")
-        self.assertTrue(self.push()[0], "an untracked file no check reads")
+        self.write("docs/measurements/forgotten.json", "")
+        accepted, output, _ = self.push()
+        self.assertFalse(accepted, "an untracked file a build can read")
+        self.assertIn("docs/measurements/forgotten.json", output)
+        self.write(".git/info/exclude", "docs/measurements/\n")
+        self.assertTrue(self.push()[0], "an ignored one")
 
     def test_a_deletion_and_a_commit_not_checked_out_run_nothing(self):
         self.write("docs/a.md", "b\n")
@@ -207,8 +227,9 @@ class Push(unittest.TestCase):
     def test_a_new_ignored_test_needs_an_entry(self):
         self.write("crates/new.rs", "#[ignore]\nfn added() {}\n#[ignore]\nfn left_out() {}\n")
         self.commit()
-        accepted, output, _ = self.push()
+        accepted, output, ran = self.push()
         self.assertFalse(accepted)
+        self.assertEqual(ran, ["check-decisions", "other"], "the way past it is taken knowing the rest")
         self.assertIn("crates/new.rs: left_out", output)
         self.assertNotIn("added", output)
 
