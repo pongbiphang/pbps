@@ -179,6 +179,28 @@ class Fixtures(unittest.TestCase):
         self.assertIn("main.t10.yml", pb.delete_rows(11).base)
         self.assertNotIn("main.t010.yml", pb.delete_rows(11).base)
 
+    def test_the_postgresql_shapes_declare_their_dialect_and_every_object_they_create(self):
+        for name, per_table in (("pg-functions", 1), ("pg-triggers", 3), ("pg-generated", 2)):
+            with self.subTest(shape=name):
+                fixture = pb.SHAPES[name][0](3)
+                self.assertEqual(fixture.dialect, "postgres")
+                self.assertEqual(fixture.base, {})
+                self.assertEqual(len(fixture.changed), 3 * per_table)
+        self.assertEqual(pb.tables(2).dialect, "sqlite")
+
+    def test_pg_triggers_gives_each_table_its_own_trigger_function(self):
+        changed = pb.pg_triggers(2).changed
+        self.assertIn("EXECUTE FUNCTION app.trf1()", changed["app.tr1.trigger.yml"])
+        self.assertNotIn("EXECUTE FUNCTION app.trf1()", changed["app.tr0.trigger.yml"])
+
+    def test_pg_generated_columns_name_their_own_function_and_pg_functions_call_the_one_before(self):
+        generated = pb.pg_generated(2).changed
+        self.assertIn('expression: "app.f1()"', generated["app.t1.yml"])
+        self.assertNotIn("generated", generated["app.f1.function.yml"])
+        functions = pb.pg_functions(3).changed
+        self.assertIn("app.f1() + 1", functions["app.f2.function.yml"])
+        self.assertNotIn("app.f", functions["app.f0.function.yml"].split("AS", 1)[1])
+
     def test_every_shape_has_a_generator_and_three_increasing_default_sizes(self):
         for name, (generator, sizes) in pb.SHAPES.items():
             with self.subTest(shape=name):

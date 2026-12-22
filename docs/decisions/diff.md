@@ -12083,3 +12083,30 @@ The five old scans are kept as test oracles. Pinned by `the_inbound_index_answer
 - **Measured after** (release build, one run each): chain 400 / 800 / 1,000 / 1,200 / 1,600 tables 0.76 / 2.2 / 3.0 / 4.2 / 7.2 s, zero-padded names 4.2 s at 1,200 and 6.6 s at 1,600 (the two spellings now cost the same; before, 61 s against 7 s), no foreign keys and a star at 1,600 are unchanged (three alternating runs of both builds: 3.4 to 4.2 s before and 3.4 to 3.9 s after with no keys, 4.1 to 4.3 s and 3.7 to 4.1 s for the star). `plan-bench.py delete-rows` 400 / 800: 1.84 / 6.03 s before, 0.74 / 1.85 s after; the other shapes are unchanged.
 
 The previous function is kept as a test oracle (`supply_order_oracle`, counting its `names.contains` checks in the counter the new function counts its releases in). Pinned by `generated_graphs_come_out_as_the_oracle_has_them` (4,000 seeded random graphs with random subsets, orders, repeats and names that are no table, each in both spellings, 8,000 cases), `named_shapes_come_out_as_the_oracle_has_them`, `a_round_does_not_emit_a_table_that_became_ready_inside_it`, and, for the cost, `the_work_on_a_chain_does_not_depend_on_how_the_names_sort` (719,400 releases on a 1,200-chain, the same for both spellings; the old loop under the same name counts 82,679,450) with `the_oracles_checks_see_the_difference_the_pin_holds_to`.
+
+<a id="dec-3557-5"></a>
+
+**DEC-3557.5. The module edges are a value of the pass: built at most once, only when a change reads them, and the guessed ones never to be thrown away.** `parts_in` built the pass's modules, its functions and the edges between modules (declared and guessed, one text question for each ordered pair of modules) for every change it was asked about, and `constraints_in` built the guessed edges and read them only under `infer_modules`. On a PostgreSQL project of new tables, functions and triggers the plan was quadratic to cubic in the number of modules; on the shapes below it is now linear to quadratic.
+
+- **One value.** `ModulePass` (`order/generated.rs`) holds the pass's changes and builds, each at most once and on first ask, the modules, the functions and the edges. `expand_in` makes it once before its loop; `plan.changes` is replaced only after the loop, so the value never outlives what it read. The resolver's table pass makes one for all its changes, with the module declarations of the desired schema read once. The providers of a consumer are read from the edges by an index, and in the edges' own order.
+- **Asked only when needed.** `parts_in` asks for providers only when it pops a prerequisite that is a module. `constraints_in` always has the declared edges and builds the guessed ones only when `infer_modules` holds. No caller runs the inference to drop its result.
+- **Left alone.** The inference itself (`infer_module_dependencies`) still asks one question per ordered pair of modules whenever the edges are needed, and a table whose generated column names a function still checks every module against its text. Both are quadratic in the modules; at 800 tables each with a generated column naming its own function the plan takes 12.0 to 12.7 s, and at 800 tables of which one has such a column 2.2 s, the difference being the per-column check (attributed by the difference, not profiled).
+
+Measured on one machine under load, three alternated runs of `plan` with no git baseline, release builds of the commit before and after, PostgreSQL offline. Walls in seconds, the range of the runs:
+
+| shape | N | before | after |
+|---|---:|---:|---:|
+| independent functions | 1,600 | 4.24–4.59 | 0.10–0.11 |
+| functions in a chain | 1,600 | 4.93–5.33 | 0.10–0.11 |
+| views over functions | 1,600 | 12.16–12.82 | 0.21–0.22 |
+| tables with a trigger and a shared function | 200 | 13.05–13.42 | 0.05 |
+| tables with a trigger and a function each | 200 | 56.59–57.54 | 0.06–0.07 |
+| tables with a trigger and a function each | 1,600 | not run | 0.64–0.65 |
+| tables in a key chain, a function and a trigger each | 200 | 135–163 | 0.09–0.13 |
+| tables with keys, checks, a view, a function and a trigger each | 200 | 192–197 | 0.28–0.32 |
+| tables with a generated column naming a function | 400 | 100.4–101.1 | 2.60–2.74 |
+| the same, one table of the N | 400 | 104.8–116.7 | 0.58–0.70 |
+
+For N = 40 tables with a trigger and a function each, 80 modules, the edges are built 0 times when no table reaches a module, and once for the pass when one table does, when five do and when all forty do; that build asks 6,320 pair questions (80 × 79) in each case. The plans (the JSON without `created_at`, and the SQL) are the same before and after on eight shapes of 15 to 40 tables.
+
+Pinned by `tables_with_no_generated_column_never_build_the_edges`, `the_edges_are_built_once_whether_one_table_reaches_a_module_or_all_of_them_do`, `a_prerequisite_that_reaches_a_module_builds_the_edges_and_a_plain_table_does_not`, `the_shared_pass_gives_each_change_what_a_pass_of_its_own_gave`, `the_edges_of_the_pass_are_the_edges_of_the_eager_function_in_its_order` and `the_constraints_build_the_guessed_edges_only_when_a_constraint_wants_them` (`order/generated_tests/module_edges_tests.rs`); the counters are test-only. The eager `module_dependencies` is kept as the test oracle. `scripts/plan-bench.py` carries the shapes `pg-functions`, `pg-triggers` and `pg-generated`.

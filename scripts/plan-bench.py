@@ -29,6 +29,9 @@ Shapes:
     create-tables  an empty project, N tables declared
     drop-tables    N tables, every one dropped (the intent is recorded)
     delete-rows    N tables in a chain of foreign keys, one declared row removed from each
+    pg-functions   a PostgreSQL project, N SQL functions declared (a chain: each calls the one before)
+    pg-triggers    a PostgreSQL project, N new tables, each with a trigger calling its own function
+    pg-generated   a PostgreSQL project, N new tables, each with a generated column calling its own function
 
 What is timed is one operation, the same for every sample of a row: a `plan`
 of the project as committed plus the declared change, **assigning the
@@ -97,7 +100,8 @@ class Fixture:
     declared change to find.
     """
 
-    def __init__(self, base, changed=None, removed=(), intent=()):
+    def __init__(self, base, changed=None, removed=(), intent=(), dialect="sqlite"):
+        self.dialect = dialect
         self.base = base
         self.changed = changed or {}
         self.removed = list(removed)
@@ -163,6 +167,54 @@ def delete_rows(n):
     )
 
 
+PG_TRIGGER_FUNCTION = (
+    "function: app.{name}()\ndefinition: |-\n"
+    "  () RETURNS trigger LANGUAGE plpgsql AS $$ BEGIN RETURN NEW; END $$\n"
+)
+
+
+def pg_table(i, generated=None):
+    column = ""
+    if generated:
+        column = f'  g: {{type: integer, generated: {{expression: "{generated}", stored: true}}}}\n'
+    return (
+        f"table: app.t{i}\ncolumns:\n  id: {{type: integer, nullable: false}}\n  c0: {{type: integer}}\n"
+        f"{column}primary_key: [id]\n"
+    )
+
+
+def pg_function(i, body):
+    return f"function: app.f{i}()\ndefinition: |-\n  () RETURNS integer LANGUAGE sql AS $$ {body} $$\n"
+
+
+def pg_functions(n):
+    files = {
+        f"app.f{i}.function.yml": pg_function(i, "SELECT 0" if i == 0 else f"SELECT app.f{i - 1}() + 1")
+        for i in range(n)
+    }
+    return Fixture({}, changed=files, dialect="postgres")
+
+
+def pg_triggers(n):
+    files = {}
+    for i in range(n):
+        files[f"app.t{i}.yml"] = pg_table(i)
+        files[f"app.trf{i}.function.yml"] = PG_TRIGGER_FUNCTION.format(name=f"trf{i}")
+        files[f"app.tr{i}.trigger.yml"] = (
+            f"trigger: app.tr{i}\non: app.t{i}\ndefinition: |-\n"
+            f"  BEFORE INSERT ON app.t{i} FOR EACH ROW EXECUTE FUNCTION app.trf{i}()\n"
+        )
+    return Fixture({}, changed=files, dialect="postgres")
+
+
+def pg_generated(n):
+    files = {}
+    for i in range(n):
+        files[f"app.t{i}.yml"] = pg_table(i, generated=f"app.f{i}()")
+        files[f"app.f{i}.function.yml"] = pg_function(i, f"SELECT {i}")
+    return Fixture({}, changed=files, dialect="postgres")
+
+
 # name -> (generator, default sizes). The sizes keep a default run to a few
 # minutes on a build whose `plan` is near linear, and to a bounded time on one
 # that is not: the three shapes with a change to find cost the most per
@@ -175,6 +227,9 @@ SHAPES = {
     "create-tables": (create_tables, (400, 800, 1600)),
     "drop-tables": (drop_tables, (400, 800, 1600)),
     "delete-rows": (delete_rows, (400, 800, 1600)),
+    "pg-functions": (pg_functions, (400, 800, 1600)),
+    "pg-triggers": (pg_triggers, (50, 100, 200)),
+    "pg-generated": (pg_generated, (400, 800, 1600)),
 }
 
 
@@ -313,7 +368,7 @@ def build(pbps, root, fixture, env):
     """Make the project at `root/proj` ready to be planned; return its path."""
     project = Path(root) / "proj"
     cli = [str(pbps), "--project", str(project)]
-    run(cli + ["init", "--dialect", "sqlite", "--env", "local"], root, env, what="init")
+    run(cli + ["init", "--dialect", fixture.dialect, "--env", "local"], root, env, what="init")
     schema = project / "schema"
     for name, text in fixture.base.items():
         (schema / name).write_text(text)
