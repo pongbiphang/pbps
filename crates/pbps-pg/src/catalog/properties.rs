@@ -34,6 +34,25 @@ pub(super) const QUERY: &str = concat!(
     UNION
     SELECT d.classid, d.objid FROM extension_members e JOIN pg_catalog.pg_depend d
       ON d.refclassid = e.classid AND d.refobjid = e.objid AND d.deptype IN ('i', 'a')
+), engine_keys(key) AS (
+    -- The column option keys the engine writes by itself: the keys every column
+    -- of every system view carries. No statement sets a column option on a view
+    -- (measured on 16.16 and 18.6), so a key all of them hold is not the user's.
+    -- A server with no system view columns has no group at all, so it has no
+    -- engine key: the rule never says "everything is the engine's".
+    SELECT pg_catalog.split_part(o, '=', 1)
+      FROM (SELECT a.attoptions
+              FROM pg_catalog.pg_class c
+              JOIN pg_catalog.pg_attribute a ON a.attrelid = c.oid AND a.attnum > 0
+             WHERE c.relkind = 'v' AND c.oid < 16384
+               AND c.relnamespace = 'pg_catalog'::pg_catalog.regnamespace) s,
+           pg_catalog.unnest(s.attoptions) o
+     GROUP BY 1
+    HAVING pg_catalog.count(*) = (SELECT pg_catalog.count(*)
+              FROM pg_catalog.pg_class c
+              JOIN pg_catalog.pg_attribute a ON a.attrelid = c.oid AND a.attnum > 0
+             WHERE c.relkind = 'v' AND c.oid < 16384
+               AND c.relnamespace = 'pg_catalog'::pg_catalog.regnamespace)
 ), relations(oid, relkind, relpersistence) AS (
     SELECT c.oid, c.relkind, c.relpersistence
       FROM pg_catalog.pg_class c JOIN pg_catalog.pg_namespace n ON n.oid = c.relnamespace
@@ -54,12 +73,18 @@ pub(super) const QUERY: &str = concat!(
       FROM pg_catalog.pg_index x JOIN relations r ON r.oid = x.indexrelid
      WHERE x.indisclustered
     UNION ALL
-    -- S3: column options such as n_distinct.
-    SELECT 'column options', 'pg_catalog.pg_class'::regclass, a.attrelid, a.attnum::int4,
-           pg_catalog.array_to_string(a.attoptions, ', ')
+    -- S3: column options such as n_distinct, without the keys the engine writes
+    -- itself (#3624), in their stored order. A column left with none is not reported.
+    SELECT 'column options', 'pg_catalog.pg_class'::regclass, a.attrelid, a.attnum::int4, kept.opts
       FROM pg_catalog.pg_attribute a JOIN relations r ON r.oid = a.attrelid
+     CROSS JOIN LATERAL (
+           SELECT pg_catalog.array_to_string(ARRAY(
+                    SELECT u.o FROM pg_catalog.unnest(a.attoptions) WITH ORDINALITY u(o, n)
+                     WHERE pg_catalog.split_part(u.o, '=', 1)
+                           NOT IN (SELECT key FROM engine_keys)
+                     ORDER BY u.n), ', ') AS opts) kept
      WHERE a.attnum > 0 AND NOT a.attisdropped AND r.relkind IN ('r', 'p')
-       AND a.attoptions IS NOT NULL
+       AND a.attoptions IS NOT NULL AND kept.opts <> ''
     UNION ALL
     -- S4: an UNLOGGED sequence that belongs to a column (a standalone one is
     -- the census's).
@@ -376,6 +401,33 @@ mod tests {
         }
     }
 
+    /// A column's options are named as the query handed them over, in order; a row with no
+    /// value is an error, never an empty notice (#3624).
+    #[test]
+    fn column_options_are_named_as_handed_over_and_never_empty() {
+        let found = notices(&[row(
+            "column options",
+            "table column",
+            "app.t.b",
+            Some("n_distinct=5, fillfactor=70"),
+        )])
+        .unwrap()
+        .notices;
+        assert_eq!(
+            found,
+            [
+                "table column `app.t.b` has the options `n_distinct=5, fillfactor=70`, \
+              which the declarations do not hold"
+            ]
+        );
+        let mut no_value = row("column options", "table column", "app.t.b", None);
+        assert!(notices(&[no_value.clone()]).is_err());
+        no_value["detail"] = json!("");
+        // An empty text is the query's to leave out; the reader does not invent a notice
+        // nor drop it.
+        assert_eq!(notices(&[no_value]).unwrap().notices.len(), 1);
+    }
+
     #[test]
     fn each_property_is_named_with_its_value_and_the_object_stays_pulled() {
         let found = notices(&[
@@ -678,6 +730,22 @@ mod tests {
                 );
             }
         }
+        // A column that holds no option is not reported, and the one that holds
+        // `n_distinct` is reported alone (#3624): a server that writes a key of
+        // its own into every column adds no line for the others.
+        assert!(
+            !notices.contains("`app.s3.id`"),
+            "{variable}: a column with no option drew a notice:\n{notices}"
+        );
+        assert_eq!(
+            pulled
+                .catalog_notices
+                .iter()
+                .filter(|n| n.contains("has the options"))
+                .count(),
+            1,
+            "{variable}: one column holds an option:\n{notices}"
+        );
         assert!(
             !notices.contains("`app.plain"),
             "a table without the properties draws no notice:\n{notices}"

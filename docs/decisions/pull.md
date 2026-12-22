@@ -2453,3 +2453,48 @@ counts the warnings as what "could not be expressed and was left out", does not 
   took out are not mentioned), `a_kept_key_is_a_notice_and_never_an_omission` (the count) and
   the live `a_foreign_key_to_a_table_that_is_left_out_is_kept_and_named` (through `validate`,
   `baseline`, `plan --db` and a second `pull`, for both sites, and the summary's count).
+
+<a id="dec-3624-1"></a>
+
+**DEC-3624.1. The column-options finding (S3) leaves out the keys the server writes by
+itself, and the server says which they are (#3624).** The finding reports a column's
+`attoptions` without every key that EVERY column of EVERY system view in `pg_catalog`
+carries (relkind `v`, `oid < 16384`, `attnum > 0`), in the stored order, and reports nothing
+for a column left with none. No statement can set a column option on a view
+(`ALTER VIEW v ALTER COLUMN a SET (n_distinct = 5)` and the `ALTER TABLE` form are refused,
+measured on 16.16 and 18.6, on a user view and on `pg_catalog.pg_views`), so a key all of them
+carry was not set by a user. The rule is one CTE (`engine_keys`) of the census statement
+that already runs: no new round trip, no name kept in the tool.
+
+- **Measured** on throwaway containers of the official images, engine alone:
+
+  | server | image created | a new table's `attoptions` | system view columns carrying a key |
+  |---|---|---|---|
+  | 16.15 (pinned for 16) | 2026-08-25 | NULL | 0 |
+  | 16.16 | 2026-11-24 | `{pg_attver=...}` | 762 of 762 |
+  | 17.11 | 2026-10-21 | NULL | 0 |
+  | 17.12 | 2026-12-19 | `{pg_attver=...}` | all |
+  | 18.6 (pinned for 18) | 2026-10-21 | NULL | 0 of 822 |
+  | 18.7 | 2026-12-19 | `{pg_attver=...}` | all |
+
+  On 16.16 the key sits on every column of a relation made by a statement (tables,
+  partitioned parents and partitions, views, temporary tables, `CREATE TABLE AS`) and not on
+  index columns, `reloptions` or the bootstrapped catalog tables' columns. `SET (pg_attver = 1)`
+  and `RESET (pg_attver)` were accepted and changed nothing on 16.16; `pg_dump -s` does not
+  write it. Applied to a table whose column `b` has `n_distinct = 5`: on 16.16 `a` leaves
+  nothing and `b` leaves `n_distinct=5`; on 18.6 `a` is NULL and `b` leaves `n_distinct=5`.
+- **Why views answer and `pg_class` does not.** Measured: 0 of 33 columns of
+  `pg_catalog.pg_class` carry the key, while all columns of the system views do.
+- **An empty set of system view columns** gives no group, so no key is the engine's: the rule
+  cannot say "everything is the engine's". A key carried by only some system view columns
+  stays the user's. A reader that cannot read `pg_attribute` fails the census as it did before
+  (the census already reads it).
+- **Not pinned by the suite:** the images the suite pins (16.15, 18.6) do not write the key, so
+  the live case pins the negative only (a column with `n_distinct` is reported as exactly
+  `n_distinct=100`, a column without an option is not, and one line carries the options). The
+  positive (a server that writes its own key) is checked by hand on 16.16, 17.12 and 18.7.
+- **Not changed:** the index columns' operator class parameters read in `catalog.rs`
+  (measured NULL on index columns on 16.16) and the resolver draft's column `options` (see the
+  pull request's sweep).
+- **Pinned by** the unit `column_options_are_named_as_handed_over_and_never_empty` and the live
+  `every_unheld_property_is_named_and_its_object_still_pulled_on_pg16` / `_pg18`.
