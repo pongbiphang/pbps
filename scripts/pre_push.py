@@ -36,7 +36,8 @@ WORKERS = 4
 ENV = {name: value for name, value in os.environ.items() if not name.startswith("GIT_")}
 # Nor may such a repository take the user's settings: `commit.gpgSign` fails its
 # commits. Cargo keeps them, since it reads its proxy from there.
-STEP_ENV = dict(ENV, GIT_CONFIG_GLOBAL=os.devnull, GIT_CONFIG_NOSYSTEM="1",
+# Git finds the user's own ignore and attributes files by the last of these alone.
+STEP_ENV = dict(ENV, GIT_CONFIG_GLOBAL=os.devnull, GIT_CONFIG_NOSYSTEM="1", XDG_CONFIG_HOME=os.devnull,
                 # But a step that reads this checkout needs the trust they may give it.
                 GIT_CONFIG_COUNT="1", GIT_CONFIG_KEY_0="safe.directory")
 

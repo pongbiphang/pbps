@@ -13,7 +13,8 @@ import pre_push
 
 ROOT = Path(__file__).resolve().parents[1]
 ENV = dict(pre_push.ENV, GIT_AUTHOR_NAME="t", GIT_AUTHOR_EMAIL="t@t", GIT_COMMITTER_NAME="t",
-           GIT_COMMITTER_EMAIL="t@t", GIT_CONFIG_GLOBAL=os.devnull, GIT_CONFIG_NOSYSTEM="1")
+           GIT_COMMITTER_EMAIL="t@t", GIT_CONFIG_GLOBAL=os.devnull, GIT_CONFIG_NOSYSTEM="1",
+           XDG_CONFIG_HOME=os.devnull)
 WORKFLOW = """\
 jobs:
   lint:
@@ -27,7 +28,7 @@ jobs:
 """
 STEP = """\
 import os, sys
-print("from git:", sorted(name for name in os.environ if name.startswith("GIT_")))
+print("from git:", sorted(name for name in os.environ if name.startswith("GIT_")), os.environ["XDG_CONFIG_HOME"])
 open("../ran", "a").write({!r})
 sys.exit({})
 """
@@ -169,7 +170,7 @@ class Push(unittest.TestCase):
         accepted, output, _ = self.push("linked")
         self.assertFalse(accepted)
         self.assertIn("from git: ['GIT_CONFIG_COUNT', 'GIT_CONFIG_GLOBAL', 'GIT_CONFIG_KEY_0', 'GIT_CONFIG_NOSYSTEM', "
-                      "'GIT_CONFIG_VALUE_0']", output, "and none of the user's")
+                      f"'GIT_CONFIG_VALUE_0'] {os.devnull}", output, "and none of the user's")
 
     def test_a_step_can_read_a_checkout_that_another_user_owns(self):
         # Git itself got this far because the user's settings trust the checkout.
