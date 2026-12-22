@@ -180,6 +180,14 @@ class Push(unittest.TestCase):
         accepted, output, _ = self.push()
         self.assertTrue(accepted, output)
 
+    def test_the_hook_reads_the_checkout_with_the_settings_of_the_push(self):
+        # `safe.directory` for one command arrives the same way, and is harder to try.
+        (self.top / "ignore").write_text("local.txt\n", encoding="utf-8")
+        self.write("local.txt", "")
+        self.assertFalse(self.push()[0])
+        done = self.git("-c", f"core.excludesFile={self.top / 'ignore'}", "push", "origin", "topic", check=False)
+        self.assertEqual(done.returncode, 0, done.stderr)
+
     def test_master_is_refused_whatever_is_pushed_to_it(self):
         self.write("docs/a.md", "b\n")
         self.commit()

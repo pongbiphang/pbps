@@ -31,8 +31,8 @@ import local_gate_scope
 
 WORKFLOW = ".github/workflows/ci.yml"
 WORKERS = 4
-# Git exports GIT_DIR and others to a hook. A check that builds a repository of
-# its own would then write into this one.
+# For the steps alone: Git exports GIT_DIR and others to a hook, and a check that
+# builds a repository of its own would then write into this one.
 ENV = {name: value for name, value in os.environ.items() if not name.startswith("GIT_")}
 # Nor may such a repository take the user's settings: `commit.gpgSign` fails its
 # commits. Cargo keeps them, since it reads its proxy from there.
@@ -51,7 +51,8 @@ class Refused(Exception):
 
 
 def git(root, *args):
-    return subprocess.run(["git", *args], cwd=root, env=ENV, check=True, capture_output=True,
+    """Read this checkout with the environment and so the settings of the push itself."""
+    return subprocess.run(["git", *args], cwd=root, check=True, capture_output=True,
                           text=True, encoding="utf-8").stdout
 
 
