@@ -18,8 +18,9 @@ use super::answer::{
     verdict_of_trigger,
 };
 use super::{
-    About, Asks, Compared, Detail, FOREIGN_KEY_CHECKS, Renamed, Resolution, SCRATCH_LIMIT,
-    Unresolved, compare, explain_copy, resolution, resolution_asking, scratch, scratch_within,
+    About, Asks, Compared, DEFAULTS_COMPILED, DEFAULTS_EVALUATED, DefaultsWritten, Detail,
+    FOREIGN_KEY_CHECKS, Renamed, Resolution, SCRATCH_LIMIT, Unresolved, compare, explain_copy,
+    resolution, resolution_asking, scratch, scratch_within,
 };
 use crate::TRANSACTION;
 use crate::catalog::introspect;
@@ -6929,6 +6930,35 @@ fn a_write_that_stops_compiling_is_found_without_the_orphan_check() {
 /// A default that fails on some evaluations and not on others (#3587, round 3).
 const VOLATILE_DEFAULT: &str = "(abs(CASE WHEN random() > 0 THEN -9223372036854775808 ELSE 1 END))";
 
+/// A default that fails on every evaluation made after a row was written on the
+/// connection and on none before: the same question asked twice of an unchanged
+/// schema, answered differently, without chance in it (#3598).
+const FAILS_AFTER_A_WRITE: &str =
+    "(CASE WHEN total_changes() > 0 THEN abs(-9223372036854775808) ELSE 1 END)";
+
+/// The plan that writes the default of each `(table, column)`: a change of the
+/// default, as the differ plans it.
+fn written_defaults(of: &[(&str, &str)]) -> ChangeSet {
+    use pbps_model::{Change, ColumnChange, ColumnRef, PlannedChange, TableName, Uid, UidKind};
+    ChangeSet {
+        changes: of
+            .iter()
+            .map(|(table, column)| {
+                PlannedChange::new(Change::Column(ColumnChange::AlterColumnDefault {
+                    uid: Uid::derived(UidKind::Column, &format!("{table}.{column}"), 0),
+                    column: ColumnRef::new(TableName::new("main", *table), *column),
+                    from: None,
+                    to: Some("1".to_owned()),
+                }))
+            })
+            .collect(),
+    }
+}
+
+fn written_default(table: &str, column: &str) -> ChangeSet {
+    written_defaults(&[(table, column)])
+}
+
 #[test]
 fn what_compiles_is_the_same_on_every_asking_of_an_unchanged_schema() {
     let mut db = file(&format!(
@@ -6942,11 +6972,22 @@ fn what_compiles_is_the_same_on_every_asking_of_an_unchanged_schema() {
         let again = resolution_asking(&copy, Asks::Compiles).expect("asked");
         assert_eq!(again, first);
     }
-    // Negative: the whole resolution evaluates the default, and answers
-    // differently from one asking to the next (one in two fail; two hundred
-    // askings that all agree would be a chance of 2^-199).
+    // The whole resolution compiles a default too (#3598), whatever asks it.
+    for _ in 0..200 {
+        assert_eq!(resolution(&copy).expect("asked").failing(), first.failing());
+    }
+    // Negative: a default the plan writes is evaluated, and answers differently
+    // from one asking to the next (one in two fail; two hundred askings that all
+    // agree would be a chance of 2^-199).
+    let written = written_default("d", "a");
+    let before = resolution(&copy).expect("asked");
     let answers: Vec<bool> = (0..200)
-        .map(|_| resolution(&copy).expect("asked").is_empty())
+        .map(|_| {
+            compare(&copy, &before, &written)
+                .expect("compared")
+                .broken
+                .is_empty()
+        })
         .collect();
     assert!(answers.contains(&true) && answers.contains(&false));
 }
@@ -6958,7 +6999,10 @@ fn compiles_runs_no_default_and_still_reports_one_that_does_not_compile() {
     );
     let copy = scratch(db.connection(), SCRATCH_LIMIT).expect("copied");
     let compiled = resolution_asking(&copy, Asks::Compiles).expect("asked");
-    let whole = resolution(&copy).expect("asked");
+    let before = resolution(&copy).expect("asked");
+    let whole = compare(&copy, &before, &written_defaults(&[("fails", "a")]))
+        .expect("compared")
+        .broken;
     // A default that compiles and fails when it is run is not asked of.
     let said_compiled = compiled.failing();
     let gone = said_compiled
@@ -6969,11 +7013,22 @@ fn compiles_runs_no_default_and_still_reports_one_that_does_not_compile() {
         said_compiled.iter().all(|line| !line.contains("fails.a")),
         "{said_compiled:?}"
     );
-    // Negative: the whole resolution runs it, and says so.
-    let said = whole.failing();
-    assert!(said.iter().any(|line| line.contains("fails.a")), "{said:?}");
-    // What does not compile has the same words either way.
-    assert!(said.contains(gone), "{said:?}");
+    // Negative: a plan that writes it has it run, and is told so; what does not
+    // compile is not told again (it failed before the plan, too).
+    assert!(
+        whole.iter().any(|line| line.contains("fails.a")),
+        "{whole:?}"
+    );
+    assert!(
+        whole.iter().all(|line| !line.contains("gone.a")),
+        "{whole:?}"
+    );
+    // What does not compile has the same words once a plan writes it.
+    let rewritten = compare(&copy, &before, &written_defaults(&[("gone", "a")])).expect("compared");
+    assert!(
+        rewritten.already.contains(gone) && rewritten.broken.is_empty(),
+        "{rewritten:?}"
+    );
 }
 
 #[test]
@@ -6992,4 +7047,337 @@ fn compiles_reports_a_view_that_does_not_resolve_in_the_words_of_the_whole_resol
         compiled.failing(),
         resolution(&copy).expect("asked").failing()
     );
+}
+
+#[test]
+fn only_a_default_the_plan_changes_is_evaluated_after_it() {
+    let mut db = file(&format!(
+        "CREATE TABLE d(id integer PRIMARY KEY, a integer DEFAULT {FAILS_AFTER_A_WRITE}); \
+         CREATE TABLE o(id integer PRIMARY KEY)"
+    ));
+    let copy = scratch(db.connection(), SCRATCH_LIMIT).expect("copied");
+    let before = resolution(&copy).expect("asked");
+    assert!(before.is_empty(), "{before:?}");
+    // The plan writes a row on the copy, and nothing of `d`'s default.
+    copy.execute_batch("INSERT INTO o VALUES (1)")
+        .expect("a row");
+    let left = compare(&copy, &before, &written_default("o", "id")).expect("compared");
+    assert!(left.broken.is_empty(), "{left:?}");
+    assert!(
+        compare(&copy, &before, &ChangeSet::default())
+            .expect("compared")
+            .broken
+            .is_empty()
+    );
+    // Negative: the same copy and the same default, written by the plan, is
+    // evaluated, and it fails on this copy.
+    let written = compare(&copy, &before, &written_default("d", "a")).expect("compared");
+    assert_eq!(
+        written.broken,
+        ["the default of `d.a` cannot be evaluated after the plan: integer overflow"]
+    );
+    // A written default is evaluated only where the resolution evaluates at all.
+    let compiling = resolution_asking(&copy, Asks::Compiles).expect("asked");
+    let said = compare(&copy, &compiling, &written_default("d", "a")).expect("compared");
+    assert!(said.broken.is_empty(), "{said:?}");
+}
+
+#[test]
+fn a_written_default_that_fails_always_is_refused_and_an_unchanged_one_is_not() {
+    let mut db = file(
+        "CREATE TABLE fails(a DEFAULT (json('{'))); CREATE TABLE gone(a DEFAULT 1); \
+         CREATE TABLE ok(a DEFAULT 1)",
+    );
+    let copy = scratch(db.connection(), SCRATCH_LIMIT).expect("copied");
+    let before = resolution(&copy).expect("asked");
+    assert!(
+        before.is_empty(),
+        "a compile is all the first question asks"
+    );
+    let unchanged = compare(&copy, &before, &written_default("ok", "a")).expect("compared");
+    assert!(unchanged.broken.is_empty(), "{unchanged:?}");
+    let written = compare(&copy, &before, &written_default("fails", "a")).expect("compared");
+    assert_eq!(
+        written.broken,
+        ["the default of `fails.a` cannot be evaluated after the plan: malformed JSON"]
+    );
+    // Negative: the same default, left by the plan, is not asked of.
+    let left = compare(&copy, &before, &written_default("ok", "a")).expect("compared");
+    assert!(left.broken.is_empty());
+    // And a default the plan writes that does not even compile is refused, as
+    // it was: the words are the engine's, evaluated or compiled.
+    copy.execute_batch("CREATE TABLE named(a DEFAULT (nosuchfn()))")
+        .expect("a default that does not compile");
+    let created = compare(&copy, &before, &written_default("named", "a")).expect("compared");
+    assert!(
+        created
+            .broken
+            .iter()
+            .any(|line| line.contains("the default of `named.a`")
+                && line.contains("no such function: nosuchfn")),
+        "{created:?}"
+    );
+}
+
+#[test]
+fn the_defaults_a_plan_writes_are_read_from_its_typed_changes() {
+    let from = declared_from(
+        "CREATE TABLE d(a integer DEFAULT 1, n text); CREATE TABLE o(n text); \
+         CREATE TABLE t(a integer DEFAULT 1)",
+    );
+    let to = declared_from(
+        "CREATE TABLE d(a integer DEFAULT 2, n integer); \
+         CREATE TABLE o(n text, z integer DEFAULT 7); \
+         CREATE TABLE e(x integer DEFAULT 3, y integer); \
+         CREATE TABLE u(b integer DEFAULT 1)",
+    );
+    let base_ids = ids(&from, &[]);
+    let to_ids = ids(&to, &[("u", "t"), ("u.b", "t.a")]);
+    let plan_of = |from: &Schema, base: &IdsFile, to: &Schema, declared: &IdsFile| {
+        pbps_diff::diff(
+            pbps_diff::Side {
+                schema: from,
+                ids: base,
+            },
+            pbps_diff::Side {
+                schema: to,
+                ids: declared,
+            },
+            &Sqlite::default(),
+            &pbps_model::Hints::default(),
+        )
+        .expect("plans")
+    };
+    let plan = plan_of(&from, &base_ids, &to, &to_ids);
+    let written = DefaultsWritten::of(&plan);
+    let mut named: Vec<_> = written.columns.iter().cloned().collect();
+    named.sort();
+    // The default changed, the column added, a table created; the renamed
+    // column keeps its default under its new names and is not written.
+    assert_eq!(
+        named,
+        [("d", "a"), ("e", "x"), ("o", "z")].map(|(t, c)| (t.to_owned(), c.to_owned()))
+    );
+    // Negative: a retype beside an unchanged default, and a rename of both
+    // names, write no default.
+    let retyped = declared_from("CREATE TABLE d(a integer DEFAULT 1, n integer)");
+    let kept = declared_from("CREATE TABLE d(a integer DEFAULT 1, n text)");
+    let none = DefaultsWritten::of(&plan_of(
+        &kept,
+        &ids(&kept, &[]),
+        &retyped,
+        &ids(&retyped, &[]),
+    ));
+    assert_eq!(none, DefaultsWritten::default());
+    let renamed_from = declared_from("CREATE TABLE t(a integer DEFAULT 1)");
+    let renamed_to = declared_from("CREATE TABLE u(b integer DEFAULT 1)");
+    let renamed = plan_of(
+        &renamed_from,
+        &ids(&renamed_from, &[]),
+        &renamed_to,
+        &ids(&renamed_to, &[("u", "t"), ("u.b", "t.a")]),
+    );
+    assert!(!renamed.changes.is_empty());
+    assert_eq!(DefaultsWritten::of(&renamed), DefaultsWritten::default());
+    // A default written beside a rename is named by the names the plan leaves.
+    let both = declared_from("CREATE TABLE u(b integer DEFAULT 5)");
+    let renamed_and_changed = plan_of(
+        &renamed_from,
+        &ids(&renamed_from, &[]),
+        &both,
+        &ids(&both, &[("u", "t"), ("u.b", "t.a")]),
+    );
+    assert!(DefaultsWritten::of(&renamed_and_changed).has("U", "B"));
+    assert!(!DefaultsWritten::of(&renamed_and_changed).has("t", "a"));
+}
+
+#[test]
+fn a_default_the_plan_leaves_costs_one_prepare_and_one_the_plan_writes_one_step() {
+    // 1,000 tables with 10 defaults each, the count of statements asked for
+    // the defaults, before the plan and after it (#3598).
+    let mut sql = String::new();
+    for table in 0..1_000 {
+        sql.push_str(&format!("CREATE TABLE t{table}(id integer PRIMARY KEY"));
+        for column in 0..10 {
+            sql.push_str(&format!(", c{column} integer DEFAULT {column}"));
+        }
+        sql.push_str(");");
+    }
+    let mut db = file(&sql);
+    let copy = scratch(db.connection(), SCRATCH_LIMIT).expect("copied");
+    let counted = |ask: &dyn Fn()| {
+        DEFAULTS_COMPILED.with(|count| count.set(0));
+        DEFAULTS_EVALUATED.with(|count| count.set(0));
+        ask();
+        (
+            DEFAULTS_COMPILED.with(|count| count.get()),
+            DEFAULTS_EVALUATED.with(|count| count.get()),
+        )
+    };
+    let before = resolution(&copy).expect("asked");
+    let first = counted(&|| {
+        resolution(&copy).expect("asked");
+    });
+    let untouched = counted(&|| {
+        compare(&copy, &before, &ChangeSet::default()).expect("compared");
+    });
+    let one = counted(&|| {
+        compare(&copy, &before, &written_default("t7", "c3")).expect("compared");
+    });
+    let all = counted(&|| {
+        compare(
+            &copy,
+            &before,
+            &written_defaults(&[("t7", "c3"), ("t8", "c4")]),
+        )
+        .expect("compared");
+    });
+    eprintln!(
+        "statements for 1,000 tables x 10 defaults (compiled, evaluated): before the plan {first:?}, after a plan that writes none {untouched:?}, one {one:?}, two {all:?}"
+    );
+    assert_eq!(first, (10_000, 0));
+    assert_eq!(untouched, (10_000, 0));
+    // Negative: a written default is stepped instead of prepared, not as well.
+    assert_eq!(one, (9_999, 1));
+    assert_eq!(all, (9_998, 2));
+}
+
+/// Hand-built changes for the reading of what a plan writes: each carries the
+/// names the differ gives it, which are the declared (final) ones.
+mod written_by_hand {
+    use super::*;
+    use pbps_model::{
+        Change, ColumnChange, ColumnRef, PlannedChange, Table, TableChange, TableName, Uid, UidKind,
+    };
+
+    fn uid(key: &str) -> Uid {
+        Uid::derived(UidKind::Column, key, 0)
+    }
+
+    fn table_name(name: &str) -> TableName {
+        TableName::new("main", name)
+    }
+
+    fn with_default(default: &str) -> Box<pbps_model::Column> {
+        let mut column = pbps_model::Column::new(pbps_model::ColumnType::simple("integer"));
+        column.value_source = pbps_model::ValueSource::Default(default.to_owned());
+        Box::new(column)
+    }
+
+    fn plan(changes: Vec<Change>) -> ChangeSet {
+        ChangeSet {
+            changes: changes.into_iter().map(PlannedChange::new).collect(),
+        }
+    }
+
+    fn rename_column(table: &str, from: &str, to: &str) -> Change {
+        Change::Column(ColumnChange::RenameColumn {
+            uid: uid(&format!("{table}.{from}")),
+            table: table_name(table),
+            from: from.into(),
+            to: to.into(),
+            table_was: None,
+        })
+    }
+
+    fn add_column(table: &str, name: &str, default: &str) -> Change {
+        Change::Column(ColumnChange::AddColumn {
+            uid: uid(&format!("{table}.{name}.new")),
+            table: table_name(table),
+            name: name.into(),
+            column: with_default(default),
+        })
+    }
+
+    fn rebuild(name: &str) -> Change {
+        Change::Table(TableChange::RebuildTable {
+            uid: uid(name),
+            name: table_name(name),
+            before: Box::new(Table::default()),
+            after: Box::new(Table::default()),
+            layout: Box::default(),
+            statistics: false,
+            max_rows: 0,
+            rowid: Default::default(),
+            restated: Vec::new(),
+        })
+    }
+
+    fn alter_default(table: &str, column: &str, to: Option<&str>) -> Change {
+        Change::Column(ColumnChange::AlterColumnDefault {
+            uid: uid(&format!("{table}.{column}")),
+            column: ColumnRef::new(table_name(table), column),
+            from: Some("1".to_owned()),
+            to: to.map(str::to_owned),
+        })
+    }
+
+    #[test]
+    fn a_name_a_rename_gave_up_and_a_new_column_took_is_the_new_columns() {
+        // `a` renamed to `b`, and a new `a` with a default: the default written
+        // is the new `a`'s, and the renamed column's kept default is not.
+        let written = DefaultsWritten::of(&plan(vec![
+            rename_column("t", "a", "b"),
+            add_column("t", "a", "(json('{'))"),
+        ]));
+        assert!(written.has("t", "a"));
+        assert!(!written.has("t", "b"), "{written:?}");
+        // The table's twin: `t` renamed to `u`, and a new table `t` that holds
+        // a default.
+        let mut created = Table::default();
+        created
+            .columns
+            .insert("x".into(), *with_default("(json('{'))"));
+        let written = DefaultsWritten::of(&plan(vec![
+            Change::Table(TableChange::RenameTable {
+                uid: uid("t"),
+                from: table_name("t"),
+                to: table_name("u"),
+                defaults: Vec::new(),
+            }),
+            Change::Table(TableChange::CreateTable {
+                uid: uid("t.new"),
+                name: table_name("t"),
+                table: Box::new(created),
+                beside_default: None,
+                moves_at_most: None,
+            }),
+        ]));
+        assert!(written.has("T", "X"));
+        assert!(!written.has("u", "x"), "{written:?}");
+        // Negative: the names are not folded to the old ones.
+        assert!(!DefaultsWritten::of(&plan(vec![rename_column("t", "a", "b")])).has("t", "b"));
+    }
+
+    #[test]
+    fn a_default_altered_beside_a_rename_is_named_by_the_final_name() {
+        // The differ gives the alteration the declared name of the column.
+        let written = DefaultsWritten::of(&plan(vec![
+            rename_column("t", "a", "b"),
+            alter_default("t", "b", Some("2")),
+        ]));
+        assert!(written.has("t", "b"));
+        assert!(!written.has("t", "a"));
+        // Negative: a default given up writes none.
+        assert_eq!(
+            DefaultsWritten::of(&plan(vec![alter_default("t", "b", None)])),
+            DefaultsWritten::default()
+        );
+    }
+
+    #[test]
+    fn a_rebuilds_default_is_written_only_by_the_part_that_changes_it() {
+        // The rebuild is one entry of the plan and its parts are entries beside
+        // it: the rebuild alone names no default.
+        assert_eq!(
+            DefaultsWritten::of(&plan(vec![rebuild("t")])),
+            DefaultsWritten::default()
+        );
+        let written = DefaultsWritten::of(&plan(vec![
+            rebuild("t"),
+            alter_default("t", "a", Some("2")),
+        ]));
+        assert!(written.has("t", "a"));
+        assert_eq!(written.columns.len(), 1);
+    }
 }

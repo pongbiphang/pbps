@@ -36,7 +36,7 @@ use std::time::Duration;
 use pbps_db::DbError;
 use pbps_db::sqlite::{Connection, Record};
 use pbps_model::escape::Escaped;
-use pbps_model::{Change, ChangeSet, ColumnChange, TableChange};
+use pbps_model::{Change, ChangeSet, ColumnChange, TableChange, ValueSource};
 
 use crate::pragma::{self, foreign_key_list, table_list, table_xinfo};
 use crate::state::{BUSY_WAIT, waiting};
@@ -225,6 +225,109 @@ impl Renamed {
     }
 }
 
+/// The column defaults a plan writes, by the names the plan leaves (#3598).
+///
+/// Only these are evaluated by [`compare`]; every other default is compiled. The
+/// question is the plan's own, answered by its typed changes and never by reading
+/// a default's SQL: a rebuild repeats every column's default in its new `CREATE
+/// TABLE`, and a rename keeps one, and neither writes it. What writes a default is
+/// a column added, a default altered, or a table created.
+///
+/// The names those three changes carry are the declared (final) ones: the differ
+/// builds them from the declared side (`schema_diff/columns.rs` for a column added
+/// and a default altered, `schema_diff/tables.rs` for a table created). They are
+/// the names the after-resolution reads, so they are kept as they stand and sent
+/// through no rename: a name a rename gave up and a new column took again would
+/// otherwise be read as the renamed one.
+#[derive(Debug, Clone, Default, PartialEq, Eq)]
+pub struct DefaultsWritten {
+    /// Table and column, folded by [`DefaultsWritten::key`].
+    columns: BTreeSet<(String, String)>,
+}
+
+impl DefaultsWritten {
+    /// The defaults `plan` writes, under the names it leaves. Every kind of
+    /// change is listed, and no arm is a wildcard: a new kind of change breaks
+    /// the build here until it is said whether it writes a default. A rebuild's
+    /// parts are entries of `plan.changes` themselves, beside the rebuild.
+    #[must_use]
+    pub fn of(plan: &ChangeSet) -> Self {
+        let mut written = Self::default();
+        for planned in &plan.changes {
+            match &planned.change {
+                Change::Table(table_change) => match table_change {
+                    TableChange::CreateTable { name, table, .. } => {
+                        for (column, definition) in &table.columns {
+                            if matches!(definition.value_source, ValueSource::Default(_)) {
+                                written.add(&name.name, column.raw());
+                            }
+                        }
+                    }
+                    TableChange::DropTable { .. }
+                    | TableChange::RenameTable { .. }
+                    | TableChange::RebuildTable { .. }
+                    | TableChange::EditStoredTypes { .. } => {}
+                },
+                Change::Column(column_change) => match column_change {
+                    ColumnChange::AddColumn {
+                        table,
+                        name,
+                        column,
+                        ..
+                    } => {
+                        if matches!(column.value_source, ValueSource::Default(_)) {
+                            written.add(&table.name, name.raw());
+                        }
+                    }
+                    ColumnChange::AlterColumnDefault {
+                        column,
+                        to: Some(_),
+                        ..
+                    } => written.add(&column.table.name, column.name.raw()),
+                    ColumnChange::AlterColumnDefault { to: None, .. }
+                    | ColumnChange::DropColumn { .. }
+                    | ColumnChange::RenameColumn { .. }
+                    | ColumnChange::AlterColumnType { .. }
+                    | ColumnChange::AlterColumnNullability { .. }
+                    | ColumnChange::AlterColumnExpression { .. }
+                    | ColumnChange::AlterColumnNumbering { .. }
+                    | ColumnChange::AddComputedColumn { .. }
+                    | ColumnChange::DropComputedColumn { .. }
+                    | ColumnChange::SetColumnDeprecated { .. } => {}
+                },
+                Change::TableProperty(_)
+                | Change::Partition(_)
+                | Change::Constraint(_)
+                | Change::Index(_)
+                | Change::Policy(_)
+                | Change::Row(_)
+                | Change::Module(_)
+                | Change::Permission(_)
+                | Change::TypeValue(_)
+                | Change::Role(_)
+                | Change::Type(_)
+                | Change::Extension(_)
+                | Change::Search(_) => {}
+            }
+        }
+        written
+    }
+
+    /// The one folding, as SQLite compares names, for what is stored and what is
+    /// asked.
+    fn key(table: &str, column: &str) -> (String, String) {
+        (table.to_ascii_lowercase(), column.to_ascii_lowercase())
+    }
+
+    fn add(&mut self, table: &str, column: &str) {
+        self.columns.insert(Self::key(table, column));
+    }
+
+    fn has(&self, table: &str, column: &str) -> bool {
+        self.columns.contains(&Self::key(table, column))
+    }
+}
+
 #[cfg(test)]
 thread_local! {
     /// How often this thread named a part of an earlier finding after a plan.
@@ -238,6 +341,10 @@ thread_local! {
     /// How many statements this thread issued that change the schema, to ask of
     /// a trigger alone.
     static ISSUED: std::cell::Cell<usize> = const { std::cell::Cell::new(0) };
+    /// How many column defaults this thread only compiled, and how many it
+    /// evaluated (#3598).
+    static DEFAULTS_COMPILED: std::cell::Cell<usize> = const { std::cell::Cell::new(0) };
+    static DEFAULTS_EVALUATED: std::cell::Cell<usize> = const { std::cell::Cell::new(0) };
 }
 
 impl About {
@@ -337,12 +444,33 @@ pub struct Resolution {
 /// is refused at random (measured, DEC-3587.1). What a prepare tells of a default
 /// or a view is what the engine can compile of it, which no plan of in-place
 /// changes alters for a default (it names no object) and which is the same words
-/// as the evaluation's for every compile error. The whole resolution evaluates, as
-/// a rebuild's always has.
+/// as the evaluation's for every compile error. The whole resolution evaluates
+/// only what [`DefaultsWritten`] names, and only [`compare`] knows a plan to name it
+/// (#3598); a default the plan leaves is compiled, as `Compiles` does for all.
 fn answered(scratch: &Connection, asks: Asks, sql: &str) -> Result<(), DbError> {
     match asks {
         Asks::CompilesAndOrphans => scratch.query(sql, &[]).map(drop),
         Asks::Compiles => scratch.prepares(sql),
+    }
+}
+
+/// The question of one column default: stepped only where the plan writes it and
+/// `asks` evaluates, prepared otherwise (#3598). One statement for each default
+/// either way, so a default the plan leaves costs what it did.
+fn default_answered(
+    scratch: &Connection,
+    asks: Asks,
+    written: bool,
+    sql: &str,
+) -> Result<(), DbError> {
+    if written && asks == Asks::CompilesAndOrphans {
+        #[cfg(test)]
+        DEFAULTS_EVALUATED.with(|count| count.set(count.get() + 1));
+        scratch.query(sql, &[]).map(drop)
+    } else {
+        #[cfg(test)]
+        DEFAULTS_COMPILED.with(|count| count.set(count.get() + 1));
+        scratch.prepares(sql)
     }
 }
 
@@ -356,8 +484,9 @@ fn answered(scratch: &Connection, asks: Asks, sql: &str) -> Result<(), DbError> 
 /// (measured, DEC-3587.1), and asks only what compiles.
 #[derive(Debug, Clone, Copy, Default, PartialEq, Eq)]
 pub enum Asks {
-    /// Every view selected from and every default evaluated, every write
-    /// compiled, and each key's orphan rows counted: [`resolution`].
+    /// Every view selected from and every default the plan writes evaluated
+    /// (the others compiled), every write compiled, and each key's orphan rows
+    /// counted: [`resolution`].
     #[default]
     CompilesAndOrphans,
     /// Everything compiled and nothing evaluated: no row of a table is read, no
@@ -372,7 +501,8 @@ impl Resolution {
     }
 }
 
-/// Selects from every view, evaluates every column default, compiles each write
+/// Selects from every view, compiles every column default (the ones a plan writes
+/// are evaluated by [`compare`]), compiles each write
 /// to every table and view, reads each trigger's `UPDATE OF` list against the
 /// columns it is over and checks each table's foreign keys, on `scratch`.
 /// Nothing is written. An engine refusal is a finding, not an
@@ -386,8 +516,20 @@ pub fn resolution(scratch: &Connection) -> Result<Resolution, DbError> {
     resolution_asking(scratch, Asks::CompilesAndOrphans)
 }
 
-/// [`resolution`], asking what `asks` says of the foreign keys.
+/// [`resolution`], asking what `asks` says of the foreign keys. Every default is
+/// compiled: a resolution taken ahead of a plan knows no plan, and the only
+/// defaults [`compare`] evaluates are the ones the plan writes (#3598).
 pub fn resolution_asking(scratch: &Connection, asks: Asks) -> Result<Resolution, DbError> {
+    resolution_with(scratch, asks, &DefaultsWritten::default())
+}
+
+/// [`resolution_asking`], evaluating the defaults in `written` when `asks`
+/// evaluates anything, and compiling every other.
+fn resolution_with(
+    scratch: &Connection,
+    asks: Asks,
+    written: &DefaultsWritten,
+) -> Result<Resolution, DbError> {
     let mut found = Vec::new();
     // Folded once, for every check that asks whether a view resolves.
     let mut broken_views: BTreeSet<String> = BTreeSet::new();
@@ -416,7 +558,8 @@ pub fn resolution_asking(scratch: &Connection, asks: Asks) -> Result<Resolution,
             };
             // A line feed before the closing parenthesis, so a default that ends
             // in a `--` comment does not swallow it.
-            if let Err(error) = answered(scratch, asks, &format!("SELECT ({default}\n)")) {
+            let sql = format!("SELECT ({default}\n)");
+            if let Err(error) = default_answered(scratch, asks, written.has(table, name), &sql) {
                 found.push(failed(
                     "default",
                     format!("{table}.{name}"),
@@ -1695,7 +1838,7 @@ pub fn compare(
     before: &Resolution,
     plan: &ChangeSet,
 ) -> Result<Compared, DbError> {
-    let after = resolution_asking(database, before.asks)?;
+    let after = resolution_with(database, before.asks, &DefaultsWritten::of(plan))?;
     let told = after.classified(before, &Renamed::of(plan));
     Ok(Compared {
         already: before.failing(),
