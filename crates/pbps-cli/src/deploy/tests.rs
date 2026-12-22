@@ -7968,6 +7968,143 @@ fn a_dropped_carried_view_is_excused_before_impact_rendering() {
     );
 }
 
+fn altering(kind: pbps_model::ModuleKind, id: &str) -> pbps_model::PlannedChange {
+    pbps_model::PlannedChange::new(pbps_model::Change::Module(
+        pbps_model::ModuleChange::AlterModule {
+            id: id.parse().unwrap(),
+            module: Box::new(pbps_model::Module {
+                kind,
+                description: None,
+                definition: "SELECT 1".to_owned(),
+                options: Default::default(),
+            }),
+            edit: pbps_model::ModuleEdit::Rebuild,
+            restate: Default::default(),
+        },
+    ))
+}
+
+/// DEC-3325.13: the note about the old output column name is said only of a
+/// view the plan leaves alone. A view the same plan restates is told apart by
+/// the very set DEC-3325.11 uses, and the apply preflight prints the sentence
+/// for it that is true whatever its text says.
+#[test]
+fn a_carried_view_the_plan_restates_is_not_promised_its_old_output_name() {
+    use pbps_model::ModuleKind::View;
+    let changes = pbps_model::ChangeSet {
+        changes: vec![altering(View, "app.v")],
+    };
+    let touched = changes.touched_modules();
+    let mut report = pbps_db::impact::ImpactReport {
+        target: "column app.t.b".to_owned(),
+        carried: vec![carried_view("view app.v", "app", "v")],
+        ..Default::default()
+    };
+    mark_restated_referrers(&mut report, &touched);
+    let lines = impact_lines(
+        &report,
+        &crate::engine::impact_notes(pbps_db::Driver::Postgres, &report),
+    );
+    assert!(
+        lines
+            .iter()
+            .any(|l| l.contains("`app.v` is restated by this plan")),
+        "{lines:#?}"
+    );
+    assert!(
+        !lines.iter().any(|l| l.contains("old output column name")),
+        "{lines:#?}"
+    );
+    // The listing line is the engine's and stays.
+    assert!(
+        lines
+            .iter()
+            .any(|l| l.contains("view app.v") && l.contains("keeps working")),
+        "{lines:#?}"
+    );
+
+    // Mixed: one restated, one left alone. Each sentence names its view.
+    let mut mixed = pbps_db::impact::ImpactReport {
+        carried: vec![
+            carried_view("view app.v", "app", "v"),
+            carried_view("view outside.keep", "outside", "keep"),
+        ],
+        ..Default::default()
+    };
+    mark_restated_referrers(&mut mixed, &touched);
+    let notes = crate::engine::impact_notes(pbps_db::Driver::Postgres, &mixed);
+    assert!(
+        notes
+            .iter()
+            .any(|n| n.contains("`outside.keep` keeps the old output column name")),
+        "{notes:#?}"
+    );
+    assert!(
+        notes
+            .iter()
+            .any(|n| n.starts_with("`app.v` is restated by this plan")),
+        "{notes:#?}"
+    );
+    assert!(
+        !notes.iter().any(|n| n.contains("`app.v` keeps")),
+        "{notes:#?}"
+    );
+}
+
+/// The negative half of DEC-3325.13: nothing but the exact module marks a
+/// view restated. A same-named view in another schema, a function of the
+/// view's name, a view the plan only drops (excused before this) and a plan
+/// that restates no module all leave the sentence as it was.
+#[test]
+fn only_the_restated_module_itself_changes_the_view_sentence() {
+    use pbps_model::ModuleKind::{Function, View};
+    let old = "keeps its old output column name as an alias";
+    let report = || pbps_db::impact::ImpactReport {
+        carried: vec![carried_view("view app.v", "app", "v")],
+        ..Default::default()
+    };
+    for changes in [
+        vec![altering(View, "other.v")],
+        vec![altering(Function, "app.v()")],
+        vec![],
+    ] {
+        let changes = pbps_model::ChangeSet { changes };
+        let mut r = report();
+        mark_restated_referrers(&mut r, &changes.touched_modules());
+        assert!(r.restated.is_empty(), "{:#?}", changes.changes);
+        let notes = crate::engine::impact_notes(pbps_db::Driver::Postgres, &r);
+        assert!(notes.iter().any(|n| n.contains(old)), "{notes:#?}");
+        assert!(
+            !notes.iter().any(|n| n.contains("is restated")),
+            "{notes:#?}"
+        );
+    }
+    // A report never read against a plan says nothing about one.
+    let notes = crate::engine::impact_notes(pbps_db::Driver::Postgres, &report());
+    assert!(notes.iter().any(|n| n.contains(old)), "{notes:#?}");
+    // A carried object that is not a view is not marked into the new sentence
+    // even when the plan restates the module it names.
+    let trigger = pbps_db::impact::Referrer {
+        kind: "trigger".to_owned(),
+        removed_with: Some((pbps_model::ModuleKind::Trigger, "app.t.tg".parse().unwrap())),
+        ..referrer("trigger", "trigger tg on table app.t", None)
+    };
+    let mut r = pbps_db::impact::ImpactReport {
+        carried: vec![trigger],
+        ..Default::default()
+    };
+    let changes = pbps_model::ChangeSet {
+        changes: vec![altering(pbps_model::ModuleKind::Trigger, "app.t.tg")],
+    };
+    mark_restated_referrers(&mut r, &changes.touched_modules());
+    let notes = crate::engine::impact_notes(pbps_db::Driver::Postgres, &r);
+    assert!(notes.iter().any(|n| n.contains(old)), "{notes:#?}");
+    assert!(
+        !notes.iter().any(|n| n.contains("is restated")),
+        "{notes:#?}"
+    );
+}
+
 /// The negative half of #823: only the exact typed module excuses a
 /// carried referrer. A view of the same name in another schema, a
 /// function dropped under the view's name, and a carried object the engine

@@ -1128,11 +1128,13 @@ pub(crate) async fn preflight<D: crate::engine::ApplySession>(
     // own first statement removes the obstacle.
     let dropped = dropped_referrer_names(&plan.changes);
     let dropped_modules = dropped_modules(&plan.changes);
+    let touched = plan.changes.touched_modules();
 
     let mut blocked = Vec::new();
     for target in rename_targets {
         let mut report = dialect.rename_report(conn, target).await?;
         excuse_dropped_referrers(&mut report, &dropped, &dropped_modules);
+        mark_restated_referrers(&mut report, &touched);
         if report.is_empty() {
             continue;
         }
@@ -1296,6 +1298,24 @@ pub(super) fn excuse_dropped_referrers(
             .as_ref()
             .is_none_or(|key| !dropped_modules.contains(key))
     });
+}
+
+/// Records which carried referrers this plan itself rebuilds, for the notes
+/// that say what a rename keeps (DEC-3325.13). The set is the one DEC-3325.11
+/// uses to excuse a module a rename rewrote, so what is called restated here
+/// is what the plan-time refusal calls restated.
+pub(super) fn mark_restated_referrers(
+    report: &mut pbps_db::impact::ImpactReport,
+    touched: &BTreeSet<&pbps_model::ModuleId>,
+) {
+    report.restated = report
+        .carried
+        .iter()
+        .filter_map(|r| r.removed_with.as_ref())
+        .map(|(_, id)| id)
+        .filter(|id| touched.contains(id))
+        .cloned()
+        .collect();
 }
 
 /// Every module this plan drops outright, by its full typed identity. A
