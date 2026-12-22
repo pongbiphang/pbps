@@ -28,6 +28,7 @@ Shapes:
     add-column     N tables, one column added to each
     create-tables  an empty project, N tables declared
     drop-tables    N tables, every one dropped (the intent is recorded)
+    delete-rows    N tables in a chain of foreign keys, one declared row removed from each
 
 What is timed is one operation, the same for every sample of a row: a `plan`
 of the project as committed plus the declared change, **assigning the
@@ -139,6 +140,27 @@ def drop_tables(n):
     return Fixture(tables(n).base, removed=list(tables(n).base), intent=intent)
 
 
+def delete_rows(n):
+    """N tables, each referencing the next, each declaring two rows, then one.
+
+    The names stay unspelled to one width (`t0`..`t1199`): how they sort was
+    what made the cost of ordering the rows jump between 1,000 and 1,200 tables
+    (#3611).
+    """
+
+    def text(i, rows):
+        extra = ""
+        if i + 1 < n:
+            extra += f"foreign_keys:\n  fk_{i}:\n    columns: [c0]\n    references: main.t{i + 1}(id)\n"
+        body = "".join(f"    {k}: {{c0: 1}}\n" for k in rows)
+        return table_text(f"t{i}", extra + f"data:\n  mode: exact\n  rows:\n{body}")
+
+    return Fixture(
+        {f"main.t{i}.yml": text(i, (1, 2)) for i in range(n)},
+        changed={f"main.t{i}.yml": text(i, (2,)) for i in range(n)},
+    )
+
+
 # name -> (generator, default sizes). The sizes keep a default run to a few
 # minutes on a build whose `plan` is near linear, and to a bounded time on one
 # that is not: the three shapes with a change to find cost the most per
@@ -150,6 +172,7 @@ SHAPES = {
     "add-column": (add_column, (400, 800, 1600)),
     "create-tables": (create_tables, (400, 800, 1600)),
     "drop-tables": (drop_tables, (400, 800, 1600)),
+    "delete-rows": (delete_rows, (400, 800, 1600)),
 }
 
 

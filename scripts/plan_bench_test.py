@@ -161,6 +161,21 @@ class Fixtures(unittest.TestCase):
             ["intent", "--drop-table", "main.t0", "benchmark", "--drop-table", "main.t1", "benchmark"],
         )
 
+    def test_delete_rows_chains_the_tables_and_removes_one_declared_row_from_each(self):
+        fixture = pb.delete_rows(3)
+        self.assertEqual(sorted(fixture.changed), sorted(fixture.base))
+        for i in range(3):
+            name = f"main.t{i}.yml"
+            self.assertEqual(fixture.base[name].count("c0: 1}"), 2, name)
+            self.assertEqual(fixture.changed[name].count("c0: 1}"), 1, name)
+            # Each table references the next; the last references nothing.
+            self.assertEqual(fixture.base[name].count(f"references: main.t{i + 1}(id)"), 1 if i < 2 else 0, name)
+        self.assertEqual((fixture.removed, fixture.intent), ([], []))
+
+    def test_delete_rows_names_are_not_padded_to_one_width(self):
+        self.assertIn("main.t10.yml", pb.delete_rows(11).base)
+        self.assertNotIn("main.t010.yml", pb.delete_rows(11).base)
+
     def test_every_shape_has_a_generator_and_three_increasing_default_sizes(self):
         for name, (generator, sizes) in pb.SHAPES.items():
             with self.subTest(shape=name):
