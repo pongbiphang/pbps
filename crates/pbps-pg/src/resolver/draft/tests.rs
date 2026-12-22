@@ -1292,3 +1292,18 @@ fn place(staging: &mut Staging, available: impl Fn(&BTreeSet<(String, String)>) 
     }
     staging.steps.retain(|step| !omitted.contains(&step.name));
 }
+
+/// A drafted `SET (...)` holds what a user set: the column read asks for the
+/// options through the one expression that leaves the engine's own key out
+/// (DEC-3624.1), and never for the stored array as it is. The expression is
+/// pinned on the servers by the unheld-properties census's live test.
+#[test]
+fn the_column_read_leaves_the_engines_own_option_key_out() {
+    let own = crate::catalog::own_column_options!("a.attoptions");
+    assert!(own.contains("<> 'pg_attver'"), "{own}");
+    assert!(COLUMNS.contains(&format!("{own} AS options")), "{COLUMNS}");
+    assert!(
+        !COLUMNS.contains("array_to_string(a.attoptions"),
+        "{COLUMNS}"
+    );
+}

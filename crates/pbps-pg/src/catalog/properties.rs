@@ -34,25 +34,6 @@ pub(super) const QUERY: &str = concat!(
     UNION
     SELECT d.classid, d.objid FROM extension_members e JOIN pg_catalog.pg_depend d
       ON d.refclassid = e.classid AND d.refobjid = e.objid AND d.deptype IN ('i', 'a')
-), engine_keys(key) AS (
-    -- The column option keys the engine writes by itself: the keys every column
-    -- of every system view carries. No statement sets a column option on a view
-    -- (measured on 16.16 and 18.6), so a key all of them hold is not the user's.
-    -- A server with no system view columns has no group at all, so it has no
-    -- engine key: the rule never says "everything is the engine's".
-    SELECT pg_catalog.split_part(o, '=', 1)
-      FROM (SELECT a.attoptions
-              FROM pg_catalog.pg_class c
-              JOIN pg_catalog.pg_attribute a ON a.attrelid = c.oid AND a.attnum > 0
-             WHERE c.relkind = 'v' AND c.oid < 16384
-               AND c.relnamespace = 'pg_catalog'::pg_catalog.regnamespace) s,
-           pg_catalog.unnest(s.attoptions) o
-     GROUP BY 1
-    HAVING pg_catalog.count(*) = (SELECT pg_catalog.count(*)
-              FROM pg_catalog.pg_class c
-              JOIN pg_catalog.pg_attribute a ON a.attrelid = c.oid AND a.attnum > 0
-             WHERE c.relkind = 'v' AND c.oid < 16384
-               AND c.relnamespace = 'pg_catalog'::pg_catalog.regnamespace)
 ), relations(oid, relkind, relpersistence) AS (
     SELECT c.oid, c.relkind, c.relpersistence
       FROM pg_catalog.pg_class c JOIN pg_catalog.pg_namespace n ON n.oid = c.relnamespace
@@ -73,16 +54,14 @@ pub(super) const QUERY: &str = concat!(
       FROM pg_catalog.pg_index x JOIN relations r ON r.oid = x.indexrelid
      WHERE x.indisclustered
     UNION ALL
-    -- S3: column options such as n_distinct, without the keys the engine writes
-    -- itself (#3624), in their stored order. A column left with none is not reported.
+    -- S3: column options such as n_distinct, without the key the engine writes
+    -- itself (DEC-3624.1), in their stored order. A column left with none is
+    -- not reported.
     SELECT 'column options', 'pg_catalog.pg_class'::regclass, a.attrelid, a.attnum::int4, kept.opts
       FROM pg_catalog.pg_attribute a JOIN relations r ON r.oid = a.attrelid
-     CROSS JOIN LATERAL (
-           SELECT pg_catalog.array_to_string(ARRAY(
-                    SELECT u.o FROM pg_catalog.unnest(a.attoptions) WITH ORDINALITY u(o, n)
-                     WHERE pg_catalog.split_part(u.o, '=', 1)
-                           NOT IN (SELECT key FROM engine_keys)
-                     ORDER BY u.n), ', ') AS opts) kept
+     CROSS JOIN LATERAL (SELECT "#,
+    own_column_options!("a.attoptions"),
+    r#" AS opts) kept
      WHERE a.attnum > 0 AND NOT a.attisdropped AND r.relkind IN ('r', 'p')
        AND a.attoptions IS NOT NULL AND kept.opts <> ''
     UNION ALL
@@ -552,9 +531,16 @@ mod tests {
                 "index `app.s2_v` is the one CLUSTER follows",
                 Some("s2"),
             ),
+            // The catalog write stores what 16.16, 17.12 and 18.7 store on every
+            // column by themselves, the engine's key before the user's own
+            // (DEC-3624.1). The pinned servers refuse the word in `SET`, so
+            // the row is written as those servers write it; a superuser may.
             (
                 "CREATE TABLE app.s3 (id int PRIMARY KEY, v int);
-                 ALTER TABLE app.s3 ALTER COLUMN v SET (n_distinct = 100)",
+                 ALTER TABLE app.s3 ALTER COLUMN v SET (n_distinct = 100);
+                 UPDATE pg_catalog.pg_attribute
+                    SET attoptions = ARRAY['pg_attver=22107464'] || coalesce(attoptions, '{}')
+                  WHERE attrelid = 'app.s3'::regclass AND attnum > 0",
                 "`app.s3.v` has the options `n_distinct=100`",
                 Some("s3"),
             ),
@@ -730,12 +716,12 @@ mod tests {
                 );
             }
         }
-        // A column that holds no option is not reported, and the one that holds
-        // `n_distinct` is reported alone (#3624): a server that writes a key of
-        // its own into every column adds no line for the others.
+        // A column that holds only the engine's key is not reported, and the one
+        // that holds `n_distinct` beside it is reported with `n_distinct` alone
+        // (DEC-3624.1).
         assert!(
             !notices.contains("`app.s3.id`"),
-            "{variable}: a column with no option drew a notice:\n{notices}"
+            "{variable}: a column the user set nothing on drew a notice:\n{notices}"
         );
         assert_eq!(
             pulled
