@@ -2740,7 +2740,8 @@ recorded, so run the same command again" was true only of the first case.
   (`identity tree `.pbps/ids` is inconsistent: ... appears in parent.json and
   parent_old.json`, exit 1 from every command;
   `an_old_copy_beside_its_new_identity_file_is_refused_by_the_next_command`) and the
-  remedy is to delete the old file.
+  remedy is to delete the old file: the same test deletes it, and the next rename is
+  then recorded.
 - **Not changed:** the writer does not undo a placed file. A write that stops between
   two files is finished by the next command, as DEC-3325.3 says; this only stops the
   message from saying otherwise.

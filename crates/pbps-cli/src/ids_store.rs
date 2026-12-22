@@ -438,8 +438,10 @@ impl TreeWrite {
     /// first file is placed, and takes away only what is still pending after it.
     /// Nothing here undoes anything, so a `?` added later cannot skip the undo.
     fn stage_and_place(&self, staged: &mut Staged, progress: &mut Progress) -> anyhow::Result<()> {
-        // Each temp file and the destination it is renamed to.
-        let mut files: Vec<(PathBuf, PathBuf)> = Vec::new();
+        // Each file's path under the identity directory, its temp file and the
+        // destination that is renamed to. The path travels with the pair, so that
+        // what `progress` records as placed is the file that was placed.
+        let mut files: Vec<(&String, PathBuf, PathBuf)> = Vec::new();
         // Names a temp file or an aside must not take: every planned
         // destination and each of its ancestors (a declaration may be called
         // like the temp file of another: `.pbps-tmp0-<digest>-<token>/b.yml`), on top
@@ -482,7 +484,7 @@ impl TreeWrite {
             // fail (no space, an I/O error), and the undo must find what the
             // call may have left.
             staged.temp(&tmp);
-            files.push((tmp.clone(), path));
+            files.push((rel, tmp.clone(), path));
             if let Err(e) = write_staged(&tmp, text) {
                 // Not this write's file: the undo must leave it.
                 if e.kind() == std::io::ErrorKind::AlreadyExists {
@@ -491,7 +493,7 @@ impl TreeWrite {
                 return Err(e).with_context(|| format!("cannot write `{}`", tmp.display()));
             }
         }
-        for ((tmp, path), rel) in files.iter().zip(self.files.keys()) {
+        for (rel, tmp, path) in &files {
             // A directory the new file takes the place of (a move the other
             // way round).
             if entry(path)?.is_some_and(|m| m.is_dir()) {
@@ -504,11 +506,11 @@ impl TreeWrite {
             // moved, as after a crash); the rest of the temp files go, and the
             // directory the next file was to replace is put back.
             staged.placed(tmp);
-            progress.placed.push(rel.clone());
+            progress.placed.push((*rel).clone());
         }
         staged.commit();
         progress.placement_done = true;
-        let placed: Vec<&PathBuf> = files.iter().map(|(_, path)| path).collect();
+        let placed: Vec<&PathBuf> = files.iter().map(|(_, _, path)| path).collect();
         let asides = staged.asides();
         for rel in &self.removals {
             // What was set aside is removed where it went. The aside was made
