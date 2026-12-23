@@ -278,6 +278,14 @@ fn a_declaration_whose_file_moved_is_written_at_its_new_path_and_the_old_one_rem
         ["sales/client.json"]
     );
     assert_eq!(write.removals, ["dbo/customer.json"]);
+    // The old path is paired with the file that now holds its object (#3637).
+    assert_eq!(
+        write.moved,
+        BTreeMap::from([(
+            "dbo/customer.json".to_owned(),
+            "sales/client.json".to_owned()
+        )])
+    );
     // The mapping is unchanged, so only the declaration moved.
     write.apply().unwrap();
     assert_eq!(
@@ -383,6 +391,9 @@ fn a_table_that_becomes_a_partition_moves_into_its_parents_file_and_back() {
     );
     let write = plan(&project, &alone, &inside).unwrap();
     assert_eq!(write.removals, ["dbo/child.json"]);
+    // Negative: a child's file goes into its parent's, which is not a file that
+    // moved: no old path is paired, so none is ever named as a copy.
+    assert!(write.moved.is_empty(), "{:?}", write.moved);
     assert_eq!(
         write.files.keys().collect::<Vec<_>>(),
         ["dbo/customer.json"]
@@ -2484,6 +2495,7 @@ fn a_failure_after_the_first_placed_file_keeps_it_and_undoes_only_what_is_pendin
         Some(&Written::Partly {
             placed: vec!["a.json".to_owned()],
             pending: vec!["c.json".to_owned()],
+            old: OldCopies::default(),
         })
     );
     let error = format!("{failure:#}");
@@ -3357,7 +3369,10 @@ fn a_removal_that_fails_after_every_file_is_placed_names_the_old_copy_that_stand
     assert_eq!(
         written_of(&failure),
         Some(&Written::Whole {
-            unremoved: vec!["stuck.json".to_owned()],
+            old: OldCopies {
+                stand: vec!["stuck.json".to_owned()],
+                unread: vec![],
+            },
         })
     );
     assert!(
@@ -3403,12 +3418,126 @@ fn an_alias_of_a_placed_file_is_never_named_as_an_old_copy_to_delete() {
     assert_eq!(
         written_of(&failure),
         Some(&Written::Whole {
-            unremoved: vec!["stuck.json".to_owned()],
+            old: OldCopies {
+                stand: vec!["stuck.json".to_owned()],
+                unread: vec![],
+            },
         })
     );
     // Negative: the placed file is intact.
     assert_eq!(
         std::fs::read_to_string(dir.join("real/x.json")).unwrap(),
         "new"
+    );
+}
+
+/// The partial-placement write of the test above, with `old.json` the old path of the
+/// file `moved_to` and standing in the tree.
+fn partial_write_with_a_moved_file(dir: &Path, moved_to: &str) -> TreeWrite {
+    std::fs::create_dir_all(dir.join("a.json")).unwrap();
+    std::fs::write(dir.join("a.json/a.json"), "old a").unwrap();
+    std::fs::create_dir_all(dir.join("c.json")).unwrap();
+    std::fs::write(dir.join("c.json/c.json"), "old c").unwrap();
+    std::fs::write(dir.join("old.json"), "the file that moved").unwrap();
+    TreeWrite {
+        dir: dir.to_owned(),
+        files: [
+            ("a.json".to_owned(), "new a".to_owned()),
+            ("c.json".to_owned(), "new c".to_owned()),
+        ]
+        .into(),
+        removals: vec![
+            "a.json/a.json".to_owned(),
+            "c.json/c.json".to_owned(),
+            "old.json".to_owned(),
+        ],
+        moved: [("old.json".to_owned(), moved_to.to_owned())].into(),
+        ..TreeWrite::default()
+    }
+}
+
+#[test]
+fn a_partial_stop_names_the_old_copy_of_a_file_it_already_placed() {
+    let project = project("partial-names-old-copy");
+    let dir = project.ids_dir();
+    let write = partial_write_with_a_moved_file(&dir, "a.json");
+    fail_set_aside_number(2);
+    let failure = write.apply().unwrap_err();
+    assert_eq!(
+        written_of(&failure),
+        Some(&Written::Partly {
+            placed: vec!["a.json".to_owned()],
+            pending: vec!["c.json".to_owned()],
+            old: OldCopies {
+                stand: vec!["old.json".to_owned()],
+                unread: vec![],
+            },
+        })
+    );
+    // Both copies are on disk, as the message says.
+    assert!(dir.join("old.json").exists());
+}
+
+#[test]
+fn a_partial_stop_never_names_the_only_copy_of_a_file_still_pending() {
+    let project = project("partial-pending-only-copy");
+    let dir = project.ids_dir();
+    // `old.json` moved to `c.json`, which was not placed: it is the only copy.
+    let write = partial_write_with_a_moved_file(&dir, "c.json");
+    fail_set_aside_number(2);
+    let failure = write.apply().unwrap_err();
+    match written_of(&failure) {
+        Some(Written::Partly { old, .. }) => assert_eq!(old, &OldCopies::default()),
+        other => panic!("{other:?}"),
+    }
+}
+
+#[cfg(unix)]
+#[test]
+fn an_old_copy_in_a_directory_that_cannot_be_searched_is_named_as_one_that_may_stand() {
+    use std::os::unix::fs::PermissionsExt;
+    let project = project("old-copy-unreadable");
+    let dir = project.ids_dir();
+    std::fs::create_dir_all(dir.join("locked")).unwrap();
+    std::fs::write(dir.join("locked/old.json"), "old").unwrap();
+    // The removal cannot enter the directory, and neither can the question.
+    std::fs::set_permissions(dir.join("locked"), std::fs::Permissions::from_mode(0o000)).unwrap();
+    let write = TreeWrite {
+        dir: dir.clone(),
+        files: [("new.json".to_owned(), "new".to_owned())].into(),
+        removals: vec!["locked/old.json".to_owned()],
+        ..TreeWrite::default()
+    };
+    let failure = write.apply().unwrap_err();
+    std::fs::set_permissions(dir.join("locked"), std::fs::Permissions::from_mode(0o755)).unwrap();
+    assert_eq!(
+        written_of(&failure),
+        Some(&Written::Whole {
+            old: OldCopies {
+                stand: vec![],
+                unread: vec!["locked/old.json".to_owned()],
+            },
+        }),
+        "{failure:#}"
+    );
+}
+
+#[test]
+fn an_old_copy_that_is_truly_gone_is_not_named() {
+    let project = project("old-copy-gone");
+    let dir = project.ids_dir();
+    std::fs::create_dir_all(&dir).unwrap();
+    let write = TreeWrite {
+        dir,
+        files: [("new.json".to_owned(), "new".to_owned())].into(),
+        removals: vec!["gone.json".to_owned()],
+        ..TreeWrite::default()
+    };
+    let failure = write.apply().unwrap_err();
+    assert_eq!(
+        written_of(&failure),
+        Some(&Written::Whole {
+            old: OldCopies::default(),
+        })
     );
 }

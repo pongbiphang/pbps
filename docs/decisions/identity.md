@@ -2752,3 +2752,32 @@ recorded, so run the same command again" was true only of the first case.
 - **Not changed:** the writer does not undo a placed file. A write that stops between
   two files is finished by the next command, as DEC-3325.3 says; this only stops the
   message from saying otherwise.
+
+<a id="dec-3637-1"></a>
+
+**DEC-3637.1. The message after a failed identity write names what it records, and every
+old copy that may stand.** Issue #3637, on DEC-3497.1.
+
+- **Words follow the command.** A command whose intents are all renames the walk carries
+  says "rename", as it always did; any other intent (a drop, a requirement) or a mix says
+  "decision" (`rename_files::Records`). Pinned by
+  `a_command_that_records_more_than_renames_does_not_say_rename` and
+  `the_words_follow_the_intents_of_the_command`.
+- **An old copy the filesystem cannot be asked about is named.** Only a path the
+  filesystem says is absent (`NotFound`) is left out of the old copies; any other error
+  (measured on Linux: a directory without search permission fails the removal and the
+  question alike) names it as one that may still stand. Pinned by
+  `an_old_copy_in_a_directory_that_cannot_be_searched_is_named_as_one_that_may_stand` and
+  `an_old_copy_that_is_truly_gone_is_not_named`.
+- **A partial stop names the old copies of the files already placed.** The plan pairs each
+  old path with the file that now holds its object (`TreeWrite::moved`); no removal has run
+  when placement stops, so the old copy of a placed file stands beside it and the retry is
+  refused at the read of the tree (DEC-3497.1) until it is deleted. The old path of a file
+  still pending is the only copy and is never named. A child's file that goes into its
+  parent's is not a moved file and pairs nothing. Pinned by
+  `a_partial_stop_names_the_old_copy_of_a_file_it_already_placed`,
+  `a_partial_stop_never_names_the_only_copy_of_a_file_still_pending` and the pairing
+  assertions of `a_declaration_whose_file_moved_is_written_at_its_new_path_and_the_old_one_removed`.
+- **Limit.** The stop is injected only by the test seam; the end-to-end retry after deleting
+  the named copy is the state `an_old_copy_beside_its_new_identity_file_is_refused_by_the_next_command`
+  builds by hand.

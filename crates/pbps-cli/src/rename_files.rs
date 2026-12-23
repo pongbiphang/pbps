@@ -581,7 +581,7 @@ pub(crate) fn carry_answers(
     };
     let report = apply_rewrite(rewrite)?;
     output::or_unanswerable("plan", quiet, "identity.unwritable", tree.apply())
-        .map_err(|error| identity_failed(Some(&report), error))?;
+        .map_err(|error| identity_failed(Some(&report), error, Records::Renames))?;
     Ok(Carry::Recorded(report))
 }
 
@@ -597,11 +597,15 @@ pub(crate) fn carry_answers(
 ///   renames that are (DEC-3325.3), so the command is repeated with only the others.
 /// - All placed: the failure came after, every rename is recorded, and what is left
 ///   to do is what the error names, with the old copy of a moved file to delete.
-pub(crate) fn identity_failed(report: Option<&Report>, error: anyhow::Error) -> anyhow::Error {
+pub(crate) fn identity_failed(
+    report: Option<&Report>,
+    error: anyhow::Error,
+    records: Records,
+) -> anyhow::Error {
     let declared: Vec<PathBuf> = report
         .map(|report| report.written.clone())
         .unwrap_or_default();
-    let Some(said) = identity_failure(&declared, &error) else {
+    let Some(said) = identity_failure(&declared, &error, records) else {
         return error;
     };
     eprint!(
@@ -611,16 +615,70 @@ pub(crate) fn identity_failed(report: Option<&Report>, error: anyhow::Error) -> 
     anyhow::anyhow!("the identity files could not be written")
 }
 
+/// What a command's identity write records, for the words of its failure: the
+/// command that only renames says "rename", as it always did; any other intent
+/// (a drop, a requirement) or a mix says "decision", which is true of all of them
+/// (#3637).
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub(crate) enum Records {
+    Renames,
+    Decisions,
+}
+
+impl Records {
+    /// `Renames` only where every intent is a rename the walk carries.
+    pub(crate) fn of(intents: &[Intent]) -> Self {
+        if !intents.is_empty() && intents.iter().all(|i| Renamed::of(i).is_some()) {
+            Self::Renames
+        } else {
+            Self::Decisions
+        }
+    }
+
+    fn noun(self) -> &'static str {
+        match self {
+            Self::Renames => "rename",
+            Self::Decisions => "decision",
+        }
+    }
+}
+
 /// The sentence for a failed identity write after `declared` were written, or
 /// `None` where the bare error says all there is.
-fn identity_failure(declared: &[PathBuf], error: &anyhow::Error) -> Option<String> {
-    use crate::ids_store::Written;
+fn identity_failure(
+    declared: &[PathBuf],
+    error: &anyhow::Error,
+    records: Records,
+) -> Option<String> {
+    use crate::ids_store::{OldCopies, Written};
+    let noun = records.noun();
     let list = |names: &[String]| {
         names
             .iter()
             .map(|name| output::shown_path(name, cfg!(windows)))
             .collect::<Vec<_>>()
             .join(", ")
+    };
+    // The old copies a stopped write leaves: what the filesystem says stands, and
+    // what it could not be asked about, which may.
+    let old_copies = |old: &OldCopies| {
+        let mut said = String::new();
+        if !old.stand.is_empty() {
+            said.push_str(&format!(
+                "; the old copies of the files that moved still stand: {}; delete them, \
+                 since the next read names each as a duplicate of its new file",
+                list(&old.stand)
+            ));
+        }
+        if !old.unread.is_empty() {
+            said.push_str(&format!(
+                "; the old copies of the files that moved could not be inspected and may \
+                 still stand: {}; delete any that does, since the next read names each as a \
+                 duplicate of its new file",
+                list(&old.unread)
+            ));
+        }
+        said
     };
     let mut said = format!("{error:#}");
     if !declared.is_empty() {
@@ -629,27 +687,33 @@ fn identity_failure(declared: &[PathBuf], error: &anyhow::Error) -> Option<Strin
     }
     match crate::ids_store::written_of(error) {
         Some(Written::Nothing) if !declared.is_empty() => {
-            said.push_str("; the rename is not recorded, so run the same command again");
+            said.push_str(&format!(
+                "; the {noun} is not recorded, so run the same command again"
+            ));
         }
         Some(Written::Nothing) => return None,
-        Some(Written::Partly { placed, pending }) => said.push_str(&format!(
-            "; identity files written: {}; not written: {}; the renames in the written files \
-             are recorded, so run the command again with only the renames not yet recorded",
-            list(placed),
-            list(pending)
-        )),
-        Some(Written::Whole { unremoved }) => {
-            said.push_str(
-                "; every identity file is written, so the rename is recorded and there is \
-                 nothing to run again",
-            );
-            if !unremoved.is_empty() {
-                said.push_str(&format!(
-                    "; the old copies of the files that moved still stand: {}; delete them, \
-                     since the next read names each as a duplicate of its new file",
-                    list(unremoved)
-                ));
-            }
+        Some(Written::Partly {
+            placed,
+            pending,
+            old,
+        }) => {
+            said.push_str(&format!(
+                "; identity files written: {}; not written: {}; the {noun}s in the written \
+                 files are recorded, so run the command again with only the {noun}s not yet \
+                 recorded",
+                list(placed),
+                list(pending)
+            ));
+            // Before that retry: it is refused at the read of the tree while an old
+            // copy stands beside its new file.
+            said.push_str(&old_copies(old));
+        }
+        Some(Written::Whole { old }) => {
+            said.push_str(&format!(
+                "; every identity file is written, so the {noun} is recorded and there is \
+                 nothing to run again"
+            ));
+            said.push_str(&old_copies(old));
         }
         // An error that did not come from the identity writer says nothing about
         // how far it got, and neither does this.
@@ -1682,13 +1746,21 @@ mod tests {
 
     /// What a caller says of a write that stopped as `written` after `declared`.
     fn said_after(declared: &[&str], written: Option<crate::ids_store::Written>) -> Option<String> {
+        said_for(Records::Renames, declared, written)
+    }
+
+    fn said_for(
+        records: Records,
+        declared: &[&str],
+        written: Option<crate::ids_store::Written>,
+    ) -> Option<String> {
         let declared: Vec<PathBuf> = declared.iter().map(PathBuf::from).collect();
         let cause = anyhow::anyhow!("cannot create `ids`");
         let error = match written {
             Some(written) => crate::ids_store::stopped(cause, written),
             None => cause,
         };
-        identity_failure(&declared, &error)
+        identity_failure(&declared, &error, records)
     }
 
     #[test]
@@ -1713,6 +1785,7 @@ mod tests {
             Some(Written::Partly {
                 placed: vec!["child.json".to_owned()],
                 pending: vec!["parent.json".to_owned()],
+                old: Default::default(),
             }),
         )
         .unwrap();
@@ -1729,6 +1802,7 @@ mod tests {
             Some(Written::Partly {
                 placed: vec!["a.json".to_owned()],
                 pending: vec!["b.json".to_owned()],
+                old: Default::default(),
             }),
         )
         .unwrap();
@@ -1745,7 +1819,10 @@ mod tests {
         let said = said_after(
             &[],
             Some(Written::Whole {
-                unremoved: vec!["old.json".to_owned()],
+                old: crate::ids_store::OldCopies {
+                    stand: vec!["old.json".to_owned()],
+                    unread: vec![],
+                },
             }),
         )
         .unwrap();
@@ -1757,7 +1834,13 @@ mod tests {
              new file"
         );
         // Negative: with nothing left standing it names no copy.
-        let clean = said_after(&[], Some(Written::Whole { unremoved: vec![] })).unwrap();
+        let clean = said_after(
+            &[],
+            Some(Written::Whole {
+                old: Default::default(),
+            }),
+        )
+        .unwrap();
         assert!(!clean.contains("old copies"), "{clean}");
     }
 
@@ -1766,5 +1849,72 @@ mod tests {
         assert_eq!(said_after(&[], None), None);
         let said = said_after(&["schema/a.yml"], None).unwrap();
         assert_eq!(said, "cannot create `ids`; already written: schema/a.yml");
+    }
+
+    #[test]
+    fn a_command_that_records_more_than_renames_does_not_say_rename() {
+        use crate::ids_store::{OldCopies, Written};
+        let partly = Written::Partly {
+            placed: vec!["a.json".to_owned()],
+            pending: vec!["b.json".to_owned()],
+            old: OldCopies::default(),
+        };
+        let whole = Written::Whole {
+            old: OldCopies::default(),
+        };
+        for written in [Written::Nothing, partly.clone(), whole.clone()] {
+            let said = said_for(Records::Decisions, &["schema/a.yml"], Some(written)).unwrap();
+            assert!(!said.contains("rename"), "{said}");
+            assert!(said.contains("decision"), "{said}");
+        }
+        // Negative: a rename-only batch reads as it did.
+        for written in [Written::Nothing, partly, whole] {
+            let said = said_for(Records::Renames, &["schema/a.yml"], Some(written)).unwrap();
+            assert!(said.contains("rename"), "{said}");
+            assert!(!said.contains("decision"), "{said}");
+        }
+    }
+
+    #[test]
+    fn the_words_follow_the_intents_of_the_command() {
+        let table = Intent::RenameTable {
+            from: "app.a".parse().unwrap(),
+            to: "app.b".parse().unwrap(),
+        };
+        let drop = Intent::DropRole {
+            role: "r".into(),
+            reason: "gone".parse().unwrap(),
+        };
+        assert_eq!(Records::of(std::slice::from_ref(&table)), Records::Renames);
+        assert_eq!(Records::of(std::slice::from_ref(&drop)), Records::Decisions);
+        assert_eq!(Records::of(&[table, drop]), Records::Decisions);
+        assert_eq!(Records::of(&[]), Records::Decisions);
+    }
+
+    #[test]
+    fn a_partial_stop_names_the_old_copies_to_delete_before_the_retry() {
+        use crate::ids_store::{OldCopies, Written};
+        let said = said_after(
+            &[],
+            Some(Written::Partly {
+                placed: vec!["new.json".to_owned()],
+                pending: vec!["b.json".to_owned()],
+                old: OldCopies {
+                    stand: vec!["old.json".to_owned()],
+                    unread: vec!["locked/x.json".to_owned()],
+                },
+            }),
+        )
+        .unwrap();
+        assert!(
+            said.ends_with(
+                "only the renames not yet recorded; the old copies of the files that moved \
+                 still stand: old.json; delete them, since the next read names each as a \
+                 duplicate of its new file; the old copies of the files that moved could not \
+                 be inspected and may still stand: locked/x.json; delete any that does, since \
+                 the next read names each as a duplicate of its new file"
+            ),
+            "{said}"
+        );
     }
 }

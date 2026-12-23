@@ -365,6 +365,11 @@ pub(crate) struct TreeWrite {
     /// parents before what they hold. Always empty where case is significant:
     /// there another spelling is another path, and the file moves.
     respell: Vec<String>,
+    /// For each old path in `removals` that held a file's content, the path under
+    /// `files` that now holds it: the old path is a copy of that file once it is
+    /// placed, and the only copy until then (#3637). A removal with no file to
+    /// take its content (a dropped file) is not here.
+    moved: BTreeMap<String, String>,
     /// Whether the filesystem holding the tree folds case, as the plan decided.
     key: PathKey,
 }
@@ -1053,17 +1058,45 @@ pub(crate) enum Written {
     /// No file was placed, and what was staged is taken away: the tree is as it was.
     Nothing,
     /// Some files are in place and the others are as they were, by path under the
-    /// identity directory.
+    /// identity directory. `old` are the old copies of the files already placed that
+    /// moved: the retry is refused at the read of the tree until they are deleted.
+    /// The old path of a file still pending is its only copy and is never in it.
     Partly {
         placed: Vec<String>,
         pending: Vec<String>,
+        old: OldCopies,
     },
     /// Every file is in place and the failure came after: removing what moved, a
-    /// leftover aside or a respelling. `unremoved` are the old copies of the files
-    /// that moved that the write established and that still stand, where they
-    /// stand (relative to the identity directory when inside it): never a path the
-    /// write could not tell from a file it placed.
-    Whole { unremoved: Vec<String> },
+    /// leftover aside or a respelling. `old` are the old copies of the files that
+    /// moved that the write established, where they stand (relative to the identity
+    /// directory when inside it): never a path the write could not tell from a file
+    /// it placed.
+    Whole { old: OldCopies },
+}
+
+/// The old copies a stopped write may leave beside the files that replaced them.
+#[derive(Debug, Clone, Default, PartialEq, Eq)]
+pub(crate) struct OldCopies {
+    /// The filesystem says they stand.
+    pub stand: Vec<String>,
+    /// The filesystem could not be asked (a directory that cannot be searched):
+    /// they may stand. Only a path the filesystem says is absent is left out.
+    pub unread: Vec<String>,
+}
+
+impl OldCopies {
+    fn of<'a>(dir: &Path, paths: impl Iterator<Item = &'a Path>) -> Self {
+        let mut out = Self::default();
+        for path in paths {
+            let shown = path.strip_prefix(dir).unwrap_or(path).display().to_string();
+            match std::fs::symlink_metadata(path) {
+                Ok(_) => out.stand.push(shown),
+                Err(e) if e.kind() == std::io::ErrorKind::NotFound => {}
+                Err(_) => out.unread.push(shown),
+            }
+        }
+        out
+    }
 }
 
 /// How far a write got, kept while it runs.
@@ -1082,21 +1115,15 @@ impl Progress {
     fn written(&self, write: &TreeWrite) -> Written {
         if self.placement_done {
             // Old copies the write established and has not removed, named where they
-            // stand (an aside, when the old path was set aside) and only if they do.
-            let unremoved = self
-                .old_copies
-                .iter()
-                .filter(|(rel, path)| {
-                    !self.removed.contains(rel) && std::fs::symlink_metadata(path).is_ok()
-                })
-                .map(|(_, path)| {
-                    path.strip_prefix(&write.dir)
-                        .unwrap_or(path)
-                        .display()
-                        .to_string()
-                })
-                .collect();
-            return Written::Whole { unremoved };
+            // stand (an aside, when the old path was set aside).
+            let old = OldCopies::of(
+                &write.dir,
+                self.old_copies
+                    .iter()
+                    .filter(|(rel, _)| !self.removed.contains(rel))
+                    .map(|(_, path)| path.as_path()),
+            );
+            return Written::Whole { old };
         }
         if self.placed.is_empty() {
             return Written::Nothing;
@@ -1107,9 +1134,18 @@ impl Progress {
             .filter(|rel| !self.placed.contains(rel))
             .cloned()
             .collect();
+        // No removal has run yet: the old copy of a file that is placed is at its
+        // planned path.
+        let old_paths: Vec<PathBuf> = write
+            .moved
+            .iter()
+            .filter(|(_, new)| self.placed.contains(new))
+            .map(|(old, _)| write.dir.join(old))
+            .collect();
         Written::Partly {
             placed: self.placed.clone(),
             pending,
+            old: OldCopies::of(&write.dir, old_paths.iter().map(PathBuf::as_path)),
         }
     }
 }
@@ -1428,6 +1464,7 @@ pub(crate) fn plan_keyed(
         .filter(|(uid, path)| !dead(uid) && wanted.paths.get(*uid) == Some(*path))
         .map(|(_, path)| path.clone())
         .collect();
+    let placement_paths = want.clone();
     let mut placement = Placement {
         paths: want,
         children,
@@ -1538,11 +1575,22 @@ pub(crate) fn plan_keyed(
     if &back != after {
         bail!("the new tree reads back to a different mapping; nothing was written");
     }
+    // The old path of a file that moved, with the path the same object is now
+    // placed at: the pairing is known here, where `want` and `existing` are.
+    let moved: BTreeMap<String, String> = existing
+        .files
+        .iter()
+        .filter_map(|(uid, (old, _))| {
+            let new = as_on_disk(placement_paths.get(uid)?, &names, key);
+            (removals.contains(old) && files.contains_key(&new)).then(|| (old.clone(), new))
+        })
+        .collect();
     Ok(TreeWrite {
         dir: project.ids_dir(),
         files,
         removals,
         respell,
+        moved,
         key,
     })
 }
