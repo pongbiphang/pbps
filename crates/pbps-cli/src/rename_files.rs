@@ -581,7 +581,7 @@ pub(crate) fn carry_answers(
     };
     let report = apply_rewrite(rewrite)?;
     output::or_unanswerable("plan", quiet, "identity.unwritable", tree.apply())
-        .map_err(|error| identity_failed(Some(&report), error, Records::Renames))?;
+        .map_err(|error| identity_failed(Some(&report), error, Records::of(answered)))?;
     Ok(Carry::Recorded(report))
 }
 
@@ -1899,6 +1899,28 @@ mod tests {
         assert_eq!(Records::of(std::slice::from_ref(&drop)), Records::Decisions);
         assert_eq!(Records::of(&[table, drop]), Records::Decisions);
         assert_eq!(Records::of(&[]), Records::Decisions);
+    }
+
+    /// The interactive `plan` path records what `carry_answers` is given, and a prompt
+    /// can answer a rename and a drop in one run: that batch is carried (a rename is in
+    /// it) and is worded "decision" (#3637). The failing write has no seam there, since
+    /// the message goes to stderr and the call returns the bare error, so the pick of
+    /// the words is pinned as the function `carry_answers` calls.
+    #[test]
+    fn an_interactive_batch_with_a_rename_and_a_drop_is_carried_and_worded_decision() {
+        let answers = [
+            Intent::RenameTable {
+                from: "app.a".parse().unwrap(),
+                to: "app.b".parse().unwrap(),
+            },
+            Intent::DropRole {
+                role: "r".into(),
+                reason: "gone".parse().unwrap(),
+            },
+        ];
+        assert!(carries(&answers));
+        assert_eq!(Records::of(&answers), Records::Decisions);
+        assert_eq!(Records::of(&answers[..1]), Records::Renames);
     }
 
     const FACT: &str = "a tree that holds one identity in two files is refused when it is read";

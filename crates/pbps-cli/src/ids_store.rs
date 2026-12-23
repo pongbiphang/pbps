@@ -1686,7 +1686,7 @@ pub(crate) fn plan_keyed(
     let moved = if removals.is_empty() {
         BTreeMap::new()
     } else {
-        moved_files(&removals, &files, &existing, &placement.paths, &names, key)?
+        moved_files(&removals, &files, &existing)?
     };
     Ok(TreeWrite {
         dir: project.ids_dir(),
@@ -1706,9 +1706,6 @@ fn moved_files(
     removals: &[String],
     files: &BTreeMap<String, String>,
     existing: &Existing,
-    placement_paths: &BTreeMap<Uid, String>,
-    names: &BTreeMap<String, String>,
-    key: PathKey,
 ) -> anyhow::Result<BTreeMap<String, BTreeSet<String>>> {
     let removed: BTreeSet<&String> = removals.iter().collect();
     let mut home: BTreeMap<Uid, &String> = BTreeMap::new();
@@ -1722,14 +1719,19 @@ fn moved_files(
         .files
         .iter()
         .filter_map(|(uid, (old, file))| {
-            let own = as_on_disk(placement_paths.get(uid)?, names, key);
-            if !removed.contains(old) || !files.contains_key(&own) {
+            // One rule for every direction (a move, a detach, an attach): an old file
+            // is paired when its own identity is in a file this write writes, and with
+            // every written file that holds one of its identities. Where the identity
+            // went is read from the files written, never from the placement, so a
+            // standalone table that becomes a partition child (its identity now in its
+            // parent's file) is paired like the rest.
+            home.get(uid)?;
+            if !removed.contains(old) {
                 return None;
             }
             let needed = held_uids(file)
                 .into_iter()
                 .filter_map(|held| home.get(&held).map(|rel| (*rel).clone()))
-                .chain([own])
                 .collect();
             Some((old.clone(), needed))
         })

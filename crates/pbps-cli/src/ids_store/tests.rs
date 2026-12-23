@@ -391,9 +391,17 @@ fn a_table_that_becomes_a_partition_moves_into_its_parents_file_and_back() {
     );
     let write = plan(&project, &alone, &inside).unwrap();
     assert_eq!(write.removals, ["dbo/child.json"]);
-    // Negative: a child's file goes into its parent's, which is not a file that
-    // moved: no old path is paired, so none is ever named as a copy.
-    assert!(write.moved.is_empty(), "{:?}", write.moved);
+    // The child's identity is in the parent's file now, so the old file of the child
+    // is paired with it: one rule for every direction (the mirror of a detach), read
+    // from the files written. Before, the pairing was taken from the placement, which
+    // has no file of its own for the child, and nothing was paired.
+    assert_eq!(
+        write.moved,
+        BTreeMap::from([(
+            "dbo/child.json".to_owned(),
+            BTreeSet::from(["dbo/customer.json".to_owned()])
+        )])
+    );
     assert_eq!(
         write.files.keys().collect::<Vec<_>>(),
         ["dbo/customer.json"]
@@ -3810,4 +3818,35 @@ fn an_old_file_moved_aside_is_listed_where_it_stands_with_the_unremoved() {
     std::fs::remove_file(&aside).unwrap();
     let old = OldCopies::of(&dir, write.old_copies(vec![&a, &b], &[], &asides).iter());
     assert_eq!(old.unremoved(), ["b.json".to_owned()]);
+}
+
+#[test]
+fn an_old_file_is_not_paired_when_its_identity_is_in_no_file_written() {
+    // Negative: a dropped table's file is removed with nothing written for it, so
+    // no new file holds its identity and it pairs nothing.
+    let before = ids(json!({
+        "version": 1,
+        "tables": {T: "dbo.customer", "t_bbbbbb": "dbo.child"},
+        "columns": {"c_aaaaa1": "dbo.customer.id"},
+    }));
+    let own = declared(&[
+        ("dbo.customer", "dbo/customer.yml", &["id"]),
+        ("dbo.child", "dbo/child.yml", &[]),
+    ]);
+    let project = written("attach-nothing-written", &before, &own);
+    let after = declared(&[("dbo.customer", "dbo/customer.yml", &["id"])]);
+    let dropped = ids(json!({
+        "version": 1,
+        "tables": {T: "dbo.customer"},
+        "columns": {"c_aaaaa1": "dbo.customer.id"},
+        "tombstones": {
+            "t_bbbbbb": {"was": "dbo.child", "dropped_at": "2026-11-06", "reason": "r", "operator": "o"},
+        },
+    }));
+    let write = plan(&project, &dropped, &after).unwrap();
+    assert!(
+        !write.removals.is_empty() || !write.files.is_empty(),
+        "{write:?}"
+    );
+    assert!(write.moved.is_empty(), "{:?}", write.moved);
 }

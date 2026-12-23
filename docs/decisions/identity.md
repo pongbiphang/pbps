@@ -2787,10 +2787,20 @@ recorded, so run the same command again" was true only of the first case.
   `no_message_after_a_failed_identity_write_advises_about_a_path`, which scans every
   message for "delete", "still stand" and "the next read names".
 - **What an old file is.** The list holds a planned removal not carried out of an old file
-  whose every identity is in a placed file (`TreeWrite::moved`, from the plan, not the
-  disk: a partitioned parent's file holds its children's, and a child may detach into a
-  file of its own); a path the filesystem says is absent is left out (an omission, not a
-  claim), and a path the write saw to be a placed file (`Sameness::Same`) is no old file.
+  whose own identity is in a file this write writes, paired with every written file that
+  holds one of its identities (`TreeWrite::moved`, one rule for every direction: a move, a
+  detach, an attach). Where an identity went is read from the files written, by uid, never
+  from the placement: a partitioned parent's file holds its children's, a child may detach
+  into a file of its own, and a standalone table that becomes a partition child has its
+  identity in its parent's file, so its old file is paired with it
+  (`a_table_that_becomes_a_partition_moves_into_its_parents_file_and_back`; an old file
+  whose identity is in no written file pairs nothing,
+  `an_old_file_is_not_paired_when_its_identity_is_in_no_file_written`). A path the
+  filesystem says is absent is left out (an omission, not a claim), and a path the write
+  saw to be a placed file (`Sameness::Same`) is no old file.
+- **Both callers word it one way.** The command and the interactive `plan` path pick the
+  noun with `Records::of` over the intents they record (a prompt can answer a rename and a
+  drop in one run, `an_interactive_batch_with_a_rename_and_a_drop_is_carried_and_worded_decision`).
 - **Actions are guarded apart from words.** `same_file` answers `Same`, `Different` or
   `Unknown`, and `Unknown` is never read as different: a removal whose comparison with a
   placed file could not be made is not carried out and is listed as left alone. Pinned by
