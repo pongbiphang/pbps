@@ -468,17 +468,33 @@ impl TreeWrite {
     /// copy. The plan never removes a path with the key of one it places; this asks
     /// the filesystem about the aliases the key does not model (another case table,
     /// Unicode normalisation).
+    ///
+    /// A candidate that could not be compared with a placed file is kept and says
+    /// so (`differs` false): "cannot tell" is never "different", so it is neither
+    /// advised for deletion nor removed.
     fn old_copies(
         &self,
         candidates: Vec<&String>,
         placed: &[PathBuf],
         asides: &[(PathBuf, PathBuf)],
-    ) -> Vec<(String, PathBuf)> {
+    ) -> Vec<Candidate> {
         candidates
             .into_iter()
             .filter_map(|rel| {
                 let path = redirected(&self.dir.join(rel), asides, self.key);
-                (!placed.iter().any(|new| same_file(&path, new))).then(|| (rel.clone(), path))
+                let mut differs = true;
+                for new in placed {
+                    match same_file(&path, new) {
+                        Sameness::Same => return None,
+                        Sameness::Different => {}
+                        Sameness::Unknown => differs = false,
+                    }
+                }
+                Some(Candidate {
+                    rel: rel.clone(),
+                    path,
+                    differs,
+                })
             })
             .collect()
     }
@@ -564,7 +580,14 @@ impl TreeWrite {
         let asides = staged.asides();
         let old_copies = self.old_copies(self.removals.iter().collect(), &placed, asides);
         progress.old_copies.clone_from(&old_copies);
-        for (rel, path) in &old_copies {
+        let mut undecided = Vec::new();
+        for Candidate { rel, path, differs } in &old_copies {
+            // Not removed unless the comparison with every placed file was made and
+            // said different: a spelling that may be a placed file is not deleted.
+            if !differs {
+                undecided.push(path);
+                continue;
+            }
             std::fs::remove_file(path)
                 .with_context(|| format!("cannot remove `{}`", path.display()))?;
             progress.removed.push(rel.clone());
@@ -573,6 +596,16 @@ impl TreeWrite {
             // (`Sales/` to `sales/`, one directory on a case-insensitive
             // filesystem): the placed files are in it, so `remove_dir` refuses.
             prune_emptied_parents(path, &self.dir);
+        }
+        if !undecided.is_empty() {
+            let shown: Vec<_> = undecided
+                .iter()
+                .map(|path| format!("`{}`", path.display()))
+                .collect();
+            bail!(
+                "cannot tell whether {} is a file this write placed, so it was not removed",
+                shown.join(", ")
+            );
         }
         // A directory that stood at a destination is empty when it held only
         // empty directories: that is nothing to account for, so it goes. What
@@ -923,23 +956,45 @@ fn device_of(path: &Path) -> std::io::Result<u64> {
 /// Whether two paths name one file or directory on disk, decided by the
 /// filesystem (device and inode on Unix, the final path the system resolves
 /// elsewhere), so a case-insensitive filesystem or a `..` in the path cannot
-/// make a file look like two. A path that does not exist is nobody's twin.
-fn same_file(a: &Path, b: &Path) -> bool {
+/// make a file look like two. A path the filesystem says does not exist is
+/// nobody's twin; one it could not be asked about is not known to be anybody's
+/// (`Unknown`), which is never read as different (#3637).
+fn same_file(a: &Path, b: &Path) -> Sameness {
     #[cfg(unix)]
-    {
+    let (x, y) = {
         use std::os::unix::fs::MetadataExt;
-        match (std::fs::metadata(a), std::fs::metadata(b)) {
-            (Ok(x), Ok(y)) => x.dev() == y.dev() && x.ino() == y.ino(),
-            _ => false,
-        }
-    }
+        let id = |path: &Path| std::fs::metadata(path).map(|m| (m.dev(), m.ino()));
+        (id(a), id(b))
+    };
     #[cfg(not(unix))]
-    {
-        match (std::fs::canonicalize(a), std::fs::canonicalize(b)) {
-            (Ok(x), Ok(y)) => x == y,
-            _ => false,
-        }
+    let (x, y) = (std::fs::canonicalize(a), std::fs::canonicalize(b));
+    let absent =
+        |r: &std::io::Result<_>| matches!(r, Err(e) if e.kind() == std::io::ErrorKind::NotFound);
+    match (x, y) {
+        (Ok(x), Ok(y)) if x == y => Sameness::Same,
+        (Ok(_), Ok(_)) => Sameness::Different,
+        (x, y) if absent(&x) || absent(&y) => Sameness::Different,
+        _ => Sameness::Unknown,
     }
+}
+
+/// What the filesystem says of two paths: one file, two files, or nothing that
+/// settles it.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+enum Sameness {
+    Same,
+    Different,
+    /// A path could not be inspected (not for being absent): neither answer.
+    Unknown,
+}
+
+/// A planned removal that may be an old copy: where it stands, and whether it was
+/// compared with every file this write placed and said different.
+#[derive(Debug, Clone)]
+struct Candidate {
+    rel: String,
+    path: PathBuf,
+    differs: bool,
 }
 
 /// Owns what one write has staged and takes it away again when it is dropped
@@ -1109,27 +1164,52 @@ pub(crate) enum Written {
 }
 
 /// The old copies a stopped write may leave beside the files that replaced them.
+///
+/// The one list a message may tell the user to delete from, `stand`, is filled
+/// only by [`OldCopies::of`], and only for a path it has proved: the filesystem
+/// says it exists, the comparison with every file this write placed was made and
+/// says different, and the caller offered it as one whose every identity is in a
+/// placed or untouched file (the candidates of a stop). Whatever falls short of
+/// that is named in `not_established` with no advice (#3637).
 #[derive(Debug, Clone, Default, PartialEq, Eq)]
 pub(crate) struct OldCopies {
-    /// The filesystem says they stand.
-    pub stand: Vec<String>,
-    /// The filesystem could not be asked (a directory that cannot be searched):
-    /// they may stand. Only a path the filesystem says is absent is left out.
-    pub unread: Vec<String>,
+    stand: Vec<String>,
+    not_established: Vec<String>,
 }
 
 impl OldCopies {
-    fn of<'a>(dir: &Path, paths: impl Iterator<Item = &'a Path>) -> Self {
+    /// The paths proved to stand beside their new files.
+    pub(crate) fn stand(&self) -> &[String] {
+        &self.stand
+    }
+
+    /// The paths that may stand but could not be established: not inspected, or
+    /// not told apart from a file this write placed. No advice is built from them.
+    pub(crate) fn not_established(&self) -> &[String] {
+        &self.not_established
+    }
+
+    fn of<'a>(dir: &Path, candidates: impl Iterator<Item = &'a Candidate>) -> Self {
         let mut out = Self::default();
-        for path in paths {
+        for Candidate { path, differs, .. } in candidates {
             let shown = path.strip_prefix(dir).unwrap_or(path).display().to_string();
             match std::fs::symlink_metadata(path) {
-                Ok(_) => out.stand.push(shown),
+                Ok(_) if *differs => out.stand.push(shown),
+                Ok(_) => out.not_established.push(shown),
                 Err(e) if e.kind() == std::io::ErrorKind::NotFound => {}
-                Err(_) => out.unread.push(shown),
+                Err(_) => out.not_established.push(shown),
             }
         }
         out
+    }
+
+    /// An answer built by hand, for the tests of what callers say of it.
+    #[cfg(test)]
+    pub(crate) fn said(stand: Vec<String>, not_established: Vec<String>) -> Self {
+        Self {
+            stand,
+            not_established,
+        }
     }
 }
 
@@ -1140,7 +1220,7 @@ struct Progress {
     placement_done: bool,
     /// The removals that are old copies, as `(planned path, where it stands)`; empty
     /// until the pass that establishes them has run.
-    old_copies: Vec<(String, PathBuf)>,
+    old_copies: Vec<Candidate>,
     /// The planned paths of those already removed.
     removed: Vec<String>,
 }
@@ -1152,8 +1232,7 @@ impl Progress {
             &write.dir,
             self.old_copies
                 .iter()
-                .filter(|(rel, _)| !self.removed.contains(rel))
-                .map(|(_, path)| path.as_path()),
+                .filter(|candidate| !self.removed.contains(&candidate.rel)),
         );
         if self.placement_done {
             return Written::Whole { old };

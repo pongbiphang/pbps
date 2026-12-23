@@ -659,14 +659,17 @@ fn identity_failure(
             .collect::<Vec<_>>()
             .join(", ")
     };
-    // The old copies a stopped write leaves: what the filesystem says stands, and
-    // what it could not be asked about, which may. `first` says them as a step to
-    // take before the retry; otherwise they are said as what is left.
+    // The old copies a stopped write leaves. Only `stand` (proved by the writer: it
+    // exists, it is no file this write placed, every identity it held is safe) is
+    // told to be deleted. What could not be established is said as a fact, with no
+    // advice: deleting it on less than proof could delete a placed identity.
+    // `first` says the proved ones as a step to take before the retry; otherwise
+    // they are said as what is left.
     let old_copies = |old: &OldCopies, first: bool| {
         const DUPLICATE: &str = "the next read names each as a duplicate of its new file";
         let mut said = String::new();
-        if !old.stand.is_empty() {
-            let names = list(&old.stand);
+        if !old.stand().is_empty() {
+            let names = list(old.stand());
             said.push_str(&if first {
                 format!(
                     "; first delete the old copies of the files that moved, which still \
@@ -679,19 +682,13 @@ fn identity_failure(
                 )
             });
         }
-        if !old.unread.is_empty() {
-            let names = list(&old.unread);
-            said.push_str(&if first {
-                format!(
-                    "; first delete any of the old copies of the files that moved that \
-                     may still stand, which could not be inspected: {names} ({DUPLICATE})"
-                )
-            } else {
-                format!(
-                    "; the old copies of the files that moved could not be inspected and \
-                     may still stand: {names}; delete any that does, since {DUPLICATE}"
-                )
-            });
+        if !old.not_established().is_empty() {
+            said.push_str(&format!(
+                "; could not establish whether the old copies of these files that moved \
+                 still stand (not inspected, or not told apart from a file this write \
+                 placed): {}; {DUPLICATE} if it is one",
+                list(old.not_established())
+            ));
         }
         said
     };
@@ -720,14 +717,18 @@ fn identity_failure(
             ));
             // The retry is refused at the read of the tree while an old copy stands
             // beside its new file, so deleting them comes first in the words too.
-            if old.stand.is_empty() && old.unread.is_empty() {
-                said.push_str(&format!(
-                    ", so run the command again with only the {noun}s not yet recorded"
-                ));
-            } else {
-                said.push_str(&old_copies(old, true));
+            said.push_str(&old_copies(old, true));
+            if !old.stand().is_empty() {
                 said.push_str(&format!(
                     "; then run the command again with only the {noun}s not yet recorded"
+                ));
+            } else if !old.not_established().is_empty() {
+                said.push_str(&format!(
+                    "; run the command again with only the {noun}s not yet recorded"
+                ));
+            } else {
+                said.push_str(&format!(
+                    ", so run the command again with only the {noun}s not yet recorded"
                 ));
             }
         }
@@ -1842,10 +1843,7 @@ mod tests {
         let said = said_after(
             &[],
             Some(Written::Whole {
-                old: crate::ids_store::OldCopies {
-                    stand: vec!["old.json".to_owned()],
-                    unread: vec![],
-                },
+                old: crate::ids_store::OldCopies::said(vec!["old.json".to_owned()], vec![]),
             }),
         )
         .unwrap();
@@ -1922,10 +1920,10 @@ mod tests {
             Some(Written::Partly {
                 placed: vec!["new.json".to_owned()],
                 pending: vec!["b.json".to_owned()],
-                old: OldCopies {
-                    stand: vec!["old.json".to_owned()],
-                    unread: vec!["locked/x.json".to_owned()],
-                },
+                old: OldCopies::said(
+                    vec!["old.json".to_owned()],
+                    vec!["locked/x.json".to_owned()],
+                ),
             }),
         )
         .unwrap();
@@ -1933,10 +1931,11 @@ mod tests {
             said.ends_with(
                 "the renames in the written files are recorded; first delete the old copies \
                  of the files that moved, which still stand: old.json (the next read names \
-                 each as a duplicate of its new file); first delete any of the old copies of \
-                 the files that moved that may still stand, which could not be inspected: \
-                 locked/x.json (the next read names each as a duplicate of its new file); then \
-                 run the command again with only the renames not yet recorded"
+                 each as a duplicate of its new file); could not establish whether the old \
+                 copies of these files that moved still stand (not inspected, or not told \
+                 apart from a file this write placed): locked/x.json; the next read names \
+                 each as a duplicate of its new file if it is one; then run the command \
+                 again with only the renames not yet recorded"
             ),
             "{said}"
         );
@@ -1950,10 +1949,7 @@ mod tests {
             Some(Written::Partly {
                 placed: vec!["new.json".to_owned()],
                 pending: vec!["b.json".to_owned()],
-                old: OldCopies {
-                    stand: vec!["old.json".to_owned()],
-                    unread: vec![],
-                },
+                old: OldCopies::said(vec!["old.json".to_owned()], vec![]),
             }),
         )
         .unwrap();
@@ -1965,5 +1961,36 @@ mod tests {
              (the next read names each as a duplicate of its new file); then run the command \
              again with only the renames not yet recorded"
         );
+    }
+
+    /// What could not be established is a fact with no advice: no sentence built
+    /// from it tells the user to delete, whichever stop it follows (#3637).
+    #[test]
+    fn an_old_copy_that_could_not_be_established_is_named_and_never_advised_for_deletion() {
+        use crate::ids_store::{OldCopies, Written};
+        let unsure = || OldCopies::said(vec![], vec!["maybe.json".to_owned()]);
+        let partly = said_after(
+            &[],
+            Some(Written::Partly {
+                placed: vec!["new.json".to_owned()],
+                pending: vec!["b.json".to_owned()],
+                old: unsure(),
+            }),
+        )
+        .unwrap();
+        let whole = said_after(&[], Some(Written::Whole { old: unsure() })).unwrap();
+        for said in [&partly, &whole] {
+            assert!(said.contains("maybe.json"), "{said}");
+            assert!(said.contains("could not establish"), "{said}");
+            assert!(!said.contains("delete"), "{said}");
+        }
+        assert!(
+            partly.ends_with("; run the command again with only the renames not yet recorded"),
+            "{partly}"
+        );
+        // Negative: what the writer proved still says to delete, in both stops.
+        let proved = OldCopies::said(vec!["old.json".to_owned()], vec![]);
+        let said = said_after(&[], Some(Written::Whole { old: proved })).unwrap();
+        assert!(said.contains("delete them"), "{said}");
     }
 }

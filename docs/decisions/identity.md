@@ -2755,49 +2755,52 @@ recorded, so run the same command again" was true only of the first case.
 
 <a id="dec-3637-1"></a>
 
-**DEC-3637.1. The message after a failed identity write names what it records, and every
-old copy that may stand.** Issue #3637, on DEC-3497.1.
+**DEC-3637.1. The message after a failed identity write names what it records, and advises deleting a path only on proof.** Issue #3637, on DEC-3497.1.
 
 - **Words follow the command.** A command whose intents are all renames the walk carries
   says "rename", as it always did; any other intent (a drop, a requirement) or a mix says
   "decision" (`rename_files::Records`). Pinned by
   `a_command_that_records_more_than_renames_does_not_say_rename` and
   `the_words_follow_the_intents_of_the_command`.
-- **An old copy the filesystem cannot be asked about is named.** Only a path the
-  filesystem says is absent (`NotFound`) is left out of the old copies; any other error
-  (measured on Linux: a directory without search permission fails the removal and the
-  question alike) names it as one that may still stand. Pinned by
-  `an_old_copy_in_a_directory_that_cannot_be_searched_is_named_as_one_that_may_stand` and
-  `an_old_copy_that_is_truly_gone_is_not_named`.
-- **A partial stop names the old copies of the files already placed.** The plan pairs each
-  old path with every file that now holds an identity the old file held, by uid
-  (`TreeWrite::moved`: a partitioned parent's file holds its children's, and a child may
-  detach into a file of its own); no removal has run
-  when placement stops, so the old copy of a placed file stands beside it and the retry is
-  refused at the read of the tree (DEC-3497.1) until it is deleted. An old path is named only
-  when every one of those files is placed (an identity whose new file is not written is on
-  disk already, a dropped one needs nothing); until then it may be the only copy of one of
-  them and is never named. After a whole placement every file is placed, so the rule is met
-  by construction. A child's file that goes into its
-  parent's is not a moved file and pairs nothing. A path is named only after one function
-  (`TreeWrite::old_copies`) has established it, for both stops: its path after any set-aside
-  that stays, dropped when it is the file this write placed (an alias the path key does not
-  model); fed with every removal after a whole placement and with the old paths of the
-  placed files after a partial one. Measured with a symlinked directory
-  (`a_partial_stop_never_names_an_alias_of_a_placed_file_as_an_old_copy`: the old rule named
-  the alias, which would lose the identity if deleted). The words follow the steps: with an
-  old copy, a partial stop says "...are recorded; first delete the old copies of the files
-  that moved, which still stand: X (the next read names each as a duplicate of its new
-  file); then run the command again with only the renames not yet recorded"
-  (`a_partial_stop_says_to_delete_the_old_copy_before_it_says_to_run_again`); with none it
-  is the sentence it was. Pinned by
-  `a_partial_stop_names_the_old_copy_of_a_file_it_already_placed`,
+- **The rule: the message tells the user to delete a path only when the writer has proved
+  all of three things.** (1) The path exists: `symlink_metadata` says so. (2) It is no file
+  this write placed: the comparison with every placed file was made and says different
+  (`same_file` answers `Same`, `Different` or `Unknown`; a path the filesystem says is
+  absent is different, any other failure is `Unknown`, and `Unknown` is never read as
+  different). (3) Every identity it held is in a placed or untouched file: a candidate is an
+  old path only when every file that holds one of its identities, found by uid, is placed
+  (`TreeWrite::moved`; a partitioned parent's file holds its children's, and a child may
+  detach into a file of its own), which a whole placement meets by construction. Anything
+  short of proof is named as a fact, with what could not be established, and no advice:
+  "could not establish whether the old copies of these files that moved still stand (not
+  inspected, or not told apart from a file this write placed): X; the next read names each
+  as a duplicate of its new file if it is one". The type holds the rule: `OldCopies::stand`,
+  the only list a "delete" sentence is built from, is filled by `OldCopies::of` alone, from
+  candidates `TreeWrite::old_copies` offered after (2) and (3); the rest goes to
+  `not_established`. A removal is made under the same condition: a path whose comparison
+  could not be made is not removed, and the write says so.
+- **The sentences.** With proved copies, a partial stop says "...are recorded; first
+  delete the old copies of the files that moved, which still stand: X (the next read names
+  each as a duplicate of its new file); then run the command again with only the renames
+  not yet recorded", a whole placement "...the old copies of the files that moved still
+  stand: X; delete them, since ..."; with none proved the sentences are as they were before
+  the old copies were named. Measured: a symlinked directory made an old spelling the very
+  file this write placed (the old rule named it, which would have lost the identity), a
+  parent's file that also held a child's only copy was named while the child's file was
+  pending, and a comparison that could not be made counted as different (a directory
+  without search permission fails the removal, the question and the comparison alike).
+  Pinned by `a_partial_stop_names_the_old_copy_of_a_file_it_already_placed`,
   `a_partial_stop_never_names_the_only_copy_of_a_file_still_pending`,
-  `a_partial_stop_never_names_an_old_file_that_holds_another_identity_not_yet_placed` (a parent's
-  file moves and its child detaches: the old file was named while it held the child's only
-  copy; measured on the code before this rule), `a_whole_placement_names_the_old_file_whose_removal_failed`
-  and the pairing
-  assertions of `a_declaration_whose_file_moved_is_written_at_its_new_path_and_the_old_one_removed`.
+  `a_partial_stop_never_names_an_old_file_that_holds_another_identity_not_yet_placed`,
+  `a_whole_placement_names_the_old_file_whose_removal_failed`,
+  `a_partial_stop_never_names_an_alias_of_a_placed_file_as_an_old_copy`,
+  `the_comparison_of_two_files_is_the_same_different_or_cannot_tell`,
+  `an_old_path_that_cannot_be_compared_with_a_placed_file_is_not_established_and_not_removed`,
+  `a_path_whose_comparison_was_not_made_is_never_in_the_list_to_delete`,
+  `an_old_copy_that_could_not_be_established_is_named_and_never_advised_for_deletion`,
+  `a_partial_stop_says_to_delete_the_old_copy_before_it_says_to_run_again`,
+  `an_old_copy_that_is_truly_gone_is_not_named` and the pairing assertions of
+  `a_declaration_whose_file_moved_is_written_at_its_new_path_and_the_old_one_removed`.
 - **Limit.** The stop is injected only by the test seam; the end-to-end retry after deleting
   the named copy is the state `an_old_copy_beside_its_new_identity_file_is_refused_by_the_next_command`
   builds by hand.
