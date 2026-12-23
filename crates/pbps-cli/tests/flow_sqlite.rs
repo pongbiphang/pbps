@@ -9688,10 +9688,12 @@ fn a_kept_check_that_a_column_the_plan_names_would_capture_is_refused() {
 
 /// A name the plan drops is not asked by the rule of a kept text: a kept text
 /// that reads the column is refused by the drop itself (DEC-3272.1, DEC-3536.2),
-/// double-quoted or not, and one that spells another word stands. Negative: the
-/// two plans are told apart by the text alone.
+/// double-quoted or not, and one that spells another word is asked no more of
+/// the drop: the engine writes its double-quoted word in single quotes on the
+/// drop, which the rehearsal refuses (DEC-3323.1). Negative: the two plans are
+/// told apart by the text alone.
 #[test]
-fn a_dropped_column_is_refused_by_the_drop_and_a_word_it_is_not_is_planned() {
+fn a_dropped_column_is_refused_by_the_drop_and_a_word_it_only_spells_by_the_rehearsal() {
     let columns = "  a: {type: integer}\n  b: {type: text}\n";
     let with_c = format!("{columns}  c: {{type: text}}\n");
     let reads = "checks:\n  ck: {expression: \"b <> \\\"c\\\"\"}\n";
@@ -9707,9 +9709,15 @@ fn a_dropped_column_is_refused_by_the_drop_and_a_word_it_is_not_is_planned() {
     one_plan(&p, "with-c.plan.json", "constraint");
     declare(&p, &[("t", columns, spells)], &[]);
     dropped(&p, "main.t.c");
-    // Planned. (Applying it is the separate matter of the engine writing a
-    // dangling double-quoted word in single quotes on a rewrite of the table.)
-    planned(&p, "drop.plan.json", &[]);
+    // The drop does not ask the word; the engine writes it in single quotes on
+    // the drop, and the rehearsal refuses the plan for that (DEC-3323.1).
+    let said = refused_by_the_rehearsal(&p);
+    assert!(
+        said.contains(
+            "main.t check `ck`: before the plan's statements `b <> \"zz\"`, after them `b <> 'zz'`"
+        ),
+        "{said}"
+    );
 }
 
 /// The unrelated rewrite of a rename is not a binding (DEC-3540.1): a plan that
@@ -9717,9 +9725,9 @@ fn a_dropped_column_is_refused_by_the_drop_and_a_word_it_is_not_is_planned() {
 /// applied even where the same check has a dangling double-quoted word that the
 /// engine would write in single quotes on any rename. Negative: the same plan
 /// beside a double-quoted word that IS the new column's name is refused. The drop
-/// of `length` is asked of the plan only: applying a drop beside a dangling
+/// of `length` is not asked by the rule, and applying a drop beside a dangling
 /// double-quoted word is rolled back by the engine's rewrite of that word on
-/// every drop (#3323).
+/// every drop, and the rehearsal refuses that plan (DEC-3323.1).
 #[test]
 fn a_dangling_quoted_word_beside_a_call_is_no_reason_to_refuse_the_plan() {
     let columns = "  a: {type: integer}\n  b: {type: text}\n";
@@ -9736,7 +9744,7 @@ fn a_dangling_quoted_word_beside_a_call_is_no_reason_to_refuse_the_plan() {
         &[],
     );
     one_plan(&p, "length.plan.json", "");
-    // Dropped `length`: planned.
+    // Dropped `length`: the rule does not ask it, the engine's rewrite is refused.
     let p = built_from(
         "rebound-call-drop",
         &[(
@@ -9748,7 +9756,13 @@ fn a_dangling_quoted_word_beside_a_call_is_no_reason_to_refuse_the_plan() {
     committed(&p);
     declare(&p, &[("t", columns, kept)], &[]);
     dropped(&p, "main.t.length");
-    planned(&p, "drop.plan.json", &[]);
+    let said = refused_by_the_rehearsal(&p);
+    assert!(
+        said.contains(
+            "main.t check `ck`: before the plan's statements `length(b) > 0 AND b <> \"zz\"`"
+        ),
+        "{said}"
+    );
     // Negative: the word is the column's own name.
     let named = "checks:\n  ck: {expression: \"\\\"length\\\" > 0 AND b <> \\\"zz\\\"\"}\n";
     let p = a_and_b("rebound-named-add", named);
@@ -11205,4 +11219,197 @@ fn a_default_that_sometimes_fails_does_not_make_an_unrelated_in_place_plan_refus
     );
     let done = applied_without_rehearsal(&q, "");
     assert_ne!(done.code, 0, "{}", done.said);
+}
+
+/// What the rehearsal said of a plan it refused: no plan file is written.
+fn refused_by_the_rehearsal(p: &SqliteProject) -> String {
+    let plan = p.dir.join("rehearsal-refused.plan.json");
+    let out = p.pbps(&["plan", "--db", p.db_str(), "--out", plan.to_str().unwrap()]);
+    let said = format!("{}{}", stdout(&out), stderr(&out));
+    assert_ne!(code(&out), 0, "{said}");
+    assert!(!plan.exists(), "a refused plan is not written:\n{said}");
+    said
+}
+
+/// How many entries the ledger holds.
+fn ledger_entries(p: &SqliteProject) -> usize {
+    let list = p.pbps(&["state", "list", "--db", p.db_str(), "--format", "json"]);
+    assert_eq!(code(&list), 0, "{}", stderr(&list));
+    let value: serde_json::Value = serde_json::from_slice(&list.stdout).unwrap();
+    value["data"]["entries"].as_array().unwrap().len()
+}
+
+const ZZ_CHECK: &str = "checks:\n  ck: {expression: \"b <> \\\"zz\\\"\"}\n";
+const ZZ_INDEX: &str = "indexes:\n  i: {columns: [a], where: \"b <> \\\"zz\\\"\"}\n";
+
+/// `main.t` with `a`, `b` and `z`, holding `rest`, deployed and committed.
+fn with_z(tag: &str, rest: &str) -> SqliteProject {
+    let p = built_from(
+        tag,
+        &[(
+            "t",
+            "  a: {type: integer}\n  b: {type: text}\n  z: {type: integer}\n",
+            rest,
+        )],
+    );
+    exec_sqlite(&p.db, "INSERT INTO t VALUES (1, 2, 'x', 3)");
+    committed(&p);
+    p
+}
+
+/// A plan refused by the rehearsal over a kept `part`: no plan file, no ledger
+/// entry, and the words name the table, the part and both texts, as the
+/// statements made them (DEC-3323.1). Then the same plan without the rehearsal
+/// is written and the apply refuses it in the words it has always used.
+fn refused_for_a_rewritten_part(
+    p: &SqliteProject,
+    allow: &str,
+    part: &str,
+    before: &str,
+    after: &str,
+) {
+    let entries = ledger_entries(p);
+    let file = p.dir.join("rewritten.plan.json");
+    let out = p.pbps(&["plan", "--db", p.db_str(), "--out", file.to_str().unwrap()]);
+    let said = format!("{}{}", stdout(&out), stderr(&out));
+    assert_ne!(code(&out), 0, "{said}");
+    assert!(!file.exists(), "{said}");
+    assert!(
+        said.contains(&format!(
+            "after the plan's statements ran on a copy of the database, a part of a table that \
+             the plan does not write was changed by them:\n  main.t {part}: before the plan's \
+             statements `{before}`, after them `{after}`"
+        )),
+        "{said}"
+    );
+    assert!(!said.contains("another session"), "{said}");
+    assert_eq!(ledger_entries(p), entries, "a refused plan writes no entry");
+    // Without the rehearsal the plan is written, and apply refuses it.
+    let done = applied_without_rehearsal(p, allow);
+    assert_ne!(done.code, 0, "{}", done.said);
+    assert!(
+        done.said.contains(&format!(
+            "moved while this plan was running, and not because of it:\n  main.t {part} is not \
+             as the plan left it"
+        )),
+        "{}",
+        done.said
+    );
+    assert_eq!(done.before, done.after, "the apply rolled back");
+    assert_eq!(
+        ledger_entries(p),
+        entries + 1,
+        "the failed apply is the one entry"
+    );
+}
+
+/// SQLite writes a double-quoted word that no column binds in single quotes
+/// again on every `RENAME COLUMN` and every `DROP COLUMN` of the table, a
+/// column the text does not read included, and apply refuses the result as
+/// another session's change. The rehearsal refuses the plan before it is
+/// written, for a check and for a filtered index predicate, naming both texts
+/// (DEC-3323.1). Negatives: a text that follows the rename, the word declared as
+/// the engine stores it, and a rename beside no kept text are planned and
+/// applied, and the next plan has nothing to say.
+#[test]
+fn a_plan_whose_statements_rewrite_a_kept_text_is_refused_at_plan() {
+    let renamed = "  a: {type: integer}\n  b: {type: text}\n  y: {type: integer}\n";
+    let dropped_z = "  a: {type: integer}\n  b: {type: text}\n";
+    for (kind, rest, part, before, after) in [
+        ("check", ZZ_CHECK, "check `ck`", "b <> \"zz\"", "b <> 'zz'"),
+        ("index", ZZ_INDEX, "index `i`", "b <> \"zz\"", "b <> 'zz'"),
+    ] {
+        let p = with_z(&format!("rewrite-rename-{kind}"), rest);
+        declare(&p, &[("t", renamed, rest)], &[("main.t.z", "y")]);
+        refused_for_a_rewritten_part(&p, "rename", part, before, after);
+
+        let p = with_z(&format!("rewrite-drop-{kind}"), rest);
+        declare(&p, &[("t", dropped_z, rest)], &[]);
+        dropped(&p, "main.t.z");
+        refused_for_a_rewritten_part(&p, "destructive", part, before, after);
+    }
+
+    // Negative: the text follows the rename.
+    let p = a_and_b(
+        "rewrite-follows",
+        "checks:\n  ck: {expression: \"b > 0\"}\n",
+    );
+    declare(
+        &p,
+        &[(
+            "t",
+            "  a: {type: integer}\n  c: {type: text}\n",
+            "checks:\n  ck: {expression: \"c > 0\"}\n",
+        )],
+        &[("main.t.b", "c")],
+    );
+    one_plan(&p, "follows.plan.json", "rename,constraint");
+
+    // Negative: the word is declared as the engine will store it.
+    let p = with_z("rewrite-declared-as-stored", ZZ_CHECK);
+    declare(
+        &p,
+        &[("t", renamed, "checks:\n  ck: {expression: \"b <> 'zz'\"}\n")],
+        &[("main.t.z", "y")],
+    );
+    one_plan(&p, "stored.plan.json", "rename,constraint");
+
+    // Negative: a rename beside no kept text.
+    let p = with_z("rewrite-no-text", "");
+    declare(&p, &[("t", renamed, "")], &[("main.t.z", "y")]);
+    one_plan(&p, "none.plan.json", "rename");
+}
+
+/// A kept text spelt unlike its declaration is not a rewrite (DEC-3323.1). The
+/// ledger holds the text a plan wrote as it was declared (` b>0 `) where the
+/// engine stores it trimmed (`b>0`), so the declared and the stored text of a
+/// kept check and a kept predicate differ in spelling alone. A plan that renames
+/// another column of the table is planned and applied: the rehearsal compares the
+/// stored text before the statements with the stored text after them, and its copy
+/// of the database starts with the target's own.
+#[test]
+fn a_kept_text_spelt_unlike_its_declaration_is_not_a_rewrite() {
+    let file = "CREATE TABLE k (b integer, z integer, CONSTRAINT ck CHECK(b>0)); \
+                CREATE INDEX i ON k(z) WHERE b>0; INSERT INTO k VALUES (1, 2);";
+    let p = adopted("spelt-unlike", file);
+    edit_schema(&p, "main.k.yml", "ck: b>0", "ck: \" b>0 \"");
+    edit_schema(&p, "main.k.yml", "where: b>0", "where: \" b>0 \"");
+    // The spelling is a difference the differ plans a restate for, once.
+    let (rc, said, wrote) = plan_db(&p, "restate.plan.json");
+    assert_eq!(rc, 0, "{said}");
+    assert!(wrote, "{said}");
+    let out = apply_saved(
+        &p,
+        &p.dir.join("restate.plan.json"),
+        "destructive,constraint",
+    );
+    assert_eq!(code(&out), 0, "{}{}", stdout(&out), stderr(&out));
+    committed(&p);
+    // Declared ` b>0 `, stored `b>0`, and nothing to plan.
+    let stored = schema_text(&p.db);
+    assert!(
+        stored.iter().any(|s| s.contains("CHECK (b>0)"))
+            && stored.iter().any(|s| s.contains("WHERE b>0")),
+        "{stored:?}"
+    );
+    let (rc, said, wrote) = plan_db(&p, "empty.plan.json");
+    assert_eq!(rc, 0, "{said}");
+    assert!(said.contains("No changes."), "{said}");
+    assert!(!wrote || !said.contains("changed by them"), "{said}");
+    // Another column is renamed: planned and applied, texts untouched.
+    let renamed = p.pbps(&["rename", "main.k.z", "y"]);
+    assert_eq!(code(&renamed), 0, "{}", stderr(&renamed));
+    // `rename` writes the new name into the declarations.
+    let (rc, said, wrote) = plan_db(&p, "rename.plan.json");
+    assert_eq!(rc, 0, "{said}");
+    assert!(wrote, "{said}");
+    assert!(!said.contains("was changed by them"), "{said}");
+    let out = apply_saved(&p, &p.dir.join("rename.plan.json"), "rename");
+    assert_eq!(code(&out), 0, "{}{}", stdout(&out), stderr(&out));
+    let stored = schema_text(&p.db);
+    assert!(
+        stored.iter().any(|s| s.contains("CHECK (b>0)"))
+            && stored.iter().any(|s| s.contains("WHERE b>0")),
+        "{stored:?}"
+    );
 }

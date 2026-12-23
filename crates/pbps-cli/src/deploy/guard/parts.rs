@@ -150,6 +150,63 @@ impl<'a> Slot<'a> {
     }
 }
 
+/// A kept part that reads differently across two reads.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub(crate) struct PartMoved {
+    table: TableName,
+    primary_key: bool,
+    /// The part as a message names it (`check `ck``).
+    part: String,
+    /// The text of the part on each side where it has one: a check's
+    /// expression, a filtered index's predicate.
+    before: Option<String>,
+    after: Option<String>,
+}
+
+impl PartMoved {
+    fn text(definition: &PartDefinition<'_>) -> Option<String> {
+        match definition {
+            PartDefinition::Check(check) => Some(check.expression.clone()),
+            PartDefinition::Index(index, _) => index.filter.clone(),
+            PartDefinition::PrimaryKey(..)
+            | PartDefinition::Unique(..)
+            | PartDefinition::ForeignKey(_)
+            | PartDefinition::Exclusion(_)
+            | PartDefinition::Computed(_)
+            | PartDefinition::Policy(_) => None,
+        }
+    }
+
+    /// What `apply` says of it: the moved part is another session's change.
+    pub(crate) fn as_apply_says(&self) -> String {
+        if self.primary_key {
+            format!("{} has a different primary key", self.table.shown())
+        } else {
+            format!(
+                "{} {} is not as the plan left it",
+                self.table.shown(),
+                self.part
+            )
+        }
+    }
+
+    /// What the rehearsal says of it: the plan's own statements made the
+    /// change, and both texts are shown where the part has one.
+    pub(crate) fn as_the_plan_made_it(&self) -> String {
+        let text = |side: &Option<String>| match side {
+            Some(text) => format!("`{}`", pbps_model::escape::Escaped(text)),
+            None => "no text".to_owned(),
+        };
+        format!(
+            "{} {}: before the plan's statements {}, after them {}",
+            self.table.shown(),
+            self.part,
+            text(&self.before),
+            text(&self.after)
+        )
+    }
+}
+
 /// Last setting wins for each parameter, whether it sets or resets it. This
 /// folds multiple statements without replaying each against the same baseline.
 #[derive(Default)]
@@ -419,14 +476,17 @@ impl<'a> PartChanges<'a> {
         Self(tables)
     }
 
+    /// The parts that stand across two reads and read differently, none of
+    /// them one this plan writes. Returned and not worded, so that `apply` and
+    /// the rehearsal each say it in their own sentence (#3323).
     pub(crate) fn kept(
         &self,
         name: &TableName,
         was: &Fields<'_>,
         now: &Fields<'_>,
         pending: Option<&Table>,
-        moved: &mut Vec<String>,
-    ) {
+    ) -> Vec<PartMoved> {
+        let mut moved = Vec::new();
         let parts = self.0.get(name);
         for slot in Slot::all(was).union(&Slot::all(now)) {
             if parts.is_some_and(|parts| parts.effects.contains_key(slot)) {
@@ -443,18 +503,16 @@ impl<'a> PartChanges<'a> {
                 continue;
             }
             if before != after {
-                moved.push(if *slot == Slot::PrimaryKey {
-                    format!("{name} has a different primary key", name = name.shown())
-                } else {
-                    format!(
-                        "{name} {} `{}` is not as the plan left it",
-                        slot.kind(),
-                        pbps_model::escape::Escaped(slot.name()),
-                        name = name.shown()
-                    )
+                moved.push(PartMoved {
+                    table: name.clone(),
+                    primary_key: *slot == Slot::PrimaryKey,
+                    part: slot.said(),
+                    before: before.as_ref().and_then(PartMoved::text),
+                    after: after.as_ref().and_then(PartMoved::text),
                 });
             }
         }
+        moved
     }
 
     /// The comments of the parts that stand across two reads (#2729): kept,
