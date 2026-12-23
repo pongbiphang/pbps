@@ -2742,6 +2742,8 @@ recorded, so run the same command again" was true only of the first case.
   `an_old_copy_beside_its_new_identity_file_is_refused_by_the_next_command`) and the
   remedy is to delete the old file: the same test deletes it, and the next rename is
   then recorded.
+  The advice to delete the old copies is replaced by DEC-3637.1, which states only what
+  the write did and advises nothing about a path.
 - **`unremoved` is established, not subtracted.** Before the first removal the write
   settles which planned removals are old copies (the path after any set-aside, dropped
   when it is the file this write placed), and `unremoved` is those not yet removed, named
@@ -2752,3 +2754,64 @@ recorded, so run the same command again" was true only of the first case.
 - **Not changed:** the writer does not undo a placed file. A write that stops between
   two files is finished by the next command, as DEC-3325.3 says; this only stops the
   message from saying otherwise.
+
+<a id="dec-3637-1"></a>
+
+**DEC-3637.1. After a failed identity write the message states what the write did and did not do, and advises nothing about a path.** Issue #3637, on DEC-3497.1, whose "delete the old copy" advice it replaces.
+
+- **Words follow the command.** A command whose intents are all renames the walk carries
+  says "rename", as it always did; any other intent (a drop, a requirement) or a mix says
+  "decision" (`rename_files::Records`). Pinned by
+  `a_command_that_records_more_than_renames_does_not_say_rename` and
+  `the_words_follow_the_intents_of_the_command`.
+- **The rule.** The message states the write's own acts in the past tense and what is
+  recorded. It never tells the user to delete or change a path, never says a path "still
+  stands", and never says what another command will say of a particular path (the choice
+  of DEC-3540's refusal: it names no route and states what binds). Why proof was the wrong
+  bar: five findings of one class (an alias after a failed removal, an alias after a partial
+  stop, a file still holding another identity, a comparison that could not be made, a path
+  that is no longer the file) were each a check made while the write ran, and a proof of the
+  past is not a proof when the user reads the message.
+- **The sentences.** `; the write did not remove these old files, whose content it had
+  written under new names: X`; `; it left X alone, since it could not tell it from a file
+  it had placed`; when either is said, one fact about the reader and no path,
+  `; a tree that holds one identity in two files is refused when it is read` (pinned for
+  the tree format by `an_old_copy_beside_its_new_identity_file_is_refused_by_the_next_command`);
+  after a partial stop the retry reads `; once the tree reads, run the command again with
+  only the renames not yet recorded` when something was left, and `, so run the command
+  again with only the renames not yet recorded` when nothing was. An old file moved aside
+  is listed where it stands, in the same list; the aside message of the writer itself says
+  where a file was moved and that the write did not remove what is there. Pinned byte for
+  byte by `a_partial_stop_states_the_removals_it_did_not_make_and_what_it_left_alone` and
+  `a_write_that_failed_after_placing_every_file_says_the_rename_is_recorded`, and by
+  `no_message_after_a_failed_identity_write_advises_about_a_path`, which scans every
+  message for "delete", "still stand" and "the next read names".
+- **What an old file is.** The list holds a planned removal not carried out of an old file
+  whose own identity is in a file this write writes, paired with every written file that
+  holds one of its identities (`TreeWrite::moved`, one rule for every direction: a move, a
+  detach, an attach). Where an identity went is read from the files written, by uid, never
+  from the placement: a partitioned parent's file holds its children's, a child may detach
+  into a file of its own, and a standalone table that becomes a partition child has its
+  identity in its parent's file, so its old file is paired with it
+  (`a_table_that_becomes_a_partition_moves_into_its_parents_file_and_back`; an old file
+  whose identity is in no written file pairs nothing,
+  `an_old_file_is_not_paired_when_its_identity_is_in_no_file_written`). A path the
+  filesystem says is absent is left out (an omission, not a claim), and a path the write
+  saw to be a placed file (`Sameness::Same`) is no old file.
+- **Both callers word it one way.** The command and the interactive `plan` path pick the
+  noun with `Records::of` over the intents they record (a prompt can answer a rename and a
+  drop in one run, `an_interactive_batch_with_a_rename_and_a_drop_is_carried_and_worded_decision`).
+- **Actions are guarded apart from words.** `same_file` answers `Same`, `Different` or
+  `Unknown`, and `Unknown` is never read as different: a removal whose comparison with a
+  placed file could not be made is not carried out and is listed as left alone. Pinned by
+  `the_comparison_of_two_files_is_the_same_different_or_cannot_tell`,
+  `an_old_path_that_cannot_be_compared_with_a_placed_file_is_left_alone_and_not_removed`,
+  `a_path_whose_comparison_was_not_made_is_left_alone_and_never_listed_as_unremoved`,
+  `a_partial_stop_never_names_the_only_copy_of_a_file_still_pending`,
+  `a_partial_stop_never_names_an_old_file_that_holds_another_identity_not_yet_placed`,
+  `a_partial_stop_never_names_an_alias_of_a_placed_file_as_an_old_copy`,
+  `a_whole_placement_names_the_old_file_whose_removal_failed` and
+  `an_old_file_moved_aside_is_listed_where_it_stands_with_the_unremoved`.
+- **Limit.** The stop is injected only by the test seam; the end-to-end retry after deleting
+  the named copy is the state `an_old_copy_beside_its_new_identity_file_is_refused_by_the_next_command`
+  builds by hand.

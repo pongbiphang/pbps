@@ -30,7 +30,7 @@ use std::path::{Component, Path, PathBuf};
 use anyhow::{Context, bail};
 use pbps_config::Project;
 use pbps_load::{DeclaredPaths, read_ids_tree};
-use pbps_model::ids_tree::{self, Body, Placement, TreeFile};
+use pbps_model::ids_tree::{self, Body, Placement, TableBody, TreeFile};
 use pbps_model::{IdsFile, Uid, UidKind};
 
 use crate::ids_cmd::{Dirs, declared_placement, shown};
@@ -365,6 +365,16 @@ pub(crate) struct TreeWrite {
     /// parents before what they hold. Always empty where case is significant:
     /// there another spelling is another path, and the file moves.
     respell: Vec<String>,
+    /// For each old path in `removals` whose own object has a new file under
+    /// `files`: every path under `files` that now holds an identity the old file
+    /// held (its own, its columns, its partition children, its moves). The old
+    /// path is a copy only once all of them are placed, and the only copy of
+    /// whichever is not (#3637): a file can hold several identities, and a child
+    /// that detaches goes to a file of its own. An identity whose new file is not
+    /// under `files` is on disk already, and a dropped one needs nothing, so
+    /// neither is in the set. A removal with no file to take its content (a
+    /// dropped file) is not here.
+    moved: BTreeMap<String, BTreeSet<String>>,
     /// Whether the filesystem holding the tree folds case, as the plan decided.
     key: PathKey,
 }
@@ -425,12 +435,68 @@ impl TreeWrite {
         let mut staged = Staged::default();
         let mut progress = Progress::default();
         let result = self.stage_and_place(&mut staged, &mut progress);
+        // A stop between two placements: the old copies of the files placed so far
+        // are established now, before the undo, from the set-asides that stay (the
+        // pending files' are put back by it). An old file counts only once EVERY
+        // file that holds one of its identities is placed: until then it may be the
+        // only copy of one of them (a parent's file holds its children's). After a
+        // whole placement every file is placed, so every removal is a candidate
+        // and the rule is met by construction.
+        if result.is_err() && !progress.placement_done && !progress.placed.is_empty() {
+            let placed: Vec<PathBuf> = progress.placed.iter().map(|r| self.dir.join(r)).collect();
+            let candidates: Vec<&String> = self
+                .moved
+                .iter()
+                .filter(|(_, news)| news.iter().all(|new| progress.placed.contains(new)))
+                .map(|(old, _)| old)
+                .collect();
+            progress.old_copies = self.old_copies(candidates, &placed, staged.kept_asides());
+        }
         staged.settle(result).map_err(|cause| {
             anyhow::Error::new(WriteStopped {
                 cause,
                 written: progress.written(self),
             })
         })
+    }
+
+    /// Which of `candidates`, planned paths of old files, are old copies, and where
+    /// each stands: the one rule both stops use, so a path is never named that has
+    /// not passed it. What was set aside is where it went: the aside was made under
+    /// the spelling of the new path, the candidate carries the old one, and they are
+    /// compared by key. A path that is the very file this write placed is not an old
+    /// copy. The plan never removes a path with the key of one it places; this asks
+    /// the filesystem about the aliases the key does not model (another case table,
+    /// Unicode normalisation).
+    ///
+    /// A candidate that could not be compared with a placed file is kept and says
+    /// so (`differs` false): "cannot tell" is never "different", so it is neither
+    /// advised for deletion nor removed.
+    fn old_copies(
+        &self,
+        candidates: Vec<&String>,
+        placed: &[PathBuf],
+        asides: &[(PathBuf, PathBuf)],
+    ) -> Vec<Candidate> {
+        candidates
+            .into_iter()
+            .filter_map(|rel| {
+                let path = redirected(&self.dir.join(rel), asides, self.key);
+                let mut differs = true;
+                for new in placed {
+                    match same_file(&path, new) {
+                        Sameness::Same => return None,
+                        Sameness::Different => {}
+                        Sameness::Unknown => differs = false,
+                    }
+                }
+                Some(Candidate {
+                    rel: rel.clone(),
+                    path,
+                    differs,
+                })
+            })
+            .collect()
     }
 
     /// The body of [`apply`](Self::apply). Everything it stages is recorded in
@@ -510,27 +576,18 @@ impl TreeWrite {
         }
         staged.commit();
         progress.placement_done = true;
-        let placed: Vec<&PathBuf> = files.iter().map(|(_, _, path)| path).collect();
+        let placed: Vec<PathBuf> = files.iter().map(|(_, _, path)| path.clone()).collect();
         let asides = staged.asides();
-        // First, which removals are old copies, and where each stands. What was
-        // set aside is removed where it went: the aside was made under the
-        // spelling of the new path, the removal carries the old one, and they are
-        // compared by key. A path that is the very file this write just placed is
-        // not an old copy. The plan never removes a path with the key of one it
-        // places; this asks the filesystem about the aliases the key does not
-        // model (another case table, Unicode normalisation). Only what this
-        // pass established can be named as an old copy that stands, so it is
-        // settled before the first removal and not found out one removal at a time.
-        let old_copies: Vec<(String, PathBuf)> = self
-            .removals
-            .iter()
-            .filter_map(|rel| {
-                let path = redirected(&self.dir.join(rel), asides, key);
-                (!placed.iter().any(|new| same_file(&path, new))).then(|| (rel.clone(), path))
-            })
-            .collect();
+        let old_copies = self.old_copies(self.removals.iter().collect(), &placed, asides);
         progress.old_copies.clone_from(&old_copies);
-        for (rel, path) in &old_copies {
+        let mut undecided = Vec::new();
+        for Candidate { rel, path, differs } in &old_copies {
+            // Not removed unless the comparison with every placed file was made and
+            // said different: a spelling that may be a placed file is not deleted.
+            if !differs {
+                undecided.push(path);
+                continue;
+            }
             std::fs::remove_file(path)
                 .with_context(|| format!("cannot remove `{}`", path.display()))?;
             progress.removed.push(rel.clone());
@@ -539,6 +596,16 @@ impl TreeWrite {
             // (`Sales/` to `sales/`, one directory on a case-insensitive
             // filesystem): the placed files are in it, so `remove_dir` refuses.
             prune_emptied_parents(path, &self.dir);
+        }
+        if !undecided.is_empty() {
+            let shown: Vec<_> = undecided
+                .iter()
+                .map(|path| format!("`{}`", path.display()))
+                .collect();
+            bail!(
+                "cannot tell whether {} is a file this write placed, so it was not removed",
+                shown.join(", ")
+            );
         }
         // A directory that stood at a destination is empty when it held only
         // empty directories: that is nothing to account for, so it goes. What
@@ -561,8 +628,7 @@ impl TreeWrite {
         }
         if let Some((orig, aside)) = left {
             bail!(
-                "`{}` was moved aside to `{}` and holds something this write did not remove; \
-                 check it and delete or restore it",
+                "`{}` was moved aside to `{}`, and the write did not remove what is there",
                 orig.display(),
                 aside.display()
             );
@@ -889,23 +955,45 @@ fn device_of(path: &Path) -> std::io::Result<u64> {
 /// Whether two paths name one file or directory on disk, decided by the
 /// filesystem (device and inode on Unix, the final path the system resolves
 /// elsewhere), so a case-insensitive filesystem or a `..` in the path cannot
-/// make a file look like two. A path that does not exist is nobody's twin.
-fn same_file(a: &Path, b: &Path) -> bool {
+/// make a file look like two. A path the filesystem says does not exist is
+/// nobody's twin; one it could not be asked about is not known to be anybody's
+/// (`Unknown`), which is never read as different (#3637).
+fn same_file(a: &Path, b: &Path) -> Sameness {
     #[cfg(unix)]
-    {
+    let (x, y) = {
         use std::os::unix::fs::MetadataExt;
-        match (std::fs::metadata(a), std::fs::metadata(b)) {
-            (Ok(x), Ok(y)) => x.dev() == y.dev() && x.ino() == y.ino(),
-            _ => false,
-        }
-    }
+        let id = |path: &Path| std::fs::metadata(path).map(|m| (m.dev(), m.ino()));
+        (id(a), id(b))
+    };
     #[cfg(not(unix))]
-    {
-        match (std::fs::canonicalize(a), std::fs::canonicalize(b)) {
-            (Ok(x), Ok(y)) => x == y,
-            _ => false,
-        }
+    let (x, y) = (std::fs::canonicalize(a), std::fs::canonicalize(b));
+    let absent =
+        |r: &std::io::Result<_>| matches!(r, Err(e) if e.kind() == std::io::ErrorKind::NotFound);
+    match (x, y) {
+        (Ok(x), Ok(y)) if x == y => Sameness::Same,
+        (Ok(_), Ok(_)) => Sameness::Different,
+        (x, y) if absent(&x) || absent(&y) => Sameness::Different,
+        _ => Sameness::Unknown,
     }
+}
+
+/// What the filesystem says of two paths: one file, two files, or nothing that
+/// settles it.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+enum Sameness {
+    Same,
+    Different,
+    /// A path could not be inspected (not for being absent): neither answer.
+    Unknown,
+}
+
+/// A planned removal that may be an old copy: where it stands, and whether it was
+/// compared with every file this write placed and said different.
+#[derive(Debug, Clone)]
+struct Candidate {
+    rel: String,
+    path: PathBuf,
+    differs: bool,
 }
 
 /// Owns what one write has staged and takes it away again when it is dropped
@@ -975,6 +1063,11 @@ impl Staged {
     /// The pairs set aside so far, in order.
     fn asides(&self) -> &[(PathBuf, PathBuf)] {
         &self.asides
+    }
+
+    /// The pairs the last placed file made permanent: what a stop keeps.
+    fn kept_asides(&self) -> &[(PathBuf, PathBuf)] {
+        &self.asides[..self.kept_asides]
     }
 
     /// Renames `path` to an unused `.pbps-aside<n>-<digest>-<token>` sibling
@@ -1053,17 +1146,69 @@ pub(crate) enum Written {
     /// No file was placed, and what was staged is taken away: the tree is as it was.
     Nothing,
     /// Some files are in place and the others are as they were, by path under the
-    /// identity directory.
+    /// identity directory. `old` are the removals not carried out of the files
+    /// already placed that moved. The old path of a file still pending is its only
+    /// copy and is never in it.
     Partly {
         placed: Vec<String>,
         pending: Vec<String>,
+        old: OldCopies,
     },
     /// Every file is in place and the failure came after: removing what moved, a
-    /// leftover aside or a respelling. `unremoved` are the old copies of the files
-    /// that moved that the write established and that still stand, where they
-    /// stand (relative to the identity directory when inside it): never a path the
-    /// write could not tell from a file it placed.
-    Whole { unremoved: Vec<String> },
+    /// leftover aside or a respelling. `old` are the removals not carried out
+    /// (relative to the identity directory when inside it).
+    Whole { old: OldCopies },
+}
+
+/// What a stopped write did not do about the old files of the files it moved: the
+/// message states these as the write's own acts, in the past tense, and advises
+/// nothing about any path (#3637). A proof made while the write runs is not a proof
+/// when the message is read, so no path is claimed to stand or told to be deleted.
+#[derive(Debug, Clone, Default, PartialEq, Eq)]
+pub(crate) struct OldCopies {
+    unremoved: Vec<String>,
+    left_alone: Vec<String>,
+}
+
+impl OldCopies {
+    /// Planned removals not carried out, of old files whose content the write
+    /// placed under new names (by the plan's `moved` rule, not by the disk).
+    pub(crate) fn unremoved(&self) -> &[String] {
+        &self.unremoved
+    }
+
+    /// Planned removals the write left alone because it could not tell the path
+    /// from a file it had placed.
+    pub(crate) fn left_alone(&self) -> &[String] {
+        &self.left_alone
+    }
+
+    pub(crate) fn is_empty(&self) -> bool {
+        self.unremoved.is_empty() && self.left_alone.is_empty()
+    }
+
+    /// A path the filesystem says is absent is left out (an omission, not a claim).
+    fn of<'a>(dir: &Path, candidates: impl Iterator<Item = &'a Candidate>) -> Self {
+        let mut out = Self::default();
+        for Candidate { path, differs, .. } in candidates {
+            let shown = path.strip_prefix(dir).unwrap_or(path).display().to_string();
+            match std::fs::symlink_metadata(path) {
+                Err(e) if e.kind() == std::io::ErrorKind::NotFound => {}
+                _ if *differs => out.unremoved.push(shown),
+                _ => out.left_alone.push(shown),
+            }
+        }
+        out
+    }
+
+    /// An answer built by hand, for the tests of what callers say of it.
+    #[cfg(test)]
+    pub(crate) fn said(unremoved: Vec<String>, left_alone: Vec<String>) -> Self {
+        Self {
+            unremoved,
+            left_alone,
+        }
+    }
 }
 
 /// How far a write got, kept while it runs.
@@ -1073,30 +1218,22 @@ struct Progress {
     placement_done: bool,
     /// The removals that are old copies, as `(planned path, where it stands)`; empty
     /// until the pass that establishes them has run.
-    old_copies: Vec<(String, PathBuf)>,
+    old_copies: Vec<Candidate>,
     /// The planned paths of those already removed.
     removed: Vec<String>,
 }
 
 impl Progress {
     fn written(&self, write: &TreeWrite) -> Written {
-        if self.placement_done {
-            // Old copies the write established and has not removed, named where they
-            // stand (an aside, when the old path was set aside) and only if they do.
-            let unremoved = self
-                .old_copies
+        // The old copies the write established and has not removed, where they stand.
+        let old = OldCopies::of(
+            &write.dir,
+            self.old_copies
                 .iter()
-                .filter(|(rel, path)| {
-                    !self.removed.contains(rel) && std::fs::symlink_metadata(path).is_ok()
-                })
-                .map(|(_, path)| {
-                    path.strip_prefix(&write.dir)
-                        .unwrap_or(path)
-                        .display()
-                        .to_string()
-                })
-                .collect();
-            return Written::Whole { unremoved };
+                .filter(|candidate| !self.removed.contains(&candidate.rel)),
+        );
+        if self.placement_done {
+            return Written::Whole { old };
         }
         if self.placed.is_empty() {
             return Written::Nothing;
@@ -1110,6 +1247,7 @@ impl Progress {
         Written::Partly {
             placed: self.placed.clone(),
             pending,
+            old,
         }
     }
 }
@@ -1538,13 +1676,95 @@ pub(crate) fn plan_keyed(
     if &back != after {
         bail!("the new tree reads back to a different mapping; nothing was written");
     }
+    // The old path of a file that moved, with the path the same object is now
+    // placed at: the pairing is known here, where `want` and `existing` are.
+    // An old file can hold several identities (a partitioned table's file holds its
+    // children's), so the pairing is by uid: where each identity of a placed file
+    // now lives, never by the text.
+    // A write that removes nothing leaves no old file to pair: an addition or a
+    // first adoption writes the whole schema, and reads none of it again here.
+    let moved = if removals.is_empty() {
+        BTreeMap::new()
+    } else {
+        moved_files(&removals, &files, &existing)?
+    };
     Ok(TreeWrite {
         dir: project.ids_dir(),
         files,
         removals,
         respell,
+        moved,
         key,
     })
+}
+
+/// The old path of each file that moved, with every path under `files` that now
+/// holds one of its identities (`TreeWrite::moved`). An old file can hold several
+/// identities (a partitioned table's file holds its children's), so the pairing is
+/// by uid: where each identity of a placed file now lives, never by the text.
+fn moved_files(
+    removals: &[String],
+    files: &BTreeMap<String, String>,
+    existing: &Existing,
+) -> anyhow::Result<BTreeMap<String, BTreeSet<String>>> {
+    let removed: BTreeSet<&String> = removals.iter().collect();
+    let mut home: BTreeMap<Uid, &String> = BTreeMap::new();
+    for (rel, text) in files {
+        let file = ids_tree::parse(rel, text).context("the new tree does not read back")?;
+        for uid in held_uids(&file) {
+            home.insert(uid, rel);
+        }
+    }
+    Ok(existing
+        .files
+        .iter()
+        .filter_map(|(uid, (old, file))| {
+            // One rule for every direction (a move, a detach, an attach): an old file
+            // is paired when its own identity is in a file this write writes, and with
+            // every written file that holds one of its identities. Where the identity
+            // went is read from the files written, never from the placement, so a
+            // standalone table that becomes a partition child (its identity now in its
+            // parent's file) is paired like the rest.
+            home.get(uid)?;
+            if !removed.contains(old) {
+                return None;
+            }
+            let needed = held_uids(file)
+                .into_iter()
+                .filter_map(|held| home.get(&held).map(|rel| (*rel).clone()))
+                .collect();
+            Some((old.clone(), needed))
+        })
+        .collect())
+}
+
+/// Every identity a file holds: its object's, its columns', its partition
+/// children's and the ones its moves, conversions and rebuilds record. The table's
+/// sections are taken apart by name, with no rest pattern: a section added later
+/// does not compile here until it is said whether it holds identities, since one
+/// left out would let its file be named for deletion while it is the only copy.
+fn held_uids(file: &TreeFile) -> Vec<Uid> {
+    let mut held = vec![file.uid.clone()];
+    if let Body::Table(TableBody {
+        // The name, and the retirements keyed by a constraint's name: no uid.
+        table: _,
+        exclusions: _,
+        columns,
+        partitions,
+        moves,
+        conversions,
+        rebuilds,
+        partition_exclusions,
+    }) = &file.body
+    {
+        held.extend(columns.iter().map(|(u, _)| u.clone()));
+        held.extend(partitions.iter().map(|(u, _)| u.clone()));
+        held.extend(moves.iter().map(|(u, _)| u.clone()));
+        held.extend(conversions.iter().map(|(u, _)| u.clone()));
+        held.extend(rebuilds.iter().map(|(u, _)| u.clone()));
+        held.extend(partition_exclusions.iter().map(|(u, _)| u.clone()));
+    }
+    held
 }
 
 /// The entries the disk spells otherwise than a declaration asks, where the

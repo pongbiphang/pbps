@@ -278,6 +278,14 @@ fn a_declaration_whose_file_moved_is_written_at_its_new_path_and_the_old_one_rem
         ["sales/client.json"]
     );
     assert_eq!(write.removals, ["dbo/customer.json"]);
+    // The old path is paired with the file that now holds its object (#3637).
+    assert_eq!(
+        write.moved,
+        BTreeMap::from([(
+            "dbo/customer.json".to_owned(),
+            BTreeSet::from(["sales/client.json".to_owned()])
+        )])
+    );
     // The mapping is unchanged, so only the declaration moved.
     write.apply().unwrap();
     assert_eq!(
@@ -383,6 +391,17 @@ fn a_table_that_becomes_a_partition_moves_into_its_parents_file_and_back() {
     );
     let write = plan(&project, &alone, &inside).unwrap();
     assert_eq!(write.removals, ["dbo/child.json"]);
+    // The child's identity is in the parent's file now, so the old file of the child
+    // is paired with it: one rule for every direction (the mirror of a detach), read
+    // from the files written. Before, the pairing was taken from the placement, which
+    // has no file of its own for the child, and nothing was paired.
+    assert_eq!(
+        write.moved,
+        BTreeMap::from([(
+            "dbo/child.json".to_owned(),
+            BTreeSet::from(["dbo/customer.json".to_owned()])
+        )])
+    );
     assert_eq!(
         write.files.keys().collect::<Vec<_>>(),
         ["dbo/customer.json"]
@@ -2484,6 +2503,7 @@ fn a_failure_after_the_first_placed_file_keeps_it_and_undoes_only_what_is_pendin
         Some(&Written::Partly {
             placed: vec!["a.json".to_owned()],
             pending: vec!["c.json".to_owned()],
+            old: OldCopies::default(),
         })
     );
     let error = format!("{failure:#}");
@@ -3357,7 +3377,7 @@ fn a_removal_that_fails_after_every_file_is_placed_names_the_old_copy_that_stand
     assert_eq!(
         written_of(&failure),
         Some(&Written::Whole {
-            unremoved: vec!["stuck.json".to_owned()],
+            old: OldCopies::said(vec!["stuck.json".to_owned()], vec![]),
         })
     );
     assert!(
@@ -3396,14 +3416,14 @@ fn an_alias_of_a_placed_file_is_never_named_as_an_old_copy_to_delete() {
         ..TreeWrite::default()
     };
     let failure = write.apply().unwrap_err();
-    assert!(same_file(
-        &dir.join("link/x.json"),
-        &dir.join("real/x.json")
-    ));
+    assert_eq!(
+        same_file(&dir.join("link/x.json"), &dir.join("real/x.json")),
+        Sameness::Same
+    );
     assert_eq!(
         written_of(&failure),
         Some(&Written::Whole {
-            unremoved: vec!["stuck.json".to_owned()],
+            old: OldCopies::said(vec!["stuck.json".to_owned()], vec![]),
         })
     );
     // Negative: the placed file is intact.
@@ -3411,4 +3431,422 @@ fn an_alias_of_a_placed_file_is_never_named_as_an_old_copy_to_delete() {
         std::fs::read_to_string(dir.join("real/x.json")).unwrap(),
         "new"
     );
+}
+
+/// The partial-placement write of the test above, with `old.json` the old path of the
+/// file `moved_to` and standing in the tree.
+fn partial_write_with_a_moved_file(dir: &Path, moved_to: &str) -> TreeWrite {
+    std::fs::create_dir_all(dir.join("a.json")).unwrap();
+    std::fs::write(dir.join("a.json/a.json"), "old a").unwrap();
+    std::fs::create_dir_all(dir.join("c.json")).unwrap();
+    std::fs::write(dir.join("c.json/c.json"), "old c").unwrap();
+    std::fs::write(dir.join("old.json"), "the file that moved").unwrap();
+    TreeWrite {
+        dir: dir.to_owned(),
+        files: [
+            ("a.json".to_owned(), "new a".to_owned()),
+            ("c.json".to_owned(), "new c".to_owned()),
+        ]
+        .into(),
+        removals: vec![
+            "a.json/a.json".to_owned(),
+            "c.json/c.json".to_owned(),
+            "old.json".to_owned(),
+        ],
+        moved: [("old.json".to_owned(), BTreeSet::from([moved_to.to_owned()]))].into(),
+        ..TreeWrite::default()
+    }
+}
+
+#[test]
+fn a_partial_stop_names_the_old_copy_of_a_file_it_already_placed() {
+    let project = project("partial-names-old-copy");
+    let dir = project.ids_dir();
+    let write = partial_write_with_a_moved_file(&dir, "a.json");
+    fail_set_aside_number(2);
+    let failure = write.apply().unwrap_err();
+    assert_eq!(
+        written_of(&failure),
+        Some(&Written::Partly {
+            placed: vec!["a.json".to_owned()],
+            pending: vec!["c.json".to_owned()],
+            old: OldCopies::said(vec!["old.json".to_owned()], vec![]),
+        })
+    );
+    // Both copies are on disk, as the message says.
+    assert!(dir.join("old.json").exists());
+}
+
+/// A partitioned parent's file (`old.json`) holds its child's identity too. The parent
+/// moves to `a.json` and the child detaches into `c.json`; two directories that stand
+/// where those go (each holding the old file of a table that also moves) are set aside
+/// first, so the write can be stopped between the two placements (#3637).
+fn parent_moves_while_its_child_detaches(tag: &str) -> (Project, TreeWrite) {
+    let before = ids(json!({
+        "version": 1,
+        "tables": {T: "dbo.p", "t_bbbbbb": "dbo.c", "t_cccccc": "dbo.e", "t_dddddd": "dbo.f"},
+    }));
+    let mut inside = declared(&[
+        ("dbo.p", "old.yml", &[]),
+        ("dbo.e", "a.json/e.yml", &[]),
+        ("dbo.f", "c.json/f.yml", &[]),
+    ]);
+    inside
+        .children
+        .insert("dbo.c".parse().unwrap(), "dbo.p".parse().unwrap());
+    let project = written(tag, &before, &inside);
+    let after = declared(&[
+        ("dbo.p", "a.yml", &[]),
+        ("dbo.c", "c.yml", &[]),
+        ("dbo.e", "e.yml", &[]),
+        ("dbo.f", "f.yml", &[]),
+    ]);
+    let write = plan(&project, &before, &after).unwrap();
+    assert_eq!(
+        write.removals,
+        ["a.json/e.json", "c.json/f.json", "old.json"]
+    );
+    assert!(
+        tree(&project)["old.json"].contains("t_bbbbbb"),
+        "the old parent file holds the child's identity"
+    );
+    (project, write)
+}
+
+#[test]
+fn an_old_file_is_paired_with_every_new_file_that_holds_one_of_its_identities() {
+    let (_project, write) = parent_moves_while_its_child_detaches("pairs-every-holder");
+    assert_eq!(
+        write.moved["old.json"],
+        BTreeSet::from(["a.json".to_owned(), "c.json".to_owned()]),
+        "{:?}",
+        write.moved
+    );
+}
+
+#[test]
+fn a_partial_stop_never_names_an_old_file_that_holds_another_identity_not_yet_placed() {
+    let (project, write) = parent_moves_while_its_child_detaches("partial-other-identity");
+    let dir = project.ids_dir();
+    fail_set_aside_number(2);
+    let failure = write.apply().unwrap_err();
+    match written_of(&failure) {
+        Some(Written::Partly {
+            placed,
+            pending,
+            old,
+        }) => {
+            // The parent's file is placed, the child's is not.
+            assert_eq!(placed, &["a.json".to_owned()]);
+            assert!(pending.contains(&"c.json".to_owned()), "{pending:?}");
+            // `old.json` is the only copy of the child's identity: never named.
+            assert!(!old.unremoved().contains(&"old.json".to_owned()), "{old:?}");
+            assert!(
+                !old.left_alone().contains(&"old.json".to_owned()),
+                "{old:?}"
+            );
+        }
+        other => panic!("{other:?}"),
+    }
+    assert!(dir.join("old.json").exists());
+}
+
+#[test]
+fn a_whole_placement_names_the_old_file_whose_removal_failed() {
+    let (project, write) = parent_moves_while_its_child_detaches("whole-names-old-file");
+    let dir = project.ids_dir();
+    // A directory cannot be removed as a file: the last removal fails, after every
+    // file is placed (and so the child's identity is in its own file).
+    std::fs::remove_file(dir.join("old.json")).unwrap();
+    std::fs::create_dir_all(dir.join("old.json")).unwrap();
+    std::fs::write(dir.join("old.json/inside"), "x").unwrap();
+    let failure = write.apply().unwrap_err();
+    match written_of(&failure) {
+        Some(Written::Whole { old }) => {
+            assert_eq!(old.unremoved(), ["old.json".to_owned()], "{old:?}");
+        }
+        other => panic!("{other:?}"),
+    }
+}
+
+#[test]
+fn a_partial_stop_never_names_the_only_copy_of_a_file_still_pending() {
+    let project = project("partial-pending-only-copy");
+    let dir = project.ids_dir();
+    // `old.json` moved to `c.json`, which was not placed: it is the only copy.
+    let write = partial_write_with_a_moved_file(&dir, "c.json");
+    fail_set_aside_number(2);
+    let failure = write.apply().unwrap_err();
+    match written_of(&failure) {
+        Some(Written::Partly { old, .. }) => assert_eq!(old, &OldCopies::default()),
+        other => panic!("{other:?}"),
+    }
+}
+
+#[cfg(unix)]
+#[test]
+fn an_old_copy_in_a_directory_that_cannot_be_searched_is_named_as_one_that_may_stand() {
+    use std::os::unix::fs::PermissionsExt;
+    let project = project("old-copy-unreadable");
+    let dir = project.ids_dir();
+    std::fs::create_dir_all(dir.join("locked")).unwrap();
+    std::fs::write(dir.join("locked/old.json"), "old").unwrap();
+    // The removal cannot enter the directory, and neither can the question.
+    std::fs::set_permissions(dir.join("locked"), std::fs::Permissions::from_mode(0o000)).unwrap();
+    // An account that ignores permissions (root) still sees inside: the fault
+    // cannot be injected there, as with `unwritable`.
+    if std::fs::symlink_metadata(dir.join("locked/old.json")).is_ok() {
+        std::fs::set_permissions(dir.join("locked"), std::fs::Permissions::from_mode(0o755))
+            .unwrap();
+        return;
+    }
+    let write = TreeWrite {
+        dir: dir.clone(),
+        files: [("new.json".to_owned(), "new".to_owned())].into(),
+        removals: vec!["locked/old.json".to_owned()],
+        ..TreeWrite::default()
+    };
+    let failure = write.apply().unwrap_err();
+    std::fs::set_permissions(dir.join("locked"), std::fs::Permissions::from_mode(0o755)).unwrap();
+    assert_eq!(
+        written_of(&failure),
+        Some(&Written::Whole {
+            old: OldCopies::said(vec![], vec!["locked/old.json".to_owned()]),
+        }),
+        "{failure:#}"
+    );
+}
+
+#[test]
+fn an_old_copy_that_is_truly_gone_is_not_named() {
+    let project = project("old-copy-gone");
+    let dir = project.ids_dir();
+    std::fs::create_dir_all(&dir).unwrap();
+    let write = TreeWrite {
+        dir,
+        files: [("new.json".to_owned(), "new".to_owned())].into(),
+        removals: vec!["gone.json".to_owned()],
+        ..TreeWrite::default()
+    };
+    let failure = write.apply().unwrap_err();
+    assert_eq!(
+        written_of(&failure),
+        Some(&Written::Whole {
+            old: OldCopies::default(),
+        })
+    );
+}
+
+#[cfg(unix)]
+#[test]
+fn a_partial_stop_never_names_an_alias_of_a_placed_file_as_an_old_copy() {
+    let project = project("partial-alias-not-old-copy");
+    let dir = project.ids_dir();
+    std::fs::create_dir_all(dir.join("real")).unwrap();
+    // `link/x.json` is the file this write places at `real/x.json`.
+    std::os::unix::fs::symlink(dir.join("real"), dir.join("link")).unwrap();
+    std::fs::create_dir_all(dir.join("z.json")).unwrap();
+    std::fs::write(dir.join("z.json/z.json"), "old z").unwrap();
+    let write = TreeWrite {
+        dir: dir.clone(),
+        files: [
+            ("real/x.json".to_owned(), "new".to_owned()),
+            ("z.json".to_owned(), "new z".to_owned()),
+        ]
+        .into(),
+        removals: vec!["link/x.json".to_owned(), "z.json/z.json".to_owned()],
+        moved: [(
+            "link/x.json".to_owned(),
+            BTreeSet::from(["real/x.json".to_owned()]),
+        )]
+        .into(),
+        ..TreeWrite::default()
+    };
+    // `real/x.json` is placed; the set-aside of the directory in `z.json`'s way fails.
+    fail_set_aside_number(1);
+    let failure = write.apply().unwrap_err();
+    assert_eq!(
+        same_file(&dir.join("link/x.json"), &dir.join("real/x.json")),
+        Sameness::Same
+    );
+    assert_eq!(
+        written_of(&failure),
+        Some(&Written::Partly {
+            placed: vec!["real/x.json".to_owned()],
+            pending: vec!["z.json".to_owned()],
+            old: OldCopies::default(),
+        }),
+        "{failure:#}"
+    );
+    // Negative: the placed file is intact.
+    assert_eq!(
+        std::fs::read_to_string(dir.join("real/x.json")).unwrap(),
+        "new"
+    );
+}
+
+#[test]
+fn the_comparison_of_two_files_is_the_same_different_or_cannot_tell() {
+    let project = project("sameness");
+    let dir = project.ids_dir();
+    std::fs::create_dir_all(dir.join("a")).unwrap();
+    std::fs::write(dir.join("a/x.json"), "x").unwrap();
+    std::fs::write(dir.join("y.json"), "y").unwrap();
+    assert_eq!(
+        same_file(&dir.join("a/x.json"), &dir.join("a/../a/x.json")),
+        Sameness::Same
+    );
+    assert_eq!(
+        same_file(&dir.join("a/x.json"), &dir.join("y.json")),
+        Sameness::Different
+    );
+    // Absent is nobody's twin: the filesystem said so.
+    assert_eq!(
+        same_file(&dir.join("gone.json"), &dir.join("y.json")),
+        Sameness::Different
+    );
+    // Negative: a path that could not be asked about is not known to differ.
+    #[cfg(unix)]
+    {
+        use std::os::unix::fs::PermissionsExt;
+        std::fs::set_permissions(dir.join("a"), std::fs::Permissions::from_mode(0o000)).unwrap();
+        // An account that ignores permissions (root) still sees inside: the fault
+        // cannot be injected there, as with `unwritable`.
+        let enforced = std::fs::metadata(dir.join("a/x.json")).is_err();
+        let answer = same_file(&dir.join("a/x.json"), &dir.join("y.json"));
+        std::fs::set_permissions(dir.join("a"), std::fs::Permissions::from_mode(0o755)).unwrap();
+        if enforced {
+            assert_eq!(answer, Sameness::Unknown);
+        }
+    }
+}
+
+#[cfg(unix)]
+#[test]
+fn an_old_path_that_cannot_be_compared_with_a_placed_file_is_left_alone_and_not_removed() {
+    use std::os::unix::fs::PermissionsExt;
+    let project = project("old-copy-unknown");
+    let dir = project.ids_dir();
+    std::fs::create_dir_all(dir.join("locked")).unwrap();
+    std::fs::write(dir.join("locked/old.json"), "old").unwrap();
+    std::fs::set_permissions(dir.join("locked"), std::fs::Permissions::from_mode(0o000)).unwrap();
+    if std::fs::symlink_metadata(dir.join("locked/old.json")).is_ok() {
+        std::fs::set_permissions(dir.join("locked"), std::fs::Permissions::from_mode(0o755))
+            .unwrap();
+        return;
+    }
+    let write = TreeWrite {
+        dir: dir.clone(),
+        files: [("new.json".to_owned(), "new".to_owned())].into(),
+        removals: vec!["locked/old.json".to_owned()],
+        ..TreeWrite::default()
+    };
+    // The classifier, with the comparison it could not make: kept, and said so.
+    let placed = [dir.join("new.json")];
+    std::fs::write(&placed[0], "new").unwrap();
+    let rel = "locked/old.json".to_owned();
+    let candidates = write.old_copies(vec![&rel], &placed, &[]);
+    assert_eq!(candidates.len(), 1);
+    assert!(!candidates[0].differs, "cannot tell is not different");
+    std::fs::remove_file(&placed[0]).unwrap();
+    // The write: not removed, and named as not established, with no path to delete.
+    let failure = write.apply().unwrap_err();
+    std::fs::set_permissions(dir.join("locked"), std::fs::Permissions::from_mode(0o755)).unwrap();
+    match written_of(&failure) {
+        Some(Written::Whole { old }) => {
+            assert!(old.unremoved().is_empty(), "{old:?}");
+            assert_eq!(old.left_alone(), ["locked/old.json".to_owned()]);
+        }
+        other => panic!("{other:?}"),
+    }
+    assert!(dir.join("locked/old.json").exists(), "never removed");
+}
+
+#[test]
+fn a_path_whose_comparison_was_not_made_is_left_alone_and_never_listed_as_unremoved() {
+    let project = project("not-compared");
+    let dir = project.ids_dir();
+    std::fs::create_dir_all(&dir).unwrap();
+    std::fs::write(dir.join("here.json"), "x").unwrap();
+    std::fs::write(dir.join("sure.json"), "x").unwrap();
+    let candidates = [
+        Candidate {
+            rel: "here.json".to_owned(),
+            path: dir.join("here.json"),
+            differs: false,
+        },
+        Candidate {
+            rel: "sure.json".to_owned(),
+            path: dir.join("sure.json"),
+            differs: true,
+        },
+        Candidate {
+            rel: "gone.json".to_owned(),
+            path: dir.join("gone.json"),
+            differs: false,
+        },
+    ];
+    let old = OldCopies::of(&dir, candidates.iter());
+    assert_eq!(old.unremoved(), ["sure.json".to_owned()]);
+    // Existing but not told apart from a placed file: named, not advised. Absent: left out.
+    assert_eq!(old.left_alone(), ["here.json".to_owned()]);
+}
+
+#[test]
+fn an_old_file_moved_aside_is_listed_where_it_stands_with_the_unremoved() {
+    let project = project("old-aside-listed");
+    let dir = project.ids_dir();
+    std::fs::create_dir_all(&dir).unwrap();
+    let aside = dir.join(transient("a.json", "aside", 0, ""));
+    std::fs::write(&aside, "old").unwrap();
+    std::fs::write(dir.join("b.json"), "old b").unwrap();
+    let write = TreeWrite {
+        dir: dir.clone(),
+        removals: vec!["a.json".to_owned(), "b.json".to_owned()],
+        ..TreeWrite::default()
+    };
+    let asides = [(dir.join("a.json"), aside.clone())];
+    let (a, b) = ("a.json".to_owned(), "b.json".to_owned());
+    let candidates = write.old_copies(vec![&a, &b], &[], &asides);
+    let old = OldCopies::of(&dir, candidates.iter());
+    assert_eq!(
+        old.unremoved(),
+        [transient("a.json", "aside", 0, ""), "b.json".to_owned()]
+    );
+    assert!(old.left_alone().is_empty());
+    // Negative: a path the filesystem says is absent is left out, not claimed.
+    std::fs::remove_file(&aside).unwrap();
+    let old = OldCopies::of(&dir, write.old_copies(vec![&a, &b], &[], &asides).iter());
+    assert_eq!(old.unremoved(), ["b.json".to_owned()]);
+}
+
+#[test]
+fn an_old_file_is_not_paired_when_its_identity_is_in_no_file_written() {
+    // Negative: a dropped table's file is removed with nothing written for it, so
+    // no new file holds its identity and it pairs nothing.
+    let before = ids(json!({
+        "version": 1,
+        "tables": {T: "dbo.customer", "t_bbbbbb": "dbo.child"},
+        "columns": {"c_aaaaa1": "dbo.customer.id"},
+    }));
+    let own = declared(&[
+        ("dbo.customer", "dbo/customer.yml", &["id"]),
+        ("dbo.child", "dbo/child.yml", &[]),
+    ]);
+    let project = written("attach-nothing-written", &before, &own);
+    let after = declared(&[("dbo.customer", "dbo/customer.yml", &["id"])]);
+    let dropped = ids(json!({
+        "version": 1,
+        "tables": {T: "dbo.customer"},
+        "columns": {"c_aaaaa1": "dbo.customer.id"},
+        "tombstones": {
+            "t_bbbbbb": {"was": "dbo.child", "dropped_at": "2026-11-06", "reason": "r", "operator": "o"},
+        },
+    }));
+    let write = plan(&project, &dropped, &after).unwrap();
+    assert!(
+        !write.removals.is_empty() || !write.files.is_empty(),
+        "{write:?}"
+    );
+    assert!(write.moved.is_empty(), "{:?}", write.moved);
 }
