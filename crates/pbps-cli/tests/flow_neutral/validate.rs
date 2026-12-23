@@ -1130,12 +1130,15 @@ fn a_foreign_key_to_an_undeclared_column_of_a_declared_table_is_refused() {
             "foreign key `fk_child_parent`",
             "`pid`",
             &format!("`{schema}.parent`"),
-            "declares `id`",
+            "which that table does not declare",
         ] {
             assert!(said[0].contains(part), "{dialect}: {part}: {said:?}");
         }
-        // Facts, no remedy.
-        assert!(!said[0].contains("declare it"), "{dialect}: {said:?}");
+        // Facts, no remedy: the sentence ends at what the table does not declare.
+        assert!(
+            said[0].ends_with("which that table does not declare"),
+            "{dialect}: {said:?}"
+        );
     }
 }
 

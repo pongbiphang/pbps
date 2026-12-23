@@ -298,23 +298,11 @@ impl Table {
                 {
                     continue;
                 }
-                let held: Vec<String> = declared
-                    .columns
-                    .keys()
-                    .chain(declared.computed.keys())
-                    .map(|name| format!("`{}`", name.shown()))
-                    .collect();
                 problems.push(format!(
-                    "foreign key `{}` references `{}` of `{}`, which that table does not \
-                     declare; it declares {}",
+                    "foreign key `{}` references `{}` of `{}`, which that table does not declare",
                     fk_name.shown(),
                     column.shown(),
                     fk.references_table.shown(),
-                    if held.is_empty() {
-                        "no columns".to_owned()
-                    } else {
-                        held.join(", ")
-                    },
                 ));
             }
         }
@@ -3413,17 +3401,14 @@ mod tests {
     }
 
     #[test]
-    fn a_key_naming_a_column_its_table_does_not_declare_is_reported_with_what_is_declared() {
+    fn a_key_naming_a_column_its_table_does_not_declare_is_reported() {
         let schema = with(vec![
             ("app.p", declaring(&["id", "code"])),
             ("app.c", pointing("app.p", &["pid"])),
         ]);
         assert_eq!(
             undeclared(&schema, "app.c"),
-            [
-                "foreign key `fk` references `pid` of `app.p`, which that table does not declare; \
-              it declares `id`, `code`"
-            ]
+            ["foreign key `fk` references `pid` of `app.p`, which that table does not declare"]
         );
     }
 
