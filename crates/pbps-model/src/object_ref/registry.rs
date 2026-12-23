@@ -214,6 +214,53 @@ impl Annotations {
         ObjectEdges::from_deps(&self.declared).map_err(|problem| problem.to_string())
     }
 
+    /// The declared annotations as a state snapshot records them: the edges
+    /// whose owner and target the snapshot's own objects bind, and beside them
+    /// the edges it leaves out.
+    ///
+    /// A recording that leaves out what the database does not hold (`baseline`,
+    /// `snapshot`) must leave out the edges that name it too: the next plan
+    /// binds the recorded set against the recorded schema and identities, and
+    /// an edge it cannot bind is refused there as an unknown owner or target
+    /// (#3341). The rule is the binder's own: an edge is left out only when
+    /// [`Registry::validate`], asked with the snapshot's schema and identities
+    /// as the base, finds its owner or target unknown or unbound. Any other
+    /// finding (a part the declaration lacks, an ambiguous spelling) is a
+    /// defect of the declarations, so the edge stays and the next plan names
+    /// it as it would have. An edge, not an annotation, is the unit because
+    /// the binder judges each pair: a partly held annotation keeps the pairs
+    /// it can bind, and the plan that creates the rest declares them again.
+    pub fn wire_held(
+        &self,
+        schema: &Schema,
+        ids: &crate::IdsFile,
+    ) -> Result<(ObjectEdges, ObjectEdges), String> {
+        let declared = self.wire()?;
+        let registry = Registry::new(schema);
+        let names = crate::plan_names::PlanNames::of(&[], ids).map_err(|e| e.to_string())?;
+        let owners = crate::operation::PlanOwners::new(names, ids, ids);
+        let unheld = |problem: &Problem| {
+            matches!(
+                problem,
+                Problem::UnknownOwner(_) | Problem::UnknownTarget(_) | Problem::Unrecorded { .. }
+            )
+        };
+        let (held, left_out): (Vec<_>, Vec<_>) = declared.iter().cloned().partition(|edge| {
+            let one = ObjectDeps(vec![(
+                edge.owner.clone(),
+                [edge.target.clone()].into_iter().collect(),
+            )]);
+            !registry
+                .validate(&one, Some((&owners, Spelling::Base)))
+                .iter()
+                .any(unheld)
+        });
+        Ok((
+            ObjectEdges::from_edges(held),
+            ObjectEdges::from_edges(left_out),
+        ))
+    }
+
     /// What the registry finds wrong with the declared annotations that the
     /// module-only checks (`module::check_dependencies`, `dependency_cycles`)
     /// cannot say.

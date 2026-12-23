@@ -1251,3 +1251,169 @@ fn exclusion_shorthand_round_trips_and_the_registry_declares_it() {
         Err(Problem::WrongSelector(_))
     ));
 }
+
+fn held_ids() -> IdsFile {
+    IdsFile {
+        tables: [("t_aaaaaa".parse().unwrap(), "app.t".parse().unwrap())].into(),
+        ..Default::default()
+    }
+}
+
+fn held(rows: &[(&str, &[&str])], schema: &Schema, ids: &IdsFile) -> ObjectEdges {
+    Annotations {
+        declared: dependencies(rows),
+        ..Default::default()
+    }
+    .wire_held(schema, ids)
+    .unwrap()
+    .0
+}
+
+/// What is declared, and the edges a snapshot of `held_ids` keeps of it.
+type Case<'a> = (
+    &'a str,
+    &'a [(&'a str, &'a [&'a str])],
+    &'a [(&'a str, &'a str)],
+);
+
+/// A snapshot that left out what the database lacks records no edge the next
+/// plan cannot bind (#3341). The rule is the binder's: each case below is also
+/// what `Registry::validate` says about the edge against the same snapshot.
+#[test]
+fn a_recording_keeps_the_edges_its_own_objects_bind_and_no_others() {
+    let (schema, ids) = (fixture(), held_ids());
+    let owners_names = crate::plan_names::PlanNames::of(&[], &ids).unwrap();
+    let owners = PlanOwners::new(owners_names, &ids, &ids);
+    let binds = |rows: &[(&str, &[&str])]| {
+        Registry::new(&schema)
+            .validate(&dependencies(rows), Some((&owners, Spelling::Base)))
+            .is_empty()
+    };
+    let cases: [Case; 6] = [
+        (
+            "owner and target held",
+            &[("table::app.t", &["module::app.v"])],
+            &[("table::app.t", "module::app.v")],
+        ),
+        (
+            "owner not held",
+            &[("table::app.gone", &["module::app.v"])],
+            &[],
+        ),
+        (
+            "target not held",
+            &[("table::app.t", &["module::app.nope"])],
+            &[],
+        ),
+        (
+            "one of two targets held",
+            &[("table::app.t", &["module::app.v", "module::app.nope"])],
+            &[("table::app.t", "module::app.v")],
+        ),
+        (
+            "a type check whose type is not held",
+            &[("check::type::app.nope.ck", &["module::app.f(integer)"])],
+            &[],
+        ),
+        (
+            "module to module, the legacy shape",
+            &[("module::app.v", &["module::app.f(integer)"])],
+            &[("module::app.v", "module::app.f(integer)")],
+        ),
+    ];
+    for (what, rows, kept) in cases {
+        let got: Vec<_> = held(rows, &schema, &ids)
+            .iter()
+            .map(|e| (e.owner.raw().to_string(), e.target.raw().to_string()))
+            .collect();
+        let want: Vec<_> = kept
+            .iter()
+            .map(|(o, t)| {
+                (
+                    reference(o).raw().to_string(),
+                    reference(t).raw().to_string(),
+                )
+            })
+            .collect();
+        assert_eq!(got, want, "{what}");
+        // What is recorded is what binds, and nothing it left out would have.
+        for (owner, targets) in rows {
+            for target in *targets {
+                let pair = (
+                    reference(owner).raw().to_string(),
+                    reference(target).raw().to_string(),
+                );
+                assert_eq!(
+                    binds(&[(owner, &[*target][..])]),
+                    want.contains(&pair),
+                    "{what}: {owner} -> {target}"
+                );
+            }
+        }
+    }
+}
+
+/// The binder refuses exactly the pair it cannot bind and binds the rest, so
+/// a partly held annotation keeps its held pairs.
+#[test]
+fn the_binder_names_only_the_unbound_target_of_a_partly_held_annotation() {
+    let (schema, ids) = (fixture(), held_ids());
+    let names = crate::plan_names::PlanNames::of(&[], &ids).unwrap();
+    let owners = PlanOwners::new(names, &ids, &ids);
+    let registry = Registry::new(&schema);
+    let problems = registry.validate(
+        &dependencies(&[("table::app.t", &["module::app.v", "module::app.nope"])]),
+        Some((&owners, Spelling::Base)),
+    );
+    assert_eq!(
+        problems,
+        [Problem::UnknownTarget(reference("module::app.nope"))]
+    );
+    assert!(
+        registry
+            .validate(
+                &dependencies(&[("table::app.t", &["module::app.v"])]),
+                Some((&owners, Spelling::Base)),
+            )
+            .is_empty()
+    );
+}
+
+/// An object the schema holds but the identities do not is one the binder
+/// cannot bind either (`Problem::Unrecorded`), so its edge is left out.
+#[test]
+fn an_edge_of_a_table_with_no_recorded_identity_is_left_out() {
+    let rows: &[(&str, &[&str])] = &[("table::app.t", &["module::app.v"])];
+    assert!(held(rows, &fixture(), &IdsFile::default()).is_empty());
+    assert_eq!(held(rows, &fixture(), &held_ids()).len(), 1);
+}
+
+/// Negative: a defect of the declarations is not a held-ness question, so the
+/// edge stays and the next plan names it, as it would have.
+#[test]
+fn an_edge_with_another_defect_stays_recorded() {
+    let (schema, ids) = (fixture(), held_ids());
+    let own = held(&[("table::app.t", &["table::app.t"])], &schema, &ids);
+    assert_eq!(own.len(), 1, "a self dependency is not a missing object");
+    let all = [("table::app.t", &["module::app.v"][..])];
+    let wire = Annotations {
+        declared: dependencies(&all),
+        ..Default::default()
+    }
+    .wire()
+    .unwrap();
+    assert_eq!(
+        held(&all, &schema, &ids),
+        wire,
+        "all held: the wire as it was"
+    );
+    // A duplicate owner has no wire form, held or not.
+    let twice = Annotations {
+        declared: dependencies(&[
+            ("table::app.t", &["module::app.v"]),
+            ("table::app.t", &["module::app.f(integer)"]),
+        ]),
+        ..Default::default()
+    };
+    assert!(twice.wire_held(&schema, &ids).is_err());
+}

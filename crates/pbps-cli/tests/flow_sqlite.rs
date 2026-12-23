@@ -11499,3 +11499,132 @@ fn a_kept_text_spelt_unlike_its_declaration_is_not_a_rewrite() {
         "{stored:?}"
     );
 }
+
+// A recording that leaves out what the database does not hold records only the
+// `depends_on` edges its own objects bind (#3341). The table's annotation names
+// a view, which SQLite admits as an owner and a target alike, so the refusal the
+// next plan gave on PostgreSQL ("unknown dependency owner") reproduces on a file.
+const ANNOTATED_VIEW: &str = "view: main.a\ndefinition: SELECT 1 AS n\n";
+const ANNOTATED_TABLE: &str = "table: main.t\ndepends_on: [\"module::main.a\"]\n\
+    columns:\n  id: {type: integer, nullable: false}\nprimary_key: [id]\n";
+
+/// The project of the annotation, its identities recorded and committed, over
+/// a database file that holds `held`.
+fn annotated(tag: &str, held: &str) -> SqliteProject {
+    let p = SqliteProject::new(tag);
+    p.write_schema("main.a.yml", ANNOTATED_VIEW);
+    p.write_schema("main.t.yml", ANNOTATED_TABLE);
+    assert_eq!(code(&p.pbps(&["plan"])), 0);
+    std::fs::File::create(&p.db).unwrap();
+    if !held.is_empty() {
+        exec_sqlite(&p.db, held);
+    }
+    p
+}
+
+/// How many edges ledger entry `id` records.
+fn recorded_edges_of(p: &SqliteProject, id: &str) -> usize {
+    let shown = p.pbps(&["state", "show", id, "--db", p.db_str()]);
+    assert_eq!(code(&shown), 0, "{}", stderr(&shown));
+    stdout(&shown).matches("        owner:").count()
+}
+
+/// How many edges the first entry, the one the recording wrote, records.
+fn recorded_edges(p: &SqliteProject) -> usize {
+    recorded_edges_of(p, "1")
+}
+
+const BOTH_HELD: &str = "CREATE TABLE t (id INTEGER NOT NULL, PRIMARY KEY (id)); \
+                         CREATE VIEW a AS SELECT 1 AS n;";
+
+#[test]
+fn a_recording_of_a_database_without_the_objects_records_no_edge_to_them() {
+    for (tag, args) in [
+        (
+            "edges-baseline",
+            &["baseline", "--reason", "empty database"][..],
+        ),
+        ("edges-snapshot", &["snapshot", "--force"][..]),
+    ] {
+        let p = annotated(tag, "");
+        let mut command = args.to_vec();
+        command.extend_from_slice(&["--db", p.db_str()]);
+        let recorded = p.pbps(&command);
+        assert_eq!(code(&recorded), 0, "{tag}: {}", stderr(&recorded));
+        assert_eq!(recorded_edges(&p), 0, "{tag}");
+        // Said as the tables the recording leaves out are: what, and no advice.
+        assert!(
+            stderr(&recorded).contains(
+                "warning: the declarations hold 1 dependency edge(s) to or from an object this \
+                 snapshot does not hold, and it does not record them: \
+                 table::main.t -> module::main.a"
+            ),
+            "{tag}: {}",
+            stderr(&recorded)
+        );
+        committed(&p);
+        // The files still say it: the plan reads them as declared, creates both,
+        // and what it applies leaves nothing to plan.
+        let (plan, said) = planned(&p, "create.plan.json", &[]);
+        assert!(said.contains("main.a") && said.contains("main.t"), "{said}");
+        applies_and_settles(&p, &plan, "");
+        assert_eq!(
+            recorded_edges_of(&p, "2"),
+            1,
+            "{tag}: the apply records the annotation once the objects exist"
+        );
+    }
+}
+
+#[test]
+fn a_recording_of_a_database_holding_both_objects_still_records_the_edge() {
+    for (tag, args) in [
+        (
+            "edges-held-baseline",
+            &["baseline", "--reason", "as it stands"][..],
+        ),
+        ("edges-held-snapshot", &["snapshot", "--force"][..]),
+    ] {
+        let p = annotated(tag, BOTH_HELD);
+        let mut command = args.to_vec();
+        command.extend_from_slice(&["--db", p.db_str()]);
+        let recorded = p.pbps(&command);
+        assert_eq!(code(&recorded), 0, "{tag}: {}", stderr(&recorded));
+        assert_eq!(recorded_edges(&p), 1, "{tag}");
+        assert!(
+            !stderr(&recorded).contains("dependency edge(s)"),
+            "{tag}: {}",
+            stderr(&recorded)
+        );
+        committed(&p);
+        let (_, said) = planned(&p, "held.plan.json", &[]);
+        assert!(said.contains("No changes"), "{tag}: {said}");
+    }
+}
+
+/// An annotation with two targets of which the database holds one: the pair it
+/// can bind is recorded and the other is not, as the binder judges each pair.
+#[test]
+fn a_recording_of_a_partly_held_annotation_keeps_the_pair_it_can_bind() {
+    let p = SqliteProject::new("edges-partly");
+    p.write_schema("main.a.yml", ANNOTATED_VIEW);
+    p.write_schema("main.b.yml", "view: main.b\ndefinition: SELECT 2 AS n\n");
+    p.write_schema(
+        "main.t.yml",
+        &ANNOTATED_TABLE.replace("module::main.a\"", "module::main.a\", \"module::main.b\""),
+    );
+    assert_eq!(code(&p.pbps(&["plan"])), 0);
+    std::fs::File::create(&p.db).unwrap();
+    exec_sqlite(
+        &p.db,
+        "CREATE TABLE t (id INTEGER NOT NULL, PRIMARY KEY (id)); \
+         CREATE VIEW a AS SELECT 1 AS n;",
+    );
+    let recorded = p.pbps(&["baseline", "--db", p.db_str(), "--reason", "b is missing"]);
+    assert_eq!(code(&recorded), 0, "{}", stderr(&recorded));
+    assert_eq!(recorded_edges(&p), 1);
+    committed(&p);
+    let (plan, said) = planned(&p, "b.plan.json", &[]);
+    assert!(said.contains("main.b"), "{said}");
+    applies_and_settles(&p, &plan, "");
+}
