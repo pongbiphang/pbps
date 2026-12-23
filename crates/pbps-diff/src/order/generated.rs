@@ -221,6 +221,47 @@ fn named_text<'a>(
     }
 }
 
+/// A text and what the dialect says it can name, read once (#3623). The exact
+/// questions lex the text each time they are asked; asked of every table, every
+/// module or every function of a plan, that is the text's length times the
+/// pairs. The set of names answers a certain "no" at the cost of a lookup, and
+/// only a name it holds is sent on to the exact question, so no answer differs
+/// (the contract of [`Dialect::generation_names_of`]).
+pub(super) struct Lexed<'a> {
+    text: std::borrow::Cow<'a, str>,
+    names: Box<dyn pbps_dialect::TextNames>,
+}
+
+impl<'a> Lexed<'a> {
+    pub(super) fn new(
+        dialect: &(impl Dialect + ?Sized),
+        text: impl Into<std::borrow::Cow<'a, str>>,
+    ) -> Self {
+        let text = text.into();
+        let names = dialect.generation_names_of(&text);
+        Self { text, names }
+    }
+
+    pub(super) fn text(&self) -> &str {
+        &self.text
+    }
+
+    /// [`Dialect::generation_may_call`] of the text.
+    fn may_call(&self, dialect: &(impl Dialect + ?Sized), name: &str) -> bool {
+        self.names.may_call(name) && dialect.generation_may_call(&self.text, name)
+    }
+
+    /// [`Dialect::generation_calls`] of the text.
+    pub(super) fn calls(&self, dialect: &(impl Dialect + ?Sized), function: &ModuleId) -> bool {
+        self.names.may_call(function.name()) && dialect.generation_calls(&self.text, function)
+    }
+
+    /// [`Dialect::generation_names_table`] of the text.
+    fn names_table(&self, dialect: &(impl Dialect + ?Sized), table: &TableName) -> bool {
+        self.names.may_name_table(table) && dialect.generation_names_table(&self.text, table)
+    }
+}
+
 /// The texts of one change, with scratch's typed-position policy.
 fn change_texts<'a>(
     change: &'a Change,
@@ -416,7 +457,7 @@ fn infer_module_dependencies<P: Copy + Ord>(
     // for each module pair. P also permits counted comparisons in regression tests.
     let mut seen: BTreeSet<_> = edges.iter().map(|&(a, b, _)| (a, b)).collect();
     for (i, id, module) in modules {
-        let text = named_text(module, dialect, scratch);
+        let text = Lexed::new(dialect, named_text(module, dialect, scratch));
         for (j, provider, _) in modules {
             if i == j || id.name() == provider.name() {
                 continue;
@@ -426,7 +467,7 @@ fn infer_module_dependencies<P: Copy + Ord>(
             }
             #[cfg(test)]
             PAIR_QUESTIONS.with(|count| count.set(count.get() + 1));
-            if dialect.generation_may_call(&text, provider.name()) {
+            if text.may_call(dialect, provider.name()) {
                 seen.insert((*j, *i));
                 edges.push((*j, *i, false));
             }
@@ -484,80 +525,89 @@ fn parts_in<D: Dialect + ?Sized>(
     let (dialect, scratch) = (pass.dialect, pass.scratch);
     // A reader can be behind any number of callees. Walk the very edges
     // settlement uses rather than predicting a different call graph here.
-    let (table_reader, required_columns) = if let Change::Table(TableChange::CreateTable {
-        name,
-        table,
-        ..
-    }) = &planned.change
-    {
-        let mut pending: Vec<_> = pass
+    let (table_reader, required_columns) =
+        if let Change::Table(TableChange::CreateTable { name, table, .. }) = &planned.change {
+            // Each expression is read once, not once for every function of the plan.
+            let expressions: Vec<_> = table
+                .columns
+                .values()
+                .filter_map(|c| match &c.value_source {
+                    ValueSource::Generated(g) => Some(Lexed::new(dialect, g.expression.as_str())),
+                    _ => None,
+                })
+                .collect();
+            let mut pending: Vec<_> = pass
                 .modules()
                 .iter()
-                .filter(|(_,id,module)| module.kind==ModuleKind::Function && table.columns.values().any(|c|matches!(&c.value_source,ValueSource::Generated(g) if dialect.generation_may_call(&g.expression,id.name()))))
+                .filter(|(_, id, module)| {
+                    module.kind == ModuleKind::Function
+                        && expressions.iter().any(|e| e.may_call(dialect, id.name()))
+                })
                 .map(|(at, _, _)| CreationNeed::Module(*at))
                 .collect();
-        pending.extend(
-            prerequisites
-                .references
-                .iter()
-                .cloned()
-                .map(CreationNeed::Reference),
-        );
-        let mut reached = BTreeSet::new();
-        let mut required = BTreeSet::new();
-        let mut reader = false;
-        while let Some(need) = pending.pop() {
-            if !reached.insert(need.clone()) {
-                continue;
-            }
-            match need {
-                CreationNeed::Module(at) => {
-                    let (id, module) = pass.module_at(at);
-                    pending.extend(pass.providers(at).iter().copied().map(CreationNeed::Module));
-                    let reference = pbps_model::object_ref::ObjectRef {
-                        root: pbps_model::object_ref::Root::Module(id.clone()),
-                        part: pbps_model::object_ref::Selector::Whole,
-                    };
-                    // Without typed edges, retain each legacy transition's body.
-                    if prerequisites
-                        .dependencies
-                        .get(&reference)
-                        .is_some_and(|p| !p.is_empty())
-                    {
-                        pending.push(CreationNeed::Reference(reference));
-                    }
-                    let text = named_text(module, dialect, scratch);
-                    reader |= dialect.generation_names_table(&text, name)
-                        && !dialect.generation_table_name_only(&text, name);
+            pending.extend(
+                prerequisites
+                    .references
+                    .iter()
+                    .cloned()
+                    .map(CreationNeed::Reference),
+            );
+            let mut reached = BTreeSet::new();
+            let mut required = BTreeSet::new();
+            let mut reader = false;
+            while let Some(need) = pending.pop() {
+                if !reached.insert(need.clone()) {
+                    continue;
                 }
-                CreationNeed::Reference(reference) => {
-                    if let Some(column) = prerequisites.columns.get(&reference) {
-                        required.insert(column.clone());
-                    }
-                    if let pbps_model::object_ref::Root::Module(id) = &reference.root {
-                        pending.extend(
-                            pass.modules_named(id)
-                                .iter()
-                                .copied()
-                                .map(CreationNeed::Module),
-                        );
-                    }
-                    pending.extend(
-                        prerequisites
+                match need {
+                    CreationNeed::Module(at) => {
+                        let (id, module) = pass.module_at(at);
+                        pending
+                            .extend(pass.providers(at).iter().copied().map(CreationNeed::Module));
+                        let reference = pbps_model::object_ref::ObjectRef {
+                            root: pbps_model::object_ref::Root::Module(id.clone()),
+                            part: pbps_model::object_ref::Selector::Whole,
+                        };
+                        // Without typed edges, retain each legacy transition's body.
+                        if prerequisites
                             .dependencies
                             .get(&reference)
-                            .into_iter()
-                            .flatten()
-                            .cloned()
-                            .map(CreationNeed::Reference),
-                    );
+                            .is_some_and(|p| !p.is_empty())
+                        {
+                            pending.push(CreationNeed::Reference(reference));
+                        }
+                        let text = Lexed::new(dialect, named_text(module, dialect, scratch));
+                        reader |= text.names_table(dialect, name)
+                            && !dialect.generation_table_name_only(text.text(), name);
+                    }
+                    CreationNeed::Reference(reference) => {
+                        if let Some(column) = prerequisites.columns.get(&reference) {
+                            required.insert(column.clone());
+                        }
+                        if let pbps_model::object_ref::Root::Module(id) = &reference.root {
+                            pending.extend(
+                                pass.modules_named(id)
+                                    .iter()
+                                    .copied()
+                                    .map(CreationNeed::Module),
+                            );
+                        }
+                        pending.extend(
+                            prerequisites
+                                .dependencies
+                                .get(&reference)
+                                .into_iter()
+                                .flatten()
+                                .cloned()
+                                .map(CreationNeed::Reference),
+                        );
+                    }
                 }
             }
-        }
-        (reader, required)
-    } else {
-        (false, BTreeSet::new())
-    };
+            (reader, required)
+        } else {
+            (false, BTreeSet::new())
+        };
     let split = if !demanded.is_empty() || !required_columns.is_empty() {
         dialect.annotation_parts(
             &planned.change,
@@ -1479,6 +1529,13 @@ pub(super) fn constraints_in(
         }
     };
     let modules = modules(&cs.changes);
+    // Every table is asked of every module's text and of every change's: each
+    // text is read once (#3623), when the first table asks.
+    let module_texts = std::cell::OnceCell::new();
+    let change_uses: Vec<std::cell::OnceCell<TableUse<'_>>> =
+        (0..cs.changes.len()).map(|_| Default::default()).collect();
+    let part_lexed: Vec<std::cell::OnceCell<Vec<Lexed<'_>>>> =
+        (0..cs.changes.len()).map(|_| Default::default()).collect();
     domains::constraints(cs, declared, empty, &mut out);
     stored_edits_first(cs, &mut out);
     for (part, planned) in cs.changes.iter().enumerate().filter(|(_, p)| is_part(p)) {
@@ -1664,7 +1721,7 @@ pub(super) fn constraints_in(
             calls::add(&mut out, *i, p, &modules, dialect, scratch, guessed);
         }
         for (i, p) in cs.changes.iter().enumerate() {
-            let uses = table_use(&p.change);
+            let uses = change_uses[i].get_or_init(|| table_use(&p.change));
             // Creation parts have their own column/validator chain above.
             // Every other structural consumer must wait for that chain.
             if uses.complete.contains(&name)
@@ -1701,14 +1758,20 @@ pub(super) fn constraints_in(
                     }
                 }
             }
-            let references: Vec<_> = part_texts(p, dialect, scratch)
-                .into_iter()
-                .filter(|text| dialect.generation_names_table(text, name))
+            let references: Vec<_> = part_lexed[i]
+                .get_or_init(|| {
+                    part_texts(p, dialect, scratch)
+                        .into_iter()
+                        .map(|text| Lexed::new(dialect, text))
+                        .collect()
+                })
+                .iter()
+                .filter(|text| text.names_table(dialect, name))
                 .collect();
             if !references.is_empty() {
                 let name_only = references
                     .iter()
-                    .all(|text| dialect.generation_table_name_only(text, name));
+                    .all(|text| dialect.generation_table_name_only(text.text(), name));
                 if name_only || whole {
                     guess(&mut out, first, i);
                 } else {
@@ -1746,12 +1809,18 @@ pub(super) fn constraints_in(
                 }
             }
         }
-        for (i, _, module) in &modules {
-            let text = named_text(module, dialect, scratch);
-            if dialect.generation_names_table(&text, name) {
+        let texts = module_texts.get_or_init(|| {
+            modules
+                .iter()
+                .map(|(_, _, module)| Lexed::new(dialect, named_text(module, dialect, scratch)))
+                .collect::<Vec<_>>()
+        });
+        for ((i, _, _), text) in modules.iter().zip(texts) {
+            let text_of = text.text();
+            if text.names_table(dialect, name) {
                 // Called readers already chose a full-shape placeholder or
                 // the whole-table hold; every consumer sees that full shape.
-                if let Some(columns) = reads(dialect, &[&text], name) {
+                if let Some(columns) = reads(dialect, &[text_of], name) {
                     wait_for(dialect, &mut out, first, &own, &columns, *i, guessed);
                 } else {
                     if whole {

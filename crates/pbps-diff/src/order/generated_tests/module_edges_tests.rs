@@ -315,3 +315,137 @@ fn the_constraints_build_the_guessed_edges_only_when_a_constraint_wants_them() {
         "no table constraint: no inference, no question"
     );
 }
+
+/// [`Splits`], but whose text rules are a word's presence, with a counter on each
+/// exact question and on each text read, so what the sets of names skip is
+/// visible. With `sieve` off it keeps the default "every name may be there".
+struct Counted {
+    sieve: bool,
+    exact: std::cell::Cell<usize>,
+    read: std::cell::Cell<usize>,
+}
+
+impl Counted {
+    fn new(sieve: bool) -> Self {
+        Self {
+            sieve,
+            exact: Default::default(),
+            read: Default::default(),
+        }
+    }
+}
+
+fn words(text: &str) -> impl Iterator<Item = &str> {
+    text.split(|c: char| !c.is_alphanumeric() && c != '_')
+}
+
+struct Words(BTreeSet<String>);
+impl pbps_dialect::TextNames for Words {
+    fn may_call(&self, name: &str) -> bool {
+        self.0.contains(name)
+    }
+    fn may_name_table(&self, table: &TableName) -> bool {
+        self.0.contains(&table.name)
+    }
+}
+
+impl Dialect for Counted {
+    fn name(&self) -> &'static str {
+        "counted"
+    }
+    fn puts_checks_back_unvalidated(&self) -> bool {
+        false
+    }
+    fn alters_modules_in_place(&self, _kind: ModuleKind) -> bool {
+        false
+    }
+    fn probe_framing(&self) -> Option<pbps_dialect::TransactionFraming> {
+        None
+    }
+    fn generated_table_parts(
+        &self,
+        change: &Change,
+        ids: &IdsFile,
+        functions: &[ModuleId],
+        needs_complete_shape: bool,
+    ) -> Result<Option<Vec<Change>>, pbps_dialect::DialectError> {
+        Splits.generated_table_parts(change, ids, functions, needs_complete_shape)
+    }
+    fn generation_may_call(&self, text: &str, name: &str) -> bool {
+        self.exact.set(self.exact.get() + 1);
+        words(text).any(|w| w == name)
+    }
+    fn generation_names_of(&self, text: &str) -> Box<dyn pbps_dialect::TextNames> {
+        self.read.set(self.read.get() + 1);
+        if self.sieve {
+            Box::new(Words(words(text).map(str::to_owned).collect()))
+        } else {
+            Box::new(pbps_dialect::AnyNames)
+        }
+    }
+
+    pbps_dialect::answers_of!(
+        pbps_dialect::MinimalDialect =>
+        normalize_type, type_change_risk, fold_ident, quote_ident, lexicon, validate_table,
+        intermediate_tables, transaction_framing, implied_grants, retype_dependents,
+        enum_rebuild_dependents, recollate_dependents, nullability_dependents,
+        foreign_key_types_compatible, holds_descriptions, records_conversions,
+        type_change_needs_using, collation_change_risk, creation_inline,
+        scratch_text_edges_are_guesses, generation_column_names, generation_table_name_only,
+        validate_module, trigger_table_is_in_text, shares_namespace_with_tables,
+        trigger_names_are_database_wide, overloads, relations_have_row_types,
+        indexes_share_namespace_with_tables, constraints_share_namespace_with_tables,
+        keys_claim_index_name, generated_constraint_names, implicit_relation_names,
+        unnamed_primary_key_name, identity_sequence_name, companion_type_names,
+        declares_a_constraint, clones_to_partitions, implicit_relation_fallbacks, bare_name_rank,
+        rebound_modules, schema_bound_teardown, stale_names, ungates_a_restated_trigger,
+        manages_roles, changes_numbering, refuses_dropping_last_column, module_edit,
+        rebuilds_tables, needs_table_rebuild, rebuild_performs, rebuild_heads, binds_foreign_keys_to_an_index,
+        has_extensions, manages_row_security, has_cross_database_dependencies,
+        names_relations_in_literals, filter_binds_expression, compares_names_exactly,
+        engine_effects, expression_reads, symbolic_effects, symbolic_facts,
+        creates_public_executable_routines, validate_role, validate_partition, intermediate_types,
+        preflight, partition_meetings, batch_separator, session_pins, reads_back_at_default,
+        declaration_notes, deprecated_types,
+        partition_copy_retry, partition_copy_names, unnamed_default_class, replaces_proven_modules,
+        retype_stored, rowid_column, resolved_by_name,
+    );
+}
+
+#[test]
+fn the_guessed_edges_read_each_text_once_and_ask_the_exact_question_of_the_names_it_holds() {
+    let changes = project(40, 0);
+    let modules = modules(&changes);
+    let (open, sieved) = (Counted::new(false), Counted::new(true));
+    let mut every = Vec::new();
+    infer_module_dependencies(&modules, &open, false, &mut every);
+    let mut some = Vec::new();
+    infer_module_dependencies(&modules, &sieved, false, &mut some);
+    let pairs = modules.len() * (modules.len() - 1);
+    // The same edges, in the same order: the sets of names change no answer.
+    assert_eq!(some, every);
+    assert!(!some.is_empty());
+    // Without the sets every pair is asked the exact question (the scan #3623
+    // measured); with them only the pairs whose text holds the name are.
+    assert!(open.exact.get() > pairs / 2, "{}", open.exact.get());
+    assert_eq!(sieved.exact.get(), sieved_exact_expected(&modules));
+    assert!(sieved.exact.get() * 10 < open.exact.get());
+    // Each text is read once however many names it is asked about.
+    assert_eq!(sieved.read.get(), modules.len());
+}
+
+/// The pairs whose text holds the other module's name as a word, counted by hand.
+fn sieved_exact_expected(modules: &[ModuleStep<'_>]) -> usize {
+    let mut asked = 0;
+    for (i, _, module) in modules {
+        for (j, provider, _) in modules {
+            if i != j
+                && provider.name() != modules.iter().find(|m| m.0 == *i).unwrap().1.name()
+                && words(&module.definition).any(|w| w == provider.name())
+            {
+                asked += 1;
+            }
+        }
+    }
+    asked
+}

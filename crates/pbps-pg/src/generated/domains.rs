@@ -44,7 +44,13 @@ pub(crate) fn parts(
     // Once a creation is selected, its prefix must also be legal before the
     // planned routines. Use the same engine scan as the table recipe; leave
     // every other unselected expression in its original CREATE.
-    let calls = |text: &str| functions.iter().any(|id| super::may_call(text, id.name()));
+    // The text is read once, not once for every function of the plan (#3623).
+    let calls = |text: &str| {
+        let names = super::Mentions::of(text);
+        functions.iter().any(|id| {
+            pbps_dialect::TextNames::may_call(&names, id.name()) && super::may_call(text, id.name())
+        })
+    };
     let take_default = default
         .as_deref()
         .is_some_and(|text| selected(Selector::Default) || calls(text));

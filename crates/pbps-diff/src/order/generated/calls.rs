@@ -43,17 +43,27 @@ pub(super) fn add(
     let called: Vec<_> = expressions
         .iter()
         .map(|text| {
-            if guessed {
-                std::borrow::Cow::Owned(dialect.lexicon().code_only(text))
-            } else {
-                std::borrow::Cow::Borrowed(*text)
-            }
+            Lexed::new(
+                dialect,
+                if guessed {
+                    std::borrow::Cow::Owned(dialect.lexicon().code_only(text))
+                } else {
+                    std::borrow::Cow::Borrowed(*text)
+                },
+            )
         })
         .collect();
+    // Each text is read once, not once for every function of the plan (#3623).
+    let expressions: Vec<_> = expressions
+        .into_iter()
+        .map(|text| Lexed::new(dialect, text))
+        .collect();
+    let read: Vec<_> = read
+        .into_iter()
+        .map(|text| Lexed::new(dialect, text))
+        .collect();
     for (function, id, module) in modules {
-        if module.kind == ModuleKind::Function
-            && called.iter().any(|t| dialect.generation_calls(t, id))
-        {
+        if module.kind == ModuleKind::Function && called.iter().any(|t| t.calls(dialect, id)) {
             // A call spelling can also be a parameter or a column.
             // PG scratch resolves the guess by trials (DEC-2465.1).
             if guessed {
@@ -63,11 +73,11 @@ pub(super) fn add(
             }
         } else if module.kind == ModuleKind::Function
             && guessed
-            && expressions.iter().any(|t| dialect.generation_calls(t, id))
+            && expressions.iter().any(|t| t.calls(dialect, id))
         {
             guess(out, *function, at);
         } else if (module.kind != ModuleKind::Function || !guessed)
-            && read.iter().any(|t| dialect.generation_calls(t, id))
+            && read.iter().any(|t| t.calls(dialect, id))
         {
             // A view or table can be named as a type, a function
             // cannot: where guesses are read exactly, a function in
