@@ -3265,3 +3265,145 @@ fn a_constraint_comment_is_kept_unless_the_plan_sets_it_and_then_held_to_the_tex
         );
     }
 }
+
+/// The comparison `apply` makes of a table's kept parts returns what moved, and
+/// each caller words it (#3323): the rehearsal asks it of the target's read and
+/// the scratch after the statements, and finds what `apply` would find. A part
+/// the plan writes, a text that stands and a table the plan does not name are
+/// not returned.
+#[test]
+fn the_kept_parts_that_the_statements_moved_are_returned_for_each_caller_to_word() {
+    let name = TableName::new("app", "t");
+    let held = |text: &str| {
+        let mut t = Table::default();
+        t.columns
+            .insert("id".into(), Column::new("integer".parse().unwrap()));
+        t.columns
+            .insert("other".into(), Column::new("integer".parse().unwrap()));
+        t.checks.insert(
+            "ck".into(),
+            CheckConstraint {
+                expression: text.into(),
+            },
+        );
+        schema(t)
+    };
+    // After the rename of `other`, the engine holds the same check in its own
+    // spelling of a double-quoted word that no column binds.
+    let after = {
+        let mut after = held("id <> 'zz'");
+        let table = after.tables.get_mut(&name).unwrap();
+        let column = table.columns.shift_remove("other").unwrap();
+        table.columns.insert("renamed".into(), column);
+        after
+    };
+    let before = held("id <> \"zz\"");
+    let rename = plan(vec![Change::Column(ColumnChange::RenameColumn {
+        uid: "c_000001".parse().unwrap(),
+        table: name.clone(),
+        from: "other".into(),
+        to: "renamed".into(),
+        table_was: None,
+    })]);
+    let mut ids = pbps_model::IdsFile::default();
+    ids.tables.insert("t_000001".parse().unwrap(), name.clone());
+    ids.columns
+        .insert("c_000001".parse().unwrap(), name.column("renamed"));
+
+    let moved = super::super::moved_kept_parts(&rename, &ids, &before, &after).unwrap();
+    assert_eq!(moved.len(), 1, "{moved:?}");
+    assert_eq!(
+        moved[0].as_the_plan_made_it(),
+        "app.t check `ck`: before the plan's statements `id <> \"zz\"`, after them `id <> 'zz'`"
+    );
+    // The same comparison, worded as apply words it, and apply finds it.
+    let apply = super::super::refuse_pinned_movement(
+        &pbps_pg::Postgres::new(),
+        super::Read::fixture_transactional(
+            super::Plan {
+                changes: &rename,
+                ids: &ids,
+            },
+            &before,
+        ),
+        &before,
+        &after,
+        "test",
+    )
+    .expect_err("apply refuses the same movement");
+    assert!(
+        format!("{apply:#}").contains(&moved[0].as_apply_says()),
+        "{apply:#}"
+    );
+    assert_eq!(
+        moved[0].as_apply_says(),
+        "app.t check `ck` is not as the plan left it"
+    );
+
+    // Negative: a text that stands is not moved.
+    let standing = {
+        let mut standing = after.clone();
+        standing
+            .tables
+            .get_mut(&name)
+            .unwrap()
+            .checks
+            .get_mut("ck")
+            .unwrap()
+            .expression = "id <> \"zz\"".into();
+        standing
+    };
+    assert!(
+        super::super::moved_kept_parts(&rename, &ids, &before, &standing)
+            .unwrap()
+            .is_empty()
+    );
+    // Negative: a check the plan writes is the plan's, not the engine's.
+    let restated = {
+        let mut changes = rename.changes.clone();
+        changes.push(PlannedChange::new(Change::Constraint(
+            ConstraintChange::DropCheck {
+                table: name.clone(),
+                name: "ck".into(),
+            },
+        )));
+        changes.push(PlannedChange::new(Change::Constraint(
+            ConstraintChange::AddCheck {
+                table: name.clone(),
+                name: "ck".into(),
+                constraint: CheckConstraint {
+                    expression: "id <> \"zz\"".into(),
+                },
+            },
+        )));
+        ChangeSet { changes }
+    };
+    assert!(
+        super::super::moved_kept_parts(&restated, &ids, &before, &after)
+            .unwrap()
+            .is_empty()
+    );
+    // Negative: a table the plan does not name is `apply`'s whole-table
+    // comparison, not this one.
+    let elsewhere = TableName::new("app", "u");
+    let mut other = ChangeSet::default();
+    other.changes.push(PlannedChange::new(Change::Column(
+        ColumnChange::RenameColumn {
+            uid: "c_000002".parse().unwrap(),
+            table: elsewhere.clone(),
+            from: "x".into(),
+            to: "y".into(),
+            table_was: None,
+        },
+    )));
+    let mut ids = ids.clone();
+    ids.tables
+        .insert("t_000002".parse().unwrap(), elsewhere.clone());
+    ids.columns
+        .insert("c_000002".parse().unwrap(), elsewhere.column("y"));
+    assert!(
+        super::super::moved_kept_parts(&other, &ids, &before, &after)
+            .unwrap()
+            .is_empty()
+    );
+}

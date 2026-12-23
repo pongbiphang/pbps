@@ -61,6 +61,7 @@ use apply_staged::*;
 use bootstrap::*;
 pub(crate) use execution::*;
 pub(crate) use extension_pins::*;
+pub(crate) use guard::PartMoved;
 pub(crate) use ledger::*;
 pub(crate) use left_out_rebuilds::{changed_columns, refuse_left_out_parts};
 pub(crate) use limitations::*;
@@ -68,6 +69,7 @@ pub(crate) use live_diff::{LiveDiffData, cmd_live_diff};
 pub(crate) use managed::*;
 pub(crate) use names::*;
 pub(crate) use no_ledger::{NoLedger, held_objects};
+pub(crate) use pinned_movement::moved_kept_parts;
 use pinned_movement::*;
 pub(crate) use plan_db::*;
 pub(crate) use renamed_modules::{

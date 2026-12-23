@@ -70,10 +70,10 @@ pub struct Plan<'a, D> {
     /// The target's current managed model and the identities it was read
     /// under: what the scratch is made to hold before the plan runs.
     pub base: pbps_diff::Side<'a>,
-    /// The target's modules as this plan read them, in the engine's own text.
-    /// `base` is not this: it holds the declared text wherever the ledger
-    /// recorded one (DEC-3165.1).
-    pub stored: &'a std::collections::BTreeMap<pbps_model::ModuleId, pbps_model::Module>,
+    /// The target as this plan read it, in the engine's own text: its modules
+    /// (DEC-3165.1) and the parts of its tables (#3323). `base` is not this: it
+    /// holds the declared text wherever the ledger recorded one.
+    pub read: &'a Schema,
     /// The declarations as the compared engine reads them, and the plan's
     /// identity mapping.
     pub desired: pbps_diff::Side<'a>,
@@ -675,6 +675,7 @@ mod tests {
             spelling: spelling.iter().map(|line| (*line).to_owned()).collect(),
             externals_staged: false,
             modules: Default::default(),
+            scoped: Default::default(),
             extensions: Default::default(),
         }
     }

@@ -1830,7 +1830,7 @@ pub(super) async fn plan_db_selected(
                     &crate::rehearsal::connected::Plan {
                         dialect: &dialect,
                         base: base_side,
-                        stored: &read_back.modules,
+                        read: &read_back,
                         desired: desired_side,
                         declared: &loaded.schema,
                         hints: &hints,

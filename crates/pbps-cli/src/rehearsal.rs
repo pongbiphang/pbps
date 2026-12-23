@@ -334,6 +334,11 @@ pub struct Findings {
     /// not scoped to the declarations, so that a caller can ask what became of
     /// one without reading the catalog again (DEC-3165.1).
     pub modules: std::collections::BTreeMap<pbps_model::ModuleId, pbps_model::Module>,
+    /// What the scratch holds after the statements, as read back and scoped to
+    /// the declarations, with the rows read under their scope: the side a
+    /// caller compares the target's own read with, so that no second read of
+    /// either is made (#3323).
+    pub scoped: pbps_model::Schema,
     /// What each package the plan installed or updated owns on the scratch after
     /// the replay, read from the scratch itself: the manifest the plan pins
     /// (DEC-2447.6, DEC-2447.10). Empty for a plan that changes none.
@@ -603,6 +608,7 @@ pub async fn rehearse_in<D: pbps_cli::resolver::server::PlanningDialect>(
         spelling,
         externals_staged: false,
         modules: built.schema.modules,
+        scoped: engine,
         extensions,
     })
 }

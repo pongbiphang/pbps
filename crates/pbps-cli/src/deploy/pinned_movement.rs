@@ -39,6 +39,63 @@ use super::*;
 /// hold. Rows are what a trigger can move while the apply is running.
 /// How much of the plan has run by the time the comparison is made.
 ///
+/// The kept parts of the tables a plan names that its statements rewrote, read
+/// the way `apply` reads them: the same expectations of the plan, the same
+/// rename undo, the same skip of a part the plan writes, and `PartChanges::kept`
+/// for the comparison itself (#3323). `before` is the target as the plan read it
+/// and `after` the copy the statements ran on; no read is made here.
+///
+/// Only a table that stands on both sides is asked, as `apply` asks it. What
+/// `apply` does for a partition's attach and detach and for a label an enum
+/// renames is not done here: SQLite has neither.
+pub(crate) fn moved_kept_parts(
+    changes: &pbps_model::ChangeSet,
+    ids: &pbps_model::IdsFile,
+    before: &Schema,
+    after: &Schema,
+) -> anyhow::Result<Vec<guard::PartMoved>> {
+    let names = pbps_model::plan_names::PlanNames::of(&changes.changes, ids)?;
+    let mut objects: BTreeSet<&TableName> = BTreeSet::new();
+    for p in &changes.changes {
+        objects.extend(p.change.objects());
+        objects.extend(pbps_model::adoption::adopts(&p.change).map(|of| &of.table));
+    }
+    let table_changes = guard::TableChanges::of(changes, &names);
+    let column_changes = guard::ColumnChanges::of(changes, &names);
+    let part_changes = guard::PartChanges::of(changes, &names);
+    let created = guard::CreatedChanges::of(changes, &names, &table_changes, &part_changes);
+    let implied = table_changes.implied(before, after, &objects);
+    objects.extend(implied.names());
+    let tables = guard::Tables::of(&names, before, after, &column_changes);
+    let carried: BTreeSet<&TableName> = before
+        .tables
+        .keys()
+        .filter(|name| !tables.retired(name))
+        .map(|name| tables.final_name(name))
+        .collect();
+    let mut moved = Vec::new();
+    for (name, was) in &before.tables {
+        let now_name = tables.final_name(name);
+        let (true, Some(now), true) = (
+            objects.contains(name) && !tables.retired(name),
+            after.tables.get(now_name),
+            carried.contains(now_name),
+        ) else {
+            continue;
+        };
+        let was = tables.undo_before.apply(was, name);
+        let now = tables.undo_after.apply(now, now_name);
+        let pending = created.get(now_name).map(|created| created.table());
+        moved.extend(part_changes.kept(
+            now_name,
+            &guard::Fields::of(&was),
+            &guard::Fields::of(&now),
+            pending,
+        ));
+    }
+    Ok(moved)
+}
+
 /// The two halves of this check need different amounts of it. Asking whether
 /// something the plan does *not* touch moved is fair at any point; asking
 /// whether the plan got what it wanted is only fair once every statement has
@@ -969,7 +1026,12 @@ pub(super) fn refuse_pinned_movement(
             let pending = (settled != Settled::Closing)
                 .then(|| created.get(now_name).map(|created| created.table()))
                 .flatten();
-            part_changes.kept(now_name, &was_fields, &now_fields, pending, &mut moved);
+            moved.extend(
+                part_changes
+                    .kept(now_name, &was_fields, &now_fields, pending)
+                    .iter()
+                    .map(guard::PartMoved::as_apply_says),
+            );
             part_changes.comments(now_name, &was_fields, &now_fields, &mut moved);
             let key_handoff = partition_hands.get(now_name);
             let scalar_expected =

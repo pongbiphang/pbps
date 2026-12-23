@@ -18,6 +18,7 @@ pub(super) use expect::{ColumnChanges, OwnNames, TableChanges};
 pub(super) use own_defaults::{Caller as StoredAsParentCaller, StoredAsParent};
 pub(super) use own_defaults::{refuse_stored_as_parent, sets_a_partition_own_default};
 pub(super) use parts::PartChanges;
+pub(crate) use parts::PartMoved;
 pub(super) use read::{Read, Staged, advance_types};
 pub(super) use tables::Tables;
 pub(super) use type_comments::{Between, type_comments};

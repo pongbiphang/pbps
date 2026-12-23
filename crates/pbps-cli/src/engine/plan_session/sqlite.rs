@@ -353,6 +353,22 @@ fn rewritten_on_copy(rewritten: &[Rewritten<'_>]) -> String {
     )
 }
 
+/// States what the statements did to the parts, and not why: a rename or a drop
+/// the declaration did not follow, a double-quoted string the engine requotes,
+/// and another session's change between the read and the copy look the same
+/// from here.
+fn rewritten_parts_on_copy(parts: &[crate::deploy::PartMoved]) -> String {
+    let lines: Vec<String> = parts
+        .iter()
+        .map(crate::deploy::PartMoved::as_the_plan_made_it)
+        .collect();
+    format!(
+        "after the plan's statements ran on a copy of the database, a part of a table that the \
+         plan does not write was changed by them:\n  {}",
+        lines.join("\n  ")
+    )
+}
+
 fn ensure_inventory<'a>(
     state: &'a mut PlanState,
     conn: &mut Conn,
@@ -978,8 +994,8 @@ impl PlanSession for Sqlite {
         // What apply will hold them to is its own read of the target before the
         // statements, so the counterpart here is the read this plan made of it,
         // not the declared text and not a second read of the copy (DEC-3165.1).
-        let kept = left_unwritten(plan.stored, plan.ordered.changes());
-        let rewritten = rewritten_unwritten(&kept, plan.stored, &findings.modules);
+        let kept = left_unwritten(&plan.read.modules, plan.ordered.changes());
+        let rewritten = rewritten_unwritten(&kept, &plan.read.modules, &findings.modules);
         if !rewritten.is_empty() {
             // No switch offered here either: apply refuses the plan without the rehearsal.
             return Ok(Some(Verdict::Refused(
@@ -989,6 +1005,22 @@ impl PlanSession for Sqlite {
                      was changed in the database while this plan was being made, run `plan` \
                      again; nothing was written",
                 ),
+            )));
+        }
+        // The kept parts of the tables the plan names, held to what the target
+        // read before the statements by the comparison `apply` makes of them: a
+        // check or a predicate that the engine rewrote while it ran them (#3323).
+        let parts = crate::deploy::moved_kept_parts(
+            plan.ordered.changes(),
+            plan.desired.ids,
+            plan.read,
+            &findings.scoped,
+        )?;
+        if !parts.is_empty() {
+            // No switch offered here either: apply refuses the plan without the rehearsal.
+            return Ok(Some(Verdict::Refused(
+                Finding::error("rehearsal.structural", rewritten_parts_on_copy(&parts))
+                    .remedy("nothing was written"),
             )));
         }
         let spelling = findings
@@ -1142,7 +1174,7 @@ mod tests {
                 schema: &base,
                 ids: &ids,
             },
-            stored: &stored.modules,
+            read: &stored,
             desired: pbps_diff::Side {
                 schema: &declared,
                 ids: &ids,
@@ -1291,7 +1323,7 @@ mod tests {
         let plan = crate::rehearsal::connected::Plan {
             dialect: &dialect,
             base: side,
-            stored: &read.schema.modules,
+            read: &read.schema,
             desired: pbps_diff::Side {
                 schema: &declared,
                 ids: &ids,
