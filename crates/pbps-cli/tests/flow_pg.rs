@@ -36779,5 +36779,19 @@ mod typed_depends_on2469 {
     }
 }
 
+// A baseline of a database that lacks an annotated object records no edge to it
+// (#3341); the offline cases run on SQLite, the plan and the apply here.
+#[path = "support/baseline_edges3341.rs"]
+mod baseline_edges3341;
+
+mod recorded_edges3341 {
+    use super::*;
+
+    on_both_servers! {
+        a_baseline_of_a_database_without_the_objects_records_no_edge_to_them => |pg| baseline_edges3341::a_baseline_of_a_database_without_the_objects_records_no_edge_to_them(&pg.url()),
+        a_baseline_of_a_database_holding_the_objects_still_records_the_edges => |pg| baseline_edges3341::a_baseline_of_a_database_holding_the_objects_still_records_the_edges(&pg.url()),
+    }
+}
+
 #[path = "support/module_replace3438.rs"]
 mod module_replace3438;

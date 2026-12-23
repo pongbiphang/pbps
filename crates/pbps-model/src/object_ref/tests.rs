@@ -1251,3 +1251,285 @@ fn exclusion_shorthand_round_trips_and_the_registry_declares_it() {
         Err(Problem::WrongSelector(_))
     ));
 }
+
+/// What the declarations hold and what a snapshot of the database holds of it:
+/// the snapshot lacks the table `app.gone`, the domain `app.late`, the module
+/// `app.nope` and the check `later` of `app.t`.
+fn declared_world() -> (Schema, IdsFile) {
+    let mut schema = fixture();
+    schema.tables.insert("app.gone".parse().unwrap(), table());
+    schema
+        .tables
+        .get_mut(&"app.t".parse().unwrap())
+        .unwrap()
+        .checks
+        .insert(
+            "later".into(),
+            crate::CheckConstraint {
+                expression: "x > 1".into(),
+            },
+        );
+    schema.types.insert(
+        "app.late".parse().unwrap(),
+        crate::ManagedType::Domain {
+            base: "integer".parse().unwrap(),
+            not_null: false,
+            default: None,
+            checks: [("ck".into(), "VALUE > 0".into())].into(),
+            collation: None,
+        },
+    );
+    schema
+        .modules
+        .insert("app.nope".parse().unwrap(), module(ModuleKind::View));
+    let ids = IdsFile {
+        tables: [
+            ("t_aaaaaa".parse().unwrap(), "app.t".parse().unwrap()),
+            ("t_bbbbbb".parse().unwrap(), "app.gone".parse().unwrap()),
+        ]
+        .into(),
+        types: [
+            ("y_aaaaaa".parse().unwrap(), "app.d".parse().unwrap()),
+            ("y_bbbbbb".parse().unwrap(), "app.late".parse().unwrap()),
+        ]
+        .into(),
+        ..Default::default()
+    };
+    (schema, ids)
+}
+
+fn snapshot_world() -> (Schema, IdsFile) {
+    let (mut schema, mut ids) = declared_world();
+    schema.tables.remove(&"app.gone".parse().unwrap());
+    schema.types.remove(&"app.late".parse().unwrap());
+    schema.modules.remove(&"app.nope".parse().unwrap());
+    schema
+        .tables
+        .get_mut(&"app.t".parse().unwrap())
+        .unwrap()
+        .checks
+        .remove("later");
+    let gone: crate::TableName = "app.gone".parse().unwrap();
+    let late: crate::TypeRef = "app.late".parse().unwrap();
+    ids.tables.retain(|_, name| *name != gone);
+    ids.types.retain(|_, name| *name != late);
+    (schema, ids)
+}
+
+/// Edges as `(owner, target)` spellings.
+type Pairs = Vec<(String, String)>;
+
+/// The edges a recording of `snapshot` keeps of `rows`, and those it leaves out.
+fn held_against(rows: &[(&str, &[&str])], snapshot: &(Schema, IdsFile)) -> (Pairs, Pairs) {
+    let (kept, left) = Annotations {
+        declared: dependencies(rows),
+        ..Default::default()
+    }
+    .wire_held(&snapshot.0, &snapshot.1)
+    .unwrap();
+    let pairs = |edges: ObjectEdges| {
+        edges
+            .iter()
+            .map(|e| (e.owner.raw().to_string(), e.target.raw().to_string()))
+            .collect::<Vec<_>>()
+    };
+    (pairs(kept), pairs(left))
+}
+
+fn pair(owner: &str, target: &str) -> (String, String) {
+    (
+        reference(owner).raw().to_string(),
+        reference(target).raw().to_string(),
+    )
+}
+
+/// What is declared, and the edges a snapshot of the database keeps of it.
+type Case<'a> = (
+    &'a str,
+    &'a [(&'a str, &'a [&'a str])],
+    &'a [(&'a str, &'a str)],
+);
+
+/// A snapshot that left out what the database lacks records no edge the next
+/// plan cannot bind (#3341): an object, or a part of one that is held.
+#[test]
+fn a_recording_keeps_the_edges_its_own_objects_bind_and_no_others() {
+    let snapshot = snapshot_world();
+    let cases: [Case; 8] = [
+        (
+            "owner and target held",
+            &[("table::app.t", &["module::app.v"])],
+            &[("table::app.t", "module::app.v")],
+        ),
+        (
+            "owner not held",
+            &[("table::app.gone", &["module::app.v"])],
+            &[],
+        ),
+        (
+            "target not held",
+            &[("table::app.t", &["module::app.nope"])],
+            &[],
+        ),
+        (
+            "one of two targets held",
+            &[("table::app.t", &["module::app.v", "module::app.nope"])],
+            &[("table::app.t", "module::app.v")],
+        ),
+        (
+            "a type check whose type is not held",
+            &[("check::type::app.late.ck", &["module::app.f(integer)"])],
+            &[],
+        ),
+        (
+            "owner is a part of a held table that the snapshot lacks",
+            &[("check::app.t.later", &["module::app.v"])],
+            &[],
+        ),
+        (
+            "target is a part of a held table that the snapshot lacks",
+            &[("module::app.v", &["check::app.t.later"])],
+            &[],
+        ),
+        (
+            "module to module, the legacy shape",
+            &[("module::app.v", &["module::app.f(integer)"])],
+            &[("module::app.v", "module::app.f(integer)")],
+        ),
+    ];
+    for (what, rows, kept) in cases {
+        let (got, left) = held_against(rows, &snapshot);
+        let want: Vec<_> = kept.iter().map(|(o, t)| pair(o, t)).collect();
+        assert_eq!(got, want, "{what}");
+        let edges: usize = rows.iter().map(|(_, targets)| targets.len()).sum();
+        assert_eq!(
+            got.len() + left.len(),
+            edges,
+            "{what}: every edge is placed"
+        );
+    }
+}
+
+/// The binder refuses exactly the pair it cannot bind and binds the rest, so
+/// a partly held annotation keeps its held pairs.
+#[test]
+fn the_binder_names_only_the_unbound_target_of_a_partly_held_annotation() {
+    let (schema, ids) = snapshot_world();
+    let names = crate::plan_names::PlanNames::of(&[], &ids).unwrap();
+    let owners = PlanOwners::new(names, &ids, &ids);
+    let registry = Registry::new(&schema);
+    let problems = registry.validate(
+        &dependencies(&[("table::app.t", &["module::app.v", "module::app.nope"])]),
+        Some((&owners, Spelling::Base)),
+    );
+    assert_eq!(
+        problems,
+        [Problem::UnknownTarget(reference("module::app.nope"))]
+    );
+    assert!(
+        registry
+            .validate(
+                &dependencies(&[("table::app.t", &["module::app.v"])]),
+                Some((&owners, Spelling::Base)),
+            )
+            .is_empty()
+    );
+    // A part the snapshot lacks is `MissingPart`, not an unknown owner.
+    assert_eq!(
+        registry.validate(
+            &dependencies(&[("check::app.t.later", &["module::app.v"])]),
+            Some((&owners, Spelling::Base)),
+        ),
+        [Problem::MissingPart(reference("check::app.t.later"))]
+    );
+}
+
+/// An object the snapshot's schema holds but its identities do not is one the
+/// binder cannot bind either (`Problem::Unrecorded`), so its edge is left out.
+#[test]
+fn an_edge_of_a_table_with_no_recorded_identity_is_left_out() {
+    let rows: &[(&str, &[&str])] = &[("table::app.t", &["module::app.v"])];
+    let mut snapshot = snapshot_world();
+    snapshot.1.tables.clear();
+    let (kept, left) = held_against(rows, &snapshot);
+    assert_eq!((kept.len(), left.len()), (0, 1));
+}
+
+/// An edge that is defective as declared is left out as well: recorded, it
+/// would keep refusing `plan --db` after the declarations are fixed, until the
+/// next baseline (measured on SQLite, #3341). A duplicate owner has no wire
+/// form and is still refused, and an edge the snapshot binds is recorded as
+/// `wire()` writes it.
+#[test]
+fn an_edge_defective_as_declared_is_not_recorded() {
+    let snapshot = snapshot_world();
+    for (what, rows) in [
+        (
+            "a self dependency",
+            vec![("table::app.t", vec!["table::app.t"])],
+        ),
+        (
+            "an owner no declaration holds",
+            vec![("table::app.ghost", vec!["module::app.v"])],
+        ),
+        (
+            "a target no declaration holds",
+            vec![("table::app.t", vec!["module::app.ghost"])],
+        ),
+        (
+            "a part no declaration holds",
+            vec![("check::app.t.ghost", vec!["module::app.v"])],
+        ),
+    ] {
+        let rows: Vec<(&str, Vec<&str>)> = rows;
+        let rows: Vec<(&str, &[&str])> = rows.iter().map(|(o, t)| (*o, t.as_slice())).collect();
+        let (kept, left) = held_against(&rows, &snapshot);
+        assert_eq!((kept.len(), left.len()), (0, 1), "{what}");
+    }
+    let all = [("table::app.t", &["module::app.v"][..])];
+    let annotations = Annotations {
+        declared: dependencies(&all),
+        ..Default::default()
+    };
+    let (kept, left) = annotations.wire_held(&snapshot.0, &snapshot.1).unwrap();
+    assert_eq!(kept, annotations.wire().unwrap());
+    assert!(left.is_empty());
+    let twice = Annotations {
+        declared: dependencies(&[
+            ("table::app.t", &["module::app.v"]),
+            ("table::app.t", &["module::app.f(integer)"]),
+        ]),
+        ..Default::default()
+    };
+    assert!(twice.wire_held(&snapshot.0, &snapshot.1).is_err());
+}
+
+/// With no annotation there is nothing to judge, so no identity is read and no
+/// registry built: an identity file `validate` refuses (a column's uid under
+/// the tables) is no error, while the same file with one annotation is.
+#[test]
+fn a_recording_with_no_annotation_builds_nothing() {
+    let (schema, _) = snapshot_world();
+    let refused = IdsFile {
+        tables: [("c_aaaaaa".parse().unwrap(), "app.t".parse().unwrap())].into(),
+        ..Default::default()
+    };
+    assert!(matches!(
+        refused.validate(),
+        Err(crate::ids::IdsError::KindMismatch { .. })
+    ));
+    let none = Annotations::default();
+    let (kept, left) = none.wire_held(&schema, &refused).unwrap();
+    assert!(kept.is_empty() && left.is_empty());
+    let one = Annotations {
+        declared: dependencies(&[("table::app.t", &["module::app.v"])]),
+        ..Default::default()
+    };
+    assert!(one.wire_held(&schema, &refused).is_err());
+    // A duplicate owner is still refused with none to judge after it.
+    let twice = Annotations {
+        declared: dependencies(&[("table::app.t", &[][..]), ("table::app.t", &[][..])]),
+        ..Default::default()
+    };
+    assert!(twice.wire_held(&schema, &refused).is_err());
+}

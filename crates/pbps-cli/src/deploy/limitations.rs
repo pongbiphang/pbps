@@ -670,6 +670,24 @@ pub(super) fn report_missing(scoped: &pbps_diff::Scoped) {
     }
 }
 
+/// The `depends_on:` edges a recording leaves out because the snapshot it
+/// writes cannot bind their owner or target (#3341), said as
+/// [`report_missing`] says the objects it leaves out.
+pub(super) fn report_unrecorded_edges(left_out: &pbps_model::object_ref::ObjectEdges) {
+    if !left_out.is_empty() {
+        eprintln!(
+            "warning: the declarations hold {} dependency edge(s) this snapshot cannot bind, \
+             and it does not record them: {}",
+            left_out.len(),
+            left_out
+                .iter()
+                .map(|edge| format!("{} -> {}", edge.owner.shown(), edge.target.shown()))
+                .collect::<Vec<_>>()
+                .join(", ")
+        );
+    }
+}
+
 /// Refuses a command that would record or plan over a live permission the
 /// declarations cannot hold.
 ///

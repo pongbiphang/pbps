@@ -448,11 +448,16 @@ pub fn cmd_snapshot(project: &Project, target: &Target, force: bool) -> anyhow::
                 ),
             );
             snapshot.baseline_evidence = scoped.baseline_evidence;
-            snapshot.object_deps = loaded
+            // Only the edges this snapshot's own objects bind: the declared
+            // set beside a snapshot that left out what the database lacks is
+            // a record the next plan refuses (#3341).
+            let (held_edges, left_out) = loaded
                 .hints
                 .annotations
-                .wire()
+                .wire_held(&snapshot.schema, &snapshot.ids)
                 .map_err(anyhow::Error::msg)?;
+            snapshot.object_deps = held_edges;
+            report_unrecorded_edges(&left_out);
             let tables = snapshot.schema.tables.len();
             let id = crate::engine::record(&mut conn, &snapshot).await?;
             Ok::<_, anyhow::Error>((id, tables))
@@ -743,11 +748,16 @@ pub fn cmd_baseline(
                     ),
                 );
                 snapshot.baseline_evidence = scoped.baseline_evidence;
-                snapshot.object_deps = loaded
+                // Only the edges this snapshot's own objects bind: the declared
+                // set beside a snapshot that left out what the database lacks is
+                // a record the next plan refuses (#3341).
+                let (held_edges, left_out) = loaded
                     .hints
                     .annotations
-                    .wire()
+                    .wire_held(&snapshot.schema, &snapshot.ids)
                     .map_err(anyhow::Error::msg)?;
+                snapshot.object_deps = held_edges;
+                report_unrecorded_edges(&left_out);
                 // The note on what was removed rides on the reason only where
                 // the bounded column has room for both: it never turns a reason
                 // that fits into a record that fails. The removal is printed

@@ -214,6 +214,57 @@ impl Annotations {
         ObjectEdges::from_deps(&self.declared).map_err(|problem| problem.to_string())
     }
 
+    /// The declared annotations as a state snapshot records them: the edges
+    /// the snapshot's own objects can bind, and beside them the edges it
+    /// leaves out because it cannot.
+    ///
+    /// A recording that leaves out what the database does not hold (`baseline`,
+    /// `snapshot`) must leave out the edges that name it too: the next plan
+    /// binds the recorded set against the recorded schema and identities, and
+    /// an edge it cannot bind is refused there (#3341). The rule is that
+    /// binder's, asked once per edge with the snapshot's schema and identities
+    /// as the base ([`Registry::validate`] with the edge alone): an edge is
+    /// recorded iff the binder finds nothing wrong with it, and any finding,
+    /// whatever its kind and whatever the declarations say, leaves it out. An
+    /// edge that is defective as declared is left out as well: recorded, it
+    /// would keep refusing `plan --db` after the declarations are fixed, until
+    /// the next baseline, and `plan --db` names a declaration's defect from the
+    /// declarations without the record.
+    ///
+    /// The unit is the edge, as the binder judges each pair: a partly held
+    /// annotation keeps the pairs it can bind. A finding between edges needs
+    /// more than one: a duplicate owner is refused by [`Annotations::wire`],
+    /// which this starts from, and a cycle is not seen by an ask about one edge.
+    ///
+    /// With no edge there is nothing to judge, and no identity or registry is
+    /// built.
+    pub fn wire_held(
+        &self,
+        schema: &Schema,
+        ids: &crate::IdsFile,
+    ) -> Result<(ObjectEdges, ObjectEdges), String> {
+        let edges = self.wire()?;
+        if edges.is_empty() {
+            return Ok((ObjectEdges::default(), ObjectEdges::default()));
+        }
+        let names = crate::plan_names::PlanNames::of(&[], ids).map_err(|e| e.to_string())?;
+        let owners = crate::operation::PlanOwners::new(names, ids, ids);
+        let registry = Registry::new(schema);
+        let (kept, left_out): (Vec<_>, Vec<_>) = edges.iter().cloned().partition(|edge| {
+            let one = ObjectDeps(vec![(
+                edge.owner.clone(),
+                [edge.target.clone()].into_iter().collect(),
+            )]);
+            registry
+                .validate(&one, Some((&owners, Spelling::Base)))
+                .is_empty()
+        });
+        Ok((
+            ObjectEdges::from_edges(kept),
+            ObjectEdges::from_edges(left_out),
+        ))
+    }
+
     /// What the registry finds wrong with the declared annotations that the
     /// module-only checks (`module::check_dependencies`, `dependency_cycles`)
     /// cannot say.
