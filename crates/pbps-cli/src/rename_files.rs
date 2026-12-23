@@ -581,7 +581,7 @@ pub(crate) fn carry_answers(
     };
     let report = apply_rewrite(rewrite)?;
     output::or_unanswerable("plan", quiet, "identity.unwritable", tree.apply())
-        .map_err(|error| identity_failed(Some(&report), error, Records::of(answered)))?;
+        .map_err(|error| identity_failed(Some(&report), error, answered))?;
     Ok(Carry::Recorded(report))
 }
 
@@ -601,12 +601,14 @@ pub(crate) fn carry_answers(
 pub(crate) fn identity_failed(
     report: Option<&Report>,
     error: anyhow::Error,
-    records: Records,
+    intents: &[Intent],
 ) -> anyhow::Error {
     let declared: Vec<PathBuf> = report
         .map(|report| report.written.clone())
         .unwrap_or_default();
-    let Some(said) = identity_failure(&declared, &error, records) else {
+    // The words come from the intents the command records, here and nowhere else:
+    // a caller hands over what it recorded and cannot choose the word (#3637).
+    let Some(said) = identity_failure(&declared, &error, Records::of(intents)) else {
         return error;
     };
     eprint!(
@@ -621,14 +623,14 @@ pub(crate) fn identity_failed(
 /// (a drop, a requirement) or a mix says "decision", which is true of all of them
 /// (#3637).
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
-pub(crate) enum Records {
+enum Records {
     Renames,
     Decisions,
 }
 
 impl Records {
     /// `Renames` only where every intent is a rename the walk carries.
-    pub(crate) fn of(intents: &[Intent]) -> Self {
+    fn of(intents: &[Intent]) -> Self {
         if !intents.is_empty() && intents.iter().all(|i| Renamed::of(i).is_some()) {
             Self::Renames
         } else {

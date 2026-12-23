@@ -5405,8 +5405,7 @@ fn cmd_intent_with(
             // two leaves the rename pending, and the same command finishes it.
             let report = rewrite.map(rename_files::apply_rewrite).transpose()?;
             tree.apply().map_err(|error| {
-                let records = rename_files::Records::of(&supplied);
-                rename_files::identity_failed(report.as_ref(), error, records)
+                rename_files::identity_failed(report.as_ref(), error, &supplied)
             })?;
             if let Some(report) = &report {
                 report.print_changes();
