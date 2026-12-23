@@ -108,7 +108,13 @@ fn parts_in(
     // held earlier demand must not absorb another demand's legal late suffix.
     demand.resolve_suffix(name, table);
     let ordinary_columns = demand.columns.clone();
-    let calls = |text: &str| functions.iter().any(|id| super::may_call(text, id.name()));
+    // The text is read once, not once for every function of the plan (#3623).
+    let calls = |text: &str| {
+        let names = super::Mentions::of(text);
+        functions.iter().any(|id| {
+            pbps_dialect::TextNames::may_call(&names, id.name()) && super::may_call(text, id.name())
+        })
+    };
     let calling = table.columns.iter().position(|(column, c)| {
         demand.columns.contains(column)
             || matches!(&c.value_source,

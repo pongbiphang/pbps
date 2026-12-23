@@ -1465,6 +1465,10 @@ impl Dialect for Postgres {
         generated::names_table(text, table)
     }
 
+    fn generation_names_of(&self, text: &str) -> Box<dyn pbps_dialect::TextNames> {
+        Box::new(generated::Mentions::of(text))
+    }
+
     fn generation_table_name_only(&self, text: &str, table: &TableName) -> bool {
         generated::table_name_only(text, table)
     }

@@ -714,6 +714,54 @@ pub(crate) fn mentions_in_literal(contents: &str, name: &str) -> bool {
     mentions_by(contents, name, false)
 }
 
+/// One identifier of a code text, as `mentions` reads it.
+pub(crate) enum Token<'a> {
+    /// A quoted identifier, with its quotes: it names an object only when it is
+    /// the quoted spelling of the name, whole.
+    Quoted(&'a str),
+    /// A bare word, and whether a dot (whitespace and masked comments aside)
+    /// came right before it.
+    Bare { word: &'a str, after_dot: bool },
+}
+
+/// The identifiers of `code` (a text with its comments and literals masked, as
+/// `Lexicon::code_only` returns it), in order. The one reading of identifiers:
+/// [`mentions`] asks it for a name, and the set of names a text can mention
+/// (`generated::Mentions`) is made of what it yields, so the two cannot
+/// disagree on what a token is (#3623).
+pub(crate) fn tokens(code: &str) -> impl Iterator<Item = Token<'_>> {
+    let mut rest = code;
+    let mut after_dot = false;
+    std::iter::from_fn(move || {
+        while let Some(ch) = rest.chars().next() {
+            if ch == '"' {
+                let len = crate::types::quoted_len(rest)?;
+                let token = &rest[..len];
+                rest = &rest[len..];
+                after_dot = false;
+                return Some(Token::Quoted(token));
+            } else if pbps_dialect::continues_ident(ch) {
+                let len = rest
+                    .find(|c| !pbps_dialect::continues_ident(c))
+                    .unwrap_or(rest.len());
+                let word = &rest[..len];
+                let dotted = after_dot;
+                rest = &rest[len..];
+                after_dot = false;
+                return Some(Token::Bare {
+                    word,
+                    after_dot: dotted,
+                });
+            }
+            if !(ch.is_ascii() && ch.is_whitespace()) {
+                after_dot = ch == '.';
+            }
+            rest = &rest[ch.len_utf8()..];
+        }
+        None
+    })
+}
+
 fn mentions_by(body: &str, name: &str, reserved_words_apply: bool) -> bool {
     let Ok(quoted_name) = crate::quote(name) else {
         return false;
@@ -721,35 +769,12 @@ fn mentions_by(body: &str, name: &str, reserved_words_apply: bool) -> bool {
     let code = crate::LEXICON.code_only(body);
     let bare_name = name == name.to_ascii_lowercase();
     let reserved = reserved_words_apply && crate::types::is_reserved(name);
-    let mut rest = code.as_str();
-    let mut after_dot = false;
-    while let Some(ch) = rest.chars().next() {
-        if ch == '"' {
-            let Some(len) = crate::types::quoted_len(rest) else {
-                break;
-            };
-            if rest[..len] == quoted_name {
-                return true;
-            }
-            rest = &rest[len..];
-            after_dot = false;
-        } else if pbps_dialect::continues_ident(ch) {
-            let len = rest
-                .find(|c| !pbps_dialect::continues_ident(c))
-                .unwrap_or(rest.len());
-            if bare_name && (!reserved || after_dot) && rest[..len].eq_ignore_ascii_case(name) {
-                return true;
-            }
-            rest = &rest[len..];
-            after_dot = false;
-        } else {
-            if !(ch.is_ascii() && ch.is_whitespace()) {
-                after_dot = ch == '.';
-            }
-            rest = &rest[ch.len_utf8()..];
+    tokens(&code).any(|token| match token {
+        Token::Quoted(token) => token == quoted_name,
+        Token::Bare { word, after_dot } => {
+            bare_name && (!reserved || after_dot) && word.eq_ignore_ascii_case(name)
         }
-    }
-    false
+    })
 }
 
 #[cfg(test)]

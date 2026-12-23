@@ -3009,6 +3009,27 @@ pub trait PlanDialect: Dialect {
     }
 }
 
+/// What one text can name, as [`Dialect::generation_names_of`] reads it: a
+/// superset of what the exact questions answer yes to, never a guess.
+pub trait TextNames {
+    /// Whether [`Dialect::generation_may_call`] can say yes for `name`.
+    fn may_call(&self, name: &str) -> bool;
+    /// Whether [`Dialect::generation_names_table`] can say yes for `table`.
+    fn may_name_table(&self, table: &pbps_model::TableName) -> bool;
+}
+
+/// The answer of a dialect that has not read the text: every name may be there.
+pub struct AnyNames;
+
+impl TextNames for AnyNames {
+    fn may_call(&self, _name: &str) -> bool {
+        true
+    }
+    fn may_name_table(&self, _table: &pbps_model::TableName) -> bool {
+        true
+    }
+}
+
 /// Dialect knowledge that needs no database connection.
 ///
 /// A question whose answer would say "none" or give a constant has no default:
@@ -3422,6 +3443,19 @@ pub trait Dialect {
     /// A positive answer requires the complete creation shape (DEC-1503.4).
     fn generation_names_table(&self, text: &str, table: &pbps_model::TableName) -> bool {
         self.generation_may_call(text, &table.name)
+    }
+
+    /// What `text` can name, read once, so that a question asked of the same
+    /// text for many names lexes it once (#3623). The contract is one way:
+    /// where [`Dialect::generation_may_call`] or [`Dialect::generation_calls`]
+    /// says yes the answer's `may_call` says yes, and where
+    /// [`Dialect::generation_names_table`] says yes its `may_name_table` says
+    /// yes. A `false` is therefore certain and the exact call may be skipped; a
+    /// `true` only sends the pair on to the exact call. The default says every
+    /// name may be mentioned, so an engine that does not override it asks as it
+    /// always did.
+    fn generation_names_of(&self, _text: &str) -> Box<dyn TextNames> {
+        Box::new(AnyNames)
     }
 
     /// True only when every reference to this table merely resolves its
