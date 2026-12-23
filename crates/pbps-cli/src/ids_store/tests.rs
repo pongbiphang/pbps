@@ -3502,6 +3502,13 @@ fn an_old_copy_in_a_directory_that_cannot_be_searched_is_named_as_one_that_may_s
     std::fs::write(dir.join("locked/old.json"), "old").unwrap();
     // The removal cannot enter the directory, and neither can the question.
     std::fs::set_permissions(dir.join("locked"), std::fs::Permissions::from_mode(0o000)).unwrap();
+    // An account that ignores permissions (root) still sees inside: the fault
+    // cannot be injected there, as with `unwritable`.
+    if std::fs::symlink_metadata(dir.join("locked/old.json")).is_ok() {
+        std::fs::set_permissions(dir.join("locked"), std::fs::Permissions::from_mode(0o755))
+            .unwrap();
+        return;
+    }
     let write = TreeWrite {
         dir: dir.clone(),
         files: [("new.json".to_owned(), "new".to_owned())].into(),
