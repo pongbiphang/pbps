@@ -1566,7 +1566,6 @@ pub(crate) fn plan_keyed(
         .filter(|(uid, path)| !dead(uid) && wanted.paths.get(*uid) == Some(*path))
         .map(|(_, path)| path.clone())
         .collect();
-    let placement_paths = want.clone();
     let mut placement = Placement {
         paths: want,
         children,
@@ -1682,19 +1681,48 @@ pub(crate) fn plan_keyed(
     // An old file can hold several identities (a partitioned table's file holds its
     // children's), so the pairing is by uid: where each identity of a placed file
     // now lives, never by the text.
+    // A write that removes nothing leaves no old file to pair: an addition or a
+    // first adoption writes the whole schema, and reads none of it again here.
+    let moved = if removals.is_empty() {
+        BTreeMap::new()
+    } else {
+        moved_files(&removals, &files, &existing, &placement.paths, &names, key)?
+    };
+    Ok(TreeWrite {
+        dir: project.ids_dir(),
+        files,
+        removals,
+        respell,
+        moved,
+        key,
+    })
+}
+
+/// The old path of each file that moved, with every path under `files` that now
+/// holds one of its identities (`TreeWrite::moved`). An old file can hold several
+/// identities (a partitioned table's file holds its children's), so the pairing is
+/// by uid: where each identity of a placed file now lives, never by the text.
+fn moved_files(
+    removals: &[String],
+    files: &BTreeMap<String, String>,
+    existing: &Existing,
+    placement_paths: &BTreeMap<Uid, String>,
+    names: &BTreeMap<String, String>,
+    key: PathKey,
+) -> anyhow::Result<BTreeMap<String, BTreeSet<String>>> {
     let removed: BTreeSet<&String> = removals.iter().collect();
     let mut home: BTreeMap<Uid, &String> = BTreeMap::new();
-    for (rel, text) in &files {
+    for (rel, text) in files {
         let file = ids_tree::parse(rel, text).context("the new tree does not read back")?;
         for uid in held_uids(&file) {
             home.insert(uid, rel);
         }
     }
-    let moved: BTreeMap<String, BTreeSet<String>> = existing
+    Ok(existing
         .files
         .iter()
         .filter_map(|(uid, (old, file))| {
-            let own = as_on_disk(placement_paths.get(uid)?, &names, key);
+            let own = as_on_disk(placement_paths.get(uid)?, names, key);
             if !removed.contains(old) || !files.contains_key(&own) {
                 return None;
             }
@@ -1705,15 +1733,7 @@ pub(crate) fn plan_keyed(
                 .collect();
             Some((old.clone(), needed))
         })
-        .collect();
-    Ok(TreeWrite {
-        dir: project.ids_dir(),
-        files,
-        removals,
-        respell,
-        moved,
-        key,
-    })
+        .collect())
 }
 
 /// Every identity a file holds: its object's, its columns', its partition
