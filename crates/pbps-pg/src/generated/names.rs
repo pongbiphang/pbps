@@ -210,33 +210,45 @@ mod tests {
         assert!(skipped > yes, "{skipped}");
     }
 
-    fn sql_of_the_repository(dir: &Path, out: &mut Vec<String>) {
-        let Ok(entries) = std::fs::read_dir(dir) else {
-            return;
-        };
-        for entry in entries.flatten() {
+    /// The SQL under `dir`, in path order. Every directory and file must read: a
+    /// corpus that silently lost a part would still pass. A symlink is not
+    /// followed, so only what the directory itself holds is read.
+    fn sql_under(dir: &Path, out: &mut Vec<String>) {
+        let mut entries: Vec<_> = std::fs::read_dir(dir)
+            .unwrap_or_else(|e| panic!("{}: {e}", dir.display()))
+            .map(|entry| entry.unwrap_or_else(|e| panic!("{}: {e}", dir.display())))
+            .collect();
+        entries.sort_by_key(std::fs::DirEntry::file_name);
+        for entry in entries {
             let path = entry.path();
-            let name = entry.file_name();
-            if name == "target" || name == ".git" || name == "node_modules" {
-                continue;
-            }
-            if path.is_dir() {
-                sql_of_the_repository(&path, out);
-            } else if matches!(
-                path.extension().and_then(|e| e.to_str()),
-                Some("sql" | "golden")
-            ) && let Ok(text) = std::fs::read_to_string(&path)
+            let kind = entry
+                .file_type()
+                .unwrap_or_else(|e| panic!("{}: {e}", path.display()));
+            if kind.is_dir() {
+                sql_under(&path, out);
+            } else if kind.is_file()
+                && matches!(
+                    path.extension().and_then(|e| e.to_str()),
+                    Some("sql" | "golden")
+                )
             {
-                out.push(text);
+                out.push(
+                    std::fs::read_to_string(&path)
+                        .unwrap_or_else(|e| panic!("{}: {e}", path.display())),
+                );
             }
         }
     }
 
     #[test]
     fn the_set_holds_every_name_an_exact_scan_finds_in_the_sql_of_the_repository() {
+        // The fixture directories that hold SQL, by name: a build directory or a
+        // file beside the repository's own is never part of the corpus.
         let root = Path::new(env!("CARGO_MANIFEST_DIR")).join("../..");
         let mut files = Vec::new();
-        sql_of_the_repository(&root, &mut files);
+        for dir in ["crates/pbps-cli/tests/fixtures", "scripts/fixtures"] {
+            sql_under(&root.join(dir), &mut files);
+        }
         assert!(files.len() > 20, "{} files", files.len());
         // Statements, not files, keep each text short; the names are the
         // words the files hold, plus the hard names.

@@ -73,6 +73,11 @@ pub fn take_public_execution(cs: &mut super::PlanningPlan) -> PublicDecisions {
 /// the plan and not of its steps times its decisions (#3623: 9,000 of them read
 /// 121 million steps and shifted the vector 9,000 times).
 pub fn settle_public_execution(cs: &mut super::PlanningPlan, decisions: PublicDecisions) {
+    // Most plans hold none: nothing moves, so nothing is read or rebuilt.
+    if decisions.0.is_empty() {
+        cs.invalidate();
+        return;
+    }
     let n = cs.changes.len();
     let mut last_module: BTreeMap<&ModuleId, usize> = BTreeMap::new();
     let mut anchor: Option<usize> = None;
