@@ -365,11 +365,16 @@ pub(crate) struct TreeWrite {
     /// parents before what they hold. Always empty where case is significant:
     /// there another spelling is another path, and the file moves.
     respell: Vec<String>,
-    /// For each old path in `removals` that held a file's content, the path under
-    /// `files` that now holds it: the old path is a copy of that file once it is
-    /// placed, and the only copy until then (#3637). A removal with no file to
-    /// take its content (a dropped file) is not here.
-    moved: BTreeMap<String, String>,
+    /// For each old path in `removals` whose own object has a new file under
+    /// `files`: every path under `files` that now holds an identity the old file
+    /// held (its own, its columns, its partition children, its moves). The old
+    /// path is a copy only once all of them are placed, and the only copy of
+    /// whichever is not (#3637): a file can hold several identities, and a child
+    /// that detaches goes to a file of its own. An identity whose new file is not
+    /// under `files` is on disk already, and a dropped one needs nothing, so
+    /// neither is in the set. A removal with no file to take its content (a
+    /// dropped file) is not here.
+    moved: BTreeMap<String, BTreeSet<String>>,
     /// Whether the filesystem holding the tree folds case, as the plan decided.
     key: PathKey,
 }
@@ -432,13 +437,17 @@ impl TreeWrite {
         let result = self.stage_and_place(&mut staged, &mut progress);
         // A stop between two placements: the old copies of the files placed so far
         // are established now, before the undo, from the set-asides that stay (the
-        // pending files' are put back by it).
+        // pending files' are put back by it). An old file counts only once EVERY
+        // file that holds one of its identities is placed: until then it may be the
+        // only copy of one of them (a parent's file holds its children's). After a
+        // whole placement every file is placed, so every removal is a candidate
+        // and the rule is met by construction.
         if result.is_err() && !progress.placement_done && !progress.placed.is_empty() {
             let placed: Vec<PathBuf> = progress.placed.iter().map(|r| self.dir.join(r)).collect();
             let candidates: Vec<&String> = self
                 .moved
                 .iter()
-                .filter(|(_, new)| progress.placed.contains(new))
+                .filter(|(_, news)| news.iter().all(|new| progress.placed.contains(new)))
                 .map(|(old, _)| old)
                 .collect();
             progress.old_copies = self.old_copies(candidates, &placed, staged.kept_asides());
@@ -1593,12 +1602,31 @@ pub(crate) fn plan_keyed(
     }
     // The old path of a file that moved, with the path the same object is now
     // placed at: the pairing is known here, where `want` and `existing` are.
-    let moved: BTreeMap<String, String> = existing
+    // An old file can hold several identities (a partitioned table's file holds its
+    // children's), so the pairing is by uid: where each identity of a placed file
+    // now lives, never by the text.
+    let removed: BTreeSet<&String> = removals.iter().collect();
+    let mut home: BTreeMap<Uid, &String> = BTreeMap::new();
+    for (rel, text) in &files {
+        let file = ids_tree::parse(rel, text).context("the new tree does not read back")?;
+        for uid in held_uids(&file) {
+            home.insert(uid, rel);
+        }
+    }
+    let moved: BTreeMap<String, BTreeSet<String>> = existing
         .files
         .iter()
-        .filter_map(|(uid, (old, _))| {
-            let new = as_on_disk(placement_paths.get(uid)?, &names, key);
-            (removals.contains(old) && files.contains_key(&new)).then(|| (old.clone(), new))
+        .filter_map(|(uid, (old, file))| {
+            let own = as_on_disk(placement_paths.get(uid)?, &names, key);
+            if !removed.contains(old) || !files.contains_key(&own) {
+                return None;
+            }
+            let needed = held_uids(file)
+                .into_iter()
+                .filter_map(|held| home.get(&held).map(|rel| (*rel).clone()))
+                .chain([own])
+                .collect();
+            Some((old.clone(), needed))
         })
         .collect();
     Ok(TreeWrite {
@@ -1609,6 +1637,21 @@ pub(crate) fn plan_keyed(
         moved,
         key,
     })
+}
+
+/// Every identity a file holds: its object's, its columns', its partition
+/// children's and the ones its moves, conversions and rebuilds record.
+fn held_uids(file: &TreeFile) -> Vec<Uid> {
+    let mut held = vec![file.uid.clone()];
+    if let Body::Table(t) = &file.body {
+        held.extend(t.columns.iter().map(|(u, _)| u.clone()));
+        held.extend(t.partitions.iter().map(|(u, _)| u.clone()));
+        held.extend(t.moves.iter().map(|(u, _)| u.clone()));
+        held.extend(t.conversions.iter().map(|(u, _)| u.clone()));
+        held.extend(t.rebuilds.iter().map(|(u, _)| u.clone()));
+        held.extend(t.partition_exclusions.iter().map(|(u, _)| u.clone()));
+    }
+    held
 }
 
 /// The entries the disk spells otherwise than a declaration asks, where the

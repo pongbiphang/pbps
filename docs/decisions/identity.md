@@ -2770,10 +2770,15 @@ old copy that may stand.** Issue #3637, on DEC-3497.1.
   `an_old_copy_in_a_directory_that_cannot_be_searched_is_named_as_one_that_may_stand` and
   `an_old_copy_that_is_truly_gone_is_not_named`.
 - **A partial stop names the old copies of the files already placed.** The plan pairs each
-  old path with the file that now holds its object (`TreeWrite::moved`); no removal has run
+  old path with every file that now holds an identity the old file held, by uid
+  (`TreeWrite::moved`: a partitioned parent's file holds its children's, and a child may
+  detach into a file of its own); no removal has run
   when placement stops, so the old copy of a placed file stands beside it and the retry is
-  refused at the read of the tree (DEC-3497.1) until it is deleted. The old path of a file
-  still pending is the only copy and is never named. A child's file that goes into its
+  refused at the read of the tree (DEC-3497.1) until it is deleted. An old path is named only
+  when every one of those files is placed (an identity whose new file is not written is on
+  disk already, a dropped one needs nothing); until then it may be the only copy of one of
+  them and is never named. After a whole placement every file is placed, so the rule is met
+  by construction. A child's file that goes into its
   parent's is not a moved file and pairs nothing. A path is named only after one function
   (`TreeWrite::old_copies`) has established it, for both stops: its path after any set-aside
   that stays, dropped when it is the file this write placed (an alias the path key does not
@@ -2787,7 +2792,11 @@ old copy that may stand.** Issue #3637, on DEC-3497.1.
   (`a_partial_stop_says_to_delete_the_old_copy_before_it_says_to_run_again`); with none it
   is the sentence it was. Pinned by
   `a_partial_stop_names_the_old_copy_of_a_file_it_already_placed`,
-  `a_partial_stop_never_names_the_only_copy_of_a_file_still_pending` and the pairing
+  `a_partial_stop_never_names_the_only_copy_of_a_file_still_pending`,
+  `a_partial_stop_never_names_an_old_file_that_holds_another_identity_not_yet_placed` (a parent's
+  file moves and its child detaches: the old file was named while it held the child's only
+  copy; measured on the code before this rule), `a_whole_placement_names_the_old_file_whose_removal_failed`
+  and the pairing
   assertions of `a_declaration_whose_file_moved_is_written_at_its_new_path_and_the_old_one_removed`.
 - **Limit.** The stop is injected only by the test seam; the end-to-end retry after deleting
   the named copy is the state `an_old_copy_beside_its_new_identity_file_is_refused_by_the_next_command`
