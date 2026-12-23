@@ -2477,7 +2477,16 @@ fn a_failure_after_the_first_placed_file_keeps_it_and_undoes_only_what_is_pendin
     // `a.json` is placed (its directory set aside first); the second
     // set-aside, for `c.json`, fails.
     fail_set_aside_number(2);
-    let error = format!("{:#}", write.apply().unwrap_err());
+    let failure = write.apply().unwrap_err();
+    // The error says so: `a.json` is placed, `c.json` is not (#3497).
+    assert_eq!(
+        written_of(&failure),
+        Some(&Written::Partly {
+            placed: vec!["a.json".to_owned()],
+            pending: vec!["c.json".to_owned()],
+        })
+    );
+    let error = format!("{failure:#}");
     // The placed file's aside is not pending, so the undo does not try to
     // put it back over the file.
     assert!(!error.contains("could not be undone"), "{error}");
@@ -3306,4 +3315,100 @@ fn planning_many_dropped_tables_keeps_each_columns_tombstone_in_its_file() {
         }
     }
     assert_eq!(read_opt(&project).unwrap(), Some(after));
+}
+
+#[test]
+fn a_write_that_stops_before_its_first_placement_says_nothing_was_placed() {
+    let project = project("stops-before-placing");
+    let dir = project.ids_dir();
+    let write = directory_becomes_file(&dir);
+    fail_set_aside_number(1);
+    let failure = write.apply().unwrap_err();
+    assert_eq!(written_of(&failure), Some(&Written::Nothing));
+    // The text is the cause's, as it was before the error carried a fact.
+    assert!(
+        format!("{failure:#}").starts_with("cannot move"),
+        "{failure:#}"
+    );
+    // Negative: an error that never came from a write says nothing either way.
+    assert_eq!(written_of(&anyhow::anyhow!("other")), None);
+}
+
+#[test]
+fn a_removal_that_fails_after_every_file_is_placed_names_the_old_copy_that_stands() {
+    let project = project("removal-fails");
+    let dir = project.ids_dir();
+    std::fs::create_dir_all(&dir).unwrap();
+    std::fs::write(dir.join("gone.json"), "old gone").unwrap();
+    // A directory cannot be removed as a file: the second removal fails.
+    std::fs::create_dir_all(dir.join("stuck.json")).unwrap();
+    std::fs::write(dir.join("stuck.json/inside"), "x").unwrap();
+    let write = TreeWrite {
+        dir: dir.clone(),
+        files: [
+            ("a.json".to_owned(), "new a".to_owned()),
+            ("b.json".to_owned(), "new b".to_owned()),
+        ]
+        .into(),
+        removals: vec!["gone.json".to_owned(), "stuck.json".to_owned()],
+        ..TreeWrite::default()
+    };
+    let failure = write.apply().unwrap_err();
+    assert_eq!(
+        written_of(&failure),
+        Some(&Written::Whole {
+            unremoved: vec!["stuck.json".to_owned()],
+        })
+    );
+    assert!(
+        format!("{failure:#}").contains("cannot remove"),
+        "{failure:#}"
+    );
+    // Both new files are in place, the first removal ran, the second old path stands.
+    assert_eq!(
+        std::fs::read_to_string(dir.join("a.json")).unwrap(),
+        "new a"
+    );
+    assert_eq!(
+        std::fs::read_to_string(dir.join("b.json")).unwrap(),
+        "new b"
+    );
+    assert!(!dir.join("gone.json").exists());
+    assert!(dir.join("stuck.json").exists());
+}
+
+#[cfg(unix)]
+#[test]
+fn an_alias_of_a_placed_file_is_never_named_as_an_old_copy_to_delete() {
+    let project = project("alias-not-old-copy");
+    let dir = project.ids_dir();
+    std::fs::create_dir_all(dir.join("real")).unwrap();
+    // `link/x.json` is the file this write places at `real/x.json`.
+    std::os::unix::fs::symlink(dir.join("real"), dir.join("link")).unwrap();
+    // The first removal fails (a directory is not removed as a file), so the
+    // second, the alias, is one the loop never reached.
+    std::fs::create_dir_all(dir.join("stuck.json")).unwrap();
+    std::fs::write(dir.join("stuck.json/inside"), "x").unwrap();
+    let write = TreeWrite {
+        dir: dir.clone(),
+        files: [("real/x.json".to_owned(), "new".to_owned())].into(),
+        removals: vec!["stuck.json".to_owned(), "link/x.json".to_owned()],
+        ..TreeWrite::default()
+    };
+    let failure = write.apply().unwrap_err();
+    assert!(same_file(
+        &dir.join("link/x.json"),
+        &dir.join("real/x.json")
+    ));
+    assert_eq!(
+        written_of(&failure),
+        Some(&Written::Whole {
+            unremoved: vec!["stuck.json".to_owned()],
+        })
+    );
+    // Negative: the placed file is intact.
+    assert_eq!(
+        std::fs::read_to_string(dir.join("real/x.json")).unwrap(),
+        "new"
+    );
 }

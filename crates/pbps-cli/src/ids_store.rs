@@ -24,6 +24,7 @@
 //! still refused is a live declaration with no place.
 
 use std::collections::{BTreeMap, BTreeSet};
+use std::fmt;
 use std::path::{Component, Path, PathBuf};
 
 use anyhow::{Context, bail};
@@ -416,19 +417,31 @@ impl TreeWrite {
     /// back by hand. A crash before the aside leaves the tree as it was; after
     /// the new files are in place it leaves both copies; the aside is deleted
     /// together with the removals, last.
+    ///
+    /// A failure says how far the write got ([`Written`], read back with
+    /// [`written_of`]): what was placed stays placed, so a caller cannot tell
+    /// from the error's text whether anything is recorded.
     pub(crate) fn apply(&self) -> anyhow::Result<()> {
         let mut staged = Staged::default();
-        let result = self.stage_and_place(&mut staged);
-        staged.settle(result)
+        let mut progress = Progress::default();
+        let result = self.stage_and_place(&mut staged, &mut progress);
+        staged.settle(result).map_err(|cause| {
+            anyhow::Error::new(WriteStopped {
+                cause,
+                written: progress.written(self),
+            })
+        })
     }
 
     /// The body of [`apply`](Self::apply). Everything it stages is recorded in
     /// `staged`, which takes it away again if this returns an error before the
     /// first file is placed, and takes away only what is still pending after it.
     /// Nothing here undoes anything, so a `?` added later cannot skip the undo.
-    fn stage_and_place(&self, staged: &mut Staged) -> anyhow::Result<()> {
-        // Each temp file and the destination it is renamed to.
-        let mut files: Vec<(PathBuf, PathBuf)> = Vec::new();
+    fn stage_and_place(&self, staged: &mut Staged, progress: &mut Progress) -> anyhow::Result<()> {
+        // Each file's path under the identity directory, its temp file and the
+        // destination that is renamed to. The path travels with the pair, so that
+        // what `progress` records as placed is the file that was placed.
+        let mut files: Vec<(&String, PathBuf, PathBuf)> = Vec::new();
         // Names a temp file or an aside must not take: every planned
         // destination and each of its ancestors (a declaration may be called
         // like the temp file of another: `.pbps-tmp0-<digest>-<token>/b.yml`), on top
@@ -471,7 +484,7 @@ impl TreeWrite {
             // fail (no space, an I/O error), and the undo must find what the
             // call may have left.
             staged.temp(&tmp);
-            files.push((tmp.clone(), path));
+            files.push((rel, tmp.clone(), path));
             if let Err(e) = write_staged(&tmp, text) {
                 // Not this write's file: the undo must leave it.
                 if e.kind() == std::io::ErrorKind::AlreadyExists {
@@ -480,7 +493,7 @@ impl TreeWrite {
                 return Err(e).with_context(|| format!("cannot write `{}`", tmp.display()));
             }
         }
-        for (tmp, path) in &files {
+        for (rel, tmp, path) in &files {
             // A directory the new file takes the place of (a move the other
             // way round).
             if entry(path)?.is_some_and(|m| m.is_dir()) {
@@ -493,29 +506,39 @@ impl TreeWrite {
             // moved, as after a crash); the rest of the temp files go, and the
             // directory the next file was to replace is put back.
             staged.placed(tmp);
+            progress.placed.push((*rel).clone());
         }
         staged.commit();
-        let placed: Vec<&PathBuf> = files.iter().map(|(_, path)| path).collect();
+        progress.placement_done = true;
+        let placed: Vec<&PathBuf> = files.iter().map(|(_, _, path)| path).collect();
         let asides = staged.asides();
-        for rel in &self.removals {
-            // What was set aside is removed where it went. The aside was made
-            // under the spelling of the new path, the removal carries the old
-            // one: they are compared by key.
-            let path = redirected(&self.dir.join(rel), asides, key);
-            // A path that is the very file this write just placed is not an old
-            // copy. The plan never removes a path with the key of one it
-            // places; this asks the filesystem about the aliases the key does
-            // not model (another case table, Unicode normalisation).
-            if placed.iter().any(|new| same_file(&path, new)) {
-                continue;
-            }
-            std::fs::remove_file(&path)
+        // First, which removals are old copies, and where each stands. What was
+        // set aside is removed where it went: the aside was made under the
+        // spelling of the new path, the removal carries the old one, and they are
+        // compared by key. A path that is the very file this write just placed is
+        // not an old copy. The plan never removes a path with the key of one it
+        // places; this asks the filesystem about the aliases the key does not
+        // model (another case table, Unicode normalisation). Only what this
+        // pass established can be named as an old copy that stands, so it is
+        // settled before the first removal and not found out one removal at a time.
+        let old_copies: Vec<(String, PathBuf)> = self
+            .removals
+            .iter()
+            .filter_map(|rel| {
+                let path = redirected(&self.dir.join(rel), asides, key);
+                (!placed.iter().any(|new| same_file(&path, new))).then(|| (rel.clone(), path))
+            })
+            .collect();
+        progress.old_copies.clone_from(&old_copies);
+        for (rel, path) in &old_copies {
+            std::fs::remove_file(path)
                 .with_context(|| format!("cannot remove `{}`", path.display()))?;
+            progress.removed.push(rel.clone());
             // A directory a move emptied goes too; one that still holds
             // something stays. That covers a case-only directory rename
             // (`Sales/` to `sales/`, one directory on a case-insensitive
             // filesystem): the placed files are in it, so `remove_dir` refuses.
-            prune_emptied_parents(&path, &self.dir);
+            prune_emptied_parents(path, &self.dir);
         }
         // A directory that stood at a destination is empty when it held only
         // empty directories: that is nothing to account for, so it goes. What
@@ -1020,6 +1043,112 @@ impl Drop for Staged {
             eprintln!("error: {left}");
         }
     }
+}
+
+/// What [`TreeWrite::apply`] had done when it stopped (#3497). Each file a write
+/// places stays placed whatever fails after it, so "the write failed" does not
+/// say whether anything is recorded.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub(crate) enum Written {
+    /// No file was placed, and what was staged is taken away: the tree is as it was.
+    Nothing,
+    /// Some files are in place and the others are as they were, by path under the
+    /// identity directory.
+    Partly {
+        placed: Vec<String>,
+        pending: Vec<String>,
+    },
+    /// Every file is in place and the failure came after: removing what moved, a
+    /// leftover aside or a respelling. `unremoved` are the old copies of the files
+    /// that moved that the write established and that still stand, where they
+    /// stand (relative to the identity directory when inside it): never a path the
+    /// write could not tell from a file it placed.
+    Whole { unremoved: Vec<String> },
+}
+
+/// How far a write got, kept while it runs.
+#[derive(Default)]
+struct Progress {
+    placed: Vec<String>,
+    placement_done: bool,
+    /// The removals that are old copies, as `(planned path, where it stands)`; empty
+    /// until the pass that establishes them has run.
+    old_copies: Vec<(String, PathBuf)>,
+    /// The planned paths of those already removed.
+    removed: Vec<String>,
+}
+
+impl Progress {
+    fn written(&self, write: &TreeWrite) -> Written {
+        if self.placement_done {
+            // Old copies the write established and has not removed, named where they
+            // stand (an aside, when the old path was set aside) and only if they do.
+            let unremoved = self
+                .old_copies
+                .iter()
+                .filter(|(rel, path)| {
+                    !self.removed.contains(rel) && std::fs::symlink_metadata(path).is_ok()
+                })
+                .map(|(_, path)| {
+                    path.strip_prefix(&write.dir)
+                        .unwrap_or(path)
+                        .display()
+                        .to_string()
+                })
+                .collect();
+            return Written::Whole { unremoved };
+        }
+        if self.placed.is_empty() {
+            return Written::Nothing;
+        }
+        let pending = write
+            .files
+            .keys()
+            .filter(|rel| !self.placed.contains(rel))
+            .cloned()
+            .collect();
+        Written::Partly {
+            placed: self.placed.clone(),
+            pending,
+        }
+    }
+}
+
+/// The error of a write that stopped, with how far it got. It shows the cause
+/// as the cause shows itself and has the cause's own chain below it, so a caller
+/// that only prints the error prints what it always did.
+#[derive(Debug)]
+struct WriteStopped {
+    cause: anyhow::Error,
+    written: Written,
+}
+
+impl fmt::Display for WriteStopped {
+    fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
+        write!(f, "{}", self.cause)
+    }
+}
+
+impl std::error::Error for WriteStopped {
+    fn source(&self) -> Option<&(dyn std::error::Error + 'static)> {
+        std::error::Error::source(AsRef::<dyn std::error::Error + Send + Sync>::as_ref(
+            &self.cause,
+        ))
+    }
+}
+
+/// An error of a write that stopped as `written`, for the tests of what callers say of it.
+#[cfg(test)]
+pub(crate) fn stopped(cause: anyhow::Error, written: Written) -> anyhow::Error {
+    anyhow::Error::new(WriteStopped { cause, written })
+}
+
+/// How far the write that failed with `error` had got; `None` for an error that
+/// did not come from [`TreeWrite::apply`], which says nothing either way.
+pub(crate) fn written_of(error: &anyhow::Error) -> Option<&Written> {
+    error
+        .downcast_ref::<WriteStopped>()
+        .map(|stopped| &stopped.written)
 }
 
 /// Renames one entry out of the way. Under test a fault can be armed

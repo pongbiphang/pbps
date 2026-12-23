@@ -2709,3 +2709,46 @@ that text and the engine's alias is gone.
 - **Pinned by** `a_carried_view_the_plan_restates_is_not_promised_its_old_output_name`,
   `only_the_restated_module_itself_changes_the_view_sentence` (`deploy/tests.rs`) and the
   three `impact` tests of `pbps-pg` on the sentences.
+
+<a id="dec-3497-1"></a>
+
+**DEC-3497.1. The message after a failed identity write says how far the write got, from a fact of the error.**
+Issue #3497. `TreeWrite::apply` stages every file before it places any, so a failure
+while staging leaves the tree as it was; once it has placed a file, that file stays
+placed whatever fails after it (DEC-3325.3). The one sentence "the rename is not
+recorded, so run the same command again" was true only of the first case.
+
+- **The fact is typed.** `apply` fails with `Written`, read back by `ids_store::written_of`:
+  `Nothing`, `Partly { placed, pending }` or `Whole { unremoved }`. The error prints as
+  its cause does and has the cause's chain beneath it, so a caller that only prints it
+  prints what it did. An error that did not come from `apply` has no fact, and the
+  message claims nothing.
+- **Nothing placed:** the sentence is unchanged byte for byte
+  (`a_failure_before_any_placement_keeps_the_sentence_it_always_had`; with no declaration
+  written the error is still the bare one).
+- **Some placed:** `identity files written: child.json; not written: parent.json; the
+  renames in the written files are recorded, so run the command again with only the
+  renames not yet recorded`. Measured on a batch with `child.json` placed and `parent.json`
+  as it was: the same batch is refused (`` `app.kid` is already recorded and nothing is
+  called `app.child` ``, exit 2, nothing written) and the one outstanding rename succeeds
+  (`a_batch_recorded_in_part_is_refused_whole_and_finished_by_its_outstanding_renames`).
+- **All placed:** `every identity file is written, so the rename is recorded and there is
+  nothing to run again`. Measured: the same batch is refused for every rename
+  (`a_batch_recorded_whole_is_refused_when_run_again`). Where a removal failed, the old
+  path of each moved file that still stands is named, because the next read of the tree
+  names a file and its old copy as one identity
+  (`identity tree `.pbps/ids` is inconsistent: ... appears in parent.json and
+  parent_old.json`, exit 1 from every command;
+  `an_old_copy_beside_its_new_identity_file_is_refused_by_the_next_command`) and the
+  remedy is to delete the old file: the same test deletes it, and the next rename is
+  then recorded.
+- **`unremoved` is established, not subtracted.** Before the first removal the write
+  settles which planned removals are old copies (the path after any set-aside, dropped
+  when it is the file this write placed), and `unremoved` is those not yet removed, named
+  where they stand and only while they do. A removal the loop had not reached was not
+  checked, so naming it could name a placed file through an alias; measured with a
+  symlinked directory (`an_alias_of_a_placed_file_is_never_named_as_an_old_copy_to_delete`:
+  the old subtraction named the alias, this names only the removal that failed).
+- **Not changed:** the writer does not undo a placed file. A write that stops between
+  two files is finished by the next command, as DEC-3325.3 says; this only stops the
+  message from saying otherwise.
