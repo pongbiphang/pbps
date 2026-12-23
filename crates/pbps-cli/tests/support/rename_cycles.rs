@@ -6,9 +6,13 @@ use crate::cli_helpers::ok;
 /// path, before any file is written: an offline `--json` plan used to write
 /// `--out` and `--sql` and only then fail on the address tracker, and a
 /// connected plan refused it only as a name clash with a remedy that does not
-/// serve a swap. `schema` holds tables `a` and `b`, adopted as the baseline
-/// and committed.
-pub fn swap(d: &Demo, connection: &str, schema: &str) {
+/// serve a swap. `schema` of the database holds tables `a` and `b`; the pull,
+/// the commit and the baseline that adopt them are made here.
+pub fn swap(connection: &str, schema: &str) {
+    let d = &Demo::new("swap-1966");
+    ok(d.run(&["pull", "--db", connection]));
+    d.commit();
+    ok(d.run(&["baseline", "--db", connection, "--reason", "adopt"]));
     let name = |table: &str| format!("{schema}.{table}");
     let moved = |from: &str, to: &str| {
         let (from, to) = (name(from), name(to));

@@ -1289,13 +1289,7 @@ fn a_table_swap_is_refused_at_diff_time_on_every_path() {
         "CREATE SCHEMA app; CREATE TABLE app.a (ay int NOT NULL); \
          CREATE TABLE app.b (bee int NOT NULL);",
     );
-    let d = Demo::new("swap-1966");
-    let ok =
-        |output: Output| assert_eq!(code(&output), 0, "{}{}", stdout(&output), stderr(&output));
-    ok(d.run(&["pull", "--db", own.connection()]));
-    d.commit();
-    ok(d.run(&["baseline", "--db", own.connection(), "--reason", "adopt"]));
-    rename_cycles::swap(&d, own.connection(), "app");
+    rename_cycles::swap(own.connection(), "app");
 }
 
 #[test]
@@ -32917,91 +32911,56 @@ mod abrupt_recovery;
 #[test]
 #[ignore = "needs a live database"]
 fn abrupt_transactional_apply_preserves_atomic_recovery() {
-    use abrupt_recovery::{Case, Loss};
-    for (index, loss) in [Loss::Release, Loss::Process, Loss::Session]
-        .into_iter()
-        .enumerate()
-    {
-        let own = OwnDatabase::new(&server(), &format!("abrupt1131_transactional_{index}"));
-        abrupt_recovery::run(
-            own.connection(),
-            pbps_db::Driver::Postgres,
-            loss,
-            Case::Transactional,
-        );
-    }
+    abrupt_recovery::every_loss(
+        &server(),
+        pbps_db::Driver::Postgres,
+        "transactional",
+        abrupt_recovery::Case::Transactional,
+    );
 }
 
 #[test]
 #[ignore = "needs a live database"]
 fn abrupt_staged_ddl_refuses_unrecorded_progress() {
-    use abrupt_recovery::{Case, Loss};
-    for (index, loss) in [Loss::Release, Loss::Process, Loss::Session]
-        .into_iter()
-        .enumerate()
-    {
-        let own = OwnDatabase::new(&server(), &format!("abrupt1131_stagedddl_{index}"));
-        abrupt_recovery::run(
-            own.connection(),
-            pbps_db::Driver::Postgres,
-            loss,
-            Case::StagedDdl,
-        );
-    }
+    abrupt_recovery::every_loss(
+        &server(),
+        pbps_db::Driver::Postgres,
+        "stagedddl",
+        abrupt_recovery::Case::StagedDdl,
+    );
 }
 
 #[test]
 #[ignore = "needs a live database"]
 fn abrupt_staged_row_write_refuses_unproved_replay() {
-    use abrupt_recovery::{Case, Loss};
-    for (index, loss) in [Loss::Release, Loss::Process, Loss::Session]
-        .into_iter()
-        .enumerate()
-    {
-        let own = OwnDatabase::new(&server(), &format!("abrupt1131_stagedrow_{index}"));
-        abrupt_recovery::run(
-            own.connection(),
-            pbps_db::Driver::Postgres,
-            loss,
-            Case::StagedRow,
-        );
-    }
+    abrupt_recovery::every_loss(
+        &server(),
+        pbps_db::Driver::Postgres,
+        "stagedrow",
+        abrupt_recovery::Case::StagedRow,
+    );
 }
 
 #[test]
 #[ignore = "needs a live database"]
 fn abrupt_committed_apply_without_caller_success_is_not_replayed() {
-    use abrupt_recovery::{Case, Loss};
-    for (index, loss) in [Loss::Release, Loss::Process, Loss::Session]
-        .into_iter()
-        .enumerate()
-    {
-        let own = OwnDatabase::new(&server(), &format!("abrupt1131_committed_{index}"));
-        abrupt_recovery::run(
-            own.connection(),
-            pbps_db::Driver::Postgres,
-            loss,
-            Case::Committed,
-        );
-    }
+    abrupt_recovery::every_loss(
+        &server(),
+        pbps_db::Driver::Postgres,
+        "committed",
+        abrupt_recovery::Case::Committed,
+    );
 }
 #[cfg(target_os = "linux")]
 #[test]
 #[ignore = "needs a live database"]
 fn abrupt_staged_apply_resumes_from_a_durable_checkpoint_before_the_next_step() {
-    use abrupt_recovery::{Case, Loss};
-    for (index, loss) in [Loss::Release, Loss::Process, Loss::Session]
-        .into_iter()
-        .enumerate()
-    {
-        let own = OwnDatabase::new(&server(), &format!("abrupt1131_checkpoint_{index}"));
-        abrupt_recovery::run(
-            own.connection(),
-            pbps_db::Driver::Postgres,
-            loss,
-            Case::Checkpoint,
-        );
-    }
+    abrupt_recovery::every_loss(
+        &server(),
+        pbps_db::Driver::Postgres,
+        "checkpoint",
+        abrupt_recovery::Case::Checkpoint,
+    );
 }
 
 /// #1751 review: a renamed parent's generated column calling a function,

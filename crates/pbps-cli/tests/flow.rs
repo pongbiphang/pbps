@@ -242,13 +242,7 @@ fn a_table_swap_is_refused_at_diff_time_on_every_path() {
         own.connection(),
         "CREATE TABLE dbo.a (ay int NOT NULL); CREATE TABLE dbo.b (bee int NOT NULL);",
     );
-    let d = Demo::new("swap-1966");
-    let ok =
-        |output: Output| assert_eq!(code(&output), 0, "{}{}", stdout(&output), stderr(&output));
-    ok(d.run(&["pull", "--db", own.connection()]));
-    d.commit();
-    ok(d.run(&["baseline", "--db", own.connection(), "--reason", "adopt"]));
-    rename_cycles::swap(&d, own.connection(), "dbo");
+    rename_cycles::swap(own.connection(), "dbo");
 }
 
 #[test]
@@ -17956,91 +17950,56 @@ mod abrupt_recovery;
 #[test]
 #[ignore = "needs a live database"]
 fn abrupt_transactional_apply_preserves_atomic_recovery() {
-    use abrupt_recovery::{Case, Loss};
-    for (index, loss) in [Loss::Release, Loss::Process, Loss::Session]
-        .into_iter()
-        .enumerate()
-    {
-        let own = OwnDatabase::new(&server(), &format!("abrupt1131_transactional_{index}"));
-        abrupt_recovery::run(
-            own.connection(),
-            pbps_db::Driver::Mssql,
-            loss,
-            Case::Transactional,
-        );
-    }
+    abrupt_recovery::every_loss(
+        &server(),
+        pbps_db::Driver::Mssql,
+        "transactional",
+        abrupt_recovery::Case::Transactional,
+    );
 }
 
 #[test]
 #[ignore = "needs a live database"]
 fn abrupt_staged_ddl_refuses_unrecorded_progress() {
-    use abrupt_recovery::{Case, Loss};
-    for (index, loss) in [Loss::Release, Loss::Process, Loss::Session]
-        .into_iter()
-        .enumerate()
-    {
-        let own = OwnDatabase::new(&server(), &format!("abrupt1131_stagedddl_{index}"));
-        abrupt_recovery::run(
-            own.connection(),
-            pbps_db::Driver::Mssql,
-            loss,
-            Case::StagedDdl,
-        );
-    }
+    abrupt_recovery::every_loss(
+        &server(),
+        pbps_db::Driver::Mssql,
+        "stagedddl",
+        abrupt_recovery::Case::StagedDdl,
+    );
 }
 
 #[test]
 #[ignore = "needs a live database"]
 fn abrupt_staged_row_write_refuses_unproved_replay() {
-    use abrupt_recovery::{Case, Loss};
-    for (index, loss) in [Loss::Release, Loss::Process, Loss::Session]
-        .into_iter()
-        .enumerate()
-    {
-        let own = OwnDatabase::new(&server(), &format!("abrupt1131_stagedrow_{index}"));
-        abrupt_recovery::run(
-            own.connection(),
-            pbps_db::Driver::Mssql,
-            loss,
-            Case::StagedRow,
-        );
-    }
+    abrupt_recovery::every_loss(
+        &server(),
+        pbps_db::Driver::Mssql,
+        "stagedrow",
+        abrupt_recovery::Case::StagedRow,
+    );
 }
 
 #[test]
 #[ignore = "needs a live database"]
 fn abrupt_committed_apply_without_caller_success_is_not_replayed() {
-    use abrupt_recovery::{Case, Loss};
-    for (index, loss) in [Loss::Release, Loss::Process, Loss::Session]
-        .into_iter()
-        .enumerate()
-    {
-        let own = OwnDatabase::new(&server(), &format!("abrupt1131_committed_{index}"));
-        abrupt_recovery::run(
-            own.connection(),
-            pbps_db::Driver::Mssql,
-            loss,
-            Case::Committed,
-        );
-    }
+    abrupt_recovery::every_loss(
+        &server(),
+        pbps_db::Driver::Mssql,
+        "committed",
+        abrupt_recovery::Case::Committed,
+    );
 }
 #[cfg(target_os = "linux")]
 #[test]
 #[ignore = "needs a live database"]
 fn abrupt_staged_apply_resumes_from_a_durable_checkpoint_before_the_next_step() {
-    use abrupt_recovery::{Case, Loss};
-    for (index, loss) in [Loss::Release, Loss::Process, Loss::Session]
-        .into_iter()
-        .enumerate()
-    {
-        let own = OwnDatabase::new(&server(), &format!("abrupt1131_checkpoint_{index}"));
-        abrupt_recovery::run(
-            own.connection(),
-            pbps_db::Driver::Mssql,
-            loss,
-            Case::Checkpoint,
-        );
-    }
+    abrupt_recovery::every_loss(
+        &server(),
+        pbps_db::Driver::Mssql,
+        "checkpoint",
+        abrupt_recovery::Case::Checkpoint,
+    );
 }
 
 #[path = "support/compatibility.rs"]

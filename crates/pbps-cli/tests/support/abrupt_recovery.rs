@@ -325,6 +325,18 @@ pub(super) enum Case {
     Checkpoint,
 }
 
+/// The case under every loss, each in a database of its own (#1131): what the
+/// declarations of both engines used to spell out.
+pub(super) fn every_loss(server: &str, driver: Driver, slug: &str, case: Case) {
+    for (index, loss) in [Loss::Release, Loss::Process, Loss::Session]
+        .into_iter()
+        .enumerate()
+    {
+        let own = super::OwnDatabase::new(server, &format!("abrupt1131_{slug}_{index}"));
+        run(own.connection(), driver, loss, case);
+    }
+}
+
 pub(super) fn run(connection: &str, driver: Driver, loss: Loss, case: Case) {
     let e = Engine::new(driver, connection);
     e.execute(&mut e.connect(), "CREATE SCHEMA app");
