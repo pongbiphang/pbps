@@ -215,48 +215,62 @@ impl Annotations {
     }
 
     /// The declared annotations as a state snapshot records them: the edges
-    /// whose owner and target the snapshot's own objects bind, and beside them
-    /// the edges it leaves out.
+    /// the snapshot's own objects can bind, and beside them the edges it
+    /// leaves out because it cannot.
     ///
     /// A recording that leaves out what the database does not hold (`baseline`,
     /// `snapshot`) must leave out the edges that name it too: the next plan
     /// binds the recorded set against the recorded schema and identities, and
-    /// an edge it cannot bind is refused there as an unknown owner or target
-    /// (#3341). The rule is the binder's own: an edge is left out only when
-    /// [`Registry::validate`], asked with the snapshot's schema and identities
-    /// as the base, finds its owner or target unknown or unbound. Any other
-    /// finding (a part the declaration lacks, an ambiguous spelling) is a
-    /// defect of the declarations, so the edge stays and the next plan names
-    /// it as it would have. An edge, not an annotation, is the unit because
-    /// the binder judges each pair: a partly held annotation keeps the pairs
-    /// it can bind, and the plan that creates the rest declares them again.
+    /// an edge it cannot bind is refused there (#3341). The rule is the
+    /// binder's own, asked twice for each edge ([`Registry::validate`] with the
+    /// edge alone): once against the snapshot (`held`) and once against the
+    /// declarations (`declared`, the schema and identities the plan will
+    /// compare to). An edge is left out iff the snapshot gives a finding the
+    /// declarations do not, whatever its kind: an object, or a part of one
+    /// (`MissingPart`), the snapshot lacks, or an identity it does not record.
+    /// A finding the declarations give as well is a defect of the
+    /// declarations, which neither command checks (`validate` does), so the
+    /// edge stays recorded and the next plan names it as it would have.
+    ///
+    /// The unit is the edge, as the binder judges each pair: a partly held
+    /// annotation keeps the pairs it can bind. Findings between edges (a
+    /// duplicate owner, a cycle) need more than one edge: the first is
+    /// refused by [`Annotations::wire`], which this starts from, and the
+    /// second stays for the next plan.
     pub fn wire_held(
         &self,
-        schema: &Schema,
-        ids: &crate::IdsFile,
+        held: (&Schema, &crate::IdsFile),
+        declared: (&Schema, &crate::IdsFile),
     ) -> Result<(ObjectEdges, ObjectEdges), String> {
-        let declared = self.wire()?;
-        let registry = Registry::new(schema);
-        let names = crate::plan_names::PlanNames::of(&[], ids).map_err(|e| e.to_string())?;
-        let owners = crate::operation::PlanOwners::new(names, ids, ids);
-        let unheld = |problem: &Problem| {
-            matches!(
-                problem,
-                Problem::UnknownOwner(_) | Problem::UnknownTarget(_) | Problem::Unrecorded { .. }
+        let edges = self.wire()?;
+        let findings = |(schema, ids): (&Schema, &crate::IdsFile)| {
+            let names = crate::plan_names::PlanNames::of(&[], ids).map_err(|e| e.to_string())?;
+            let owners = crate::operation::PlanOwners::new(names, ids, ids);
+            let registry = Registry::new(schema);
+            Ok::<_, String>(
+                edges
+                    .iter()
+                    .map(|edge| {
+                        let one = ObjectDeps(vec![(
+                            edge.owner.clone(),
+                            [edge.target.clone()].into_iter().collect(),
+                        )]);
+                        registry.validate(&one, Some((&owners, Spelling::Base)))
+                    })
+                    .collect::<Vec<_>>(),
             )
         };
-        let (held, left_out): (Vec<_>, Vec<_>) = declared.iter().cloned().partition(|edge| {
-            let one = ObjectDeps(vec![(
-                edge.owner.clone(),
-                [edge.target.clone()].into_iter().collect(),
-            )]);
-            !registry
-                .validate(&one, Some((&owners, Spelling::Base)))
-                .iter()
-                .any(unheld)
-        });
+        let (in_snapshot, in_declarations) = (findings(held)?, findings(declared)?);
+        let (mut kept, mut left_out) = (Vec::new(), Vec::new());
+        for ((edge, ours), theirs) in edges.iter().zip(&in_snapshot).zip(&in_declarations) {
+            if ours.iter().any(|problem| !theirs.contains(problem)) {
+                left_out.push(edge.clone());
+            } else {
+                kept.push(edge.clone());
+            }
+        }
         Ok((
-            ObjectEdges::from_edges(held),
+            ObjectEdges::from_edges(kept),
             ObjectEdges::from_edges(left_out),
         ))
     }

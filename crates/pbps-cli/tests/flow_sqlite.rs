@@ -11555,8 +11555,8 @@ fn a_recording_of_a_database_without_the_objects_records_no_edge_to_them() {
         // Said as the tables the recording leaves out are: what, and no advice.
         assert!(
             stderr(&recorded).contains(
-                "warning: the declarations hold 1 dependency edge(s) to or from an object this \
-                 snapshot does not hold, and it does not record them: \
+                "warning: the declarations hold 1 dependency edge(s) whose owner or target this \
+                 snapshot cannot bind, and it does not record them: \
                  table::main.t -> module::main.a"
             ),
             "{tag}: {}",
@@ -11627,4 +11627,104 @@ fn a_recording_of_a_partly_held_annotation_keeps_the_pair_it_can_bind() {
     let (plan, said) = planned(&p, "b.plan.json", &[]);
     assert!(said.contains("main.b"), "{said}");
     applies_and_settles(&p, &plan, "");
+}
+
+/// The table is held and a part an annotation names is not: the binder says
+/// the part is not declared (`MissingPart`), which the next plan refuses as it
+/// does an absent object. The part is the owner of the edge, or its target.
+#[test]
+fn a_recording_leaves_out_an_edge_to_a_part_the_database_lacks() {
+    for (key, part, allow) in [
+        (
+            "check::main.t.ck",
+            "checks:\n  ck: \"x > 0\"\n",
+            "destructive,constraint,table-rebuild",
+        ),
+        (
+            "index::main.t.ix",
+            "indexes:\n  ix: {columns: [x]}\n",
+            "destructive,table-rebuild",
+        ),
+    ] {
+        for owner_side in [true, false] {
+            for command in [
+                &["baseline", "--reason", "part"][..],
+                &["snapshot", "--force"][..],
+            ] {
+                let tag = format!("edges-part-{}-{owner_side}-{}", &key[..5], command[0]);
+                let p = SqliteProject::new(&tag);
+                p.write_schema("main.a.yml", ANNOTATED_VIEW);
+                let columns =
+                    "columns:\n  id: {type: integer, nullable: false}\n  x: {type: integer}\n";
+                if owner_side {
+                    p.write_schema(
+                        "main.t.yml",
+                        &format!(
+                            "table: main.t\ndepends_on:\n  \"{key}\": [\"module::main.a\"]\n{columns}{part}"
+                        ),
+                    );
+                } else {
+                    p.write_schema("main.t.yml", &format!("table: main.t\n{columns}{part}"));
+                    p.write_schema(
+                        "main.v.yml",
+                        &format!(
+                            "view: main.v\ndepends_on: [\"{key}\"]\ndefinition: SELECT 2 AS n\n"
+                        ),
+                    );
+                }
+                assert_eq!(code(&p.pbps(&["plan"])), 0);
+                std::fs::File::create(&p.db).unwrap();
+                let mut held = String::from(
+                    "CREATE TABLE t (id INTEGER NOT NULL, x INTEGER, PRIMARY KEY (id)); \
+                     CREATE VIEW a AS SELECT 1 AS n;",
+                );
+                if !owner_side {
+                    held.push_str(" CREATE VIEW v AS SELECT 2 AS n;");
+                }
+                // The table has its column `x`; what the database lacks is the part.
+                exec_sqlite(&p.db, &held);
+                let mut args = command.to_vec();
+                args.extend_from_slice(&["--db", p.db_str()]);
+                let recorded = p.pbps(&args);
+                assert_eq!(code(&recorded), 0, "{tag}: {}", stderr(&recorded));
+                assert_eq!(recorded_edges(&p), 0, "{tag}");
+                assert!(
+                    stderr(&recorded).contains(key),
+                    "{tag}: {}",
+                    stderr(&recorded)
+                );
+                committed(&p);
+                // The next plan reads the declarations, which add the part.
+                let (plan, said) = planned(&p, "part.plan.json", &[]);
+                assert!(!said.contains("No changes"), "{tag}: {said}");
+                applies_and_settles(&p, &plan, allow);
+            }
+        }
+    }
+}
+
+/// Negative: a defect of the declarations is not what the snapshot lacks. A
+/// self-dependency is recorded as declared and the next plan names it, as it
+/// did before; `validate` is where it is said first.
+#[test]
+fn a_recording_keeps_an_edge_the_declarations_cannot_bind_either() {
+    let p = SqliteProject::new("edges-declared-defect");
+    p.write_schema(
+        "main.t.yml",
+        "table: main.t\ncolumns:\n  id: {type: integer, nullable: false}\nprimary_key: [id]\n",
+    );
+    assert_eq!(code(&p.pbps(&["plan"])), 0);
+    p.write_schema(
+        "main.t.yml",
+        "table: main.t\ndepends_on: [\"table::main.t\"]\ncolumns:\n  id: {type: integer, nullable: false}\nprimary_key: [id]\n",
+    );
+    std::fs::File::create(&p.db).unwrap();
+    exec_sqlite(
+        &p.db,
+        "CREATE TABLE t (id INTEGER NOT NULL, PRIMARY KEY (id));",
+    );
+    let recorded = p.pbps(&["baseline", "--db", p.db_str(), "--reason", "self"]);
+    assert_eq!(code(&recorded), 0, "{}", stderr(&recorded));
+    assert_eq!(recorded_edges(&p), 1);
+    assert!(!stderr(&recorded).contains("dependency edge(s)"));
 }

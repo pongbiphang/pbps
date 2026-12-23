@@ -49,12 +49,8 @@ fn project(server: &str, slug: &str) -> (Demo, OwnDatabase) {
 }
 
 /// The edges the ledger's newest entry records.
-fn recorded(own: &OwnDatabase) -> i64 {
-    super::scalar(
-        own.connection(),
-        "SELECT jsonb_array_length((state_json::jsonb)->'object_deps') \
-         FROM public.__pbps_state ORDER BY id DESC LIMIT 1",
-    )
+fn recorded(own: &OwnDatabase) -> usize {
+    super::latest_snapshot(own.connection()).object_deps.len()
 }
 
 /// The database holds neither object: the recording names no edge, the next
