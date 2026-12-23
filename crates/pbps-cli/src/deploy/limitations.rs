@@ -676,8 +676,8 @@ pub(super) fn report_missing(scoped: &pbps_diff::Scoped) {
 pub(super) fn report_unrecorded_edges(left_out: &pbps_model::object_ref::ObjectEdges) {
     if !left_out.is_empty() {
         eprintln!(
-            "warning: the declarations hold {} dependency edge(s) whose owner or target this snapshot \
-             cannot bind, and it does not record them: {}",
+            "warning: the declarations hold {} dependency edge(s) this snapshot cannot bind, \
+             and it does not record them: {}",
             left_out.len(),
             left_out
                 .iter()

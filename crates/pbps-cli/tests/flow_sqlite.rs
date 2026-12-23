@@ -11555,8 +11555,8 @@ fn a_recording_of_a_database_without_the_objects_records_no_edge_to_them() {
         // Said as the tables the recording leaves out are: what, and no advice.
         assert!(
             stderr(&recorded).contains(
-                "warning: the declarations hold 1 dependency edge(s) whose owner or target this \
-                 snapshot cannot bind, and it does not record them: \
+                "warning: the declarations hold 1 dependency edge(s) this snapshot cannot bind, \
+                 and it does not record them: \
                  table::main.t -> module::main.a"
             ),
             "{tag}: {}",
@@ -11703,20 +11703,20 @@ fn a_recording_leaves_out_an_edge_to_a_part_the_database_lacks() {
     }
 }
 
-/// Negative: a defect of the declarations is not what the snapshot lacks. A
-/// self-dependency is recorded as declared and the next plan names it, as it
-/// did before; `validate` is where it is said first.
+/// An edge that is defective as declared is not recorded either: recorded, it
+/// kept refusing `plan --db` after the declarations were fixed, until the next
+/// baseline (measured). `plan --db` names the declarations' own defect without
+/// the record, and once it is fixed nothing stale refuses it.
 #[test]
-fn a_recording_keeps_an_edge_the_declarations_cannot_bind_either() {
+fn a_recording_does_not_keep_an_edge_defective_as_declared() {
+    let plain =
+        "table: main.t\ncolumns:\n  id: {type: integer, nullable: false}\nprimary_key: [id]\n";
     let p = SqliteProject::new("edges-declared-defect");
-    p.write_schema(
-        "main.t.yml",
-        "table: main.t\ncolumns:\n  id: {type: integer, nullable: false}\nprimary_key: [id]\n",
-    );
+    p.write_schema("main.t.yml", plain);
     assert_eq!(code(&p.pbps(&["plan"])), 0);
     p.write_schema(
         "main.t.yml",
-        "table: main.t\ndepends_on: [\"table::main.t\"]\ncolumns:\n  id: {type: integer, nullable: false}\nprimary_key: [id]\n",
+        &plain.replace("columns:", "depends_on: [\"table::main.t\"]\ncolumns:"),
     );
     std::fs::File::create(&p.db).unwrap();
     exec_sqlite(
@@ -11725,6 +11725,27 @@ fn a_recording_keeps_an_edge_the_declarations_cannot_bind_either() {
     );
     let recorded = p.pbps(&["baseline", "--db", p.db_str(), "--reason", "self"]);
     assert_eq!(code(&recorded), 0, "{}", stderr(&recorded));
-    assert_eq!(recorded_edges(&p), 1);
-    assert!(!stderr(&recorded).contains("dependency edge(s)"));
+    assert_eq!(recorded_edges(&p), 0);
+    assert!(
+        stderr(&recorded).contains(
+            "warning: the declarations hold 1 dependency edge(s) this snapshot cannot bind, \
+             and it does not record them: table::main.t -> table::main.t"
+        ),
+        "{}",
+        stderr(&recorded)
+    );
+    committed(&p);
+    let refused = p.pbps(&["plan", "--db", p.db_str()]);
+    assert_eq!(code(&refused), 1);
+    assert!(
+        stderr(&refused).contains("the dependency owner lists itself: table::main.t"),
+        "{}",
+        stderr(&refused)
+    );
+    // The declarations are fixed: nothing recorded refuses the next plan.
+    p.write_schema("main.t.yml", plain);
+    p.pbps(&["plan"]);
+    committed(&p);
+    let (_, said) = planned(&p, "fixed.plan.json", &[]);
+    assert!(said.contains("No changes"), "{said}");
 }

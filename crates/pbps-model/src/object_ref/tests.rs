@@ -1319,18 +1319,13 @@ fn snapshot_world() -> (Schema, IdsFile) {
 /// Edges as `(owner, target)` spellings.
 type Pairs = Vec<(String, String)>;
 
-/// The edges a recording of `snapshot` keeps of `rows` declared against
-/// `declared`, and the edges it leaves out.
-fn held_against(
-    rows: &[(&str, &[&str])],
-    snapshot: &(Schema, IdsFile),
-    declared: &(Schema, IdsFile),
-) -> (Pairs, Pairs) {
+/// The edges a recording of `snapshot` keeps of `rows`, and those it leaves out.
+fn held_against(rows: &[(&str, &[&str])], snapshot: &(Schema, IdsFile)) -> (Pairs, Pairs) {
     let (kept, left) = Annotations {
         declared: dependencies(rows),
         ..Default::default()
     }
-    .wire_held((&snapshot.0, &snapshot.1), (&declared.0, &declared.1))
+    .wire_held(&snapshot.0, &snapshot.1)
     .unwrap();
     let pairs = |edges: ObjectEdges| {
         edges
@@ -1359,7 +1354,7 @@ type Case<'a> = (
 /// plan cannot bind (#3341): an object, or a part of one that is held.
 #[test]
 fn a_recording_keeps_the_edges_its_own_objects_bind_and_no_others() {
-    let (snapshot, declared) = (snapshot_world(), declared_world());
+    let snapshot = snapshot_world();
     let cases: [Case; 8] = [
         (
             "owner and target held",
@@ -1403,7 +1398,7 @@ fn a_recording_keeps_the_edges_its_own_objects_bind_and_no_others() {
         ),
     ];
     for (what, rows, kept) in cases {
-        let (got, left) = held_against(rows, &snapshot, &declared);
+        let (got, left) = held_against(rows, &snapshot);
         let want: Vec<_> = kept.iter().map(|(o, t)| pair(o, t)).collect();
         assert_eq!(got, want, "{what}");
         let edges: usize = rows.iter().map(|(_, targets)| targets.len()).sum();
@@ -1450,27 +1445,24 @@ fn the_binder_names_only_the_unbound_target_of_a_partly_held_annotation() {
 }
 
 /// An object the snapshot's schema holds but its identities do not is one the
-/// binder cannot bind either (`Problem::Unrecorded`), so its edge is left out;
-/// where the declarations' identities lack it as well, the defect is theirs.
+/// binder cannot bind either (`Problem::Unrecorded`), so its edge is left out.
 #[test]
 fn an_edge_of_a_table_with_no_recorded_identity_is_left_out() {
     let rows: &[(&str, &[&str])] = &[("table::app.t", &["module::app.v"])];
-    let declared = declared_world();
     let mut snapshot = snapshot_world();
     snapshot.1.tables.clear();
-    let (kept, left) = held_against(rows, &snapshot, &declared);
-    assert!((kept.len(), left.len()) == (0, 1));
-    let both = (declared.0.clone(), IdsFile::default());
-    let (kept, left) = held_against(rows, &snapshot, &both);
-    assert!((kept.len(), left.len()) == (1, 0));
+    let (kept, left) = held_against(rows, &snapshot);
+    assert_eq!((kept.len(), left.len()), (0, 1));
 }
 
-/// Negative: a defect of the declarations is not a question of what the
-/// snapshot holds, so the edge stays and the next plan names it, as it would
-/// have; neither command checks the declarations (`validate` does).
+/// An edge that is defective as declared is left out as well: recorded, it
+/// would keep refusing `plan --db` after the declarations are fixed, until the
+/// next baseline (measured on SQLite, #3341). A duplicate owner has no wire
+/// form and is still refused, and an edge the snapshot binds is recorded as
+/// `wire()` writes it.
 #[test]
-fn an_edge_the_declarations_cannot_bind_either_stays_recorded() {
-    let (snapshot, declared) = (snapshot_world(), declared_world());
+fn an_edge_defective_as_declared_is_not_recorded() {
+    let snapshot = snapshot_world();
     for (what, rows) in [
         (
             "a self dependency",
@@ -1491,25 +1483,17 @@ fn an_edge_the_declarations_cannot_bind_either_stays_recorded() {
     ] {
         let rows: Vec<(&str, Vec<&str>)> = rows;
         let rows: Vec<(&str, &[&str])> = rows.iter().map(|(o, t)| (*o, t.as_slice())).collect();
-        let (kept, left) = held_against(&rows, &snapshot, &declared);
-        assert_eq!((kept.len(), left.len()), (1, 0), "{what}");
+        let (kept, left) = held_against(&rows, &snapshot);
+        assert_eq!((kept.len(), left.len()), (0, 1), "{what}");
     }
-    // Every edge held and declared is the wire as it was; a duplicate owner has
-    // no wire form, held or not.
     let all = [("table::app.t", &["module::app.v"][..])];
-    let wire = Annotations {
+    let annotations = Annotations {
         declared: dependencies(&all),
         ..Default::default()
-    }
-    .wire()
-    .unwrap();
-    let (kept, _) = Annotations {
-        declared: dependencies(&all),
-        ..Default::default()
-    }
-    .wire_held((&snapshot.0, &snapshot.1), (&declared.0, &declared.1))
-    .unwrap();
-    assert_eq!(kept, wire);
+    };
+    let (kept, left) = annotations.wire_held(&snapshot.0, &snapshot.1).unwrap();
+    assert_eq!(kept, annotations.wire().unwrap());
+    assert!(left.is_empty());
     let twice = Annotations {
         declared: dependencies(&[
             ("table::app.t", &["module::app.v"]),
@@ -1517,9 +1501,35 @@ fn an_edge_the_declarations_cannot_bind_either_stays_recorded() {
         ]),
         ..Default::default()
     };
-    assert!(
-        twice
-            .wire_held((&snapshot.0, &snapshot.1), (&declared.0, &declared.1))
-            .is_err()
-    );
+    assert!(twice.wire_held(&snapshot.0, &snapshot.1).is_err());
+}
+
+/// With no annotation there is nothing to judge, so no identity is read and no
+/// registry built: an identity file `validate` refuses (a column's uid under
+/// the tables) is no error, while the same file with one annotation is.
+#[test]
+fn a_recording_with_no_annotation_builds_nothing() {
+    let (schema, _) = snapshot_world();
+    let refused = IdsFile {
+        tables: [("c_aaaaaa".parse().unwrap(), "app.t".parse().unwrap())].into(),
+        ..Default::default()
+    };
+    assert!(matches!(
+        refused.validate(),
+        Err(crate::ids::IdsError::KindMismatch { .. })
+    ));
+    let none = Annotations::default();
+    let (kept, left) = none.wire_held(&schema, &refused).unwrap();
+    assert!(kept.is_empty() && left.is_empty());
+    let one = Annotations {
+        declared: dependencies(&[("table::app.t", &["module::app.v"])]),
+        ..Default::default()
+    };
+    assert!(one.wire_held(&schema, &refused).is_err());
+    // A duplicate owner is still refused with none to judge after it.
+    let twice = Annotations {
+        declared: dependencies(&[("table::app.t", &[][..]), ("table::app.t", &[][..])]),
+        ..Default::default()
+    };
+    assert!(twice.wire_held(&schema, &refused).is_err());
 }

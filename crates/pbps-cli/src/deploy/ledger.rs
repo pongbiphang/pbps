@@ -454,7 +454,7 @@ pub fn cmd_snapshot(project: &Project, target: &Target, force: bool) -> anyhow::
             let (held_edges, left_out) = loaded
                 .hints
                 .annotations
-                .wire_held((&snapshot.schema, &snapshot.ids), (&loaded.schema, &ids))
+                .wire_held(&snapshot.schema, &snapshot.ids)
                 .map_err(anyhow::Error::msg)?;
             snapshot.object_deps = held_edges;
             report_unrecorded_edges(&left_out);
@@ -754,7 +754,7 @@ pub fn cmd_baseline(
                 let (held_edges, left_out) = loaded
                     .hints
                     .annotations
-                    .wire_held((&snapshot.schema, &snapshot.ids), (&loaded.schema, &ids))
+                    .wire_held(&snapshot.schema, &snapshot.ids)
                     .map_err(anyhow::Error::msg)?;
                 snapshot.object_deps = held_edges;
                 report_unrecorded_edges(&left_out);
