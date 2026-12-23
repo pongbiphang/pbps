@@ -57,6 +57,9 @@ mod drop_requirements2400_mssql;
 #[path = "support/drop_intent2414.rs"]
 mod drop_intent2414;
 
+#[path = "support/census2794.rs"]
+mod census2794;
+
 #[test]
 #[ignore = "needs live mssql"]
 fn drop_intent2414_removals_require_recorded_reasons_on_mssql() {

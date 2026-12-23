@@ -91,7 +91,7 @@ pub struct Record {
     pub tracking: &'static str,
     /// The leading keys of the declaration files that declare it.
     pub declared_as: &'static [&'static str],
-    /// The kinds the PostgreSQL census query names it by.
+    /// The kinds the engine's census names it by.
     pub census: &'static [&'static str],
     pub planned: Option<Planned>,
 }
@@ -126,6 +126,19 @@ const fn census(
     }
 }
 
+/// A kind the SQL Server census names (`pbps_mssql::census::KINDS`; a test there
+/// pins the two together).
+const fn mssql_census(
+    label: &'static str,
+    kinds: &'static [&'static str],
+    tracking: &'static str,
+) -> Record {
+    Record {
+        census: kinds,
+        ..issue(Engine::SqlServer, label, Tier::Named, tracking)
+    }
+}
+
 const CENSUS: &str = "[#2444](https://github.com/pongbiphang/pbps/issues/2444)";
 const COVERAGE: &str = "[#168](https://github.com/pongbiphang/pbps/issues/168)";
 const SEARCH: &str = "[#2728](https://github.com/pongbiphang/pbps/issues/2728)";
@@ -133,7 +146,7 @@ const SEQUENCE: &str = "[#2721](https://github.com/pongbiphang/pbps/issues/2721)
 const MSSQL_CENSUS: &str = "[#2794](https://github.com/pongbiphang/pbps/issues/2794)";
 
 use Engine::{Postgres, SqlServer, Sqlite};
-use Tier::{Managed, Named, NotRead, Partly};
+use Tier::{Managed, Named, Partly};
 
 /// The leading keys of a declaration file, in the order the loader names them.
 pub const DECLARATIONS: &[&str] = &[
@@ -296,19 +309,21 @@ pub const RECORDS: &[Record] = &[
         "",
     ),
     issue(SqlServer, "Columns of a user-defined alias type", Named, ""),
-    issue(
-        SqlServer,
+    mssql_census(
         "Sequences",
-        NotRead,
+        &["sequence"],
         "#2721; [#2794](https://github.com/pongbiphang/pbps/issues/2794)",
     ),
-    issue(SqlServer, "Synonyms", NotRead, MSSQL_CENSUS),
-    issue(SqlServer, "User-defined table types", NotRead, MSSQL_CENSUS),
-    issue(SqlServer, "Security policies", NotRead, MSSQL_CENSUS),
-    issue(
-        SqlServer,
+    mssql_census("Synonyms", &["synonym"], MSSQL_CENSUS),
+    mssql_census(
+        "User-defined table types",
+        &["user-defined table type"],
+        MSSQL_CENSUS,
+    ),
+    mssql_census("Security policies", &["security policy"], MSSQL_CENSUS),
+    mssql_census(
         "Database-level DDL triggers",
-        NotRead,
+        &["database DDL trigger"],
         MSSQL_CENSUS,
     ),
     // SQLite: what the pull names and leaves out; `validate` refuses what is not built yet.
