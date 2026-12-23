@@ -737,6 +737,20 @@ impl Dialect for Mssql {
         self.validate_table_sources(name, table, Default::default())
     }
 
+    /// With the schema at hand, a foreign key's referenced columns are also held to
+    /// the declarations of the table it names (#3348).
+    fn validate_table_in_schema(
+        &self,
+        name: &TableName,
+        table: &Table,
+        sources: pbps_model::diagnostic::ColumnSources<'_>,
+        schema: &pbps_model::Schema,
+    ) -> Vec<DialectError> {
+        let mut found = self.validate_table_sources(name, table, sources);
+        found.extend(validate::undeclared_references(table, schema));
+        found
+    }
+
     fn validate_table_sources(
         &self,
         name: &TableName,

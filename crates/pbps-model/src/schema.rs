@@ -268,6 +268,59 @@ impl Schema {
 }
 
 impl Table {
+    /// The foreign keys of this table that reference a column the referenced table
+    /// does not declare (#3348), as the sentences a dialect refuses them with. A
+    /// key to a table the schema does not declare says nothing here: the project
+    /// does not know its columns. A partition declares none of its own, so a key to
+    /// one is held to its root's, as a table's columns are; a chain that cannot be
+    /// followed (a missing parent, a cycle) is `check_partitions`'s to report. A
+    /// computed column counts as declared. Names are compared as written, as the
+    /// checks of a table's own key columns compare them.
+    ///
+    /// Only the referenced side: the local columns are the table's own, which the
+    /// dialect's key checks hold to it.
+    pub fn undeclared_foreign_key_references(&self, schema: &Schema) -> Vec<String> {
+        let mut problems = Vec::new();
+        for (fk_name, fk) in &self.foreign_keys {
+            // The columns a table has are its own, or its root's when it is a
+            // partition; a table the schema does not declare gives no chain.
+            let Some(declared) =
+                crate::partitions::ancestor_chain(&fk.references_table, &schema.tables)
+                    .and_then(|chain| chain.last().map(|(_, table)| *table))
+            else {
+                continue;
+            };
+            let mut said = BTreeSet::new();
+            for column in &fk.references_columns {
+                if declared.columns.contains_key(column)
+                    || declared.computed.contains_key(column)
+                    || !said.insert(column)
+                {
+                    continue;
+                }
+                let held: Vec<String> = declared
+                    .columns
+                    .keys()
+                    .chain(declared.computed.keys())
+                    .map(|name| format!("`{}`", name.shown()))
+                    .collect();
+                problems.push(format!(
+                    "foreign key `{}` references `{}` of `{}`, which that table does not \
+                     declare; it declares {}",
+                    fk_name.shown(),
+                    column.shown(),
+                    fk.references_table.shown(),
+                    if held.is_empty() {
+                        "no columns".to_owned()
+                    } else {
+                        held.join(", ")
+                    },
+                ));
+            }
+        }
+        problems
+    }
+
     /// Every part of this table a `description` can be written on, as the kind
     /// and name [`PartDescriptions`] keys it by (#2729): the primary key with no
     /// name, since a table has one and may leave it for the database to name.
@@ -3320,5 +3373,134 @@ mod tests {
                 "type `app.d` comment",
             ]
         );
+    }
+    fn declaring(columns: &[&str]) -> Table {
+        Table {
+            columns: columns
+                .iter()
+                .map(|c| ((*c).into(), Column::new("int".parse().unwrap())))
+                .collect(),
+            ..Table::default()
+        }
+    }
+
+    fn pointing(at: &str, columns: &[&str]) -> Table {
+        let mut table = declaring(&["x"]);
+        table.foreign_keys.insert(
+            "fk".into(),
+            ForeignKey {
+                columns: vec!["x".into()],
+                references_table: at.parse().unwrap(),
+                references_columns: columns.iter().map(|c| (*c).into()).collect(),
+                on_delete: Default::default(),
+                on_update: Default::default(),
+            },
+        );
+        table
+    }
+
+    fn with(tables: Vec<(&str, Table)>) -> Schema {
+        let mut schema = Schema::default();
+        for (name, table) in tables {
+            schema.tables.insert(name.parse().unwrap(), table);
+        }
+        schema
+    }
+
+    fn undeclared(schema: &Schema, table: &str) -> Vec<String> {
+        schema.tables[&table.parse::<TableName>().unwrap()]
+            .undeclared_foreign_key_references(schema)
+    }
+
+    #[test]
+    fn a_key_naming_a_column_its_table_does_not_declare_is_reported_with_what_is_declared() {
+        let schema = with(vec![
+            ("app.p", declaring(&["id", "code"])),
+            ("app.c", pointing("app.p", &["pid"])),
+        ]);
+        assert_eq!(
+            undeclared(&schema, "app.c"),
+            [
+                "foreign key `fk` references `pid` of `app.p`, which that table does not declare; \
+              it declares `id`, `code`"
+            ]
+        );
+    }
+
+    #[test]
+    fn a_key_to_a_declared_column_a_table_outside_the_schema_or_a_computed_column_says_nothing() {
+        let mut computed = declaring(&["id"]);
+        computed.computed.insert(
+            "total".into(),
+            serde_json::from_str(r#"{"expression": "id + 1"}"#).unwrap(),
+        );
+        let schema = with(vec![
+            ("app.p", computed),
+            ("app.ok", pointing("app.p", &["id", "total"])),
+            ("app.out", pointing("app.elsewhere", &["anything"])),
+        ]);
+        assert!(undeclared(&schema, "app.ok").is_empty());
+        assert!(undeclared(&schema, "app.out").is_empty());
+        // Negative: the check is not vacuous on the same schema.
+        let schema = with(vec![
+            ("app.p", declaring(&["id"])),
+            ("app.bad", pointing("app.p", &["Id"])),
+        ]);
+        assert_eq!(
+            undeclared(&schema, "app.bad").len(),
+            1,
+            "case is part of a name"
+        );
+    }
+
+    #[test]
+    fn a_column_named_twice_is_reported_once_and_each_missing_one_is_reported() {
+        let schema = with(vec![
+            ("app.p", declaring(&["id"])),
+            ("app.c", pointing("app.p", &["a", "a", "b"])),
+        ]);
+        let said = undeclared(&schema, "app.c");
+        assert_eq!(said.len(), 2, "{said:?}");
+        assert!(
+            said[0].contains("`a`") && said[1].contains("`b`"),
+            "{said:?}"
+        );
+    }
+
+    #[test]
+    fn a_key_to_a_partition_is_held_to_its_roots_columns() {
+        let part = Table {
+            partition_of: Some(PartitionOf {
+                parent: "app.p".parse().unwrap(),
+                bound: PartitionBound::Default,
+                columns: Default::default(),
+            }),
+            ..Table::default()
+        };
+        let schema = with(vec![
+            ("app.p", declaring(&["id"])),
+            ("app.p1", part),
+            ("app.ok", pointing("app.p1", &["id"])),
+            ("app.bad", pointing("app.p1", &["nope"])),
+        ]);
+        assert!(undeclared(&schema, "app.ok").is_empty());
+        assert_eq!(undeclared(&schema, "app.bad").len(), 1);
+    }
+
+    #[test]
+    fn a_key_to_a_partition_whose_parent_is_missing_says_nothing() {
+        let part = Table {
+            partition_of: Some(PartitionOf {
+                parent: "app.gone".parse().unwrap(),
+                bound: PartitionBound::Default,
+                columns: Default::default(),
+            }),
+            ..Table::default()
+        };
+        let schema = with(vec![
+            ("app.p1", part),
+            ("app.c", pointing("app.p1", &["id"])),
+        ]);
+        assert!(undeclared(&schema, "app.c").is_empty());
     }
 }

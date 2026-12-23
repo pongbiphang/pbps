@@ -1074,3 +1074,137 @@ fn only_an_engine_with_packages_reports_a_bare_keys_class_as_not_asked() {
         );
     }
 }
+
+/// A project of every dialect with `parent(id)` and a `child` whose foreign key
+/// references `parent` as `references` says (#3348).
+fn fk_project(tag: &str, dialect: &str, schema: &str, references: &str, parent_key: &str) -> Demo {
+    let d = Demo::new(&format!("fk-reference-{tag}-{dialect}"));
+    std::fs::write(d.dir.join("pbps.yml"), format!("dialect: {dialect}\n")).unwrap();
+    std::fs::write(
+        d.dir.join("schema/parent.yml"),
+        format!(
+            "table: {schema}.parent\ncolumns:\n  id: {{type: int, nullable: false}}\n\
+             primary_key: [{parent_key}]\n"
+        ),
+    )
+    .unwrap();
+    std::fs::write(
+        d.dir.join("schema/child.yml"),
+        format!(
+            "table: {schema}.child\ncolumns:\n  id: {{type: int, nullable: false}}\n  \
+             pid: {{type: int, nullable: false}}\nprimary_key: [id]\nforeign_keys:\n  \
+             fk_child_parent:\n    columns: [pid]\n    references: {references}\n"
+        ),
+    )
+    .unwrap();
+    d
+}
+
+fn findings(d: &Demo) -> Vec<String> {
+    let o = d.run(&["validate", "--format", "json"]);
+    let report: serde_json::Value = serde_json::from_str(&stdout(&o)).unwrap();
+    report["findings"]
+        .as_array()
+        .unwrap()
+        .iter()
+        .map(|f| f["message"].as_str().unwrap().to_owned())
+        .collect()
+}
+
+#[test]
+fn a_foreign_key_to_an_undeclared_column_of_a_declared_table_is_refused() {
+    for (dialect, schema) in [("postgres", "app"), ("mssql", "dbo")] {
+        let d = fk_project(
+            "undeclared",
+            dialect,
+            schema,
+            &format!("{schema}.parent(pid)"),
+            "id",
+        );
+        let o = d.run(&["validate"]);
+        assert_eq!(code(&o), FINDING, "{dialect}: {}", stderr(&o));
+        let said = findings(&d);
+        assert_eq!(said.len(), 1, "{dialect}: {said:?}");
+        for part in [
+            &format!("{schema}.child"),
+            "foreign key `fk_child_parent`",
+            "`pid`",
+            &format!("`{schema}.parent`"),
+            "declares `id`",
+        ] {
+            assert!(said[0].contains(part), "{dialect}: {part}: {said:?}");
+        }
+        // Facts, no remedy.
+        assert!(!said[0].contains("declare it"), "{dialect}: {said:?}");
+    }
+}
+
+#[test]
+fn a_foreign_key_to_a_declared_column_still_validates() {
+    for (dialect, schema) in [("postgres", "app"), ("mssql", "dbo"), ("sqlite", "main")] {
+        let d = fk_project(
+            "declared",
+            dialect,
+            schema,
+            &format!("{schema}.parent(id)"),
+            "id",
+        );
+        let o = d.run(&["validate"]);
+        assert_eq!(code(&o), 0, "{dialect}: {}", stderr(&o));
+    }
+}
+
+#[test]
+fn a_foreign_key_to_a_table_outside_the_project_still_validates() {
+    for (dialect, schema) in [("postgres", "app"), ("mssql", "dbo")] {
+        let d = fk_project(
+            "outside",
+            dialect,
+            schema,
+            &format!("{schema}.elsewhere(pid)"),
+            "id",
+        );
+        let o = d.run(&["validate"]);
+        assert_eq!(code(&o), 0, "{dialect}: {}", stderr(&o));
+    }
+}
+
+/// A name that differs only in case is another name here, as it is to the checks of
+/// a table's own key columns: both refuse it.
+#[test]
+fn a_foreign_key_column_that_differs_only_in_case_is_judged_as_a_key_column_is() {
+    for (dialect, schema) in [("postgres", "app"), ("mssql", "dbo")] {
+        let d = fk_project(
+            "case-fk",
+            dialect,
+            schema,
+            &format!("{schema}.parent(ID)"),
+            "id",
+        );
+        assert_eq!(code(&d.run(&["validate"])), FINDING, "{dialect}");
+        let reference = findings(&d);
+        assert!(reference[0].contains("`ID`"), "{dialect}: {reference:?}");
+        // The same spelling in the parent's own primary key is refused alike.
+        let d = fk_project(
+            "case-pk",
+            dialect,
+            schema,
+            &format!("{schema}.parent(id)"),
+            "ID",
+        );
+        assert_eq!(code(&d.run(&["validate"])), FINDING, "{dialect}");
+        let key = findings(&d);
+        assert!(key[0].contains("`ID`"), "{dialect}: {key:?}");
+    }
+}
+
+/// SQLite refuses it by its own rule, and says so once: the check of #3348 does not
+/// add a second finding for the same mistake.
+#[test]
+fn sqlite_refuses_a_foreign_key_to_an_undeclared_column_once_and_in_its_own_words() {
+    let d = fk_project("once", "sqlite", "main", "main.parent(pid)", "id");
+    assert_eq!(code(&d.run(&["validate"])), FINDING);
+    let said = findings(&d);
+    assert_eq!(said.len(), 1, "{said:?}");
+    assert!(said[0].contains("foreign key mismatch"), "{said:?}");
+}

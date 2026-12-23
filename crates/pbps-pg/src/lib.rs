@@ -2098,6 +2098,9 @@ impl Dialect for Postgres {
             found.extend(validate::table_exclusions(table, schema));
         }
         found.extend(validate::provider_classes(name, table, schema));
+        // The referenced side of a foreign key, held to the declarations of the
+        // table it names (#3348); the local side is `table_structure`'s.
+        found.extend(validate::undeclared_references(table, schema));
         if table.has_row_security() {
             let invalid = |message| DialectError::Invalid {
                 dialect: types::DIALECT,

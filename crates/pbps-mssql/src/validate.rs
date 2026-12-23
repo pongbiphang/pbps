@@ -1599,6 +1599,19 @@ fn system_time(
     errs
 }
 
+/// The foreign keys of `table` that reference a column the referenced table does
+/// not declare (#3348), as this dialect refuses them.
+pub(crate) fn undeclared_references(
+    table: &Table,
+    schema: &pbps_model::Schema,
+) -> Vec<DialectError> {
+    table
+        .undeclared_foreign_key_references(schema)
+        .into_iter()
+        .map(invalid)
+        .collect()
+}
+
 fn key_columns(
     what: &str,
     columns: &[ColumnName],
@@ -3943,5 +3956,57 @@ mod tests {
                 .iter()
                 .all(|e| !e.to_string().contains("sequence"))
         );
+    }
+
+    /// The referenced side of a foreign key is held to the declarations of the table
+    /// it names (#3348), through the dialect's own entry point.
+    #[test]
+    fn a_foreign_key_to_an_undeclared_column_is_refused_through_the_dialect() {
+        use pbps_dialect::Dialect;
+        use pbps_model::{Column, ForeignKey, Schema, TableName};
+        let schema_with = |references: &str| {
+            let mut parent = Table::default();
+            parent
+                .columns
+                .insert("id".into(), Column::new("int".parse().unwrap()).not_null());
+            let mut child = Table::default();
+            child
+                .columns
+                .insert("pid".into(), Column::new("int".parse().unwrap()));
+            child.foreign_keys.insert(
+                "fk".into(),
+                ForeignKey {
+                    columns: vec!["pid".into()],
+                    references_table: TableName::new("dbo", "parent"),
+                    references_columns: vec![references.into()],
+                    on_delete: Default::default(),
+                    on_update: Default::default(),
+                },
+            );
+            let mut schema = Schema::default();
+            schema
+                .tables
+                .insert(TableName::new("dbo", "parent"), parent);
+            schema.tables.insert(TableName::new("dbo", "child"), child);
+            schema
+        };
+        let found = |references: &str| {
+            let schema = schema_with(references);
+            let name = TableName::new("dbo", "child");
+            crate::Mssql.validate_table_in_schema(
+                &name,
+                &schema.tables[&name],
+                Default::default(),
+                &schema,
+            )
+        };
+        let refused = found("gone");
+        assert_eq!(refused.len(), 1, "{refused:?}");
+        assert!(
+            refused[0].to_string().contains("references `gone` of"),
+            "{refused:?}"
+        );
+        // Negative: a declared column is accepted.
+        assert!(found("id").is_empty(), "{:?}", found("id"));
     }
 }
