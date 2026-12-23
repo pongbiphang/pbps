@@ -30,7 +30,7 @@ use std::path::{Component, Path, PathBuf};
 use anyhow::{Context, bail};
 use pbps_config::Project;
 use pbps_load::{DeclaredPaths, read_ids_tree};
-use pbps_model::ids_tree::{self, Body, Placement, TreeFile};
+use pbps_model::ids_tree::{self, Body, Placement, TableBody, TreeFile};
 use pbps_model::{IdsFile, Uid, UidKind};
 
 use crate::ids_cmd::{Dirs, declared_placement, shown};
@@ -1640,16 +1640,30 @@ pub(crate) fn plan_keyed(
 }
 
 /// Every identity a file holds: its object's, its columns', its partition
-/// children's and the ones its moves, conversions and rebuilds record.
+/// children's and the ones its moves, conversions and rebuilds record. The table's
+/// sections are taken apart by name, with no rest pattern: a section added later
+/// does not compile here until it is said whether it holds identities, since one
+/// left out would let its file be named for deletion while it is the only copy.
 fn held_uids(file: &TreeFile) -> Vec<Uid> {
     let mut held = vec![file.uid.clone()];
-    if let Body::Table(t) = &file.body {
-        held.extend(t.columns.iter().map(|(u, _)| u.clone()));
-        held.extend(t.partitions.iter().map(|(u, _)| u.clone()));
-        held.extend(t.moves.iter().map(|(u, _)| u.clone()));
-        held.extend(t.conversions.iter().map(|(u, _)| u.clone()));
-        held.extend(t.rebuilds.iter().map(|(u, _)| u.clone()));
-        held.extend(t.partition_exclusions.iter().map(|(u, _)| u.clone()));
+    if let Body::Table(TableBody {
+        // The name, and the retirements keyed by a constraint's name: no uid.
+        table: _,
+        exclusions: _,
+        columns,
+        partitions,
+        moves,
+        conversions,
+        rebuilds,
+        partition_exclusions,
+    }) = &file.body
+    {
+        held.extend(columns.iter().map(|(u, _)| u.clone()));
+        held.extend(partitions.iter().map(|(u, _)| u.clone()));
+        held.extend(moves.iter().map(|(u, _)| u.clone()));
+        held.extend(conversions.iter().map(|(u, _)| u.clone()));
+        held.extend(rebuilds.iter().map(|(u, _)| u.clone()));
+        held.extend(partition_exclusions.iter().map(|(u, _)| u.clone()));
     }
     held
 }
