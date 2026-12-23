@@ -139,6 +139,12 @@ enum Detail {
     Unknown,
 }
 
+/// The kind of a finding about a view that resolves as an application compiles
+/// it and not with double-quoted strings off: a quoted word that names nothing
+/// is read as a string there. It is told as a view is when the plan makes it so
+/// of a view that read every name before it, and never as a note (DEC-3187.1).
+const STRING_FOR_NAME: &str = "view (quoted word)";
+
 #[derive(Debug, Clone, PartialEq, Eq)]
 struct Unresolved {
     what: &'static str,
@@ -433,7 +439,17 @@ pub struct Resolution {
     at: usize,
     /// What was asked, so that the comparison afterwards asks the same.
     asks: Asks,
+    /// The views, folded, that resolved with double-quoted strings off too. A
+    /// word a plan turns into a string is the plan's only in a view that read
+    /// every name before it: a view the plan creates, or one that was already
+    /// quoting a string, has nothing to lose (DEC-3187.1).
+    strict_views: Box<StrictViews>,
 }
+
+/// The folded names of the views that read every name with strings off. Boxed
+/// whole, so that a [`Resolution`] a transaction holds stays the size it was.
+#[derive(Debug, Clone, Default, PartialEq, Eq)]
+struct StrictViews(BTreeSet<String>);
 
 /// One question of a view: what [`Asks`] says it may do with `sql`.
 ///
@@ -530,6 +546,7 @@ fn resolution_with(
     let mut found = Vec::new();
     // Folded once, for every check that asks whether a view resolves.
     let mut broken_views: BTreeSet<String> = BTreeSet::new();
+    let mut strict_views: BTreeSet<String> = BTreeSet::new();
     // Read once: the pragma walks the whole schema, asked for one name too (the
     // bundled library), and nothing here changes what it answers.
     let tables = pragma::by_name(pragma::tables(scratch)?, table_list::NAME)?;
@@ -543,6 +560,19 @@ fn resolution_with(
                 &error,
             ));
             broken_views.insert(ident::fold(name).into_owned());
+        } else if let Err(error) = scratch.prepares_without_quoted_strings(&sql) {
+            // It resolves for an application's connection, which reads a quoted
+            // word that names nothing as a string. Whether that is what the view
+            // means is for the comparison to say: a word that was always a string
+            // fails the same way before the plan and after it (DEC-3187.1).
+            found.push(failed(
+                STRING_FOR_NAME,
+                name.to_owned(),
+                vec![About::Table(name.to_owned())],
+                &error,
+            ));
+        } else {
+            strict_views.insert(ident::fold(name).into_owned());
         }
     }
     // A virtual table's columns are not asked of (its module may be missing), nor
@@ -680,6 +710,7 @@ fn resolution_with(
         relations,
         at,
         asks,
+        strict_views: Box::new(StrictViews(strict_views)),
     })
 }
 
@@ -1407,7 +1438,9 @@ pub(crate) fn quote(name: &str) -> String {
 impl Resolution {
     #[must_use]
     pub fn is_empty(&self) -> bool {
-        self.found.iter().all(|item| item.detail == Detail::Unknown)
+        self.found
+            .iter()
+            .all(|item| item.detail == Detail::Unknown || item.what == STRING_FOR_NAME)
             && self.relations.failures().next().is_none()
     }
 
@@ -1496,7 +1529,15 @@ impl Resolution {
         // The findings made before the writes were asked, then the triggers, then
         // the findings made after them: the order they were listed in.
         let (early, late) = self.found.split_at(self.at);
-        item_lines(early, &answers, &unknowns, &mut lines, &mut not_compared);
+        let had = &before.strict_views;
+        item_lines(
+            early,
+            &answers,
+            &unknowns,
+            had,
+            &mut lines,
+            &mut not_compared,
+        );
         // The trigger lines that stand for a write, new ones for the writes the
         // plan broke and unasked ones for the writes that could not be asked.
         let (mut told_new, mut told_unasked) = (BTreeSet::new(), BTreeSet::new());
@@ -1527,7 +1568,14 @@ impl Resolution {
                 Told::Old | Told::Silent | Told::NoLongerServed => {}
             }
         }
-        item_lines(late, &answers, &unknowns, &mut lines, &mut not_compared);
+        item_lines(
+            late,
+            &answers,
+            &unknowns,
+            had,
+            &mut lines,
+            &mut not_compared,
+        );
         for failure in self.relations.failures() {
             let was = before.relations.answer(
                 &backward,
@@ -1593,11 +1641,20 @@ fn item_lines(
     items: &[Unresolved],
     answers: &BTreeMap<Key, &Detail>,
     unknowns: &Unknowns,
+    strict_before: &StrictViews,
     lines: &mut Vec<String>,
     not_compared: &mut Vec<String>,
 ) {
     for item in items {
         if item.detail == Detail::Unknown {
+            continue;
+        }
+        // A quoted word the plan turns into a string is a loss only where the
+        // view read every name with strings off before the plan: one the plan
+        // creates, or that was already quoting a string, loses nothing.
+        if item.what == STRING_FOR_NAME
+            && !strict_before.0.contains(ident::fold(&item.name).as_ref())
+        {
             continue;
         }
         if unknown(unknowns, item) {
@@ -1612,7 +1669,7 @@ fn item_lines(
                     Escaped(&item.name),
                     Escaped(now)
                 ),
-                "view" => format!(
+                "view" | STRING_FOR_NAME => format!(
                     "the view `{}` cannot be selected from after the plan: {}",
                     Escaped(&item.name),
                     Escaped(now)
@@ -1786,6 +1843,11 @@ fn unserved_lines(stopped: &[(Refusal<'_>, Vec<String>)]) -> Vec<String> {
 /// How [`Resolution::failing`] words one answer; none for one that could not
 /// be asked, which is a line of its own where what stands in its way is said.
 fn failing_line(item: &Unresolved) -> Option<String> {
+    // Not a note: the view resolves for an application, and a word that is a
+    // string by intent would be told on every plan (DEC-3187.1).
+    if item.what == STRING_FOR_NAME {
+        return None;
+    }
     match &item.detail {
         Detail::Failed(words) => Some(format!(
             "{} `{}` does not resolve: {}",

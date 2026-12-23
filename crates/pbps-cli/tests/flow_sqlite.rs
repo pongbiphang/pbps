@@ -2940,27 +2940,27 @@ fn a_kept_reader_of_the_dropped_column_refuses_the_one_plan_as_it_refuses_the_tw
 }
 
 /// What SQLite's `DROP COLUMN` does not notice, a view that reads `"c"` in
-/// double quotes (now the text `c`), reads the same after the one plan and after
-/// the two: the shape is #3540's, in both routes alike (DEC-3544.2).
+/// double quotes (now the text `c`), is refused after the one plan and after the
+/// first of two alike, in the same words, with nothing changed (DEC-3187.1; it
+/// was left reading the string `c` before, #3187).
 #[test]
-fn a_view_that_reads_the_dropped_column_in_quotes_reads_alike_after_one_plan_and_two() {
+fn a_view_that_reads_the_dropped_column_in_quotes_is_refused_by_one_plan_and_by_two() {
     let view = (
         "main.vq.yml",
         "view: main.vq\ndefinition: |-\n  SELECT \"c\" AS x FROM main.t\n",
     );
     let start: Step = ("integer", B_TEXT, Some(C_TEXT), "", "");
-    let one: Step = ("text", B_TEXT, None, "", REBUILD);
-    let first: Step = ("integer", B_TEXT, None, "", "destructive");
-    let made = one_against_two(
-        "silent-quoted",
-        ROWS,
-        start,
-        &[view],
-        &[one],
-        &[first, one],
-        &["SELECT x FROM vq ORDER BY x"],
-    );
-    assert_eq!(made[6], ["c", "c"]);
+    let words = "the view `vq` cannot be selected from after the plan: no such column";
+    let one = with_a_column_to_drop("quoted-refused-one", ROWS, start, &[view]);
+    declare_step(&one, ("text", B_TEXT, None, "", REBUILD));
+    dropped(&one, "main.t.c");
+    let by_one = refused_at_plan_or_apply(&one, "one.plan.json", REBUILD);
+    let two = with_a_column_to_drop("quoted-refused-two", ROWS, start, &[view]);
+    declare_step(&two, ("integer", B_TEXT, None, "", "destructive"));
+    dropped(&two, "main.t.c");
+    let by_two = refused_at_plan_or_apply(&two, "two.plan.json", "destructive");
+    assert!(by_one.contains(words), "{by_one}");
+    assert!(by_two.contains(words), "{by_two}");
 }
 
 /// A check that reads the dropped column by a quoted name holding a double
@@ -8013,18 +8013,14 @@ fn a_view_over_a_replaced_column_is_made_again_over_the_new_one() {
         };
         let (one, two) = (build("one"), build("two"));
         // The first of two plans, with the view still declared, is refused where
-        // the view names the column; spelled in double quotes it is no reader
-        // to the engine once the column is gone, and that is #3540's.
+        // the view names the column, and spelled in double quotes as well: the
+        // engine reads it as a string once the column is gone (DEC-3187.1).
         let (refusal, said) = plan_said(&one);
-        if tag == "plain" {
-            assert_ne!(refusal, 0, "{said}");
-            assert!(
-                said.contains("the view `vc` cannot be selected from"),
-                "{said}"
-            );
-        } else {
-            assert_eq!(refusal, 0, "{said}");
-        }
+        assert_ne!(refusal, 0, "{tag}: {said}");
+        assert!(
+            said.contains("the view `vc` cannot be selected from"),
+            "{tag}: {said}"
+        );
         one.write_schema(
             "main.t.yml",
             &replaced_text("text", Some(("c", C_TEXT)), ""),
@@ -10851,6 +10847,96 @@ fn an_in_place_plan_with_the_rehearsal_off_that_breaks_a_trigger_is_refused_at_a
         ),
         ["2"]
     );
+}
+
+/// `main.v`, whose definition is `select`.
+fn v_yaml(select: &str) -> (&'static str, String) {
+    (
+        "main.v.yml",
+        format!("view: main.v\ndefinition: |-\n  {select}\n"),
+    )
+}
+
+const A_ONLY: [(&str, &str); 1] = [("a", "integer")];
+
+/// A view that keeps a double-quoted name the plan drops is refused at plan and at
+/// apply, as the same view with the name unquoted is (#3187, DEC-3187.1). The
+/// engine keeps the view's text through the drop and reads the word as a string
+/// from then on, so that the view selected the string `b` and every later check
+/// of the database passed.
+#[test]
+fn a_view_that_keeps_a_quoted_name_the_plan_drops_is_refused_and_not_turned_into_a_string() {
+    let t = |columns: &[(&str, &str)]| ("main.t.yml", table_yaml("t", columns));
+    let rows = "INSERT INTO t VALUES (1, 2)";
+    let quoted = "SELECT \"b\" FROM t";
+    let finding = "the view `v` cannot be selected from after the plan: no such column";
+    let p = verdict_project(
+        "quoted-view-drop",
+        &[t(&NARROW_T), v_yaml(quoted)],
+        rows,
+        &[t(&A_ONLY), v_yaml(quoted)],
+    );
+    dropped(&p, "main.t.b");
+    // At plan: refused with the finding and no plan file.
+    let plan = p.dir.join("quoted.plan.json");
+    let out = p.pbps(&["plan", "--db", p.db_str(), "--out", plan.to_str().unwrap()]);
+    let said = format!("{}{}", stdout(&out), stderr(&out));
+    assert_eq!(code(&out), 2, "{said}");
+    assert!(said.contains(finding), "{said}");
+    assert!(!said.contains("run `pbps"), "facts only: {said}");
+    assert!(!plan.exists(), "a refused plan is not written");
+    // At apply, of a plan made with the rehearsal off: refused, rolled back, the
+    // column still there and the view still returning the value.
+    let done = applied_without_rehearsal(&p, "destructive");
+    refused_at_apply(&done, &[finding]);
+    assert_eq!(names(&p.db, "SELECT CAST(b AS text) FROM t"), ["2"]);
+    assert_eq!(names(&p.db, "SELECT CAST(b AS text) FROM v"), ["2"]);
+
+    // Negative: the unquoted spelling is refused in the engine's words, as before.
+    let p = verdict_project(
+        "unquoted-view-drop",
+        &[t(&NARROW_T), v_yaml("SELECT b FROM t")],
+        rows,
+        &[t(&A_ONLY), v_yaml("SELECT b FROM t")],
+    );
+    dropped(&p, "main.t.b");
+    let out = p.pbps(&["plan", "--db", p.db_str()]);
+    let said = format!("{}{}", stdout(&out), stderr(&out));
+    assert_eq!(code(&out), 2, "{said}");
+    assert!(
+        said.contains("cannot be selected from after the plan: no such column: b\n"),
+        "{said}"
+    );
+
+    // Negative: a view the plan restates without the dropped name is planned and applied.
+    let p = verdict_project(
+        "quoted-view-restated",
+        &[t(&NARROW_T), v_yaml(quoted)],
+        rows,
+        &[t(&A_ONLY), v_yaml("SELECT a FROM t")],
+    );
+    dropped(&p, "main.t.b");
+    one_plan(&p, "restated.plan.json", "destructive");
+    assert_eq!(names(&p.db, "SELECT CAST(a AS text) FROM v"), ["1"]);
+}
+
+/// A double-quoted word that was always a string is no finding and no note: the
+/// plan beside it, which does not rewrite the text, is planned and applied.
+#[test]
+fn a_view_whose_quoted_word_was_always_a_string_is_planned_and_applied_without_a_note() {
+    let t = |columns: &[(&str, &str)]| ("main.t.yml", table_yaml("t", columns));
+    let string = "SELECT \"zz\" AS k FROM t";
+    let p = verdict_project(
+        "quoted-string-view",
+        &[t(&NARROW_T), v_yaml(string)],
+        "INSERT INTO t VALUES (1, 2)",
+        &[t(&WIDE_T), v_yaml(string)],
+    );
+    let (plan, said) = planned(&p, "string.plan.json", &[]);
+    assert!(!said.contains("does not resolve"), "{said}");
+    let out = apply_saved(&p, &plan, "");
+    assert_eq!(code(&out), 0, "{}{}", stdout(&out), stderr(&out));
+    assert_eq!(names(&p.db, "SELECT k FROM v"), ["zz"]);
 }
 
 /// Negatives of the same plan: the trigger names its columns, the trigger was
