@@ -864,6 +864,32 @@ impl Connection {
         self.inner()?.prepare(sql).map(drop).map_err(driver_error)
     }
 
+    /// [`Connection::prepares`] with double-quoted strings off, as
+    /// [`Connection::prepare_authorized`] compiles: a quoted name that resolves
+    /// to nothing is an error and not a string. It takes `&self`, since a
+    /// resolution is asked of a shared borrow, and sets no authorizer, so what
+    /// it compiles is not audited. The setting is put back on every return path,
+    /// the error of the compile included.
+    pub fn prepares_without_quoted_strings(&self, sql: &str) -> Result<(), DbError> {
+        use rusqlite::config::DbConfig::SQLITE_DBCONFIG_DQS_DML;
+        let inner = self.inner()?;
+        let prev = inner
+            .db_config(SQLITE_DBCONFIG_DQS_DML)
+            .map_err(|e| driver_error(e).context("reading SQLite double-quoted string mode"))?;
+        if !prev {
+            return inner.prepare(sql).map(drop).map_err(driver_error);
+        }
+        inner
+            .set_db_config(SQLITE_DBCONFIG_DQS_DML, false)
+            .map_err(|e| driver_error(e).context("disabling SQLite double-quoted string mode"))?;
+        let compiled = inner.prepare(sql).map(drop).map_err(driver_error);
+        let restored = inner
+            .set_db_config(SQLITE_DBCONFIG_DQS_DML, true)
+            .map_err(|e| driver_error(e).context("restoring SQLite double-quoted string mode"));
+        // A setting that cannot be put back is the louder failure.
+        restored.and(compiled)
+    }
+
     /// The bytes of the file `main` was opened from, empty for a database with
     /// none (in memory, or a temporary one).
     ///
@@ -2129,6 +2155,38 @@ mod tests {
         assert_eq!(fired.to_string(), explained.to_string());
         // Negative: a write that fires no broken trigger compiles.
         c.prepares("UPDATE main.t SET b = b").expect("compiles");
+    }
+
+    #[test]
+    fn prepares_without_quoted_strings_refuses_a_quoted_name_that_is_nothing_and_restores_the_setting()
+     {
+        use rusqlite::config::DbConfig::SQLITE_DBCONFIG_DQS_DML;
+        let dir = dir();
+        let c =
+            Connection::open(&dir.path().join("q.db"), OpenMode::CreateIfMissing).expect("open");
+        c.execute_batch("CREATE TABLE t(a)").expect("setup");
+        let setting = |c: &Connection| c.inner().expect("open").db_config(SQLITE_DBCONFIG_DQS_DML);
+        assert_eq!(setting(&c), Ok(true));
+        // The ordinary compile reads the word as a string.
+        c.prepares("SELECT \"b\" FROM t").expect("a string");
+        let refused = c
+            .prepares_without_quoted_strings("SELECT \"b\" FROM t")
+            .expect_err("no such column");
+        assert!(refused.to_string().contains("no such column"), "{refused}");
+        // The setting is as it was after the refusal, and after a compile that passes.
+        assert_eq!(setting(&c), Ok(true));
+        c.prepares_without_quoted_strings("SELECT \"a\" FROM t")
+            .expect("a column");
+        assert_eq!(setting(&c), Ok(true));
+        c.prepares("SELECT \"b\" FROM t").expect("still a string");
+        // Negative: a connection that had the setting off is left off.
+        c.inner()
+            .expect("open")
+            .set_db_config(SQLITE_DBCONFIG_DQS_DML, false)
+            .expect("off");
+        c.prepares_without_quoted_strings("SELECT a FROM t")
+            .expect("compiles");
+        assert_eq!(setting(&c), Ok(false));
     }
 
     #[test]

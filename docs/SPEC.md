@@ -3784,6 +3784,11 @@ it: where a write already failed before the plan, a second broken trigger of the
 same write is told by the rehearsal and not at apply (DEC-3347.1's read-only
 limit).
 
+It asks each view that resolves a second time with double-quoted strings off, so that a
+quoted name the plan drops (which the engine would otherwise read as a string) is
+refused as the unquoted spelling is; a view that fails that question before the
+plan and after it is not the plan's and is not noted (DEC-3187.1).
+
 The check at apply asks what compiles and evaluates nothing (no row of any
 table, no default, no view): an orphan
 row is the engine's to refuse at the statement or the commit while foreign keys

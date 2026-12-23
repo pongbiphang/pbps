@@ -476,6 +476,66 @@ fn a_view_a_plan_leaves_broken_passes_every_statement_and_the_read_back_and_only
     );
 }
 
+/// What the plan's statements leave of the view `v` of `CREATE TABLE t(a, b)`,
+/// asked as the apply asks it: the lines the plan is refused with, and the notes
+/// told of what was already so.
+fn view_after(view: &str, statements: &str) -> (Vec<String>, Vec<String>) {
+    let mut db = file(&format!("CREATE TABLE t(a integer, b integer); {view}"));
+    let copy = scratch(db.connection(), SCRATCH_LIMIT).expect("copied");
+    let before = resolution(&copy).expect("asked");
+    copy.execute_batch(statements).expect("the engine takes it");
+    let after = resolution(&copy).expect("asked");
+    (
+        after.new_since(&before, &Renamed::default()),
+        before.failing(),
+    )
+}
+
+#[test]
+fn a_quoted_name_a_plan_drops_from_under_a_kept_view_is_the_plans_break() {
+    // The engine keeps the view's text and reads the word as a string from then
+    // on, so that an ordinary compile selects from it without a word (#3187).
+    let (new, _) = view_after(
+        "CREATE VIEW v AS SELECT \"b\" FROM t",
+        "ALTER TABLE t DROP COLUMN b",
+    );
+    assert_eq!(new.len(), 1, "{new:?}");
+    assert!(
+        new[0].starts_with("the view `v` cannot be selected from after the plan: no such column"),
+        "{new:?}"
+    );
+    // Negative: the unquoted spelling is refused in the engine's own words, as it was.
+    let (new, _) = view_after(
+        "CREATE VIEW v AS SELECT b FROM t",
+        // As the plan writes it: the engine refuses the drop beside this view.
+        "DROP VIEW v; ALTER TABLE t DROP COLUMN b; CREATE VIEW v AS SELECT b FROM t",
+    );
+    assert_eq!(
+        new,
+        ["the view `v` cannot be selected from after the plan: no such column: b"]
+    );
+    // Negative: a view the plan restates without the dropped name is whole.
+    let (new, _) = view_after(
+        "CREATE VIEW v AS SELECT \"b\" FROM t",
+        "DROP VIEW v; ALTER TABLE t DROP COLUMN b; CREATE VIEW v AS SELECT a FROM t",
+    );
+    assert!(new.is_empty(), "{new:?}");
+}
+
+#[test]
+fn a_quoted_word_that_was_always_a_string_is_no_finding_and_no_note() {
+    // It fails with double-quoted strings off before the plan and after it, and
+    // is not the plan's; the view resolves for an application, so no note says
+    // otherwise (DEC-3187.1).
+    let view = "CREATE VIEW v AS SELECT \"zz\" AS k FROM t";
+    let (new, notes) = view_after(view, "ALTER TABLE t ADD COLUMN c integer");
+    assert!(new.is_empty() && notes.is_empty(), "{new:?} {notes:?}");
+    // The kind of finding leaves the resolution empty, as a note-free one is.
+    let mut db = file(&format!("CREATE TABLE t(a, b); {view}"));
+    let copy = scratch(db.connection(), SCRATCH_LIMIT).expect("copied");
+    assert!(resolution(&copy).expect("asked").is_empty());
+}
+
 #[test]
 fn what_failed_before_the_plan_ran_is_not_the_plans_fault_whatever_the_words() {
     // A view that is already broken, a default calling a function that does not
