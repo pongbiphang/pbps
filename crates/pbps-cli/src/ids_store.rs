@@ -628,8 +628,7 @@ impl TreeWrite {
         }
         if let Some((orig, aside)) = left {
             bail!(
-                "`{}` was moved aside to `{}` and holds something this write did not remove; \
-                 check it and delete or restore it",
+                "`{}` was moved aside to `{}`, and the write did not remove what is there",
                 orig.display(),
                 aside.display()
             );
@@ -1147,57 +1146,56 @@ pub(crate) enum Written {
     /// No file was placed, and what was staged is taken away: the tree is as it was.
     Nothing,
     /// Some files are in place and the others are as they were, by path under the
-    /// identity directory. `old` are the old copies of the files already placed that
-    /// moved: the retry is refused at the read of the tree until they are deleted.
-    /// The old path of a file still pending is its only copy and is never in it.
+    /// identity directory. `old` are the removals not carried out of the files
+    /// already placed that moved. The old path of a file still pending is its only
+    /// copy and is never in it.
     Partly {
         placed: Vec<String>,
         pending: Vec<String>,
         old: OldCopies,
     },
     /// Every file is in place and the failure came after: removing what moved, a
-    /// leftover aside or a respelling. `old` are the old copies of the files that
-    /// moved that the write established, where they stand (relative to the identity
-    /// directory when inside it): never a path the write could not tell from a file
-    /// it placed.
+    /// leftover aside or a respelling. `old` are the removals not carried out
+    /// (relative to the identity directory when inside it).
     Whole { old: OldCopies },
 }
 
-/// The old copies a stopped write may leave beside the files that replaced them.
-///
-/// The one list a message may tell the user to delete from, `stand`, is filled
-/// only by [`OldCopies::of`], and only for a path it has proved: the filesystem
-/// says it exists, the comparison with every file this write placed was made and
-/// says different, and the caller offered it as one whose every identity is in a
-/// placed or untouched file (the candidates of a stop). Whatever falls short of
-/// that is named in `not_established` with no advice (#3637).
+/// What a stopped write did not do about the old files of the files it moved: the
+/// message states these as the write's own acts, in the past tense, and advises
+/// nothing about any path (#3637). A proof made while the write runs is not a proof
+/// when the message is read, so no path is claimed to stand or told to be deleted.
 #[derive(Debug, Clone, Default, PartialEq, Eq)]
 pub(crate) struct OldCopies {
-    stand: Vec<String>,
-    not_established: Vec<String>,
+    unremoved: Vec<String>,
+    left_alone: Vec<String>,
 }
 
 impl OldCopies {
-    /// The paths proved to stand beside their new files.
-    pub(crate) fn stand(&self) -> &[String] {
-        &self.stand
+    /// Planned removals not carried out, of old files whose content the write
+    /// placed under new names (by the plan's `moved` rule, not by the disk).
+    pub(crate) fn unremoved(&self) -> &[String] {
+        &self.unremoved
     }
 
-    /// The paths that may stand but could not be established: not inspected, or
-    /// not told apart from a file this write placed. No advice is built from them.
-    pub(crate) fn not_established(&self) -> &[String] {
-        &self.not_established
+    /// Planned removals the write left alone because it could not tell the path
+    /// from a file it had placed.
+    pub(crate) fn left_alone(&self) -> &[String] {
+        &self.left_alone
     }
 
+    pub(crate) fn is_empty(&self) -> bool {
+        self.unremoved.is_empty() && self.left_alone.is_empty()
+    }
+
+    /// A path the filesystem says is absent is left out (an omission, not a claim).
     fn of<'a>(dir: &Path, candidates: impl Iterator<Item = &'a Candidate>) -> Self {
         let mut out = Self::default();
         for Candidate { path, differs, .. } in candidates {
             let shown = path.strip_prefix(dir).unwrap_or(path).display().to_string();
             match std::fs::symlink_metadata(path) {
-                Ok(_) if *differs => out.stand.push(shown),
-                Ok(_) => out.not_established.push(shown),
                 Err(e) if e.kind() == std::io::ErrorKind::NotFound => {}
-                Err(_) => out.not_established.push(shown),
+                _ if *differs => out.unremoved.push(shown),
+                _ => out.left_alone.push(shown),
             }
         }
         out
@@ -1205,10 +1203,10 @@ impl OldCopies {
 
     /// An answer built by hand, for the tests of what callers say of it.
     #[cfg(test)]
-    pub(crate) fn said(stand: Vec<String>, not_established: Vec<String>) -> Self {
+    pub(crate) fn said(unremoved: Vec<String>, left_alone: Vec<String>) -> Self {
         Self {
-            stand,
-            not_established,
+            unremoved,
+            left_alone,
         }
     }
 }

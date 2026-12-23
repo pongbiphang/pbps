@@ -3369,10 +3369,7 @@ fn a_removal_that_fails_after_every_file_is_placed_names_the_old_copy_that_stand
     assert_eq!(
         written_of(&failure),
         Some(&Written::Whole {
-            old: OldCopies {
-                stand: vec!["stuck.json".to_owned()],
-                not_established: vec![],
-            },
+            old: OldCopies::said(vec!["stuck.json".to_owned()], vec![]),
         })
     );
     assert!(
@@ -3418,10 +3415,7 @@ fn an_alias_of_a_placed_file_is_never_named_as_an_old_copy_to_delete() {
     assert_eq!(
         written_of(&failure),
         Some(&Written::Whole {
-            old: OldCopies {
-                stand: vec!["stuck.json".to_owned()],
-                not_established: vec![],
-            },
+            old: OldCopies::said(vec!["stuck.json".to_owned()], vec![]),
         })
     );
     // Negative: the placed file is intact.
@@ -3468,10 +3462,7 @@ fn a_partial_stop_names_the_old_copy_of_a_file_it_already_placed() {
         Some(&Written::Partly {
             placed: vec!["a.json".to_owned()],
             pending: vec!["c.json".to_owned()],
-            old: OldCopies {
-                stand: vec!["old.json".to_owned()],
-                not_established: vec![],
-            },
+            old: OldCopies::said(vec!["old.json".to_owned()], vec![]),
         })
     );
     // Both copies are on disk, as the message says.
@@ -3541,9 +3532,9 @@ fn a_partial_stop_never_names_an_old_file_that_holds_another_identity_not_yet_pl
             assert_eq!(placed, &["a.json".to_owned()]);
             assert!(pending.contains(&"c.json".to_owned()), "{pending:?}");
             // `old.json` is the only copy of the child's identity: never named.
-            assert!(!old.stand.contains(&"old.json".to_owned()), "{old:?}");
+            assert!(!old.unremoved().contains(&"old.json".to_owned()), "{old:?}");
             assert!(
-                !old.not_established.contains(&"old.json".to_owned()),
+                !old.left_alone().contains(&"old.json".to_owned()),
                 "{old:?}"
             );
         }
@@ -3564,7 +3555,7 @@ fn a_whole_placement_names_the_old_file_whose_removal_failed() {
     let failure = write.apply().unwrap_err();
     match written_of(&failure) {
         Some(Written::Whole { old }) => {
-            assert_eq!(old.stand, ["old.json".to_owned()], "{old:?}");
+            assert_eq!(old.unremoved(), ["old.json".to_owned()], "{old:?}");
         }
         other => panic!("{other:?}"),
     }
@@ -3612,10 +3603,7 @@ fn an_old_copy_in_a_directory_that_cannot_be_searched_is_named_as_one_that_may_s
     assert_eq!(
         written_of(&failure),
         Some(&Written::Whole {
-            old: OldCopies {
-                stand: vec![],
-                not_established: vec!["locked/old.json".to_owned()],
-            },
+            old: OldCopies::said(vec![], vec!["locked/old.json".to_owned()]),
         }),
         "{failure:#}"
     );
@@ -3727,7 +3715,7 @@ fn the_comparison_of_two_files_is_the_same_different_or_cannot_tell() {
 
 #[cfg(unix)]
 #[test]
-fn an_old_path_that_cannot_be_compared_with_a_placed_file_is_not_established_and_not_removed() {
+fn an_old_path_that_cannot_be_compared_with_a_placed_file_is_left_alone_and_not_removed() {
     use std::os::unix::fs::PermissionsExt;
     let project = project("old-copy-unknown");
     let dir = project.ids_dir();
@@ -3758,8 +3746,8 @@ fn an_old_path_that_cannot_be_compared_with_a_placed_file_is_not_established_and
     std::fs::set_permissions(dir.join("locked"), std::fs::Permissions::from_mode(0o755)).unwrap();
     match written_of(&failure) {
         Some(Written::Whole { old }) => {
-            assert!(old.stand().is_empty(), "{old:?}");
-            assert_eq!(old.not_established(), ["locked/old.json".to_owned()]);
+            assert!(old.unremoved().is_empty(), "{old:?}");
+            assert_eq!(old.left_alone(), ["locked/old.json".to_owned()]);
         }
         other => panic!("{other:?}"),
     }
@@ -3767,7 +3755,7 @@ fn an_old_path_that_cannot_be_compared_with_a_placed_file_is_not_established_and
 }
 
 #[test]
-fn a_path_whose_comparison_was_not_made_is_never_in_the_list_to_delete() {
+fn a_path_whose_comparison_was_not_made_is_left_alone_and_never_listed_as_unremoved() {
     let project = project("not-compared");
     let dir = project.ids_dir();
     std::fs::create_dir_all(&dir).unwrap();
@@ -3791,7 +3779,35 @@ fn a_path_whose_comparison_was_not_made_is_never_in_the_list_to_delete() {
         },
     ];
     let old = OldCopies::of(&dir, candidates.iter());
-    assert_eq!(old.stand(), ["sure.json".to_owned()]);
+    assert_eq!(old.unremoved(), ["sure.json".to_owned()]);
     // Existing but not told apart from a placed file: named, not advised. Absent: left out.
-    assert_eq!(old.not_established(), ["here.json".to_owned()]);
+    assert_eq!(old.left_alone(), ["here.json".to_owned()]);
+}
+
+#[test]
+fn an_old_file_moved_aside_is_listed_where_it_stands_with_the_unremoved() {
+    let project = project("old-aside-listed");
+    let dir = project.ids_dir();
+    std::fs::create_dir_all(&dir).unwrap();
+    let aside = dir.join(transient("a.json", "aside", 0, ""));
+    std::fs::write(&aside, "old").unwrap();
+    std::fs::write(dir.join("b.json"), "old b").unwrap();
+    let write = TreeWrite {
+        dir: dir.clone(),
+        removals: vec!["a.json".to_owned(), "b.json".to_owned()],
+        ..TreeWrite::default()
+    };
+    let asides = [(dir.join("a.json"), aside.clone())];
+    let (a, b) = ("a.json".to_owned(), "b.json".to_owned());
+    let candidates = write.old_copies(vec![&a, &b], &[], &asides);
+    let old = OldCopies::of(&dir, candidates.iter());
+    assert_eq!(
+        old.unremoved(),
+        [transient("a.json", "aside", 0, ""), "b.json".to_owned()]
+    );
+    assert!(old.left_alone().is_empty());
+    // Negative: a path the filesystem says is absent is left out, not claimed.
+    std::fs::remove_file(&aside).unwrap();
+    let old = OldCopies::of(&dir, write.old_copies(vec![&a, &b], &[], &asides).iter());
+    assert_eq!(old.unremoved(), ["b.json".to_owned()]);
 }

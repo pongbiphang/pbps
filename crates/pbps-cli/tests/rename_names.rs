@@ -3416,8 +3416,9 @@ fn an_old_copy_beside_its_new_identity_file_is_refused_by_the_next_command() {
             text(&o)
         );
     }
-    // The remedy the failed write names: with the old copy deleted the tree reads
-    // as the rename left it, and the next rename is recorded.
+    // The message names no remedy: this is what the refusal it states leads to.
+    // With the old copy deleted the tree reads as the rename left it, and the next
+    // rename is recorded.
     std::fs::remove_file(p.dir.join(".pbps/ids/parent_old.json")).unwrap();
     let checked = p.run(&["plan", "--check"]);
     assert!(

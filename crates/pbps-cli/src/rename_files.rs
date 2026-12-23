@@ -596,7 +596,8 @@ pub(crate) fn carry_answers(
 /// - Some placed: the batch is partly recorded, and the same batch is refused for the
 ///   renames that are (DEC-3325.3), so the command is repeated with only the others.
 /// - All placed: the failure came after, every rename is recorded, and what is left
-///   to do is what the error names, with the old copy of a moved file to delete.
+///   to do is what the error names, and the removals it did not carry out are stated
+///   as facts of the write, with no advice about a path (DEC-3637.1).
 pub(crate) fn identity_failed(
     report: Option<&Report>,
     error: anyhow::Error,
@@ -659,36 +660,29 @@ fn identity_failure(
             .collect::<Vec<_>>()
             .join(", ")
     };
-    // The old copies a stopped write leaves. Only `stand` (proved by the writer: it
-    // exists, it is no file this write placed, every identity it held is safe) is
-    // told to be deleted. What could not be established is said as a fact, with no
-    // advice: deleting it on less than proof could delete a placed identity.
-    // `first` says the proved ones as a step to take before the retry; otherwise
-    // they are said as what is left.
-    let old_copies = |old: &OldCopies, first: bool| {
-        const DUPLICATE: &str = "the next read names each as a duplicate of its new file";
+    // What the write did not do about the old files of the files it moved, as its
+    // own acts in the past tense. No advice about a path, no claim that one stands,
+    // no promise of what another command says of one: the write's proof of a path
+    // is of the past by the time this is read (DEC-3637.1).
+    let old_copies = |old: &OldCopies| {
         let mut said = String::new();
-        if !old.stand().is_empty() {
-            let names = list(old.stand());
-            said.push_str(&if first {
-                format!(
-                    "; first delete the old copies of the files that moved, which still \
-                     stand: {names} ({DUPLICATE})"
-                )
-            } else {
-                format!(
-                    "; the old copies of the files that moved still stand: {names}; delete \
-                     them, since {DUPLICATE}"
-                )
-            });
-        }
-        if !old.not_established().is_empty() {
+        if !old.unremoved().is_empty() {
             said.push_str(&format!(
-                "; could not establish whether the old copies of these files that moved \
-                 still stand (not inspected, or not told apart from a file this write \
-                 placed): {}; {DUPLICATE} if it is one",
-                list(old.not_established())
+                "; the write did not remove these old files, whose content it had written \
+                 under new names: {}",
+                list(old.unremoved())
             ));
+        }
+        if !old.left_alone().is_empty() {
+            said.push_str(&format!(
+                "; it left {} alone, since it could not tell it from a file it had placed",
+                list(old.left_alone())
+            ));
+        }
+        if !old.is_empty() {
+            said.push_str(
+                "; a tree that holds one identity in two files is refused when it is read",
+            );
         }
         said
     };
@@ -715,20 +709,15 @@ fn identity_failure(
                 list(placed),
                 list(pending)
             ));
-            // The retry is refused at the read of the tree while an old copy stands
-            // beside its new file, so deleting them comes first in the words too.
-            said.push_str(&old_copies(old, true));
-            if !old.stand().is_empty() {
+            said.push_str(&old_copies(old));
+            if old.is_empty() {
                 said.push_str(&format!(
-                    "; then run the command again with only the {noun}s not yet recorded"
-                ));
-            } else if !old.not_established().is_empty() {
-                said.push_str(&format!(
-                    "; run the command again with only the {noun}s not yet recorded"
+                    ", so run the command again with only the {noun}s not yet recorded"
                 ));
             } else {
                 said.push_str(&format!(
-                    ", so run the command again with only the {noun}s not yet recorded"
+                    "; once the tree reads, run the command again with only the {noun}s not yet \
+                     recorded"
                 ));
             }
         }
@@ -737,7 +726,7 @@ fn identity_failure(
                 "; every identity file is written, so the {noun} is recorded and there is \
                  nothing to run again"
             ));
-            said.push_str(&old_copies(old, false));
+            said.push_str(&old_copies(old));
         }
         // An error that did not come from the identity writer says nothing about
         // how far it got, and neither does this.
@@ -1850,9 +1839,9 @@ mod tests {
         assert_eq!(
             said,
             "cannot create `ids`; every identity file is written, so the rename is recorded \
-             and there is nothing to run again; the old copies of the files that moved still \
-             stand: old.json; delete them, since the next read names each as a duplicate of its \
-             new file"
+             and there is nothing to run again; the write did not remove these old files, whose \
+             content it had written under new names: old.json; a tree that holds one identity \
+             in two files is refused when it is read"
         );
         // Negative: with nothing left standing it names no copy.
         let clean = said_after(
@@ -1862,7 +1851,7 @@ mod tests {
             }),
         )
         .unwrap();
-        assert!(!clean.contains("old copies"), "{clean}");
+        assert!(!clean.contains("old files"), "{clean}");
     }
 
     #[test]
@@ -1912,85 +1901,103 @@ mod tests {
         assert_eq!(Records::of(&[]), Records::Decisions);
     }
 
-    #[test]
-    fn a_partial_stop_names_the_old_copies_to_delete_before_the_retry() {
-        use crate::ids_store::{OldCopies, Written};
-        let said = said_after(
-            &[],
-            Some(Written::Partly {
-                placed: vec!["new.json".to_owned()],
-                pending: vec!["b.json".to_owned()],
-                old: OldCopies::said(
-                    vec!["old.json".to_owned()],
-                    vec!["locked/x.json".to_owned()],
-                ),
-            }),
-        )
-        .unwrap();
-        assert!(
-            said.ends_with(
-                "the renames in the written files are recorded; first delete the old copies \
-                 of the files that moved, which still stand: old.json (the next read names \
-                 each as a duplicate of its new file); could not establish whether the old \
-                 copies of these files that moved still stand (not inspected, or not told \
-                 apart from a file this write placed): locked/x.json; the next read names \
-                 each as a duplicate of its new file if it is one; then run the command \
-                 again with only the renames not yet recorded"
-            ),
-            "{said}"
-        );
-    }
+    const FACT: &str = "a tree that holds one identity in two files is refused when it is read";
 
     #[test]
-    fn a_partial_stop_says_to_delete_the_old_copy_before_it_says_to_run_again() {
+    fn a_partial_stop_states_the_removals_it_did_not_make_and_what_it_left_alone() {
         use crate::ids_store::{OldCopies, Written};
-        let said = said_after(
-            &["schema/a.yml"],
-            Some(Written::Partly {
-                placed: vec!["new.json".to_owned()],
-                pending: vec!["b.json".to_owned()],
-                old: OldCopies::said(vec!["old.json".to_owned()], vec![]),
-            }),
-        )
-        .unwrap();
+        let partly = |old| {
+            said_after(
+                &["schema/a.yml"],
+                Some(Written::Partly {
+                    placed: vec!["new.json".to_owned()],
+                    pending: vec!["b.json".to_owned()],
+                    old,
+                }),
+            )
+            .unwrap()
+        };
+        let head = "cannot create `ids`; already written: schema/a.yml; identity files \
+                    written: new.json; not written: b.json; the renames in the written files \
+                    are recorded";
         assert_eq!(
-            said,
-            "cannot create `ids`; already written: schema/a.yml; identity files written: \
-             new.json; not written: b.json; the renames in the written files are recorded; \
-             first delete the old copies of the files that moved, which still stand: old.json \
-             (the next read names each as a duplicate of its new file); then run the command \
-             again with only the renames not yet recorded"
+            partly(OldCopies::said(vec!["old.json".to_owned()], vec![])),
+            format!(
+                "{head}; the write did not remove these old files, whose content it had \
+                 written under new names: old.json; {FACT}; once the tree reads, run the \
+                 command again with only the renames not yet recorded"
+            )
+        );
+        assert_eq!(
+            partly(OldCopies::said(vec![], vec!["maybe.json".to_owned()])),
+            format!(
+                "{head}; it left maybe.json alone, since it could not tell it from a file it \
+                 had placed; {FACT}; once the tree reads, run the command again with only the \
+                 renames not yet recorded"
+            )
+        );
+        assert_eq!(
+            partly(OldCopies::said(
+                vec!["a.json".to_owned(), "b/c.json.pbps-aside".to_owned()],
+                vec!["maybe.json".to_owned()]
+            )),
+            format!(
+                "{head}; the write did not remove these old files, whose content it had \
+                 written under new names: a.json, b/c.json.pbps-aside; it left maybe.json \
+                 alone, since it could not tell it from a file it had placed; {FACT}; once the \
+                 tree reads, run the command again with only the renames not yet recorded"
+            )
+        );
+        // Negative: nothing left unremoved keeps the sentence it had.
+        assert_eq!(
+            partly(OldCopies::default()),
+            format!("{head}, so run the command again with only the renames not yet recorded")
         );
     }
 
-    /// What could not be established is a fact with no advice: no sentence built
-    /// from it tells the user to delete, whichever stop it follows (#3637).
+    /// No message the writer can produce advises about a path, says one stands, or
+    /// says what another command will say of it (#3637).
+    fn advises(said: &str) -> bool {
+        ["delete", "still stand", "the next read names"]
+            .iter()
+            .any(|word| said.contains(word))
+    }
+
     #[test]
-    fn an_old_copy_that_could_not_be_established_is_named_and_never_advised_for_deletion() {
+    fn no_message_after_a_failed_identity_write_advises_about_a_path() {
         use crate::ids_store::{OldCopies, Written};
-        let unsure = || OldCopies::said(vec![], vec!["maybe.json".to_owned()]);
-        let partly = said_after(
-            &[],
-            Some(Written::Partly {
-                placed: vec!["new.json".to_owned()],
-                pending: vec!["b.json".to_owned()],
-                old: unsure(),
-            }),
-        )
-        .unwrap();
-        let whole = said_after(&[], Some(Written::Whole { old: unsure() })).unwrap();
-        for said in [&partly, &whole] {
-            assert!(said.contains("maybe.json"), "{said}");
-            assert!(said.contains("could not establish"), "{said}");
-            assert!(!said.contains("delete"), "{said}");
+        let olds = [
+            OldCopies::default(),
+            OldCopies::said(vec!["old.json".to_owned()], vec![]),
+            OldCopies::said(vec![], vec!["maybe.json".to_owned()]),
+            OldCopies::said(vec!["a.json".to_owned()], vec!["b.json".to_owned()]),
+        ];
+        let mut seen = 0;
+        for old in olds {
+            for declared in [&[][..], &["schema/a.yml"][..]] {
+                for records in [Records::Renames, Records::Decisions] {
+                    let writes = [
+                        Written::Nothing,
+                        Written::Partly {
+                            placed: vec!["n.json".to_owned()],
+                            pending: vec!["p.json".to_owned()],
+                            old: old.clone(),
+                        },
+                        Written::Whole { old: old.clone() },
+                    ];
+                    for written in writes {
+                        if let Some(said) = said_for(records, declared, Some(written)) {
+                            seen += 1;
+                            assert!(!advises(&said), "{said}");
+                        }
+                    }
+                }
+            }
         }
-        assert!(
-            partly.ends_with("; run the command again with only the renames not yet recorded"),
-            "{partly}"
-        );
-        // Negative: what the writer proved still says to delete, in both stops.
-        let proved = OldCopies::said(vec!["old.json".to_owned()], vec![]);
-        let said = said_after(&[], Some(Written::Whole { old: proved })).unwrap();
-        assert!(said.contains("delete them"), "{said}");
+        assert!(seen > 10, "the scan saw {seen} messages");
+        // Negative: the helper catches each planted word.
+        for planted in ["delete it", "it still stands", "the next read names it"] {
+            assert!(advises(planted), "{planted}");
+        }
     }
 }
