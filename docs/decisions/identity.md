@@ -2774,7 +2774,18 @@ old copy that may stand.** Issue #3637, on DEC-3497.1.
   when placement stops, so the old copy of a placed file stands beside it and the retry is
   refused at the read of the tree (DEC-3497.1) until it is deleted. The old path of a file
   still pending is the only copy and is never named. A child's file that goes into its
-  parent's is not a moved file and pairs nothing. Pinned by
+  parent's is not a moved file and pairs nothing. A path is named only after one function
+  (`TreeWrite::old_copies`) has established it, for both stops: its path after any set-aside
+  that stays, dropped when it is the file this write placed (an alias the path key does not
+  model); fed with every removal after a whole placement and with the old paths of the
+  placed files after a partial one. Measured with a symlinked directory
+  (`a_partial_stop_never_names_an_alias_of_a_placed_file_as_an_old_copy`: the old rule named
+  the alias, which would lose the identity if deleted). The words follow the steps: with an
+  old copy, a partial stop says "...are recorded; first delete the old copies of the files
+  that moved, which still stand: X (the next read names each as a duplicate of its new
+  file); then run the command again with only the renames not yet recorded"
+  (`a_partial_stop_says_to_delete_the_old_copy_before_it_says_to_run_again`); with none it
+  is the sentence it was. Pinned by
   `a_partial_stop_names_the_old_copy_of_a_file_it_already_placed`,
   `a_partial_stop_never_names_the_only_copy_of_a_file_still_pending` and the pairing
   assertions of `a_declaration_whose_file_moved_is_written_at_its_new_path_and_the_old_one_removed`.

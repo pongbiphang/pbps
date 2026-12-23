@@ -430,12 +430,48 @@ impl TreeWrite {
         let mut staged = Staged::default();
         let mut progress = Progress::default();
         let result = self.stage_and_place(&mut staged, &mut progress);
+        // A stop between two placements: the old copies of the files placed so far
+        // are established now, before the undo, from the set-asides that stay (the
+        // pending files' are put back by it).
+        if result.is_err() && !progress.placement_done && !progress.placed.is_empty() {
+            let placed: Vec<PathBuf> = progress.placed.iter().map(|r| self.dir.join(r)).collect();
+            let candidates: Vec<&String> = self
+                .moved
+                .iter()
+                .filter(|(_, new)| progress.placed.contains(new))
+                .map(|(old, _)| old)
+                .collect();
+            progress.old_copies = self.old_copies(candidates, &placed, staged.kept_asides());
+        }
         staged.settle(result).map_err(|cause| {
             anyhow::Error::new(WriteStopped {
                 cause,
                 written: progress.written(self),
             })
         })
+    }
+
+    /// Which of `candidates`, planned paths of old files, are old copies, and where
+    /// each stands: the one rule both stops use, so a path is never named that has
+    /// not passed it. What was set aside is where it went: the aside was made under
+    /// the spelling of the new path, the candidate carries the old one, and they are
+    /// compared by key. A path that is the very file this write placed is not an old
+    /// copy. The plan never removes a path with the key of one it places; this asks
+    /// the filesystem about the aliases the key does not model (another case table,
+    /// Unicode normalisation).
+    fn old_copies(
+        &self,
+        candidates: Vec<&String>,
+        placed: &[PathBuf],
+        asides: &[(PathBuf, PathBuf)],
+    ) -> Vec<(String, PathBuf)> {
+        candidates
+            .into_iter()
+            .filter_map(|rel| {
+                let path = redirected(&self.dir.join(rel), asides, self.key);
+                (!placed.iter().any(|new| same_file(&path, new))).then(|| (rel.clone(), path))
+            })
+            .collect()
     }
 
     /// The body of [`apply`](Self::apply). Everything it stages is recorded in
@@ -515,25 +551,9 @@ impl TreeWrite {
         }
         staged.commit();
         progress.placement_done = true;
-        let placed: Vec<&PathBuf> = files.iter().map(|(_, _, path)| path).collect();
+        let placed: Vec<PathBuf> = files.iter().map(|(_, _, path)| path.clone()).collect();
         let asides = staged.asides();
-        // First, which removals are old copies, and where each stands. What was
-        // set aside is removed where it went: the aside was made under the
-        // spelling of the new path, the removal carries the old one, and they are
-        // compared by key. A path that is the very file this write just placed is
-        // not an old copy. The plan never removes a path with the key of one it
-        // places; this asks the filesystem about the aliases the key does not
-        // model (another case table, Unicode normalisation). Only what this
-        // pass established can be named as an old copy that stands, so it is
-        // settled before the first removal and not found out one removal at a time.
-        let old_copies: Vec<(String, PathBuf)> = self
-            .removals
-            .iter()
-            .filter_map(|rel| {
-                let path = redirected(&self.dir.join(rel), asides, key);
-                (!placed.iter().any(|new| same_file(&path, new))).then(|| (rel.clone(), path))
-            })
-            .collect();
+        let old_copies = self.old_copies(self.removals.iter().collect(), &placed, asides);
         progress.old_copies.clone_from(&old_copies);
         for (rel, path) in &old_copies {
             std::fs::remove_file(path)
@@ -982,6 +1002,11 @@ impl Staged {
         &self.asides
     }
 
+    /// The pairs the last placed file made permanent: what a stop keeps.
+    fn kept_asides(&self) -> &[(PathBuf, PathBuf)] {
+        &self.asides[..self.kept_asides]
+    }
+
     /// Renames `path` to an unused `.pbps-aside<n>-<digest>-<token>` sibling
     /// and records the pair.
     fn set_aside(
@@ -1113,16 +1138,15 @@ struct Progress {
 
 impl Progress {
     fn written(&self, write: &TreeWrite) -> Written {
+        // The old copies the write established and has not removed, where they stand.
+        let old = OldCopies::of(
+            &write.dir,
+            self.old_copies
+                .iter()
+                .filter(|(rel, _)| !self.removed.contains(rel))
+                .map(|(_, path)| path.as_path()),
+        );
         if self.placement_done {
-            // Old copies the write established and has not removed, named where they
-            // stand (an aside, when the old path was set aside).
-            let old = OldCopies::of(
-                &write.dir,
-                self.old_copies
-                    .iter()
-                    .filter(|(rel, _)| !self.removed.contains(rel))
-                    .map(|(_, path)| path.as_path()),
-            );
             return Written::Whole { old };
         }
         if self.placed.is_empty() {
@@ -1134,18 +1158,10 @@ impl Progress {
             .filter(|rel| !self.placed.contains(rel))
             .cloned()
             .collect();
-        // No removal has run yet: the old copy of a file that is placed is at its
-        // planned path.
-        let old_paths: Vec<PathBuf> = write
-            .moved
-            .iter()
-            .filter(|(_, new)| self.placed.contains(new))
-            .map(|(old, _)| write.dir.join(old))
-            .collect();
         Written::Partly {
             placed: self.placed.clone(),
             pending,
-            old: OldCopies::of(&write.dir, old_paths.iter().map(PathBuf::as_path)),
+            old,
         }
     }
 }

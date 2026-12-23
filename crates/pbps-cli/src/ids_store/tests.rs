@@ -3541,3 +3541,47 @@ fn an_old_copy_that_is_truly_gone_is_not_named() {
         })
     );
 }
+
+#[cfg(unix)]
+#[test]
+fn a_partial_stop_never_names_an_alias_of_a_placed_file_as_an_old_copy() {
+    let project = project("partial-alias-not-old-copy");
+    let dir = project.ids_dir();
+    std::fs::create_dir_all(dir.join("real")).unwrap();
+    // `link/x.json` is the file this write places at `real/x.json`.
+    std::os::unix::fs::symlink(dir.join("real"), dir.join("link")).unwrap();
+    std::fs::create_dir_all(dir.join("z.json")).unwrap();
+    std::fs::write(dir.join("z.json/z.json"), "old z").unwrap();
+    let write = TreeWrite {
+        dir: dir.clone(),
+        files: [
+            ("real/x.json".to_owned(), "new".to_owned()),
+            ("z.json".to_owned(), "new z".to_owned()),
+        ]
+        .into(),
+        removals: vec!["link/x.json".to_owned(), "z.json/z.json".to_owned()],
+        moved: [("link/x.json".to_owned(), "real/x.json".to_owned())].into(),
+        ..TreeWrite::default()
+    };
+    // `real/x.json` is placed; the set-aside of the directory in `z.json`'s way fails.
+    fail_set_aside_number(1);
+    let failure = write.apply().unwrap_err();
+    assert!(same_file(
+        &dir.join("link/x.json"),
+        &dir.join("real/x.json")
+    ));
+    assert_eq!(
+        written_of(&failure),
+        Some(&Written::Partly {
+            placed: vec!["real/x.json".to_owned()],
+            pending: vec!["z.json".to_owned()],
+            old: OldCopies::default(),
+        }),
+        "{failure:#}"
+    );
+    // Negative: the placed file is intact.
+    assert_eq!(
+        std::fs::read_to_string(dir.join("real/x.json")).unwrap(),
+        "new"
+    );
+}

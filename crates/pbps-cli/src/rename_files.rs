@@ -660,23 +660,38 @@ fn identity_failure(
             .join(", ")
     };
     // The old copies a stopped write leaves: what the filesystem says stands, and
-    // what it could not be asked about, which may.
-    let old_copies = |old: &OldCopies| {
+    // what it could not be asked about, which may. `first` says them as a step to
+    // take before the retry; otherwise they are said as what is left.
+    let old_copies = |old: &OldCopies, first: bool| {
+        const DUPLICATE: &str = "the next read names each as a duplicate of its new file";
         let mut said = String::new();
         if !old.stand.is_empty() {
-            said.push_str(&format!(
-                "; the old copies of the files that moved still stand: {}; delete them, \
-                 since the next read names each as a duplicate of its new file",
-                list(&old.stand)
-            ));
+            let names = list(&old.stand);
+            said.push_str(&if first {
+                format!(
+                    "; first delete the old copies of the files that moved, which still \
+                     stand: {names} ({DUPLICATE})"
+                )
+            } else {
+                format!(
+                    "; the old copies of the files that moved still stand: {names}; delete \
+                     them, since {DUPLICATE}"
+                )
+            });
         }
         if !old.unread.is_empty() {
-            said.push_str(&format!(
-                "; the old copies of the files that moved could not be inspected and may \
-                 still stand: {}; delete any that does, since the next read names each as a \
-                 duplicate of its new file",
-                list(&old.unread)
-            ));
+            let names = list(&old.unread);
+            said.push_str(&if first {
+                format!(
+                    "; first delete any of the old copies of the files that moved that \
+                     may still stand, which could not be inspected: {names} ({DUPLICATE})"
+                )
+            } else {
+                format!(
+                    "; the old copies of the files that moved could not be inspected and \
+                     may still stand: {names}; delete any that does, since {DUPLICATE}"
+                )
+            });
         }
         said
     };
@@ -699,21 +714,29 @@ fn identity_failure(
         }) => {
             said.push_str(&format!(
                 "; identity files written: {}; not written: {}; the {noun}s in the written \
-                 files are recorded, so run the command again with only the {noun}s not yet \
-                 recorded",
+                 files are recorded",
                 list(placed),
                 list(pending)
             ));
-            // Before that retry: it is refused at the read of the tree while an old
-            // copy stands beside its new file.
-            said.push_str(&old_copies(old));
+            // The retry is refused at the read of the tree while an old copy stands
+            // beside its new file, so deleting them comes first in the words too.
+            if old.stand.is_empty() && old.unread.is_empty() {
+                said.push_str(&format!(
+                    ", so run the command again with only the {noun}s not yet recorded"
+                ));
+            } else {
+                said.push_str(&old_copies(old, true));
+                said.push_str(&format!(
+                    "; then run the command again with only the {noun}s not yet recorded"
+                ));
+            }
         }
         Some(Written::Whole { old }) => {
             said.push_str(&format!(
                 "; every identity file is written, so the {noun} is recorded and there is \
                  nothing to run again"
             ));
-            said.push_str(&old_copies(old));
+            said.push_str(&old_copies(old, false));
         }
         // An error that did not come from the identity writer says nothing about
         // how far it got, and neither does this.
@@ -1908,13 +1931,39 @@ mod tests {
         .unwrap();
         assert!(
             said.ends_with(
-                "only the renames not yet recorded; the old copies of the files that moved \
-                 still stand: old.json; delete them, since the next read names each as a \
-                 duplicate of its new file; the old copies of the files that moved could not \
-                 be inspected and may still stand: locked/x.json; delete any that does, since \
-                 the next read names each as a duplicate of its new file"
+                "the renames in the written files are recorded; first delete the old copies \
+                 of the files that moved, which still stand: old.json (the next read names \
+                 each as a duplicate of its new file); first delete any of the old copies of \
+                 the files that moved that may still stand, which could not be inspected: \
+                 locked/x.json (the next read names each as a duplicate of its new file); then \
+                 run the command again with only the renames not yet recorded"
             ),
             "{said}"
+        );
+    }
+
+    #[test]
+    fn a_partial_stop_says_to_delete_the_old_copy_before_it_says_to_run_again() {
+        use crate::ids_store::{OldCopies, Written};
+        let said = said_after(
+            &["schema/a.yml"],
+            Some(Written::Partly {
+                placed: vec!["new.json".to_owned()],
+                pending: vec!["b.json".to_owned()],
+                old: OldCopies {
+                    stand: vec!["old.json".to_owned()],
+                    unread: vec![],
+                },
+            }),
+        )
+        .unwrap();
+        assert_eq!(
+            said,
+            "cannot create `ids`; already written: schema/a.yml; identity files written: \
+             new.json; not written: b.json; the renames in the written files are recorded; \
+             first delete the old copies of the files that moved, which still stand: old.json \
+             (the next read names each as a duplicate of its new file); then run the command \
+             again with only the renames not yet recorded"
         );
     }
 }
