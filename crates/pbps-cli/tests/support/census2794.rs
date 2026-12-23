@@ -8,6 +8,8 @@ use std::process::Output;
 use crate::cli_helpers::ok;
 
 const ID: &str = "plan.unheld-object";
+/// How the notice of a login without the database grant begins.
+const HIDDEN_NOTICE: &str = "does not hold database VIEW DEFINITION";
 const TABLE: &str =
     "CREATE TABLE dbo.ordinary (id int NOT NULL, CONSTRAINT pk_ordinary PRIMARY KEY (id));";
 
@@ -27,12 +29,13 @@ fn said(o: &Output) -> String {
     )
 }
 
-/// The census sentences of a pull's stderr (`warning: <sentence>` lines).
+/// What the census said in a pull's stderr (`warning: <sentence>` lines): one
+/// sentence per object, and the notice of a login that cannot see them all.
 fn pulled_notices(o: &Output) -> Vec<String> {
     let mut found: Vec<String> = stderr(o)
         .lines()
         .filter_map(|line| line.trim_start().strip_prefix("warning: "))
-        .filter(|line| line.contains("is not held by this model"))
+        .filter(|line| line.contains("is not held by this model") || line.contains(HIDDEN_NOTICE))
         .map(str::to_owned)
         .collect();
     found.sort();
@@ -208,7 +211,7 @@ fn a_login_without_view_definition_names_what_it_sees_and_says_it_cannot_see_the
     let notices = pulled_notices(&pull);
     let fact: Vec<&String> = notices
         .iter()
-        .filter(|line| line.contains("does not hold database VIEW DEFINITION"))
+        .filter(|line| line.contains(HIDDEN_NOTICE))
         .collect();
     assert_eq!(fact.len(), 1, "{}", said(&pull));
     assert!(
