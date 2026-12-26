@@ -135,6 +135,7 @@
 mod column;
 mod constraint;
 mod index;
+mod key_check;
 mod membership;
 mod module;
 mod partition;
@@ -2421,89 +2422,6 @@ fn orphan_probe(
     )])
 }
 
-/// The collation the emitted column definition will have. Renames preserve
-/// the stored OID; ADD and ALTER TYPE without COLLATE use the type's default.
-/// In particular, text COLLATE ci -> varchar resets to the default collation
-/// rather than retaining ci (DECISIONS 476).
-fn planned_collation(names: &AsStored, column: &ColumnRef) -> Result<String, DialectError> {
-    let declared = names
-        .retyped
-        .get(column)
-        .or_else(|| names.columns_added.get(column).map(|added| &added.ty))
-        .or_else(|| {
-            names
-                .view()
-                .created(&column.table)
-                .then(|| names.column_types.get(column))
-                .flatten()
-        });
-    if let Some(ty) = declared {
-        return Ok(format!(
-            "(SELECT t.typcollation FROM pg_catalog.pg_type t \
-             WHERE t.oid = pg_catalog.to_regtype({}))",
-            value_literal(&crate::types::normalize(ty)?.raw().to_string())
-        ));
-    }
-    let Some(stored) = names.column(column) else {
-        return Ok("NULL::oid".into());
-    };
-    Ok(format!(
-        "(SELECT a.attcollation FROM pg_catalog.pg_attribute a \
-         WHERE a.attrelid = pg_catalog.to_regclass({}) \
-         AND a.attname = {} AND a.attnum > 0 AND NOT a.attisdropped)",
-        value_literal(&qualified(&stored.table)?),
-        value_literal(stored.name.raw())
-    ))
-}
-
-/// A key can reject even an empty child table: different collation OIDs are
-/// incompatible when either is nondeterministic. Row probes cannot ask this
-/// question, and a staged apply would discover it after earlier commits.
-fn key_collation_probe(
-    names: &AsStored,
-    table: &TableName,
-    name: &pbps_model::ObjectLocalName,
-    constraint: &pbps_model::ForeignKey,
-) -> Result<Probe, DialectError> {
-    let mut pairs = Vec::new();
-    for (child, parent) in constraint
-        .columns
-        .iter()
-        .zip(&constraint.references_columns)
-    {
-        pairs.push(format!(
-            "({}, {})",
-            planned_collation(names, &table.column(child))?,
-            planned_collation(names, &constraint.references_table.column(parent))?
-        ));
-    }
-    // Validation rejects malformed keys; do not turn an incomplete tuple into
-    // a clean answer even when preflight is called directly on one.
-    if pairs.is_empty() || constraint.columns.len() != constraint.references_columns.len() {
-        pairs = vec!["(NULL::oid, NULL::oid)".into()];
-    }
-    Ok(Probe::new(
-        format!(
-            "foreign keys with incompatible collations for {table}.{name}",
-            table = table.shown(),
-            name = name.shown(),
-        ),
-        format!(
-            "SELECT CASE \
-             WHEN bool_or(k.child <> k.parent AND \
-               (NOT c.collisdeterministic OR NOT p.collisdeterministic)) THEN 1 \
-             WHEN bool_or(k.child IS NULL OR k.parent IS NULL \
-               OR (k.child <> 0 AND c.oid IS NULL) \
-               OR (k.parent <> 0 AND p.oid IS NULL)) THEN NULL \
-             ELSE 0 END::int AS n \
-             FROM (VALUES {}) AS k(child, parent) \
-             LEFT JOIN pg_catalog.pg_collation c ON c.oid = k.child \
-             LEFT JOIN pg_catalog.pg_collation p ON p.oid = k.parent;",
-            pairs.join(", ")
-        ),
-    ))
-}
-
 /// A zero from a filtered relation is not proof that its constraint is safe.
 /// The engine still enforces it at apply; NULL uses the existing unchecked
 /// result channel (DEC-1172.3). Metadata probes are appended separately.
@@ -2828,12 +2746,7 @@ pub(crate) fn probes(
                 .then(|| AsStored::of(prefix.before(step + 1), partitions, immutable));
             let key_names = created_names.as_ref().unwrap_or(&names);
             for (table, name, constraint) in keys {
-                match key_collation_probe(key_names, table, name, constraint) {
-                    Ok(probe) => out.push(probe),
-                    Err(error) => {
-                        unchecked.push(Unchecked::for_change(&p.change, error.to_string()))
-                    }
-                }
+                out.push(key_check::key_check(key_names, table, name, constraint));
             }
         }
         if let Change::Row(RowChange::DeleteRow {
@@ -7177,6 +7090,162 @@ mod tests {
         );
     }
 
+    fn key_plan(columns: Vec<&str>, references: Vec<&str>, add: Option<&str>) -> Vec<Probe> {
+        key_plan_after(Vec::new(), columns, references, add)
+    }
+
+    /// `key_plan` with `before` steps ahead of the key.
+    fn key_plan_after(
+        before: Vec<Change>,
+        columns: Vec<&str>,
+        references: Vec<&str>,
+        add: Option<&str>,
+    ) -> Vec<Probe> {
+        let child: TableName = "app.child".parse().expect("a table name");
+        let mut changes = before;
+        if let Some(ty) = add {
+            changes.push(Change::Column(ColumnChange::AddColumn {
+                uid: pbps_model::Uid::generate(pbps_model::UidKind::Column),
+                table: child.clone(),
+                name: "status".into(),
+                column: Box::new(pbps_model::Column::new(ty.parse().expect("a type"))),
+            }));
+        }
+        changes.push(Change::Constraint(ConstraintChange::AddForeignKey {
+            table: child,
+            name: "child_status_fkey".into(),
+            constraint: Box::new(pbps_model::ForeignKey {
+                columns: columns.into_iter().map(Into::into).collect(),
+                references_table: "app.status".parse().expect("a table name"),
+                references_columns: references.into_iter().map(Into::into).collect(),
+                on_delete: pbps_model::ReferentialAction::NoAction,
+                on_update: pbps_model::ReferentialAction::NoAction,
+            }),
+        }));
+        probes(&set(changes))
+            .into_iter()
+            .filter(|p| p.description.contains("columns of the new foreign key"))
+            .collect()
+    }
+
+    /// The key is asked of the engine on empty shapes of its two ends, with the
+    /// plan's own statement, and reads no stored row (DEC-3442.14).
+    #[test]
+    fn a_key_is_asked_of_empty_shapes_with_the_plans_own_statement() {
+        let asked = key_plan(vec!["status"], vec!["code"], Some("text"));
+        assert_eq!(asked.len(), 1, "{asked:#?}");
+        let pour = asked[0].pour.as_ref().expect("a poured key check");
+        assert!(pour.shape, "no window of rows to cut");
+        assert!(asked[0].refuses_when_it_fails);
+        assert_eq!(pour.refusing, ["42804", "42P21"]);
+        assert!(pour.counts.is_empty() && pour.after.is_empty());
+        assert_eq!(pour.before.len(), 3, "{:#?}", pour.before);
+        assert!(
+            pour.before[0].starts_with("CREATE TEMP TABLE pbps_keyp AS SELECT")
+                && pour.before[0].ends_with("WITH NO DATA;"),
+            "{}",
+            pour.before[0]
+        );
+        // The parent needs the unique constraint the engine asks of a
+        // referenced key, or it answers 42830 before it compares a type.
+        assert!(pour.before[1].contains("UNIQUE (k0)"), "{}", pour.before[1]);
+        assert!(
+            pour.rows
+                .contains("ADD CONSTRAINT pbps_fk FOREIGN KEY (k0)")
+        );
+        assert!(pour.rows.contains("REFERENCES pg_temp.pbps_keyp (k0)"));
+        // Never read-only: the shapes are made and altered by DDL, which a
+        // read-only transaction refuses even on temporary tables (25006).
+        assert!(!pour.framing.begin.to_uppercase().contains("READ ONLY"));
+        // What would run during the question is the event trigger's to veto.
+        assert!(
+            pour.batches.contains("pg_event_trigger"),
+            "{}",
+            pour.batches
+        );
+        assert!(pour.batches.contains("ALTER TABLE"), "{}", pour.batches);
+    }
+
+    /// A column the plan adds is spelled by the type it is added with: the
+    /// stored table does not have it yet, and the engine's own type for the
+    /// shape is what decides the pair.
+    #[test]
+    fn a_column_this_plan_adds_is_typed_by_the_plan_in_the_key_shape() {
+        let asked = key_plan(vec!["status"], vec!["code"], Some("varchar(20)"));
+        let pour = asked[0].pour.as_ref().expect("a poured key check");
+        assert!(
+            pour.before[2].contains("CAST(NULL AS character varying(20)) AS k0"),
+            "{}",
+            pour.before[2]
+        );
+        // The negative half: the parent is a stored column, read as stored,
+        // and not guessed from the child's type.
+        assert!(
+            pour.before[0].contains("\"code\" AS k0 FROM"),
+            "{}",
+            pour.before[0]
+        );
+        assert!(!pour.before[0].contains("CAST(NULL"), "{}", pour.before[0]);
+    }
+
+    /// Negative: a key that pairs no columns is never turned into a clean
+    /// answer. It is a probe all the same, and the engine is not asked: every
+    /// batch carries the reason in place of an answer, which the runner reports
+    /// as unchecked.
+    #[test]
+    fn a_key_that_does_not_pair_its_columns_is_unchecked_and_asks_nothing() {
+        for (columns, references) in [(vec![], vec![]), (vec!["status", "other"], vec!["code"])] {
+            let asked = key_plan(columns, references, Some("text"));
+            let pour = asked[0].pour.as_ref().expect("a poured key check");
+            assert!(pour.before.is_empty() && pour.rows.is_empty(), "{pour:#?}");
+            assert!(
+                pour.batches.contains("the key does not pair its columns"),
+                "{}",
+                pour.batches
+            );
+        }
+    }
+
+    /// A column the plan moves onto a type it rebuilds is not the stored
+    /// column: the shapes would read the old type and refuse a key the new one
+    /// allows, so the key is left unchecked, with its reason (DEC-3442.14).
+    #[test]
+    fn a_key_over_a_column_a_rebuild_retypes_is_unchecked_and_asks_nothing() {
+        let rebuild = |column: &str| {
+            Change::TypeValue(TypeValueChange::EnumRebuild {
+                uid: pbps_model::Uid::generate(pbps_model::UidKind::Type),
+                name: "app.d".parse().expect("a type name"),
+                tmp: "app.tmp".parse().expect("a type name"),
+                step: pbps_model::EnumRebuildStep::Retype {
+                    column_uid: pbps_model::Uid::generate(pbps_model::UidKind::Column),
+                    column: "app.child"
+                        .parse::<TableName>()
+                        .expect("a table")
+                        .column(column),
+                    to: pbps_model::ColumnType::reference("app.d".parse().expect("a type name")),
+                    array: false,
+                    values: Box::new(pbps_model::ValueChange::Relabel { removed: vec![] }),
+                },
+            })
+        };
+        let asked = key_plan_after(vec![rebuild("status")], vec!["status"], vec!["code"], None);
+        let pour = asked[0].pour.as_ref().expect("a poured key check");
+        assert!(pour.before.is_empty() && pour.rows.is_empty(), "{pour:#?}");
+        assert!(
+            pour.batches
+                .contains("is moved onto a type the plan rebuilds"),
+            "{}",
+            pour.batches
+        );
+        // Negative: a rebuild of another column leaves the key asked, and so
+        // does the same plan without the rebuild.
+        for before in [vec![rebuild("other")], Vec::new()] {
+            let asked = key_plan_after(before, vec!["status"], vec!["code"], None);
+            let pour = asked[0].pour.as_ref().expect("a poured key check");
+            assert_eq!(pour.before.len(), 3, "{pour:#?}");
+        }
+    }
+
     #[test]
     fn a_key_this_plan_adds_on_a_column_it_adds_is_not_read_by_the_delete_probes() {
         let child: TableName = "app.child".parse().expect("a table name");
@@ -7206,7 +7275,7 @@ mod tests {
             ])
         };
         let asked = probes(&plan(column));
-        // Four: the orphan count and collation compatibility, then the two
+        // Four: the orphan count and the key's own check, then the two
         // the delete asks — the count and whether it could be complete. The
         // key this plan adds is `plan`'s to refuse beside a delete
         // (DEC-3439.1), and no probe here asks about it.
@@ -7217,7 +7286,11 @@ mod tests {
                 .contains("no matching parent for the new foreign key child_status_fkey"),
             "{asked:#?}"
         );
-        assert!(asked[1].description.contains("incompatible collations"));
+        assert!(
+            asked[1]
+                .description
+                .contains("columns of the new foreign key")
+        );
         for p in &asked[2..] {
             // Every probe answers in the runner's width, and a count past it
             // is the width's maximum rather than an out-of-range error the

@@ -91,6 +91,12 @@ pub struct Explanation {
     #[serde(skip)]
     #[schemars(skip)]
     pub poured: bool,
+    /// How many foreign keys are asked of the engine on empty shapes of their
+    /// two ends. Such a key copies no row and counts none, so the text says
+    /// what it is apart from a copy (DEC-3442.14).
+    #[serde(skip)]
+    #[schemars(skip)]
+    pub keys: usize,
     #[serde(default, skip_serializing_if = "Vec::is_empty")]
     pub drop_requirements: Vec<String>,
     /// Checks the plan implies but that cannot be asked before it runs — a
@@ -445,8 +451,13 @@ fn explain(
     // that copy, and each can refuse the apply on its own: they are listed
     // after it, as checks of their own (ADR-0021). A question only apply can
     // ask may be answered on a copy too, so it is explained with them.
-    let mut poured =
-        preflight.probes.iter().any(|p| p.pour.is_some()) || !preflight.at_apply.is_empty();
+    let is_key = |p: &pbps_dialect::Probe| p.pour.as_ref().is_some_and(|pour| pour.shape);
+    let mut keys = preflight.probes.iter().filter(|p| is_key(p)).count();
+    let mut poured = preflight
+        .probes
+        .iter()
+        .any(|p| p.pour.is_some() && !is_key(p))
+        || !preflight.at_apply.is_empty();
     let mut probes: Vec<String> = preflight
         .probes
         .drain(..)
@@ -466,6 +477,7 @@ fn explain(
         .collect();
     if !plan.type_routines.is_empty() {
         poured = false;
+        keys = 0;
         for description in probes.drain(..) {
             preflight.unchecked.push(pbps_dialect::Unchecked {
                 description,
@@ -498,6 +510,7 @@ fn explain(
         plan_path: (plan_arg == placeholder("plan path")).then_some(literal),
         probes,
         poured,
+        keys,
         drop_requirements: plan
             .changes
             .changes
@@ -826,7 +839,10 @@ fn render(plan: &SavedPlan, e: &Explanation, dialect: &dyn pbps_dialect::Dialect
         // A conversion asked of the engine is not counted (ADR-0021): it
         // stops at the first value refused, with its SQLSTATE and no count.
         // Only a plan that has one is told so; SQL Server's probes count.
-        out.push_str(if e.poured {
+        let others = e.probes.len() > e.keys;
+        out.push_str(if !others {
+            ""
+        } else if e.poured {
             "  Each counts the rows that would break, or, for a conversion, converts the stored\n  \
              values on a copy that is rolled back. A question about values an earlier step\n  \
              changes is counted on such a copy. A non-zero count, or a value the engine\n  \
@@ -835,6 +851,17 @@ fn render(plan: &SavedPlan, e: &Explanation, dialect: &dyn pbps_dialect::Dialect
             "  Each counts the rows that would break. A non-zero count stops the apply before\n  \
              the first statement runs.\n"
         });
+        if e.keys > 0 {
+            out.push_str(if others {
+                "  The columns of a new foreign key count nothing: they are asked of the engine on\n  \
+                 empty shapes of its two ends that are rolled back, and a key the engine refuses\n  \
+                 stops the apply before the first statement runs.\n"
+            } else {
+                "  The columns of a new foreign key are asked of the engine on empty shapes of its\n  \
+                 two ends that are rolled back, with no row copied; a key the engine refuses stops\n  \
+                 the apply before the first statement runs.\n"
+            });
+        }
     }
     if !e.unchecked.is_empty() {
         // Named as a gap, not folded into the list above: these were never
@@ -1306,5 +1333,110 @@ mod tests {
         let alone = explained(vec![unique]);
         assert!(!alone.poured);
         assert_eq!(alone.probes, [KEY]);
+    }
+
+    /// A key asked of empty shapes is not a copy of the rows and counts none:
+    /// the report says what it is, and keeps the copy sentence for plans that
+    /// convert (DEC-3442.14).
+    #[test]
+    fn a_key_check_is_explained_as_a_key_and_not_as_a_copy() {
+        use pbps_model::{Change, ColumnChange, ConstraintChange, PlannedChange, Uid, UidKind};
+        let table: pbps_model::TableName = "app.t".parse().unwrap();
+        let uid = Uid::derived(UidKind::Column, "v", 0);
+        let ty = |t: &str| t.parse::<pbps_model::ColumnType>().unwrap();
+        let retype = Change::Column(ColumnChange::AlterColumnType {
+            uid: uid.clone(),
+            column: table.column("v"),
+            from: ty("bigint"),
+            to: ty("integer"),
+            from_nullable: true,
+            to_nullable: true,
+            from_collation: None,
+            to_collation: None,
+            through_external_partitions: false,
+            using: None,
+        });
+        let key = Change::Constraint(ConstraintChange::AddForeignKey {
+            table: table.clone(),
+            name: "fk".into(),
+            constraint: Box::new(pbps_model::ForeignKey {
+                columns: vec!["r".into()],
+                references_table: "app.p".parse().unwrap(),
+                references_columns: vec!["id".into()],
+                on_delete: Default::default(),
+                on_update: Default::default(),
+            }),
+        });
+        let mut ids = pbps_model::IdsFile::default();
+        ids.tables
+            .insert(Uid::derived(UidKind::Table, "t", 0), table.clone());
+        ids.columns.insert(uid, table.column("v"));
+        let report = |changes: Vec<Change>| {
+            let plan = SavedPlan::new(
+                pbps_model::PlanOrigin::Database,
+                "postgres",
+                "fixture",
+                pbps_model::PlanBaseline {
+                    time_zone: None,
+                    description: "fixture".into(),
+                    checksum: "00".repeat(32),
+                    database_collation: None,
+                },
+                pbps_model::ChangeSet {
+                    changes: changes.into_iter().map(PlannedChange::new).collect(),
+                },
+                ids.clone(),
+            );
+            let selected = crate::emission::SelectedDialect::Postgres(pbps_pg::Postgres::new());
+            let path = std::path::Path::new("plan.json");
+            let e = explain(&plan, &selected, path, &Resolved::None, None).unwrap();
+            let text = render(&plan, &e, &pbps_pg::Postgres::new());
+            (e, text)
+        };
+        const COPY: &str = "converts the stored\n  values on a copy that is rolled back";
+        const SHAPES: &str = "empty shapes";
+        // A key alone: no copy is spoken of, and the key is said to be asked of shapes.
+        let (mut e, text) = report(vec![key.clone()]);
+        assert!(!e.poured && e.keys == 1, "{:?}", e.probes);
+        assert!(text.contains(SHAPES) && !text.contains(COPY), "{text}");
+        assert!(
+            text.contains("stops the apply before the first statement"),
+            "{text}"
+        );
+        // Only the key check listed: nothing is said to be counted.
+        e.probes
+            .retain(|p| p.contains("columns of the new foreign key"));
+        assert_eq!(e.probes.len(), 1, "{:?}", e.probes);
+        let alone = render(
+            &SavedPlan::new(
+                pbps_model::PlanOrigin::Database,
+                "postgres",
+                "fixture",
+                pbps_model::PlanBaseline {
+                    time_zone: None,
+                    description: "fixture".into(),
+                    checksum: "00".repeat(32),
+                    database_collation: None,
+                },
+                pbps_model::ChangeSet {
+                    changes: vec![PlannedChange::new(key.clone())],
+                },
+                ids.clone(),
+            ),
+            &e,
+            &pbps_pg::Postgres::new(),
+        );
+        assert!(
+            alone.contains(SHAPES) && !alone.contains("Each counts"),
+            "{alone}"
+        );
+        // A conversion and a key: both sentences.
+        let (e, text) = report(vec![retype.clone(), key]);
+        assert!(e.poured && e.keys == 1);
+        assert!(text.contains(COPY) && text.contains(SHAPES), "{text}");
+        // Negative: a conversion with no key keeps its text, and says nothing of keys.
+        let (e, text) = report(vec![retype]);
+        assert!(e.poured && e.keys == 0);
+        assert!(text.contains(COPY) && !text.contains(SHAPES), "{text}");
     }
 }

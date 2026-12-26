@@ -7491,6 +7491,88 @@ fn a_domains_base_or_collation_change_is_rebuilt_under_its_uid_with_its_columns_
     }
 }
 
+/// A key over a column a domain rebuild moves is asked of the column as the
+/// plan leaves it, and the shapes cannot spell a type that does not exist yet:
+/// the key is unchecked, the engine judges it inside the apply, and the apply
+/// goes on (DEC-3442.14). The same key over the same column with no rebuild is
+/// asked, and refused before the first statement. Reading the stored column's
+/// old type, `numeric`, refused the rebuilt plan with 42804.
+#[test]
+#[ignore = "needs live PostgreSQL 16 and 18"]
+fn a_key_over_a_column_a_domain_rebuild_retypes_is_unchecked_and_the_apply_goes_on() {
+    for server in [
+        server(),
+        std::env::var("PBPS_TEST_PG_OLD_DB").expect("PG 16 fixture"),
+    ] {
+        for rebuilt in [true, false] {
+            let (own, d) = adopted(
+                &server,
+                "domain_key3442",
+                "CREATE SCHEMA app;
+                 CREATE DOMAIN app.amt AS numeric;
+                 CREATE TABLE app.parent (id integer PRIMARY KEY);
+                 CREATE TABLE app.child (id integer PRIMARY KEY, ref app.amt);
+                 INSERT INTO app.parent VALUES (1), (2);
+                 INSERT INTO app.child VALUES (1, 1), (2, 2);",
+            );
+            let db = own.connection();
+            if rebuilt {
+                std::fs::write(
+                    d.dir.join("schema/app.amt.type.yml"),
+                    "domain: app.amt\ntype: integer\n",
+                )
+                .unwrap();
+            }
+            let table = d.dir.join("schema/app.child.yml");
+            let declared = std::fs::read_to_string(&table).unwrap();
+            std::fs::write(
+                &table,
+                format!(
+                    "{declared}foreign_keys:\n  fk_child_ref:\n    columns: [ref]\n    references: app.parent(id)\n"
+                ),
+            )
+            .unwrap();
+            succeeds(d.run(&["plan"]));
+            d.commit();
+            let path = d.dir.join("key.plan.json");
+            let out = d.run(&["plan", "--db", db, "--out", path.to_str().unwrap()]);
+            assert_eq!(code(&out), 0, "{rebuilt}: {}", stderr(&out));
+            let applied = apply_allowing(
+                &d,
+                db,
+                &path,
+                &["type-rebuild", "narrowing", "constraint", "destructive"],
+            );
+            let keys = "SELECT count(*) FROM pg_constraint WHERE conname = 'fk_child_ref'";
+            if rebuilt {
+                assert_eq!(code(&applied), 0, "{}", stderr(&applied));
+                assert!(
+                    stderr(&applied).contains("columns of the new foreign key"),
+                    "unchecked, and said so: {}",
+                    stderr(&applied)
+                );
+                assert_eq!(scalar(db, keys), 1, "the engine took the key");
+                assert_eq!(
+                    text_of(
+                        db,
+                        "SELECT format_type(atttypid, atttypmod) FROM pg_attribute WHERE attrelid = 'app.child'::regclass AND attname = 'ref'"
+                    ),
+                    "app.amt"
+                );
+            } else {
+                assert_ne!(code(&applied), 0);
+                assert!(
+                    stderr(&applied)
+                        .contains("are refused by the engine as a key (SQLSTATE 42804)"),
+                    "{}",
+                    stderr(&applied)
+                );
+                assert_eq!(scalar(db, keys), 0, "nothing was changed");
+            }
+        }
+    }
+}
+
 /// A rebuild that keeps the base asks its rows about the domain's own check, so
 /// planning against the database runs the probes, and with them every other
 /// count of the stored data.

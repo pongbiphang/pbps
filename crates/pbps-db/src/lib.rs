@@ -1032,7 +1032,7 @@ impl Conn {
     async fn pour_batches(&mut self, pour: &pbps_dialect::Pour) -> ProbeAnswer {
         let batches = match self.query(&pour.batches).await {
             Ok(rows) => rows,
-            Err(e) => return stopped(&e),
+            Err(e) => return stopped(&e, pour.shape),
         };
         // No batch is no row read, which is not "every value converts".
         if batches.is_empty() {
@@ -1043,31 +1043,46 @@ impl Conn {
             if let Some(reason) = batch.try_get_at::<&str>(2).ok().flatten() {
                 return ProbeAnswer::unchecked(reason);
             }
-            let (Some(first), Some(end)) = (
-                batch.try_get_at::<i64>(0).ok().flatten(),
-                batch.try_get_at::<i64>(1).ok().flatten(),
-            ) else {
-                return ProbeAnswer::unchecked("a batch came back without its bounds");
+            // A shape has no rows to cut: its statement takes no bounds, and
+            // a utility statement takes no parameter (measured: `expected 0
+            // parameters but got 2`).
+            let bounds = if pour.shape {
+                None
+            } else {
+                let (Some(first), Some(end)) = (
+                    batch.try_get_at::<i64>(0).ok().flatten(),
+                    batch.try_get_at::<i64>(1).ok().flatten(),
+                ) else {
+                    return ProbeAnswer::unchecked("a batch came back without its bounds");
+                };
+                Some((first, end))
             };
             for statement in &pour.before {
                 if let Err(e) = self.execute(statement).await {
-                    return stopped_after(&totals, &e);
+                    return stopped_after(&totals, &e, pour.shape);
                 }
             }
-            if let Err(e) = self
-                .execute_with(&pour.rows, &[first.into(), end.into()])
-                .await
-            {
+            let ran = match bounds {
+                Some((first, end)) => self
+                    .execute_with(&pour.rows, &[first.into(), end.into()])
+                    .await
+                    .map(drop),
+                None => self.execute(&pour.rows).await,
+            };
+            if let Err(e) = ran {
                 return match e.server_error_code() {
+                    Some(sqlstate) if pour.refuses(&sqlstate) && pour.shape => {
+                        ProbeAnswer::Rejected { sqlstate }
+                    }
                     Some(sqlstate) if pour.refuses(&sqlstate) => ProbeAnswer::Refused { sqlstate },
-                    _ => stopped_after(&totals, &e),
+                    _ => stopped_after(&totals, &e, pour.shape),
                 };
             }
             // A write the copy refuses is left unchecked: judging planned
             // rows is not this question (DEC-3442.12).
             for statement in &pour.then {
                 if let Err(e) = self.execute(statement).await {
-                    return stopped_after(&totals, &e);
+                    return stopped_after(&totals, &e, pour.shape);
                 }
             }
             for (count, total) in pour.counts.iter().zip(totals.iter_mut()) {
@@ -1094,7 +1109,7 @@ impl Conn {
             }
             for statement in &pour.after {
                 if let Err(e) = self.execute(statement).await {
-                    return stopped_after(&totals, &e);
+                    return stopped_after(&totals, &e, pour.shape);
                 }
             }
         }
@@ -1109,14 +1124,14 @@ impl Conn {
 /// counts, read before the stop, so the plan is still refused by them, and
 /// marked incomplete, since rows past the stop were never read (#3570).
 /// Otherwise [`stopped`].
-fn stopped_after(totals: &[i64], e: &DbError) -> ProbeAnswer {
+fn stopped_after(totals: &[i64], e: &DbError, shape: bool) -> ProbeAnswer {
     if totals.iter().any(|t| *t > 0) {
         ProbeAnswer::Counted {
             totals: totals.to_vec(),
             complete: false,
         }
     } else {
-        stopped(e)
+        stopped(e, shape)
     }
 }
 
@@ -1125,12 +1140,15 @@ fn stopped_after(totals: &[i64], e: &DbError) -> ProbeAnswer {
 /// routine's message or an event trigger's created since the batches were
 /// read (DECISIONS 455). An error that never reached the server, a closed
 /// connection, has no code and keeps its own text.
-fn stopped(e: &DbError) -> ProbeAnswer {
-    ProbeAnswer::unchecked(match e.server_error_code() {
-        Some(code) => {
+fn stopped(e: &DbError, shape: bool) -> ProbeAnswer {
+    ProbeAnswer::unchecked(match (e.server_error_code(), shape) {
+        (Some(code), false) => {
             format!("the copy stopped on SQLSTATE {code}, which is not a value the change refuses")
         }
-        None => e.to_string(),
+        (Some(code), true) => format!(
+            "the shapes stopped on SQLSTATE {code}, which is not a refusal of the key itself"
+        ),
+        (None, _) => e.to_string(),
     })
 }
 
@@ -1144,6 +1162,11 @@ pub enum ProbeAnswer {
     /// stored row. The server's text is not kept, since it quotes the value
     /// (DECISIONS 455).
     Refused { sqlstate: String },
+    /// The engine refuses the statement itself, whatever rows the tables hold:
+    /// a key between two columns it cannot compare, asked of empty shapes
+    /// (DEC-3442.14). No stored row is named, and the server's text is not
+    /// kept.
+    Rejected { sqlstate: String },
     /// Nothing was learnt about the data, and why.
     Unchecked { reason: String },
     /// Each count of the probe, summed over a pour's batches. `complete` is

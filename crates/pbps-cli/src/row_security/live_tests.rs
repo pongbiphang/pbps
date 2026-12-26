@@ -136,7 +136,7 @@ async fn check(connection: String, owner: String) {
     let counts: Vec<_> = probes
         .probes
         .iter()
-        .filter(|p| !p.description.contains("incompatible collations"))
+        .filter(|p| !p.description.contains("columns of the new foreign key"))
         .collect();
     assert_eq!(counts.len(), 5, "{probes:#?}");
     for probe in &counts {
@@ -222,14 +222,18 @@ async fn check(connection: String, owner: String) {
     let metadata: Vec<_> = probes
         .probes
         .iter()
-        .filter(|p| p.description.contains("incompatible collations"))
+        .filter(|p| p.description.contains("columns of the new foreign key"))
         .collect();
     assert_eq!(metadata.len(), 1);
+    // The key is asked of empty shapes, which hold no row row security could
+    // hide: it is asked whatever the policy says (DEC-3442.14).
     assert_eq!(
-        conn.query(&metadata[0].sql).await.unwrap()[0]
-            .try_get_at::<i32>(0)
-            .unwrap(),
-        Some(0)
+        pour_reasons(
+            &mut conn,
+            metadata[0].pour.as_ref().expect("a poured key check")
+        )
+        .await,
+        vec![None]
     );
     conn.execute("SAVEPOINT engine_constraint").await.unwrap();
     let error = conn
